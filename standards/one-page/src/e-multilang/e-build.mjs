@@ -10,7 +10,8 @@ import { readRegular } from '../c-check/evidence.mjs';
 import { sha256Hex } from '../canonical.mjs';
 import { byteDigest, PACK_FILES } from '../handoff-check.mjs';
 import { buildStageRecord } from '../stage-record.mjs';
-import { checkEEntry, checkInputs, E_KIND, E_MANIFEST, E_SCHEMA, E_STAGE, equal, fileHashes, languageFilterCases, measureLocale, need } from './e-check.mjs';
+import { checkEEntry, checkInputs, E_BROWSER_RULE, E_KIND, E_MANIFEST, E_SCHEMA, E_STAGE, equal, fileHashes, languageFilterCases, measureLocale, need } from './e-check.mjs';
+import { previousLocaleLocks } from '../f-locale-locks.mjs';
 import { fitGroup, fitGroups, localeSelector } from './locale-css-fit.mjs';
 import { localeConfig, localeHtml, localeRuntime, parseConfig, payloadJson, prepareLocale, regionalActions } from './locale-html.mjs';
 import { checkedLocale } from './locale-copy-audit.mjs';
@@ -86,9 +87,13 @@ export async function runEBuild(options = {}) {
   try {
     const { meta, targets, b3, inputs } = checkInputs(options);
     if (!targets.length) return { ok:true, result:'skipped', reason:'D 已确认的范围没有目标外语' };
+    const locks = previousLocaleLocks(options, { meta, targets, inputs });
     need(typeof options.runDir === 'string' && options.runDir, '必须指定独立 E 运行目录');
     const root = isolatedOutputRoot(options.runDir,
       [options.pagePack, options.handoffPack, options.assetsPack, dirname(options.approval), dirname(options.check)]);
+    if (options.previousE) {
+      need(!contains(realpathSync(dirname(options.previousE)), root), 'E 运行目录不能等于或位于旧 E 包内');
+    }
     mkdirSync(root, { recursive:true });
     need(lstatSync(root).isDirectory(), 'E 运行目录必须是实际目录');
     const nextLock = join(root, '.e-lock');
@@ -103,7 +108,7 @@ export async function runEBuild(options = {}) {
       write(scratch, path, bytes);
     }
     const runtimeSource = readRegular(scratch, 'page/js/main.js').toString();
-    const originalCss = readRegular(scratch, 'page/css/locales.css').toString();
+    const originalCss = locks(readRegular(scratch, 'page/css/locales.css').toString());
     const locales = targets.map((lang) => prepareLocale({ b3, meta, lang, runtimeSource, originalCss }));
     for (const locale of locales) guide[locale.lang] = locale.lists;
     const baseAssets = JSON.parse(readRegular(scratch, 'page/' + ASSET_MANIFEST));
@@ -125,6 +130,7 @@ export async function runEBuild(options = {}) {
     const saveCss = () => write(scratch, 'page/css/locales.css', locales.flatMap((locale) => [...locale.rules]).join('\n') + '\n' + originalCss, 'w');
     const { browser } = await launchChromium(null, { headless:true });
     const observations = {};
+    const screenshots = [];
     try {
       const context = await browser.newContext({ serviceWorkers:'block' });
       try {
@@ -153,9 +159,17 @@ export async function runEBuild(options = {}) {
       saveCss();
       for (const locale of locales) {
         for (let attempt = 0; attempt <= 2; attempt++) {
-          const measured = await measureLocale(browser, join(scratch, 'page'), locale, meta);
+          const pending = [];
+          const measured = await measureLocale(browser, join(scratch, 'page'), locale, meta, (view, bytes) => pending.push({ view, bytes }));
           observations[locale.lang] = measured;
-          if (!planAdjustments(locale, measured, attempt).length) break;
+          if (!planAdjustments(locale, measured, attempt).length) {
+            for (const { view, bytes } of pending) {
+              const path = 'browser-screenshots/' + locale.lang + '-' + view.end + '.png';
+              write(scratch, path, bytes);
+              screenshots.push({ lang:locale.lang, ...view, path, sha256:byteDigest(bytes) });
+            }
+            break;
+          }
           saveCss();
         }
       }
@@ -165,6 +179,7 @@ export async function runEBuild(options = {}) {
     write(scratch, 'locale-guide.json', json(guide));
     write(scratch, 'locale-adjustments.json', json(Object.fromEntries(locales.map(({ lang, lists, locked }) => [lang, { locks:locked, adjustments:lists.adjustments }]))));
     write(scratch, 'browser-checks.json', json(observations));
+    write(scratch, 'browser-screenshots.json', json({ rule:E_BROWSER_RULE, reportSha256:byteDigest(Buffer.from(json(observations))), screenshots }));
     const files = fileHashes(scratch);
     for (const [path, hash] of Object.entries(meta.files)) if (path !== 'page/css/locales.css') need(equal(files[path], hash), '批准成品被改动：' + path);
     const body = { schema:E_SCHEMA, scopeVersion:options.scopeVersion, baseLanguage:meta.baseLanguage, targets, inputs, exports, files };
@@ -189,7 +204,8 @@ export async function runEBuild(options = {}) {
 
 const flags = { approval:'approval', 'approval-version':'approvalVersion', 'page-pack':'pagePack', 'page-version':'pageVersion', check:'check',
   'check-version':'checkVersion', 'scope-version':'scopeVersion', 'handoff-pack':'handoffPack', 'handoff-version':'handoffVersion',
-  'consumer-contract':'consumerContract', 'assets-pack':'assetsPack', 'assets-version':'assetsVersion', 'assets-sha256':'assetsSha256', 'run-dir':'runDir' };
+  'consumer-contract':'consumerContract', 'assets-pack':'assetsPack', 'assets-version':'assetsVersion', 'assets-sha256':'assetsSha256', 'run-dir':'runDir',
+  'locale-locks':'localeLocks', 'locale-locks-sha256':'localeLocksSha256', 'previous-e':'previousE', 'previous-e-version':'previousEVersion' };
 
 export async function main(argv) {
   try {
