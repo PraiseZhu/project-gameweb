@@ -7,7 +7,7 @@ import { inspectAcceptance, requireD } from './d-proof.mjs';
 import { pixelScope } from './c-check/pixel-scope.mjs';
 
 const shell = new URL('../qa-shell/', import.meta.url);
-const shellFiles = new Set(['index.html', 'qa-toolbar.mjs', 'qa-chrome.mjs', 'qa-comments.mjs', 'qa-devices.json', 'qa.css']);
+const shellFiles = new Set(['index.html', 'qa-toolbar.mjs', 'qa-chrome.mjs', 'qa-comments.mjs', 'qa-devices.json', 'qa.css', 'locale-switcher.mjs', 'multilang-guide.mjs']);
 const types = new Map(Object.entries({ html:'text/html; charset=utf-8', mjs:'text/javascript; charset=utf-8', js:'text/javascript; charset=utf-8',
   json:'application/json; charset=utf-8', css:'text/css; charset=utf-8', svg:'image/svg+xml', png:'image/png', jpg:'image/jpeg', jpeg:'image/jpeg',
   webp:'image/webp', gif:'image/gif', mp4:'video/mp4', webm:'video/webm', woff:'font/woff', woff2:'font/woff2', otf:'font/otf', ttf:'font/ttf' }));
@@ -24,7 +24,10 @@ function samplesFor(options, page) {
 }
 
 export async function startPreview(options) {
-  const accepted = inspectAcceptance(options);
+  return servePreview(options,inspectAcceptance(options));
+}
+
+export async function servePreview(options, accepted) {
   const { binding, page, fingerprint } = accepted;
   const samples = samplesFor(options, page);
   const byState = new Map(samples.map((sample, index) => ['sample-' + index, sample]));
@@ -33,6 +36,7 @@ export async function startPreview(options) {
   requireD(Number.isInteger(port) && port >= 0 && port <= 65535, '预览端口无效');
   const bases = ['pageVersion', 'checkVersion', 'checkDigest', 'scopeVersion'];
   const info = { entry, language: binding.language, fingerprint, base: Object.fromEntries(bases.map((key) => [key, binding[key]])),
+    ...accepted.localeReview,
     nodes: page.nodes.map(({ end, module, nodeId, domId, role }) => ({ end, module, nodeId, domId, role })),
     cases: pixelScope(page).map(({ screen, caseId, selectedTabs }) => ({ screen: screen.domId, caseId, selectedTabs })),
     states: [{ id:'real', label:'真实配置' }, ...[...byState].map(([id, sample]) => ({ id, label:sample.id }))] };
@@ -65,7 +69,7 @@ export async function startPreview(options) {
       let bytes = readRegular(productRoot, path);
       const expected = binding.files['page/' + path];
       if (bytes.length !== expected.bytes || byteDigest(bytes) !== expected.sha256) return send(409, '成品已变更；必须重新验收');
-      if (path === 'js/config.js' && sample) {
+      if (/^js\/config(?:-[a-z]+)?\.js$/.test(path) && sample) {
         const url = sample.state === 'missing' ? 'null' : 'location.origin + ' + JSON.stringify('/product/' + state + '/__data__');
         bytes = Buffer.concat([bytes, Buffer.from('\nwindow.OnePageConfig.dataUrl = ' + url + ';\n')]);
       }

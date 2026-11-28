@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -26,6 +26,10 @@ import { auditCopy, checkedLocale, translationIndex } from '../src/e-multilang/l
 import { fitGroup, fitGroups, localeSelector, readLocaleLocks } from '../src/e-multilang/locale-css-fit.mjs';
 import { localeConfig, localeHtml, localeRuntime, regionalActions } from '../src/e-multilang/locale-html.mjs';
 import { browserCaseMs, measureStage } from './browser-test-budget.mjs';
+import { approveF, previewF, routeEdit, stripF } from '../src/f-accept.mjs';
+import { inspectF, verifyBrowserEvidence } from '../src/f-proof.mjs';
+import { projectStrip } from '../src/f-strip-lang.mjs';
+import { targetRegion } from '../src/c-check/pixel-scope.mjs';
 
 test('E：译文、缺字、占位符、RTL 和独立排版组失败闭锁', async () => {
   const font = readFileSync(new URL('./fixtures/fonts/one-page-variable.otf', import.meta.url));
@@ -105,6 +109,32 @@ function repairFixture(context) {
   context.after(() => rmSync(root,{ recursive:true,force:true }));
   return root;
 }
+
+test('F：剥离精确语言样式和独享资源，保留共用、基础与历史资产', (context) => {
+  const root = repairFixture(context);
+  const entries = {
+    'page/cn.html':'<link href="css/locales.css"><img src="assets/base.png">',
+    'page/jp.html':'<link href="css/locales.css"><img src="assets/shared.png">',
+    'page/en.html':'<link href="css/locales.css"><img src="assets/shared.png"><img data-src="assets/only-en.png">',
+    'page/assets/base.png':'base','page/assets/shared.png':'shared','page/assets/only-en.png':'en','page/assets/history.png':'historical',
+    'page/css/locales.css':'html:lang(en) #copy{font-size:16px}\nhtml:lang(ja) #copy{font-size:15px}\n/* localeOverrides:start */\nhtml:lang(en) #copy{letter-spacing:1px}\n/* localeOverrides:end */\n',
+  };
+  for (const [path,text] of Object.entries(entries)) {
+    mkdirSync(dirname(join(root,path)),{ recursive:true });
+    writeFileSync(join(root,path),text);
+  }
+  const accepted = () => ({ root,binding:{ languages:['cn','en','jp'],files:fileHashes(root) },meta:{ files:{ 'page/assets/base.png':true,'page/assets/history.png':true } } });
+  const remaining = projectStrip(accepted(),'en');
+  for (const path of ['page/jp.html','page/assets/base.png','page/assets/shared.png','page/assets/history.png']) {
+    assert.equal(remaining.get(path).toString(),entries[path]);
+  }
+  assert.ok(!remaining.has('page/en.html') && !remaining.has('page/assets/only-en.png'));
+  assert.doesNotMatch(remaining.get('page/css/locales.css').toString(),/html:lang\(en\)/);
+  assert.match(remaining.get('page/css/locales.css').toString(),/html:lang\(ja\)/);
+  assert.throws(() => projectStrip(accepted(),'cn'),/只能移出/);
+  writeFileSync(join(root,'page/jp.html'),'<img src="assets/Shared.png">');
+  assert.throws(() => projectStrip(accepted(),'en'),/断链/);
+});
 
 test('E CLI：隔离 .env 认证外语图快照及渲染，父进程 token 优先', (context) => {
   const root = repairFixture(context);
@@ -241,7 +271,7 @@ test('E Chromium：双端九档遍历两 TAB 与弹层，定位遮挡、溢出�
     } finally { await browser.close(); }
   });
 
-test('E Chromium：同版 A→D 合成凭证生成英语页，基础文件不变且漂移拒跑',
+test('E/F Chromium：同版 A→D 合成凭证、独立页验收、锁区迁移和整组签发',
   { skip:process.env.ONEPAGE_E_BROWSER !== '1', timeout:browserCaseMs }, async (context) => {
     const temp = join(realpathSync(fileURLToPath(new URL('../../..', import.meta.url))), '_tmp');
     mkdirSync(temp, { recursive:true });
@@ -249,13 +279,20 @@ test('E Chromium：同版 A→D 合成凭证生成英语页，基础文件不变
     const root = mkdtempSync(join(temp, 'e-fixture-'));
     context.after(() => rmSync(root, { recursive:true, force:true }));
     const word = frame('10:3','标题',600,130,[],{ type:'TEXT', characters:'首页', style:{ fontFamily:'One Page Fixture',fontWeight:400,fontSize:44 } });
-    const section = frame('10:2','sec/1-首页',3840,2160,[word]);
-    const document = { id:'1:2',name:'E fixture',type:'CANVAS',children:[frame('10:1','cn_pc',3840,2160,[section])] };
+    const nav = frame('10:6','btn/下一屏@action=nextScreen',1000,300,[],{ absoluteBoundingBox:{ x:1600,y:160,width:1000,height:300 } });
+    const section = frame('10:2','sec/1-首页',3840,2160,[word,nav]);
+    const follow = { ...word,id:'10:5',absoluteBoundingBox:{ ...word.absoluteBoundingBox,y:2200 } };
+    const second = frame('10:4','sec/2-后页',3840,2160,[follow],{ absoluteBoundingBox:{ x:0,y:2200,width:3840,height:2160 } });
+    const mobileNav = frame('11:4','btn/下一屏@action=nextScreen',600,220,[],{ absoluteBoundingBox:{ x:70,y:160,width:600,height:220 } });
+    const mobileFirst = frame('11:2','sec/1-首页',750,1430,[mobileNav]);
+    const mobileSecond = frame('11:3','sec/2-后页',750,1430,[],{ absoluteBoundingBox:{ x:0,y:1430,width:750,height:1430 } });
+    const document = { id:'1:2',name:'E fixture',type:'CANVAS',children:[frame('10:1','cn_pc',3840,4360,[section,second]),
+      frame('11:1','cn_mobile',750,2860,[mobileFirst,mobileSecond])] };
     const fetchImpl = async (address) => {
       assert.equal(new URL(address).hostname, 'api.figma.com');
       return Response.json({ version:'1', nodes:{ '1:2':{ document } } });
     };
-    const options = { url:'https://www.figma.com/design/ETEST/fixture?node-id=1-2', languages:'cn,en', baseLanguage:'cn', platform:'pc',
+    const options = { url:'https://www.figma.com/design/ETEST/fixture?node-id=1-2', languages:'cn,en', baseLanguage:'cn', platform:'pc+mobile',
       runRoot:join(root,'producer'), tokenValue:'e-offline-synthetic-token', fetchImpl };
     const draft = await runAScope(options);
     assert.ok(draft.ok, JSON.stringify(draft));
@@ -264,7 +301,7 @@ test('E Chromium：同版 A→D 合成凭证生成英语页，基础文件不变
     const base = readFileSync(new URL('./fixtures/fonts/one-page-variable.otf', import.meta.url));
     const english = Buffer.from(readFileSync(new URL('./fixtures/fonts/e-copy-fixture.otf.base64', import.meta.url), 'utf8'), 'base64');
     const font = (file, bytes) => ({ file, format:'otf', weights:[400], source:'fixture', license:'fixture license', digest:'sha256:' + byteDigest(bytes) });
-    writeProjectConfigAtomic(configPath, { fonts:{ faces:{ 'One Page Fixture/400':{ cn:'cn',en:'en' } },
+    writeProjectConfigAtomic(configPath, { actions:{ nextScreen:{ type:'next-section' } }, fonts:{ faces:{ 'One Page Fixture/400':{ cn:'cn',en:'en' } },
       resources:{ cn:font('cn.otf',base), en:font('en.otf',english) } } });
     writeFileSync(join(dirname(configPath),'cn.otf'),base);
     writeFileSync(join(dirname(configPath),'en.otf'),english);
@@ -300,12 +337,29 @@ test('E Chromium：同版 A→D 合成凭证生成英语页，基础文件不变
     writeFileSync(metaPath,metaBytes);
     writeFileSync(stagePath,JSON.stringify(buildStageRecord({ ...stageBody,output:{ ...stageBody.output,version:meta.version,digest:byteDigest(metaBytes) } })));
     const viewport = { width:1280,height:720 };
-    const png = execFileSync('python3',['-B','-c','from PIL import Image; import sys; Image.new("RGB",(1280,720),"white").save(sys.stdout.buffer,"PNG")']);
     const refs = join(root,'refs');
     mkdirSync(refs);
-    writeFileSync(join(refs,'screen.png'),png);
+    const screens = [section,second].map(({ id },number) => {
+      const screen = meta.nodes.find((node) => node.nodeId === id);
+      const button = meta.nodes.find((node) => node.nodeId === nav.id);
+      const local = number === 0 ? [{ domId:button.domId,region:targetRegion(meta,screen,button,viewport).region }] : [];
+      const png = execFileSync('python3',['-B','-c','from PIL import Image, ImageDraw; import json,sys; image=Image.new("RGB",(1280,720),"white"); [ImageDraw.Draw(image).rectangle((x,y,x+w-1,y+h-1),fill="#efefef") for x,y,w,h in json.loads(sys.argv[1])]; image.save(sys.stdout.buffer,"PNG")',JSON.stringify(local.map(({ region }) => region))]);
+      const path = 'screen-' + number + '.png';
+      writeFileSync(join(refs,path),png);
+      return { end:'pc',nodeId:id,viewport,path,sha256:byteDigest(png),local };
+    });
+    const mobileViewport = { width:375,height:715 };
+    for (const { id } of [mobileFirst,mobileSecond]) {
+      const screen = meta.nodes.find((node) => node.nodeId === id);
+      const button = meta.nodes.find((node) => node.nodeId === mobileNav.id);
+      const local = id === mobileFirst.id ? [{ domId:button.domId,region:targetRegion(meta,screen,button,mobileViewport).region }] : [];
+      const mobilePng = execFileSync('python3',['-B','-c','from PIL import Image, ImageDraw; import json,sys; image=Image.new("RGB",(375,715),"white"); [ImageDraw.Draw(image).rectangle((x,y,x+w-1,y+h-1),fill="#efefef") for x,y,w,h in json.loads(sys.argv[1])]; image.save(sys.stdout.buffer,"PNG")',JSON.stringify(local.map(({ region }) => region))]);
+      const path = 'mobile-' + id.split(':')[1] + '.png';
+      writeFileSync(join(refs,path),mobilePng);
+      screens.push({ end:'mobile',nodeId:id,viewport:mobileViewport,path,sha256:byteDigest(mobilePng),local });
+    }
     const index = Buffer.from(JSON.stringify({ schema:'onepage-pixel-reference/v1',baseLanguage:meta.baseLanguage,scopeVersion:meta.scopeVersion,
-      b3Digest:meta.b3.digest,screens:[{ end:'pc',nodeId:section.id,viewport,path:'screen.png',sha256:byteDigest(png),local:[] }] }));
+      b3Digest:meta.b3.digest,screens }));
     const references = join(refs,'index.json');
     writeFileSync(references,index);
     const out = join(root,'c3');
@@ -355,6 +409,155 @@ test('E Chromium：同版 A→D 合成凭证生成英语页，基础文件不变
       assert.equal(css.slice(css.indexOf('/* localeOverrides:start */')),lockCss);
       assert.deepEqual(jsonFile(join(output.pack,'locale-adjustments.json')).en,{ locks:[title.domId],adjustments:[] });
     }
+    if (process.env.ONEPAGE_F_BROWSER === '1') await measureStage('F verified D/E, Chromium and handoff',async () => {
+      const opts = { ...eInputs,eRecord:built.stagePath,eVersion:built.version };
+      const accepted = inspectF(opts);
+      assert.deepEqual(accepted.binding.languages,['cn','en']);
+      const shot = join(built.pack,'browser-screenshots/en-pc.png');
+      const shotBytes = readFileSync(shot);
+      rmSync(shot);
+      assert.throws(() => inspectF(opts),/E 验包失败/);
+      writeFileSync(shot,Buffer.concat([shotBytes,Buffer.from('drift')]));
+      assert.throws(() => inspectF(opts),/E 验包失败/);
+      writeFileSync(shot,shotBytes);
+      const indexPath = join(built.pack,'browser-screenshots.json');
+      const indexBytes = readFileSync(indexPath);
+      writeFileSync(indexPath,JSON.stringify({ ...JSON.parse(indexBytes),rule:'old' }));
+      assert.throws(() => verifyBrowserEvidence(built.pack,['en'],meta),/规则/);
+      writeFileSync(indexPath,indexBytes);
+      const preview = await previewF(opts);
+      const { browser } = await launchChromium();
+      try {
+        const page = await browser.newPage({ viewport:{ width:1450,height:900 },reducedMotion:'reduce' });
+        await page.route('**/*',(route) => new URL(route.request().url()).origin === new URL(preview.url).origin ? route.continue() : route.abort());
+        await page.goto(preview.url);
+        const product = page.frameLocator('#product');
+        const devices = page.locator('#devices');
+        const originalDevice = await devices.inputValue();
+        const phone = await devices.locator('option').filter({ hasText:'iPhone SE' }).getAttribute('value');
+        assert.ok(phone && phone !== originalDevice);
+        const assertControls = async (state) => {
+          for (const id of ['devices','previous','next','return','locate']) assert.equal(await page.locator('#' + id).isDisabled(),state !== 'ready',id);
+          for (const id of ['states','languages']) assert.equal(await page.locator('#' + id).isDisabled(),state === 'loading',id);
+          assert.equal(await page.locator('#locale-guide').evaluate((node) => node.inert),state !== 'ready');
+        };
+        const last = meta.nodes.find((node) => node.role === 'sec' && node.nodeId === second.id);
+        await page.locator('#next').click();
+        await product.locator('#' + last.domId + '.is-current').waitFor();
+        const before = await product.locator('html').evaluate(() => [innerWidth,innerHeight]);
+        const holdReveal = () => page.evaluate((target) => {
+          const schedule = window.requestAnimationFrame;
+          const paused = [];
+          let released = false;
+          window.requestAnimationFrame = (callback) => schedule((stamp) => {
+            const doc = document.querySelector('#product').contentDocument;
+            if (!released && doc.documentElement.lang === 'en' && doc.getElementById(target)?.classList.contains('is-current')) paused.push(callback);
+            else callback(stamp);
+          });
+          window.resumeLocaleTest = () => {
+            released = true;
+            window.requestAnimationFrame = schedule;
+            paused.forEach((callback) => schedule(callback));
+          };
+        },last.domId);
+        await holdReveal();
+        await page.locator('#languages').selectOption('en');
+        await product.locator('html[lang=en] #' + last.domId + '.is-current').waitFor({ state:'attached' });
+        const iframe = page.locator('#product');
+        assert.equal(await iframe.getAttribute('data-locale-state'),'loading');
+        await assertControls('loading');
+        assert.equal(await iframe.evaluate((node) => node.style.visibility),'hidden');
+        await page.evaluate(() => window.resumeLocaleTest());
+        const settled = page.locator('#product:is([data-locale-state=ready],[data-locale-state=error])');
+        await settled.waitFor({ state:'attached' });
+        assert.equal(await settled.getAttribute('data-locale-state'),'ready',await page.locator('#status').textContent());
+        await page.locator('#product[data-locale-state=ready]').waitFor({ state:'visible' });
+        assert.equal(await iframe.evaluate((node) => node.style.visibility),'');
+        await product.locator('html[lang=en] #' + last.domId + '.is-current').waitFor();
+        assert.deepEqual(await product.locator('html').evaluate(() => [innerWidth,innerHeight]),before);
+        assert.equal(await page.locator('#locale-guide details').count(),4);
+        assert.equal(await product.locator('html').evaluate(() => location.search),'');
+        const chinese = '**/product/real/cn.html';
+        await page.route(chinese,(route) => route.fulfill({ status:409,contentType:'text/plain',body:'fixture drift' }));
+        await page.locator('#languages').selectOption('cn');
+        await page.locator('#product[data-locale-state=error]').waitFor({ state:'attached' });
+        assert.equal(await iframe.evaluate((node) => node.style.visibility),'hidden');
+        assert.match(await page.locator('#status').textContent(),/无法加载语言页：cn/);
+        await assertControls('error');
+        await devices.focus();
+        assert.notEqual(await page.evaluate(() => document.activeElement.id),'devices');
+        assert.equal(await devices.inputValue(),originalDevice);
+        await page.unroute(chinese);
+        await holdReveal();
+        await page.locator('#languages').selectOption('en');
+        await product.locator('html[lang=en] #' + last.domId + '.is-current').waitFor({ state:'attached' });
+        assert.equal(await iframe.getAttribute('data-locale-state'),'loading');
+        assert.equal(await iframe.evaluate((node) => node.style.visibility),'hidden');
+        await page.evaluate(() => window.resumeLocaleTest());
+        await settled.waitFor({ state:'attached' });
+        assert.equal(await settled.getAttribute('data-locale-state'),'ready',await page.locator('#status').textContent());
+        await page.locator('#product[data-locale-state=ready]').waitFor({ state:'visible' });
+        await product.locator('html[lang=en] #' + last.domId + '.is-current').waitFor();
+        assert.deepEqual(await product.locator('html').evaluate(() => [innerWidth,innerHeight]),before);
+        await assertControls('ready');
+        await devices.selectOption(phone);
+        const phoneLast = meta.nodes.find((node) => node.role === 'sec' && node.nodeId === mobileSecond.id);
+        await product.locator('html[lang=en] #' + phoneLast.domId + '.is-current').waitFor();
+        assert.deepEqual(await product.locator('html').evaluate(() => [innerWidth,innerHeight]),[375,667]);
+        await devices.selectOption(originalDevice);
+        await product.locator('html[lang=en] #' + last.domId + '.is-current').waitFor();
+        await product.locator('body').press('PageUp');
+        const first = meta.nodes.find((node) => node.role === 'sec' && node.nodeId === section.id);
+        await product.locator('html[lang=en] #' + first.domId + '.is-current').waitFor();
+      } finally { await browser.close(); await preview.close(); }
+      const nextTitle = meta.nodes.find((node) => node.nodeId === follow.id);
+      const { end,module,nodeId,domId } = nextTitle;
+      const tweak = { end,module,nodeId,domId,lang:'en',declarations:{ 'letter-spacing':'2px' } };
+      const edit = { scope:'locale',fingerprint:accepted.fingerprint,rows:[tweak] };
+      assert.throws(() => routeEdit(accepted,{ ...edit,rows:[{ ...tweak,nodeId:'wrong' }] }),/对象失效/);
+      assert.equal(routeEdit(accepted,{ scope:'shared',file:'main.js',note:'合成意见',fingerprint:accepted.fingerprint }).returnTo,'C4');
+      const routed = routeEdit(accepted,edit);
+      assert.equal(routed.returnTo,'E');
+      const localeLocks = join(root,'locale-locks.json');
+      const lockBytes = JSON.stringify(routed.lock);
+      writeFileSync(localeLocks,lockBytes);
+      const lockOptions = { ...eInputs,localeLocks,localeLocksSha256:byteDigest(lockBytes),previousE:built.stagePath,previousEVersion:built.version };
+      assert.match((await runEBuild({ ...lockOptions,previousEVersion:'0'.repeat(64) })).reason,/E 验包失败/);
+      const oldPackAlias = join(root,'old-e-alias');
+      symlinkSync(built.pack,oldPackAlias,'junction');
+      const oldFiles = fileHashes(built.pack);
+      const oldEntries = readdirSync(built.pack,{ recursive:true }).sort();
+      for (const runDir of [built.pack, join(built.pack,'page'), join(built.pack,'absent','nested'), oldPackAlias, join(oldPackAlias,'absent','nested')]) {
+        const rejected = await runEBuild({ ...lockOptions,runDir });
+        assert.equal(rejected.result,'stopped');
+        assert.match(rejected.reason,/不能等于或位于旧 E 包内/);
+        assert.deepEqual(readdirSync(built.pack,{ recursive:true }).sort(),oldEntries);
+        assert.deepEqual(fileHashes(built.pack),oldFiles);
+      }
+      const updated = await measureStage('F re-enter E with locked CSS',() => runEBuild(lockOptions));
+      assert.equal(updated.result,'pass',JSON.stringify(updated));
+      assert.equal(dirname(updated.pack),dirname(built.pack));
+      assert.notEqual(updated.pack,built.pack);
+      assert.deepEqual(readdirSync(built.pack,{ recursive:true }).sort(),oldEntries);
+      assert.deepEqual(fileHashes(built.pack),oldFiles);
+      assert.ok(readFileSync(join(updated.pack,cssPath),'utf8').includes('#' + domId + '{letter-spacing:2px}'));
+      assert.ok(!readFileSync(join(built.pack,cssPath),'utf8').includes('#' + domId + '{letter-spacing:2px}'));
+      assert.equal(readFileSync(join(c2.pack,cssPath),'utf8'),lockCss);
+      const fConfirmation = join(root,'f-confirmation.json');
+      const fBytes = JSON.stringify({ schema:'onepage-f-dialogue-confirmation/v1',fingerprint:accepted.fingerprint,languages:['cn','en'],designer:'合成夹具',basis:'仅用于测试' });
+      writeFileSync(fConfirmation,fBytes);
+      const approval = approveF({ ...opts,confirmation:fConfirmation,confirmationSha256:byteDigest(fBytes),output:join(root,'f-approval') });
+      const fCheck = { ...opts,expectedStage:'F',expectedOutputKind:'f-design-approved',expectedOutputVersion:approval.version };
+      assert.ok(checkEntry(approval.record,fCheck).ok);
+      assert.equal(checkEntry(approval.record,{ ...fCheck,eRecord:updated.stagePath,eVersion:updated.version }).ok,false);
+      const decision = join(root,'strip.json');
+      const decisionBytes = JSON.stringify({ schema:'onepage-f-strip-decision/v1',lang:'en',fingerprint:accepted.fingerprint,basis:'合成移出决定' });
+      writeFileSync(decision,decisionBytes);
+      const stripped = stripF({ ...opts,lang:'en',decision,decisionSha256:byteDigest(decisionBytes),output:join(root,'stripped') });
+      assert.equal(inspectF({ ...opts,stripRecord:stripped.record,stripVersion:stripped.version }).status,'skipped');
+      assert.equal(existsSync(join(dirname(stripped.record),'page/en.html')),false);
+      assert.deepEqual(readFileSync(join(dirname(stripped.record),'page/cn.html')),readFileSync(join(built.pack,'page/cn.html')));
+    });
     assert.equal((await runEBuild({ ...eInputs, assetsSha256:'0'.repeat(64) })).result, 'stopped');
     const changed = join(c2.pack,'page/cn.html');
     writeFileSync(changed,'\n',{ flag:'a' });

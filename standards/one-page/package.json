@@ -21,7 +21,11 @@
     "d:accept": "node bin/d-accept.mjs accept",
     "d:preview": "node bin/d-accept.mjs preview",
     "d:approve": "node bin/d-accept.mjs approve",
-    "e:build": "node bin/e-build.mjs"
+    "e:build": "node bin/e-build.mjs",
+    "f:accept": "node bin/f-accept.mjs accept",
+    "f:preview": "node bin/f-accept.mjs preview",
+    "f:approve": "node bin/f-accept.mjs approve",
+    "f:strip-lang": "node bin/f-accept.mjs strip-lang"
   },
   "engines": {
     "node": ">=20"
