@@ -35,7 +35,8 @@ export function createQaComments({ fields, config, focus }) {
     event.preventDefault();
     const text = fields.comment.value.trim();
     if (!text) return;
-    rows.push({ text, location });
+    const lang = config.languages ? fields.product.src.split('/').at(-1).split('.')[0] : undefined;
+    rows.push(lang ? { text, location, lang } : { text, location });
     const item = document.createElement('li');
     item.textContent = location ? location.target.domId + '：' + text : '未定位：' + text;
     fields.notes.append(item);

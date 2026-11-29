@@ -173,7 +173,7 @@ test('C3：真实 C2 成品经 Chromium 与独立合成参考生成三图；缺�
     const refs = join(root, 'refs');
     mkdirSync(out);
     mkdirSync(refs);
-    const reference = execFileSync('python3', ['-c', 'from PIL import Image; import sys; Image.new("RGB", (1280,720), "white").save(sys.stdout.buffer, "PNG")']);
+    const reference = execFileSync(pillowPython(), ['-c', 'from PIL import Image; import sys; Image.new("RGB", (1280,720), "white").save(sys.stdout.buffer, "PNG")']);
     writeFileSync(join(refs, 'reference.png'), reference);
     const index = Buffer.from(JSON.stringify({ schema: 'onepage-pixel-reference/v1', baseLanguage: meta.baseLanguage,
       scopeVersion: meta.scopeVersion, b3Digest: meta.b3.digest,
@@ -693,7 +693,7 @@ test('C3 Chromium：单页分页逐动作验隐藏并签发，错误显示阻断
     const refDir = join(root,'refs');
     mkdirSync(out);
     mkdirSync(refDir);
-    const reference = execFileSync('python3',['-B','-c','from PIL import Image; import sys; Image.new("RGB",(1280,720),"white").save(sys.stdout.buffer,"PNG")']);
+    const reference = execFileSync(pillowPython(),['-B','-c','from PIL import Image; import sys; Image.new("RGB",(1280,720),"white").save(sys.stdout.buffer,"PNG")']);
     writeFileSync(join(refDir,'default.png'),reference);
     const index = Buffer.from(JSON.stringify({ schema:'onepage-pixel-reference/v1', baseLanguage:meta.baseLanguage, scopeVersion:meta.scopeVersion,
       b3Digest:meta.b3.digest, screens:[{ end:'pc',nodeId:'10:2',viewport:{width:1280,height:720},path:'default.png',sha256:byteDigest(reference) }] }));
@@ -866,7 +866,7 @@ test('C3 Chromium：独立双端参考正式签发、移走来源后验包，并
     writeFileSync(contractPath, JSON.stringify(HANDOFF_CONSUMER));
     const args = ['--pack', product.pack, '--expect-version', product.version, '--scope-version', product.scopeVersion,
       '--out', out, '--handoff-pack', options.pack, '--consumer-contract', contractPath, '--references', references.path];
-    const cli = new URL('../bin/c-check.mjs', import.meta.url).pathname;
+    const cli = fileURLToPath(new URL('../bin/c-check.mjs', import.meta.url));
     const run = (stage, digest) => measureStage('C3 c-check CLI: ' + stage, async () => {
       try {
         const { stdout } = await promisify(execFile)(process.execPath, [cli, ...args, '--references-sha256', digest],
@@ -910,7 +910,7 @@ test('C3 Chromium：独立双端参考正式签发、移走来源后验包，并
     assert.equal(missing.exit, 1);
     assert.ok(missing.result.rounds[0].findings.some((row) => row.check === 'D04' && row.status === 'not_run'));
     archive(missing.result.rounds[0].root, 'composite-missing-reference');
-    const wrongPng = execFileSync('python3', ['-B','-c','from PIL import Image; import sys; Image.new("RGB",(1280,720),"black").save(sys.stdout.buffer,"PNG")']);
+    const wrongPng = execFileSync(pillowPython(), ['-B','-c','from PIL import Image; import sys; Image.new("RGB",(1280,720),"black").save(sys.stdout.buffer,"PNG")']);
     writeFileSync(join(references.directory, first.path), wrongPng);
     references.index.screens.unshift({ ...first, sha256: byteDigest(wrongPng) });
     const wrong = await run('wrong reference',writeIndex());
@@ -1287,6 +1287,21 @@ test('浏览器实跑：生成的反序 TAB，以及独立运行时夹具的切�
           const value = request.headers.referer?.includes('bad=1') ? 'bad' : 'ok';
           const social = prefix==='published-layout' ? '\nOnePageConfig.social["fixture-social"]={url:' + JSON.stringify(origin+'/social') + '};' : '';
           response.end(content + '\nOnePageConfig.dataUrl=' + JSON.stringify(origin+'/component/'+value) + ';' + social);
+        } else if (prefix === 'published-layout' && file === 'js/main.js') {
+          const recordEntrances = () => {
+            window.fixtureEntranceMotions = [];
+            const animate = Element.prototype.animate;
+            Element.prototype.animate = function (...args) {
+              const motion = Reflect.apply(animate,this,args);
+              queueMicrotask(() => {
+                if (motion.id.startsWith('c2-intro-')) {
+                  window.fixtureEntranceMotions.push({ id:motion.id,delay:motion.effect.getTiming().delay });
+                }
+              });
+              return motion;
+            };
+          };
+          response.end('(' + recordEntrances.toString() + ')();\n' + content.toString());
         } else response.end(content);
         return;
       }
@@ -1388,9 +1403,9 @@ async function browserAssertions(origin) {
   assert(await page.evaluate(() => !document.body.textContent.includes('[object Object]')), '坏形状不得投递到组件');
   await viewport(2560,720);
   await page.goto(origin + '/published-layout/cn.html');
-  await page.waitForFunction(() => document.getAnimations().some((motion)=>motion.id==='c2-intro-flash'));
+  await page.waitForFunction(() => window.fixtureEntranceMotions?.some((motion)=>motion.id==='c2-intro-flash'));
   assert(await page.evaluate(() => {
-    const timing = Object.fromEntries(document.getAnimations().filter((motion)=>motion.id.startsWith('c2-intro-')).map((motion)=>[motion.id.slice(9),motion.effect.getTiming().delay]));
+    const timing = Object.fromEntries(window.fixtureEntranceMotions.map((motion)=>[motion.id.slice(9),motion.delay]));
     return timing.background===0 && timing.navigation===320 && timing.crystal===440 && timing.social===480 && timing.slogan===600 && timing.flash===700;
   }), '首屏对象的相位与同一时间线不符');
   assert(await page.evaluate(() => {
@@ -1420,11 +1435,14 @@ async function browserAssertions(origin) {
     return delays.join(',')==='0,60,0' && !document.getAnimations().some((motion)=>motion.id.startsWith('c2-intro-'));
   }), '明确分批顺序、同批延迟或切屏旧动效清理不正确');
   await page.evaluate(() => new Promise((resolve) => setTimeout(resolve,450)));
-  await page.evaluate(() => document.querySelectorAll('[data-intro-nav]')[0].querySelector('button').click());
-  await page.waitForFunction(() => document.getAnimations().some((motion)=>motion.id==='c2-intro-flash'));
+  await page.evaluate(() => {
+    window.fixtureEntranceMotions.length = 0;
+    document.querySelectorAll('[data-intro-nav]')[0].querySelector('button').click();
+  });
+  await page.waitForFunction(() => window.fixtureEntranceMotions.some((motion)=>motion.id==='c2-intro-flash'));
   assert(await page.evaluate(() => {
-    const all = document.getAnimations();
-    const delay = (name)=>all.find((motion)=>motion.id==='c2-intro-'+name)?.effect.getTiming().delay;
+    const all = window.fixtureEntranceMotions;
+    const delay = (name)=>all.find((motion)=>motion.id==='c2-intro-'+name)?.delay;
     return delay('slogan')===80 && delay('flash')===180 && delay('navigation')===undefined;
   }), '回首页只重播背景和主标语，且使用回程延迟');
   await viewport(1025);

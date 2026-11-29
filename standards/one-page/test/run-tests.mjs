@@ -138,7 +138,7 @@ const handlers = ['SIGINT','SIGTERM'].map((signal) => [signal,() => {
 for (const [signal,handler] of handlers) process.on(signal,handler);
 const light = await run('light',files.filter((name) => lightFiles.has(name)));
 const browserFiles = files.filter((name) => !lightFiles.has(name));
-const browser = light || await run('browser',browserFiles,Math.min(2,browserFiles.length));
+const browser = light || await run('browser',browserFiles,1);
 for (const [signal,handler] of handlers) process.off(signal,handler);
 process.exitCode = light || browser;
 if (interrupted) process.kill(process.pid,interrupted);

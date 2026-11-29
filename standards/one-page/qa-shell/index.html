@@ -7,6 +7,7 @@
   <strong>One Page · 设计验收</strong>
   <label>视口 <select id="devices"></select></label>
   <label>数据 <select id="states"></select></label>
+  <label id="language-field" hidden>语言 <select id="languages"></select></label>
   <button id="previous" type="button">上一屏</button><button id="next" type="button">下一屏</button>
   <button id="return" type="button">回到产品</button>
 </header>
@@ -15,6 +16,7 @@
 <main id="review" hidden>
   <div id="stage"><div id="canvas"><iframe title="待验收产品" id="product" sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox" allow="clipboard-write"></iframe><button id="picker" type="button" aria-label="选取页面意见位置" hidden></button></div></div>
   <aside aria-label="验收意见">
+    <section id="locale-guide" aria-label="多语导览" hidden></section>
     <form id="comments">
       <label for="comment">验收意见</label><textarea id="comment" required maxlength="4000"></textarea>
       <output id="location">未定位</output>

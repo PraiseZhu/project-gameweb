@@ -13,6 +13,7 @@ export const E_KIND = 'e-multilang';
 export const E_SCHEMA = 'onepage-e-multilang/v1';
 export const E_MANIFEST = 'e-manifest.json';
 export const E_STAGE = 'stage-record.json';
+export const E_BROWSER_RULE = 'onepage-e-browser/v1';
 export const equal = (left, right) => canonicalJson(left) === canonicalJson(right);
 export const need = (condition, message) => { if (!condition) throw new Error(message); };
 export const readJson = (root, path) => JSON.parse(readRegular(root, path));
@@ -122,7 +123,7 @@ export function languageFilterCases({ fields, samples, config, meta, lang }) {
   return cases;
 }
 
-export async function measureLocale(browser, root, locale, meta) {
+export async function measureLocale(browser, root, locale, meta, capture) {
   const server = createSafeStaticServer(root);
   const origin = await server.listen();
   const results = [];
@@ -196,6 +197,9 @@ export async function measureLocale(browser, root, locale, meta) {
             }
           };
           await checkState(id);
+          if (capture && index === 0 && width === viewports[end][0][0] && height === viewports[end][0][1]) {
+            await capture({ end, width, height, state:id }, await page.screenshot({ timeout:5000 }));
+          }
           const tabs = await screen.locator('[data-tab-group]').evaluateAll((nodes) => nodes.filter((node) => !node.closest('[hidden],[inert]')).map((node) => node.id));
           for (const tab of tabs) {
             const control = page.locator('#' + tab);

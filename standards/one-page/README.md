@@ -160,3 +160,14 @@ C1 先验证外传的 B3 版本、范围和消费契约，再按同一 Figma 版
 E 只读上述凭证；无外语返回 `skipped`，不创建页面。生成成功时在独立 `e.rN/page` 写基础页和每个目标语言的独立 HTML，并保留共用样式和脚本。阶段记录及 `locale-guide.json`、`locale-adjustments.json` 和浏览器证据在成品目录外。使用 E 阶段记录、期望成果版本及范围版本可独立回验清单与文件摘要。仅在外语图存在明确导出计划时复用 C1 的只读版本化导出；未匹配则不按名称或顺序猜。
 
 本地 Chromium 定向验证使用 `ONEPAGE_E_BROWSER=1`。检查失败不发布 E 目录；缺译标记、字体、排版锁和数据过滤失败应依据输出的对象定位核对，不可手工改通过记录。
+
+## F 多语言设计验收
+
+四个 F 命令沿用上述 D、C、B3、C1 参数（不传运行目录），另传 `--e-record` 与 `--e-version`。F 会复核 E 当前规则的实测报告及截图；旧 E 包没有截图须正常重跑。单语返回 `skipped`。
+
+- `f:accept` 输出语言组验收指纹和四类导览。`f:preview` 返回本机 HTTP 地址；独立语言页在同源 iframe 中保屏切换。模拟资料只经过本机代理。它不是用于加载不受信脚本的安全沙箱。
+- `f:accept --edit <JSON> --edit-sha256 <SHA-256>` 接受绑定当前指纹的 `scope: locale`（`rows` 各有 `lang/end/module/nodeId/domId/declarations`）或 `scope: shared`（`file/note`）。共用意见先回 C4 复验，再同步 E；单语样式意见保存返回的 `lock` 对象，以 `e:build --locale-locks <JSON> --locale-locks-sha256 <SHA-256> --previous-e <旧E记录> --previous-e-version <旧E版本>` 重跑，只有已核验声明进入锁区。
+- 经用户决定，`f:strip-lang --lang <外语> --decision <JSON> --decision-sha256 <SHA-256> --output <外置新目录>` 写派生包，不改原包。决定对象包含 `schema: onepage-f-strip-decision/v1`、`fingerprint`、`lang`、`basis`。后续以返回的 `--strip-record`、`--strip-version` 验证投影。
+- 整组对话确认后，`f:approve --confirmation <JSON> --confirmation-sha256 <SHA-256> --output <外置新目录>` 签发 `f-design-approved`。确认对象包含 `schema: onepage-f-dialogue-confirmation/v1`、`designer`、`basis`、`fingerprint`、`languages`。页面没有签发按钮；CLI 不核验设计师身份，也不能替代确认。用同版上游、E 及剥离参数配合 `checkEntry` 验签；任一文件漂移会失效。
+
+F 的真实浏览器正例与 E 共用真实上游夹具，开启 `ONEPAGE_E_BROWSER=1 ONEPAGE_F_BROWSER=1`；云端不启用浏览器开关。
