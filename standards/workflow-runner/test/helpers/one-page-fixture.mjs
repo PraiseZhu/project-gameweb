@@ -76,16 +76,16 @@ function writePagePack(dir, extra = {}) {
 // Acceptance fingerprint replicates the real d-proof.mjs binding:
 // sha256Hex({pageVersion,checkVersion,scopeVersion,checkDigest,stageVersion,
 //   stage:'C3'|'C4',language,files})
-export function dFingerprint({ c2, check, scope, stage = 'C3' }) {
+export function dFingerprint({ c2, check, scope, stage = 'C3', pageVersion, files }) {
   return sha256Hex({
-    pageVersion: c2.output.version,
+    pageVersion: pageVersion ?? c2.output.version,
     checkVersion: check.output.version,
     scopeVersion: scope.scopeVersion,
     checkDigest: check.output.digest,
     stageVersion: check.version,
     stage,
     language: scope.baseLanguage,
-    files: pageFileMap(),
+    files: files ?? pageFileMap(),
   });
 }
 export { pageFileMap, writePagePack, sha256Hex, byteDigest, PAGE_FILES };
@@ -196,18 +196,24 @@ export function buildRunDir({ stopAt = 'empty', multilang = false } = {}) {
   const c4 = stageRecord({ stage: 'C', kind: 'c-single-page', path: 'check-report.json' });
   writeJson(join(runDir, 'c4.r1', 'check', 'check-report.json'), { version: c4.output.version });
   writeJson(join(runDir, 'c4.r1', 'check', 'stage-record.json'), c4);
-  writeJson(join(runDir, 'c4.r1', 'build', 'c2-build-meta.json'), { schema: 'onepage-c-page/v1', baseLanguage: scope.baseLanguage, scopeVersion: scope.scopeVersion, version: c2.output.version, files: c2Files, c4: { deltaDigest: digest() } });
-  writePagePack(join(runDir, 'c4.r1', 'build'));
+  // A real C4 patch recomputes page.version and the files map; use a DISTINCT
+  // patched version/files so tests can prove the patched binding is used.
+  const patchedFiles = pageFileMap({ 'page/cn.html': '<html>cn patched</html>' });
+  const patchedPageVersion = sha256Hex({ patched: true, seed: digest() });
+  writeJson(join(runDir, 'c4.r1', 'build', 'c2-build-meta.json'), { schema: 'onepage-c-page/v1', baseLanguage: scope.baseLanguage, scopeVersion: scope.scopeVersion, version: patchedPageVersion, files: patchedFiles, c4: { deltaDigest: digest() } });
+  writePagePack(join(runDir, 'c4.r1', 'build'), { 'page/cn.html': '<html>cn patched</html>' });
   ctx.c4 = c4;
   ctx.check = c4;
   ctx.checkStage = 'C4';
+  ctx.patchedPageVersion = patchedPageVersion;
+  ctx.patchedFiles = patchedFiles;
   if (stopAt === 'C4') return ctx;
 
   // D approval: <runDir>.confirm-d/design-approved.json + stage-record.json
   const dDir = runDir + '.confirm-d';
   mkdirSync(dDir, { recursive: true });
   const d = stageRecord({ stage: 'D', kind: 'd-design-approved', path: 'design-approved.json' });
-  const dFp = dFingerprint({ c2, check: ctx.check, scope, stage: ctx.checkStage });
+  const dFp = dFingerprint({ c2, check: ctx.check, scope, stage: ctx.checkStage, pageVersion: ctx.patchedPageVersion, files: ctx.patchedFiles });
   const dBody = { schema: 'onepage-d-design-approved/v1', binding: {}, fingerprint: dFp, confirmation: {}, confirmationSha256: digest() };
   writeJson(join(dDir, 'design-approved.json'), { ...dBody, version: sha256Hex(dBody) });
   writeJson(join(dDir, 'confirmation.json'), { schema: 'onepage-d-dialogue-confirmation/v1', designer: 'user', basis: 'ok', fingerprint: dFp });

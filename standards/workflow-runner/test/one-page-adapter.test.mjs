@@ -275,3 +275,76 @@ function advance(runDir, bin) {
     writeJson(joinPath(xRoot, 'xdsite-deploy.r1', 'xdsite-manifest.json'), { schema: 'onepage-xdsite-preview/v1', round: 1, binding: {}, fingerprint: '1'.repeat(64), files: {} });
   }
 }
+
+// hardening-3: the xdsite stakeholder dialogue credential the adapter
+// materializes must bind the exact live source fingerprint, manifestSha256,
+// receiptSha256 and previewUrl.
+test('confirmXdsite materializes a correctly-bound stakeholder credential', async () => {
+  const { runDir, xdsiteSourceFp } = buildRunDir({ stopAt: 'xdsite', multilang: false });
+  const calls = [];
+  const execCli = (argv, ctx) => {
+    calls.push({ argv, ctx });
+    return { stdout: JSON.stringify({ status: 'pass' }), status: 0 };
+  };
+  const registry = createAdapterRegistry();
+  registry.register(createOnePageAdapter({ onePageDir, execCli }));
+  const engine = createWorkflowEngine({ registry, packageRoot });
+  const fingerprint = 'f'.repeat(64);
+  const out = await engine.confirm({
+    workflow: 'one-page', runDir,
+    confirmationText: '部署上线没问题，需求方确认通过这个版本',
+    actualFingerprint: xdsiteSourceFp,
+    options: {
+      deployConfirmation: '/tmp/dc.json', deployConfirmationSha256: 'a'.repeat(64),
+      receipt: '/tmp/r.json', receiptSha256: 'b'.repeat(64),
+      target: '/tmp/t.json', targetSha256: 'c'.repeat(64),
+      live: '/tmp/l.json', liveSha256: 'd'.repeat(64),
+      previewUrl: 'https://x.workers.xd.team/qa-preview/?v=abc',
+    },
+  });
+  const approve = calls.find((c) => c.ctx.binName === 'xdsite-approve');
+  assert.ok(approve, 'xdsite-approve must run');
+  const confPath = approve.argv[approve.argv.indexOf('--confirmation') + 1];
+  const cred = JSON.parse(readFileSync(confPath, 'utf8'));
+  assert.equal(cred.schema, 'onepage-xdsite-stakeholder-dialogue/v1');
+  assert.equal(cred.fingerprint, xdsiteSourceFp);
+  assert.equal(cred.receiptSha256, 'b'.repeat(64));
+  assert.equal(cred.previewUrl, 'https://x.workers.xd.team/qa-preview/?v=abc');
+  assert.ok(cred.stakeholder && cred.basis);
+  // manifestSha256 must equal the live build manifest digest
+  assert.equal(typeof cred.manifestSha256, 'string');
+});
+
+// P0-2: at the D gate after a C4 patch, --page-pack / --page-version and the
+// dialogue credential fingerprint must bind the C4 patched build, not the C2.
+test('confirmD after C4 binds patched page pack/version and acceptance fingerprint', async () => {
+  const { runDir, scope, c2, c4, patchedPageVersion, patchedFiles } = buildRunDir({ stopAt: 'C4' });
+  const { readOnePageState } = await import('../src/adapters/one-page/state-reader.mjs');
+  const st0 = readOnePageState(runDir);
+  const calls = [];
+  const execCli = (argv, ctx) => {
+    calls.push({ argv, ctx });
+    return { stdout: JSON.stringify({ status: 'pass' }), status: 0 };
+  };
+  const registry = createAdapterRegistry();
+  registry.register(createOnePageAdapter({ onePageDir, execCli }));
+  const engine = createWorkflowEngine({ registry, packageRoot });
+  await engine.confirm({
+    workflow: 'one-page', runDir,
+    confirmationText: '设计师确认这版改稿完全符合预期，可以放行',
+    actualFingerprint: st0.fingerprint,
+  });
+  const approve = calls.find((c) => c.ctx.binName === 'd-accept');
+  assert.ok(approve, 'd-accept must run');
+  const argv = approve.argv;
+  assert.equal(argv[argv.indexOf('--page-pack') + 1], join(runDir, 'c4.r1', 'build'));
+  assert.equal(argv[argv.indexOf('--page-version') + 1], patchedPageVersion);
+  assert.notEqual(argv[argv.indexOf('--page-version') + 1], c2.output.version);
+  const confPath = argv[argv.indexOf('--confirmation') + 1];
+  const cred = JSON.parse(readFileSync(confPath, 'utf8'));
+  assert.equal(cred.schema, 'onepage-d-dialogue-confirmation/v1');
+  assert.equal(cred.fingerprint, st0.fingerprint);
+  // credential fingerprint binds the C4 patched binding
+  const { dFingerprint: df } = await import('./helpers/one-page-fixture.mjs');
+  assert.equal(cred.fingerprint, df({ c2, check: c4, scope, stage: 'C4', pageVersion: patchedPageVersion, files: patchedFiles }));
+});

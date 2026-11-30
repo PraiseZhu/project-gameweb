@@ -14,9 +14,16 @@ function isPlainObject(value) {
 // credential materialization (adapter-owned temp area inside the runDir)
 // ---------------------------------------------------------------------------
 
-function materializeCredential(runDirReal, name, payload) {
-  const dir = join(runDirReal, '.wf-confirm');
+// Adapter-private scratch lives in the sibling <runDir>.wf-runner/, never
+// inside the one-page runDir, so the runDir stays 100% read-only for us.
+function runnerScratchDir(runDirReal) {
+  const dir = `${runDirReal}.wf-runner`;
   mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function materializeCredential(runDirReal, name, payload) {
+  const dir = runnerScratchDir(runDirReal);
   const bytes = Buffer.from(JSON.stringify(payload, null, 2) + '\n', 'utf8');
   const sha256 = createHash('sha256').update(bytes).digest('hex');
   const path = join(dir, `${name}.json`);
@@ -25,10 +32,8 @@ function materializeCredential(runDirReal, name, payload) {
 }
 
 const G_OUTCOME_FILE = 'g-outcome.json';
-function gOutcomePath(runDirReal) { return join(runDirReal, '.wf-confirm', G_OUTCOME_FILE); }
+function gOutcomePath(runDirReal) { return join(runnerScratchDir(runDirReal), G_OUTCOME_FILE); }
 function writeGOutcome(runDirReal, parsed) {
-  const dir = join(runDirReal, '.wf-confirm');
-  mkdirSync(dir, { recursive: true });
   writeFileSync(gOutcomePath(runDirReal), JSON.stringify({
     status: parsed.status ?? parsed.result,
     fingerprint: parsed.fingerprint ?? null,
@@ -90,14 +95,16 @@ export function createOnePageAdapter({ onePageDir, execCli } = {}) {
     const e = state.entries;
     const check = e.c4 ?? e.c3;
     if (!check) throw new Error('缺少 C 检查环节记录 (c3/c4)');
-    // P1-2: when a C4 patch round exists, its build/ holds the patched page
-    // pack; the live product to deploy is c4.rN/build, not the original c2.
-    const pagePack = e.c4?.pagePack ?? e.c2.dir.dir;
+    // P0-2: when a C4 patch round exists, its build/ holds the patched page
+    // pack AND a recomputed page.version; bind the patched values, never the
+    // stale C2 ones.
+    const pagePack = e.c4?.build?.pagePack ?? e.c4?.pagePack ?? e.c2.dir.dir;
+    const pageVersion = e.c4?.build?.pageVersion ?? e.c2.record.output.version;
     const args = [
       '--check', check.path,
       '--check-version', check.record.output.version,
       '--page-pack', pagePack,
-      '--page-version', e.c2.record.output.version,
+      '--page-version', pageVersion,
       '--scope-version', state.scope.scopeVersion,
       '--handoff-pack', e.b3.dir.dir,
       '--handoff-version', e.b3.record.output.version,
@@ -514,12 +521,13 @@ export function createOnePageAdapter({ onePageDir, execCli } = {}) {
       fingerprint,
     });
     const check = e.c4 ?? e.c3;
-    const pagePack = e.c4?.pagePack ?? e.c2.dir.dir;
+    const pagePack = e.c4?.build?.pagePack ?? e.c4?.pagePack ?? e.c2.dir.dir;
+    const pageVersion = e.c4?.build?.pageVersion ?? e.c2.record.output.version;
     const args = [
       '--check', check.path,
       '--check-version', check.record.output.version,
       '--page-pack', pagePack,
-      '--page-version', e.c2.record.output.version,
+      '--page-version', pageVersion,
       '--scope-version', state.scope.scopeVersion,
       '--confirmation', confirmation.path,
       '--confirmation-sha256', confirmation.sha256,

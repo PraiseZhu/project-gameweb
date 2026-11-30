@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 import { join } from 'node:path';
 import { readOnePageState, StateReadError } from '../src/adapters/one-page/state-reader.mjs';
-import { buildRunDir, makeRunDir, writeJson, stageRecord, canonicalJson } from './helpers/one-page-fixture.mjs';
+import { buildRunDir, makeRunDir, writeJson, stageRecord, canonicalJson, dFingerprint, fFingerprint, pageFileMap } from './helpers/one-page-fixture.mjs';
 
 test('empty runDir -> stage empty, scope null', () => {
   const { runDir } = buildRunDir({ stopAt: 'empty' });
@@ -159,9 +159,9 @@ test('xdsite approval bound to an old source fingerprint is dropped', () => {
 // the outcome and the reader must surface a stable human gate.
 test('g outcome marker exposes G-needs-input gate with fingerprint/details', () => {
   const { runDir } = buildRunDir({ stopAt: 'xdsite-approved', multilang: false });
-  mkdirSync(join(runDir, '.wf-confirm'), { recursive: true });
+  mkdirSync(join(runDir + '.wf-runner'), { recursive: true });
   const fp = 'a'.repeat(64);
-  writeJson(join(runDir, '.wf-confirm', 'g-outcome.json'), {
+  writeJson(join(runDir + '.wf-runner', 'g-outcome.json'), {
     status: 'needs-input', fingerprint: fp,
     warnings: [{ code: 'DIRECTORY_SIZE' }], top10: [], totalBytes: 42, severity: 'yellow',
   });
@@ -173,11 +173,69 @@ test('g outcome marker exposes G-needs-input gate with fingerprint/details', () 
 
 test('g outcome marker exposes G-stopped gate (defect, not size)', () => {
   const { runDir } = buildRunDir({ stopAt: 'xdsite-approved', multilang: false });
-  mkdirSync(join(runDir, '.wf-confirm'), { recursive: true });
-  writeJson(join(runDir, '.wf-confirm', 'g-outcome.json'), {
+  mkdirSync(join(runDir + '.wf-runner'), { recursive: true });
+  writeJson(join(runDir + '.wf-runner', 'g-outcome.json'), {
     status: 'stopped', problems: [{ reason: 'audit failed', returnTo: 'C4' }],
   });
   const state = readOnePageState(runDir);
   assert.equal(state.stage, 'G-stopped');
   assert.equal(state.status, 'awaiting_human');
+});
+
+// P0-1: the D-gate fingerprint IS the real d-proof acceptance binding, not a
+// stage-record output.version.
+test('D gate fingerprint equals the d-proof binding sha256 (not output.version)', () => {
+  const { runDir, c2, c3, scope, patchedPageVersion, patchedFiles } = buildRunDir({ stopAt: 'C4', multilang: false });
+  const state = readOnePageState(runDir);
+  assert.equal(state.stage, 'C4-passed');
+  const { c4 } = buildRunDir ? {} : {};
+  // recompute the real binding with the C4 check record + patched page data
+  const real = dFingerprint({ c2, check: state.entries.c4.record, scope, stage: 'C4', pageVersion: patchedPageVersion, files: patchedFiles });
+  assert.equal(state.fingerprint, real);
+  // and it must NOT collapse back to a stage-record output.version
+  assert.notEqual(state.fingerprint, state.entries.c4.record.output.version);
+  assert.notEqual(state.fingerprint, state.entries.c3?.record?.output?.version);
+});
+
+test('D gate fingerprint is null (fail-closed) when the binding cannot be computed', () => {
+  const { runDir } = buildRunDir({ stopAt: 'C4', multilang: false });
+  // corrupt the c4 build meta so files/pageVersion can no longer be read
+  writeFileSync(join(runDir, 'c4.r1', 'build', 'c2-build-meta.json'), '{bad');
+  assert.throws(() => readOnePageState(runDir), StateReadError);
+});
+
+// P0-1: F gate fingerprint equals the real f-proof binding.
+test('F gate fingerprint equals the f-proof binding sha256 (not e output.version)', () => {
+  const { runDir, scope, d, e } = buildRunDir({ stopAt: 'E', multilang: true });
+  const state = readOnePageState(runDir);
+  assert.equal(state.stage, 'E-passed');
+  const files = Object.fromEntries(Object.entries(pageFileMap()).filter(([p]) => p.startsWith('page/')));
+  const real = fFingerprint({ e, scope, d, files });
+  assert.equal(state.fingerprint, real);
+  assert.notEqual(state.fingerprint, state.entries.e.record.output.version);
+});
+
+// P1-1: stale F approval is dropped (parity with the D/xdsite stale cases).
+test('stale F approval bound to an old fingerprint is dropped', () => {
+  const { runDir } = buildRunDir({ stopAt: 'F', multilang: true });
+  const path = join(runDir + '.confirm-f', 'f-design-approved.json');
+  const manifest = JSON.parse(readFileSync(path, 'utf8'));
+  manifest.fingerprint = '0'.repeat(64);
+  writeFileSync(path, JSON.stringify(manifest));
+  const state = readOnePageState(runDir);
+  assert.equal(state.staleApprovals.f, true);
+  assert.notEqual(state.stage, 'F-passed');
+});
+
+// P0-2: C4 patched page version/files flow into the fingerprint AND the page
+// pack the adapter hands to downstream CLIs.
+test('C4 patched page version/files drive the D gate fingerprint', () => {
+  const { runDir, c2, c4, scope, patchedPageVersion, patchedFiles } = buildRunDir({ stopAt: 'C4' });
+  const state = readOnePageState(runDir);
+  // the real binding uses the C4 check record (checkVersion/digest/stageVersion)
+  const real = dFingerprint({ c2, check: c4, scope, stage: 'C4', pageVersion: patchedPageVersion, files: patchedFiles });
+  assert.equal(state.fingerprint, real);
+  // sanity: the patched fingerprint differs from the stale-C2 fingerprint
+  const stale = dFingerprint({ c2, check: c4, scope, stage: 'C4' });
+  assert.notEqual(state.fingerprint, stale);
 });

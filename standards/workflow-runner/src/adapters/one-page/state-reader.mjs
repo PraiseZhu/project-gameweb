@@ -153,9 +153,15 @@ function safeSiblingDir(path) {
   try {
     if (!existsSync(path)) return null;
     const stat = lstatSync(path);
-    if (stat.isSymbolicLink() || !stat.isDirectory()) return null;
+    if (stat.isSymbolicLink()) {
+      // A sibling output root that is a symlink must fail closed, not be
+      // silently treated as "not built yet" (could mask a poisoned runDir).
+      throw corrupt(`\${basename(path)} 兄弟输出根目录是符号链接: \${path}`);
+    }
+    if (!stat.isDirectory()) return null;
     return realpathSync(path);
-  } catch {
+  } catch (err) {
+    if (err instanceof StateReadError) throw err;
     return null;
   }
 }
@@ -273,17 +279,22 @@ function computeUpstreamFingerprint(kind, ctx) {
 
   if (kind === 'd') {
     if (!check || !page || !state.scope) return null;
+    // P0-2: a C4 patch round rewrote c2-build-meta.json in c4.rN/build with a
+    // NEW page.version and files map; bind those, never the stale C2 values.
+    const c4Build = entries.c4?.build ?? null;
+    const pageVersion = c4Build?.pageVersion ?? page.record.output.version;
+    const files = c4Build?.files ?? manifestFiles(entries.c2, 'c2-build-meta.json');
     const binding = {
-      pageVersion: page.record.output.version,
+      pageVersion,
       checkVersion: check.record.output.version,
       scopeVersion: state.scope.scopeVersion,
       checkDigest: check.record.output.digest,
       stageVersion: check.record.version,
       stage: entries.c4 ? 'C4' : 'C3',
       language: state.scope.baseLanguage,
-      files: manifestFiles(entries.c2, 'c2-build-meta.json'),
+      files,
     };
-    if (!binding.files) return null;
+    if (!binding.files || !isDigest(binding.pageVersion)) return null;
     return sha256Hex(binding);
   }
 
@@ -334,6 +345,20 @@ function manifestFiles(entry, metaName) {
   }
 }
 
+// Read the patched page meta a real c:patch round leaves at c4.rN/build/.
+// finishBuild recomputes page.version and the files map after patching, so the
+// downstream D/F/xdsite/G inputs must bind THIS version/files, not the C2 one.
+function readC4BuildMeta(runDirReal, c4Dir) {
+  const buildDir = join(c4Dir.dir, 'build');
+  const metaPath = join(buildDir, 'c2-build-meta.json');
+  if (!existsSync(metaPath)) return null;
+  const meta = readJsonInside(runDirReal, metaPath, 'c4 build meta');
+  if (!isPlainObject(meta)) throw corrupt('c4 build meta 不是对象');
+  const pageVersion = isDigest(meta.version) ? meta.version : null;
+  const files = isPlainObject(meta.files) ? meta.files : null;
+  return { dir: buildDir, metaPath, pageVersion, files, pagePack: buildDir };
+}
+
 // When a g-package round ends needs-input, the round dir carries no report; the
 // fingerprint/details the CLI printed are not persisted. Surface them when the
 // round wrote a marker file so confirmG can bind the size confirmation.
@@ -359,10 +384,12 @@ function gReportNeedsInput(gRoot, gDir) {
 // adapter persists that terminal outcome to .wf-confirm/g-outcome.json inside
 // the runDir so the next detectState can surface a stable human gate.
 function readGOutcomeMarker(runDirReal) {
-  const path = join(runDirReal, '.wf-confirm', 'g-outcome.json');
+  // adapter records the g-package outcome in the sibling <runDir>.wf-runner/
+  const path = join(runDirReal + '.wf-runner', 'g-outcome.json');
   if (!existsSync(path)) return null;
   try {
-    const parsed = readJsonInside(runDirReal, path, 'g-outcome.json');
+    // the marker lives outside runDir, so parse directly (it is our own file).
+    const parsed = JSON.parse(readFileSync(path, 'utf8'));
     if (!isPlainObject(parsed) || (parsed.status !== 'needs-input' && parsed.status !== 'stopped')) return null;
     return {
       status: parsed.status,
@@ -498,7 +525,7 @@ export function readOnePageState(runDir) {
     c1: c1 && c1Dir ? { dir: c1Dir, ...c1 } : null,
     c2: c2 && c2Dir ? { dir: c2Dir, ...c2 } : null,
     c3: c3 && c3Dir ? { dir: c3Dir, ...c3 } : null,
-    c4: c4 && c4Dir ? { dir: c4Dir, ...c4, pagePack: join(c4Dir.dir, 'build') } : null,
+    c4: c4 && c4Dir ? { dir: c4Dir, ...c4, build: readC4BuildMeta(runDirReal, c4Dir), pagePack: join(c4Dir.dir, 'build') } : null,
     d: d && dApproval ? { dir: dApproval, ...d, fingerprint: approvalFingerprint(dApproval) } : null,
     e: e && eDir ? { dir: eDir, ...e } : null,
     f: f && fApproval ? { dir: fApproval, ...f, fingerprint: approvalFingerprint(fApproval) } : null,
@@ -536,7 +563,10 @@ export function readOnePageState(runDir) {
   }
 
   const stage = currentStage(entries, { isMultilang, gOutcome });
-  const fingerprint = computeFingerprint(entries, { stale, gOutcome });
+  const fingerprint = computeFingerprint(entries, {
+    stale, gOutcome, stage,
+    scope: latestScope ? scopeSummary(latestScope) : null,
+  });
 
   return {
     stage,
@@ -618,8 +648,35 @@ function statusFor(stage) {
 }
 
 function computeFingerprint(entries, ctx = {}) {
-  // Bind the confirmation fingerprint to the *upstream acceptance* the human
-  // reviewed, not the approval file's own digest.
+  // P0-1: at the D/F human gates the state fingerprint IS the acceptance
+  // binding fingerprint (sha256Hex of the real binding object). approval-guard
+  // checks the user's shown value against this, and confirmD/confirmF write it
+  // into the dialogue credential — d:approve/f:approve reject anything else.
+  const scopeCtx = { state: { scope: ctx.scope ?? null }, entries };
+  if (ctx.stage === 'C4-passed') {
+    const fp = computeUpstreamFingerprint('d', scopeCtx);
+    return isDigest(fp) ? fp : null;
+  }
+  if (ctx.stage === 'E-passed' || ctx.stage === 'E-skipped') {
+    const fp = computeUpstreamFingerprint('f', scopeCtx);
+    return isDigest(fp) ? fp : null;
+  }
+  // Each human gate binds ITS OWN upstream acceptance, not an earlier stage's:
+  //   xdsite-built   -> the live build's source fingerprint
+  //   xdsite-approved-> the recorded approval fingerprint
+  //   A-scope-pending-> the scope version the user was shown
+  if (ctx.stage === 'xdsite-built') {
+    const fp = entries.xdsite.build?.sourceFingerprint;
+    return isDigest(fp) ? fp : null;
+  }
+  if (ctx.stage === 'xdsite-approved') {
+    const fp = entries.xdsite.approval?.fingerprint;
+    return isDigest(fp) ? fp : null;
+  }
+  if (ctx.stage === 'A-scope-pending') {
+    const fp = entries.scope?.record?.scopeVersion;
+    return isDigest(fp) ? fp : null;
+  }
   const gate = entries.d?.fingerprint
     ?? entries.f?.fingerprint
     ?? entries.xdsite.approval?.fingerprint
