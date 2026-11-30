@@ -485,6 +485,7 @@ test('checkEntry：越界路径拒绝', async () => {
 });
 
 // Keep this separate: this file's beforeEach/afterEach own a temporary run.
+test('checkEntry：符号链接拒绝', async (context) => {
   const confirmed2 = await confirmA({ body: canvasBody([namedPc()]) });
   const result2 = await runB(confirmed2);
   const link = join(confirmed2.runDir, 'b1.r1', 'extract-link.json');
