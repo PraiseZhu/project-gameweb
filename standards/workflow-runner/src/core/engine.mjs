@@ -39,9 +39,9 @@ export function createWorkflowEngine({
 
   function fail(action, { workflow, runDir, stage, reason, readDoc }) {
     return createNextAction({
-      workflow,
-      run_dir: runDir,
-      stage: stage || 'unknown',
+      workflow: isNonEmptyString(workflow) ? workflow : 'unknown',
+      run_dir: isNonEmptyString(runDir) ? runDir : 'unknown',
+      stage: isNonEmptyString(stage) ? stage : 'unknown',
       action,
       summary: reason || 'blocked',
       read_doc: readDoc ?? null,
@@ -137,7 +137,12 @@ export function createWorkflowEngine({
         const { mapped, meta } = normalizePlan(plan, { workflow, runDir, state });
         stage = mapped.stage;
         if (!['RUN_NEXT','SHOW_CARD','WAIT_HUMAN','BLOCKED'].includes(mapped.action)) {
-          return emit({ ...mapped, action: 'INVALID' });
+          return fail('BLOCKED', {
+            workflow,
+            runDir,
+            stage: mapped.stage,
+            reason: `invalid adapter action: ${String(mapped.action)}`,
+          });
         }
         if (meta.done || TERMINAL_ACTIONS.has(mapped.action) || mapped.action !== 'RUN_NEXT' || !meta.autoChain) {
           return emit(mapped);

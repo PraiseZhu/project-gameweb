@@ -73,3 +73,64 @@ test('stdout is always parseable workflow-next/v1 JSON', () => {
     assert.ok(key in out, `missing ${key}`);
   }
 });
+
+test('value flags without a value are reported as missing', () => {
+  for (const flag of ['--workflow', '--run-dir', '--confirmation', '--fingerprint', '--feedback-json', '--options-json', '--adapter-module']) {
+    const result = runCli(['status', '--workflow', 'demo', '--run-dir', '/tmp/x', flag]);
+    assert.notEqual(result.status, 0, flag);
+    const out = parseStdout(result);
+    assert.equal(out.action, 'BLOCKED', flag);
+    assert.match(out.summary, /requires a value|missing/, flag);
+  }
+});
+
+test('value flag followed by another flag is reported as missing', () => {
+  const result = runCli(['status', '--workflow', 'demo', '--run-dir', '--fingerprint', 'x']);
+  assert.notEqual(result.status, 0);
+  const out = parseStdout(result);
+  assert.equal(out.action, 'BLOCKED');
+  assert.match(out.summary, /--run-dir requires a value|missing --run-dir/);
+});
+
+test('--adapter-module loads a real adapter and runs status', async () => {
+  const { writeFileSync, mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'wf-adapter-'));
+  const modPath = join(dir, 'mock-adapter.mjs');
+  writeFileSync(modPath, `export const adapter = {
+    id: 'mockflow',
+    async detectState() { return { stage: 'done', status: 'idle', fingerprint: null, rework_count: 0 }; },
+    async planNext() { return { stage: 'done', action: 'SHOW_CARD', summary: 'all done', card_spec: 'final', done: true }; },
+    async planRework() { return { stage: 'done', action: 'WAIT_HUMAN', summary: 'rework?', ambiguous: true }; },
+    async executeStep() {},
+    mapErrorToCard() { return null; },
+  };\n`);
+  const result = runCli(['status', '--workflow', 'mockflow', '--run-dir', '/tmp/run', '--adapter-module', modPath]);
+  assert.equal(result.status, 0, result.stderr);
+  const out = parseStdout(result);
+  assert.equal(out.action, 'SHOW_CARD');
+  assert.equal(out.workflow, 'mockflow');
+  assert.equal(out.stage, 'done');
+});
+
+test('--adapter-module rejects a module without adapter export', async () => {
+  const { writeFileSync, mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'wf-adapter-'));
+  const modPath = join(dir, 'empty.mjs');
+  writeFileSync(modPath, 'export const nothing = 1;\n');
+  const result = runCli(['status', '--workflow', 'mockflow', '--run-dir', '/tmp/run', '--adapter-module', modPath]);
+  assert.notEqual(result.status, 0);
+  const out = parseStdout(result);
+  assert.equal(out.action, 'BLOCKED');
+  assert.match(out.summary, /adapter module load failed/);
+});
+
+test('--adapter-module rejects a missing file', () => {
+  const result = runCli(['status', '--workflow', 'mockflow', '--run-dir', '/tmp/run', '--adapter-module', '/does/not/exist.mjs']);
+  assert.notEqual(result.status, 0);
+  const out = parseStdout(result);
+  assert.equal(out.action, 'BLOCKED');
+});

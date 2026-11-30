@@ -2,42 +2,31 @@ const SELF_APPROVE_PATTERNS = [
   /\bauto\b/i,
   /\bself[-_ ]?approved\b/i,
   /\bapproved by (the )?(agent|bot|ai|assistant|model|llm)\b/i,
-  /\bskip\b/i,
   /\bbypass\b/i,
+  /\bskip\b/i,
   /\byolo\b/i,
   /\bforce\b/i,
-  /\bok\b/i,
-  /\bconfirm\b/i,
-  /\bapproved\b/i,
-  /yes/i,
-  /go/i,
-  /\ball good\b/i,
-  /\blgtm\b/i,
-  /\bcontinue\b/i,
-  /\bproceed\b/i,
-  /\blooks? (good|fine)\b/i,
-  /\bship it\b/i,
-  /\bno (issues?|problems?)\b/i,
-  /\bI (confirm|approve|agree)\b/i,
-  /\buser (confirmed|approved|agreed)\b/i,
-  /\bhuman (confirmed|approved|agreed)\b/i,
 ];
 
+const BARE_WORD_RE = /^\s*(ok|yes|go|lgtm|continue|proceed|confirm|approved|good|fine)\s*[.!。！]?\s*$/i;
 const SHA256_RE = /^[0-9a-f]{64}$/;
+const CJK_RE = /[一-鿿]/g;
 
 function isMeaninglessConfirmation(text) {
-  const trimmed = String(text).trim();
+  if (typeof text !== 'string') return true;
+  const trimmed = text.trim();
   if (!trimmed) return true;
-  if (trimmed.length < 8) return true;
-  return SELF_APPROVE_PATTERNS.some((pattern) => pattern.test(trimmed));
+  if (BARE_WORD_RE.test(trimmed)) return true;
+  if (SELF_APPROVE_PATTERNS.some((pattern) => pattern.test(trimmed))) return true;
+  const cjkCount = (trimmed.match(CJK_RE) ?? []).length;
+  if (cjkCount >= 2) return false;
+  return trimmed.length < 8;
 }
 
 export function verifyHumanConfirmation({ confirmationText, expectedFingerprint, actualFingerprint }) {
   const problems = [];
 
-  if (!isMeaninglessConfirmation(confirmationText)) {
-    // ok
-  } else {
+  if (isMeaninglessConfirmation(confirmationText)) {
     problems.push('confirmation_text_missing_or_weak');
   }
 
@@ -64,7 +53,7 @@ export function verifyHumanConfirmation({ confirmationText, expectedFingerprint,
   return {
     ok: true,
     credential: {
-      confirmation_text: String(confirmationText).trim(),
+      confirmation_text: confirmationText.trim(),
       fingerprint: actualFingerprint,
     },
   };

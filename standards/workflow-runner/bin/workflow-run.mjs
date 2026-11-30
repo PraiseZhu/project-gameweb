@@ -1,12 +1,21 @@
 #!/usr/bin/env node
-import { dirname, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { dirname, isAbsolute, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createAdapterRegistry } from '../src/adapter/registry.mjs';
 import { createWorkflowEngine } from '../src/core/engine.mjs';
 import { createNextAction } from '../src/core/protocol.mjs';
 
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const COMMANDS = new Set(['start', 'next', 'status', 'confirm', 'rework']);
+const VALUE_FLAGS = new Set([
+  'workflow',
+  'run-dir',
+  'confirmation',
+  'fingerprint',
+  'feedback-json',
+  'options-json',
+  'adapter-module',
+]);
 
 function usage() {
   return `workflow-run <start|next|status|confirm|rework> --workflow <id> --run-dir <dir> [options]
@@ -16,13 +25,14 @@ options:
   --fingerprint <sha256>    expected state fingerprint for confirm
   --feedback-json <json>    JSON payload for rework feedback
   --options-json <json>     extra adapter options as JSON
+  --adapter-module <path>   ESM module exporting adapter or registerAdapters(registry)
   --help                    show this help
 
 stdout is always a single workflow-next/v1 JSON object.`;
 }
 
 function parseArgs(argv) {
-  const args = { command: null, flags: {} };
+  const args = { command: null, flags: {}, errors: [] };
   const rest = [...argv];
   while (rest.length) {
     const token = rest.shift();
@@ -32,8 +42,20 @@ function parseArgs(argv) {
     }
     if (token.startsWith('--')) {
       const key = token.slice(2);
-      const value = rest.length && !rest[0].startsWith('--') ? rest.shift() : null;
-      args.flags[key] = value ?? true;
+      const next = rest.length ? rest[0] : null;
+      if (VALUE_FLAGS.has(key)) {
+        if (next === null || next.startsWith('--')) {
+          args.errors.push(`--${key} requires a value`);
+          continue;
+        }
+        args.flags[key] = rest.shift();
+      } else {
+        if (next !== null && !next.startsWith('--')) {
+          args.flags[key] = rest.shift();
+        } else {
+          args.flags[key] = true;
+        }
+      }
       continue;
     }
     if (!args.command) args.command = token;
@@ -43,18 +65,18 @@ function parseArgs(argv) {
 
 function blocked(workflow, runDir, stage, reason, readDoc = null) {
   return createNextAction({
-    workflow: workflow ?? 'unknown',
-    run_dir: runDir ?? '',
-    stage: stage ?? 'unknown',
+    workflow: typeof workflow === 'string' && workflow.trim() ? workflow : 'unknown',
+    run_dir: typeof runDir === 'string' && runDir.trim() ? runDir : 'unknown',
+    stage: typeof stage === 'string' && stage.trim() ? stage : 'unknown',
     action: 'BLOCKED',
-    summary: reason,
+    summary: typeof reason === 'string' && reason.trim() ? reason : 'blocked',
     read_doc: readDoc,
-    reason,
+    reason: typeof reason === 'string' && reason.trim() ? reason : 'blocked',
   });
 }
 
 function parseJsonFlag(value, label) {
-  if (value === null || value === undefined || value === true) return { ok: true, value: {} };
+  if (value === undefined) return { ok: true, value: {} };
   try {
     const parsed = JSON.parse(value);
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -66,37 +88,67 @@ function parseJsonFlag(value, label) {
   }
 }
 
+async function loadAdapters(registry, modulePath) {
+  const abs = isAbsolute(modulePath) ? modulePath : resolve(process.cwd(), modulePath);
+  const mod = await import(pathToFileURL(abs).href);
+  if (typeof mod.registerAdapters === 'function') {
+    await mod.registerAdapters(registry);
+    return;
+  }
+  if (mod.adapter !== undefined) {
+    registry.register(mod.adapter);
+    return;
+  }
+  const err = new Error('adapter module must export `adapter` or `registerAdapters`');
+  err.code = 'ADAPTER_MODULE_INVALID';
+  throw err;
+}
+
 export async function runCli(argv, deps = {}) {
   const args = parseArgs(argv);
+  const out = deps.stdout ?? (() => {});
   if (args.help) {
-    deps.stdout?.(usage() + '\n');
+    out(usage() + '\n');
     return 0;
   }
   const workflow = args.flags.workflow;
   const runDir = args.flags['run-dir'];
+  if (args.errors.length) {
+    out(JSON.stringify(blocked(workflow, runDir, 'cli', args.errors.join('; '))) + '\n');
+    return 2;
+  }
   if (!args.command || !COMMANDS.has(args.command)) {
-    deps.stdout?.(JSON.stringify(blocked(workflow, runDir, 'cli', `unknown command: ${args.command ?? 'missing'}`)) + '\n');
+    out(JSON.stringify(blocked(workflow, runDir, 'cli', `unknown command: ${args.command ?? 'missing'}`)) + '\n');
     return 2;
   }
   if (typeof workflow !== 'string' || !workflow.trim()) {
-    deps.stdout?.(JSON.stringify(blocked(workflow, runDir, 'cli', 'missing --workflow')) + '\n');
+    out(JSON.stringify(blocked(workflow, runDir, 'cli', 'missing --workflow')) + '\n');
     return 2;
   }
   if (typeof runDir !== 'string' || !runDir.trim()) {
-    deps.stdout?.(JSON.stringify(blocked(workflow, runDir, 'cli', 'missing --run-dir')) + '\n');
+    out(JSON.stringify(blocked(workflow, runDir, 'cli', 'missing --run-dir')) + '\n');
     return 2;
   }
 
   const registry = deps.registry ?? createAdapterRegistry();
+  if (typeof args.flags['adapter-module'] === 'string') {
+    try {
+      await loadAdapters(registry, args.flags['adapter-module']);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      out(JSON.stringify(blocked(workflow, runDir, 'cli', `adapter module load failed: ${reason}`)) + '\n');
+      return 2;
+    }
+  }
   const engine = deps.engine ?? createWorkflowEngine({ registry, packageRoot: PACKAGE_ROOT });
   const optionsJson = parseJsonFlag(args.flags['options-json'], '--options-json');
   if (!optionsJson.ok) {
-    deps.stdout?.(JSON.stringify(blocked(workflow, runDir, 'cli', optionsJson.error)) + '\n');
+    out(JSON.stringify(blocked(workflow, runDir, 'cli', optionsJson.error)) + '\n');
     return 2;
   }
   const feedbackJson = parseJsonFlag(args.flags['feedback-json'], '--feedback-json');
   if (!feedbackJson.ok) {
-    deps.stdout?.(JSON.stringify(blocked(workflow, runDir, 'cli', feedbackJson.error)) + '\n');
+    out(JSON.stringify(blocked(workflow, runDir, 'cli', feedbackJson.error)) + '\n');
     return 2;
   }
 
@@ -111,12 +163,12 @@ export async function runCli(argv, deps = {}) {
 
   try {
     const result = await engine[args.command](params);
-    const out = result ?? blocked(workflow, runDir, 'engine', 'engine returned empty result');
-    deps.stdout?.(JSON.stringify(out) + '\n');
-    return out.action === 'BLOCKED' ? 1 : 0;
+    const emitted = result ?? blocked(workflow, runDir, 'engine', 'engine returned empty result');
+    out(JSON.stringify(emitted) + '\n');
+    return emitted.action === 'BLOCKED' ? 1 : 0;
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
-    deps.stdout?.(JSON.stringify(blocked(workflow, runDir, 'engine', reason)) + '\n');
+    out(JSON.stringify(blocked(workflow, runDir, 'engine', reason)) + '\n');
     return 1;
   }
 }

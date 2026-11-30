@@ -19,7 +19,7 @@ Output is one `workflow-next/v1` JSON object per run. Read `action` and follow e
 |---|---|
 | RUN_NEXT | run `command` once, then call `next` again |
 | SHOW_CARD | show `card_spec` to the user, stop |
-| WAIT_HUMAN | ask the user, wait for real confirmation |
+| WAIT_HUMAN | deliver summary and preview_url (if non-null), then stop and wait for the user's real confirmation |
 | BLOCKED | stop; read `read_doc` card if non-null, report `reason` |
 
 Hard rules:
