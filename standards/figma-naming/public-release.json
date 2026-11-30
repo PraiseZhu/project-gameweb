@@ -8,6 +8,7 @@
     "PUBLIC-RELEASE.md",
     "public-release.json",
     "scripts/public-release-audit.mjs",
+    "scripts/build-onepage-naming-guide.mjs",
     "spec/",
     "tool/README.md",
     "tool/CLAUDE.md",

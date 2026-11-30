@@ -2,6 +2,8 @@
 
 新 one-page 契约使用[正式命名与绑定规范](spec/onepage-naming.md)和独立 onepage:inventory 入口：19 个前缀及四类通用声明编译为 inventory/onepage-v1 / handoff/onepage-v1。它是本地信息交接工具，页面生成器尚未接入。下面的旧流程、在线速查与 mix 兼容保持原契约，不把新包交给旧游戏入口。
 
+做 one-page 设计稿时，先看[可搜索命名速查（离线 HTML）](spec/onepage-naming-guide.html)或[同源 Markdown](spec/onepage-naming-guide.md)。从仓库根运行 `node standards/figma-naming/scripts/build-onepage-naming-guide.mjs` 可更新两个版本；下表的旧速查不适用于新契约。
+
 设计稿图层怎么命名，以及把**已规范命名稿**编成做页前 `inventory/v2` ready 清单。
 体检命令和 Figma 插件仍在，但不是本轮交接入口。
 

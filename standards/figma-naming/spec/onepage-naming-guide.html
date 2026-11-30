@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>one-page 设计师命名速查</title><style>
+:root{color-scheme:light;--paper:#f7f4ea;--ink:#242b23;--green:#18513e;--rule:#c7cfc1;--panel:#fffdf5;--serif:"Songti SC","Noto Serif CJK SC",Georgia,serif}
+*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.65 var(--serif);overflow-wrap:anywhere}a{color:var(--green);text-underline-offset:.22em}a:focus-visible,input:focus-visible{outline:2px solid var(--green);outline-offset:3px}
+.wrap{width:min(1120px,100%);margin:auto;padding:0 clamp(16px,4vw,56px)}header{border-top:8px solid var(--green);border-bottom:1px solid var(--rule);padding:clamp(28px,6vw,78px) 0 clamp(22px,4vw,48px);background:linear-gradient(120deg,#e6ebdf,var(--paper) 72%)}
+.kicker,h2 span,.tag{font:700 .78rem/1.4 ui-monospace,monospace;letter-spacing:.08em;color:var(--green)}h1{font-size:clamp(2rem,6vw,4.65rem);line-height:1.07;margin:.15em 0 .26em}header p{max-width:62ch}.summary{font-weight:bold}
+.search{display:grid;gap:.3em;max-width:38rem;margin-top:1.5rem}.search input{width:100%;min-width:0;border:1px solid var(--green);border-radius:3px;padding:.65em .8em;background:var(--panel);color:inherit;font:inherit}.search p{margin:0;min-height:1.65em}
+nav{padding:1rem 0;display:flex;gap:.55rem 1.4rem;flex-wrap:wrap;border-bottom:1px solid var(--rule)}section{margin:2.6rem 0;scroll-margin-top:1rem}h2{font-size:clamp(1.38rem,3vw,2.25rem);border-bottom:1px solid var(--rule);padding-bottom:.4em}h2 span{vertical-align:middle;margin-right:.6em}h3{margin:.15rem 0 .55rem}p{margin:.45rem 0 .8rem}ul{padding-inline-start:1.2em}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr));gap:.7rem}.group{margin:1.45rem 0}.card{padding:.85rem 1rem;border:1px solid var(--rule);border-radius:3px;background:var(--panel);min-width:0}.prefix h4{font-size:1.15rem;margin:0}.params .card{display:grid;grid-template-columns:minmax(7rem,1fr) minmax(0,3fr);gap:.3em 1em;margin:.4em 0}.params p,.params h3{margin:0}.params code{font-size:.95em}
+code,pre{font-family:ui-monospace,"SF Mono",Menlo,monospace}code{color:#164b38;background:#e5eee4;padding:.08em .26em;border-radius:2px;box-decoration-break:clone;-webkit-box-decoration-break:clone}pre{margin:.45rem 0 1rem;padding:.75em 1em;background:#eaece3;border-left:3px solid var(--green);white-space:pre-wrap;overflow-wrap:anywhere;font-size:.9rem}
+.scene{margin:.8em 0;display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);column-gap:1rem}.scene h3,.scene p{grid-column:1/-1}.scene svg{width:100%;max-width:320px;height:auto;color:var(--green);align-self:center}.scene rect{fill:#e5eee4;stroke:var(--green)}.scene text{fill:var(--ink);font-size:13px}.handoff p{margin:.4rem 0}.handoff strong{color:var(--green)}footer{border-top:1px solid var(--rule);padding:1rem 0 2.5rem}
+@media(max-width:560px){.scene,.params .card{grid-template-columns:minmax(0,1fr)}.scene svg{grid-row:3}}
+</style></head><body>
+<header id="top"><div class="wrap"><div class="kicker">FIGMA FIELD GUIDE / ONE-PAGE</div><h1>one-page 设计师命名速查</h1><p class="summary">onepage-naming/v1 · 19 个现役前缀 · 16 条参数速查，逐名覆盖 17/17（旧 8 名、新 9 名；@x/@y 合为一条）</p>
+<p>先按功能找前缀，再对照图层树。拿不准时回到<a href="onepage-naming.md">正式命名与绑定规范</a>。</p>
+<div class="search" hidden><label for="search">在速查里找</label><input id="search" type="search" placeholder="例如：空态、title/、@field" autocomplete="off"><p id="results" role="status"></p></div></div></header>
+<main class="wrap"><nav aria-label="目录"><a href="#start">30 秒上手</a><a href="#prefixes">按功能找前缀</a><a href="#params">参数速查</a><a href="#scenes">典型图层树</a><a href="#handoff">Figma 与 B2 的分工</a><a href="#check">交稿自查</a></nav>
+<section id="start"><h2><span>01</span> 30 秒上手</h2><ul><li data-find>先分屏，再给模块和需要交互的对象命名。写法：<code>前缀/用途名称[@参数]</code>，方括号只表示可选，不抄进图层名。先写已有身份，不要求每层都补参数。</li><li data-find>名字尽量写用途。枚举用精确小写；字段路径和配置键保留原大小写，同一参数不重复。带 @ 或引号的参数值用双引号，内部按 JSON 字符串转义。</li><li data-find>普通 TEXT 保留原文，不加 <code>txt/</code>。自动层名等于正文时，哪怕正文有 @，也不当命令；真要绑定，另起用途名，例如 <code>奖励名称@field=name</code>。</li><li data-find><code>title/</code> 是每屏主标题的外层 Frame；不在内部再加标题标记。<code>mix/</code> 仅属旧游戏链，one-page 禁用。</li></ul><pre data-find>文案@field=&quot;[\&quot;说明@版本\&quot;]&quot;
+btn/更多@link=&quot;details@event&quot;</pre></section>
+<section id="prefixes"><h2><span>02</span> 按功能找前缀</h2><div class="group" data-group><h3>搭页面骨架</h3><div class="grid"><article class="card prefix" data-find data-prefix="sec"><h4><code>sec/</code></h4><p>页面分屏；新one-page按最终标准切屏。</p><p><code>sec/2-奖励</code></p><small class="tag">结构</small></article><article class="card prefix" data-find data-prefix="title"><h4><code>title/</code></h4><p>每屏标题模块外层；内部不增加标题标记。</p><p><code>title/奖励标题</code></p><small class="tag">结构</small></article><article class="card prefix" data-find data-prefix="grp"><h4><code>grp/</code></h4><p>独立通用内容模块。</p><p><code>grp/活动说明</code></p><small class="tag">结构</small></article><article class="card prefix" data-find data-prefix="fix"><h4><code>fix/</code></h4><p>视口固定块；复用与显示范围明确。</p><p><code>fix/悬浮导航@from=2</code></p><small class="tag">结构</small></article><article class="card prefix" data-find data-prefix="ref"><h4><code>ref/</code></h4><p>不参与产品呈现的参考说明。</p><p><code>ref/对齐参考</code></p><small class="tag">结构</small></article></div></div><div class="group" data-group><h3>分素材与文字</h3><div class="grid"><article class="card prefix" data-find data-prefix="img"><h4><code>img/</code></h4><p>视觉素材；可编辑文字按已定分离规则处理。</p><p><code>img/奖励图</code></p><small class="tag">视觉</small></article><article class="card prefix" data-find data-prefix="bg"><h4><code>bg/</code></h4><p>固定背景素材，整图导出、内部文字不拆。</p><p><code>bg/背景</code></p><small class="tag">视觉</small></article><article class="card prefix" data-find data-prefix="kv"><h4><code>kv/</code></h4><p>主视觉独立固定素材层，整层导出；视差规则明确才接入。</p><p><code>kv/主视觉</code></p><small class="tag">视觉</small></article></div></div><div class="group" data-group><h3>找行为入口</h3><div class="grid"><article class="card prefix" data-find data-prefix="btn"><h4><code>btn/</code></h4><p>可点击部件；动作和目标必须明确。</p><p><code>btn/下一屏@sec=next</code></p><small class="tag">交互</small></article><article class="card prefix" data-find data-prefix="hot"><h4><code>hot/</code></h4><p>透明点击范围；动作、焦点与防误触遵守标准。</p><p><code>hot/详情热区@go=modal/详情</code></p><small class="tag">交互</small></article><article class="card prefix" data-find data-prefix="modal"><h4><code>modal/</code></h4><p>独立弹窗；默认隐藏、单弹层、关闭/焦点按标准。</p><p><code>modal/详情</code></p><small class="tag">交互</small></article><article class="card prefix" data-find data-prefix="dropmenu"><h4><code>dropmenu/</code></h4><p>on/off点开合菜单；选项动作明确，语言菜单链接独立语言页。</p><p><code>dropmenu/语言菜单</code></p><small class="tag">交互</small></article><article class="card prefix" data-find data-prefix="dyn"><h4><code>dyn/</code></h4><p>程序动态更新内容的功能对象；具体功能按项目需求，不设通用业务参数。</p><p><code>dyn/页码@part=pager@for=switch/奖励轮播</code></p><small class="tag">复合</small></article></div></div><div class="group" data-group><h3>排列表和切换</h3><div class="grid"><article class="card prefix" data-find data-prefix="list"><h4><code>list/</code></h4><p>同类条目集合；排布与数量行为明确。</p><p><code>list/奖励@data=list:rewards</code></p><small class="tag">复合</small></article><article class="card prefix" data-find data-prefix="item"><h4><code>item/</code></h4><p>列表中的完整条目；重复关系不按数量猜。</p><p><code>item/奖励卡@template</code></p><small class="tag">复合</small></article><article class="card prefix" data-find data-prefix="scroll"><h4><code>scroll/</code></h4><p>局部滚动区域；不混同整页切屏或轮播。</p><p><code>scroll/活动记录@y</code></p><small class="tag">复合</small></article><article class="card prefix" data-find data-prefix="switch"><h4><code>switch/</code></h4><p>切换内容容器；普通切换/轮播按实际功能与标准处理。</p><p><code>switch/奖励轮播</code></p><small class="tag">复合</small></article><article class="card prefix" data-find data-prefix="tab"><h4><code>tab/</code></h4><p>整组页签条；内容对应与选中状态明确。</p><p><code>tab/奖励分类@for=switch/奖励分类</code></p><small class="tag">复合</small></article><article class="card prefix" data-find data-prefix="ind"><h4><code>ind/</code></h4><p>轮播进度指示；数量与状态跟实际页数。</p><p><code>ind/奖励进度@for=switch/奖励轮播</code></p><small class="tag">复合</small></article></div></div></section>
+<section id="params"><h2><span>03</span> 参数速查</h2><div class="params"><article class="card" data-find data-params="link"><h3><code>@link</code></h3><div><p><strong>btn / hot</strong> · 登记的链接键；正式地址不写进稿</p><p><code>btn/了解更多@link=details</code></p></div></article><article class="card" data-find data-params="go"><h3><code>@go</code></h3><div><p><strong>btn / hot</strong> · 直接引用弹窗，其他非外链动作用登记的动作键</p><p><code>btn/详情@go=modal/详情</code></p></div></article><article class="card" data-find data-params="sec"><h3><code>@sec</code></h3><div><p><strong>btn</strong> · 正整数屏号或 next；next 跳到下一个可见屏，末屏回首页</p><p><code>btn/下一屏@sec=next</code></p></div></article><article class="card" data-find data-params="from"><h3><code>@from</code></h3><div><p><strong>fix</strong> · 正整数屏号；从该屏起显示固定块</p><p><code>fix/导航@from=2</code></p></div></article><article class="card" data-find data-params="parallax"><h3><code>@parallax</code></h3><div><p><strong>kv</strong> · 0～1；系数不能代替明确的视差规则</p><p><code>kv/主视觉@parallax=0.4</code></p></div></article><article class="card" data-find data-params="x y"><h3><code>@x</code> / <code>@y</code></h3><div><p><strong>scroll</strong> · 无值、互斥：横向（默认）／纵向</p><p><code>scroll/活动记录@y</code></p></div></article><article class="card" data-find data-params="lang"><h3><code>@lang</code></h3><div><p><strong>独立 btn / hot</strong> · 精确小写：cn、tw、en、jp、kr；逗号分隔，不重复、不留空。只限制入口出现，不负责换素材或切页</p><p><code>btn/地区提示@go=modal/地区提示@lang=cn,tw</code></p></div></article><article class="card" data-find data-params="part"><h3><code>@part</code></h3><div><p><strong>按职责选对象</strong> · foreground、pager、empty、page-current、page-total。前景：img/kv/grp；页码外层：dyn；空态：grp/img；当前／总页数：TEXT 或 dyn</p><p><code>img/装饰@part=foreground</code></p></div></article><article class="card" data-find data-params="show"><h3><code>@show</code></h3><div><p><strong>有产品职责的对象或 TEXT</strong> · 布尔字段路径；不用在 ref 或固定素材内部，也不负责打开弹层</p><p><code>sec/3-奖励@show=is_rewards_visible</code></p></div></article><article class="card" data-find data-params="data"><h3><code>@data</code></h3><div><p><strong>list 或明确的数据容器</strong> · list / slots / object:字段路径；可变／固定槽只用于 list，对象上下文不增减条目</p><p><code>list/奖励@data=list:rewards</code></p></div></article><article class="card" data-find data-params="field"><h3><code>@field</code></h3><div><p><strong>TEXT / img / 明确链接入口 / 有功能合同的 dyn</strong> · 字段路径；链接仍须明确动作，不能拆绑 bg/kv 内的文字</p><p><code>奖励名称@field=name</code></p></div></article><article class="card" data-find data-params="state"><h3><code>@state</code></h3><div><p><strong>有已画状态的产品对象</strong> · 字段路径；明确变体和值映射，不代替语言、弹层或轮播控制</p><p><code>grp/报名@state=status</code></p></div></article><article class="card" data-find data-params="template"><h3><code>@template</code></h3><div><p><strong>可变列表里的 item</strong> · 无值；同一列表只标一个模板</p><p><code>item/奖励卡@template</code></p></div></article><article class="card" data-find data-params="for"><h3><code>@for</code></h3><div><p><strong>有明确关联职责的产品对象</strong> · 同范围唯一对象；必要时写明跨屏范围；只定目标，不产生动作</p><p><code>dyn/页码@part=pager@for=switch/奖励轮播</code></p></div></article><article class="card" data-find data-params="action"><h3><code>@action</code></h3><div><p><strong>btn / hot 等已声明动作入口</strong> · 非外链动作键；只用已支持的动作，不写脚本</p><p><code>btn/查看结果@action=show-results</code></p></div></article><article class="card" data-find data-params="motion"><h3><code>@motion</code></h3><div><p><strong>有明确动效职责的模块或视觉对象</strong> · 已登记的动效键；规则、触发与作用单位另确认，不在图层名里写时长</p><p><code>list/奖励@motion=rewards-entry</code></p></div></article></div></section>
+<section id="scenes"><h2><span>04</span> 典型图层树</h2><article id="scene-screen" class="card scene" data-find><h3>分屏、标题与前景</h3><p>固定背景和主视觉整图；img 中能改的文字独立保留。前景是身份标记，不改变 Figma 遮挡顺序，也不自动加动画。</p><pre>sec/2-奖励
+├─ bg/背景
+├─ title/奖励标题
+│  └─ 活动奖励（普通 TEXT）
+├─ img/奖励图
+└─ img/装饰@part=foreground</pre><svg viewBox="0 0 320 98" role="img" aria-label="分屏 → 标题 / 背景 → 素材 / 前景">
+<path d="M160 31v14H80v14m80-14h80v14" fill="none" stroke="currentColor"/>
+<rect x="96" y="3" width="128" height="29" rx="3"/><text x="160" y="22" text-anchor="middle">分屏</text><rect x="16" y="59" width="128" height="29" rx="3"/><text x="80" y="78" text-anchor="middle">标题 / 背景</text><rect x="176" y="59" width="128" height="29" rx="3"/><text x="240" y="78" text-anchor="middle">素材 / 前景</text></svg></article><article id="scene-data" class="card scene" data-find><h3>可变列表与固定槽</h3><p>可变列表只标一个模板，并画 Auto Layout 或明确等价排布；固定槽补明确映射和少值处理，不靠数据条数增删。相对字段从最近上下文取值；$.路径 才从接口根取。</p><pre>list/奖励@data=list:rewards
+└─ item/奖励卡@template
+   ├─ 奖励名称@field=name
+   └─ img/奖励图@field=image
+
+list/展示位@data=slots:featured
+├─ item/左槽
+└─ item/右槽</pre><svg viewBox="0 0 320 98" role="img" aria-label="数据集合 → 可变模板 → 固定槽位">
+<path d="M160 31v14H80v14m80-14h80v14" fill="none" stroke="currentColor"/>
+<rect x="96" y="3" width="128" height="29" rx="3"/><text x="160" y="22" text-anchor="middle">数据集合</text><rect x="16" y="59" width="128" height="29" rx="3"/><text x="80" y="78" text-anchor="middle">可变模板</text><rect x="176" y="59" width="128" height="29" rx="3"/><text x="240" y="78" text-anchor="middle">固定槽位</text></svg></article><article id="scene-carousel" class="card scene" data-find><h3>轮播、页签、页码与空态</h3><p>tab 连到对应 switch；ind 和页码只连已分页的 switch。一个 TEXT 可承载整段页码；若拆两段，在 pager 外层声明目标，子值分别标 page-current、page-total。明确 0 条时隐藏页码、显示已设计空态；加载失败不等于空，1 页有设计时显示 01/01。</p><pre>sec/2-奖励
+├─ switch/奖励轮播
+│  └─ list/奖励
+├─ ind/进度@for=switch/奖励轮播
+├─ dyn/页码@part=pager@for=switch/奖励轮播
+│  ├─ 当前页@part=page-current
+│  └─ 总页数@part=page-total
+├─ grp/暂无奖励@part=empty@for=switch/奖励轮播
+├─ switch/奖励分类
+└─ tab/分类@for=switch/奖励分类</pre><svg viewBox="0 0 320 98" role="img" aria-label="分页切换 → 页码 / 进度 → 空态">
+<path d="M160 31v14H80v14m80-14h80v14" fill="none" stroke="currentColor"/>
+<rect x="96" y="3" width="128" height="29" rx="3"/><text x="160" y="22" text-anchor="middle">分页切换</text><rect x="16" y="59" width="128" height="29" rx="3"/><text x="80" y="78" text-anchor="middle">页码 / 进度</text><rect x="176" y="59" width="128" height="29" rx="3"/><text x="240" y="78" text-anchor="middle">空态</text></svg></article><article id="scene-languages" class="card scene" data-find><h3>多语言：换素材、换整组、只限制出现</h3><p>① 同位置换图：img 组件集用 lang 变体；② 按语言换不同的动作组：无前缀组件集用 lang 变体，内部按钮各标动作；③ 仅个别语言出现的独立入口才在 btn/hot 上写 @lang。前两种保留变体名，页上只放一个实例；不用 @lang 标图片、组内按钮或弹窗内容。语言菜单链接独立语言页。</p><pre>① img/标题图（组件集）
+   ├─ lang=cn
+   └─ lang=en
+② 首屏行动区（无前缀组件集）
+   ├─ lang=cn
+   │  └─ btn/预约@go=modal/预约
+   └─ lang=en
+      └─ btn/了解更多@link=details
+③ btn/地区提示@go=modal/地区提示@lang=cn</pre><svg viewBox="0 0 320 98" role="img" aria-label="多语职责 → 换图 / 换组 → 独立入口显隐">
+<path d="M160 31v14H80v14m80-14h80v14" fill="none" stroke="currentColor"/>
+<rect x="96" y="3" width="128" height="29" rx="3"/><text x="160" y="22" text-anchor="middle">多语职责</text><rect x="16" y="59" width="128" height="29" rx="3"/><text x="80" y="78" text-anchor="middle">换图 / 换组</text><rect x="176" y="59" width="128" height="29" rx="3"/><text x="240" y="78" text-anchor="middle">独立入口显隐</text></svg></article><article id="scene-overlays" class="card scene" data-find><h3>独立弹窗与开合菜单</h3><p>按钮目标明确。弹窗默认隐藏且只开一层，画好关闭入口；菜单画小写 on/off 两个状态并明确各选项动作。@show 只是可用或可见的门，不会打开弹层。</p><pre>btn/查看详情@go=modal/详情
+modal/详情
+└─ btn/关闭@action=close-details
+dropmenu/语言菜单
+├─ state=off
+└─ state=on
+   ├─ btn/简体中文@link=cn-page
+   └─ btn/English@link=en-page</pre><svg viewBox="0 0 320 98" role="img" aria-label="点入口 → 独立弹窗 → 菜单 on/off">
+<path d="M160 31v14H80v14m80-14h80v14" fill="none" stroke="currentColor"/>
+<rect x="96" y="3" width="128" height="29" rx="3"/><text x="160" y="22" text-anchor="middle">点入口</text><rect x="16" y="59" width="128" height="29" rx="3"/><text x="80" y="78" text-anchor="middle">独立弹窗</text><rect x="176" y="59" width="128" height="29" rx="3"/><text x="240" y="78" text-anchor="middle">菜单 on/off</text></svg></article><article id="scene-motion" class="card scene" data-find><h3>动效与数据状态入口</h3><p>只引用已确认的标准动效，说明整体还是条目、何时触发；不叠加不明的父子动效。状态先画，再确认数据值映射，不自动造状态。</p><pre>sec/2-活动
+├─ list/奖励@motion=rewards-entry
+└─ grp/报名@state=status
+   ├─ state=on
+   └─ state=off</pre><svg viewBox="0 0 320 98" role="img" aria-label="已有身份 → 标准动效 → 设计状态">
+<path d="M160 31v14H80v14m80-14h80v14" fill="none" stroke="currentColor"/>
+<rect x="96" y="3" width="128" height="29" rx="3"/><text x="160" y="22" text-anchor="middle">已有身份</text><rect x="16" y="59" width="128" height="29" rx="3"/><text x="80" y="78" text-anchor="middle">标准动效</text><rect x="176" y="59" width="128" height="29" rx="3"/><text x="240" y="78" text-anchor="middle">设计状态</text></svg></article></section>
+<section id="handoff"><h2><span>05</span> Figma 与 B2 的分工</h2><div class="grid handoff"><article class="card" data-find><h3>结构和素材</h3><p><strong>Figma 必标</strong> · 分屏、模块、可编辑文字、整图、组件状态与实际排布。</p><p><strong>B2 补问</strong> · 结构有歧义就回稿确认，不用 B2 重画。</p></article><article class="card" data-find><h3>接数据</h3><p><strong>Figma 必标</strong> · 标数据种类、准确字段、唯一模板与实际槽位；画需要的空态和设计默认。</p><p><strong>B2 补问</strong> · 确认字段合同、样例、槽位映射、缺省和状态值映射；正式接口地址由开发填。</p></article><article class="card" data-find><h3>操作与动效</h3><p><strong>Figma 必标</strong> · 画出入口、对象和已有状态；关系不唯一时明确标目标，动效有已定规则才引用。</p><p><strong>B2 补问</strong> · 确认动作、正式地址和动效规则／作用范围／触发；不得凭按钮名或效果外观猜。</p></article><article class="card" data-find><h3>语言与字体</h3><p><strong>Figma 必标</strong> · 保留实际要交付的变体、语言素材和可改文字。</p><p><strong>B2 补问</strong> · 补问实际语言、素材缺项、字体来源与授权、语言页地址。</p></article></div></section>
+<section id="check"><h2><span>06</span> 交稿自查</h2><ul><li data-find>我用的是 one-page 入口；没有用 mix/ 或自造前缀、参数。</li><li data-find>每屏标题外层、固定素材、可编辑文字和参考层各有清楚的职责。</li><li data-find>数据列表分清模板和固定槽；已画出的空状态、页码和页签都能定位目标。</li><li data-find>菜单、弹窗、语言入口和所有动作都有明确对象；没有把 B2 待确认事项当成已定。</li></ul></section>
+<footer><a href="#top">回到顶部 ↑</a></footer></main>
+<script>
+const search = document.querySelector('#search');
+const status = document.querySelector('#results');
+const entries = Array.from(document.querySelectorAll('[data-find]'), node => ({node, text: node.textContent.normalize('NFKC').toLowerCase()}));
+const groups = document.querySelectorAll('main section, [data-group]');
+search.closest('.search').hidden = false;
+function filter() {
+  const words = search.value.normalize('NFKC').toLowerCase().trim().split(/\s+/).filter(Boolean);
+  let count = 0;
+  for (const entry of entries) {
+    entry.node.hidden = !words.every(word => entry.text.includes(word));
+    if (!entry.node.hidden) count += 1;
+  }
+  for (const group of groups) group.hidden = !group.querySelector('[data-find]:not([hidden])');
+  status.textContent = !words.length ? '' : count ? '找到 ' + count + ' 项' : '没有匹配；试试前缀、参数或功能名。';
+}
+search.addEventListener('input', filter);
+for (const link of document.querySelectorAll('a[href^="#"]')) {
+  link.addEventListener('click', () => {
+    const target = document.getElementById(link.hash.slice(1));
+    if (target?.hidden) { search.value = ''; filter(); }
+  });
+}
+</script></body></html>
