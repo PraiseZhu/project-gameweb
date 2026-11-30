@@ -1,0 +1,13 @@
+{
+  "name": "gameweb-workflow-runner",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "wf": "node bin/workflow-run.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}
