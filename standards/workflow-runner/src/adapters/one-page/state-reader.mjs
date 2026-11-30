@@ -301,8 +301,9 @@ function computeUpstreamFingerprint(kind, ctx) {
   if (kind === 'f') {
     if (!entries.e || !state.scope) return null;
     const languages = state.scope.languages;
+    const eDirReal = realpathSync(entries.e.dir.dir);
     const manifest = readJsonInside(
-      realpathSync(entries.e.dir.dir),
+      eDirReal,
       join(entries.e.dir.dir, 'e-manifest.json'),
       'e-manifest.json',
     );
@@ -310,15 +311,25 @@ function computeUpstreamFingerprint(kind, ctx) {
       Object.entries(manifest.files ?? {}).filter(([p]) => p.startsWith('page/')),
     );
     if (!Object.keys(files).length) return null;
+    // browserRule comes from the E browser evidence (browser-screenshots.json
+    // .rule), exactly as f-proof.mjs verifyBrowserEvidence returns it. Missing
+    // or unreadable evidence fails closed rather than guessing a constant.
+    let browserRule = null;
+    try {
+      const index = JSON.parse(readFileSync(join(eDirReal, 'browser-screenshots.json'), 'utf8'));
+      if (typeof index?.rule === 'string' && index.rule) browserRule = index.rule;
+    } catch {
+      browserRule = null;
+    }
     const binding = {
       scopeVersion: state.scope.scopeVersion,
       languages,
-      d: approvalOutputRef(entries.d),
+      d: approvalOutputRef(entries.d, state.scope.scopeVersion),
       e: { kind: 'e-multilang', version: manifest.version, digest: entries.e.record.output.digest, scopeVersion: state.scope.scopeVersion },
       files,
-      browserRule: manifest.browserRule ?? 'onepage-e-browser/v1',
+      browserRule,
     };
-    if (!binding.d) return null;
+    if (!binding.d || !binding.browserRule) return null;
     return sha256Hex(binding);
   }
 
@@ -330,9 +341,10 @@ function computeUpstreamFingerprint(kind, ctx) {
   return null;
 }
 
-function approvalOutputRef(entry) {
+// inputs[0] shape per e-check.mjs: {kind,version,digest,scopeVersion}.
+function approvalOutputRef(entry, scopeVersion) {
   const o = entry?.record?.output;
-  return o ? { kind: o.kind, version: o.version, digest: o.digest } : null;
+  return o ? { kind: o.kind, version: o.version, digest: o.digest, scopeVersion } : null;
 }
 
 function manifestFiles(entry, metaName) {

@@ -91,14 +91,15 @@ export function dFingerprint({ c2, check, scope, stage = 'C3', pageVersion, file
 export { pageFileMap, writePagePack, sha256Hex, byteDigest, PAGE_FILES };
 
 // f-proof.mjs binding: sha256Hex({scopeVersion,languages,d,e,files,browserRule})
-export function fFingerprint({ e, scope, d, files }) {
+export function fFingerprint({ e, scope, d, files, browserRule = 'onepage-e-browser/v1' }) {
+  // e-check.mjs inputs[0] shape: {kind,version,digest,scopeVersion}
   return sha256Hex({
     scopeVersion: scope.scopeVersion,
     languages: scope.languages,
-    d: { kind: 'd-design-approved', version: d.output.version, digest: d.output.digest },
+    d: { kind: 'd-design-approved', version: d.output.version, digest: d.output.digest, scopeVersion: scope.scopeVersion },
     e: { kind: 'e-multilang', version: e.manifestVersion, digest: e.output.digest, scopeVersion: scope.scopeVersion },
     files,
-    browserRule: 'onepage-e-browser/v1',
+    browserRule,
   });
 }
 
@@ -230,6 +231,7 @@ export function buildRunDir({ stopAt = 'empty', multilang = false } = {}) {
     const eManifestVersion = digest();
     e = stageRecord({ stage: 'E', kind: 'e-multilang', path: 'e-manifest.json', version: eManifestVersion });
     writeJson(join(eDir, 'e.r1', 'e-manifest.json'), { schema: 'onepage-e-multilang/v1', scopeVersion: scope.scopeVersion, baseLanguage: scope.baseLanguage, targets: langs.filter((l) => l !== scope.baseLanguage), version: eManifestVersion, files: eFiles, inputs: [] });
+    writeJson(join(eDir, 'e.r1', 'browser-screenshots.json'), { rule: 'onepage-e-browser/v1', reportSha256: digest(), screenshots: [] });
     writeJson(join(eDir, 'e.r1', 'stage-record.json'), e);
     e.manifestVersion = eManifestVersion;
     ctx.e = e;

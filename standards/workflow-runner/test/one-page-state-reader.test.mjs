@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 import { join } from 'node:path';
 import { readOnePageState, StateReadError } from '../src/adapters/one-page/state-reader.mjs';
-import { buildRunDir, makeRunDir, writeJson, stageRecord, canonicalJson, dFingerprint, fFingerprint, pageFileMap } from './helpers/one-page-fixture.mjs';
+import { buildRunDir, makeRunDir, writeJson, stageRecord, canonicalJson, dFingerprint, fFingerprint, pageFileMap, sha256Hex } from './helpers/one-page-fixture.mjs';
 
 test('empty runDir -> stage empty, scope null', () => {
   const { runDir } = buildRunDir({ stopAt: 'empty' });
@@ -213,6 +213,28 @@ test('F gate fingerprint equals the f-proof binding sha256 (not e output.version
   const real = fFingerprint({ e, scope, d, files });
   assert.equal(state.fingerprint, real);
   assert.notEqual(state.fingerprint, state.entries.e.record.output.version);
+});
+
+// P0: the F binding MUST include d.scopeVersion (e-check inputs[0] shape) and
+// read browser.rule from the real E evidence, byte-identical to f-proof.mjs.
+test('F fingerprint requires d.scopeVersion and evidence browser.rule', () => {
+  const { runDir, scope, d, e } = buildRunDir({ stopAt: 'E', multilang: true });
+  const state = readOnePageState(runDir);
+  const files = Object.fromEntries(Object.entries(pageFileMap()).filter(([p]) => p.startsWith('page/')));
+  // independent recomputation of the exact f-proof.mjs binding object
+  const binding = {
+    scopeVersion: scope.scopeVersion,
+    languages: scope.languages,
+    d: { kind: 'd-design-approved', version: d.output.version, digest: d.output.digest, scopeVersion: scope.scopeVersion },
+    e: { kind: 'e-multilang', version: e.manifestVersion, digest: e.output.digest, scopeVersion: scope.scopeVersion },
+    files,
+    browserRule: 'onepage-e-browser/v1',
+  };
+  const expected = sha256Hex(binding);
+  assert.equal(state.fingerprint, expected);
+  // dropping d.scopeVersion must change the fingerprint (guards the fix)
+  const noScope = { ...binding, d: { kind: 'd-design-approved', version: d.output.version, digest: d.output.digest } };
+  assert.notEqual(state.fingerprint, sha256Hex(noScope));
 });
 
 // P1-1: stale F approval is dropped (parity with the D/xdsite stale cases).
