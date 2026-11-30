@@ -6,7 +6,7 @@
 
 本仓只接收已规范设计稿。旧未规范稿入口 project-unnamed-inventory 在本机不存在（2026-10-19 核验）；当前未确认替代入口，请先完成命名规范再使用本仓流程。
 
-独立分组：[one-page标准流程](standards/one-page/README.md)。以已定 HTML v1 为目标重新梳理制作与交付流程，独立于现有游戏项目；当前处于流程讨论阶段，尚未实现新的做页入口。下述链路仍指现有游戏项目。
+独立分组：[one-page标准流程](standards/one-page/README.md)。以已定 HTML v1 为目标的独立制作与交付链路：截至 2026-11-30，A～H 全链与 `auto-onepage` 编排代码已合入 `main`（合成夹具与本地门禁通过；全新真稿端到端终验仍在总 Issue `#151` 待完成）。下述链路仍指现有游戏项目。
 
 ## 链路
 
@@ -26,18 +26,23 @@ Project Gameweb/
 ├── .github/               # pr-gate / 夜间健康 / 内容保护 / 飞书命名文档 / 敏感信息扫描
 ├── skills/                # 一个游戏宣发页一个 skill，自包含、互不 import
 │   ├── yise-web-ui/       # 伊瑟。触发词 yisewebui / 伊瑟网页还原
-│   └── torchlight-web/    # 火炬之光。触发词 torchlightweb / 火炬网页还原
+│   ├── torchlight-web/    # 火炬之光。触发词 torchlightweb / 火炬网页还原
+│   └── ews-web/           # Etheria-ews。触发词 ews出页
 └── standards/             # 被多个 skill 引用的规范与工具链
-    ├── one-page/          # one-page标准流程：独立分组，当前为讨论与规范入口
+    ├── one-page/          # one-page标准流程：A～H 全链命令与 auto-onepage 编排
     ├── figma-naming/      # 图层命名规范（当前 v2.23）+ inventory/v2 ready 抽取
     ├── skill-shared/      # 伊瑟/火炬公共文件清单与漂移检查
     ├── design-policy/     # DESIGN.md YAML 解析与做页数字镜像
-    └── stop1-figma-pixel/ # 停 1 像素门真源
+    ├── stop1-figma-pixel/ # 停 1 像素门真源
+    └── workflow-runner/   # 通用弱模型流程编排内核与 Adapter 抽象
 ```
 
 ## 常用入口
 
 ```bash
+# one-page 标准流程（详见 standards/one-page/SKILL.md 与 README.md）
+npm --prefix standards/one-page run auto-onepage -- --input <JSON> --input-sha256 <SHA-256>
+
 # 出清单（已规范稿）
 cd standards/figma-naming/tool
 npm run inventory -- --file "<货架 Figma 链接>" --page <page-id>
