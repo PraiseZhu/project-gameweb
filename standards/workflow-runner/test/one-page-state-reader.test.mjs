@@ -1,6 +1,8 @@
-﻿import test from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, symlinkSync, writeFileSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+const require = createRequire(import.meta.url);
 import { join } from 'node:path';
 import { readOnePageState, StateReadError } from '../src/adapters/one-page/state-reader.mjs';
 import { buildRunDir, makeRunDir, writeJson, stageRecord, canonicalJson } from './helpers/one-page-fixture.mjs';
@@ -118,3 +120,64 @@ test('record output.path escaping runDir fails closed', () => {
   assert.throws(() => readOnePageState(runDir), StateReadError);
 });
 
+
+// P1-1: a D approval whose bound upstream fingerprint no longer matches the
+// current C3/C4+scope binding must NOT advance the chain (stale approval).
+test('stale D approval is dropped -> stage falls back to the D gate', () => {
+  const { runDir, scope } = buildRunDir({ stopAt: 'D', multilang: false });
+  // Replace the D manifest's fingerprint with a wrong one (upstream drifted).
+  const path = join(runDir + '.confirm-d', 'design-approved.json');
+  const manifest = JSON.parse(readFileSync(path, 'utf8'));
+  manifest.fingerprint = '0'.repeat(64);
+  writeFileSync(path, JSON.stringify(manifest));
+  const state = readOnePageState(runDir);
+  assert.equal(state.staleApprovals.d, true);
+  assert.notEqual(state.stage, 'D-passed');
+  assert.equal(state.stage, 'C4-passed');
+});
+
+test('fresh D approval with matching fingerprint stays passed', () => {
+  const { runDir, dFingerprint: fp } = buildRunDir({ stopAt: 'D', multilang: false });
+  const state = readOnePageState(runDir);
+  assert.equal(state.staleApprovals.d, false);
+  assert.equal(state.stage, 'D-passed');
+  assert.equal(state.entries.d.fingerprint, fp);
+});
+
+test('xdsite approval bound to an old source fingerprint is dropped', () => {
+  const { runDir } = buildRunDir({ stopAt: 'xdsite-approved', multilang: false });
+  const path = join(runDir + '.confirm-xdsite', 'xdsite-stakeholder-approved.json');
+  const manifest = JSON.parse(readFileSync(path, 'utf8'));
+  manifest.fingerprint = '0'.repeat(64);
+  writeFileSync(path, JSON.stringify(manifest));
+  const state = readOnePageState(runDir);
+  assert.equal(state.staleApprovals.xdsite, true);
+  assert.equal(state.stage, 'xdsite-built');
+});
+
+// P0-5: g-package writes nothing for needs-input/stopped; the adapter records
+// the outcome and the reader must surface a stable human gate.
+test('g outcome marker exposes G-needs-input gate with fingerprint/details', () => {
+  const { runDir } = buildRunDir({ stopAt: 'xdsite-approved', multilang: false });
+  mkdirSync(join(runDir, '.wf-confirm'), { recursive: true });
+  const fp = 'a'.repeat(64);
+  writeJson(join(runDir, '.wf-confirm', 'g-outcome.json'), {
+    status: 'needs-input', fingerprint: fp,
+    warnings: [{ code: 'DIRECTORY_SIZE' }], top10: [], totalBytes: 42, severity: 'yellow',
+  });
+  const state = readOnePageState(runDir);
+  assert.equal(state.stage, 'G-needs-input');
+  assert.equal(state.status, 'awaiting_human');
+  assert.equal(state.gOutcome.fingerprint, fp);
+});
+
+test('g outcome marker exposes G-stopped gate (defect, not size)', () => {
+  const { runDir } = buildRunDir({ stopAt: 'xdsite-approved', multilang: false });
+  mkdirSync(join(runDir, '.wf-confirm'), { recursive: true });
+  writeJson(join(runDir, '.wf-confirm', 'g-outcome.json'), {
+    status: 'stopped', problems: [{ reason: 'audit failed', returnTo: 'C4' }],
+  });
+  const state = readOnePageState(runDir);
+  assert.equal(state.stage, 'G-stopped');
+  assert.equal(state.status, 'awaiting_human');
+});

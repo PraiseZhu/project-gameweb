@@ -1,4 +1,4 @@
-﻿import test from 'node:test';
+import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -270,7 +270,8 @@ function advance(runDir, bin) {
     writeJson(joinPath(eDir, 'e.r1', 'e-manifest.json'), { version: rec.output.version });
     writeJson(joinPath(eDir, 'e.r1', 'stage-record.json'), rec);
   } else if (bin === 'xdsite-build') {
-    mkdirSync(joinPath(runDir, 'xdsite-deploy.r1'), { recursive: true });
-    writeJson(joinPath(runDir, 'xdsite-deploy.r1', 'xdsite-manifest.json'), { schema: 'onepage-xdsite-preview/v1', round: 1, fingerprint: '1'.repeat(64), files: {} });
+    const xRoot = runDir + '.xdsite';
+    mkdirSync(joinPath(xRoot, 'xdsite-deploy.r1'), { recursive: true });
+    writeJson(joinPath(xRoot, 'xdsite-deploy.r1', 'xdsite-manifest.json'), { schema: 'onepage-xdsite-preview/v1', round: 1, binding: {}, fingerprint: '1'.repeat(64), files: {} });
   }
 }

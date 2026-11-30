@@ -1,5 +1,5 @@
-﻿import { existsSync, lstatSync, realpathSync, readdirSync, readFileSync } from 'node:fs';
-import { basename, join, resolve, sep } from 'node:path';
+import { existsSync, lstatSync, realpathSync, readdirSync, readFileSync } from 'node:fs';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 
 export class StateReadError extends Error {
@@ -149,6 +149,32 @@ function scanScopeFiles(runDirReal) {
   return out;
 }
 
+function safeSiblingDir(path) {
+  try {
+    if (!existsSync(path)) return null;
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return null;
+    return realpathSync(path);
+  } catch {
+    return null;
+  }
+}
+
+function latestRoundDir(rootReal, prefix) {
+  let best = null;
+  for (const name of readdirSync(rootReal)) {
+    const match = ROUND_DIR_RE.exec(name);
+    if (!match || match[1] !== prefix) continue;
+    const round = Number(match[2]);
+    const path = join(rootReal, name);
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink()) throw corrupt(`轮次目录不能是符号链接: ${name}`);
+    if (!stat.isDirectory()) continue;
+    if (!best || round > best.round) best = { round, dir: path, name };
+  }
+  return best;
+}
+
 function latestC3CheckDir(runDirReal) {
   let best = null;
   for (const name of readdirSync(runDirReal)) {
@@ -164,25 +190,10 @@ function latestC3CheckDir(runDirReal) {
   return best;
 }
 
-function latestRoundDir(runDirReal, prefix) {
-  let best = null;
-  for (const name of readdirSync(runDirReal)) {
-    const match = ROUND_DIR_RE.exec(name);
-    if (!match || match[1] !== prefix) continue;
-    const round = Number(match[2]);
-    const path = join(runDirReal, name);
-    const stat = lstatSync(path);
-    if (stat.isSymbolicLink()) throw corrupt(`轮次目录不能是符号链接: ${name}`);
-    if (!stat.isDirectory()) continue;
-    if (!best || round > best.round) best = { round, dir: path, name };
-  }
-  return best;
-}
-
-function readStageRecordInDir(runDirReal, dir, label) {
+function readStageRecordInDir(rootReal, dir, label) {
   const path = join(dir, 'stage-record.json');
   if (!existsSync(path)) return null;
-  const record = readJsonInside(runDirReal, path, label);
+  const record = readJsonInside(rootReal, path, label);
   verifyStageRecordShape(record, label);
   return { path, record };
 }
@@ -224,13 +235,14 @@ function escapeRe(text) {
   return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function outputArtifactReal(rootReal, dirPath, record, label) {
-  const rel = record.output?.path;
-  if (typeof rel !== 'string' || !rel) return null;
-  const abs = resolve(dirPath, rel);
-  return assertInsideDir(rootReal, abs, `${label} 成果文件`);
-}
-
+/**
+ * Read an approval manifest's acceptance fingerprint. Real one-page stores the
+ * acceptance fingerprint inside the approval manifest (design-approved.json /
+ * f-design-approved.json / xdsite-stakeholder-approved.json), and it equals
+ * sha256Hex(binding) of the upstream acceptance — not the file digest and not
+ * output.version. When the manifest is missing/unreadable we return null so the
+ * caller can decide (never silently fall back to a wrong value).
+ */
 function approvalFingerprint(approvalDir) {
   const dirReal = realpathSync(approvalDir.dir);
   const recordPath = join(approvalDir.dir, 'stage-record.json');
@@ -239,22 +251,134 @@ function approvalFingerprint(approvalDir) {
   if (typeof rel !== 'string' || !rel) return null;
   const abs = resolve(approvalDir.dir, rel);
   assertInsideDir(dirReal, abs, 'approval 成果文件');
-  // The fingerprint bound by the human confirmation is the *acceptance*
-  // fingerprint stored inside the approval manifest, not the file digest.
   try {
     const manifest = JSON.parse(readFileSync(abs, 'utf8'));
     if (isDigest(manifest?.fingerprint)) return manifest.fingerprint;
   } catch {
-    /* fall through to file digest */
+    return null;
   }
-  return fileDigest(abs);
+  return null;
 }
 
 /**
- * Pure read-only scan of a one-page runDir.
- * Throws StateReadError only for corrupted / tampered layout (mapped by the adapter
- * to docs/cards/stage-record-corrupt.md) or missing runDir (mapped to missing-input).
+ * Compute the *upstream* acceptance fingerprint a gate binds, from the live
+ * upstream credentials. These formulas mirror one-page's d-proof/f-proof/
+ * inspectSiteSource exactly (canonical sha256 of the binding object) — read-only
+ * replication, no import of one-page sources.
  */
+function computeUpstreamFingerprint(kind, ctx) {
+  const { state, entries } = ctx;
+  const check = entries.c4 ?? entries.c3;
+  const page = entries.c2;
+
+  if (kind === 'd') {
+    if (!check || !page || !state.scope) return null;
+    const binding = {
+      pageVersion: page.record.output.version,
+      checkVersion: check.record.output.version,
+      scopeVersion: state.scope.scopeVersion,
+      checkDigest: check.record.output.digest,
+      stageVersion: check.record.version,
+      stage: entries.c4 ? 'C4' : 'C3',
+      language: state.scope.baseLanguage,
+      files: manifestFiles(entries.c2, 'c2-build-meta.json'),
+    };
+    if (!binding.files) return null;
+    return sha256Hex(binding);
+  }
+
+  if (kind === 'f') {
+    if (!entries.e || !state.scope) return null;
+    const languages = state.scope.languages;
+    const manifest = readJsonInside(
+      realpathSync(entries.e.dir.dir),
+      join(entries.e.dir.dir, 'e-manifest.json'),
+      'e-manifest.json',
+    );
+    const files = Object.fromEntries(
+      Object.entries(manifest.files ?? {}).filter(([p]) => p.startsWith('page/')),
+    );
+    if (!Object.keys(files).length) return null;
+    const binding = {
+      scopeVersion: state.scope.scopeVersion,
+      languages,
+      d: approvalOutputRef(entries.d),
+      e: { kind: 'e-multilang', version: manifest.version, digest: entries.e.record.output.digest, scopeVersion: state.scope.scopeVersion },
+      files,
+      browserRule: manifest.browserRule ?? 'onepage-e-browser/v1',
+    };
+    if (!binding.d) return null;
+    return sha256Hex(binding);
+  }
+
+  if (kind === 'xdsite') {
+    const build = entries.xdsite.build;
+    if (!build) return null;
+    return isDigest(build.sourceFingerprint) ? build.sourceFingerprint : null;
+  }
+  return null;
+}
+
+function approvalOutputRef(entry) {
+  const o = entry?.record?.output;
+  return o ? { kind: o.kind, version: o.version, digest: o.digest } : null;
+}
+
+function manifestFiles(entry, metaName) {
+  if (!entry) return null;
+  try {
+    const meta = JSON.parse(readFileSync(join(entry.dir.dir, metaName), 'utf8'));
+    return meta.files ?? null;
+  } catch {
+    return null;
+  }
+}
+
+// When a g-package round ends needs-input, the round dir carries no report; the
+// fingerprint/details the CLI printed are not persisted. Surface them when the
+// round wrote a marker file so confirmG can bind the size confirmation.
+function gReportNeedsInput(gRoot, gDir) {
+  if (!gRoot || !gDir) return null;
+  const reportPath = join(gDir.dir, 'g-report.json');
+  if (!existsSync(reportPath)) return null;
+  try {
+    const report = readJsonInside(gRoot, reportPath, 'g-report.json');
+    return {
+      fingerprint: isDigest(report.fingerprint) ? report.fingerprint : null,
+      warnings: Array.isArray(report.warnings) ? report.warnings : null,
+      top10: Array.isArray(report.top10) ? report.top10 : null,
+      totalBytes: typeof report.totalBytes === 'number' ? report.totalBytes : null,
+      problems: Array.isArray(report.problems) ? report.problems : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+// The real g-package CLI writes no round dir on needs-input/stopped; the
+// adapter persists that terminal outcome to .wf-confirm/g-outcome.json inside
+// the runDir so the next detectState can surface a stable human gate.
+function readGOutcomeMarker(runDirReal) {
+  const path = join(runDirReal, '.wf-confirm', 'g-outcome.json');
+  if (!existsSync(path)) return null;
+  try {
+    const parsed = readJsonInside(runDirReal, path, 'g-outcome.json');
+    if (!isPlainObject(parsed) || (parsed.status !== 'needs-input' && parsed.status !== 'stopped')) return null;
+    return {
+      status: parsed.status,
+      fingerprint: isDigest(parsed.fingerprint) ? parsed.fingerprint : null,
+      warnings: Array.isArray(parsed.warnings) ? parsed.warnings : null,
+      top10: Array.isArray(parsed.top10) ? parsed.top10 : null,
+      totalBytes: typeof parsed.totalBytes === 'number' ? parsed.totalBytes : null,
+      problems: Array.isArray(parsed.problems) ? parsed.problems : null,
+      reason: typeof parsed.reason === 'string' ? parsed.reason : null,
+      severity: typeof parsed.severity === 'string' ? parsed.severity : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function readOnePageState(runDir) {
   if (typeof runDir !== 'string' || !runDir.trim()) {
     throw new StateReadError('runDir 必填', 'MISSING_INPUT');
@@ -295,10 +419,13 @@ export function readOnePageState(runDir) {
   const c1Dir = latestRoundDir(runDirReal, 'c1');
   const c2Dir = latestRoundDir(runDirReal, 'c2');
   const c4Dir = latestRoundDir(runDirReal, 'c4');
-  const eRoot = existsSync(runDirReal + '.e') ? realpathSync(runDirReal + '.e') : null;
+  const eRoot = safeSiblingDir(runDirReal + '.e');
   const eDir = eRoot ? latestRoundDir(eRoot, 'e') : null;
-  const xdsiteDir = latestRoundDir(runDirReal, 'xdsite-deploy');
-  const gDir = latestRoundDir(runDirReal, 'g-package');
+  // xdsite / g rounds live in sibling output parents, never inside the runDir
+  const xdsiteRoot = safeSiblingDir(runDirReal + '.xdsite');
+  const xdsiteDir = xdsiteRoot ? latestRoundDir(xdsiteRoot, 'xdsite-deploy') : null;
+  const gRoot = safeSiblingDir(runDirReal + '.g');
+  const gDir = gRoot ? latestRoundDir(gRoot, 'g-package') : null;
 
   const bStages = stageFiles.filter((item) => item.stageLetter === 'B');
   const b1Record = b1Dir
@@ -322,9 +449,13 @@ export function readOnePageState(runDir) {
   const c2 = c2Dir ? readStageRecordInDir(runDirReal, c2Dir.dir, 'c2 stage-record.json') : null;
   const c3Dir = latestC3CheckDir(runDirReal);
   const c3 = c3Dir ? readStageRecordInDir(runDirReal, c3Dir.dir, 'c3 stage-record.json') : null;
-  const c4 = c4Dir ? readStageRecordInDir(runDirReal, c4Dir.dir, 'c4 stage-record.json') : null;
+  // real c4 layout: c4.rN/check/stage-record.json, patched page pack at c4.rN/build/
+  const c4 = c4Dir
+    ? readStageRecordInDir(runDirReal, join(c4Dir.dir, 'check'), 'c4 stage-record.json')
+    : null;
   const e = eDir ? readStageRecordInDir(eRoot, eDir.dir, 'e stage-record.json') : null;
-  const g = gDir ? readStageRecordInDir(runDirReal, gDir.dir, 'g-package stage-record.json') : null;
+  const g = gDir ? readStageRecordInDir(gRoot, gDir.dir, 'g-package stage-record.json') : null;
+  const gOutcome = readGOutcomeMarker(runDirReal);
 
   const runId = identity?.runId ?? basename(runDirReal);
   const approvals = findApprovalDirs(runDirReal);
@@ -342,7 +473,7 @@ export function readOnePageState(runDir) {
   if (xdsiteDir) {
     const manifestPath = join(xdsiteDir.dir, 'xdsite-manifest.json');
     if (existsSync(manifestPath)) {
-      const manifest = readJsonInside(runDirReal, manifestPath, 'xdsite-manifest.json');
+      const manifest = readJsonInside(xdsiteRoot, manifestPath, 'xdsite-manifest.json');
       if (!isPlainObject(manifest)) throw corrupt('xdsite-manifest.json 不是对象');
       xdsiteBuild = {
         round: xdsiteDir.round,
@@ -367,7 +498,7 @@ export function readOnePageState(runDir) {
     c1: c1 && c1Dir ? { dir: c1Dir, ...c1 } : null,
     c2: c2 && c2Dir ? { dir: c2Dir, ...c2 } : null,
     c3: c3 && c3Dir ? { dir: c3Dir, ...c3 } : null,
-    c4: c4 && c4Dir ? { dir: c4Dir, ...c4 } : null,
+    c4: c4 && c4Dir ? { dir: c4Dir, ...c4, pagePack: join(c4Dir.dir, 'build') } : null,
     d: d && dApproval ? { dir: dApproval, ...d, fingerprint: approvalFingerprint(dApproval) } : null,
     e: e && eDir ? { dir: eDir, ...e } : null,
     f: f && fApproval ? { dir: fApproval, ...f, fingerprint: approvalFingerprint(fApproval) } : null,
@@ -377,12 +508,35 @@ export function readOnePageState(runDir) {
         ? { dir: xdsiteApproval, ...xdsiteAppr, fingerprint: approvalFingerprint(xdsiteApproval) }
         : null,
     },
-    g: g && gDir ? { dir: gDir, ...g } : null,
+    g: g && gDir ? { dir: gDir, ...g, needsInput: gReportNeedsInput(gRoot, gDir) } : null,
     h: null,
   };
 
-  const stage = currentStage(entries);
-  const fingerprint = computeFingerprint(entries);
+  const partial = { entries, scope: latestScope, isMultilang, languages, baseLanguage };
+
+  // P1-1: a stale approval (its bound upstream fingerprint no longer matches the
+  // current upstream) must NOT advance the chain — drop it and stay at the gate.
+  const stale = { d: false, f: false, xdsite: false };
+  if (entries.d) {
+    const want = computeUpstreamFingerprint('d', { state: { scope: latestScope ? scopeSummary(latestScope) : null }, entries });
+    const have = entries.d.fingerprint;
+    // fail-closed: a missing/invalid approval fingerprint, or one we cannot
+    // recompute against live upstream, is never trusted to advance the chain.
+    if (!have || !want || want !== have) { stale.d = true; entries.d = null; }
+  }
+  if (entries.f) {
+    const want = computeUpstreamFingerprint('f', { state: { scope: latestScope ? scopeSummary(latestScope) : null }, entries });
+    const have = entries.f.fingerprint;
+    if (!have || !want || want !== have) { stale.f = true; entries.f = null; }
+  }
+  if (entries.xdsite.approval) {
+    const want = entries.xdsite.build?.sourceFingerprint ?? null;
+    const have = entries.xdsite.approval.fingerprint;
+    if (!have || !want || want !== have) { stale.xdsite = true; entries.xdsite.approval = null; }
+  }
+
+  const stage = currentStage(entries, { isMultilang, gOutcome });
+  const fingerprint = computeFingerprint(entries, { stale, gOutcome });
 
   return {
     stage,
@@ -392,39 +546,51 @@ export function readOnePageState(runDir) {
     runDir: runDirReal,
     runId,
     identity,
-    scope: latestScope ? {
-      path: latestScope.path,
-      serial: latestScope.serial,
-      scopeVersion: latestScope.record.scopeVersion,
-      recordDigest: latestScope.record.recordDigest ?? null,
-      fileKey: latestScope.record.fileKey ?? null,
-      nodeId: latestScope.record.nodeId ?? null,
-      fileVersion: latestScope.record.fileVersion ?? null,
-      languages,
-      baseLanguage,
-      platform: latestScope.record.platform ?? null,
-      link: latestScope.record.link ?? null,
-    } : null,
+    scope: latestScope ? scopeSummary(latestScope) : null,
     isMultilang,
     languages,
     baseLanguage,
     b2NeedsInput,
     b2Questions: b2Questions ?? null,
+    staleApprovals: stale,
+    gOutcome,
     entries,
   };
 }
 
-function currentStage(entries) {
+function scopeSummary(latestScope) {
+  return {
+    path: latestScope.path,
+    serial: latestScope.serial,
+    scopeVersion: latestScope.record.scopeVersion,
+    recordDigest: latestScope.record.recordDigest ?? null,
+    fileKey: latestScope.record.fileKey ?? null,
+    nodeId: latestScope.record.nodeId ?? null,
+    fileVersion: latestScope.record.fileVersion ?? null,
+    languages: latestScope.record.languages,
+    baseLanguage: latestScope.record.baseLanguage,
+    platform: latestScope.record.platform ?? null,
+    link: latestScope.record.link ?? null,
+  };
+}
+
+function currentStage(entries, ctx = {}) {
   if (entries.g?.record?.result === 'pass') return 'G-passed';
   if (entries.g?.record?.result === 'needs-input') return 'G-needs-input';
   if (entries.g?.record?.result === 'stopped') return 'G-stopped';
+  // no persisted round: the adapter-recorded terminal outcome is the gate.
+  if (ctx.gOutcome?.status === 'needs-input') return 'G-needs-input';
+  if (ctx.gOutcome?.status === 'stopped') return 'G-stopped';
   if (entries.xdsite.approval) return 'xdsite-approved';
   if (entries.xdsite.build) return 'xdsite-built';
   if (entries.f) return 'F-passed';
   if (entries.e?.record?.result === 'pass') return 'E-passed';
   if (entries.e?.record?.result === 'skipped') return 'E-skipped';
   if (entries.d) return 'D-passed';
-  if (entries.c4?.record?.result === 'pass' || (entries.c3?.record?.result === 'pass' && entries.c2?.record?.result === 'pass')) return 'C4-passed';
+  if (entries.c4?.record?.result === 'pass'
+      || (entries.c3?.record?.result === 'pass' && entries.c2?.record?.result === 'pass')) {
+    return 'C4-passed';
+  }
   if (entries.c2?.record?.result === 'pass') return 'C2-passed';
   if (entries.c1?.record?.result === 'pass') return 'C1-passed';
   if (entries.b3?.record?.result === 'pass') return 'B3-passed';
@@ -439,21 +605,30 @@ function currentStage(entries) {
 }
 
 function statusFor(stage) {
-  if (['D-passed', 'F-passed', 'xdsite-approved', 'G-passed'].includes(stage)) return 'complete';
-  // Human gates where confirm must be accepted by the engine's approval-guard:
-  if (['C4-passed', 'E-passed', 'xdsite-built', 'G-needs-input', 'G-stopped', 'A-scope-pending'].includes(stage)) {
+  // 'complete' is reserved for the terminal G-passed end state only.
+  // Gates awaiting human confirmation use 'awaiting_human' so the engine's
+  // approval-guard accepts `confirm`; every other stage is machine-drivable.
+  if (stage === 'G-passed') return 'complete';
+  if (['D-passed', 'F-passed', 'xdsite-approved'].includes(stage)) return 'gate_passed';
+  if (['A-scope-pending', 'B2-needs-input', 'C4-passed', 'E-passed', 'E-skipped',
+       'xdsite-built', 'G-needs-input', 'G-stopped'].includes(stage)) {
     return 'awaiting_human';
   }
-  if (stage === 'B2-needs-input') return 'awaiting_human';
   return 'running';
 }
 
-function computeFingerprint(entries) {
-  const gate = entries.d?.fingerprint ?? entries.f?.fingerprint ?? entries.xdsite.approval?.fingerprint;
-  if (gate) return gate;
+function computeFingerprint(entries, ctx = {}) {
+  // Bind the confirmation fingerprint to the *upstream acceptance* the human
+  // reviewed, not the approval file's own digest.
+  const gate = entries.d?.fingerprint
+    ?? entries.f?.fingerprint
+    ?? entries.xdsite.approval?.fingerprint
+    ?? entries.xdsite.build?.sourceFingerprint;
+  if (isDigest(gate)) return gate;
   const candidates = [
+    ctx.gOutcome?.fingerprint,
     entries.g?.record?.output?.version,
-    entries.xdsite.build?.sourceFingerprint ?? entries.xdsite.build?.manifestSha256,
+    entries.xdsite.build?.manifestSha256,
     entries.e?.record?.output?.version,
     entries.c4?.record?.output?.version,
     entries.c3?.record?.output?.version,
@@ -465,5 +640,5 @@ function computeFingerprint(entries) {
     entries.a?.record?.output?.version,
     entries.scope?.record?.scopeVersion,
   ];
-  return candidates.find((value) => typeof value === 'string' && SHA256_RE.test(value)) ?? null;
+  return candidates.find(isDigest) ?? null;
 }

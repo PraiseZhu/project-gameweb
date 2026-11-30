@@ -1,4 +1,4 @@
-﻿import { existsSync, lstatSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { readOnePageState, StateReadError } from './state-reader.mjs';
@@ -22,6 +22,32 @@ function materializeCredential(runDirReal, name, payload) {
   const path = join(dir, `${name}.json`);
   writeFileSync(path, bytes);
   return { path, sha256 };
+}
+
+const G_OUTCOME_FILE = 'g-outcome.json';
+function gOutcomePath(runDirReal) { return join(runDirReal, '.wf-confirm', G_OUTCOME_FILE); }
+function writeGOutcome(runDirReal, parsed) {
+  const dir = join(runDirReal, '.wf-confirm');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(gOutcomePath(runDirReal), JSON.stringify({
+    status: parsed.status ?? parsed.result,
+    fingerprint: parsed.fingerprint ?? null,
+    warnings: parsed.warnings ?? null,
+    top10: parsed.top10 ?? null,
+    totalBytes: parsed.totalBytes ?? null,
+    problems: parsed.problems ?? null,
+    reason: parsed.reason ?? null,
+    severity: parsed.severity ?? null,
+  }, null, 2) + '\n');
+}
+function clearGOutcome(runDirReal) {
+  try { rmSync(gOutcomePath(runDirReal)); } catch { /* absent */ }
+}
+export function readGOutcome(runDirReal) {
+  try {
+    const parsed = JSON.parse(readFileSync(gOutcomePath(runDirReal), 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch { return null; }
 }
 
 function parseJsonResult(stdout) {
@@ -64,10 +90,13 @@ export function createOnePageAdapter({ onePageDir, execCli } = {}) {
     const e = state.entries;
     const check = e.c4 ?? e.c3;
     if (!check) throw new Error('缺少 C 检查环节记录 (c3/c4)');
+    // P1-2: when a C4 patch round exists, its build/ holds the patched page
+    // pack; the live product to deploy is c4.rN/build, not the original c2.
+    const pagePack = e.c4?.pagePack ?? e.c2.dir.dir;
     const args = [
       '--check', check.path,
       '--check-version', check.record.output.version,
-      '--page-pack', e.c2.dir.dir,
+      '--page-pack', pagePack,
       '--page-version', e.c2.record.output.version,
       '--scope-version', state.scope.scopeVersion,
       '--handoff-pack', e.b3.dir.dir,
@@ -120,6 +149,9 @@ export function createOnePageAdapter({ onePageDir, execCli } = {}) {
   function eRunDir(state) { return `${state.runDir}.e`; }
   function gOutputParent(state) { return `${state.runDir}.g`; }
   function xdsiteOutputParent(state) { return `${state.runDir}.xdsite`; }
+  // one-page resolves --output via realpath on the deepest existing ancestor,
+  // so the sibling parent must exist before the CLI runs.
+  function ensureDir(path) { mkdirSync(path, { recursive: true }); return path; }
 
   // ---- detectState -----------------------------------------------------------
 
@@ -233,10 +265,10 @@ export function createOnePageAdapter({ onePageDir, execCli } = {}) {
       case 'D-passed': {
         if (!state.isMultilang) {
           if (options.skipXdsite) return gPlan(state, options, { skipXdsite: true });
-          const args = [...siteArgs(state), '--output', xdsiteOutputParent(state)];
+          const args = [...siteArgs(state), '--output', ensureDir(xdsiteOutputParent(state))];
           return run('xdsite', '单语跳过 E/F，进入 xdsite 需求方预览构建', 'xdsite-build', args);
         }
-        const args = [...approvalArgs(state), '--run-dir', eRunDir(state)];
+        const args = [...approvalArgs(state), '--run-dir', ensureDir(eRunDir(state))];
         return run('E', '多语进入 E 多语言构建', 'e-build', args);
       }
 
@@ -251,7 +283,7 @@ export function createOnePageAdapter({ onePageDir, execCli } = {}) {
         };
 
       case 'F-passed': {
-        const args = [...siteArgs(state), '--output', xdsiteOutputParent(state)];
+        const args = [...siteArgs(state), '--output', ensureDir(xdsiteOutputParent(state))];
         return run('xdsite', 'F 已通过，进入 xdsite 需求方预览构建', 'xdsite-build', args);
       }
 
@@ -321,7 +353,7 @@ export function createOnePageAdapter({ onePageDir, execCli } = {}) {
       ...(options.skipConfirmationSha256 ? ['--skip-confirmation-sha256', options.skipConfirmationSha256] : []),
       ...(options.sizeConfirmation ? ['--size-confirmation', options.sizeConfirmation] : []),
       ...(options.sizeConfirmationSha256 ? ['--size-confirmation-sha256', options.sizeConfirmationSha256] : []),
-      '--output', gOutputParent(state),
+      '--output', ensureDir(gOutputParent(state)),
     ];
     return run('G', skipXdsite ? '获明确同意后跳过 xdsite，进入 G 干净交付包' : 'xdsite 已签发，进入 G 干净交付包', 'g-package', args);
   }
@@ -351,16 +383,26 @@ export function createOnePageAdapter({ onePageDir, execCli } = {}) {
     const args = step?.args ?? [];
     if (!binName) throw new Error('executeStep requires step.bin');
     const result = runner.run(binName, args);
-    return handleCliResult(binName, result);
+    return handleCliResult(binName, result, state);
   }
 
-  function handleCliResult(binName, result) {
-    if (!result.ok) {
-      throw cliError(binName, result);
-    }
+  function handleCliResult(binName, result, state) {
     const parsed = parseJsonResult(result.stdout);
+    const status = parsed?.status ?? parsed?.result;
+    // g-package writes nothing to disk for needs-input/stopped; persist the
+    // terminal outcome so the next detectState exposes the human gate.
+    if (binName === 'g-package' && state?.runDir
+        && (status === 'needs-input' || status === 'stopped')) {
+      writeGOutcome(state.runDir, parsed ?? { status });
+      return { ok: true, result, parsed, terminal: status };
+    }
+    if (binName === 'g-package' && status === 'pass' && state?.runDir) {
+      clearGOutcome(state.runDir);
+    }
+    if (!result.ok) {
+      throw cliError(binName, result, parsed);
+    }
     if (parsed) {
-      const status = parsed.status ?? parsed.result;
       if (status === 'fail' || status === 'stopped' || parsed.ok === false) {
         throw cliError(binName, result, parsed);
       }
@@ -426,7 +468,15 @@ export function createOnePageAdapter({ onePageDir, execCli } = {}) {
   // + shown-fp prefix or full fingerprint).
   function confirmA(state, credential, options) {
     const scope = state.scope;
-    const shownFp = options.shownFp ?? options.shown_fp ?? state.fingerprint;
+    // P1-3: --shown-fp is the fingerprint PREFIX the user was shown and must
+    // be supplied explicitly by the caller. Never fall back to the on-disk
+    // fingerprint, which would rubber-stamp whatever is there.
+    const shownFp = options.shownFp ?? options.shown_fp ?? credential?.fingerprint;
+    if (typeof shownFp !== 'string' || !/^[0-9a-f]{8,64}$/.test(shownFp)) {
+      const err = new Error('A-scope confirm requires the fingerprint prefix the user was shown (options.shownFp); refusing to derive it from disk');
+      err.code = 'MISSING_INPUT';
+      throw err;
+    }
     const args = [
       '--url', options.url ?? scope?.link ?? '',
       '--languages', options.languages ?? (scope?.languages ?? []).join(','),
@@ -447,7 +497,16 @@ export function createOnePageAdapter({ onePageDir, execCli } = {}) {
 
   function confirmD(state, quote, options) {
     const e = state.entries;
-    const fingerprint = e.d?.fingerprint ?? options.acceptanceFingerprint ?? state.fingerprint;
+    // P0-3: bind the acceptance fingerprint for THIS gate. At the pre-D gate
+    // entries.d is not present yet, so the fingerprint is whatever the caller
+    // verified (options.acceptanceFingerprint) or the live state fingerprint
+    // that approval-guard already matched against the user's shown value.
+    const fingerprint = options.acceptanceFingerprint ?? state.fingerprint;
+    if (!isDigest(fingerprint)) {
+      const err = new Error('D confirm requires the live acceptance fingerprint');
+      err.code = 'MISSING_INPUT';
+      throw err;
+    }
     const confirmation = materializeCredential(state.runDir, 'd-confirmation', {
       schema: 'onepage-d-dialogue-confirmation/v1',
       designer: quote,
@@ -455,10 +514,11 @@ export function createOnePageAdapter({ onePageDir, execCli } = {}) {
       fingerprint,
     });
     const check = e.c4 ?? e.c3;
+    const pagePack = e.c4?.pagePack ?? e.c2.dir.dir;
     const args = [
       '--check', check.path,
       '--check-version', check.record.output.version,
-      '--page-pack', e.c2.dir.dir,
+      '--page-pack', pagePack,
       '--page-version', e.c2.record.output.version,
       '--scope-version', state.scope.scopeVersion,
       '--confirmation', confirmation.path,
@@ -472,7 +532,12 @@ export function createOnePageAdapter({ onePageDir, execCli } = {}) {
 
   function confirmF(state, quote, options) {
     const e = state.entries;
-    const fingerprint = e.f?.fingerprint ?? options.fFingerprint ?? state.fingerprint;
+    const fingerprint = options.acceptanceFingerprint ?? options.fFingerprint ?? state.fingerprint;
+    if (!isDigest(fingerprint)) {
+      const err = new Error('F confirm requires the live acceptance fingerprint');
+      err.code = 'MISSING_INPUT';
+      throw err;
+    }
     const confirmation = materializeCredential(state.runDir, 'f-confirmation', {
       schema: 'onepage-f-dialogue-confirmation/v1',
       designer: quote,
@@ -498,11 +563,26 @@ export function createOnePageAdapter({ onePageDir, execCli } = {}) {
   function confirmXdsite(state, quote, options) {
     const e = state.entries;
     const build = e.xdsite.build;
+    if (!build) {
+      const err = new Error('xdsite confirm requires a built deploy round');
+      err.code = 'MISSING_INPUT';
+      throw err;
+    }
+    // Deploy-confirmation is produced by the xdsite:deploy step / operator and
+    // must be handed in via options; we never fabricate it.
+    if (typeof options.deployConfirmation !== 'string' || !options.deployConfirmation) {
+      const err = new Error('xdsite approve requires --deploy-confirmation (the deploy step credential path) via options.deployConfirmation');
+      err.code = 'MISSING_INPUT';
+      throw err;
+    }
+    // The stakeholder dialogue confirmation is the one credential the adapter
+    // is allowed to materialize from the user quote.
+    const fingerprint = options.acceptanceFingerprint ?? build.sourceFingerprint ?? state.fingerprint;
     const confirmation = materializeCredential(state.runDir, 'xdsite-confirmation', {
       schema: 'onepage-xdsite-stakeholder-dialogue/v1',
       stakeholder: quote,
       basis: quote,
-      fingerprint: state.fingerprint,
+      fingerprint,
       manifestSha256: build.manifestSha256,
       receiptSha256: options.receiptSha256 ?? '',
       previewUrl: options.previewUrl ?? '',
@@ -515,7 +595,7 @@ export function createOnePageAdapter({ onePageDir, execCli } = {}) {
       '--target-sha256', options.targetSha256 ?? '',
       '--live', options.live ?? '',
       '--live-sha256', options.liveSha256 ?? '',
-      '--deploy-confirmation', options.deployConfirmation ?? '',
+      '--deploy-confirmation', options.deployConfirmation,
       '--deploy-confirmation-sha256', options.deployConfirmationSha256 ?? '',
       '--receipt', options.receipt ?? '',
       '--receipt-sha256', options.receiptSha256 ?? '',
@@ -529,16 +609,55 @@ export function createOnePageAdapter({ onePageDir, execCli } = {}) {
   }
 
   function confirmG(state, options) {
+    // P0-5: 'G-stopped' is a defect (cleanliness audit / post-pack verify
+    // failure), NOT a size-over-limit wait. It must be routed to a human and
+    // must never silently re-run g-package, which would just stop again.
+    if (state.stage === 'G-stopped') {
+      const err = new Error('G stopped on a defect (audit/post-pack-verify); route to a human, do not re-run g-package');
+      err.code = 'CLI_STEP_FAILED';
+      throw err;
+    }
+    const e = state.entries;
     const args = [
       ...siteArgs(state),
-      '--xdsite-record', state.entries.xdsite.approval.path,
-      '--xdsite-version', state.entries.xdsite.approval.record.output.version,
-      ...(options.sizeConfirmation ? ['--size-confirmation', options.sizeConfirmation] : []),
-      ...(options.sizeConfirmationSha256 ? ['--size-confirmation-sha256', options.sizeConfirmationSha256] : []),
-      '--output', gOutputParent(state),
+      '--xdsite-record', e.xdsite.approval.path,
+      '--xdsite-version', e.xdsite.approval.record.output.version,
+      '--output', ensureDir(gOutputParent(state)),
     ];
+    // When the round went needs-input on size, g-package requires a compliant
+    // onepage-g-size-confirmation/v1 bound to the current round fingerprint.
+    if (state.stage === 'G-needs-input') {
+      // Bind the size confirmation to the exact fingerprint/details the
+      // g-package run reported (recorded in the outcome marker).
+      const outcome = state.gOutcome ?? {};
+      const fingerprint = options.sizeFingerprint ?? outcome.fingerprint ?? state.fingerprint;
+      const details = options.sizeDetails ?? {
+        warnings: outcome.warnings ?? [],
+        top10: outcome.top10 ?? [],
+        totalBytes: outcome.totalBytes ?? 0,
+      };
+      const confirmation = options.sizeConfirmation
+        ? { path: options.sizeConfirmation, sha256: options.sizeConfirmationSha256 }
+        : materializeCredential(state.runDir, 'g-size-confirmation', {
+            schema: 'onepage-g-size-confirmation/v1',
+            fingerprint,
+            actor: options.actor ?? 'user',
+            basis: options.basis ?? 'size over limit approved by human',
+            details,
+          });
+      args.push('--size-confirmation', confirmation.path, '--size-confirmation-sha256', confirmation.sha256);
+    }
     const result = runner.run('g-package', args);
-    if (!result.ok) throw cliError('g:package', result, parseJsonResult(result.stdout));
+    const parsed = parseJsonResult(result.stdout);
+    const status = parsed?.status ?? parsed?.result;
+    if (status === 'needs-input' || status === 'stopped') {
+      // Persist the reported fingerprint/details so readOnePageState exposes a
+      // stable G-needs-input / G-stopped gate on the next plan cycle.
+      writeGOutcome(state.runDir, parsed ?? { status });
+      return { ok: true, result, parsed, terminal: status };
+    }
+    if (!result.ok) throw cliError('g:package', result, parsed);
+    clearGOutcome(state.runDir);
     return { ok: true, result };
   }
 
