@@ -1,0 +1,259 @@
+import { createNextAction, validateNextAction } from './protocol.mjs';
+import { verifyHumanConfirmation } from './approval-guard.mjs';
+
+const TERMINAL_ACTIONS = new Set(['SHOW_CARD', 'WAIT_HUMAN', 'BLOCKED']);
+
+function isNonEmptyString(value) {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function stateStage(state) {
+  return isNonEmptyString(state?.stage) ? state.stage : 'unknown';
+}
+
+function stateFingerprint(state) {
+  return isNonEmptyString(state?.fingerprint) ? state.fingerprint : null;
+}
+
+function stateReworkCount(state) {
+  const value = Number(state?.rework_count);
+  return Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
+}
+
+export function createWorkflowEngine({
+  registry,
+  packageRoot,
+  maxAutoSteps = 10,
+  maxReworkLoops = 3,
+}) {
+  if (!registry || typeof registry.get !== 'function') {
+    throw new Error('engine requires an AdapterRegistry');
+  }
+  if (!isNonEmptyString(packageRoot)) {
+    throw new Error('engine requires packageRoot');
+  }
+
+  function fail(action, { workflow, runDir, stage, reason, readDoc }) {
+    return createNextAction({
+      workflow,
+      run_dir: runDir,
+      stage: stage || 'unknown',
+      action,
+      summary: reason || 'blocked',
+      read_doc: readDoc ?? null,
+      reason: reason ?? null,
+    });
+  }
+
+  function emit(payload, adapter) {
+    const out = createNextAction(payload);
+    const check = validateNextAction(out, { packageRoot });
+    if (check.ok) return out;
+    return fail('BLOCKED', {
+      workflow: payload.workflow,
+      runDir: payload.run_dir,
+      stage: payload.stage,
+      reason: `invalid adapter output: ${check.errors.join('; ')}`,
+      readDoc: null,
+    });
+  }
+
+  function normalizePlan(plan, { workflow, runDir, state }) {
+    const base = isPlainObject(plan) ? plan : {};
+    const mapped = {
+      workflow,
+      run_dir: runDir,
+      stage: base.stage ?? stateStage(state),
+      action: base.action ?? 'WAIT_HUMAN',
+      summary: base.summary ?? null,
+      command: base.command ?? null,
+      card_spec: base.card_spec ?? null,
+      preview_url: base.preview_url ?? null,
+      rework_target: base.rework_target ?? null,
+      read_doc: base.read_doc ?? null,
+      reason: base.reason ?? null,
+    };
+    return { mapped, meta: { autoChain: base.autoChain === true, step: base.step ?? null, done: base.done === true, ambiguous: base.ambiguous === true } };
+  }
+
+  function blockedFromError(err, adapter, { workflow, runDir, stage }) {
+    let card = null;
+    let reason = err instanceof Error ? err.message : String(err);
+    try {
+      const mapped = adapter?.mapErrorToCard ? adapter.mapErrorToCard(err) : null;
+      if (isPlainObject(mapped)) {
+        if (isNonEmptyString(mapped.card)) card = mapped.card;
+        if (isNonEmptyString(mapped.reason)) reason = mapped.reason;
+      }
+    } catch {
+      card = null;
+    }
+    return emit({
+      workflow,
+      run_dir: runDir,
+      stage,
+      action: 'BLOCKED',
+      summary: reason,
+      read_doc: card,
+      reason,
+    });
+  }
+
+  async function resolveAdapter(workflow) {
+    const adapter = registry.get(workflow);
+    return adapter;
+  }
+
+  async function start({ workflow, runDir, options = {} }) {
+    const adapter = await resolveAdapter(workflow);
+    if (!adapter) {
+      return fail('BLOCKED', { workflow, runDir, stage: 'unknown', reason: `unknown workflow: ${workflow}` });
+    }
+    try {
+      const state = await adapter.detectState(runDir);
+      const plan = await adapter.planNext(state, { ...options, start: true });
+      const { mapped } = normalizePlan(plan, { workflow, runDir, state });
+      return emit(mapped);
+    } catch (err) {
+      return blockedFromError(err, adapter, { workflow, runDir, stage: 'start' });
+    }
+  }
+
+  async function next({ workflow, runDir, options = {} }) {
+    const adapter = await resolveAdapter(workflow);
+    if (!adapter) {
+      return fail('BLOCKED', { workflow, runDir, stage: 'unknown', reason: `unknown workflow: ${workflow}` });
+    }
+    let stage = 'unknown';
+    try {
+      let state = await adapter.detectState(runDir);
+      stage = stateStage(state);
+      for (let stepIndex = 0; ; stepIndex += 1) {
+        const plan = await adapter.planNext(state, options);
+        const { mapped, meta } = normalizePlan(plan, { workflow, runDir, state });
+        stage = mapped.stage;
+        if (!['RUN_NEXT','SHOW_CARD','WAIT_HUMAN','BLOCKED'].includes(mapped.action)) {
+          return emit({ ...mapped, action: 'INVALID' });
+        }
+        if (meta.done || TERMINAL_ACTIONS.has(mapped.action) || mapped.action !== 'RUN_NEXT' || !meta.autoChain) {
+          return emit(mapped);
+        }
+        if (stepIndex >= maxAutoSteps) {
+          return emit({
+            ...mapped,
+            action: 'BLOCKED',
+            summary: `auto-chain exceeded maxAutoSteps=${maxAutoSteps}`,
+            read_doc: 'rework-loop-limit',
+            reason: 'auto chain safety limit reached',
+          });
+        }
+        await adapter.executeStep(meta.step ?? { stage: mapped.stage }, { state, options });
+        state = await adapter.detectState(runDir);
+        stage = stateStage(state);
+      }
+    } catch (err) {
+      return blockedFromError(err, adapter, { workflow, runDir, stage });
+    }
+  }
+
+  async function status({ workflow, runDir, options = {} }) {
+    const adapter = await resolveAdapter(workflow);
+    if (!adapter) {
+      return fail('BLOCKED', { workflow, runDir, stage: 'unknown', reason: `unknown workflow: ${workflow}` });
+    }
+    try {
+      const state = await adapter.detectState(runDir);
+      const plan = await adapter.planNext(state, { ...options, status: true });
+      const { mapped } = normalizePlan(plan, { workflow, runDir, state });
+      return emit({ ...mapped, command: null });
+    } catch (err) {
+      return blockedFromError(err, adapter, { workflow, runDir, stage: 'status' });
+    }
+  }
+
+  async function confirm({ workflow, runDir, confirmationText, actualFingerprint, options = {} }) {
+    const adapter = await resolveAdapter(workflow);
+    if (!adapter) {
+      return fail('BLOCKED', { workflow, runDir, stage: 'unknown', reason: `unknown workflow: ${workflow}` });
+    }
+    let stage = 'confirm';
+    try {
+      const state = await adapter.detectState(runDir);
+      stage = stateStage(state);
+      if (state?.status !== 'awaiting_human') {
+        return emit({
+          workflow,
+          run_dir: runDir,
+          stage,
+          action: 'BLOCKED',
+          summary: 'state is not at a human confirmation gate',
+          reason: 'not_at_human_gate',
+        });
+      }
+      const verdict = verifyHumanConfirmation({
+        confirmationText,
+        expectedFingerprint: stateFingerprint(state),
+        actualFingerprint,
+      });
+      if (!verdict.ok) {
+        return emit({
+          workflow,
+          run_dir: runDir,
+          stage,
+          action: 'BLOCKED',
+          summary: verdict.reason,
+          read_doc: verdict.read_doc,
+          reason: verdict.problems.join(', '),
+        });
+      }
+      await adapter.executeStep({ type: 'confirm', stage }, { state, credential: verdict.credential, options });
+      const nextState = await adapter.detectState(runDir);
+      const plan = await adapter.planNext(nextState, options);
+      const { mapped } = normalizePlan(plan, { workflow, runDir, state: nextState });
+      return emit(mapped);
+    } catch (err) {
+      return blockedFromError(err, adapter, { workflow, runDir, stage });
+    }
+  }
+
+  async function rework({ workflow, runDir, feedback = {}, options = {} }) {
+    const adapter = await resolveAdapter(workflow);
+    if (!adapter) {
+      return fail('BLOCKED', { workflow, runDir, stage: 'unknown', reason: `unknown workflow: ${workflow}` });
+    }
+    let stage = 'rework';
+    try {
+      const state = await adapter.detectState(runDir);
+      stage = stateStage(state);
+      if (stateReworkCount(state) >= maxReworkLoops) {
+        return emit({
+          workflow,
+          run_dir: runDir,
+          stage,
+          action: 'BLOCKED',
+          summary: `rework loops reached maxReworkLoops=${maxReworkLoops}`,
+          read_doc: 'rework-loop-limit',
+          reason: 'rework loop limit reached',
+        });
+      }
+      const plan = await adapter.planRework(state, feedback);
+      const { mapped, meta } = normalizePlan(plan, { workflow, runDir, state });
+      if (meta.ambiguous) {
+        return emit({
+          ...mapped,
+          action: 'WAIT_HUMAN',
+          reason: mapped.reason ?? 'ambiguous rework routing',
+        });
+      }
+      return emit(mapped);
+    } catch (err) {
+      return blockedFromError(err, adapter, { workflow, runDir, stage });
+    }
+  }
+
+  return { start, next, status, confirm, rework };
+}
