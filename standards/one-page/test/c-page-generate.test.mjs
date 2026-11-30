@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { pillowPython } from './helpers/python.mjs';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { once } from 'node:events';
+import { fileURLToPath } from 'node:url';
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -36,7 +38,7 @@ function frame(id, name, children = [], props = {}) {
 }
 
 function png(alpha, width = 8, mode = 'RGBA') {
-  return execFileSync('python3', ['-B', '-c', 'from PIL import Image; import sys; im=Image.new(sys.argv[3], (int(sys.argv[2]),8)); color=(99,130,211,255); im.paste(color if sys.argv[3]=="RGBA" else color[:3], (0,0,im.width,8)); im.putpixel((1,1),(189,65,29,int(sys.argv[1])) if sys.argv[3]=="RGBA" else (189,65,29)); im.save(sys.stdout.buffer,"PNG")', String(alpha), String(width), mode]);
+  return execFileSync(pillowPython(), ['-B', '-c', 'from PIL import Image; import sys; im=Image.new(sys.argv[3], (int(sys.argv[2]),8)); color=(99,130,211,255); im.paste(color if sys.argv[3]=="RGBA" else color[:3], (0,0,im.width,8)); im.putpixel((1,1),(189,65,29,int(sys.argv[1])) if sys.argv[3]=="RGBA" else (189,65,29)); im.save(sys.stdout.buffer,"PNG")', String(alpha), String(width), mode]);
 }
 
 async function golden(context, settings = {}) {
@@ -111,7 +113,7 @@ async function golden(context, settings = {}) {
     return response({ images: { [id]: 'https://cdn.c1.test/' + id + '/' + format + '?signed=do-not-persist' } });
   };
   return { root, calls, bytes, foreign, downloads, options: { pack: isolated, runDir: join(root, 'runs', 'c1'), expectVersion: b3.version,
-    scopeVersion: b3.scopeVersion, consumerContract: HANDOFF_CONSUMER, tokenValue, fetchImpl } };
+    scopeVersion: b3.scopeVersion, consumerContract: HANDOFF_CONSUMER, tokenValue, fetchImpl, python: pillowPython() } };
 }
 import { runCGenerate } from '../src/c-page-generate.mjs';
 import { runCCheck as checkPage } from '../src/c-check/index.mjs';
@@ -171,7 +173,7 @@ test('C3：真实 C2 成品经 Chromium 与独立合成参考生成三图；缺�
     const refs = join(root, 'refs');
     mkdirSync(out);
     mkdirSync(refs);
-    const reference = execFileSync('python3', ['-c', 'from PIL import Image; import sys; Image.new("RGB", (1280,720), "white").save(sys.stdout.buffer, "PNG")']);
+    const reference = execFileSync(pillowPython(), ['-c', 'from PIL import Image; import sys; Image.new("RGB", (1280,720), "white").save(sys.stdout.buffer, "PNG")']);
     writeFileSync(join(refs, 'reference.png'), reference);
     const index = Buffer.from(JSON.stringify({ schema: 'onepage-pixel-reference/v1', baseLanguage: meta.baseLanguage,
       scopeVersion: meta.scopeVersion, b3Digest: meta.b3.digest,
@@ -235,7 +237,7 @@ test('CLI 按独立外传版本、清单 SHA 和契约出包', async (context) =
 function generateCli(root, options) {
   const contract = join(root, 'contract.json');
   writeFileSync(contract, JSON.stringify(options.consumerContract));
-  const result = JSON.parse(execFileSync(process.execPath, [new URL('../bin/c-generate.mjs', import.meta.url).pathname,
+  const result = JSON.parse(execFileSync(process.execPath, [fileURLToPath(new URL('../bin/c-generate.mjs', import.meta.url)),
     '--pack', options.pack, '--expect-version', options.expectVersion, '--scope-version', options.scopeVersion,
     '--consumer-contract', contract, '--assets-pack', options.assetsPack, '--assets-version', options.assetsVersion,
     '--assets-sha256', options.assetsSha256, '--run-dir', options.runDir], { env: { ...process.env, ONEPAGE_FONT_DIRS: '' } }));
@@ -691,7 +693,7 @@ test('C3 Chromium：单页分页逐动作验隐藏并签发，错误显示阻断
     const refDir = join(root,'refs');
     mkdirSync(out);
     mkdirSync(refDir);
-    const reference = execFileSync('python3',['-B','-c','from PIL import Image; import sys; Image.new("RGB",(1280,720),"white").save(sys.stdout.buffer,"PNG")']);
+    const reference = execFileSync(pillowPython(),['-B','-c','from PIL import Image; import sys; Image.new("RGB",(1280,720),"white").save(sys.stdout.buffer,"PNG")']);
     writeFileSync(join(refDir,'default.png'),reference);
     const index = Buffer.from(JSON.stringify({ schema:'onepage-pixel-reference/v1', baseLanguage:meta.baseLanguage, scopeVersion:meta.scopeVersion,
       b3Digest:meta.b3.digest, screens:[{ end:'pc',nodeId:'10:2',viewport:{width:1280,height:720},path:'default.png',sha256:byteDigest(reference) }] }));
@@ -864,7 +866,7 @@ test('C3 Chromium：独立双端参考正式签发、移走来源后验包，并
     writeFileSync(contractPath, JSON.stringify(HANDOFF_CONSUMER));
     const args = ['--pack', product.pack, '--expect-version', product.version, '--scope-version', product.scopeVersion,
       '--out', out, '--handoff-pack', options.pack, '--consumer-contract', contractPath, '--references', references.path];
-    const cli = new URL('../bin/c-check.mjs', import.meta.url).pathname;
+    const cli = fileURLToPath(new URL('../bin/c-check.mjs', import.meta.url));
     const run = (stage, digest) => measureStage('C3 c-check CLI: ' + stage, async () => {
       try {
         const { stdout } = await promisify(execFile)(process.execPath, [cli, ...args, '--references-sha256', digest],
@@ -908,7 +910,7 @@ test('C3 Chromium：独立双端参考正式签发、移走来源后验包，并
     assert.equal(missing.exit, 1);
     assert.ok(missing.result.rounds[0].findings.some((row) => row.check === 'D04' && row.status === 'not_run'));
     archive(missing.result.rounds[0].root, 'composite-missing-reference');
-    const wrongPng = execFileSync('python3', ['-B','-c','from PIL import Image; import sys; Image.new("RGB",(1280,720),"black").save(sys.stdout.buffer,"PNG")']);
+    const wrongPng = execFileSync(pillowPython(), ['-B','-c','from PIL import Image; import sys; Image.new("RGB",(1280,720),"black").save(sys.stdout.buffer,"PNG")']);
     writeFileSync(join(references.directory, first.path), wrongPng);
     references.index.screens.unshift({ ...first, sha256: byteDigest(wrongPng) });
     const wrong = await run('wrong reference',writeIndex());
