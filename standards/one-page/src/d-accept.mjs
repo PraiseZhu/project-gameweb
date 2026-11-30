@@ -63,6 +63,7 @@ export function approve(options) {
     writeFileSync(join(scratch, 'stage-record.json'), json(record), { flag: 'wx' });
     const checked = checkEntry(join(scratch, 'stage-record.json'), { ...options, expectedStage: 'D', expectedOutputKind: APPROVED, expectedOutputVersion: version });
     requireD(checked.ok, checked.reason);
+    options.beforePublish?.(join(destination,'stage-record.json'),json(record));
     renameSync(scratch, destination);
     return { status: 'pass', version, record: join(destination, 'stage-record.json') };
   } finally { rmSync(scratch, { force: true, recursive: true }); }

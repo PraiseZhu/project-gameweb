@@ -30,7 +30,7 @@ function publish(options, accepted, files, verify, extra = []) {
       mkdirSync(dirname(target),{ recursive:true });
       writeFileSync(target,bytes,{ flag:'wx' });
     }
-    verify(scratch);
+    verify(scratch,output);
     try { lstatSync(output); throw new Error('输出已存在'); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
     renameSync(scratch,output);
@@ -61,9 +61,10 @@ export function approveF(options) {
   const manifest = json({ ...body,version });
   const stage = buildStageRecord({ stage:'F',round:1,result:'pass',inputs:[accepted.binding.d,accepted.binding.e],
     output:{ kind:F_KIND,version,path:F_FILE,digest:byteDigest(manifest) } });
-  const output = publish(options,accepted,[[F_FILE,manifest],['stage-record.json',json(stage)],['confirmation.json',confirmation.bytes]],(root) => {
+  const output = publish(options,accepted,[[F_FILE,manifest],['stage-record.json',json(stage)],['confirmation.json',confirmation.bytes]],(root,destination) => {
     const checked = checkFApproved(join(root,'stage-record.json'),{ ...options,expectedStage:'F',expectedOutputVersion:version });
     need(checked.ok,checked.reason);
+    options.beforePublish?.(join(destination,'stage-record.json'),json(stage));
   },[options.confirmation]);
   return { status:'pass',version,record:join(output,'stage-record.json') };
 }

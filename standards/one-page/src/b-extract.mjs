@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { canonicalJson } from './canonical.mjs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compileOnePage } from '../../figma-naming/tool/src/onepage/compile.mjs';
@@ -224,7 +225,7 @@ async function runBExtractInner(options) {
   } else {
     ctx.problems = derived;
   }
-  const written = writeBOutputs({ dir, ctx, secret, runId: existing.runId });
+  const written = writeBOutputs({ dir, ctx, secret, runId: existing.runId, beforePublish:options.beforePublish });
   if (ctx.stopped) {
     return {
       ...stoppedResultB(ctx.stopped),
@@ -241,7 +242,7 @@ async function runBExtractInner(options) {
   };
 }
 
-function writeBOutputs({ dir, ctx, secret, runId }) {
+function writeBOutputs({ dir, ctx, secret, runId, beforePublish }) {
   const outDir = ctx.outDir;
   if (ctx.snapshotBody) {
     const snapshotPath = join(outDir, `snapshot-${ctx.snapshot.fileVersion}.json`);
@@ -332,6 +333,7 @@ function writeBOutputs({ dir, ctx, secret, runId }) {
   });
   assertNoSecret(stageDraft, secret);
   const stagePath = join(dir, `stage-B-${stageDraft.version}.json`);
+  if (ctx.result === 'pass') beforePublish?.(stagePath,Buffer.from(canonicalJson(stageDraft) + '\n'));
   writeJsonFile(stagePath, stageDraft);
 
   return {

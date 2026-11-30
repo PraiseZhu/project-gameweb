@@ -30,7 +30,9 @@
     "xdsite:deploy": "node bin/xdsite-deploy.mjs",
     "xdsite:triage": "node bin/xdsite-triage.mjs",
     "xdsite:approve": "node bin/xdsite-approve.mjs",
-    "g:package": "node bin/g-package.mjs"
+    "g:package": "node bin/g-package.mjs",
+    "h:freeze": "node bin/h-freeze.mjs",
+    "auto-onepage": "node bin/auto-onepage.mjs"
   },
   "engines": {
     "node": ">=20"

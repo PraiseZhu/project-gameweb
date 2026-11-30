@@ -52,7 +52,7 @@ function latestB(run, names, rows, tag, kind, area) {
   return winner;
 }
 
-function loadInputs(run, expectB2Version) {
+function loadInputs(run, expectB2Version, fontDiscovery) {
   const { inputs, bytes, read } = inputReader(run);
   const names = readdirSync(run).filter((name) => /^(?:scope\.v|stage-A-|stage-B-|b[12]\.r)/.test(name)).sort();
   const current = loadCurrentA(run);
@@ -100,7 +100,7 @@ function loadInputs(run, expectB2Version) {
   }
   const b1Check = checkEntry(b1.path, { expectedStage: 'B', expectedOutputKind: 'b-extract', expectedOutputVersion: extract.version });
   failAt('B1', b1.path, b1Check.ok, b1Check.reason);
-  const b2Check = checkEntry(b2.path, { expectedStage: 'B', expectedOutputKind: 'b-supplement', expectedOutputVersion: expectB2Version });
+  const b2Check = checkEntry(b2.path, { expectedStage: 'B', expectedOutputKind: 'b-supplement', expectedOutputVersion: expectB2Version, fontDiscovery });
   failAt('B2', b2.path, b2Check.ok, b2Check.reason);
   const { collected } = b2Check;
   for (const [kind, path, digest, version] of [
@@ -202,7 +202,7 @@ function createContents({ scope, snapshot, artifacts, collected, upstream, fontB
   return { files, manifest: { ...manifest, version: sha256Hex(manifest) } };
 }
 
-export function runBHandoff({ runDir, b2Version } = {}) {
+export function runBHandoff({ runDir, b2Version, fontDiscovery, beforePublish } = {}) {
   let lock;
   let locked = false;
   let scratch;
@@ -214,7 +214,7 @@ export function runBHandoff({ runDir, b2Version } = {}) {
     failAt('B3', lock, !existsSync(lock), 'B3 正在运行或上次中断留锁，不覆盖；核对后再恢复');
     mkdirSync(lock);
     locked = true;
-    const input = loadInputs(run, b2Version);
+    const input = loadInputs(run, b2Version, fontDiscovery);
     const { files, manifest } = createContents(input);
     const rounds = readdirSync(run).map((path) => /^b3\.r([1-9]\d*)$/.exec(path)).filter(Boolean).map((match) => Number(match[1]));
     const target = join(run, 'b3.r' + (Math.max(0, ...rounds) + 1));
@@ -231,10 +231,11 @@ export function runBHandoff({ runDir, b2Version } = {}) {
       result: 'pass', tools: [{ name: 'handoff:check', version: HANDOFF_SCHEMA, result: 'pass' }],
       devTodo: input.artifacts.todos.filter((item) => item.kind === 'link-url-pending' || item.kind === 'pending-translation'),
     });
-    const after = loadInputs(run, b2Version);
+    const after = loadInputs(run, b2Version, fontDiscovery);
     failAt('B3', run, input.inputFingerprint === after.inputFingerprint, '构建期间上游输入发生漂移，未发布');
     writeFileSync(join(scratch, STAGE_FILE), json(stage), { flag: 'wx' });
     failAt('B3', target, !existsSync(target), '目标目录已存在，未覆盖');
+    beforePublish?.(join(target,STAGE_FILE),readFileSync(join(scratch,STAGE_FILE)));
     renameSync(scratch, target);
     return { ok: true, pack: target, version: manifest.version, scopeVersion: input.scope.scopeVersion,
       manifestSha256: checked.manifestSha256, stagePath: join(target, STAGE_FILE) };

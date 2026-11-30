@@ -42,7 +42,7 @@ export async function publishRound(parent,build) {
     const target = join(parent,name);
     const scratch = mkdtempSync(join(parent,'.g-writing-'));
     try {
-      const result = await build(scratch,round);
+      const result = await build(scratch,round,target);
       if (result.status !== 'pass') return result;
       need(!readdirSync(parent).includes(name) && lstatSync(scratch).isDirectory(),'禁止覆盖 G 轮次');
       renameSync(scratch,target);

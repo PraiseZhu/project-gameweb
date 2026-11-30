@@ -192,3 +192,23 @@ F 的真实浏览器正例与 E 共用真实上游夹具，开启 `ONEPAGE_E_BRO
 - 仅在明确获同意后，使用 `--skip-xdsite --skip-confirmation <文件> --skip-confirmation-sha256 <外传SHA>`。确认 JSON 的 `schema` 为 `onepage-g-skip-confirmation/v1`，并含 `actor/basis/fingerprint/details`。指纹与 XD Sites 对原 D/F 生成的源指纹相同；`details` 必须等于同版批准对象 `binding.approval`。跳过决定随报告留档。
 - 视频大于 15,000,000 字节或 `dist/` 大于 120,000,000 字节时返回 `needs-input`、黄色、指纹、超限明细及 Top 10，不发布轮次。明确确认后传 `--size-confirmation` 和 `--size-confirmation-sha256`；schema 为 `onepage-g-size-confirmation/v1`，使用暂停输出的指纹和 `details: { warnings,top10,totalBytes }`，另记 `actor/basis`。不删图、不裁字体或降画质。
 - 回验时 `checkEntry` 指定 G、`g-package`、外传的成果版本、原上游凭证及启用的确认摘要。浏览器集成测试沿用真实 E/F/XD Sites 夹具，另开 `ONEPAGE_G_BROWSER=1`；测试确认全为合成，不代表真实需求方签发。
+
+## H 冻结与交接
+
+`npm --prefix standards/one-page run h:freeze -- --input <JSON> --input-sha256 <SHA-256>` 接收 G 验包参数（键使用 camelCase），另加 `gRecord/gVersion/slug/version/output/confirmation/confirmationSha256`。输出父目录必须是已经存在且与输入分离的 `deliverables/`。项目简名仅用小写英文、数字和段间连字符；首版 `v1.0`，后续必须递增。
+
+冻结确认文件含 `schema: onepage-h-freeze-confirmation/v1`、`actor/basis/slug/version/gVersion/gDigest`；新版还须绑定最后冻结版的 `previousZipSha256`。只有实际确认后才写此文件。ZIP32 采用存储模式、UTF-8 名称和普通文件权限。先在私有临时目录完整解压核对，再发布同名原字节产品目录、ZIP 及 `handoff-evidence/`。内部留档不交付为网站内容。用 `checkEntry` 指定 H、`h-freeze`、CLI 返回的验包版本及同版上游参数复核。设计侧静态交付完成不等于正式上线。
+
+## A→H 编排与续跑
+
+`npm --prefix standards/one-page run auto-onepage -- --input <JSON> --input-sha256 <SHA-256>`。输入含已存在的外置 `stateDir`，以及 `stages`（按阶段键 A、B1、B2、C1、C2、C3、D、E、F、xdsite、G、H，传各原模块参数，键用 camelCase）。A 必须有明确的 `runRoot`；C1/C2/E 提供各自 `runDir`，C3 提供 `out/references/referencesSha256`，其余目录与确认按各阶段要求提供。不要将 token 写入输入或断点。续跑沿用同一 `stateDir`，输入变更后重新计算外传摘要；不能手改断点替代实际阶段凭证。
+
+- `exit 2 / waiting` 表示待人：A 范围；B2/FONT 缺项；C3 复验取舍及 D/F 确认；xdsite 授权、评论与终审；G 超限及 H 冻结。将当前结果展示给用户，只在取得对应真实输入后续跑。
+- `exit 1 / stopped` 时读具体阶段错误；不得回用旧凭证。单语由 E 入口判定并跳过 E/F。XD Sites 只生成计划并消费真实外置回执；不会自行发布。
+- `exit 0 / pass` 返回已冻结版本和 H 凭证路径。改稿用已冻结断点及 `revision: { id, runDir }` 指向新一轮已完成必要前置的运行目录，按 B4→C4→D/E/F→xdsite（或确认跳过）→G→H 处理，保留旧发布目录。
+
+中断后用同一输入重跑。编排只认正式断点文件，不从孤立的临时检查点恢复。本机同次开机且能确认持有进程不存在时，才回收该持有者的未提交目录；活进程（包括复用 PID）、跨宿主或无法证明归属的锁一律不抢占。不按锁的年龄删除，保留锁代际标记。
+
+- 阶段已发布但还没写入收据时，编排按发布前保存的精确路径、摘要、输入与上游绑定复核，只有原 checker 通过才补写收据。要只对账不执行后续阶段，在同一条命令追加 `--reconcile-only`；成功返回 `reconciled`。
+- 未登记发布信息、产物缺失或核验不符时停止，不扫描别的目录挑产物、不重做旧调用。核对报告所指路径；确实没有可接回产物时，保留旧运行，重新确认并使用独立的新 `stateDir` 与输出路径。不要手改断点，不重复部署。
+- H 同输入可重建未发布的临时包；若发布完成但断点未记账，则只接回与同一确认完全匹配的已冻结版本。此流程用正常续跑，不用只对账模式。

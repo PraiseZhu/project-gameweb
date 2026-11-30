@@ -190,6 +190,7 @@ export async function runCAssets(options = {}) {
     const current = checkHandoff(options);
     requireAssets(current.ok && current.manifestSha256 === checked.manifestSha256, '生成期间 B3 输入发生变化');
     requireAssets(!readdirSync(run).includes('c1.r' + round), 'C1 本轮目录已存在，禁止覆盖');
+    options.beforePublish?.(join(target,ASSET_STAGE),readFileSync(join(scratch,ASSET_STAGE)));
     renameSync(scratch, target);
     scratch = undefined;
     return { ok: true, result: 'pass', pack: target, stagePath: join(target, ASSET_STAGE), version,

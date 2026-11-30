@@ -84,6 +84,7 @@ export function approveXdsite(options) {
     need(checked.ok,checked.reason);
     need(inspectRound(round.roundDir).manifestSha256 === round.manifestSha256,'签发过程中轮次已变化');
     absent();
+    options.beforePublish?.(join(output,STAGE),readRegular(scratch,STAGE));
     renameSync(scratch,output);
     return { status:'pass',record:join(output,STAGE),version,previewUrl:body.previewUrl };
   } finally { rmSync(scratch,{ recursive:true,force:true }); }

@@ -49,7 +49,7 @@ async function fixture(root, { dual = false, twoScreens = false, localized = fal
     } });
     writeFileSync(join(configPath, '..', 'fixture.otf'), bytes);
     l10nSnapshot = join(root, 'translations.json');
-    writeFileSync(l10nSnapshot, JSON.stringify({ values: [['简中', '英语', '日语'], ['首页', 'A', '']] }));
+    writeFileSync(l10nSnapshot, JSON.stringify({ source: { range: 'fixture!A1:C2', providerNote: 'before' }, values: [['简中', '英语', '日语'], ['首页', 'A', '']] }));
   }
   const b2Options = { runRoot: root, runDir: draft.runDir, tokenValue, l10nSnapshot, fontDiscovery: { directories: [] } };
   const b2 = await runBSupplement(b2Options); assert.equal(b2.ok, true, JSON.stringify(b2));
@@ -249,9 +249,32 @@ test('B4 仅补问新增按钮，保留此前答案，补齐后发布', async (c
   assert.equal(delta(input).changeKind, 'layout-impacted');
 });
 
+test('B4 仅未导出的译文备注变化不影响语言', async (context) => {
+  const input = await fixture(testRoot(context), { localized: true, version: '1234', mutate() {} });
+  const snapshot = json(input.b2Options.l10nSnapshot);
+  snapshot.source.providerNote = 'after';
+  writeFileSync(input.b2Options.l10nSnapshot, JSON.stringify(snapshot));
+  assert.equal((await runBSupplement(input.b2Options)).ok, true);
+  const result = delta(input);
+  assert.equal(result.ok, true, JSON.stringify(result));
+  const manifest = json(result.manifestPath);
+  assert.deepEqual(manifest.affectedSharedDeps, []);
+  assert.deepEqual(manifest.affectedLanguages, []);
+  assert.deepEqual(manifest.blackboxGuide.languages, []);
+  const config = json(input.configPath);
+  config.links.event.url = 'https://updated.example.invalid/';
+  writeProjectConfigAtomic(input.configPath, config);
+  assert.equal((await runBSupplement(input.b2Options)).ok, true);
+  const changedConfig = json(delta(input).manifestPath);
+  assert.deepEqual(changedConfig.affectedSharedDeps.map(({ kind }) => kind), ['config']);
+  assert.deepEqual(changedConfig.affectedLanguages, ['cn', 'en', 'jp']);
+});
+
 test('B4 同 Figma 版本补齐缺译只影响日语，字体许可变化覆盖使用语言', async (context) => {
   const input = await fixture(testRoot(context), { localized: true, version: '1234', mutate() {} });
-  writeFileSync(input.b2Options.l10nSnapshot, JSON.stringify({ values: [['简中', '英语', '日语'], ['首页', 'A', 'A']] }));
+  const snapshot = json(input.b2Options.l10nSnapshot);
+  snapshot.values[1][2] = 'A';
+  writeFileSync(input.b2Options.l10nSnapshot, JSON.stringify(snapshot));
   assert.equal((await runBSupplement(input.b2Options)).ok, true);
   const copy = delta(input);
   assert.equal(copy.changeKind, 'non-figma-config-or-copy', JSON.stringify(copy));
@@ -262,6 +285,7 @@ test('B4 同 Figma 版本补齐缺译只影响日语，字体许可变化覆盖�
   writeProjectConfigAtomic(input.configPath, config);
   assert.equal((await runBSupplement(input.b2Options)).ok, true);
   const fonts = delta(input);
+  assert.deepEqual(json(fonts.manifestPath).affectedLanguages, ['cn', 'en', 'jp']);
   assert.deepEqual(json(fonts.manifestPath).affectedSharedDeps.find(({ kind }) => kind === 'fonts').languages, ['cn', 'en', 'jp']);
 });
 

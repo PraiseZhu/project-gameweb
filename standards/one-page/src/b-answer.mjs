@@ -127,6 +127,7 @@ async function runBAnswerInner(options) {
     l10nSnapshot: options.l10nSnapshot,
     tokenValue: options.tokenValue,
     fontDiscovery: options.fontDiscovery,
+    beforePublish: options.beforePublish,
   });
   return {
     ...result,

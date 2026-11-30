@@ -23,10 +23,11 @@ import { F_KIND, checkFApproved } from './f-proof.mjs';
 import { checkXdsiteApproved } from './xdsite/xdsite-record.mjs';
 import { XDSITE_KIND } from './xdsite/kind.mjs';
 import { checkGPackage } from './g-package/g-package.mjs';
+import { checkHFreeze } from './h-freeze/h-freeze.mjs';
 
 const STAGES = new Set(['A', 'B', 'C', 'D', 'E', 'F', 'xdsite', 'G', 'H']);
 const RESULTS = new Set(['pass', 'fail', 'stopped', 'needs-input']);
-export const KNOWN_OUTPUT_KINDS = Object.freeze(['scope', 'b-extract', 'b-supplement', 'b-handoff', 'b-delta-handoff', 'c-assets', PAGE_KIND, SINGLE_PAGE, APPROVED, E_KIND, F_KIND, XDSITE_KIND, 'g-package']);
+export const KNOWN_OUTPUT_KINDS = Object.freeze(['scope', 'b-extract', 'b-supplement', 'b-handoff', 'b-delta-handoff', 'c-assets', PAGE_KIND, SINGLE_PAGE, APPROVED, E_KIND, F_KIND, XDSITE_KIND, 'g-package', 'h-freeze']);
 
 export function stageRecordBody(fields) {
   return {
@@ -962,6 +963,7 @@ export function checkEntry(recordPath, options = {}) {
   if (expectedOutputKind === F_KIND) return checkFApproved(recordPath, options);
   if (expectedOutputKind === XDSITE_KIND) return checkXdsiteApproved(recordPath, options);
   if (expectedOutputKind === 'g-package') return checkGPackage(recordPath, options);
+  if (expectedOutputKind === 'h-freeze') return checkHFreeze(recordPath, options);
   if (expectedOutputKind === 'c-assets') {
     if (expectedStage !== 'C' || resolve(recordPath) !== join(dirname(resolve(recordPath)), ASSET_STAGE)) {
       return { ok: false, reason: 'C1 必须提供 C 环节及包内 stage-record.json' };

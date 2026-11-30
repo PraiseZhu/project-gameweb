@@ -252,6 +252,8 @@ export async function runCPatch(options = {}) {
     const name = 'c4.r' + round;
     requireAssets(!readdirSync(root).includes(name), 'C4 禁止覆盖已有版本');
     const pack = join(root,name);
+    options.beforePublish?.(join(pack,'check',PAGE_STAGE),readFileSync(join(scratch,'check',PAGE_STAGE)),
+      {pagePack:join(pack,'build'),pageVersion:page.version,scopeVersion});
     renameSync(scratch, pack);
     scratch = undefined;
     return { ok:true, result:'pass', pack, stagePath:join(pack,'check',PAGE_STAGE), pagePack:join(pack,'build'),

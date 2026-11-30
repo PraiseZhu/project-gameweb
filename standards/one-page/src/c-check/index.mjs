@@ -188,8 +188,10 @@ async function auditRound(options, round) {
     pageVersion: meta.version, scopeVersion, files: meta.files, findings, pagingSamples, coverage: summarizeChecks(findings), evidence: { ...evidence }, pixels: browser.screenshots };
   const version = sha256Hex(body);
   write(REPORT, json({ ...body, version }));
-  write('stage-record.json', json(buildStageRecord({ stage: 'C', round: round + 1, inputs: inputBinding(meta),
-    result: body.status, output: { kind: SINGLE_PAGE, version, path: REPORT, digest: evidence[REPORT].sha256 }, problems })));
+  const stage = json(buildStageRecord({ stage: 'C', round: round + 1, inputs: inputBinding(meta),
+    result: body.status, output: { kind: SINGLE_PAGE, version, path: REPORT, digest: evidence[REPORT].sha256 }, problems }));
+  if (body.status === 'pass') options.beforePublish?.(join(root,'stage-record.json'),stage,{pagePack:pack,pageVersion:meta.version,scopeVersion});
+  write('stage-record.json',stage);
   return { root, version, pageVersion: meta.version, status: body.status, findings, problems };
 }
 
