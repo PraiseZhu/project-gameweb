@@ -261,6 +261,43 @@ export async function launchChromium(startDir, options = {}) {
     ? ['--no-sandbox', '--disable-dev-shm-usage']
     : [];
   const args = [...ciArgs, ...(options.args || [])];
-  const browser = await chromium.launch({ executablePath, ...options, args });
-  return { browser, executablePath, modulePath };
+  const launchOptions = { ...options, args };
+  const automationAvailable = options.ignoreDefaultArgs !== true
+    && !options.ignoreDefaultArgs?.includes?.('--enable-automation');
+  const preferDefault = options.headless !== false && options.executablePath === undefined && !options.channel
+    && !options.devtools && automationAvailable && !cleanEnvPath(process.env.CHROME_PATH) && executablePath === chromium.executablePath();
+  if (preferDefault) {
+    let browser;
+    try {
+      browser = await chromium.launch(launchOptions);
+    } catch (error) {
+      if (!/^browserType\.launch: Executable doesn't exist at [^\r\n]*chromium[_-]headless[_-]shell[^\r\n]*(?:\r?\n|$)/.test(error.message)) throw error;
+    }
+    if (browser) {
+      try {
+        const session = await browser.newBrowserCDPSession();
+        try {
+          const command = await session.send('Browser.getBrowserCommandLine');
+          const launchedPath = command.arguments?.[0];
+          if (typeof launchedPath !== 'string' || !launchedPath.trim()) {
+            throw new Error('Browser.getBrowserCommandLine returned no executable path');
+          }
+          return { browser, executablePath: launchedPath, modulePath };
+        } finally {
+          await session.detach().catch(() => {});
+        }
+      } catch (cause) {
+        const error = new Error('Cannot determine the launched Chromium executable path', { cause });
+        try {
+          await browser.close();
+        } catch (cleanupError) {
+          throw new AggregateError([error, cleanupError], error.message + '; browser cleanup also failed');
+        }
+        throw error;
+      }
+    }
+  }
+  const explicitOptions = { executablePath, ...launchOptions };
+  const browser = await chromium.launch(explicitOptions);
+  return { browser, executablePath: explicitOptions.executablePath, modulePath };
 }

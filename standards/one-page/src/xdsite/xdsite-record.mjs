@@ -1,0 +1,120 @@
+import { lstatSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import { parseArgs } from 'node:util';
+import { readRegular } from '../c-check/evidence.mjs';
+import { sha256Hex } from '../canonical.mjs';
+import { equal, need } from '../e-multilang/e-check.mjs';
+import { isolatedOutputRoot } from '../e-multilang/e-build.mjs';
+import { byteDigest, isDigest } from '../handoff-check.mjs';
+import { buildStageRecord } from '../stage-record.mjs';
+import { buildPreviewSite, inspectRound, inspectSiteSource, json, plainPath, SITE_MANIFEST } from './build-preview-site.mjs';
+import { boundJson, buildPlan, checkDeployment, deploymentPlan, hasText } from './deploy-xdsite.mjs';
+import { triageComments } from './comment-triage.mjs';
+import { XDSITE_KIND } from './kind.mjs';
+
+const RECORD = XDSITE_KIND + '.json';
+const STAGE = 'stage-record.json';
+const names = ['target','live','deployConfirmation','receipt','confirmation'];
+
+function approvalBody(source, round, evidence) {
+  const { target,live,deployConfirmation,receipt,confirmation } = Object.fromEntries(names.map((key) => [key,evidence[key].value]));
+  need(equal(round.manifest.binding,source.binding),'部署轮次不绑定当前原成品');
+  const plan = buildPlan(round,target,live,deployConfirmation);
+  const deployment = checkDeployment(plan,receipt);
+  const evidenceSha256 = Object.fromEntries(names.map((key) => [key,byteDigest(evidence[key].bytes)]));
+  need(confirmation?.schema === 'onepage-xdsite-stakeholder-dialogue/v1'
+    && hasText(confirmation.stakeholder) && hasText(confirmation.basis)
+    && confirmation.fingerprint === source.fingerprint && confirmation.manifestSha256 === round.manifestSha256
+    && confirmation.receiptSha256 === evidenceSha256.receipt && confirmation.previewUrl === deployment.previewUrl,
+  '缺当前原成品和已验部署的需求方终审对话确认');
+  return { schema:'onepage-xdsite-stakeholder-approved/v1',binding:source.binding,round:round.manifest.round,
+    manifestSha256:round.manifestSha256,evidenceSha256,...deployment };
+}
+
+export function checkXdsiteApproved(recordPath,options) {
+  try {
+    const recordFile = plainPath(recordPath);
+    need(basename(recordFile) === STAGE && options.expectedStage === 'xdsite' && isDigest(options.expectedOutputVersion),'缺 xdsite 阶段或批准版本');
+    const root = dirname(recordFile);
+    const source = inspectSiteSource(options);
+    isolatedOutputRoot(root,source.sources);
+    const bytes = readRegular(root,RECORD);
+    const manifest = JSON.parse(bytes);
+    const snapshot = readRegular(root,SITE_MANIFEST);
+    const savedRound = { manifest:JSON.parse(snapshot),manifestSha256:byteDigest(snapshot) };
+    need(savedRound.manifest.schema === 'onepage-xdsite-preview/v1'
+      && savedRound.manifest.fingerprint === source.fingerprint && savedRound.manifestSha256 === manifest.manifestSha256,'已归档轮次清单漂移');
+    const evidence = Object.fromEntries(names.map((key) => [key,boundJson(join(root,key + '.json'),manifest.evidenceSha256[key])]));
+    const body = approvalBody(source,savedRound,evidence);
+    const version = sha256Hex(body);
+    const record = JSON.parse(readRegular(root,STAGE));
+    const expected = stage(body,version,byteDigest(bytes));
+    need(version === options.expectedOutputVersion && equal(manifest,{ ...body,version }) && equal(record,expected),'终审凭证或阶段记录已漂移');
+    return { ok:true,manifest,record,productRoot:join(source.root,'page') };
+  } catch (error) { return { ok:false,reason:'xdsite 验包失败：' + error.message }; }
+}
+
+function stage(body,version,digest) {
+  return buildStageRecord({ stage:'xdsite',round:body.round,result:'pass',inputs:[body.binding.approval],
+    output:{ kind:XDSITE_KIND,version,path:RECORD,digest } });
+}
+
+export function approveXdsite(options) {
+  const source = inspectSiteSource(options);
+  const round = inspectRound(options.roundDir);
+  need(options.manifestSha256 === round.manifestSha256,'部署清单 SHA-256 漂移');
+  const evidence = Object.fromEntries(names.map((key) => [key,boundJson(options[key],options[key + 'Sha256'])]));
+  const body = approvalBody(source,round,evidence);
+  const version = sha256Hex(body);
+  const bytes = json({ ...body,version });
+  const output = isolatedOutputRoot(options.output,[...source.sources,round.roundDir,...names.map((key) => options[key])]);
+  const absent = () => {
+    try { lstatSync(output); }
+    catch (error) { if (error.code === 'ENOENT') return; throw error; }
+    throw new Error('终审输出不得覆写');
+  };
+  absent();
+  const scratch = mkdtempSync(join(plainPath(dirname(output)),'.xdsite-approval-'));
+  try {
+    for (const [path,data] of [[RECORD,bytes],[STAGE,json(stage(body,version,byteDigest(bytes)))],
+      [SITE_MANIFEST,readRegular(round.roundDir,SITE_MANIFEST)],...names.map((key) => [key + '.json',evidence[key].bytes])]) {
+      writeFileSync(join(scratch,path),data,{ flag:'wx' });
+    }
+    const checked = checkXdsiteApproved(join(scratch,STAGE),{ ...options,expectedStage:'xdsite',expectedOutputVersion:version });
+    need(checked.ok,checked.reason);
+    need(inspectRound(round.roundDir).manifestSha256 === round.manifestSha256,'签发过程中轮次已变化');
+    absent();
+    renameSync(scratch,output);
+    return { status:'pass',record:join(output,STAGE),version,previewUrl:body.previewUrl };
+  } finally { rmSync(scratch,{ recursive:true,force:true }); }
+}
+
+const inputs = 'approval approval-version page-pack page-version check check-version scope-version handoff-pack handoff-version consumer-contract assets-pack assets-version assets-sha256 e-record e-version f-record f-version strip-record strip-version';
+const deploy = 'round-dir manifest-sha256 target target-sha256 live live-sha256 confirmation confirmation-sha256';
+const flags = { build:inputs + ' output',deploy,triage:'round-dir manifest-sha256 comments decisions',
+  approve:inputs + ' ' + deploy + ' deploy-confirmation deploy-confirmation-sha256 receipt receipt-sha256 output' };
+
+function readInput(path) {
+  const file = plainPath(path);
+  return JSON.parse(readRegular(dirname(file),basename(file)));
+}
+
+export function main(mode,argv) {
+  try {
+    const keys = flags[mode].split(' ');
+    const { values } = parseArgs({ args:argv,options:{ help:{ type:'boolean' },...Object.fromEntries(keys.map((key) => [key,{ type:'string',multiple:key === 'comments' }])) } });
+    if (values.help) { console.log('xdsite:' + mode + ' ' + keys.map((key) => '--' + key + ' <值>').join(' ')); return 0; }
+    const options = Object.fromEntries(Object.entries(values).map(([key,value]) => [key.replace(/-([a-z])/g,(_,letter) => letter.toUpperCase()),value]));
+    let result;
+    if (mode === 'build') result = buildPreviewSite(options);
+    else if (mode === 'deploy') result = deploymentPlan(options);
+    else if (mode === 'approve') result = approveXdsite(options);
+    else {
+      const round = inspectRound(options.roundDir);
+      need(round.manifestSha256 === options.manifestSha256,'评论轮次 SHA-256 漂移');
+      result = triageComments({ round,batches:options.comments?.map(readInput),decisions:options.decisions ? readInput(options.decisions) : {} });
+    }
+    console.log(JSON.stringify(result));
+    return 0;
+  } catch (error) { console.error(JSON.stringify({ status:'fail',reason:error.message })); return 1; }
+}

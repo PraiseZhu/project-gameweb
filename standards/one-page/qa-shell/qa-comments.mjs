@@ -36,7 +36,13 @@ export function createQaComments({ fields, config, focus }) {
     const text = fields.comment.value.trim();
     if (!text) return;
     const lang = config.languages ? fields.product.src.split('/').at(-1).split('.')[0] : undefined;
-    rows.push(lang ? { text, location, lang } : { text, location });
+    if (config.siteRound) {
+      const doc = fields.product.contentDocument;
+      const screen = doc?.querySelector('[data-screen].is-current')?.id ?? null;
+      const end = fields.product.contentWindow?.innerWidth > 1024 ? 'pc' : 'mobile';
+      const anchor = location?.screen === screen && location.target.end === end ? location : null;
+      rows.push({ commentId:crypto.randomUUID(),version:config.siteRound,lang:lang ?? config.language,end,screen,location:anchor,text });
+    } else rows.push(lang ? { text, location, lang } : { text, location });
     const item = document.createElement('li');
     item.textContent = location ? location.target.domId + '：' + text : '未定位：' + text;
     fields.notes.append(item);
@@ -45,12 +51,13 @@ export function createQaComments({ fields, config, focus }) {
     focus();
   });
   fields.export.addEventListener('click', () => {
-    const bundle = { schema:'onepage-d-comments/v1', base:config.base, fingerprint:config.fingerprint,
-      located:rows.filter((row) => row.location), unlocated:rows.filter((row) => !row.location) };
+    const bundle = config.siteRound ? { schema:'onepage-xdsite-comments/v1',version:config.siteRound,fingerprint:config.fingerprint,comments:rows }
+      : { schema:'onepage-d-comments/v1', base:config.base, fingerprint:config.fingerprint,
+        located:rows.filter((row) => row.location), unlocated:rows.filter((row) => !row.location) };
     const url = URL.createObjectURL(new Blob([JSON.stringify(bundle, null, 2)], { type:'application/json' }));
     const link = document.createElement('a');
     link.href = url;
-    link.download = 'onepage-d-comments.json';
+    link.download = config.siteRound ? 'onepage-xdsite-comments.json' : 'onepage-d-comments.json';
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   });

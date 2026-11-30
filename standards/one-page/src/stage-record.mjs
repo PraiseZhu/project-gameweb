@@ -20,10 +20,12 @@ import { checkSinglePageEntry, SINGLE_PAGE } from './c-check/evidence.mjs';
 import { APPROVED, checkDesignApproved } from './d-proof.mjs';
 import { E_KIND, checkEEntry } from './e-multilang/e-check.mjs';
 import { F_KIND, checkFApproved } from './f-proof.mjs';
+import { checkXdsiteApproved } from './xdsite/xdsite-record.mjs';
+import { XDSITE_KIND } from './xdsite/kind.mjs';
 
-const STAGES = new Set(['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H']);
+const STAGES = new Set(['A', 'B', 'C', 'D', 'E', 'F', 'xdsite', 'G', 'H']);
 const RESULTS = new Set(['pass', 'fail', 'stopped', 'needs-input']);
-export const KNOWN_OUTPUT_KINDS = Object.freeze(['scope', 'b-extract', 'b-supplement', 'b-handoff', 'b-delta-handoff', 'c-assets', PAGE_KIND, SINGLE_PAGE, APPROVED, E_KIND, F_KIND]);
+export const KNOWN_OUTPUT_KINDS = Object.freeze(['scope', 'b-extract', 'b-supplement', 'b-handoff', 'b-delta-handoff', 'c-assets', PAGE_KIND, SINGLE_PAGE, APPROVED, E_KIND, F_KIND, XDSITE_KIND]);
 
 export function stageRecordBody(fields) {
   return {
@@ -40,7 +42,7 @@ export function stageRecordBody(fields) {
 
 export function buildStageRecord(fields) {
   if (!STAGES.has(fields.stage)) {
-    throw new Error(`stage 必须是 A～H，收到 ${fields.stage}`);
+    throw new Error(`stage 必须是 A～H 或 xdsite，收到 ${fields.stage}`);
   }
   if (!RESULTS.has(fields.result)) {
     throw new Error(`result 必须是 pass|fail|stopped|needs-input，收到 ${fields.result}`);
@@ -957,6 +959,7 @@ export function checkEntry(recordPath, options = {}) {
   if (expectedOutputKind === APPROVED) return checkDesignApproved(recordPath, options);
   if (expectedOutputKind === E_KIND) return checkEEntry(recordPath, options);
   if (expectedOutputKind === F_KIND) return checkFApproved(recordPath, options);
+  if (expectedOutputKind === XDSITE_KIND) return checkXdsiteApproved(recordPath, options);
   if (expectedOutputKind === 'c-assets') {
     if (expectedStage !== 'C' || resolve(recordPath) !== join(dirname(resolve(recordPath)), ASSET_STAGE)) {
       return { ok: false, reason: 'C1 必须提供 C 环节及包内 stage-record.json' };
