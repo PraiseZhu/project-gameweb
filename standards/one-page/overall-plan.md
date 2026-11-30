@@ -1,6 +1,6 @@
 # one-page 整体方案（当前有效版）
 
-更新日期：2026-11-20。A～H 各阶段方案均已获用户确认（见讨论记录 R034/R036、R181、R199、R212、R217、R220），并按 R221～R224 的解耦修订更新；各环节职责见 [stage-responsibilities.md](stage-responsibilities.md)。本文件只汇总当前有效口径，各阶段细节以对应文件和讨论记录为准。它是方案，不代表工具已实现或任何页面已通过。
+更新日期：2026-11-30（方案口径定于 2026-11-20）。A～H 各阶段方案均已获用户确认（见讨论记录 R034/R036、R181、R199、R212、R217、R220），并按 R221～R224 的解耦修订更新；各环节职责见 [stage-responsibilities.md](stage-responsibilities.md)。本文件汇总当前有效口径与实施状态，各阶段实现命令见 [README.md](README.md) 与 [SKILL.md](SKILL.md)。
 
 ## 1. 目标
 
@@ -45,13 +45,13 @@ A 范围确认 → B 输入整理与交接包 → C 单语言完整页面 → D 
 - 优先复用已有出清单、交接包和像素门能力，增量改造，不另建一套。
 - QA 工具、清单、交接包、测试数据和检查产物都不进最终包。
 
-## 6. 现状
+## 6. 现状（2026-11-30）
 
-- 已有可复用的基础：`standards/figma-naming`（出清单、交接包）、`standards/stop1-figma-pixel`（像素门）、`standards/design-policy`、`standards/skill-shared`。
-- 2026-11-19 对命名、绑定工具做过一批本地修改和自测，尚未经过独立审核，仍是未提交的本地改动。
-- 以下都还没实现：one-page 的 B～H 新流程、页面生成、13 类自动检查、QA 入口、多语言扩展和最终打包。目前也没有任何一页按新流程实际跑通。
-- 像素门改造清单（[pixel-gate-optimization-plan.md](pixel-gate-optimization-plan.md)）只作后续技术参考，还没有排期。
+- 已有可复用的基础：`standards/figma-naming`（出清单、交接包）、`standards/stop1-figma-pixel`（像素门）、`standards/design-policy`、`standards/skill-shared`、`standards/workflow-runner`。
+- one-page 的 A～H 全链 13 个代码切片及 `auto-onepage` 编排已全部合入 `main`（至 PR #198），各环节命令与契约见 [README.md](README.md) 与 [SKILL.md](SKILL.md)。
+- 当前已通过的测试与双验均基于合成夹具与本地门禁，尚未用全新干净真稿端到端跑通 A→H。
+- 像素门改造清单（[pixel-gate-optimization-plan.md](pixel-gate-optimization-plan.md)）仍作后续技术参考，最终像素阈值留待真稿终验校准。
 
 ## 7. 下一步
 
-讨论实施范围和代码改动：先做哪一段、复用哪些已有能力、改哪些文件、用哪一页真实设计稿验证、做到什么程度算这一批完成。确定后再另行授权实施。
+在总 Issue `#151` 下准备按最终命名标准整理的全新干净真稿，端到端跑通单语与多语完整 A→H 链路并验收通过后关闭 `#151`。
