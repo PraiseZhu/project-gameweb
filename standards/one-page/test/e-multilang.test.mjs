@@ -553,7 +553,7 @@ test('E/F Chromium：同版 A→D 合成凭证、独立页验收、锁区迁移�
       const fCheck = { ...opts,expectedStage:'F',expectedOutputKind:'f-design-approved',expectedOutputVersion:approval.version };
       assert.ok(checkEntry(approval.record,fCheck).ok);
       assert.equal(checkEntry(approval.record,{ ...fCheck,eRecord:updated.stagePath,eVersion:updated.version }).ok,false);
-      if (process.env.ONEPAGE_XDSITE_BROWSER === '1') await measureStage('xdsite verified F, local worker and Chromium',
+      if (process.env.ONEPAGE_XDSITE_BROWSER === '1' || process.env.ONEPAGE_G_BROWSER === '1') await measureStage('xdsite verified F, local worker and Chromium',
         () => verifyXdsiteChain({ ...opts,fRecord:approval.record,fVersion:approval.version },root));
       const decision = join(root,'strip.json');
       const decisionBytes = JSON.stringify({ schema:'onepage-f-strip-decision/v1',lang:'en',fingerprint:accepted.fingerprint,basis:'合成移出决定' });

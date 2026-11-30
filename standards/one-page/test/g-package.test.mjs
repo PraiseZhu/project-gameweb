@@ -1,0 +1,258 @@
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import { assembleDist, deliveryReadme, publishRound, put } from '../src/g-package/assemble-dist.mjs';
+import { auditCleanliness, missingParts } from '../src/g-package/cleanliness-audit.mjs';
+import { confirmG, runGPackage } from '../src/g-package/g-package.mjs';
+import { fileHashes } from '../src/e-multilang/e-check.mjs';
+
+function fixture(context) {
+  const parent = fileURLToPath(new URL('../../../_tmp/',import.meta.url));
+  mkdirSync(parent,{ recursive:true });
+  const root = mkdtempSync(join(parent,'g-package-'));
+  context.after(() => rmSync(root,{ recursive:true,force:true }));
+  return root;
+}
+
+test('G：零加工复制、R243 红头、H23、URL 大小写与反污染', (context) => {
+  const root = fixture(context);
+  const source = join(root,'original');
+  const dist = join(root,'dist');
+  put(source,'en.html','<!doctype html><link rel="stylesheet" href="css/main.css"><img src="assets/Art.png"><script src="js/main.js"></script>\n<p id="copy" data-untranslated>—</p>');
+  put(source,'css/main.css','@font-face{font-family:used;src:url(font/A.woff2)} body{font-family:used} section{background:url(../assets/Art.png)}');
+  put(source,'css/font/A.woff2','test-font');
+  put(source,'assets/Art.png','test-image');
+  put(source,'assets/history/Spare.png','historical');
+  put(source,'js/main.js','import "./scenes.mjs";');
+  put(source,'js/scenes.mjs','export const example = () => fetch("assets/Art.png");');
+  const originals = fileHashes(source);
+  const warnings = missingParts(source,originals);
+  assert.deepEqual(warnings,[{ code:'R243',file:'en.html',marker:'data-untranslated',id:'copy',line:2 }]);
+  const readme = deliveryReadme(['en'],warnings);
+  assert.match(readme.toString(),/^<h1 style="color:#b00020">🔴 R243/);
+  const expected = assembleDist(source,dist,originals);
+  assert.deepEqual(fileHashes(source),originals);
+  assert.deepEqual(auditCleanliness(dist,expected).problems,[]);
+  writeFileSync(join(dist,'js/scenes.mjs'),'export const example = () => fetch("assets/art.png");');
+  put(dist,'qa-shell/index.html','qa');
+  put(dist,'fixtures/list.json','{"testData":true}');
+  put(dist,'css/font/Unused.woff2','font');
+  put(dist,'js/config.js','const path = "/Users/fixture/art.png";');
+  put(dist,'assets/.DS_Store','system');
+  assert.throws(() => auditCleanliness(dist,expected),/SHA-256/);
+  const problems = auditCleanliness(dist,fileHashes(dist)).problems;
+  for (const path of ['js/scenes.mjs','qa-shell/index.html','fixtures/list.json','css/font/Unused.woff2','js/config.js','assets/.DS_Store']) assert.ok(problems.some((row) => row.file === path),path);
+  symlinkSync(join(dist,'assets/Art.png'),join(dist,'assets/Alias.png'));
+  assert.throws(() => auditCleanliness(dist,fileHashes(dist)),/普通文件/);
+});
+
+test('G：锁和原子轮号、体积阈值、确认绑定及拒读部署副本', async (context) => {
+  const root = fixture(context);
+  const first = await publishRound(root,async (scratch) => { put(scratch,'receipt','r1'); return { status:'pass' }; });
+  assert.equal(first.pack,join(root,'g-package.r1'));
+  assert.equal((await publishRound(root,async () => ({ status:'stopped' }))).status,'stopped');
+  mkdirSync(join(root,'.g-package-lock'));
+  await assert.rejects(publishRound(root,async () => ({ status:'pass' })),{ code:'EEXIST' });
+  rmSync(join(root,'.g-package-lock'),{ recursive:true });
+  const second = await publishRound(root,async (scratch) => { put(scratch,'receipt','r2'); return { status:'pass' }; });
+  assert.equal(second.pack,join(root,'g-package.r2'));
+  assert.deepEqual(readdirSync(root).sort(),['g-package.r1','g-package.r2']);
+  await assert.rejects(runGPackage({ pagePack:join(root,'xdsite-deploy.r13','assets','product') }),/XD Sites 部署副本/);
+  const pack = join(root,'size');
+  put(pack,'assets/scene.mp4','x');
+  truncateSync(join(pack,'assets/scene.mp4'),15_000_001);
+  const audit = auditCleanliness(pack,fileHashes(pack));
+  assert.deepEqual(audit.warnings,[{ code:'VIDEO_SIZE',path:'assets/scene.mp4',bytes:15_000_001,limit:15_000_000 }]);
+  assert.equal(audit.top10[0].path,'assets/scene.mp4');
+  const details = { warnings:audit.warnings,top10:audit.top10,totalBytes:audit.totalBytes };
+  const value = { schema:'onepage-g-size-confirmation/v1',actor:'synthetic',basis:'同意测试放行',fingerprint:'current',details };
+  const input = { value,bytes:Buffer.from(JSON.stringify(value)) };
+  assert.equal(confirmG(input,'size','current',details).value,value);
+  assert.throws(() => confirmG(input,'size','drift',details),/当前有效/);
+  assert.throws(() => confirmG(input,'size','current',{...details,totalBytes:0}),/当前有效/);
+  assert.throws(() => confirmG(input,'skip','current',details),/当前有效/);
+});
+
+test('G：阻断一般机器路径和跨块的可见资源路径，保留网站引用与 H23 字节', (context) => {
+  const root = fixture(context);
+  put(root,'assets/Art.png',Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a,0x80]));
+  put(root,'assets/history/Spare.webp',Buffer.concat([Buffer.from([0xff,0x99]),
+    Buffer.from('riff/opt/looks/like/path\0https://cdn.example/opt/game\0/assets/Art.png\0')]));
+  put(root,'index.html','<img src="/assets/Art.png?rev=1"><a href="https://cdn.example/opt/game">Go</a><img src="//cdn.example/opt/main.png">');
+  const safe = fileHashes(root);
+  assert.deepEqual(auditCleanliness(root,safe).problems,[]);
+  assert.deepEqual(fileHashes(root),safe);
+
+  put(root,'js/source.js','const source = "/opt/build-agent/private/page";');
+  put(root,'js/debug.js','const source = "/unlisted/build/source";');
+  put(root,'js/local.js','const source = ' + JSON.stringify('D:\\team\\build') + ';');
+  put(root,'js/share.js','const source = ' + JSON.stringify('\\\\lab-server\\team\\work') + ';');
+  put(root,'js/file.js','const source = "file:/srv/work/design";');
+  put(root,'assets/shot.png',Buffer.concat([Buffer.from([0x89,0x50,0x4e,0x47]),Buffer.from('tEXtSource\0/opt/build/source.psd\0')]));
+  put(root,'assets/history/Master.mp4',Buffer.concat([Buffer.alloc(64 * 1024 - 4,0x81),Buffer.from('\0/opt/capture/input.mov\0')]));
+  put(root,'css/font/Private.woff2',Buffer.concat([Buffer.from('wOF2\0'),Buffer.from('/srv/font-build/input.ttf\0')]));
+  const originals = fileHashes(root);
+  const report = auditCleanliness(root,originals);
+  for (const file of ['js/source.js','js/debug.js','js/local.js','js/share.js','js/file.js','assets/shot.png','assets/history/Master.mp4','css/font/Private.woff2']) {
+    assert.ok(report.problems.some((problem) => problem.file === file && /本机绝对路径/.test(problem.reason)),file);
+  }
+  assert.ok(!report.problems.some((problem) => Object.hasOwn(safe,problem.file)));
+  assert.deepEqual(fileHashes(root),originals);
+});
+
+test('G：短 Windows 根路径不能借转义形状绕过普通内容扫描', (context) => {
+  const root = fixture(context);
+  const short = '\\a\\b';
+  put(root,'notes.txt','Working folder: ' + short);
+  put(root,'index.html','<p>Folder: ' + short + '</p>');
+  put(root,'js/comment.js','// "' + short + '"\nconst ok = true;');
+  put(root,'js/value.js','const folder = ' + JSON.stringify(short) + ';');
+  put(root,'js/identity.js','const mixed = "' + short + '";');
+  put(root,'css/comment.css','/* .label { content: "\\31\\32"; } */');
+  const files = fileHashes(root);
+  assert.deepEqual(auditCleanliness(root,files).problems.map(({ file }) => file).sort(),Object.keys(files).sort());
+  assert.deepEqual(fileHashes(root),files);
+});
+
+test('G：按 JSON 和 JS 字符串语法识别转义，不放过字面 Windows 路径', (context) => {
+  const root = fixture(context);
+  const slash = String.fromCharCode(92);
+  const escapes = (...parts) => parts.map((part) => slash + part).join('');
+  const unicode = escapes('u0041','u0042');
+  const controls = escapes('b','f','n','r','t','u0000');
+  put(root,'data.json','{"unicode":"' + unicode + '","controls":"' + controls + '"}');
+  put(root,'js/valid.js','const ratio = 10 / 2; const nul = "' + escapes('0','0') + '";');
+  put(root,'js/division.js','const ratio = {} / 2; const nul = "' + escapes('0','0') + '"; const next = 10 / 2;');
+  const tick = String.fromCharCode(96);
+  put(root,'js/valid.mjs','const caption = ' + tick + 'Nested ' + '$' + '{' + tick + 'template' + tick + '}' + tick
+    + '; export const glyphs = "' + escapes('u{1F600}','u{1F603}','0') + '";');
+  put(root,'js/template-text.js','const value = ' + tick + '"' + unicode + '"' + tick + ';');
+  const safe = fileHashes(root);
+  assert.deepEqual(auditCleanliness(root,safe).problems,[]);
+
+  put(root,'invalid.json','{"invalid":"' + unicode + '","nul":"' + escapes('0','0') + '"}');
+  const rooted = escapes('u0041','u0042');
+  put(root,'windows.json',JSON.stringify({ rooted }));
+  put(root,'js/windows.js','const path = ' + JSON.stringify(rooted) + ';');
+  put(root,'js/comment.js','const ratio = 10 / 2; // "' + unicode + '"');
+  put(root,'js/template.js','const value = ' + tick + JSON.stringify(rooted).slice(1,-1) + tick + ';');
+  put(root,'js/legacy.js','const text = "' + escapes('01','0') + '";');
+  const files = fileHashes(root);
+  assert.deepEqual(auditCleanliness(root,files).problems.map(({file}) => file).sort(),
+    Object.keys(files).filter((file) => !Object.hasOwn(safe,file)).sort());
+  assert.deepEqual(fileHashes(root),files);
+});
+
+test('G：各语言字面量先按语义解码再查绝对路径', (context) => {
+  const root = fixture(context);
+  const slash = String.fromCharCode(92);
+  const tick = String.fromCharCode(96);
+  const posix = slash + '2f opt' + slash + '2f build' + slash + '2f source.psd';
+  const jsPath = slash + 'u002fopt' + slash + 'x2fbuild' + slash + 'u{2f}source.psd';
+  const cases = {
+    'css/property.css':'.x::before { cont' + slash + '65 nt: "' + posix + '"; }',
+    'css/custom.css':'.x { --source: "' + posix + '"; }',
+    'css/import.css':'@import "' + posix + '";',
+    'css/quoted-url.css':'.x { background: url("' + posix + '"); }',
+    'css/unquoted-url.css':'.x { background: u' + slash + '72 l(' + posix + '); }',
+    'css/drive.css':'.x { --source: "C:' + slash + 'temp"; }',
+    'css/file.css':'.x { --source: "file:' + slash + '/opt/source"; }',
+    'css/comment.css':'/* "' + slash + '31' + slash + '32" */',
+    'css/bad.css':'.x { --source: "' + slash + '31' + slash + '32\n}',
+    'data.json':'{"source":"' + slash + 'u002fopt' + slash + 'u002fsource"}',
+    'windows.json':'{"source":"' + slash + 'u005cUsers' + slash + 'u005csource"}',
+    'js/posix.js':'const value = "' + jsPath + '";',
+    'js/windows.js':'const value = "' + slash + 'x5cUsers' + slash + 'u{5c}source";',
+    'js/template.mjs':'export const value = ' + tick + jsPath + '$' + '{1}' + tick + ';',
+  };
+  for (const [file,contents] of Object.entries(cases)) put(root,file,contents);
+  put(root,'assets/Art.png','fixture');
+  put(root,'css/safe.css','.x{ --label: "Score ' + slash + '31' + slash + '32"; background: u' + slash + '72 l(' + slash + '2f assets/Art.png); }');
+  put(root,'js/safe.mjs','const ratio = 8 / 2; export const label = ' + tick + slash + '0$' + '{ratio}' + slash + 'u{1F600}' + tick + ';');
+  const files = fileHashes(root);
+  const { problems } = auditCleanliness(root,files);
+  assert.deepEqual(problems.filter(({reason}) => reason === '本机绝对路径').map(({file}) => file).sort(),Object.keys(cases).sort());
+  assert.ok(problems.every(({file}) => Object.hasOwn(cases,file)));
+  assert.deepEqual(fileHashes(root),files);
+});
+
+test('G：JS 字符串和模板按同一语义处理身份转义', (context) => {
+  const root = fixture(context);
+  const slash = String.fromCharCode(92);
+  const cases = [
+    ['drive', 'C' + slash + ':' + slash.repeat(2) + 'Users' + slash.repeat(2) + 'designer' + slash.repeat(2) + 'source', true],
+    ['posix', slash + '/'+ slash + 'opt' + slash + 'x2fbuild' + slash + 'u{2f}source', true],
+    ['root', slash + 'x5c' + slash + 'Users' + slash + 'u005csource', true],
+    ['file', 'file' + slash + ':' + slash + '/opt/source', true],
+    ['prose', 'Score' + slash + ': 42' + slash + '! ' + slash + 'q' + slash + '😀' + slash + 'n' + slash + '0' + slash + 'u{1F600}', false],
+    ...['01','8','9','xG0','u12G4','u{}','u{110000}'].map((escape,index) =>
+      ['invalid-' + index, slash + escape + ' ' + slash + 'a' + slash + 'b', true]),
+  ];
+  const blocked = [];
+  for (const [name,value,shouldBlock] of cases) {
+    for (const [kind,quote] of [['single',"'"],['double','"'],['template',String.fromCharCode(96)]]) {
+      const path = 'js/' + name + '-' + kind + '.mjs';
+      put(root,path,'export const value = ' + quote + value + quote + ';');
+      if (shouldBlock) blocked.push(path);
+    }
+  }
+  const files = fileHashes(root);
+  assert.deepEqual(auditCleanliness(root,files).problems.map(({file}) => file).sort(),blocked.sort());
+  assert.deepEqual(fileHashes(root),files);
+});
+
+test('G：按解码后的 CSS content 字面量检查本机绝对路径', (context) => {
+  const root = fixture(context);
+  const encode = (value) => [...value].map((char) => '\\' + char.codePointAt(0).toString(16)).join('');
+  const css = (value) => '.label::before { content: "' + value + '"; }';
+  put(root,'css/windows.css',css(encode('\\Users\\designer\\source')));
+  put(root,'css/posix.css',css('Source: \\00002f opt\\/build\\/input.psd'));
+  put(root,'css/whitespace.css',css('Source: \\2f\r\nopt\\2f\tbuild\\2f\fsource'));
+  put(root,'css/continuation.css',css('Source: \\2f opt\\\r\n/build/source'));
+  put(root,'css/ordinary.css',css('Score \\31 \\32  \\! \\000041B \\"OK\\"'));
+  put(root,'css/no-context.css','/* ' + css('\\31\\32') + ' */');
+  const files = fileHashes(root);
+  assert.deepEqual(auditCleanliness(root,files).problems.map(({file}) => file).sort(),
+    ['css/continuation.css','css/no-context.css','css/posix.css','css/whitespace.css','css/windows.css']);
+  assert.deepEqual(fileHashes(root),files);
+});
+
+test('G：识别 Windows 当前卷根路径，网页转义与固定种子混合资源不误报', (context) => {
+  const root = fixture(context);
+  function mixed(header,seed) {
+    const bytes = Buffer.alloc(2 * 64 * 1024 + 137);
+    let state = seed;
+    for (let index = 0; index < bytes.length; index++) {
+      state ^= state << 13;
+      state ^= state >>> 17;
+      state ^= state << 5;
+      bytes[index] = state & 0xff;
+    }
+    header.copy(bytes);
+    Buffer.from('pixel/opt/build/asset\x80noise\\Design\\private\\master.psd\x81').copy(bytes,64 * 1024 - 12);
+    return bytes;
+  }
+  const png = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489','hex');
+  const mp4 = Buffer.from('000000186674797069736f6d0000020069736f6d6d703431','hex');
+  put(root,'assets/Thumb.png',mixed(png,0x51f62e4d));
+  put(root,'assets/history/Clip.mp4',mixed(mp4,0xa3e31897));
+  put(root,'index.html','<img src="assets/Thumb.png"><p>&#92;n&#92;t</p>');
+  put(root,'js/plain.js','const breaks = "\\n\\t"; const escaped = "\\u0041\\u0042"; const relative = "assets/Thumb.png";');
+  put(root,'css/main.css','.icon::before { content: "\\31\\32"; }');
+  const clean = fileHashes(root);
+  assert.deepEqual(auditCleanliness(root,clean).problems,[]);
+  assert.deepEqual(fileHashes(root),clean);
+
+  put(root,'notes.txt','Working folder: \\Users\\designer\\source');
+  put(root,'js/rooted.js','const rooted = ' + JSON.stringify('\\Design\\Build\\master.psd') + ';');
+  const leaked = mixed(mp4,0x1de45f71);
+  Buffer.from('\0\\Build\\Working\\Master.mov\0').copy(leaked,64 * 1024 - 4);
+  put(root,'assets/history/Raw.mp4',leaked);
+  const originals = fileHashes(root);
+  const audit = auditCleanliness(root,originals);
+  assert.deepEqual(audit.problems.map(({ file }) => file).sort(),['assets/history/Raw.mp4','js/rooted.js','notes.txt']);
+  assert.ok(audit.problems.every(({reason}) => /本机绝对路径/.test(reason)));
+  assert.deepEqual(fileHashes(root),originals);
+});

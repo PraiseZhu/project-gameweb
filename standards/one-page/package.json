@@ -29,7 +29,8 @@
     "xdsite:build": "node bin/xdsite-build.mjs",
     "xdsite:deploy": "node bin/xdsite-deploy.mjs",
     "xdsite:triage": "node bin/xdsite-triage.mjs",
-    "xdsite:approve": "node bin/xdsite-approve.mjs"
+    "xdsite:approve": "node bin/xdsite-approve.mjs",
+    "g:package": "node bin/g-package.mjs"
   },
   "engines": {
     "node": ">=20"

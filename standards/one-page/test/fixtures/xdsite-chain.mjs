@@ -11,6 +11,9 @@ import { buildPreviewSite, inspectRound } from '../../src/xdsite/build-preview-s
 import { deploymentPlan, checkDeployment } from '../../src/xdsite/deploy-xdsite.mjs';
 import { approveXdsite } from '../../src/xdsite/xdsite-record.mjs';
 import { triageComments } from '../../src/xdsite/comment-triage.mjs';
+import { runGPackage } from '../../src/g-package/g-package.mjs';
+import { inspectSiteSource } from '../../src/xdsite/build-preview-site.mjs';
+import { measureStage } from '../browser-test-budget.mjs';
 
 export async function verifyXdsiteChain(options,root) {
   const output = join(root,'xdsite');
@@ -73,6 +76,31 @@ export async function verifyXdsiteChain(options,root) {
     writeFileSync(file,Buffer.concat([bytes,Buffer.from(' ')]));
     try { assert.equal(checkEntry(result.record,check).ok,false); }
     finally { writeFileSync(file,bytes); }
+    if (process.env.ONEPAGE_G_BROWSER === '1') await measureStage('G pack and isolated Chromium',async () => {
+      const output = join(root,'g-output');
+      mkdirSync(output);
+      const gOptions = { ...options,output,xdsiteRecord:result.record,xdsiteVersion:result.version };
+      await assert.rejects(runGPackage({ ...gOptions,xdsiteVersion:'0'.repeat(64) }),/xdsite 验包失败/);
+      const pack = await runGPackage(gOptions);
+      assert.equal(pack.status,'pass',JSON.stringify(pack));
+      const entry = { ...gOptions,expectedStage:'G',expectedOutputKind:'g-package',expectedOutputVersion:pack.version };
+      assert.ok(checkEntry(pack.record,entry).ok,checkEntry(pack.record,entry).reason);
+      const packed = join(pack.pack,'dist','en.html');
+      assert.deepEqual(readFileSync(packed),bytes);
+      writeFileSync(packed,Buffer.concat([bytes,Buffer.from(' ')]));
+      assert.equal(checkEntry(pack.record,entry).ok,false);
+      writeFileSync(packed,bytes);
+      const { fingerprint,binding } = inspectSiteSource(options);
+      const skip = evidence('skipConfirmation',{ schema:'onepage-g-skip-confirmation/v1',actor:'合成',basis:'仅测试',fingerprint,details:binding.approval });
+      const skipOptions = { ...options,output,...skip };
+      await assert.rejects(runGPackage(skipOptions),/显式/);
+      await assert.rejects(runGPackage({ ...skipOptions,skipXdsite:true,skipConfirmationSha256:'0'.repeat(64) }),/SHA-256/);
+      const skipped = await runGPackage({ ...skipOptions,skipXdsite:true });
+      assert.equal(skipped.status,'pass',JSON.stringify(skipped));
+      const checkedSkip = checkEntry(skipped.record,{ ...skipOptions,skipXdsite:true,expectedStage:'G',expectedOutputKind:'g-package',expectedOutputVersion:skipped.version });
+      assert.equal(checkedSkip.manifest?.gate.kind,'approved-skip',checkedSkip.reason);
+      return pack;
+    });
   } finally { renameSync(parked,first.roundDir); }
 
   const { default:worker } = await import(pathToFileURL(join(first.roundDir,'worker-template.js')).href);

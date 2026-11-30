@@ -182,3 +182,13 @@ F 的真实浏览器正例与 E 共用真实上游夹具，开启 `ONEPAGE_E_BRO
 4. `xdsite:approve`：另传已核插件回执与真实终审对话确认，只由 CLI 签发。回执 schema `onepage-xdsite-plugin-receipt/v1` 保留插件成功的 `result`，以及受信回读的 `target/previousDeploymentId/manifestSha256/verifiedFiles/previewUrl`；版本 URL 保留 `?v=<12位清单摘要>`，资产哈希必须从已登录站点独立对账，不能用本地文件冒充远端。确认 schema `onepage-xdsite-stakeholder-dialogue/v1` 附 `stakeholder/basis/fingerprint/manifestSha256/receiptSha256/previewUrl`。目标与回执摘要须由信任来源外传；CLI 校验绑定与一致性，不认证对话身份，不签造插件回执。下游用 `checkEntry` 指定阶段 `xdsite`、kind `xdsite-stakeholder-approved`、外传批准版本及原上游参数；回验只定位原 D/F 成品，绝不消费预览副本。默认不下线留档站；版本链接是缓存标识，不是历史部署寻址保证。
 
 本地浏览器全量开启 `ONEPAGE_C2_BROWSER/ONEPAGE_C3_BROWSER/ONEPAGE_C4_BROWSER/ONEPAGE_D_BROWSER/ONEPAGE_E_BROWSER/ONEPAGE_F_BROWSER/ONEPAGE_XDSITE_BROWSER`。合成回执和本机 Worker 桩仅用于验收，不代表真实 SSO、发布或需求方签发。真实站点及 #151 真稿未在本切片部署。
+
+## G 干净交付包
+
+用 `npm --prefix standards/one-page run g:package -- --help` 查看参数。传原 D/C/B3/C1 凭证，多语另传原 E/F 及适用的语言剥离凭证。默认还必须指定 `--xdsite-record` 和 `--xdsite-version`，绝不读取 `xdsite-deploy.rN/` 下的副本。缺凭证、输入漂移或链接路径会停止。
+
+- `--output` 是已存在且与输入物理分离的父目录。成功后发布 `g-package.rN/`；`dist/` 与原成品路径和字节一一对应，包括原 README 和已批准的 H23 历史、备用素材。轮次根目录的独立交付 `README.md` 在存在 R243 占位时首行标红，列出语言文件、标记、对象 ID 和行号；原 README 不改。
+- 交付内容中的 QA、模拟数据、Worker、草稿、交接包、系统文件、本机路径、链接、未使用字体及不精确的本地引用会阻断。运行时从只绑定回环端口的静态服务复验屏幕、交互和各独立语言入口；截图与核验报告只留在轮次证据区，不混入 `dist/`。问题退 C4 或 E，不在 G 修改页面。
+- 仅在明确获同意后，使用 `--skip-xdsite --skip-confirmation <文件> --skip-confirmation-sha256 <外传SHA>`。确认 JSON 的 `schema` 为 `onepage-g-skip-confirmation/v1`，并含 `actor/basis/fingerprint/details`。指纹与 XD Sites 对原 D/F 生成的源指纹相同；`details` 必须等于同版批准对象 `binding.approval`。跳过决定随报告留档。
+- 视频大于 15,000,000 字节或 `dist/` 大于 120,000,000 字节时返回 `needs-input`、黄色、指纹、超限明细及 Top 10，不发布轮次。明确确认后传 `--size-confirmation` 和 `--size-confirmation-sha256`；schema 为 `onepage-g-size-confirmation/v1`，使用暂停输出的指纹和 `details: { warnings,top10,totalBytes }`，另记 `actor/basis`。不删图、不裁字体或降画质。
+- 回验时 `checkEntry` 指定 G、`g-package`、外传的成果版本、原上游凭证及启用的确认摘要。浏览器集成测试沿用真实 E/F/XD Sites 夹具，另开 `ONEPAGE_G_BROWSER=1`；测试确认全为合成，不代表真实需求方签发。
