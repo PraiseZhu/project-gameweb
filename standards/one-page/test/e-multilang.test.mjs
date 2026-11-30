@@ -31,6 +31,7 @@ import { approveF, previewF, routeEdit, stripF } from '../src/f-accept.mjs';
 import { inspectF, verifyBrowserEvidence } from '../src/f-proof.mjs';
 import { projectStrip } from '../src/f-strip-lang.mjs';
 import { targetRegion } from '../src/c-check/pixel-scope.mjs';
+import { verifyXdsiteChain } from './fixtures/xdsite-chain.mjs';
 
 test('E：译文、缺字、占位符、RTL 和独立排版组失败闭锁', async () => {
   const font = readFileSync(new URL('./fixtures/fonts/one-page-variable.otf', import.meta.url));
@@ -411,7 +412,7 @@ test('E/F Chromium：同版 A→D 合成凭证、独立页验收、锁区迁移�
       assert.equal(css.slice(css.indexOf('/* localeOverrides:start */')),lockCss);
       assert.deepEqual(jsonFile(join(output.pack,'locale-adjustments.json')).en,{ locks:[title.domId],adjustments:[] });
     }
-    if (process.env.ONEPAGE_F_BROWSER === '1') await measureStage('F verified D/E, Chromium and handoff',async () => {
+    if (process.env.ONEPAGE_F_BROWSER === '1' || process.env.ONEPAGE_XDSITE_BROWSER === '1') await measureStage('F verified D/E, Chromium and handoff',async () => {
       const opts = { ...eInputs,eRecord:built.stagePath,eVersion:built.version };
       const accepted = inspectF(opts);
       assert.deepEqual(accepted.binding.languages,['cn','en']);
@@ -552,6 +553,8 @@ test('E/F Chromium：同版 A→D 合成凭证、独立页验收、锁区迁移�
       const fCheck = { ...opts,expectedStage:'F',expectedOutputKind:'f-design-approved',expectedOutputVersion:approval.version };
       assert.ok(checkEntry(approval.record,fCheck).ok);
       assert.equal(checkEntry(approval.record,{ ...fCheck,eRecord:updated.stagePath,eVersion:updated.version }).ok,false);
+      if (process.env.ONEPAGE_XDSITE_BROWSER === '1') await measureStage('xdsite verified F, local worker and Chromium',
+        () => verifyXdsiteChain({ ...opts,fRecord:approval.record,fVersion:approval.version },root));
       const decision = join(root,'strip.json');
       const decisionBytes = JSON.stringify({ schema:'onepage-f-strip-decision/v1',lang:'en',fingerprint:accepted.fingerprint,basis:'合成移出决定' });
       writeFileSync(decision,decisionBytes);

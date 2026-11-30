@@ -1,0 +1,130 @@
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { mkdirSync, readFileSync, renameSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { launchChromium } from '../../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
+import { byteDigest } from '../../src/handoff-check.mjs';
+import { fileHashes } from '../../src/e-multilang/e-check.mjs';
+import { checkEntry } from '../../src/stage-record.mjs';
+import { buildPreviewSite, inspectRound } from '../../src/xdsite/build-preview-site.mjs';
+import { deploymentPlan, checkDeployment } from '../../src/xdsite/deploy-xdsite.mjs';
+import { approveXdsite } from '../../src/xdsite/xdsite-record.mjs';
+import { triageComments } from '../../src/xdsite/comment-triage.mjs';
+
+export async function verifyXdsiteChain(options,root) {
+  const output = join(root,'xdsite');
+  mkdirSync(output);
+  const eRoot = dirname(options.eRecord);
+  const original = fileHashes(eRoot);
+  assert.throws(() => buildPreviewSite({ ...options,output:eRoot }),/物理分离/);
+  assert.throws(() => buildPreviewSite({ ...options,output,fVersion:'0'.repeat(64) }),/F 验包失败/);
+  const alias = join(root,'f-record-alias');
+  symlinkSync(dirname(options.fRecord),alias,'junction');
+  assert.throws(() => buildPreviewSite({ ...options,output,fRecord:join(alias,'stage-record.json') }),/符号链接/);
+  mkdirSync(join(output,'.xdsite-build-lock'));
+  assert.throws(() => buildPreviewSite({ ...options,output }),{ code:'EEXIST' });
+  rmdirSync(join(output,'.xdsite-build-lock'));
+  const first = buildPreviewSite({ ...options,output });
+  const second = buildPreviewSite({ ...options,output });
+  const round = inspectRound(first.roundDir);
+  assert.equal(round.manifest.round,1);
+  assert.equal(inspectRound(second.roundDir).manifest.round,2);
+  assert.deepEqual(fileHashes(eRoot),original);
+  for (const [file,meta] of Object.entries(round.manifest.binding.files)) {
+    assert.equal(byteDigest(readFileSync(join(first.roundDir,'assets/product',file.slice(5)))),meta.sha256);
+  }
+
+  function evidence(name,value) {
+    const path = join(root,'xd-' + name + '.json');
+    const bytes = JSON.stringify(value);
+    writeFileSync(path,bytes);
+    return { [name]:path,[name + 'Sha256']:byteDigest(bytes) };
+  }
+  const target = { siteId:'synthetic-site',slug:'synthetic-preview',url:'https://synthetic-preview.workers.xd.team/',
+    project:round.manifest.binding.project,exposure:'internal',accessMode:'org',acl:[] };
+  const live = { schema:'onepage-xdsite-plugin-readback/v1',...target,deploymentId:'previous-synthetic' };
+  const deploy = { ...first,...evidence('target',{ schema:'onepage-xdsite-project-target/v1',...target }),...evidence('live',live) };
+  const consent = { schema:'onepage-xdsite-deploy-confirmation/v1',manifestSha256:first.manifestSha256,target,
+    previousDeploymentId:live.deploymentId,basis:'合成测试，不授权上线' };
+  assert.throws(() => deploymentPlan({ ...deploy,...evidence('confirmation',{ ...consent,manifestSha256:second.manifestSha256 }) }),/本轮/);
+  const { plan,plugin,status } = deploymentPlan({ ...deploy,...evidence('confirmation',consent) });
+  assert.equal(status,'plan-only');
+  assert.equal(plugin.args.proposed.exposure,'internal');
+  const receipt = { schema:'onepage-xdsite-plugin-receipt/v1',ok:true,manifestSha256:first.manifestSha256,target,
+    previousDeploymentId:live.deploymentId,verifiedFiles:plan.files,previewUrl:plan.previewUrl,
+    result:{ status:'succeeded',site:{ slug:target.slug },target:{ url:target.url },
+      deployment:{ status:'succeeded',id:'new-synthetic',siteId:target.siteId,buildRevision:plan.sourceRevision } } };
+  assert.throws(() => checkDeployment(plan,{ ...receipt,previewUrl:target.url }),/回执/);
+  const proof = evidence('receipt',receipt);
+  const result = approveXdsite({ ...options,...deploy,...proof,...evidence('deployConfirmation',consent),
+    ...evidence('confirmation',{ schema:'onepage-xdsite-stakeholder-dialogue/v1',stakeholder:'合成测试',basis:'只验本机夹具',
+      fingerprint:round.manifest.fingerprint,manifestSha256:first.manifestSha256,receiptSha256:proof.receiptSha256,previewUrl:plan.previewUrl }),
+    output:join(root,'xdsite-approved') });
+  const check = { ...options,expectedStage:'xdsite',expectedOutputKind:'xdsite-stakeholder-approved',expectedOutputVersion:result.version };
+  const parked = first.roundDir + '.parked';
+  renameSync(first.roundDir,parked);
+  try {
+    const verified = checkEntry(result.record,check);
+    assert.ok(verified.ok,verified.reason);
+    assert.equal(verified.productRoot,join(eRoot,'page'));
+    const file = join(eRoot,'page','en.html');
+    const bytes = readFileSync(file);
+    writeFileSync(file,Buffer.concat([bytes,Buffer.from(' ')]));
+    try { assert.equal(checkEntry(result.record,check).ok,false); }
+    finally { writeFileSync(file,bytes); }
+  } finally { renameSync(parked,first.roundDir); }
+
+  const { default:worker } = await import(pathToFileURL(join(first.roundDir,'worker-template.js')).href);
+  const types = { html:'text/html',css:'text/css',js:'text/javascript',mjs:'text/javascript',json:'application/json',otf:'font/otf' };
+  const ASSETS = { fetch(request) {
+    const path = new URL(request.url).pathname.slice(1);
+    if (!Object.hasOwn(plan.files,'assets/' + path)) return new Response(null,{ status:404 });
+    return new Response(request.method === 'HEAD' ? null : readFileSync(join(first.roundDir,'assets',path)),{
+      headers:{ 'Content-Type':types[path.split('.').at(-1)] ?? 'application/octet-stream' },
+    });
+  } };
+  const server = createServer(async (request,response) => {
+    try {
+      const result = await worker.fetch(new Request('http://127.0.0.1:' + server.address().port + request.url,{ method:request.method }),{ ASSETS });
+      response.writeHead(result.status,Object.fromEntries(result.headers));
+      response.end(Buffer.from(await result.arrayBuffer()));
+    } catch { response.writeHead(500).end(); }
+  });
+  await new Promise((resolve) => server.listen(0,'127.0.0.1',resolve));
+  let browser;
+  try {
+    ({ browser } = await launchChromium());
+    const origin = 'http://127.0.0.1:' + server.address().port;
+    const context = await browser.newContext({ viewport:{ width:1450,height:900 },reducedMotion:'reduce',permissions:['clipboard-read','clipboard-write'] });
+    await context.route('**/*',(route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+    const page = await context.newPage();
+    await page.goto(origin + '/?sample=example&v=' + first.manifestSha256.slice(0,12));
+    const product = page.frameLocator('#product');
+    await product.locator('html[lang=zh-CN] [data-screen].is-current').waitFor();
+    const initial = await product.locator('[data-screen].is-current').getAttribute('id');
+    await page.locator('#next').click();
+    const secondScreen = await product.locator('[data-screen].is-current:not([id="' + initial + '"])').getAttribute('id');
+    await page.locator('#languages').selectOption('en');
+    await page.locator('#product[data-locale-state=ready]').waitFor({ state:'visible' });
+    await product.locator('html[lang=en] #' + secondScreen + '.is-current').waitFor();
+    await page.locator('#share').click();
+    await page.waitForFunction(() => document.getElementById('status').textContent.startsWith('已复制'));
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()),origin + '/qa-preview/?v=' + first.manifestSha256.slice(0,12));
+    assert.equal(await page.locator('#simulation').isVisible(),false);
+    await page.locator('#comment').fill('未定位合成意见');
+    await page.locator('#comments button[type=submit]').click();
+    const downloadPromise = page.waitForEvent('download');
+    await page.locator('#export').click();
+    const batch = JSON.parse(readFileSync(await (await downloadPromise).path()));
+    assert.equal(batch.comments[0].lang,'en');
+    assert.equal(batch.comments[0].screen,secondScreen);
+    assert.equal(batch.comments[0].location,null);
+    const additional = { ...batch,comments:[{ ...batch.comments[0],commentId:'new-comment',text:'处理期间新增' }] };
+    const triage = triageComments({ round,batches:[batch,additional],decisions:{ [batch.comments[0].commentId]:{ kind:'locale',basis:'合成已确认' } } });
+    assert.deepEqual(triage.comments.map(({ route,addedDuringTriage,status }) => [route,addedDuringTriage,status]),[['E',false,'unresolved'],['manual',true,'unresolved']]);
+  } finally {
+    try { await browser?.close(); } finally { await new Promise((resolve) => server.close(resolve)); }
+  }
+  assert.deepEqual(fileHashes(eRoot),original);
+}

@@ -1,0 +1,111 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createServer } from 'node:http';
+import worker from '../xdsite/worker-template.js';
+import { buildPlan, checkDeployment } from '../src/xdsite/deploy-xdsite.mjs';
+import { previewShellFiles } from '../src/xdsite/build-preview-site.mjs';
+import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
+import { browserCaseMs } from './browser-test-budget.mjs';
+
+const target = { project:'fixture:1:2',siteId:'fixture',slug:'internal-preview',url:'https://internal-preview.workers.xd.team/',
+  exposure:'internal',accessMode:'acl',acl:['synthetic-team'] };
+const manifestSha256 = 'a'.repeat(64);
+const round = { manifestSha256,manifest:{ binding:{ project:target.project },round:1,files:{ 'worker-template.js':{ bytes:1,sha256:'b'.repeat(64) } } } };
+const site = { schema:'onepage-xdsite-project-target/v1',...target };
+const live = { schema:'onepage-xdsite-plugin-readback/v1',...target,deploymentId:'prior' };
+const confirmation = { schema:'onepage-xdsite-deploy-confirmation/v1',target,manifestSha256,previousDeploymentId:'prior',basis:'仅用于隔离测试' };
+
+test('xdsite：固定项目、可信目标读回、SSO 和部署基线缺一拒绝',() => {
+  const plan = buildPlan(round,site,live,confirmation);
+  assert.equal(plan.previewUrl,target.url + 'qa-preview/?v=' + manifestSha256.slice(0,12));
+  for (const patch of [{ accessMode:'anonymous' },{ exposure:'public' },{ acl:[] },{ url:'https://nested.internal-preview.workers.xd.team/' }]) {
+    assert.throws(() => buildPlan(round,{ ...site,...patch },live,confirmation),/SSO/);
+  }
+  assert.throws(() => buildPlan(round,{ ...site,project:'different' },live,confirmation),/固定项目/);
+  assert.throws(() => buildPlan(round,site,{ ...live,siteId:'different' },confirmation),/可信/);
+  assert.throws(() => buildPlan(round,site,{ ...live,deploymentId:'changed' },confirmation),/现网基线/);
+  const receipt = { schema:'onepage-xdsite-plugin-receipt/v1',ok:true,target,previousDeploymentId:'prior',manifestSha256,
+    verifiedFiles:plan.files,previewUrl:plan.previewUrl,result:{ status:'succeeded',site:{ slug:target.slug },target:{ url:target.url },
+      deployment:{ status:'succeeded',id:'local-stub-id',siteId:target.siteId,buildRevision:plan.sourceRevision } } };
+  assert.deepEqual(checkDeployment(plan,receipt),{ deploymentId:'local-stub-id',previewUrl:plan.previewUrl });
+  for (const patch of [{ ok:false },{ previewUrl:target.url },{ verifiedFiles:{} },{ previousDeploymentId:'stale' },{ manifestSha256:'c'.repeat(64) }]) {
+    assert.throws(() => checkDeployment(plan,{ ...receipt,...patch }),/回执/);
+  }
+});
+
+test('xdsite Worker：隔离真实与模拟配置，保留样例 HTTP 状态，不开放写入',async () => {
+  const samples = [{ testData:true,state:'missing' },{ testData:true,state:'404' },{ testData:true,state:'failure' },
+    { testData:true,state:'success',data:[] },{ testData:true,state:'success',data:[{ name:'one' },{ name:'two' }] }];
+  const config = 'window.OnePageConfig = {dataUrl:"/real.json"};';
+  const ASSETS = { fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === '/qa-preview/samples.json') return Response.json(samples);
+    if (path === '/product/js/config.js') return new Response(config,{ headers:{ 'Content-Type':'text/javascript' } });
+    return new Response(null,{ status:404 });
+  } };
+  const get = (path,method) => worker.fetch(new Request(new URL(path,target.url),{ method }),{ ASSETS });
+  assert.equal(await (await get('/product/real/js/config.js')).text(),config);
+  assert.match(await (await get('/product/sample-0/js/config.js')).text(),/dataUrl = null/);
+  assert.match(await (await get('/product/sample-4/js/config.js')).text(),/sample-4\/__data__/);
+  for (const [index,status] of [404,404,503,200,200,404].entries()) assert.equal((await get('/product/sample-' + index + '/__data__')).status,status);
+  assert.deepEqual(await (await get('/product/sample-3/__data__')).json(),[]);
+  assert.deepEqual(await (await get('/product/sample-4/__data__')).json(),samples[4].data);
+  assert.equal((await get('/product/sample-4/__data__','HEAD')).body,null);
+  assert.equal((await get('/product/real/__data__')).status,404);
+  assert.equal((await get('/qa-preview/samples.json')).status,404);
+  assert.equal((await get('/product/real/js%2fconfig.js')).status,404);
+  assert.equal((await get('/product/real/js/config.js?product=1')).status,404);
+  assert.equal((await get('/qa-preview/','POST')).status,405);
+});
+
+test('xdsite Chromium：同源预览、二级模拟菜单、分享参数、正文保护和编辑例外',
+  { skip:process.env.ONEPAGE_XDSITE_BROWSER !== '1',timeout:browserCaseMs },async () => {
+    const sample = { testData:true,state:'success',data:[] };
+    const config = { entry:'cn.html',language:'cn',fingerprint:manifestSha256,siteRound:1,
+      nodes:[{ end:'pc',role:'sec',domId:'first',nodeId:'1:2',module:'1:2' }],cases:[],
+      states:[{ id:'real',label:'真实配置' },{ id:'sample-0',label:'空态' }] };
+    const files = new Map([...previewShellFiles(config,[sample])].map(([name,data]) => ['/qa-preview/' + name,data]));
+    files.set('/product/cn.html','<!doctype html><html lang="zh-CN"><title>合成</title><section id="first" class="is-current" data-screen>合成</section><script src="js/config.js"></script>');
+    files.set('/product/js/config.js','window.OnePageConfig = {dataUrl:null};');
+    const types = { html:'text/html',css:'text/css',mjs:'text/javascript',js:'text/javascript',json:'application/json' };
+    const ASSETS = { fetch(request) {
+      const path = new URL(request.url).pathname;
+      if (!files.has(path)) return new Response(null,{ status:404 });
+      return new Response(files.get(path),{ headers:{ 'Content-Type':types[path.split('.').at(-1)] } });
+    } };
+    const server = createServer(async (request,response) => {
+      try {
+        const result = await worker.fetch(new Request('http://127.0.0.1:' + server.address().port + request.url),{ ASSETS });
+        response.writeHead(result.status,Object.fromEntries(result.headers)).end(Buffer.from(await result.arrayBuffer()));
+      } catch { response.writeHead(500).end(); }
+    });
+    await new Promise((resolve) => server.listen(0,'127.0.0.1',resolve));
+    let browser;
+    try {
+      ({ browser } = await launchChromium());
+      const origin = 'http://127.0.0.1:' + server.address().port;
+      const page = await browser.newPage({ viewport:{ width:1450,height:900 },permissions:['clipboard-read','clipboard-write'] });
+      const version = manifestSha256.slice(0,12);
+      await page.goto(origin + '/qa-preview/?v=' + version + '&sample=0&product=1');
+      const product = page.frameLocator('#product');
+      await product.locator('#first').waitFor();
+      assert.equal(await page.locator('#states').isVisible(),false);
+      assert.equal(await page.locator('#simulation').isVisible(),false);
+      await page.locator('#data-menu summary').click();
+      await page.locator('#states').selectOption('sample-0');
+      await page.waitForFunction(() => document.getElementById('product').contentWindow?.OnePageConfig?.dataUrl?.endsWith('/__data__'));
+      assert.match(await page.locator('#simulation').textContent(),/模拟数据/);
+      assert.equal(await page.locator('#simulation').evaluate((element) => getComputedStyle(element).backgroundColor),'rgb(255, 155, 54)');
+      assert.deepEqual(await page.evaluate(async () => (await fetch('/product/sample-0/__data__')).json()),[]);
+      await page.locator('#share').click();
+      await page.waitForFunction(() => document.getElementById('status').textContent.startsWith('已复制'));
+      assert.equal(await page.evaluate(() => navigator.clipboard.readText()),origin + '/qa-preview/?v=' + version);
+      assert.equal(await page.locator('header strong').evaluate((node) => node.dispatchEvent(new Event('copy',{ bubbles:true,cancelable:true }))),false);
+      await page.locator('#comment').fill('可编辑且不需要定位');
+      assert.equal(await page.locator('#comment').evaluate((node) => node.dispatchEvent(new Event('copy',{ bubbles:true,cancelable:true }))),true);
+      await page.locator('#comments button[type=submit]').click();
+      assert.match(await page.locator('#notes li').textContent(),/未定位：可编辑/);
+    } finally {
+      try { await browser?.close(); } finally { await new Promise((resolve) => server.close(resolve)); }
+    }
+  });

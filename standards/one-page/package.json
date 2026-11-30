@@ -25,7 +25,11 @@
     "f:accept": "node bin/f-accept.mjs accept",
     "f:preview": "node bin/f-accept.mjs preview",
     "f:approve": "node bin/f-accept.mjs approve",
-    "f:strip-lang": "node bin/f-accept.mjs strip-lang"
+    "f:strip-lang": "node bin/f-accept.mjs strip-lang",
+    "xdsite:build": "node bin/xdsite-build.mjs",
+    "xdsite:deploy": "node bin/xdsite-deploy.mjs",
+    "xdsite:triage": "node bin/xdsite-triage.mjs",
+    "xdsite:approve": "node bin/xdsite-approve.mjs"
   },
   "engines": {
     "node": ">=20"
