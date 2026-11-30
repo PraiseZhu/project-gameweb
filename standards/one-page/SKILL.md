@@ -112,6 +112,10 @@ npm --prefix standards/one-page run b:answer -- --run-dir "<同一运行目录>"
 
 B3 从同一运行读取当前 A、B1 及 `kind=b-supplement`、`result=pass` 的 B2 成果，不回退旧版。两条 CLI、外部消费者声明及证据边界见 [B3 出包与收包](README.md#b3-出包与收包)。这一步不导图、不生成页面，不从包内文件反推调用方预期。
 
+## G→H 交付与断点
+
+完整链使用 [A→H 编排与续跑](README.md#a→h-编排与续跑)。按 `waiting` 输出的组别展示当前证据；等真人确认再按原断点重跑。遇 `stopped` 返回该阶段，不用旧凭证继续。H 以同版 G 合格、真实冻结确认和隔离解压核对为发布条件；成功返回 `pass`、H 凭证及冻结版本。只交同名产品目录和 ZIP，内部证据独立留存，不把设计侧静态交付当作正式上线。
+
 ## Record keeping
 
 范围记录和 A～H 统一环节记录写在仓库根 `runs/`（不进 git）。项目配置在 `projects/`（不进 git）。token 不得出现在记录或日志里。B 起用 `checkEntry` 做开工前检查。

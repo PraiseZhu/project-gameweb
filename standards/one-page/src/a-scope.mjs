@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
+import { canonicalJson } from './canonical.mjs';
 import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadEnv } from '../../figma-naming/tool/src/figma.mjs';
@@ -270,6 +271,7 @@ async function runAScopeInner(options) {
   });
   assertNoSecret(stageDraft, secret);
   const stagePath = join(dir, `stage-A-${stageDraft.version}.json`);
+  options.beforePublish?.(stagePath,Buffer.from(canonicalJson(stageDraft) + '\n'));
   writeJsonFile(stagePath, stageDraft);
 
   return {

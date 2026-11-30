@@ -6,13 +6,7 @@ import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
-import { runAScope } from '../src/a-scope.mjs';
-import { runBExtract } from '../src/b-extract.mjs';
-import { runBHandoff } from '../src/b-handoff.mjs';
-import { runBSupplement } from '../src/b-supplement.mjs';
-import { runCAssets } from '../src/c-assets.mjs';
 import { runCCheck } from '../src/c-check/index.mjs';
-import { runCGenerate } from '../src/c-page-generate.mjs';
 import { approve } from '../src/d-accept.mjs';
 import { inspectAcceptance } from '../src/d-proof.mjs';
 import { byteDigest, HANDOFF_CONSUMER } from '../src/handoff-check.mjs';
@@ -32,6 +26,11 @@ import { inspectF, verifyBrowserEvidence } from '../src/f-proof.mjs';
 import { projectStrip } from '../src/f-strip-lang.mjs';
 import { targetRegion } from '../src/c-check/pixel-scope.mjs';
 import { verifyXdsiteChain } from './fixtures/xdsite-chain.mjs';
+import { runAutoOnePage } from '../src/orchestrator/auto-onepage.mjs';
+import { inspectRound, inspectSiteSource } from '../src/xdsite/build-preview-site.mjs';
+import { runAScope } from '../src/a-scope.mjs';
+import { runBExtract } from '../src/b-extract.mjs';
+import { runBSupplement } from '../src/b-supplement.mjs';
 
 test('E：译文、缺字、占位符、RTL 和独立排版组失败闭锁', async () => {
   const font = readFileSync(new URL('./fixtures/fonts/one-page-variable.otf', import.meta.url));
@@ -274,6 +273,123 @@ test('E Chromium：双端九档遍历两 TAB 与弹层，定位遮挡、溢出�
     } finally { await browser.close(); }
   });
 
+test('H Chromium：单语穿过 B2 首次商用和 xdsite 评论关口后冻结',
+  { skip:process.env.ONEPAGE_G_BROWSER !== '1',timeout:browserCaseMs },async (context) => {
+    const temporary = join(realpathSync(fileURLToPath(new URL('../../..',import.meta.url))),'_tmp');
+    mkdirSync(temporary,{recursive:true});
+    const root = mkdtempSync(join(temporary,'h-single-'));
+    context.after(() => rmSync(root,{recursive:true,force:true}));
+    const directory = (name) => { const path = join(root,name); mkdirSync(path); return path; };
+    const write = (name,value) => {
+      const path = join(root,name + '.json');
+      const bytes = JSON.stringify(value);
+      writeFileSync(path,bytes,{flag:'wx'});
+      return {path,sha256:byteDigest(bytes)};
+    };
+    const attach = (target,key,value,name = 'single-' + key) => {
+      const {path,sha256} = write(name,value);
+      Object.assign(target,{[key]:path,[key + 'Sha256']:sha256});
+    };
+    const word = frame('10:3','标题',600,130,[],{type:'TEXT',characters:'首页',style:{fontFamily:'One Page Fixture',fontWeight:400,fontSize:44}});
+    const document = {id:'1:2',name:'H single',type:'CANVAS',children:[frame('10:1','cn_pc',3840,2160,
+      [frame('10:2','sec/1-首页',3840,2160,[word])])]};
+    const fetchImpl = async (address) => {
+      assert.equal(new URL(address).hostname,'api.figma.com');
+      return Response.json({version:'1',nodes:{'1:2':{document}}});
+    };
+    const tokenValue = 'h-offline-fixture';
+    const fonts = directory('candidate-fonts');
+    const libraryDir = join(root,'fonts-library');
+    writeFileSync(join(fonts,'candidate.otf'),readFileSync(new URL('./fixtures/fonts/one-page-variable.otf',import.meta.url)));
+    const fontDiscovery = {directories:[fonts],libraryDir};
+    const stateDir = directory('state');
+    const engine = {stateDir,stages:{A:{url:'https://www.figma.com/design/HSINGLE/fixture?node-id=1-2',languages:'cn',baseLanguage:'cn',platform:'pc',runRoot:join(root,'producer')}}};
+    const {stages} = engine;
+    const fixture = {A:{tokenValue,fetchImpl},B1:{tokenValue,fetchImpl},B2:{tokenValue},C1:{tokenValue,fetchImpl,python:pillowPython()}};
+    const run = () => runAutoOnePage(engine,fixture);
+    const state = () => jsonFile(join(stateDir,'auto-onepage.json'));
+    const actor = '合成验收夹具', basis = '本地测试，不授权生产';
+    const draft = await run();
+    assert.equal(draft.group,1,JSON.stringify(draft));
+    Object.assign(stages.A,{shownFp:draft.details.fingerprintPrefix,confirmQuote:actor,confirmSource:'test'});
+    stages.B2 = {fontDiscovery};
+    stages.C1 = {runDir:join(root,'c1')};
+    stages.C2 = {runDir:join(root,'c2')};
+    const b2 = await run();
+    assert.equal(b2.step,'B2',JSON.stringify(b2));
+    assert.equal(b2.group,2);
+    const card = b2.details.questions.find(item => item.type === 'font-candidates');
+    assert.ok(card?.options.length,JSON.stringify(b2.details.questions));
+    assert.equal(existsSync(join(libraryDir,'registry.json')),false);
+    assert.deepEqual(state().receipts.map(({step}) => step),['A','B1']);
+    const answer = write('font-confirmation',[{id:card.id,fingerprint:card.fingerprint,value:{confirmed:[{
+      id:card.options[0].id,license:'SIL Open Font License 1.1',evidence:basis,
+    }]}}]);
+    stages.B2.answers = answer.path;
+    const beforeC3 = await run();
+    assert.equal(beforeC3.step,'C3',JSON.stringify(beforeC3));
+    assert.equal(jsonFile(join(libraryDir,'registry.json')).entries.length,1);
+    const c2 = state().receipts.find(item => item.step === 'C2');
+    const meta = jsonFile(join(dirname(c2.path),'c2-build-meta.json'));
+    const refs = directory('refs');
+    const screenshot = execFileSync(pillowPython(),['-B','-c','from PIL import Image; import sys; Image.new("RGB",(1280,720),"white").save(sys.stdout.buffer,"PNG")']);
+    writeFileSync(join(refs,'screen.png'),screenshot);
+    const index = Buffer.from(JSON.stringify({schema:'onepage-pixel-reference/v1',baseLanguage:meta.baseLanguage,scopeVersion:meta.scopeVersion,
+      b3Digest:meta.b3.digest,screens:[{end:'pc',nodeId:'10:2',viewport:{width:1280,height:720},path:'screen.png',sha256:byteDigest(screenshot),local:[]}]}));
+    const references = join(refs,'index.json');
+    writeFileSync(references,index);
+    stages.C3 = {out:directory('c3'),references,referencesSha256:byteDigest(index)};
+    stages.D = {output:join(directory('d'),'approved')};
+    stages.xdsite = {previewOutput:directory('preview'),output:join(root,'xdsite-approved')};
+    stages.G = {output:directory('g')};
+    stages.H = {output:directory('deliverables'),slug:'single-page',version:'v1.0'};
+    const d = await run();
+    assert.equal(d.step,'D',JSON.stringify(d));
+    attach(stages.D,'confirmation',{schema:'onepage-d-dialogue-confirmation/v1',designer:actor,basis,
+      fingerprint:inspectAcceptance(d.details.inputs).fingerprint},'single-design-confirmation');
+    const preview = await run();
+    assert.equal(preview.group,4,JSON.stringify(preview));
+    assert.equal(preview.step,'xdsite');
+    assert.ok(!state().receipts.some(({step}) => step === 'E' || step === 'F'));
+    const {manifest,manifestSha256} = inspectRound(preview.details.roundDir);
+    const target = {siteId:'synthetic-single',slug:'synthetic-single',url:'https://synthetic-single.workers.xd.team/',
+      project:manifest.binding.project,exposure:'internal',accessMode:'org',acl:[]};
+    attach(stages.xdsite,'target',{schema:'onepage-xdsite-project-target/v1',...target});
+    attach(stages.xdsite,'live',{schema:'onepage-xdsite-plugin-readback/v1',...target,deploymentId:null});
+    attach(stages.xdsite,'deployConfirmation',{schema:'onepage-xdsite-deploy-confirmation/v1',target,manifestSha256,previousDeploymentId:null,basis});
+    const planned = await run();
+    assert.equal(planned.details.status,'plan-only',JSON.stringify(planned));
+    const {plan} = planned.details;
+    attach(stages.xdsite,'receipt',{schema:'onepage-xdsite-plugin-receipt/v1',ok:true,target,previousDeploymentId:null,
+      manifestSha256,verifiedFiles:plan.files,previewUrl:plan.previewUrl,result:{status:'succeeded',site:{slug:target.slug},
+        target:{url:target.url},deployment:{status:'succeeded',id:'synthetic-local-only',siteId:target.siteId,buildRevision:plan.sourceRevision}}});
+    const comment = {commentId:'wording',version:manifest.round,lang:'cn',end:'pc',screen:null,text:'合成评论'};
+    stages.xdsite.batches = [write('comments',{schema:'onepage-xdsite-comments/v1',version:manifest.round,fingerprint:manifest.fingerprint,comments:[comment]})];
+    const triage = await run();
+    assert.equal(triage.group,4);
+    assert.equal(triage.details.comments[0].route,'manual');
+    assert.ok(!state().receipts.some(({step}) => step === 'xdsite' || step === 'G'));
+    stages.xdsite.decisions = write('comment-confirmation',{wording:{kind:'base-language',basis}});
+    const finalReview = await run();
+    assert.equal(finalReview.group,4);
+    assert.deepEqual(finalReview.details,{manifestSha256});
+    attach(stages.xdsite,'confirmation',{schema:'onepage-xdsite-stakeholder-dialogue/v1',stakeholder:actor,basis,
+      fingerprint:manifest.fingerprint,manifestSha256,receiptSha256:stages.xdsite.receiptSha256,previewUrl:plan.previewUrl});
+    const h = await run();
+    assert.equal(h.step,'H',JSON.stringify(h));
+    assert.equal(h.group,5);
+    attach(stages.H,'confirmation',{schema:'onepage-h-freeze-confirmation/v1',slug:stages.H.slug,version:stages.H.version,actor,basis,...h.details},'single-freeze-confirmation');
+    const frozen = await run();
+    assert.equal(frozen.status,'pass',JSON.stringify(frozen));
+    assert.deepEqual(state().receipts.map(({step}) => step),['A','B1','B2','B3','C1','C2','C3','D','xdsite','G','H']);
+    const trace = jsonFile(join(dirname(frozen.record),'trace-chain.json'));
+    assert.deepEqual(trace.languages,['cn']);
+    assert.equal(trace.E.status,'skipped');
+    assert.equal(trace.F.status,'skipped');
+    assert.equal(trace.xdsite.previewUrl,plan.previewUrl);
+    assert.deepEqual(await run(),frozen);
+  });
+
 test('E/F Chromium：同版 A→D 合成凭证、独立页验收、锁区迁移和整组签发',
   { skip:process.env.ONEPAGE_E_BROWSER !== '1', timeout:browserCaseMs }, async (context) => {
     const temp = join(realpathSync(fileURLToPath(new URL('../../..', import.meta.url))), '_tmp');
@@ -283,11 +399,13 @@ test('E/F Chromium：同版 A→D 合成凭证、独立页验收、锁区迁移�
     context.after(() => rmSync(root, { recursive:true, force:true }));
     const word = frame('10:3','标题',600,130,[],{ type:'TEXT', characters:'首页', style:{ fontFamily:'One Page Fixture',fontWeight:400,fontSize:44 } });
     const nav = frame('10:6','btn/下一屏@action=nextScreen',1000,300,[],{ absoluteBoundingBox:{ x:1600,y:160,width:1000,height:300 } });
-    const section = frame('10:2','sec/1-首页',3840,2160,[word,nav]);
+    const link = frame('10:8','btn/活动@link=event',450,180,[],{absoluteBoundingBox:{x:2750,y:160,width:450,height:180}});
+    const section = frame('10:2','sec/1-首页',3840,2160,[word,nav,link]);
     const follow = { ...word,id:'10:5',absoluteBoundingBox:{ ...word.absoluteBoundingBox,y:2200 } };
     const second = frame('10:4','sec/2-后页',3840,2160,[follow],{ absoluteBoundingBox:{ x:0,y:2200,width:3840,height:2160 } });
     const mobileNav = frame('11:4','btn/下一屏@action=nextScreen',600,220,[],{ absoluteBoundingBox:{ x:70,y:160,width:600,height:220 } });
-    const mobileFirst = frame('11:2','sec/1-首页',750,1430,[mobileNav]);
+    const mobileLink = frame('11:8','btn/活动@link=event',280,140,[],{absoluteBoundingBox:{x:70,y:440,width:280,height:140}});
+    const mobileFirst = frame('11:2','sec/1-首页',750,1430,[mobileNav,mobileLink]);
     const mobileSecond = frame('11:3','sec/2-后页',750,1430,[],{ absoluteBoundingBox:{ x:0,y:1430,width:750,height:1430 } });
     const document = { id:'1:2',name:'E fixture',type:'CANVAS',children:[frame('10:1','cn_pc',3840,4360,[section,second]),
       frame('11:1','cn_mobile',750,2860,[mobileFirst,mobileSecond])] };
@@ -297,9 +415,14 @@ test('E/F Chromium：同版 A→D 合成凭证、独立页验收、锁区迁移�
     };
     const options = { url:'https://www.figma.com/design/ETEST/fixture?node-id=1-2', languages:'cn,en', baseLanguage:'cn', platform:'pc+mobile',
       runRoot:join(root,'producer'), tokenValue:'e-offline-synthetic-token', fetchImpl };
-    const draft = await runAScope(options);
-    assert.ok(draft.ok, JSON.stringify(draft));
-    const sourceOptions = { ...options, runDir:draft.runDir };
+    const stateDir = join(root,'auto');
+    mkdirSync(stateDir);
+    const { tokenValue,fetchImpl:fixtureFetch,...scopeOptions } = options;
+    const engine = { stateDir,stages:{A:scopeOptions} };
+    const local = {A:{tokenValue,fetchImpl:fixtureFetch},B1:{tokenValue,fetchImpl:fixtureFetch},
+      B2:{tokenValue,fontDiscovery:{directories:[]}},C1:{tokenValue,fetchImpl:fixtureFetch,python:pillowPython()}};
+    const waiting = await runAutoOnePage(engine,local);
+    assert.equal(waiting.group,1,JSON.stringify(waiting));
     const configPath = projectConfigPath(options.runRoot,'ETEST','1:2');
     const base = readFileSync(new URL('./fixtures/fonts/one-page-variable.otf', import.meta.url));
     const english = Buffer.from(readFileSync(new URL('./fixtures/fonts/e-copy-fixture.otf.base64', import.meta.url), 'utf8'), 'base64');
@@ -309,28 +432,29 @@ test('E/F Chromium：同版 A→D 合成凭证、独立页验收、锁区迁移�
     writeFileSync(join(dirname(configPath),'cn.otf'),base);
     writeFileSync(join(dirname(configPath),'en.otf'),english);
     const l10nSnapshot = join(root,'translations.json');
-    writeFileSync(l10nSnapshot, JSON.stringify({ values:[['简中','英语'],['首页','Home']] }));
-    const confirmed = await runAScope({ ...sourceOptions, shownFp:draft.fingerprintPrefix, confirmQuote:'合成测试确认', confirmSource:'test' });
-    assert.ok(confirmed.ok, JSON.stringify(confirmed));
-    const extracted = await runBExtract(sourceOptions);
-    assert.ok(extracted.ok, JSON.stringify(extracted));
-    const supplemented = await runBSupplement({ ...sourceOptions, l10nSnapshot, fontDiscovery:{ directories:[] } });
-    assert.equal(supplemented.result,'pass',JSON.stringify(supplemented));
-    const b3 = runBHandoff({ runDir:draft.runDir, b2Version:jsonFile(supplemented.supplementPath).version });
-    assert.ok(b3.ok, JSON.stringify(b3));
+    writeFileSync(l10nSnapshot, JSON.stringify({ source:{range:'fixture!A1:B2'},values:[['简中','英语'],['首页','Home']] }));
+    engine.stages = { A:{ ...scopeOptions,shownFp:waiting.details.fingerprintPrefix,confirmQuote:'合成测试确认',confirmSource:'test' },
+      B2:{ l10nSnapshot,fontDiscovery:{directories:[]} },C1:{runDir:join(root,'c1')},C2:{runDir:join(root,'c2')} };
+    const untilC3 = await runAutoOnePage(engine,local);
+    assert.equal(untilC3.step,'C3',JSON.stringify(untilC3));
+    const state = jsonFile(join(stateDir,'auto-onepage.json'));
+    assert.deepEqual(state.receipts.map(({step}) => step),['A','B1','B2','B3','C1','C2']);
+    assert.deepEqual(await runAutoOnePage(engine,local),untilC3);
+    const [scopeEntry,b3Entry,c1Entry,c2Entry] = ['A','B3','C1','C2'].map(step => state.receipts.find(entry => entry.step === step));
+    const b3 = { pack:dirname(b3Entry.path),version:b3Entry.version,scopeVersion:scopeEntry.version };
     const upstream = { pack:b3.pack, expectVersion:b3.version, scopeVersion:b3.scopeVersion, consumerContract:HANDOFF_CONSUMER };
-    const c1 = await runCAssets({ ...upstream, runDir:join(root,'c1'), fetchImpl, tokenValue:options.tokenValue, python:pillowPython() });
-    assert.ok(c1.ok, JSON.stringify(c1));
-    const assets = { assetsPack:c1.pack, assetsVersion:c1.version, assetsSha256:c1.manifestSha256 };
-    const c2 = runCGenerate({ ...upstream, ...assets, runDir:join(root,'c2') });
-    assert.ok(c2.ok, JSON.stringify(c2));
+    const assets = { assetsPack:dirname(c1Entry.path),assetsVersion:c1Entry.version,assetsSha256:jsonFile(c1Entry.path).output.digest };
+    const c2 = { pack:dirname(c2Entry.path),version:c2Entry.version };
     const metaPath = join(c2.pack,'c2-build-meta.json');
     const stagePath = join(c2.pack,'stage-record.json');
+    const originalMeta = readFileSync(metaPath);
+    const originalStage = readFileSync(stagePath);
     const { version:initialVersion,...pageBody } = jsonFile(metaPath);
     assert.equal(initialVersion,c2.version);
     const title = pageBody.nodes.find((node) => node.nodeId===word.id);
     const lockCss = '/* localeOverrides:start */\nhtml:lang(en) #' + title.domId + '{letter-spacing:1px}\n/* localeOverrides:end */\n';
     const cssPath = 'page/css/locales.css';
+    const originalCss = readFileSync(join(c2.pack,cssPath));
     writeFileSync(join(c2.pack,cssPath),lockCss);
     pageBody.files[cssPath] = { bytes:Buffer.byteLength(lockCss),sha256:byteDigest(lockCss) };
     const meta = { ...pageBody,version:sha256Hex(pageBody) };
@@ -339,13 +463,14 @@ test('E/F Chromium：同版 A→D 合成凭证、独立页验收、锁区迁移�
     assert.equal(initialStageVersion,sha256Hex(stageBody));
     writeFileSync(metaPath,metaBytes);
     writeFileSync(stagePath,JSON.stringify(buildStageRecord({ ...stageBody,output:{ ...stageBody.output,version:meta.version,digest:byteDigest(metaBytes) } })));
+    await assert.rejects(runAutoOnePage(engine,local),/阶段凭证已漂移：C2/);
     const viewport = { width:1280,height:720 };
     const refs = join(root,'refs');
     mkdirSync(refs);
     const screens = [section,second].map(({ id },number) => {
       const screen = meta.nodes.find((node) => node.nodeId === id);
-      const button = meta.nodes.find((node) => node.nodeId === nav.id);
-      const local = number === 0 ? [{ domId:button.domId,region:targetRegion(meta,screen,button,viewport).region }] : [];
+      const controls = [nav,link].map(({id:nodeId}) => meta.nodes.find((node) => node.nodeId === nodeId));
+      const local = number === 0 ? controls.map(button => ({domId:button.domId,region:targetRegion(meta,screen,button,viewport).region})) : [];
       const png = execFileSync(pillowPython(),['-B','-c','from PIL import Image, ImageDraw; import json,sys; image=Image.new("RGB",(1280,720),"white"); [ImageDraw.Draw(image).rectangle((x,y,x+w-1,y+h-1),fill="#efefef") for x,y,w,h in json.loads(sys.argv[1])]; image.save(sys.stdout.buffer,"PNG")',JSON.stringify(local.map(({ region }) => region))]);
       const path = 'screen-' + number + '.png';
       writeFileSync(join(refs,path),png);
@@ -354,8 +479,8 @@ test('E/F Chromium：同版 A→D 合成凭证、独立页验收、锁区迁移�
     const mobileViewport = { width:375,height:715 };
     for (const { id } of [mobileFirst,mobileSecond]) {
       const screen = meta.nodes.find((node) => node.nodeId === id);
-      const button = meta.nodes.find((node) => node.nodeId === mobileNav.id);
-      const local = id === mobileFirst.id ? [{ domId:button.domId,region:targetRegion(meta,screen,button,mobileViewport).region }] : [];
+      const controls = [mobileNav,mobileLink].map(({id:nodeId}) => meta.nodes.find((node) => node.nodeId === nodeId));
+      const local = id === mobileFirst.id ? controls.map(button => ({domId:button.domId,region:targetRegion(meta,screen,button,mobileViewport).region})) : [];
       const mobilePng = execFileSync(pillowPython(),['-B','-c','from PIL import Image, ImageDraw; import json,sys; image=Image.new("RGB",(375,715),"white"); [ImageDraw.Draw(image).rectangle((x,y,x+w-1,y+h-1),fill="#efefef") for x,y,w,h in json.loads(sys.argv[1])]; image.save(sys.stdout.buffer,"PNG")',JSON.stringify(local.map(({ region }) => region))]);
       const path = 'mobile-' + id.split(':')[1] + '.png';
       writeFileSync(join(refs,path),mobilePng);
@@ -365,6 +490,115 @@ test('E/F Chromium：同版 A→D 合成凭证、独立页验收、锁区迁移�
       b3Digest:meta.b3.digest,screens }));
     const references = join(refs,'index.json');
     writeFileSync(references,index);
+    if (process.env.ONEPAGE_G_BROWSER === '1' && process.env.ONEPAGE_F_BROWSER === '1') {
+      const patchedStage = readFileSync(stagePath);
+      writeFileSync(metaPath,originalMeta);
+      writeFileSync(stagePath,originalStage);
+      writeFileSync(join(c2.pack,cssPath),originalCss);
+      try {
+        const prepare = (name) => {const dir = join(root,name); mkdirSync(dir); return dir;};
+        const claim = (name,value) => {
+          const confirmation = join(root,name + '.json');
+          const content = JSON.stringify(value);
+          writeFileSync(confirmation,content,{flag:'wx'});
+          return { confirmation,confirmationSha256:byteDigest(content) };
+        };
+        const actor = '合成测试', basis = '仅用于夹具';
+        const { stages } = engine;
+        stages.C3 = {out:prepare('auto-c3'),references,referencesSha256:byteDigest(index)};
+        stages.D = {output:join(prepare('auto-d'),'approval')};
+        stages.E = {runDir:join(root,'auto-e')};
+        stages.F = {output:join(root,'auto-f')};
+        stages.G = {output:prepare('auto-g'),skipXdsite:true};
+        stages.H = {output:prepare('deliverables'),slug:'auto-h',version:'v1.0'};
+        const d = await runAutoOnePage(engine,local);
+        assert.equal(d.step,'D',JSON.stringify(d));
+        assert.equal(d.group,3);
+        Object.assign(stages.D,claim('auto-d-confirm',{schema:'onepage-d-dialogue-confirmation/v1',designer:actor,basis,
+          fingerprint:inspectAcceptance(d.details.inputs).fingerprint}));
+        const f = await runAutoOnePage(engine,local);
+        assert.equal(f.step,'F',JSON.stringify(f));
+        const accepted = inspectF(f.details.inputs);
+        Object.assign(stages.F,claim('auto-f-confirm',{schema:'onepage-f-dialogue-confirmation/v1',designer:actor,basis,
+          fingerprint:accepted.fingerprint,languages:accepted.binding.languages}));
+        const g = await runAutoOnePage(engine,local);
+        assert.equal(g.group,4,JSON.stringify(g));
+        const fStage = join(stages.F.output,'stage-record.json');
+        const { fingerprint,binding } = inspectSiteSource({ ...f.details.inputs,fRecord:fStage,fVersion:jsonFile(fStage).output.version });
+        const skip = claim('auto-skip-confirm',{schema:'onepage-g-skip-confirmation/v1',actor,basis,fingerprint,details:binding.approval});
+        Object.assign(stages.G,{skipConfirmation:skip.confirmation,skipConfirmationSha256:skip.confirmationSha256});
+        const h = await runAutoOnePage(engine,local);
+        assert.equal(h.step,'H',JSON.stringify(h));
+        assert.equal(h.group,5);
+        Object.assign(stages.H,claim('auto-h-confirm',{schema:'onepage-h-freeze-confirmation/v1',slug:stages.H.slug,
+          version:stages.H.version,actor,basis,...h.details}));
+        const frozen = await runAutoOnePage(engine,local);
+        assert.equal(frozen.status,'pass',JSON.stringify(frozen));
+        assert.deepEqual(await runAutoOnePage(engine,local),frozen);
+        await measureStage('H actual B4 C4 E revision',async () => {
+          const old = jsonFile(join(stateDir,'auto-onepage.json')).receipts;
+          const oldEntry = (step) => old.find(row => row.step === step);
+          const oldFreeze = dirname(dirname(frozen.record));
+          const frozenBytes = fileHashes(oldFreeze);
+          const revision = { ...scopeOptions,runRoot:join(root,'revision-producer'),tokenValue,fetchImpl:fixtureFetch };
+          const draft = await runAScope(revision);
+          assert.ok(draft.ok,JSON.stringify(draft));
+          const current = {...revision,runDir:draft.runDir};
+          const nextConfig = projectConfigPath(revision.runRoot,'ETEST','1:2');
+          cpSync(dirname(configPath),dirname(nextConfig),{ recursive:true });
+          const config = jsonFile(nextConfig);
+          config.links.event.url = 'https://updated.example.invalid/';
+          writeProjectConfigAtomic(nextConfig,config);
+          assert.ok((await runAScope({...current,shownFp:draft.fingerprintPrefix,confirmQuote:actor,confirmSource:'test'})).ok);
+          assert.ok((await runBExtract(current)).ok);
+          assert.equal((await runBSupplement({...current,l10nSnapshot,fontDiscovery:{directories:[]}})).result,'pass');
+          engine.revision = {id:'layout-2',runDir:draft.runDir};
+          const patchRoot = prepare('auto-c4');
+          stages.C4 = {runDir:patchRoot,references,referencesSha256:byteDigest(index),fontDiscovery:{directories:[]}};
+          const stale = await runAutoOnePage(engine,{...local,C4:{tokenValue,fetchImpl:fixtureFetch}});
+          assert.equal(stale.step,'C4',JSON.stringify(stale));
+          assert.match(stale.result?.message ?? '',/参考|复验/);
+          const pending = jsonFile(join(stateDir,'auto-onepage.json'));
+          assert.deepEqual(pending.receipts.map(({step}) => step),['B4']);
+          const delta = jsonFile(join(dirname(pending.receipts[0].path),'delta-manifest.json'));
+          assert.equal(delta.basePackVersion,b3.version);
+          assert.equal(delta.source.fileVersion,'1');
+          assert.deepEqual(delta.affectedSharedDeps.map(({kind}) => kind),['config']);
+          const newIndex = Buffer.from(JSON.stringify({...JSON.parse(index),b4Digest:jsonFile(pending.receipts[0].path).output.digest}));
+          const newReferences = join(refs,'revision-index.json');
+          writeFileSync(newReferences,newIndex);
+          Object.assign(stages.C4,{references:newReferences,referencesSha256:byteDigest(newIndex)});
+          const oldApproval = {...stages.D};
+          stages.D = {output:join(prepare('auto-d2'),'approval')};
+          const revisedD = await runAutoOnePage(engine,{...local,C4:{tokenValue,fetchImpl:fixtureFetch}});
+          assert.equal(revisedD.step,'D',JSON.stringify(revisedD));
+          assert.notEqual(revisedD.details.inputs.pageVersion,oldEntry('C3').context.pageVersion);
+          assert.match(readFileSync(join(revisedD.details.inputs.pagePack,'page/js/config.js'),'utf8'),/https:\/\/updated\.example\.invalid\//);
+          assert.equal(checkEntry(oldEntry('D').path,{...revisedD.details.inputs,expectedStage:'D',expectedOutputKind:'d-design-approved',expectedOutputVersion:oldEntry('D').version}).ok,false);
+          assert.notEqual(inspectAcceptance(revisedD.details.inputs).fingerprint,jsonFile(oldApproval.confirmation).fingerprint);
+          Object.assign(stages.D,claim('auto-d2-confirm',{schema:'onepage-d-dialogue-confirmation/v1',designer:actor,basis,
+            fingerprint:inspectAcceptance(revisedD.details.inputs).fingerprint}));
+          stages.E = {runDir:join(root,'auto-e2')};
+          stages.F = {output:join(root,'auto-f2')};
+          const revisedF = await runAutoOnePage(engine,local);
+          assert.equal(revisedF.step,'F',JSON.stringify(revisedF));
+          const revisedState = jsonFile(join(stateDir,'auto-onepage.json'));
+          assert.deepEqual(revisedState.receipts.map(({step}) => step),['B4','C4','D','E']);
+          const revisedE = revisedState.receipts.at(-1);
+          assert.notEqual(revisedE.version,oldEntry('E').version);
+          const revisedDOutput = jsonFile(revisedState.receipts[2].path).output;
+          assert.deepEqual(jsonFile(revisedE.path).inputs[0],{kind:revisedDOutput.kind,version:revisedDOutput.version,
+            digest:revisedDOutput.digest,scopeVersion:b3.scopeVersion});
+          assert.equal(checkEntry(oldEntry('F').path,{...revisedF.details.inputs,expectedStage:'F',expectedOutputKind:'f-design-approved',expectedOutputVersion:oldEntry('F').version}).ok,false);
+          assert.deepEqual(fileHashes(oldFreeze),frozenBytes);
+          return {status:'pass'};
+        });
+      } finally {
+        writeFileSync(metaPath,metaBytes);
+        writeFileSync(stagePath,patchedStage);
+        writeFileSync(join(c2.pack,cssPath),lockCss);
+      }
+    }
     const out = join(root,'c3');
     mkdirSync(out);
     const checked = await measureStage('E approved fixture C3',() => runCCheck({ ...upstream, handoffPack:b3.pack,
@@ -385,7 +619,7 @@ test('E/F Chromium：同版 A→D 合成凭证、独立页验收、锁区迁移�
     const checkDir = dirname(approvalInput.check);
     const forbiddenAlias = join(root,'c2-alias');
     symlinkSync(c2.pack,forbiddenAlias,'junction');
-    for (const source of [c2.pack,b3.pack,c1.pack,approvalDir,checkDir,forbiddenAlias]) {
+    for (const source of [c2.pack,b3.pack,assets.assetsPack,approvalDir,checkDir,forbiddenAlias]) {
       const physical = realpathSync(source);
       const before = fileHashes(physical);
       const forbidden = join(source,'never-created','e');
@@ -436,6 +670,7 @@ test('E/F Chromium：同版 A→D 合成凭证、独立页验收、锁区迁移�
         await page.goto(preview.url);
         const product = page.frameLocator('#product');
         const devices = page.locator('#devices');
+        await page.locator('#product[data-locale-state=ready]').waitFor({ state:'visible' });
         const originalDevice = await devices.inputValue();
         const phone = await devices.locator('option').filter({ hasText:'iPhone SE' }).getAttribute('value');
         assert.ok(phone && phone !== originalDevice);

@@ -123,6 +123,12 @@ function comparableFonts(fonts) {
 }
 function comparableTranslations(value) { const next = { ...(value ?? {}) }; delete next.choices; return next; }
 
+function handoffTranslations({ matched,pending,targetLanguages,selectedBatchIds,source }) {
+  const sheetSource = source && Object.fromEntries(['spreadsheetToken','range','readAt','revision','sheetId']
+    .filter(key => typeof source[key] === 'string').map(key => [key,source[key]]));
+  return { matched,pending,targetLanguages,selectedBatchIds,source:sheetSource };
+}
+
 export function runBDelta(options = {}) {
   let lock; let lockOwned = false; let writing;
   try {
@@ -151,11 +157,13 @@ export function runBDelta(options = {}) {
     const currentPairing = readJson(current.b1.extract.artifacts.pairing.path);
     const baseTranslations = comparableTranslations(readJson(join(basePack, 'production/translations.json')));
     const currentTranslations = comparableTranslations(readJson(current.translationsPath));
+    const baseExportedTranslations = handoffTranslations(baseTranslations);
+    const currentExportedTranslations = handoffTranslations(currentTranslations);
     const baseFonts = comparableFonts(baseConfig.fonts);
     const currentFonts = comparableFonts(currentConfig.fonts);
     const inventory = compareInventories(basePack, current);
     const configChanged = !same(comparableConfig(baseConfig), comparableConfig(currentConfig));
-    const translationChanged = !same(baseTranslations, currentTranslations);
+    const translationChanged = !same(baseExportedTranslations,currentExportedTranslations);
     const fontsChanged = !same(baseFonts, currentFonts);
     const nonFigma = configChanged || translationChanged || fontsChanged;
     const fileVersionChanged = baseManifest.upstream.fileVersion !== current.scope.fileVersion;
@@ -167,7 +175,7 @@ export function runBDelta(options = {}) {
     else if (inventory.visual) changeKind = 'asset-visual-only';
     else changeKind = 'non-figma-config-or-copy';
     const relatedModules = pairedAssociates(inventory.changes, currentPairing, inventory.nodesByEnd);
-    const translationLanguages = changedLanguages(baseTranslations, currentTranslations, current.scope.languages);
+    const translationLanguages = changedLanguages(baseExportedTranslations, currentExportedTranslations, current.scope.languages);
     const affectedLanguages = configChanged || fontsChanged ? [...current.scope.languages] : translationLanguages;
     const shared = [];
     if (configChanged) shared.push({ kind: 'config', previousDigest: sha256Hex(comparableConfig(baseConfig)), digest: sha256Hex(comparableConfig(currentConfig)) });
@@ -184,7 +192,9 @@ export function runBDelta(options = {}) {
     const version = sha256Hex(body); const manifest = { ...body, newPackVersion: version, version }; const rounds = readdirSync(runDir).map((name) => /^b4\.r([1-9]\d*)$/.exec(name)).filter(Boolean).map((m) => Number(m[1])); const target = join(runDir, 'b4.r' + (Math.max(0, ...rounds) + 1));
     writing = mkdtempSync(join(runDir, '.b4-writing-')); writeFileSync(join(writing, 'delta-manifest.json'), jsonBytes(manifest), { flag: 'wx' });
     const stage = buildStageRecord({ stage: 'B', round: 1, inputs: [{ kind: 'b-handoff', version: expectVersion, path: 'base-pack/manifest.json', digest: baseChecked.manifestSha256 }, { kind: 'b-extract', version: current.b1.extract.version, path: 'current/b1.json', digest: current.b1.extract.recordDigest }, { kind: 'b-supplement', version: current.b2.output.version, path: 'current/b2.json', digest: current.b2.output.recordDigest }], output: { kind: 'b-delta-handoff', version, path: 'delta-manifest.json', digest: sha256Hex(jsonBytes(manifest)) }, result: 'pass', problems: [], tools: [{ name: 'b-delta', version: DELTA_SCHEMA, result: 'pass' }], devTodo: [] }); writeFileSync(join(writing, 'stage-record.json'), jsonBytes(stage), { flag: 'wx' });
-    const after = stableFingerprint(loadCurrent(runDir, inspectScope, options.fontDiscovery)); fail('B4', before === after, '构建期间上游输入发生漂移，未发布变化包'); fail('B4', !existsSync(target), '目标变化包目录已存在，未覆盖'); const checked = checkDelta({ pack: writing, expectVersion: version, scopeVersion, basePackVersion: expectVersion, beforePublish: true }); fail('B4', checked.ok, checked.message); renameSync(writing, target); writing = null;
+    const after = stableFingerprint(loadCurrent(runDir, inspectScope, options.fontDiscovery)); fail('B4', before === after, '构建期间上游输入发生漂移，未发布变化包'); fail('B4', !existsSync(target), '目标变化包目录已存在，未覆盖'); const checked = checkDelta({ pack: writing, expectVersion: version, scopeVersion, basePackVersion: expectVersion, beforePublish: true }); fail('B4', checked.ok, checked.message);
+    options.beforePublish?.(join(target,'stage-record.json'),readFileSync(join(writing,'stage-record.json')));
+    renameSync(writing, target); writing = null;
     return { ok: true, result: 'pass', pack: target, version, newPackVersion: version, scopeVersion, basePackVersion: expectVersion, changeKind, stagePath: join(target, 'stage-record.json'), manifestPath: join(target, 'delta-manifest.json') };
   } catch (error) { return { ok: false, result: error.result ?? 'stopped', responsibility: error.location ?? 'B4', code: error.code, changeKind: error.code === 'upgrade-to-full-pack' ? error.code : undefined, pairingIssues: error.pairingIssues, impact: '未发布 B4 变化包', message: error.message, questions: error.questions, scratch: writing }; }
   finally { if (lockOwned && lock && existsSync(lock)) rmdirSync(lock); if (writing && existsSync(writing)) { for (const path of ['delta-manifest.json', 'stage-record.json']) { try { unlinkSync(join(writing, path)); } catch {} } try { rmdirSync(writing); } catch {} } }

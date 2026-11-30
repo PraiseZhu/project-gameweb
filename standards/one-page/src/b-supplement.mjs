@@ -154,6 +154,7 @@ async function runBSupplementInner(options) {
     config: collected.workingConfig,
     l10n,
     secret,
+    beforePublish:options.beforePublish,
   });
   return {
     ok: collected.result === 'pass',
@@ -173,7 +174,7 @@ function artifact(filePath) {
   return filePath ? { path: resolve(filePath), digest: readJsonFileDigest(filePath) } : null;
 }
 
-function writeB2Outputs({ dir, runId, allocated, materials, collected, config, l10n, secret }) {
+function writeB2Outputs({ dir, runId, allocated, materials, collected, config, l10n, secret, beforePublish }) {
   const outDir = allocated.outDir;
   const questionsPath = join(outDir, 'questions.json');
   const translationsPath = join(outDir, 'translations.json');
@@ -273,6 +274,7 @@ function writeB2Outputs({ dir, runId, allocated, materials, collected, config, l
   });
   assertNoSecret(stageDraft, secret);
   const stagePath = join(dir, `stage-B-${stageDraft.version}.json`);
+  if (collected.result === 'pass') beforePublish?.(stagePath,Buffer.from(canonicalJson(stageDraft) + '\n'));
   writeJsonFile(stagePath, stageDraft);
   return {
     runDir: dir,

@@ -132,7 +132,7 @@ export async function runGPackage(options) {
   const parent = isolatedOutputRoot(checkedPath(options.output),separate);
   const meta = checkPage({ pack:options.pagePack,expectVersion:options.pageVersion,scopeVersion:options.scopeVersion });
   need(meta.ok,meta.reason);
-  return publishRound(parent,async (scratch,round) => {
+  return publishRound(parent,async (scratch,round,target) => {
     const dist = join(scratch,'dist');
     const originals = originalFiles(source.binding);
     const missing = missingParts(product,originals);
@@ -163,6 +163,7 @@ export async function runGPackage(options) {
     put(scratch,REPORT,bytes);
     put(scratch,STAGE,json(stage(body,version,bytes)));
     verifyRecords(scratch,{ ...options,expectedOutputVersion:version },round);
+    options.beforePublish?.(join(target,STAGE),readRegular(scratch,STAGE));
     return { status:'pass',version,missing };
   });
 }

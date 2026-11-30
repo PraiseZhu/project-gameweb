@@ -121,6 +121,7 @@ export function buildPreviewSite(options) {
       const bytes = json(manifest);
       put(SITE_MANIFEST,bytes);
       need(inspectSiteSource(options).fingerprint === source.fingerprint,'构建期间原验收凭证漂移');
+      options.beforePublish?.(join(roundDir,SITE_MANIFEST),bytes);
       renameSync(scratch,roundDir);
       return { status:'pass',roundDir,manifestSha256:byteDigest(bytes) };
     } finally { rmSync(scratch,{ recursive:true,force:true }); }

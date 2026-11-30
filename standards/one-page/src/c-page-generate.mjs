@@ -95,6 +95,7 @@ export function runCGenerate(options = {}) {
     const name = 'c2.r' + round;
     requireAssets(!readdirSync(root).includes(name), 'C2 本轮目录已存在，禁止覆盖');
     const pack = join(root, name);
+    options.beforePublish?.(join(pack,PAGE_STAGE),readFileSync(join(scratch,PAGE_STAGE)));
     renameSync(scratch, pack);
     scratch = undefined;
     return { ok: true, result: 'pass', pack, stagePath: join(pack, PAGE_STAGE), version, scopeVersion: b3.scopeVersion, metaSha256: byteDigest(metaBytes) };

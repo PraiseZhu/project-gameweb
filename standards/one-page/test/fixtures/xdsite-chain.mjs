@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdirSync, readFileSync, renameSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { launchChromium } from '../../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
@@ -12,6 +12,8 @@ import { deploymentPlan, checkDeployment } from '../../src/xdsite/deploy-xdsite.
 import { approveXdsite } from '../../src/xdsite/xdsite-record.mjs';
 import { triageComments } from '../../src/xdsite/comment-triage.mjs';
 import { runGPackage } from '../../src/g-package/g-package.mjs';
+import { runHFreeze } from '../../src/h-freeze/h-freeze.mjs';
+import { interruptedProcess } from '../helpers/interrupted-process.mjs';
 import { inspectSiteSource } from '../../src/xdsite/build-preview-site.mjs';
 import { measureStage } from '../browser-test-budget.mjs';
 
@@ -99,6 +101,61 @@ export async function verifyXdsiteChain(options,root) {
       assert.equal(skipped.status,'pass',JSON.stringify(skipped));
       const checkedSkip = checkEntry(skipped.record,{ ...skipOptions,skipXdsite:true,expectedStage:'G',expectedOutputKind:'g-package',expectedOutputVersion:skipped.version });
       assert.equal(checkedSkip.manifest?.gate.kind,'approved-skip',checkedSkip.reason);
+      const deliverables = join(root,'direct-h','deliverables');
+      mkdirSync(deliverables,{recursive:true});
+      const freeze = (g,inputs,version,previousZipSha256) => {
+        const slug = 'synthetic-preview';
+        const gDigest = JSON.parse(readFileSync(g.record)).output.digest;
+        const confirmation = evidence('freeze-' + version,{schema:'onepage-h-freeze-confirmation/v1',slug,version,gVersion:g.version,
+          gDigest,previousZipSha256,actor:'合成测试',basis:'只验本机夹具'});
+        return {...inputs,slug,version,output:deliverables,gRecord:g.record,gVersion:g.version,
+          confirmation:confirmation['freeze-' + version],confirmationSha256:confirmation['freeze-' + version + 'Sha256']};
+      };
+      const hInput = freeze(pack,gOptions,'v1.0');
+      assert.throws(() => runHFreeze({...hInput,gVersion:'0'.repeat(64)}),/G 验包失败/);
+      const lock = join(deliverables,'.synthetic-preview-h-lock');
+      mkdirSync(lock);
+      assert.throws(() => runHFreeze(hInput),{code:'EEXIST'});
+      rmdirSync(lock);
+      if (['darwin','linux'].includes(process.platform)) {
+        const module = new URL('../../src/h-freeze/h-freeze.mjs',import.meta.url).href;
+        await interruptedProcess(String.raw`
+          import fs from 'node:fs';
+          import {syncBuiltinESMExports} from 'node:module';
+          const write = fs.writeFileSync;
+          fs.writeFileSync = (path,bytes,options) => {
+            if (typeof path === 'string' && path.endsWith('.zip')) {
+              write(path,bytes.subarray(0,31),options);
+              fs.writeSync(1,'ready\n');
+              Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0);
+            }
+            return write(path,bytes,options);
+          };
+          syncBuiltinESMExports();
+          const {runHFreeze} = await import(process.argv[1]);
+          runHFreeze(JSON.parse(process.argv[2]));
+        `,[module,JSON.stringify(hInput)],() => {
+          assert.throws(() => runHFreeze(hInput),{code:'EEXIST'});
+          assert.equal(existsSync(join(deliverables,'synthetic-preview-v1.0')),false);
+        });
+        assert.equal(existsSync(join(deliverables,'synthetic-preview-v1.0')),false);
+      }
+      const frozen = runHFreeze(hInput);
+      assert.ok(!readdirSync(deliverables).some(name => name.includes('.work-')));
+      const initialFiles = fileHashes(frozen.pack);
+      assert.deepEqual(runHFreeze(hInput,{resume:true}),frozen);
+      assert.deepEqual(fileHashes(frozen.pack),initialFiles);
+      const hCheck = {...hInput,expectedStage:'H',expectedOutputKind:'h-freeze',expectedOutputVersion:frozen.version};
+      const verifiedH = checkEntry(frozen.record,hCheck);
+      assert.ok(verifiedH.ok,verifiedH.reason);
+      assert.deepEqual(fileHashes(frozen.dist),fileHashes(join(pack.pack,'dist')));
+      assert.throws(() => runHFreeze(hInput),/禁止覆写/);
+      const next = runHFreeze(freeze(skipped,{...skipOptions,skipXdsite:true},'v1.1',byteDigest(readFileSync(frozen.zip))));
+      assert.deepEqual(fileHashes(frozen.pack),initialFiles);
+      assert.ok(readFileSync(join(next.pack,'handoff-evidence','changelog-from-v1.0.md')).length);
+      writeFileSync(packed,Buffer.concat([bytes,Buffer.from(' ')]));
+      try { assert.equal(checkEntry(frozen.record,hCheck).ok,false); }
+      finally { writeFileSync(packed,bytes); }
       return pack;
     });
   } finally { renameSync(parked,first.roundDir); }

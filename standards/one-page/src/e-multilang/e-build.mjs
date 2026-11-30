@@ -191,6 +191,7 @@ export async function runEBuild(options = {}) {
     const verified = checkEEntry(join(scratch, E_STAGE), { expectedStage:'E', expectedOutputVersion:version, scopeVersion:options.scopeVersion, beforePublish:true });
     need(verified.ok, verified.reason);
     const pack = join(root, 'e.r' + round);
+    options.beforePublish?.(join(pack,E_STAGE),readRegular(scratch,E_STAGE));
     renameSync(scratch, pack);
     scratch = undefined;
     return { ok:true, result:'pass', pack, stagePath:join(pack, E_STAGE), version, targets };
