@@ -484,6 +484,7 @@ test('checkEntry：越界路径拒绝', async () => {
   assert.match(outsideGate.reason, /运行目录|本轮 B1/);
 });
 
+// Keep this separate: this file's beforeEach/afterEach own a temporary run.
   const confirmed2 = await confirmA({ body: canvasBody([namedPc()]) });
   const result2 = await runB(confirmed2);
   const link = join(confirmed2.runDir, 'b1.r1', 'extract-link.json');
@@ -491,6 +492,7 @@ test('checkEntry：越界路径拒绝', async () => {
     symlinkSync(result2.extractPath, link);
   } catch (error) {
     if (error.code !== 'EPERM') throw error;
+    context.skip('File symlink creation denied (EPERM)');
     return;
   }
   const extract2 = readJson(result2.extractPath);
