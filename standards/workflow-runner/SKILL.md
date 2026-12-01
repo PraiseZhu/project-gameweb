@@ -15,9 +15,6 @@ npm --prefix standards/workflow-runner run wf -- <start|next|status|confirm|rewo
 
 Prefer `--feedback-file`/`--options-file` for JSON payloads to avoid shell quoting. Pick the subcommand by intent: `status` to inspect progress, `next` to advance, `rework` for ANY change/rework request (including "just edit the file") so the kernel routes or blocks it, `confirm` only with the user's real words.
 
-```bash
-```
-
 Output is one `workflow-next/v1` JSON object per run. Read `action` and follow exactly one row:
 
 | action | what to do |
