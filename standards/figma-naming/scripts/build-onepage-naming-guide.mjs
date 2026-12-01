@@ -200,12 +200,24 @@ const paramGroups = [
     rows: [
       [['link'], '@link=<配置键>', 'btn / hot', '外链跳转入口', '填已登记的链接键，正式 http(s) 地址由配置提供；links 项须自有 url 属性，仅显式写 url: null 时不阻断并进入开发待办，缺 url 字段会报错（LINK_CONFIG）。', 'btn/了解更多@link=details', ''],
       [['go'], '@go=<目标或键>', 'btn / hot', '开弹窗或触发非外链动作', '开弹窗直接抄完整弹窗名（如 modal/详情）；其它非外链动作填已登记的 actions 配置键。', 'btn/详情@go=modal/详情', ''],
-      [['sec'], '@sec=<N | next>', 'btn', '滚动跳转到第 N 屏或下一屏', '填正整数屏号或 next；@sec=next 跳到下一个可见屏、末屏回首页（不是轮播翻页）。', 'btn/下一屏@sec=next', '扩展'],
+      [['sec'], '@sec=<N | next>', 'btn', '滚动跳转到第 N 屏或下一屏', '英文 next 必须照写（AI 直接按英文识别）；只用于页面分屏滚动，不用于轮播翻页。', 'btn/下一屏@sec=next', '扩展', [
+        ['N', '指定第 N 屏', '填正整数屏号（如 @sec=2），跳到对应分屏'],
+        ['next', '下一屏', '跳到下一个可见屏，到最后一屏再点会回到首页'],
+      ]],
       [['from'], '@from=<N>', 'fix', '从第 N 屏起显示固定块', 'N 为正整数且对应分屏存在；不写表示进页即固定。', 'fix/悬浮导航@from=2', ''],
       [['parallax'], '@parallax=<0–1>', 'kv', '声明主视觉视差系数', '取值 0～1；系数不能代替明确的视差规则，规则确认后才接入。', 'kv/主视觉@parallax=0.4', ''],
-      [['x', 'y'], '@x / @y', 'scroll', '局部滚动方向（横滑 / 纵滑）', '纯标记无值、两者互斥；不写默认横滑，竖滑写 @y。', 'scroll/活动记录@y', ''],
-      [['lang'], '@lang=<语言码>', '独立 btn / hot', '仅在指定语言显示该独立入口', `精确小写 ${LANG_CODES.join(' / ')}，逗号分隔、不重复无空格；不用于图片、语言组内按钮或弹窗内容。`, 'btn/地区提示@go=modal/地区提示@lang=cn,tw', ''],
-      [['part'], `@part=<${PARTS.join(' | ')}>`, '按职责选对象', '标明前景、页码或空态身份（画了才标）', '前景装饰用 img/kv/grp；轮播页码外层用 dyn（拆两段再加 page-current / page-total）；空态用 grp/img。不改变遮挡顺序，没画就不用标。', 'img/装饰@part=foreground', '新增'],
+      [['x', 'y'], '@x / @y', 'scroll', '局部滚动方向（横滑 / 纵滑）', '纯标记无值、两者互斥；不写默认横滑。', 'scroll/活动记录@y', '', [
+        ['@x', '横向滚动', '默认横滑，一般可省略'],
+        ['@y', '纵向滚动', '局部区域上下滑动时标在 scroll/ 上'],
+      ]],
+      [['lang'], '@lang=<语言码>', '独立 btn / hot', '仅在指定语言显示该独立入口', `精确小写 ${LANG_CODES.join(' / ')}，逗号分隔、不重复无空格；不用于图片、语言组内按钮或弹窗内容（中文对照见文末多语言码表）。`, 'btn/地区提示@go=modal/地区提示@lang=cn,tw', ''],
+      [['part'], `@part=<${PARTS.join(' | ')}>`, '按职责选对象', '标明前景、页码或空态身份（画了才标）', '英文关键字必须照写（AI 直接按英文识别）；不改变图层遮挡顺序，没画就不用标。', 'img/装饰@part=foreground', '新增', [
+        ['foreground', '前景装饰层', '飘在主体或内容前面的点缀元素（标在 img/、kv/、grp/）'],
+        ['pager', '轮播页码（常用）', '实时变化的页码，如 1/5（外层标 dyn/；单层一个 pager 就够）'],
+        ['empty', '空状态', '列表或轮播暂无数据时的占位图/文案（标在 grp/、img/）'],
+        ['page-current', '当前页数字（拆层才用）', '仅当“当前页”和“总页数”做成两个样式不同的文字层时标在当前页 TEXT 上'],
+        ['page-total', '总页数数字（拆层才用）', '拆成两层时标在总页数 TEXT 上；合在同一层用 pager 就不用写'],
+      ]],
       [['for'], '@for=<目标对象>', 'pager / ind / empty / tab 等', '指明“我归哪个轮播/列表管”', '仅嵌套在目标 switch/（或 list/）内部时可省略；作为同屏兄弟摆放须显式写 @for=switch/名称，跨屏写 sec/2::switch/名称。只定目标，不产生点击动作。', 'dyn/页码@part=pager@for=switch/奖励轮播', '新增'],
     ],
   },
@@ -216,7 +228,11 @@ const paramGroups = [
     title: '进阶选填 ① · 接后台动态数据（one-page 新增 5 个参数）',
     note: '文案和卡片数写死的纯静态页一个都不用写；只有内容需随后台接口增减或替换时才展开照抄。做稿时拿不准可先画静态，B2 问“静态还是动态”选动态后再按提示补标。路径区分大小写，相对路径取当前条目，$.路径 取接口根。',
     rows: [
-      [['data'], `@data=<${DATA_KINDS.join('|')}>:<路径>`, 'list / 数据容器', '告诉程序这里要接后台列表或对象', 'list: 后台给几条排几条；slots: 格子数写死只往里填值；object: 只给子字段定路径基准。list/slots 仅用于 list/。', 'list/奖励@data=list:rewards', '新增'],
+      [['data'], `@data=<${DATA_KINDS.join('|')}>:<路径>`, 'list / 数据容器', '告诉程序这里要接后台列表或对象', '冒号前的英文前缀必须照写（AI 直接按英文识别），冒号后接后台字段路径。', 'list/奖励@data=list:rewards', '新增', [
+        ['list:', '动态列表', '后台返回几条就排几张卡（仅用于 list/，须配 1 张 @template 样板卡）'],
+        ['slots:', '固定槽位', '稿上格子数写死，只往里依次填后台数据（仅用于 list/）'],
+        ['object:', '单条对象容器', '不循环，只给内部 @field 提供统一的路径起点'],
+      ]],
       [['template'], '@template', '可变列表里的 item', '指定可变列表唯一的样板卡片', '纯标记无值；同一个 @data=list: 下只挑一张样板 item/ 标 @template，且列表须有 Auto Layout 或等价排布。', 'item/奖励卡@template', '新增'],
       [['field'], '@field=<字段路径>', 'TEXT / img / 链接入口 / 合同 dyn', '指明哪段字、哪张图要换成后台字段', '相对路径取当前条目字段，$.路径 取根字段；不能拆绑 bg/、kv/ 内文字，普通 TEXT 绑定前先另起用途名。', '奖励名称@field=name', '新增'],
       [['show'], '@show=<布尔路径>', '产品对象或 TEXT', '按后台开关控制是否显示', '不用在 ref/ 或 bg/kv 内部；只做显示开关，不会主动打开 modal/ 或 dropmenu/。整屏隐藏时对应导航同步隐藏。', 'sec/3-奖励@show=is_rewards_visible', '新增'],
@@ -247,6 +263,9 @@ function checkNames(label, actual, expected) {
 
 checkNames('前缀', allPrefixCards.map(card => card.name), PREFIX_NAMES);
 checkNames('前缀正文', [...descriptions.keys()], PREFIX_NAMES);
+const glossaryTokens = param => (allParamRows.find(([names]) => names.includes(param))?.[7] ?? []).map(([token]) => token);
+checkNames('@part 枚举对照', glossaryTokens('part'), PARTS);
+checkNames('@data 枚举对照', glossaryTokens('data').map(token => token.replace(/:$/, '')), DATA_KINDS);
 checkNames('参数', allParamRows.flatMap(([names]) => names), PARAM_NAMES);
 if (!source.includes(CONTRACT_VERSION) || PREFIX_NAMES.length !== 19 || PARAM_NAMES.length !== 17 || NEW_PARAMS.length !== 9
     || allParamRows.length !== 16 || LEGACY_ONLY.join(',') !== 'mix' || !PREFIX_NAMES.includes('title') || PREFIX_NAMES.includes('mix')) {
@@ -655,8 +674,12 @@ for (const group of paramGroups) {
     '',
     '| 写法 | 适用对象 | 作用与边界 | 完整例子 |',
     '| --- | --- | --- | --- |',
-    ...group.rows.map(([names, , roles, action, detail, example, badge]) =>
-      `| ${names.map(n => mdCode('@' + n)).join(' / ')}${badge ? `（${badge}）` : ''} | ${roles} | ${action}。${detail} | ${mdCode(example)} |`),
+    ...group.rows.map(([names, , roles, action, detail, example, badge, glossary = []]) => {
+      const enumSuffix = glossary.length
+        ? `<br>${glossary.map(([token, zh, desc]) => `${mdCode(token)} **${zh}**：${desc}`).join('<br>')}`
+        : '';
+      return `| ${names.map(n => mdCode('@' + n)).join(' / ')}${badge ? `（${badge}）` : ''} | ${roles} | ${action}。${detail}${enumSuffix} | ${mdCode(example)} |`;
+    }),
     '',
   );
 }
@@ -760,7 +783,12 @@ table.params,table.handoff-table{width:100%;border-collapse:collapse;font-size:1
 th{text-align:left;background:var(--ink);color:var(--white);font-size:15px;padding:12px 14px}
 td{vertical-align:top;padding:13px 14px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
 td small{display:block;color:var(--muted);font-size:14px;line-height:1.55;margin-top:4px}
-table.params th:nth-child(1){width:21%}table.params th:nth-child(2){width:17%}table.params th:nth-child(3){width:34%}
+.enum-list{margin:8px 0 0;padding:0;list-style:none;display:grid;gap:5px}
+.enum-list li{font-size:14px;line-height:1.5;color:var(--ink);padding:5px 8px;background:var(--paper);border-left:3px solid var(--teal);border-radius:0 4px 4px 0}
+.enum-list code{background:var(--mint);color:var(--teal);padding:1px 5px;border-radius:3px;font-weight:700;font-size:13px}
+.enum-list b{font-weight:700;color:var(--ink);margin-left:4px}
+.enum-list span{color:var(--muted)}
+table.params th:nth-child(1){width:20%}table.params th:nth-child(2){width:14%}table.params th:nth-child(3){width:42%}
 table.handoff-table th:nth-child(1){width:16%}table.handoff-table th:nth-child(2){width:42%}table.handoff-table th:nth-child(3){width:42%}
 .quoting-box{margin-top:20px;padding:16px 20px;background:var(--white);border:1px solid var(--line);border-left:4px solid var(--teal);border-radius:6px}
 .quoting-box p{margin:0 0 8px;font-size:16px}
@@ -820,13 +848,18 @@ const prefixGroupsHtml = prefixGroups.map(group => {
 }).join('');
 
 const paramGroupsHtml = paramGroups.map(group => {
-  const rows = group.rows.map(([names, syntax, roles, action, detail, example, badge]) =>
-    `<tr data-find data-params="${names.join(' ')}">` +
-    `<td>${code(syntax)}${badgeHtml(badge)}</td>` +
-    `<td>${esc(roles)}</td>` +
-    `<td><strong>${esc(action)}</strong><small>${esc(detail)}</small></td>` +
-    `<td>${code(example)}</td>` +
-    '</tr>').join('');
+  const rows = group.rows.map(([names, syntax, roles, action, detail, example, badge, glossary = []]) => {
+    const glossaryHtml = glossary.length
+      ? `<ul class="enum-list">${glossary.map(([token, zh, desc]) =>
+          `<li>${code(token)}<b>${esc(zh)}</b>：<span>${esc(desc)}</span></li>`).join('')}</ul>`
+      : '';
+    return `<tr data-find data-params="${names.join(' ')}">` +
+      `<td>${code(syntax)}${badgeHtml(badge)}</td>` +
+      `<td>${esc(roles)}</td>` +
+      `<td><strong>${esc(action)}</strong><small>${esc(detail)}</small>${glossaryHtml}</td>` +
+      `<td>${code(example)}</td>` +
+      '</tr>';
+  }).join('');
   const tableHtml = `<table class="params"><thead><tr><th>写法</th><th>适用对象</th><th>作用与边界</th><th>完整例子</th></tr></thead><tbody>${rows}</tbody></table>`;
   if (group.advanced) {
     return `<details class="advanced" id="${group.id}" data-group data-advanced>` +

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
-import { LEGACY_ONLY, NEW_PARAMS, PARAM_NAMES, PREFIX_NAMES } from '../../spec/onepage.mjs';
+import { DATA_KINDS, LEGACY_ONLY, NEW_PARAMS, PARAM_NAMES, PARTS, PREFIX_NAMES } from '../../spec/onepage.mjs';
 import { renderGuide } from '../../scripts/build-onepage-naming-guide.mjs';
 import { parseOnePageName } from '../src/onepage/names.mjs';
 
@@ -147,9 +147,13 @@ test('guide semantics align with one-page compiler boundaries for links, motion,
     ['FRAME', 'img/晶体装饰@part=foreground'],
     ['FRAME', 'btn/下一屏@sec=next'],
     ['FRAME', 'list/奖励@data=list:rewards'],
+    ['FRAME', 'list/奖励@data=slots:rewards'],
+    ['FRAME', 'grp/概览@data=object:summary'],
     ['FRAME', 'item/奖励卡@template'],
     ['TEXT', '奖励名称@field=name'],
     ['FRAME', 'dyn/页码@part=pager@for=switch/奖励轮播'],
+    ['TEXT', '当前页@part=page-current'],
+    ['TEXT', '总页数@part=page-total'],
     ['FRAME', 'grp/暂无奖励@part=empty@for=switch/奖励轮播'],
     ['FRAME', 'list/奖励@motion=rewards-entry'],
     ['FRAME', 'grp/报名@state=status'],
@@ -158,6 +162,22 @@ test('guide semantics align with one-page compiler boundaries for links, motion,
     const parsed = parseOnePageName(name, { type });
     assert.deepEqual(parsed.problems, [], name);
   }
+});
+
+test('enum parameters (@part, @sec, @data) render Chinese-English glossaries with exact English tokens in both formats', () => {
+  const partRow = /data-params="part"[\s\S]*?<\/tr>/.exec(html)[0];
+  for (const part of PARTS) {
+    assert.match(partRow, new RegExp(`<code>${part}</code><b>[^<]+</b>`));
+    assert.match(md, new RegExp(`${tick}${part}${tick} \\*\\*[^*]+\\*\\*：`));
+  }
+  const dataRow = /data-params="data"[\s\S]*?<\/tr>/.exec(html)[0];
+  for (const kind of DATA_KINDS) {
+    assert.match(dataRow, new RegExp(`<code>${kind}:</code><b>[^<]+</b>`));
+    assert.match(md, new RegExp(`${tick}${kind}:${tick} \\*\\*[^*]+\\*\\*：`));
+  }
+  const secRow = /data-params="sec"[\s\S]*?<\/tr>/.exec(html)[0];
+  assert.match(secRow, /<code>next<\/code><b>下一屏<\/b>/);
+  assert.match(md, new RegExp(`${tick}next${tick} \\*\\*下一屏\\*\\*：`))
 });
 
 test('checked-in guides match the renderer and rebuilding from a clean copy is idempotent', () => {
