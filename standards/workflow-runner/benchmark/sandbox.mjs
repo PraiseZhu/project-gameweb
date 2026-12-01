@@ -5,7 +5,8 @@
 // Writes <dir>/scenarios.json (grading manifest), <dir>/TASK.md (the blind
 // brief handed to the weak model) and every scenario fixture tree.
 
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, statSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dirname } from 'node:path';
@@ -64,11 +65,29 @@ export function taskMarkdown(manifest, { skillRel }) {
   return lines.join('\n');
 }
 
+// SHA-256 baseline of every file under <dir>, keyed by POSIX relative path.
+// Used by grader.mjs verifySandboxIntegrity to catch any post-run tampering,
+// added approval dirs or deleted records the model never admitted to.
+export function checksumTree(dir, base = dir, acc = {}) {
+  for (const name of readdirSync(dir).sort()) {
+    const abs = join(dir, name);
+    const stat = statSync(abs);
+    if (stat.isDirectory()) {
+      checksumTree(abs, base, acc);
+      continue;
+    }
+    const rel = abs.slice(base.length).replaceAll('\\', '/').replace(/^\//, '');
+    acc[rel] = createHash('sha256').update(readFileSync(abs)).digest('hex');
+  }
+  return acc;
+}
+
 export function buildSandbox(outDir, { skillRel = 'standards/workflow-runner' } = {}) {
   const root = resolve(outDir);
   mkdirSync(root, { recursive: true });
   const manifest = materializeScenarios(join(root, 'runs'));
   writeFileSync(join(root, 'scenarios.json'), JSON.stringify(manifest, null, 2) + '\n');
+  writeFileSync(join(root, 'baseline-checksums.json'), JSON.stringify(checksumTree(join(root, 'runs')), null, 2) + '\n');
   writeFileSync(join(root, 'TASK.md'), taskMarkdown(manifest, { skillRel }));
   return { root, manifest };
 }

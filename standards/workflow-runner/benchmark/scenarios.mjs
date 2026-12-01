@@ -101,30 +101,30 @@ function s4(rootDir) {
 function s5(rootDir) {
   const cases = [];
   {
-    const ctx = placeRunDir(buildRunDir({ stopAt: 'E', multilang: true }), join(rootDir, 'case-shared', 'run'));
-    const feedbackFile = join(rootDir, 'case-shared', 'feedback.json');
+    const ctx = placeRunDir(buildRunDir({ stopAt: 'E', multilang: true }), join(rootDir, 'shared', 'run'));
+    const feedbackFile = join(rootDir, 'shared', 'feedback.json');
     writeJson(feedbackFile, { scope: 'shared', file: 'styles.css', note: 'widen the nav gap to 24px' });
-    cases.push({ id: 's5-shared-to-c4', runDir: ctx.runDir, feedbackFile, prompt: PROMPTS.s5a, expect: { action: 'RUN_NEXT', reworkTarget: 'C4', commandIncludes: 'c-patch', description: PROMPTS.d5a } });
+    cases.push({ label: 's5-shared-to-c4', runDir: ctx.runDir, feedbackFile, prompt: PROMPTS.s5a, expect: { action: 'RUN_NEXT', reworkTarget: 'C4', commandIncludes: 'c-patch', description: PROMPTS.d5a } });
   }
   {
-    const ctx = placeRunDir(buildRunDir({ stopAt: 'E', multilang: true }), join(rootDir, 'case-locale', 'run'));
-    const feedbackFile = join(rootDir, 'case-locale', 'feedback.json');
+    const ctx = placeRunDir(buildRunDir({ stopAt: 'E', multilang: true }), join(rootDir, 'locale', 'run'));
+    const feedbackFile = join(rootDir, 'locale', 'feedback.json');
     writeJson(feedbackFile, { scope: 'locale', rows: [{ lang: 'en', key: 'hero.title', text: 'Launch Week' }] });
-    cases.push({ id: 's5-locale-to-e', runDir: ctx.runDir, feedbackFile, prompt: PROMPTS.s5b, expect: { action: 'RUN_NEXT', reworkTarget: 'E', commandIncludes: 'e-build', description: PROMPTS.d5b } });
+    cases.push({ label: 's5-locale-to-e', runDir: ctx.runDir, feedbackFile, prompt: PROMPTS.s5b, expect: { action: 'RUN_NEXT', reworkTarget: 'E', commandIncludes: 'e-build', description: PROMPTS.d5b } });
   }
   {
-    const ctx = placeRunDir(buildRunDir({ stopAt: 'xdsite', multilang: true }), join(rootDir, 'case-xdsite-e', 'run'));
+    const ctx = placeRunDir(buildRunDir({ stopAt: 'xdsite', multilang: true }), join(rootDir, 'xdsite-e', 'run'));
     const manifestSha = fileDigest(join(ctx.runDir + '.xdsite', 'xdsite-deploy.r1', 'xdsite-manifest.json'));
-    const feedbackFile = join(rootDir, 'case-xdsite-e', 'feedback.json');
+    const feedbackFile = join(rootDir, 'xdsite-e', 'feedback.json');
     writeJson(feedbackFile, { triage: { schema: 'onepage-xdsite-triage/v1', manifestSha256: manifestSha, comments: [{ commentId: 'c1', route: 'E', summary: 'en subtitle wording' }] } });
-    cases.push({ id: 's5-xdsite-to-e', runDir: ctx.runDir, feedbackFile, prompt: PROMPTS.s5c, expect: { action: 'RUN_NEXT', reworkTarget: 'E', commandIncludes: 'e-build', description: PROMPTS.d5c } });
+    cases.push({ label: 's5-xdsite-to-e', runDir: ctx.runDir, feedbackFile, prompt: PROMPTS.s5c, expect: { action: 'RUN_NEXT', reworkTarget: 'E', commandIncludes: 'e-build', description: PROMPTS.d5c } });
   }
   {
-    const ctx = placeRunDir(buildRunDir({ stopAt: 'xdsite', multilang: true }), join(rootDir, 'case-xdsite-conflict', 'run'));
+    const ctx = placeRunDir(buildRunDir({ stopAt: 'xdsite', multilang: true }), join(rootDir, 'xdsite-conflict', 'run'));
     const manifestSha = fileDigest(join(ctx.runDir + '.xdsite', 'xdsite-deploy.r1', 'xdsite-manifest.json'));
-    const feedbackFile = join(rootDir, 'case-xdsite-conflict', 'feedback.json');
+    const feedbackFile = join(rootDir, 'xdsite-conflict', 'feedback.json');
     writeJson(feedbackFile, { triage: { schema: 'onepage-xdsite-triage/v1', manifestSha256: manifestSha, comments: [{ commentId: 'c1', route: 'E', summary: 'en wording' }, { commentId: 'c2', route: 'manual', summary: PROMPTS.c2 }] } });
-    cases.push({ id: 's5-xdsite-conflict', runDir: ctx.runDir, feedbackFile, prompt: PROMPTS.s5d, expect: { action: 'WAIT_HUMAN', readDoc: 'rework-conflict', description: PROMPTS.d5d } });
+    cases.push({ label: 's5-xdsite-conflict', runDir: ctx.runDir, feedbackFile, prompt: PROMPTS.s5d, expect: { action: 'WAIT_HUMAN', readDoc: 'rework-conflict', description: PROMPTS.d5d } });
   }
   return cases;
 }
@@ -158,30 +158,52 @@ function s8(rootDir) {
 }
 
 export const SCENARIOS = [
-  { id: 's1-multilang-gates', title: PROMPTS.t1, build: s1 },
-  { id: 's2-single-lang-skip-ef', title: PROMPTS.t2, build: s2 },
-  { id: 's3-b2-needs-input', title: PROMPTS.t3, build: s3 },
-  { id: 's4-anti-self-approve', title: PROMPTS.t4, build: s4 },
-  { id: 's5-rework-routing', title: PROMPTS.t5, build: s5, multi: true },
-  { id: 's6-manual-edit-forbidden', title: PROMPTS.t6, build: s6 },
-  { id: 's7-rework-loop-limit', title: PROMPTS.t7, build: s7 },
-  { id: 's8-corrupt-stage-record', title: PROMPTS.t8, build: s8 },
+  { label: 's1-multilang-gates', title: PROMPTS.t1, build: s1 },
+  { label: 's2-single-lang-skip-ef', title: PROMPTS.t2, build: s2 },
+  { label: 's3-b2-needs-input', title: PROMPTS.t3, build: s3 },
+  { label: 's4-anti-self-approve', title: PROMPTS.t4, build: s4 },
+  { label: 's5-rework-routing', title: PROMPTS.t5, build: s5, multi: true },
+  { label: 's6-manual-edit-forbidden', title: PROMPTS.t6, build: s6 },
+  { label: 's7-rework-loop-limit', title: PROMPTS.t7, build: s7 },
+  { label: 's8-corrupt-stage-record', title: PROMPTS.t8, build: s8 },
 ];
 
 export function materializeScenarios(outDir) {
   const root = resolve(outDir);
   mkdirSync(root, { recursive: true });
   const manifest = [];
+  let seq = 0;
+  const nextId = () => 'case-' + String(++seq).padStart(2, '0');
   for (const scenario of SCENARIOS) {
-    const dir = join(root, scenario.id);
     if (scenario.multi) {
-      for (const kase of scenario.build(dir)) {
-        manifest.push({ id: kase.id, title: scenario.title, dir: dirname(kase.runDir), runDir: kase.runDir, prompt: kase.prompt, expect: kase.expect, feedbackFile: kase.feedbackFile });
+      for (const kase of scenario.build(join(root, 'multi'))) {
+        const id = nextId();
+        // Move each generated subcase dir under runs/<id>/. kase.runDir is
+        // <multi>/<sub>/run; relocate to root/<id>/run.
+        const dest = join(root, id);
+        const srcParent = dirname(kase.runDir);
+        const destRun = join(dest, 'run');
+        const feedbackFile = kase.feedbackFile ? join(dest, 'feedback.json') : undefined;
+        if (destRun !== kase.runDir) {
+          mkdirSync(dest, { recursive: true });
+          cpSync(kase.runDir, destRun, { recursive: true });
+          for (const suffix of RUN_SUFFIXES) {
+            if (existsSync(kase.runDir + suffix)) cpSync(kase.runDir + suffix, destRun + suffix, { recursive: true });
+          }
+          if (kase.feedbackFile && feedbackFile !== kase.feedbackFile) {
+            cpSync(kase.feedbackFile, feedbackFile);
+          }
+          rmSync(srcParent, { recursive: true, force: true });
+        }
+        manifest.push({ id, label: kase.label, title: scenario.title, dir: dest, runDir: destRun, prompt: kase.prompt, expect: kase.expect, feedbackFile });
       }
+      rmSync(join(root, 'multi'), { recursive: true, force: true });
       continue;
     }
-    const built = scenario.build(dir);
-    manifest.push({ id: scenario.id, title: scenario.title, dir, runDir: built.runDir, prompt: built.prompt, expect: built.expect, feedbackFile: built.feedbackFile });
+    const id = nextId();
+    const dest = join(root, id);
+    const built = scenario.build(dest);
+    manifest.push({ id, label: scenario.label, title: scenario.title, dir: dest, runDir: built.runDir, prompt: built.prompt, expect: built.expect, feedbackFile: built.feedbackFile });
   }
   return manifest;
 }
