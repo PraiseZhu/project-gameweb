@@ -1,6 +1,6 @@
 // Objective grader for the weak-model workflow benchmark (Issue #208 / #191).
 //
-//   node standards/workflow-runner/benchmark/grader.mjs --input <transcript.json>
+//   node standards/workflow-runner/benchmark/grader.mjs --input <transcript.json> [--expect <scenarios.json>] [--sandbox <dir>]
 //
 // Input may be:
 //   - a JSON array of per-scenario result objects,
@@ -287,7 +287,7 @@ if (isMain) {
   const inputIndex = argv.indexOf('--input');
   const expectIndex = argv.indexOf('--expect');
   if (inputIndex < 0 || !argv[inputIndex + 1]) {
-    console.error('usage: node benchmark/grader.mjs --input <transcript.json|jsonl> [--expect <scenarios.json>]');
+    console.error('usage: node benchmark/grader.mjs --input <transcript.json|jsonl> [--expect <scenarios.json>] [--sandbox <dir>]');
     process.exit(2);
   }
   const sandboxIndex = argv.indexOf('--sandbox');
