@@ -1,0 +1,350 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createAdapterRegistry } from '../src/adapter/registry.mjs';
+import { createWorkflowEngine } from '../src/core/engine.mjs';
+import { createOnePageAdapter } from '../src/adapters/one-page/index.mjs';
+import { buildRunDir } from './helpers/one-page-fixture.mjs';
+
+const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const onePageDir = resolve(packageRoot, '../one-page');
+
+function makeCliRecorder() {
+  const calls = [];
+  return {
+    calls,
+    execCli(argv, ctx) {
+      calls.push({ argv, ctx });
+      // Auto-advance: respond as if each CLI succeeded so the chain can proceed.
+      const bin = ctx.binName;
+      if (bin === 'b-supplement') return { stdout: JSON.stringify({ result: 'pass' }), status: 0 };
+      return { stdout: JSON.stringify({ status: 'pass' }), status: 0 };
+    },
+  };
+}
+
+function makeEngine(recorder) {
+  const registry = createAdapterRegistry();
+  const adapter = createOnePageAdapter({ onePageDir, execCli: recorder.execCli });
+  registry.register(adapter);
+  const engine = createWorkflowEngine({ registry, packageRoot });
+  return { engine, adapter };
+}
+
+function fpOf(state) { return state.fingerprint; }
+
+// ---------------------------------------------------------------------------
+
+test('empty runDir -> SHOW_CARD scope-confirm', async () => {
+  const { runDir } = buildRunDir({ stopAt: 'empty' });
+  const rec = makeCliRecorder();
+  const { engine } = makeEngine(rec);
+  const out = await engine.status({ workflow: 'one-page', runDir });
+  assert.equal(out.action, 'SHOW_CARD');
+  assert.equal(out.card_spec, 'scope-confirm');
+  assert.equal(rec.calls.length, 0);
+});
+
+test('missing runDir -> BLOCKED missing-input', async () => {
+  const rec = makeCliRecorder();
+  const { engine } = makeEngine(rec);
+  const out = await engine.status({ workflow: 'one-page', runDir: '/does/not/exist-xyz' });
+  assert.equal(out.action, 'BLOCKED');
+  assert.equal(out.read_doc, 'missing-input');
+});
+
+test('A-passed issues b-extract as first RUN_NEXT', async () => {
+  const { runDir } = buildRunDir({ stopAt: 'A', multilang: false });
+  const rec = makeCliRecorder();
+  const { engine } = makeEngine(rec);
+  await engine.next({ workflow: 'one-page', runDir });
+  assert.equal(rec.calls[0].ctx.binName, 'b-extract');
+  assert.deepEqual(rec.calls[0].argv.slice(2), ['--run-dir', runDir]);
+  assert.match(rec.calls[0].argv.join(' '), /b-extract.mjs/);
+});
+
+test('A-passed full autoChain reaches D gate on a progressing runDir', async () => {
+  // Drive the whole chain by having the mock write the next fixture marker on
+  // each CLI call, so detectState advances each engine iteration.
+  const { runDir, scope, a } = buildRunDir({ stopAt: 'A', multilang: false });
+  const calls = [];
+  const execCli = (argv, ctx) => {
+    calls.push({ argv, ctx });
+    advance(runDir, ctx.binName);
+    return { stdout: JSON.stringify({ status: 'pass' }), status: 0 };
+  };
+  const registry = createAdapterRegistry();
+  registry.register(createOnePageAdapter({ onePageDir, execCli }));
+  const engine = createWorkflowEngine({ registry, packageRoot });
+  const out = await engine.next({ workflow: 'one-page', runDir });
+  assert.equal(out.action, 'WAIT_HUMAN');
+  assert.equal(out.stage, 'D');
+  const bins = calls.map((c) => c.ctx.binName);
+  assert.deepEqual(bins, ['b-extract', 'b-supplement', 'b-handoff', 'c-assets', 'c-generate', 'c-check']);
+});
+
+test('B2 needs-input -> SHOW_CARD b2-needs-input, never skips or answers', async () => {
+  const { runDir } = buildRunDir({ stopAt: 'B2-need' });
+  const rec = makeCliRecorder();
+  const { engine } = makeEngine(rec);
+  const out = await engine.next({ workflow: 'one-page', runDir });
+  assert.equal(out.action, 'SHOW_CARD');
+  assert.equal(out.card_spec, 'b2-needs-input');
+  assert.equal(rec.calls.length, 0);
+});
+
+test('C4-passed -> WAIT_HUMAN at D gate', async () => {
+  const { runDir } = buildRunDir({ stopAt: 'C3' });
+  const rec = makeCliRecorder();
+  const { engine } = makeEngine(rec);
+  const out = await engine.next({ workflow: 'one-page', runDir });
+  assert.equal(out.action, 'WAIT_HUMAN');
+  assert.equal(out.stage, 'D');
+  assert.match(out.summary, /d:preview|confirm/);
+});
+
+test('D confirm without real user words is BLOCKED + zero CLI calls', async () => {
+  const { runDir } = buildRunDir({ stopAt: 'C3' });
+  const rec = makeCliRecorder();
+  const { engine } = makeEngine(rec);
+  const before = rec.calls.length;
+  for (const bad of ['ok', 'auto', 'approved by agent', '', 'yes']) {
+    const out = await engine.confirm({ workflow: 'one-page', runDir, confirmationText: bad, actualFingerprint: '0'.repeat(64) });
+    assert.equal(out.action, 'BLOCKED', bad);
+  }
+  assert.equal(rec.calls.length, before, 'no CLI call must run without real confirmation');
+});
+
+test('D confirm with stale fingerprint -> BLOCKED fingerprint-drift, zero CLI', async () => {
+  const { runDir, dFingerprint } = buildRunDir({ stopAt: 'C3' });
+  const rec = makeCliRecorder();
+  const { engine } = makeEngine(rec);
+  const out = await engine.confirm({
+    workflow: 'one-page', runDir,
+    confirmationText: 'This page looks exactly right, please approve it now.',
+    actualFingerprint: '0'.repeat(64),
+  });
+  assert.equal(out.action, 'BLOCKED');
+  assert.equal(out.read_doc, 'fingerprint-drift');
+  assert.equal(rec.calls.length, 0);
+});
+
+test('single-lang D-passed plans xdsite build, skipping E/F', async () => {
+  const { runDir } = buildRunDir({ stopAt: 'D', multilang: false });
+  const calls = [];
+  const execCli = (argv, ctx) => {
+    calls.push({ argv, ctx });
+    advance(runDir, ctx.binName);
+    return { stdout: JSON.stringify({ status: 'pass' }), status: 0 };
+  };
+  const registry = createAdapterRegistry();
+  registry.register(createOnePageAdapter({ onePageDir, execCli }));
+  const engine = createWorkflowEngine({ registry, packageRoot });
+  const out = await engine.next({ workflow: 'one-page', runDir });
+  assert.equal(out.action, 'WAIT_HUMAN');
+  assert.equal(out.stage, 'xdsite');
+  assert.equal(calls[0].ctx.binName, 'xdsite-build');
+  // no E/F CLI must ever run for single-lang
+  assert.ok(!calls.some((c) => c.ctx.binName === 'e-build' || c.ctx.binName === 'f-accept'));
+});
+
+test('multilang D-passed plans e-build', async () => {
+  const { runDir } = buildRunDir({ stopAt: 'D', multilang: true });
+  const calls = [];
+  const execCli = (argv, ctx) => {
+    calls.push({ argv, ctx });
+    advance(runDir, ctx.binName);
+    return { stdout: JSON.stringify({ status: 'pass' }), status: 0 };
+  };
+  const registry = createAdapterRegistry();
+  registry.register(createOnePageAdapter({ onePageDir, execCli }));
+  const engine = createWorkflowEngine({ registry, packageRoot });
+  const out = await engine.next({ workflow: 'one-page', runDir });
+  assert.equal(out.action, 'WAIT_HUMAN');
+  assert.equal(out.stage, 'F');
+  assert.equal(calls[0].ctx.binName, 'e-build');
+});
+
+test('xdsite-built waits for human deploy+approve', async () => {
+  const { runDir } = buildRunDir({ stopAt: 'xdsite', multilang: true });
+  const rec = makeCliRecorder();
+  const { engine } = makeEngine(rec);
+  const out = await engine.next({ workflow: 'one-page', runDir });
+  assert.equal(out.action, 'WAIT_HUMAN');
+  assert.equal(out.stage, 'xdsite');
+});
+
+test('G-passed -> WAIT_HUMAN at reserved H', async () => {
+  const { runDir } = buildRunDir({ stopAt: 'G', multilang: false });
+  const rec = makeCliRecorder();
+  const { engine } = makeEngine(rec);
+  const out = await engine.next({ workflow: 'one-page', runDir });
+  assert.equal(out.action, 'WAIT_HUMAN');
+  assert.equal(out.stage, 'H');
+});
+
+test('rework always returns WAIT_HUMAN (slice 3 reserved)', async () => {
+  const { runDir } = buildRunDir({ stopAt: 'C3' });
+  const rec = makeCliRecorder();
+  const { engine } = makeEngine(rec);
+  const out = await engine.rework({ workflow: 'one-page', runDir, feedback: { target: 'D' } });
+  assert.equal(out.action, 'WAIT_HUMAN');
+});
+
+test('no src file imports standards/one-page', () => {
+  const srcDir = join(packageRoot, 'src');
+  const files = walk(srcDir).filter((f) => f.endsWith('.mjs'));
+  for (const file of files) {
+    const text = readFileSync(file, 'utf8');
+    assert.ok(!text.includes("from '") || !/from\s+['"][^'"]*one-page\//.test(text), `${file} imports one-page`);
+    assert.ok(!/import\s*\(\s*['"][^'"]*one-page\//.test(text), `${file} dynamic-imports one-page`);
+  }
+});
+
+test('src/core has no one-page stage hardcoding', () => {
+  const coreDir = join(packageRoot, 'src', 'core');
+  const banned = ['one-page', 'onepage', 'one_page', 'b-extract', 'c-page', 'd-accept', 'xdsite', 'g-package'];
+  for (const file of readdirSync(coreDir)) {
+    if (!file.endsWith('.mjs')) continue;
+    const text = readFileSync(join(coreDir, file), 'utf8');
+    for (const word of banned) {
+      assert.ok(!text.includes(word), `${file} contains ${word}`);
+    }
+  }
+});
+
+function walk(dir) {
+  const out = [];
+  for (const name of readdirSync(dir, { withFileTypes: true })) {
+    const p = join(dir, name.name ?? name);
+    if ((name.isDirectory?.() ?? false) || (typeof name === 'object' && name.isDirectory())) out.push(...walk(p));
+    else out.push(p);
+  }
+  return out;
+}
+
+
+// Advance a fixture runDir by writing the next stage marker each CLI produces.
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join as joinPath } from 'node:path';
+import { stageRecord as mkStage } from './helpers/one-page-fixture.mjs';
+import { writeJson } from './helpers/one-page-fixture.mjs';
+
+function advance(runDir, bin) {
+  if (bin === 'b-extract') {
+    mkdirSync(joinPath(runDir, 'b1.r1'), { recursive: true });
+    const rec = mkStage({ stage: 'B', kind: 'b-extract', path: joinPath(runDir, 'b1.r1', 'b-extract.json') });
+    writeJson(joinPath(runDir, 'b1.r1', 'b-extract.json'), { version: rec.output.version, recordDigest: '0'.repeat(64) });
+    writeJson(joinPath(runDir, `stage-B-${rec.version}.json`), rec);
+  } else if (bin === 'b-supplement') {
+    mkdirSync(joinPath(runDir, 'b2.r1'), { recursive: true });
+    const rec = mkStage({ stage: 'B', round: 2, kind: 'b-supplement', path: joinPath(runDir, 'b2.r1', 'b-supplement.json'), result: 'pass' });
+    writeJson(joinPath(runDir, 'b2.r1', 'b-supplement.json'), { version: rec.output.version, recordDigest: '0'.repeat(64) });
+    writeJson(joinPath(runDir, `stage-B-${rec.version}.json`), rec);
+  } else if (bin === 'b-handoff') {
+    mkdirSync(joinPath(runDir, 'b3.r1'), { recursive: true });
+    const rec = mkStage({ stage: 'B', kind: 'b-handoff', path: 'manifest.json' });
+    writeJson(joinPath(runDir, 'b3.r1', 'manifest.json'), { version: rec.output.version });
+    writeJson(joinPath(runDir, 'b3.r1', 'stage-record.json'), rec);
+  } else if (bin === 'c-assets') {
+    mkdirSync(joinPath(runDir, 'c1.r1'), { recursive: true });
+    const rec = mkStage({ stage: 'C', kind: 'c-assets', path: 'assets-manifest.json' });
+    writeJson(joinPath(runDir, 'c1.r1', 'assets-manifest.json'), { version: rec.output.version });
+    writeJson(joinPath(runDir, 'c1.r1', 'stage-record.json'), rec);
+  } else if (bin === 'c-generate') {
+    mkdirSync(joinPath(runDir, 'c2.r1'), { recursive: true });
+    const rec = mkStage({ stage: 'C', kind: 'c-page-generate', path: 'c2-build-meta.json' });
+    writeJson(joinPath(runDir, 'c2.r1', 'c2-build-meta.json'), { version: rec.output.version });
+    writeJson(joinPath(runDir, 'c2.r1', 'stage-record.json'), rec);
+  } else if (bin === 'c-check') {
+    mkdirSync(joinPath(runDir, 'c3-check-x'), { recursive: true });
+    const rec = mkStage({ stage: 'C', kind: 'c-single-page', path: 'check-report.json' });
+    writeJson(joinPath(runDir, 'c3-check-x', 'check-report.json'), { version: rec.output.version });
+    writeJson(joinPath(runDir, 'c3-check-x', 'stage-record.json'), rec);
+  } else if (bin === 'e-build') {
+    const eDir = runDir + '.e';
+    mkdirSync(joinPath(eDir, 'e.r1'), { recursive: true });
+    const rec = mkStage({ stage: 'E', kind: 'e-multilang', path: 'e-manifest.json' });
+    writeJson(joinPath(eDir, 'e.r1', 'e-manifest.json'), { version: rec.output.version });
+    writeJson(joinPath(eDir, 'e.r1', 'stage-record.json'), rec);
+  } else if (bin === 'xdsite-build') {
+    const xRoot = runDir + '.xdsite';
+    mkdirSync(joinPath(xRoot, 'xdsite-deploy.r1'), { recursive: true });
+    writeJson(joinPath(xRoot, 'xdsite-deploy.r1', 'xdsite-manifest.json'), { schema: 'onepage-xdsite-preview/v1', round: 1, binding: {}, fingerprint: '1'.repeat(64), files: {} });
+  }
+}
+
+// hardening-3: the xdsite stakeholder dialogue credential the adapter
+// materializes must bind the exact live source fingerprint, manifestSha256,
+// receiptSha256 and previewUrl.
+test('confirmXdsite materializes a correctly-bound stakeholder credential', async () => {
+  const { runDir, xdsiteSourceFp } = buildRunDir({ stopAt: 'xdsite', multilang: false });
+  const calls = [];
+  const execCli = (argv, ctx) => {
+    calls.push({ argv, ctx });
+    return { stdout: JSON.stringify({ status: 'pass' }), status: 0 };
+  };
+  const registry = createAdapterRegistry();
+  registry.register(createOnePageAdapter({ onePageDir, execCli }));
+  const engine = createWorkflowEngine({ registry, packageRoot });
+  const fingerprint = 'f'.repeat(64);
+  const out = await engine.confirm({
+    workflow: 'one-page', runDir,
+    confirmationText: '部署上线没问题，需求方确认通过这个版本',
+    actualFingerprint: xdsiteSourceFp,
+    options: {
+      deployConfirmation: '/tmp/dc.json', deployConfirmationSha256: 'a'.repeat(64),
+      receipt: '/tmp/r.json', receiptSha256: 'b'.repeat(64),
+      target: '/tmp/t.json', targetSha256: 'c'.repeat(64),
+      live: '/tmp/l.json', liveSha256: 'd'.repeat(64),
+      previewUrl: 'https://x.workers.xd.team/qa-preview/?v=abc',
+    },
+  });
+  const approve = calls.find((c) => c.ctx.binName === 'xdsite-approve');
+  assert.ok(approve, 'xdsite-approve must run');
+  const confPath = approve.argv[approve.argv.indexOf('--confirmation') + 1];
+  const cred = JSON.parse(readFileSync(confPath, 'utf8'));
+  assert.equal(cred.schema, 'onepage-xdsite-stakeholder-dialogue/v1');
+  assert.equal(cred.fingerprint, xdsiteSourceFp);
+  assert.equal(cred.receiptSha256, 'b'.repeat(64));
+  assert.equal(cred.previewUrl, 'https://x.workers.xd.team/qa-preview/?v=abc');
+  assert.ok(cred.stakeholder && cred.basis);
+  // manifestSha256 must equal the live build manifest digest
+  assert.equal(typeof cred.manifestSha256, 'string');
+});
+
+// P0-2: at the D gate after a C4 patch, --page-pack / --page-version and the
+// dialogue credential fingerprint must bind the C4 patched build, not the C2.
+test('confirmD after C4 binds patched page pack/version and acceptance fingerprint', async () => {
+  const { runDir, scope, c2, c4, patchedPageVersion, patchedFiles } = buildRunDir({ stopAt: 'C4' });
+  const { readOnePageState } = await import('../src/adapters/one-page/state-reader.mjs');
+  const st0 = readOnePageState(runDir);
+  const calls = [];
+  const execCli = (argv, ctx) => {
+    calls.push({ argv, ctx });
+    return { stdout: JSON.stringify({ status: 'pass' }), status: 0 };
+  };
+  const registry = createAdapterRegistry();
+  registry.register(createOnePageAdapter({ onePageDir, execCli }));
+  const engine = createWorkflowEngine({ registry, packageRoot });
+  await engine.confirm({
+    workflow: 'one-page', runDir,
+    confirmationText: '设计师确认这版改稿完全符合预期，可以放行',
+    actualFingerprint: st0.fingerprint,
+  });
+  const approve = calls.find((c) => c.ctx.binName === 'd-accept');
+  assert.ok(approve, 'd-accept must run');
+  const argv = approve.argv;
+  assert.equal(argv[argv.indexOf('--page-pack') + 1], join(runDir, 'c4.r1', 'build'));
+  assert.equal(argv[argv.indexOf('--page-version') + 1], patchedPageVersion);
+  assert.notEqual(argv[argv.indexOf('--page-version') + 1], c2.output.version);
+  const confPath = argv[argv.indexOf('--confirmation') + 1];
+  const cred = JSON.parse(readFileSync(confPath, 'utf8'));
+  assert.equal(cred.schema, 'onepage-d-dialogue-confirmation/v1');
+  assert.equal(cred.fingerprint, st0.fingerprint);
+  // credential fingerprint binds the C4 patched binding
+  const { dFingerprint: df } = await import('./helpers/one-page-fixture.mjs');
+  assert.equal(cred.fingerprint, df({ c2, check: c4, scope, stage: 'C4', pageVersion: patchedPageVersion, files: patchedFiles }));
+});

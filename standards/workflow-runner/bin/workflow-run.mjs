@@ -2,6 +2,7 @@
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createAdapterRegistry } from '../src/adapter/registry.mjs';
+import { createOnePageAdapter } from '../src/adapters/one-page/index.mjs';
 import { createWorkflowEngine } from '../src/core/engine.mjs';
 import { createNextAction } from '../src/core/protocol.mjs';
 
@@ -131,6 +132,13 @@ export async function runCli(argv, deps = {}) {
   }
 
   const registry = deps.registry ?? createAdapterRegistry();
+  if (!registry.has('one-page')) {
+    try {
+      registry.register(createOnePageAdapter());
+    } catch {
+      /* one-page package may be absent in minimal checkouts; --adapter-module still works */
+    }
+  }
   if (typeof args.flags['adapter-module'] === 'string') {
     try {
       await loadAdapters(registry, args.flags['adapter-module']);
