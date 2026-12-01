@@ -498,6 +498,13 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
   // xdsite-triage bin black-box over provided comments/batches paths.
   function resolveTriage(state, feedback) {
     if (isPlainObject(feedback.triage) && feedback.triage.schema === 'onepage-xdsite-triage/v1') {
+      // P1-1: a caller-injected triage must be bound to the CURRENT build's
+      // manifestSha256, else it is stale and must fail closed.
+      const build = state.entries?.xdsite?.build;
+      const triageSha = feedback.triage.manifestSha256;
+      if (!build || !isDigest(triageSha) || triageSha !== build.manifestSha256) {
+        return { error: conflict('xdsite triage manifestSha256 缺失或与当前 build 不符（陈旧归类）') };
+      }
       return { comments: feedback.triage.comments ?? [] };
     }
     const batches = Array.isArray(feedback.comments) ? feedback.comments
@@ -986,6 +993,11 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
   const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
   const H_VER_RE = /^v([1-9]\d{0,5})\.(0|[1-9]\d{0,5})$/;
 
+  function hVersionOrder(version) {
+    const match = H_VER_RE.exec(String(version ?? ''));
+    return match ? Number(match[1]) * 1_000_000 + Number(match[2]) : 0;
+  }
+
   function hDeliverablesRoot(state, options) {
     if (options?.hOutputDir) return ensureDir(resolve(options.hOutputDir));
     return ensureDir(`${state.runDir}.h`);
@@ -1029,11 +1041,27 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
         input.stripVersion = state.options.stripVersion;
       }
     }
-    if (e.xdsite?.approval) {
+    if (g.skipXdsite === true) {
+      // skip-xdsite G rounds: checkGPackage re-verifies via
+      // inputConfirmation(options,'skipConfirmation','skip',...,root) and
+      // requires the EXACT archived sha of skip-confirmation.json.
+      input.skipXdsite = true;
+      const skipSha = options.skipConfirmationSha256 ?? g.skipConfirmationSha256;
+      if (!isDigest(skipSha)) {
+        const err = new Error('skip-xdsite G round requires skipConfirmationSha256');
+        err.code = 'MISSING_INPUT';
+        throw err;
+      }
+      input.skipConfirmationSha256 = skipSha;
+    } else if (e.xdsite?.approval) {
       input.xdsiteRecord = e.xdsite.approval.path;
       input.xdsiteVersion = e.xdsite.approval.record.output.version;
-    } else if (state.g?.gate?.kind === 'approved-skip' || state.skipXdsite) {
-      input.skipXdsite = true;
+    }
+    // A G round that ran over-size carried a size-confirmation; checkGPackage
+    // re-binds it via inputConfirmation(...,'sizeConfirmation','size',...).
+    const sizeSha = options.sizeConfirmationSha256 ?? g.sizeConfirmationSha256;
+    if (isDigest(sizeSha)) {
+      input.sizeConfirmationSha256 = sizeSha;
     }
     return input;
   }
@@ -1062,6 +1090,40 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
     }
     const gVersion = g.report?.version ?? g.record.output.version;
     const gDigest = g.record.output.digest;
+    // P0-2: upgraded releases must bind the previous same-slug frozen ZIP;
+    // the first release must not carry previousZipSha256 at all.
+    const bySlug = state.latestFrozenBySlug ?? {};
+    const prev = bySlug[slug] ?? null;
+    if (prev) {
+      const prevOrder = hVersionOrder(prev.release);
+      const nextOrder = hVersionOrder(version);
+      if (!(nextOrder > prevOrder)) {
+        const err = new Error(`H freeze version ${version} must be > latest frozen ${prev.release} for slug ${slug}`);
+        err.code = 'MISSING_INPUT';
+        throw err;
+      }
+      if (options.previousZipSha256 !== undefined && options.previousZipSha256 !== prev.zipSha256) {
+        const err = new Error('previousZipSha256 mismatch with latest frozen ZIP');
+        err.code = 'MISSING_INPUT';
+        throw err;
+      }
+      if (!isDigest(prev.zipSha256)) {
+        const err = new Error(`previous frozen ${prev.release} is missing zipSha256`);
+        err.code = 'MISSING_INPUT';
+        throw err;
+      }
+    } else {
+      if (version !== 'v1.0') {
+        const err = new Error(`no frozen ${slug} history; first release must be v1.0`);
+        err.code = 'MISSING_INPUT';
+        throw err;
+      }
+      if (options.previousZipSha256 !== undefined) {
+        const err = new Error('first release cannot reference a previous ZIP');
+        err.code = 'MISSING_INPUT';
+        throw err;
+      }
+    }
     const confirmation = materializeCredential(state.runDir, 'h-freeze-confirmation', {
       schema: 'onepage-h-freeze-confirmation/v1',
       slug,
@@ -1070,6 +1132,7 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
       gDigest,
       actor: options.actor ?? 'user',
       basis: quote || 'freeze release confirmed',
+      ...(prev ? { previousZipSha256: prev.zipSha256 } : {}),
     });
     // h-freeze requires options.output's basename dir to literally be
     // `deliverables`; keep it in the isolated sibling <runDir>.h deliverables

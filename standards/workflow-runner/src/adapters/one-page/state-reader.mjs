@@ -237,6 +237,17 @@ function readHFreezeRecord(hRootReal, hDir) {
   if (record.output.version !== proof) {
     throw corrupt(`H stage-record.output.version != freeze.json version: ${hDir.name}`);
   }
+  // P1-2 hardening: the frozen dist dir and its zip must exist as plain
+  // (non-symlink) artifacts, else the pack is incomplete / poisoned.
+  const distDir = join(hDir.dir, hDir.name);
+  const zipFile = join(hDir.dir, hDir.name + '.zip');
+  for (const [p, kind] of [[distDir, 'dir'], [zipFile, 'file']]) {
+    if (!existsSync(p)) throw corrupt('H freeze missing ' + kind + ' artifact: ' + hDir.name);
+    const stat = lstatSync(p);
+    if (stat.isSymbolicLink()) throw corrupt('H freeze ' + kind + ' must not be a symlink: ' + hDir.name);
+    if (kind === 'dir' && !stat.isDirectory()) throw corrupt('H dist is not a directory: ' + hDir.name);
+    if (kind === 'file' && !stat.isFile()) throw corrupt('H zip is not a file: ' + hDir.name);
+  }
   return { path: recordPath, record, report, reportPath, slug: hDir.slug, version: hDir.version };
 }
 
@@ -466,6 +477,20 @@ function readGReport(gRoot, gDir) {
   }
 }
 
+// SHA-256 of a G round's archived confirmation file, or null when absent.
+// h:freeze re-verifies the G round via checkGPackage and requires the EXACT
+// sha of skip-confirmation.json / size-confirmation.json when that gate ran.
+function gConfirmationSha(gRoot, gDir, name) {
+  const path = join(gDir, name);
+  if (!existsSync(path)) return null;
+  try {
+    assertInsideDir(gRoot, path, `G ${name}`);
+    return fileDigest(path);
+  } catch {
+    return null;
+  }
+}
+
 // The real g-package CLI writes no round dir on needs-input/stopped; the
 // adapter persists that terminal outcome to .wf-confirm/g-outcome.json inside
 // the runDir so the next detectState can surface a stable human gate.
@@ -632,7 +657,14 @@ export function readOnePageState(runDir, options = {}) {
         ? { dir: xdsiteApproval, ...xdsiteAppr, fingerprint: approvalFingerprint(xdsiteApproval) }
         : null,
     },
-    g: g && gDir ? { dir: gDir, ...g, needsInput: gReportNeedsInput(gRoot, gDir), report: gReport } : null,
+    g: g && gDir ? {
+      dir: gDir, ...g, needsInput: gReportNeedsInput(gRoot, gDir), report: gReport,
+      // h:freeze re-verifies this round; expose the skip/size confirmation
+      // SHAs archived inside it so the adapter can bound them exactly.
+      skipXdsite: gReport?.gate?.kind === 'approved-skip',
+      skipConfirmationSha256: gConfirmationSha(gRoot, gDir.dir, 'skip-confirmation.json'),
+      sizeConfirmationSha256: gConfirmationSha(gRoot, gDir.dir, 'size-confirmation.json'),
+    } : null,
     h: null,
   };
 
@@ -644,6 +676,9 @@ export function readOnePageState(runDir, options = {}) {
   const gOutput = entries.g?.record?.output ?? null;
   let hCurrent = null;
   let hStaleSeen = false;
+  // Latest frozen release per slug (regardless of whether its bound G is the
+  // current one). Needed so confirmH can bind previousZipSha256 on upgrades.
+  const latestFrozenBySlug = {};
   for (const hDir of hDirs) {
     let pack;
     try {
@@ -653,6 +688,17 @@ export function readOnePageState(runDir, options = {}) {
       continue;
     }
     if (!pack) continue;
+    const order = versionOrder(pack.version);
+    const prevForSlug = latestFrozenBySlug[hDir.slug];
+    if (!prevForSlug || order > prevForSlug.order) {
+      latestFrozenBySlug[hDir.slug] = {
+        order,
+        release: pack.version,
+        slug: hDir.slug,
+        zipSha256: pack.report?.zipSha256 ?? null,
+        dir: hDir.dir,
+      };
+    }
     const inputs = Array.isArray(pack.record.inputs) ? pack.record.inputs : [];
     const bound = inputs[0] ?? null;
     const fresh = gOutput
@@ -661,7 +707,6 @@ export function readOnePageState(runDir, options = {}) {
       && bound.version === gOutput.version
       && bound.path === gOutput.path
       && bound.digest === gOutput.digest;
-    const order = versionOrder(pack.version);
     if (fresh) {
       if (!hCurrent || order > hCurrent.order) {
         hCurrent = { order, ...pack, dir: hDir.dir, name: hDir.name, slug: hDir.slug, release: hDir.version };
@@ -736,6 +781,7 @@ export function readOnePageState(runDir, options = {}) {
     b2Questions: b2Questions ?? null,
     staleApprovals: stale,
     gOutcome,
+    latestFrozenBySlug,
     entries,
   };
 }

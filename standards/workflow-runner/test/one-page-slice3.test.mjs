@@ -133,40 +133,56 @@ test('F strip-lang without decision creds is rework-conflict', async () => {
 
 // ---- xdsite rework routing ---------------------------------------------------
 
-function triageOf(routes) {
+import { createHash } from 'node:crypto';
+function xdsiteManifestSha(runDir) {
+  const bytes = readFileSync(join(runDir + '.xdsite', 'xdsite-deploy.r1', 'xdsite-manifest.json'));
+  return createHash('sha256').update(bytes).digest('hex');
+}
+function triageOf(routes, manifestSha256) {
   return {
-    schema: 'onepage-xdsite-triage/v1', manifestSha256: ZERO,
+    schema: 'onepage-xdsite-triage/v1', manifestSha256,
     comments: routes.map((route, i) => ({ commentId: 'c' + i, route, version: 1, lang: 'cn', text: 't', end: null, screen: null, decision: {}, conflicts: [] })),
   };
 }
 
 test('xdsite triage all E routes -> E rebuild', async () => {
   const { runDir } = buildRunDir({ stopAt: 'xdsite', multilang: true });
+  const sha = xdsiteManifestSha(runDir);
   const out = await makeEngine(recorder().execCli).rework({ workflow: 'one-page', runDir,
-    feedback: { triage: triageOf(['E', 'E']) } });
+    feedback: { triage: triageOf(['E', 'E'], sha) } });
   assert.equal(out.action, 'RUN_NEXT');
   assert.equal(out.rework_target, 'E');
 });
 
 test('xdsite triage with C4-then-E -> C4', async () => {
   const { runDir } = buildRunDir({ stopAt: 'xdsite', multilang: true });
+  const sha = xdsiteManifestSha(runDir);
   const out = await makeEngine(recorder().execCli).rework({ workflow: 'one-page', runDir,
-    feedback: { triage: triageOf(['E', 'C4-then-E']) } });
+    feedback: { triage: triageOf(['E', 'C4-then-E'], sha) } });
   assert.equal(out.action, 'RUN_NEXT');
   assert.equal(out.rework_target, 'C4');
 });
 
 test('xdsite triage manual/conflict/empty -> WAIT_HUMAN rework-conflict', async () => {
   const { runDir } = buildRunDir({ stopAt: 'xdsite', multilang: true });
+  const sha = xdsiteManifestSha(runDir);
   for (const fb of [
-    { triage: triageOf(['manual']) },
-    { triage: { schema: 'onepage-xdsite-triage/v1', comments: [{ commentId: 'c1', route: 'E', decision: { conflict: true }, conflicts: [] }] } },
-    { triage: { schema: 'onepage-xdsite-triage/v1', comments: [] } },
+    { triage: triageOf(['manual'], sha) },
+    { triage: { schema: 'onepage-xdsite-triage/v1', manifestSha256: sha, comments: [{ commentId: 'c1', route: 'E', decision: { conflict: true }, conflicts: [] }] } },
+    { triage: { schema: 'onepage-xdsite-triage/v1', manifestSha256: sha, comments: [] } },
   ]) {
     const out = await makeEngine(recorder().execCli).rework({ workflow: 'one-page', runDir, feedback: fb });
     assert.equal(out.action, 'WAIT_HUMAN');
     assert.equal(out.read_doc, 'rework-conflict');
   }
+});
+
+test('stale xdsite triage manifestSha256 is fail-closed', async () => {
+  const { runDir } = buildRunDir({ stopAt: 'xdsite', multilang: true });
+  const out = await makeEngine(recorder().execCli).rework({ workflow: 'one-page', runDir,
+    feedback: { triage: triageOf(['E'], ZERO) } });
+  assert.equal(out.action, 'WAIT_HUMAN');
+  assert.equal(out.read_doc, 'rework-conflict');
 });
 
 // ---- G-stopped rework --------------------------------------------------------
@@ -228,8 +244,15 @@ test('confirm at G-passed without real words is BLOCKED, h-freeze never called',
   assert.equal(rec.calls.length, 0);
 });
 
+// P1-2: a frozen pack needs dist dir + zip to be a real artifact.
+function hArtifacts(runDir, name) {
+  mkdirSync(join(runDir + '.h', 'deliverables', name, name), { recursive: true });
+  writeJson(join(runDir + '.h', 'deliverables', name, name + '.zip'), { zip: true });
+}
+
 test('stale H pack (bound to old G) is ignored -> stays G-passed', async () => {
   const { runDir, g } = buildRunDir({ stopAt: 'G', multilang: false });
+  hArtifacts(runDir, 'proj-v1.0');
   const hRoot = runDir + '.h/deliverables/proj-v1.0/handoff-evidence';
   mkdirSync(hRoot, { recursive: true });
   // freeze.json bound to a DIFFERENT g than current -> stale.
@@ -243,6 +266,7 @@ test('stale H pack (bound to old G) is ignored -> stays G-passed', async () => {
 
 test('valid H pack bound to current G -> H-passed terminal', async () => {
   const { runDir, g } = buildRunDir({ stopAt: 'G', multilang: false });
+  hArtifacts(runDir, 'proj-v1.0');
   const hRoot = runDir + '.h/deliverables/proj-v1.0/handoff-evidence';
   mkdirSync(hRoot, { recursive: true });
   const bound = { kind: g.output.kind, version: g.output.version, path: g.output.path, digest: g.output.digest };
@@ -266,4 +290,124 @@ test('corrupt freeze.json fails closed', async () => {
   writeJson(join(hRoot, 'stage-record.json'), stageRecord({ stage: 'H', kind: 'h-freeze', path: 'freeze.json' }));
   const { StateReadError } = await import('../src/adapters/one-page/state-reader.mjs');
   assert.throws(() => readOnePageState(runDir), StateReadError);
+});
+
+// ---- h:freeze input contract (P0-1 / P0-2) ---------------------------------
+
+// Drive engine.confirm at G-passed with a real fingerprint + human words, and
+// capture the exact h:freeze --input JSON the adapter writes.
+async function confirmFreeze(runDir, execCli, options = {}) {
+  const state = readOnePageState(runDir, options);
+  const engine = makeEngine(execCli, options);
+  return engine.confirm({
+    workflow: 'one-page', runDir,
+    confirmationText: '设计师明确确认冻结发布此交付',
+    actualFingerprint: state.fingerprint,
+    options,
+  });
+}
+
+// capture the JSON passed to h-freeze --input
+function readHFreezeInput(rec) {
+  const call = rec.calls.find((c) => c.ctx.binName === 'h-freeze');
+  if (!call) return null;
+  const idx = call.argv.indexOf('--input');
+  return JSON.parse(readFileSync(call.argv[idx + 1], 'utf8'));
+}
+function readHConfirmation(rec, runDir) {
+  return JSON.parse(readFileSync(join(runDir + '.wf-runner', 'h-freeze-confirmation.json'), 'utf8'));
+}
+
+test('h:freeze first release omits previousZipSha256; upgrade binds it', async () => {
+  const { runDir, g } = buildRunDir({ stopAt: 'G', multilang: false });
+
+  // v1.0: no frozen history -> confirmation must NOT carry previousZipSha256.
+  let rec = recorder({ 'h-freeze': () => ({ stdout: JSON.stringify({ status: 'pass' }), status: 0 }) });
+  let out = await confirmFreeze(runDir, rec.execCli, { slug: 'proj', version: 'v1.0' });
+  assert.equal(out.action, 'WAIT_HUMAN', JSON.stringify(out));
+  let conf = readHConfirmation(rec, runDir);
+  assert.equal(conf.previousZipSha256, undefined, 'first release must not reference previous ZIP');
+  let input = readHFreezeInput(rec);
+  assert.equal(input.slug, 'proj');
+  assert.equal(input.version, 'v1.0');
+
+  // Land a v1.0 frozen pack bound to an OLDER g (stale, so stage stays
+  // G-passed) but still recorded in latestFrozenBySlug; then upgrade to v1.1
+  // and the adapter must auto-bind previousZipSha256 = v1.0 zipSha256.
+  const zipSha = 'a'.repeat(64);
+  hArtifacts(runDir, 'proj-v1.0');
+  const hRoot = runDir + '.h/deliverables/proj-v1.0/handoff-evidence';
+  mkdirSync(hRoot, { recursive: true });
+  const bound = { kind: 'g-package', version: 'f'.repeat(64), path: 'g-report.json', digest: 'f'.repeat(64) };
+  const body = { schema: 'onepage-h-freeze/v1', slug: 'proj', release: 'v1.0', round: 1, project: 'p', g: bound, files: {}, zipSha256: zipSha, evidence: {} };
+  writeJson(join(hRoot, 'freeze.json'), { ...body, version: sha256Hex(body) });
+  writeJson(join(hRoot, 'stage-record.json'), stageRecord({ stage: 'H', kind: 'h-freeze', path: 'freeze.json', version: sha256Hex(body), inputs: [bound] }));
+
+  rec = recorder({ 'h-freeze': () => ({ stdout: JSON.stringify({ status: 'pass' }), status: 0 }) });
+  out = await confirmFreeze(runDir, rec.execCli, { slug: 'proj', version: 'v1.1' });
+  assert.equal(out.action, 'WAIT_HUMAN', JSON.stringify(out));
+  conf = readHConfirmation(rec, runDir);
+  assert.equal(conf.previousZipSha256, zipSha, 'upgrade must bind previous ZIP sha');
+});
+
+test('h:freeze rejects v1.0 with a previous ZIP / v1.1 downgrade / tampered sha', async () => {
+  const { runDir, g } = buildRunDir({ stopAt: 'G', multilang: false });
+  // v1.0 must not carry a previous ZIP.
+  let rec = recorder();
+  let out = await confirmFreeze(runDir, rec.execCli, { slug: 'proj', version: 'v1.0', previousZipSha256: 'a'.repeat(64) });
+  assert.equal(out.action, 'BLOCKED');
+  assert.equal(rec.calls.length, 0);
+
+  // v1.1 with NO frozen history is rejected (must be v1.0 first).
+  out = await confirmFreeze(runDir, recorder().execCli, { slug: 'proj', version: 'v1.1' });
+  assert.equal(out.action, 'BLOCKED');
+
+  // Freeze a v1.0, then v1.0-again (not an upgrade) and a tampered sha -> blocked.
+  const zipSha = 'a'.repeat(64);
+  hArtifacts(runDir, 'proj-v1.0');
+  const hRoot = runDir + '.h/deliverables/proj-v1.0/handoff-evidence';
+  mkdirSync(hRoot, { recursive: true });
+  const bound = { kind: 'g-package', version: 'f'.repeat(64), path: 'g-report.json', digest: 'f'.repeat(64) };
+  const body = { schema: 'onepage-h-freeze/v1', slug: 'proj', release: 'v1.0', round: 1, project: 'p', g: bound, files: {}, zipSha256: zipSha, evidence: {} };
+  writeJson(join(hRoot, 'freeze.json'), { ...body, version: sha256Hex(body) });
+  writeJson(join(hRoot, 'stage-record.json'), stageRecord({ stage: 'H', kind: 'h-freeze', path: 'freeze.json', version: sha256Hex(body), inputs: [bound] }));
+
+  rec = recorder();
+  out = await confirmFreeze(runDir, rec.execCli, { slug: 'proj', version: 'v1.0' });
+  assert.equal(out.action, 'BLOCKED', 'downgrade/re-freeze v1.0 must be rejected');
+  out = await confirmFreeze(runDir, rec.execCli, { slug: 'proj', version: 'v1.1', previousZipSha256: 'b'.repeat(64) });
+  assert.equal(out.action, 'BLOCKED', 'tampered previousZipSha256 must be rejected');
+});
+
+test('h:freeze input carries sizeConfirmationSha256 for an over-size G round', async () => {
+  const { runDir, g } = buildRunDir({ stopAt: 'G', multilang: false });
+  // Archive a size-confirmation.json inside the G round and re-mark the report
+  // as over-size, so the reader surfaces sizeConfirmationSha256.
+  const gDir = join(runDir + '.g', 'g-package.r1');
+  writeJson(join(gDir, 'size-confirmation.json'), { schema: 'onepage-g-size-confirmation/v1', fingerprint: 'x', actor: 'u', basis: 'ok', details: {} });
+  const rec = recorder({ 'h-freeze': () => ({ stdout: JSON.stringify({ status: 'pass' }), status: 0 }) });
+  const out = await confirmFreeze(runDir, rec.execCli, { slug: 'proj', version: 'v1.0' });
+  assert.equal(out.action, 'WAIT_HUMAN', JSON.stringify(out));
+  const input = readHFreezeInput(rec);
+  const expectSha = (await import('node:crypto')).createHash('sha256').update(readFileSync(join(gDir, 'size-confirmation.json'))).digest('hex');
+  assert.equal(input.sizeConfirmationSha256, expectSha);
+});
+
+test('h:freeze input carries skipXdsite + skipConfirmationSha256 for skip-xdsite G', async () => {
+  const { runDir, g } = buildRunDir({ stopAt: 'G', multilang: false });
+  const gDir = join(runDir + '.g', 'g-package.r1');
+  // Re-write g-report.json with gate.kind = approved-skip to simulate a
+  // skip-xdsite round, and archive the skip confirmation file.
+  const report = JSON.parse(readFileSync(join(gDir, 'g-report.json'), 'utf8'));
+  report.gate = { kind: 'approved-skip', confirmation: { sha256: ZERO } };
+  writeJson(join(gDir, 'g-report.json'), report);
+  writeJson(join(gDir, 'skip-confirmation.json'), { schema: 'onepage-g-skip-confirmation/v1', fingerprint: 'x', actor: 'u', basis: 'ok', details: {} });
+  // drop the xdsite approval so the gate is genuinely skip-xdsite
+  const rec = recorder({ 'h-freeze': () => ({ stdout: JSON.stringify({ status: 'pass' }), status: 0 }) });
+  const out = await confirmFreeze(runDir, rec.execCli, { slug: 'proj', version: 'v1.0', skipXdsite: true });
+  assert.equal(out.action, 'WAIT_HUMAN', JSON.stringify(out));
+  const input = readHFreezeInput(rec);
+  assert.equal(input.skipXdsite, true);
+  const expectSha = (await import('node:crypto')).createHash('sha256').update(readFileSync(join(gDir, 'skip-confirmation.json'))).digest('hex');
+  assert.equal(input.skipConfirmationSha256, expectSha);
 });
