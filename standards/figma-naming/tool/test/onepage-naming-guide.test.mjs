@@ -164,20 +164,27 @@ test('guide semantics align with one-page compiler boundaries for links, motion,
   }
 });
 
-test('enum parameters (@part, @sec, @data) render Chinese-English glossaries with exact English tokens in both formats', () => {
+test('enum parameters (@part, @sec, @data, @x/@y) render Chinese-English glossaries with exact English tokens in both formats', () => {
   const partRow = /data-params="part"[\s\S]*?<\/tr>/.exec(html)[0];
   for (const part of PARTS) {
-    assert.match(partRow, new RegExp(`<code>${part}</code><b>[^<]+</b>`));
-    assert.match(md, new RegExp(`${tick}${part}${tick} \\*\\*[^*]+\\*\\*：`));
+    assert.match(partRow, new RegExp(`<code>${part}</code><b>[^<]+</b>：<span>[^<]+</span>`));
+    assert.match(md, new RegExp(`${tick}${part}${tick} \\*\\*[^*]+\\*\\*：[^<\\n]+`));
   }
   const dataRow = /data-params="data"[\s\S]*?<\/tr>/.exec(html)[0];
   for (const kind of DATA_KINDS) {
-    assert.match(dataRow, new RegExp(`<code>${kind}:</code><b>[^<]+</b>`));
-    assert.match(md, new RegExp(`${tick}${kind}:${tick} \\*\\*[^*]+\\*\\*：`));
+    assert.match(dataRow, new RegExp(`<code>${kind}:</code><b>[^<]+</b>：<span>[^<]+</span>`));
+    assert.match(md, new RegExp(`${tick}${kind}:${tick} \\*\\*[^*]+\\*\\*：[^<\\n]+`));
   }
   const secRow = /data-params="sec"[\s\S]*?<\/tr>/.exec(html)[0];
-  assert.match(secRow, /<code>next<\/code><b>下一屏<\/b>/);
-  assert.match(md, new RegExp(`${tick}next${tick} \\*\\*下一屏\\*\\*：`))
+  for (const [token, zh] of [['N', '指定第 N 屏'], ['next', '下一屏']]) {
+    assert.match(secRow, new RegExp(`<code>${token}</code><b>${zh}</b>：<span>[^<]+</span>`));
+    assert.match(md, new RegExp(`${tick}${token}${tick} \\*\\*${zh}\\*\\*：[^<\\n]+`));
+  }
+  const scrollRow = /data-params="x y"[\s\S]*?<\/tr>/.exec(html)[0];
+  for (const [token, zh] of [['@x', '横向滚动'], ['@y', '纵向滚动']]) {
+    assert.match(scrollRow, new RegExp(`<code>${token}</code><b>${zh}</b>：<span>[^<]+</span>`));
+    assert.match(md, new RegExp(`${tick}${token}${tick} \\*\\*${zh}\\*\\*：[^<\\n]+`));
+  }
 });
 
 test('checked-in guides match the renderer and rebuilding from a clean copy is idempotent', () => {
