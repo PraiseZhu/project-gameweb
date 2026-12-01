@@ -40,7 +40,10 @@ test('copyable quoting examples in the HTML and Markdown round-trip through the 
 test('the emitted search script matches non-contiguous words and clears a hidden anchor target', () => {
   const page = readFileSync(new URL('onepage-naming-guide.html', spec), 'utf8');
   const script = /<script>([\s\S]+)<\/script>/.exec(page)[1];
-  const searchPanel = { hidden: true };
+  let toolbarHeight = 96;
+  let onResize;
+  const offsets = new Map();
+  const searchPanel = { hidden: true, getBoundingClientRect: () => ({ height: toolbarHeight }) };
   const search = { value: '', closest: () => searchPanel, addEventListener: (_, callback) => { search.input = callback; } };
   const status = { textContent: '' };
   const entries = ['title/ 每屏模块外层 Frame', 'title/', 'Frame'].map(textContent => ({ textContent, hidden: false }));
@@ -49,12 +52,21 @@ test('the emitted search script matches non-contiguous words and clears a hidden
   const link = { hash: '#prefixes', addEventListener: (_, callback) => { link.click = callback; } };
   const selectors = { '[data-find]': entries, 'main section, [data-group]': [section, panel], 'details[data-advanced]': [panel], 'a[href^="#"]': [link] };
   const document = {
+    documentElement: { style: { setProperty: (name, value) => offsets.set(name, value) } },
     querySelector: selector => ({ '#search': search, '#results': status })[selector],
     querySelectorAll: selector => selectors[selector],
     getElementById: id => id === 'prefixes' ? section : null,
   };
-  runInNewContext(script, { document }, { timeout: 1000 });
+  class ResizeObserver {
+    constructor(callback) { onResize = callback; }
+    observe(panel) { assert.equal(panel, searchPanel); }
+  }
+  runInNewContext(script, { document, ResizeObserver }, { timeout: 1000 });
   assert.equal(searchPanel.hidden, false);
+  assert.equal(offsets.get('--toolbar-height'), '96px');
+  toolbarHeight = 124;
+  onResize();
+  assert.equal(offsets.get('--toolbar-height'), '124px');
   function input(value) {
     search.value = value;
     search.input();
@@ -69,7 +81,9 @@ test('the emitted search script matches non-contiguous words and clears a hidden
   assert.deepEqual(input('title/ 不存在'), []);
   assert.match(status.textContent, /没有匹配/);
   assert.equal(section.hidden, true);
+  toolbarHeight = 102;
   link.click();
+  assert.equal(offsets.get('--toolbar-height'), '102px');
   assert.equal(search.value, '');
   assert.equal(section.hidden, false);
   assert.ok(entries.every(entry => !entry.hidden));

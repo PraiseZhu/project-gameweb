@@ -3,7 +3,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>one-page 设计师命名速查 · Gameweb</title><style>
 :root{--ink:#183c43;--muted:#526c70;--paper:#f7f8f4;--teal:#006e64;--line:#cddbd5;--mint:#e0eee7;--white:#fff;--warn-bg:#fdf3eb;--warn-line:#d89060;--warn-ink:#873d14;color-scheme:light}
-*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--paper);color:var(--ink);font-family:"PingFang SC","Noto Sans CJK SC","Microsoft YaHei",sans-serif;font-size:18px;line-height:1.65;overflow-wrap:anywhere}
+*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:var(--toolbar-height,0px)}body{margin:0;background:var(--paper);color:var(--ink);font-family:"PingFang SC","Noto Sans CJK SC","Microsoft YaHei",sans-serif;font-size:18px;line-height:1.65;overflow-wrap:anywhere}
 a{color:var(--teal);text-underline-offset:4px}a:focus-visible,input:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
 code,pre,.prefix{font-family:"SFMono-Regular",Menlo,"PingFang SC",monospace}code{overflow-wrap:anywhere}
 main{max-width:1520px;margin:auto;padding:52px 56px 48px}
@@ -22,7 +22,7 @@ p{margin:10px 0}.lede{font-size:21px;max-width:56ch}.meta{font-size:15px;color:v
 .toolbar .count{font-size:15px;color:var(--teal);font-weight:600;min-height:1.4em}
 .toolbar nav{display:flex;gap:10px 16px;flex-wrap:wrap;align-items:center}
 .toolbar nav a{font-size:15px;font-weight:600;white-space:nowrap}
-section{margin-top:46px;scroll-margin-top:96px}
+section{margin-top:46px;scroll-margin-top:12px}
 h2{display:flex;align-items:baseline;gap:16px;border-bottom:2px solid var(--ink);padding-bottom:10px;font-size:30px;margin:0 0 18px;line-height:1.3}
 h2 span{font-family:Georgia,serif;font-size:38px;color:var(--teal)}
 .section-note{font-size:17px;color:var(--muted);margin-top:-6px;margin-bottom:18px}
@@ -39,7 +39,7 @@ h2 span{font-family:Georgia,serif;font-size:38px;color:var(--teal)}
 .prefix-index a{white-space:nowrap}
 .legacy-notice{margin-top:16px;padding:14px 18px;background:var(--warn-bg);border:1px solid var(--warn-line);border-left:5px solid var(--warn-ink);border-radius:6px;color:var(--warn-ink);font-size:16px}
 .cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}
-.card{padding:22px 24px;border:1px solid var(--line);border-radius:8px;background:var(--white);min-width:0;scroll-margin-top:96px}
+.card{padding:22px 24px;border:1px solid var(--line);border-radius:8px;background:var(--white);min-width:0;scroll-margin-top:12px}
 .card-head{display:flex;align-items:baseline;gap:12px;justify-content:space-between;border-bottom:1px solid var(--line);padding-bottom:10px;margin-bottom:14px;flex-wrap:wrap}
 .card-head-left{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}
 .prefix{font-size:28px;letter-spacing:-0.8px;font-weight:700;color:var(--teal)}
@@ -74,7 +74,7 @@ table.handoff-table th:nth-child(1){width:16%}table.handoff-table th:nth-child(2
 .compare strong{display:block;font-size:19px;margin-bottom:4px;color:var(--ink)}
 .compare code{display:block;margin-top:6px;color:var(--teal)}
 .scene-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}
-.scene{background:var(--white);border:1px solid var(--line);border-radius:8px;padding:22px;min-width:0;scroll-margin-top:96px}
+.scene{background:var(--white);border:1px solid var(--line);border-radius:8px;padding:22px;min-width:0;scroll-margin-top:12px}
 .scene-head{display:flex;gap:14px;align-items:center}
 .scene-head b{display:grid;place-items:center;flex-shrink:0;background:var(--ink);color:var(--white);width:38px;height:38px;border-radius:50%;font-family:Georgia,serif;font-size:21px}
 .scene h3{font-size:20px;line-height:1.4;margin:0}
@@ -97,7 +97,7 @@ pre{font-size:14px;line-height:1.75;white-space:pre-wrap;overflow-wrap:anywhere;
 footer{margin-top:40px;border-top:2px solid var(--ink);padding-top:20px;display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap;font-size:15px;color:var(--muted)}
 [hidden]{display:none!important}.empty{padding:16px;border:1px solid var(--line);background:var(--white);border-radius:6px}
 @media(max-width:960px){main{padding:28px 22px}.finder{grid-template-columns:repeat(2,minmax(0,1fr))}.cards,.scene-grid,.hero-bottom,.compare,.checks{grid-template-columns:1fr}.hero-bottom{gap:14px}}
-@media(max-width:560px){body{font-size:16px}main{padding:18px 14px}h2{font-size:22px;gap:10px}h2 span{font-size:28px}.card,.scene{padding:16px}.prefix{font-size:24px}.formula{font-size:18px;padding:16px}.find{font-size:14px;padding:12px}.find b{font-size:19px}pre{font-size:13px;padding:10px}.toolbar{position:static;padding:10px 0}.toolbar input{min-width:0;flex:1 1 100%}table.params,table.params tbody,table.params tr,table.params td,table.handoff-table,table.handoff-table tbody,table.handoff-table tr,table.handoff-table td{display:block;width:100%}table.params thead,table.handoff-table thead{display:none}table.params tr,table.handoff-table tr{margin-bottom:14px;border:1px solid var(--line);background:var(--white);border-radius:6px;overflow:hidden}table.params td,table.handoff-table td{border:0;padding:8px 12px}table.params td:first-child,table.handoff-table td:first-child{background:var(--ink);color:var(--white);padding:10px 12px}table.params td:first-child code{color:var(--white)}table.params td:nth-child(2)::before{content:'适用：';font-weight:700;color:var(--muted)}table.params td:nth-child(3)::before{content:'说明：';font-weight:700;color:var(--muted)}table.params td:nth-child(4)::before{content:'示例：';font-weight:700;color:var(--muted)}table.handoff-table td:nth-child(2)::before{content:'Figma 必标：';display:block;font-weight:700;color:var(--teal);margin-bottom:2px}table.handoff-table td:nth-child(3)::before{content:'B2 补问：';display:block;font-weight:700;color:var(--muted);margin-bottom:2px}section,.card,.scene{scroll-margin-top:20px}footer{display:block}}
+@media(max-width:560px){body{font-size:16px}main{padding:18px 14px}h2{font-size:22px;gap:10px}h2 span{font-size:28px}.card,.scene{padding:16px}.prefix{font-size:24px}.formula{font-size:18px;padding:16px}.find{font-size:14px;padding:12px}.find b{font-size:19px}pre{font-size:13px;padding:10px}.toolbar{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 8px;padding:8px 0}.toolbar label,.toolbar nav a{font-size:13px}.toolbar input{min-width:0;width:100%;padding:5px 8px}.toolbar .count,.toolbar nav{grid-column:1/-1}.toolbar .count:empty{display:none}.toolbar nav{gap:4px 10px}table.params,table.params tbody,table.params tr,table.params td,table.handoff-table,table.handoff-table tbody,table.handoff-table tr,table.handoff-table td{display:block;width:100%}table.params thead,table.handoff-table thead{display:none}table.params tr,table.handoff-table tr{margin-bottom:14px;border:1px solid var(--line);background:var(--white);border-radius:6px;overflow:hidden}table.params td,table.handoff-table td{border:0;padding:8px 12px}table.params td:first-child,table.handoff-table td:first-child{background:var(--ink);color:var(--white);padding:10px 12px}table.params td:first-child code{color:var(--white)}table.params td:nth-child(2)::before{content:'适用：';font-weight:700;color:var(--muted)}table.params td:nth-child(3)::before{content:'说明：';font-weight:700;color:var(--muted)}table.params td:nth-child(4)::before{content:'示例：';font-weight:700;color:var(--muted)}table.handoff-table td:nth-child(2)::before{content:'Figma 必标：';display:block;font-weight:700;color:var(--teal);margin-bottom:2px}table.handoff-table td:nth-child(3)::before{content:'B2 补问：';display:block;font-weight:700;color:var(--muted);margin-bottom:2px}footer{display:block}}
 </style></head><body><main>
 <header id="top">
 <div class="eyebrow">GAMEWEB / ONE-PAGE FIGMA NAMING FIELD GUIDE</div>
@@ -208,7 +208,13 @@ const status = document.querySelector('#results');
 const entries = Array.from(document.querySelectorAll('[data-find]'), node => ({node, text: node.textContent.normalize('NFKC').toLowerCase()}));
 const groups = document.querySelectorAll('main section, [data-group]');
 const advanced = document.querySelectorAll('details[data-advanced]') || [];
-search.closest('.search').hidden = false;
+const toolbar = search.closest('.search');
+toolbar.hidden = false;
+function syncToolbarOffset() {
+  document.documentElement.style.setProperty('--toolbar-height', toolbar.getBoundingClientRect().height + 'px');
+}
+syncToolbarOffset();
+new ResizeObserver(syncToolbarOffset).observe(toolbar);
 function filter() {
   const words = search.value.normalize('NFKC').toLowerCase().trim().split(/\s+/).filter(Boolean);
   let count = 0;
@@ -224,6 +230,7 @@ function filter() {
     panel.open = words.length > 0 && !panel.hidden;
   }
   status.textContent = !words.length ? '' : count ? '找到 ' + count + ' 项' : '没有匹配；试试前缀、参数或功能名。';
+  syncToolbarOffset();
 }
 search.addEventListener('input', filter);
 for (const link of document.querySelectorAll('a[href^="#"]')) {
