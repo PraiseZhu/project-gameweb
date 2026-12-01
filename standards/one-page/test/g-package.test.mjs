@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -7,6 +7,7 @@ import { assembleDist, deliveryReadme, publishRound, put } from '../src/g-packag
 import { auditCleanliness, missingParts } from '../src/g-package/cleanliness-audit.mjs';
 import { confirmG, runGPackage } from '../src/g-package/g-package.mjs';
 import { fileHashes } from '../src/e-multilang/e-check.mjs';
+import { symlinkProbe } from './helpers/symlink.mjs';
 
 function fixture(context) {
   const parent = fileURLToPath(new URL('../../../_tmp/',import.meta.url));
@@ -16,7 +17,7 @@ function fixture(context) {
   return root;
 }
 
-test('G：零加工复制、R243 红头、H23、URL 大小写与反污染', (context) => {
+test('G：零加工复制、R243 红头、H23、URL 大小写与反污染', async (context) => {
   const root = fixture(context);
   const source = join(root,'original');
   const dist = join(root,'dist');
@@ -44,8 +45,9 @@ test('G：零加工复制、R243 红头、H23、URL 大小写与反污染', (con
   assert.throws(() => auditCleanliness(dist,expected),/SHA-256/);
   const problems = auditCleanliness(dist,fileHashes(dist)).problems;
   for (const path of ['js/scenes.mjs','qa-shell/index.html','fixtures/list.json','css/font/Unused.woff2','js/config.js','assets/.DS_Store']) assert.ok(problems.some((row) => row.file === path),path);
-  symlinkSync(join(dist,'assets/Art.png'),join(dist,'assets/Alias.png'));
-  assert.throws(() => auditCleanliness(dist,fileHashes(dist)),/普通文件/);
+  await symlinkProbe(context,'分发副本拒绝包内符号链接',join(dist,'assets/Art.png'),join(dist,'assets/Alias.png'),() => {
+    assert.throws(() => auditCleanliness(dist,fileHashes(dist)),/普通文件/);
+  });
 });
 
 test('G：锁和原子轮号、体积阈值、确认绑定及拒读部署副本', async (context) => {

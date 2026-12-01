@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -9,6 +9,7 @@ import { verifyZip } from '../src/h-freeze/zip-verify.mjs';
 import { runHFreeze } from '../src/h-freeze/h-freeze.mjs';
 import { runAutoOnePage } from '../src/orchestrator/auto-onepage.mjs';
 import { interruptedProcess } from './helpers/interrupted-process.mjs';
+import { symlinkProbe } from './helpers/symlink.mjs';
 
 function fixture(context) {
   const temp = fileURLToPath(new URL('../../../_tmp/',import.meta.url));
@@ -18,7 +19,7 @@ function fixture(context) {
   return root;
 }
 
-test('H：UTF-8 ZIP 完整解压，拒绝不安全的条目、元数据与尾部数据',context => {
+test('H：UTF-8 ZIP 完整解压，拒绝不安全的条目、元数据与尾部数据',async context => {
   const root = fixture(context);
   const content = Buffer.from('123456789');
   assert.equal(crc32(content),0xcbf43926);
@@ -61,8 +62,9 @@ test('H：UTF-8 ZIP 完整解压，拒绝不安全的条目、元数据与尾部
   assert.throws(() => verifyZip(bytes.subarray(0,-1),expected),/结束记录/);
   assert.throws(() => verifyZip(Buffer.concat([bytes,Buffer.from('junk')]),expected),/尾部/);
   assert.throws(() => verifyZip(bytes,{}),/条目数/);
-  symlinkSync(join(root,name),join(root,'link.html'));
-  assert.throws(() => packZip(root,{'link.html':expected[name]},join(root,'link.zip')),/普通交付文件/);
+  await symlinkProbe(context,'ZIP 打包拒绝包内符号链接',join(root,name),join(root,'link.html'),() => {
+    assert.throws(() => packZip(root,{'link.html':expected[name]},join(root,'link.zip')),/普通交付文件/);
+  });
   assert.throws(() => runHFreeze({slug:'demo',version:'v1.0',output:root}),/G 验包失败/);
 });
 
