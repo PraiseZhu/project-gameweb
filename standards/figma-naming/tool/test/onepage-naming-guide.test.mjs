@@ -17,7 +17,7 @@ const tick = String.fromCharCode(96);
 test('copyable quoting examples in the HTML and Markdown round-trip through the one-page parser', () => {
   const page = readFileSync(new URL('onepage-naming-guide.html', spec), 'utf8');
   const markdown = readFileSync(new URL('onepage-naming-guide.md', spec), 'utf8');
-  const htmlText = /<section id="start">[\s\S]*?<pre data-find>([^<]+)<\/pre>/.exec(page)[1];
+  const htmlText = /id="start"[\s\S]*?<pre>([^<]+)<\/pre>/.exec(page)[1];
   const entities = { quot: '"', '#39': "'", amp: '&', lt: '<', gt: '>' };
   const htmlLines = htmlText.replace(/&(quot|#39|amp|lt|gt);/g, (_, name) => entities[name]).split('\n');
   const fence = tick.repeat(3);
@@ -44,9 +44,10 @@ test('the emitted search script matches non-contiguous words and clears a hidden
   const search = { value: '', closest: () => searchPanel, addEventListener: (_, callback) => { search.input = callback; } };
   const status = { textContent: '' };
   const entries = ['title/ 每屏模块外层 Frame', 'title/', 'Frame'].map(textContent => ({ textContent, hidden: false }));
-  const section = { querySelector: () => entries.find(entry => !entry.hidden), hidden: false };
+  const section = { id: 'prefixes', querySelector: () => entries.find(entry => !entry.hidden), hidden: false };
+  const panel = { id: 'param-data', open: false, hidden: false, querySelector: () => entries.find(entry => !entry.hidden) };
   const link = { hash: '#prefixes', addEventListener: (_, callback) => { link.click = callback; } };
-  const selectors = { '[data-find]': entries, 'main section, [data-group]': [section], 'a[href^="#"]': [link] };
+  const selectors = { '[data-find]': entries, 'main section, [data-group]': [section, panel], 'details[data-advanced]': [panel], 'a[href^="#"]': [link] };
   const document = {
     querySelector: selector => ({ '#search': search, '#results': status })[selector],
     querySelectorAll: selector => selectors[selector],
@@ -61,8 +62,10 @@ test('the emitted search script matches non-contiguous words and clears a hidden
   }
   assert.deepEqual(input('  FRAME\t  title/  '), [entries[0].textContent]);
   assert.equal(status.textContent, '找到 1 项');
+  assert.equal(panel.open, true);
   assert.equal(input('   ').length, entries.length);
   assert.equal(status.textContent, '');
+  assert.equal(panel.open, false);
   assert.deepEqual(input('title/ 不存在'), []);
   assert.match(status.textContent, /没有匹配/);
   assert.equal(section.hidden, true);
@@ -98,6 +101,51 @@ test('16 guide rows cover all 17 parameter names in both formats', () => {
   assert.deepEqual(htmlRows.flat().toSorted(), PARAM_NAMES.toSorted());
 });
 
+test('guide renders sticky toolbar, lookup grid, 3 parameter tables, handoff table, and distinct scene SVGs', () => {
+  assert.match(html, /\.toolbar\{position:sticky/);
+  assert.equal([...html.matchAll(/class="find"/g)].length, 19);
+  assert.equal([...html.matchAll(/<table class="params">/g)].length, 3);
+  assert.equal([...html.matchAll(/<table class="handoff-table">/g)].length, 1);
+  assert.equal([...html.matchAll(/<details class="advanced"[^>]*data-advanced>/g)].length, 3);
+  const coreTable = /<div class="param-group" id="param-core"[\s\S]*?<\/table><\/div>/.exec(html)[0];
+  assert.match(coreTable, /data-params="part"/);
+  assert.match(coreTable, /data-params="for"/);
+  assert.doesNotMatch(coreTable, /data-params="field"/);
+  assert.doesNotMatch(coreTable, /data-params="action"/);
+  const svgs = [...html.matchAll(/<svg [^>]+>[\s\S]*?<\/svg>/g)].map(match => match[0]);
+  assert.equal(svgs.length, 7);
+  assert.equal(new Set(svgs).size, 7);
+});
+
+test('guide semantics align with one-page compiler boundaries for links, motion, pager, and @for', () => {
+  for (const content of [html, md]) {
+    assert.match(content, /url:\s*null/);
+    assert.doesNotMatch(content, /未填 URL 时不阻断/);
+    assert.match(content, /普通分区.*section-title/);
+    assert.match(content, /first-screen/);
+    assert.doesNotMatch(content, /@motion=title-in/);
+    assert.match(content, /dyn\/页码@part=pager/);
+    assert.match(content, /嵌套在目标 switch\//);
+  }
+  const sampleNames = [
+    ['FRAME', 'sec/2-奖励'],
+    ['FRAME', 'title/奖励标题'],
+    ['FRAME', 'img/晶体装饰@part=foreground'],
+    ['FRAME', 'btn/下一屏@sec=next'],
+    ['FRAME', 'list/奖励@data=list:rewards'],
+    ['FRAME', 'item/奖励卡@template'],
+    ['TEXT', '奖励名称@field=name'],
+    ['FRAME', 'dyn/页码@part=pager@for=switch/奖励轮播'],
+    ['FRAME', 'grp/暂无奖励@part=empty@for=switch/奖励轮播'],
+    ['FRAME', 'list/奖励@motion=rewards-entry'],
+    ['FRAME', 'grp/报名@state=status'],
+  ];
+  for (const [type, name] of sampleNames) {
+    const parsed = parseOnePageName(name, { type });
+    assert.deepEqual(parsed.problems, [], name);
+  }
+});
+
 test('checked-in guides match the renderer and rebuilding from a clean copy is idempotent', () => {
   const scratch = new URL('../../_tmp/', root);
   mkdirSync(scratch, { recursive: true });
@@ -130,7 +178,7 @@ test('HTML keeps resources inline and both guides only use valid local links and
   assert.doesNotMatch(html, /\s(?:src|srcset|poster|xlink:href)\s*=|<(?:link|iframe|object|embed)\b|\burl\s*\(|@import|https?:\/\//i);
   const htmlIds = [...html.matchAll(/\sid="([a-z][\w-]*)"/g)].map(match => match[1]);
   const mdIds = [...md.matchAll(/<a id="([a-z][\w-]*)"><\/a>/g)].map(match => match[1]);
-  const htmlLinks = [...html.matchAll(/<a href="([^"]+)"/g)].map(match => match[1]);
+  const htmlLinks = [...html.matchAll(/<a\b[^>]*\shref="([^"]+)"/g)].map(match => match[1]);
   const mdLinks = [...md.matchAll(/\[[^\]]+\]\(([^()]+)\)/g)].map(match => match[1]);
   for (const [ids, links] of [[htmlIds, htmlLinks], [mdIds, mdLinks]]) {
     assert.equal(new Set(ids).size, ids.length);
