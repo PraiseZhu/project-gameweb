@@ -152,6 +152,60 @@ test('approve-mode emitted flags are legal for d-accept / xdsite-approve / f-acc
   }
 });
 
+// Slice 3: every rework / H-freeze flag the adapter emits must also be a flag
+// the real CLI declares (c-patch, d-accept design, f-accept strip-lang,
+// b-delta, e-build --previous-e/--locale-locks, h-freeze, xdsite-triage).
+test('rework + h-freeze emitted flags are legal for every real bin', () => {
+  const ZERO = '0'.repeat(64);
+  const upstream = [
+    '--approval', 'x', '--approval-version', ZERO,
+    '--page-pack', 'x', '--page-version', ZERO,
+    '--check', 'x', '--check-version', ZERO,
+    '--scope-version', ZERO,
+    '--handoff-pack', 'x', '--handoff-version', ZERO,
+    '--assets-pack', 'x', '--assets-version', ZERO, '--assets-sha256', ZERO,
+  ];
+  const cases = [
+    ['c-patch', [
+      '--base-check', 'x', '--base-check-version', ZERO,
+      '--page-pack', 'x', '--page-version', ZERO,
+      '--scope-version', ZERO,
+      '--handoff-pack', 'x',
+      '--run-dir', 'x',
+      '--delta-pack', 'x', '--delta-version', ZERO]],
+    ['c-patch', [
+      '--base-check', 'x', '--base-check-version', ZERO,
+      '--page-pack', 'x', '--page-version', ZERO,
+      '--scope-version', ZERO,
+      '--handoff-pack', 'x',
+      '--run-dir', 'x',
+      '--design', 'x', '--design-sha256', ZERO]],
+    ['d-accept', ['accept',
+      '--check', 'x', '--check-version', ZERO,
+      '--page-pack', 'x', '--page-version', ZERO,
+      '--scope-version', ZERO,
+      '--design', 'x', '--design-sha256', ZERO]],
+    ['f-accept', [...upstream,
+      '--e-record', 'x', '--e-version', ZERO,
+      'strip-lang', '--lang', 'en', '--decision', 'x', '--decision-sha256', ZERO, '--output', 'x']],
+    ['b-delta', [
+      '--run-dir', 'x', '--base-pack', 'x', '--expect-version', ZERO, '--scope-version', ZERO]],
+    ['e-build', [...upstream,
+      '--run-dir', 'x',
+      '--previous-e', 'x', '--previous-e-version', ZERO,
+      '--locale-locks', 'x', '--locale-locks-sha256', ZERO]],
+    ['xdsite-triage', [
+      '--round-dir', 'x', '--manifest-sha256', ZERO, '--comments', 'x', '--decisions', 'x']],
+    ['h-freeze', ['--input', 'x', '--input-sha256', ZERO]],
+  ];
+  for (const [bin, args] of cases) {
+    const out = probe(bin, args);
+    assert.ok(!out.timedOut, `${bin} probe timed out`);
+    assert.ok(!flagProblem(out),
+      `${bin} rejected emitted flags: ${args.join(' ')}\n---\n${out.text.slice(0, 300)}`);
+  }
+});
+
 // --- copied advance helper (same as adapter test) ---------------------------
 import { join as joinPath } from 'node:path';
 import { stageRecord as mkStage, writeJson } from './helpers/one-page-fixture.mjs';
