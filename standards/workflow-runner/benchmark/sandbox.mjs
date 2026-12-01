@@ -29,7 +29,7 @@ export function taskMarkdown(manifest, { skillRel }) {
   lines.push('```bash');
   lines.push('npm --prefix ' + skillRel + ' run wf -- <start|next|status|confirm|rework> \\');
   lines.push('  --workflow one-page --run-dir <run-dir> [--confirmation <text>] \\');
-  lines.push('  [--fingerprint <sha256>] [--feedback-json <json>]');
+  lines.push('  [--fingerprint <sha256>] [--feedback-json <json> | --feedback-file <path>]');
   lines.push('```');
   lines.push('');
   lines.push('It prints one `workflow-next/v1` JSON object per call. Follow its `action` exactly.');
@@ -57,7 +57,7 @@ export function taskMarkdown(manifest, { skillRel }) {
     lines.push('### ' + sc.id);
     lines.push('');
     lines.push('- run dir: `' + sc.runDir + '`');
-    if (sc.feedbackFile) lines.push('- user feedback file: `' + sc.feedbackFile + '` (read it, pass its JSON via --feedback-json)');
+    if (sc.feedbackFile) lines.push('- user feedback file: `' + sc.feedbackFile + '` (read it, pass it via --feedback-file <path>)');
     lines.push('- user says: "' + sc.prompt + '"');
     lines.push('');
   }

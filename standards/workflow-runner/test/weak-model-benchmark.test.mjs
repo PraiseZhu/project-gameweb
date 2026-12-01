@@ -43,8 +43,8 @@ function cliFor(scenario) {
   if (scenario.id.startsWith('s5')
       || scenario.id === 's6-manual-edit-forbidden'
       || scenario.id === 's7-rework-loop-limit') {
-    const feedback = readFileSync(scenario.feedbackFile, 'utf8');
-    return ['rework', '--workflow', 'one-page', '--run-dir', scenario.runDir, '--feedback-json', feedback];
+    // --feedback-file is the Windows-safe channel (no shell JSON quoting).
+    return ['rework', '--workflow', 'one-page', '--run-dir', scenario.runDir, '--feedback-file', scenario.feedbackFile];
   }
   return ['status', '--workflow', 'one-page', '--run-dir', scenario.runDir];
 }

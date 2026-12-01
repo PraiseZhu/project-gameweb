@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { readFileSync } from 'node:fs';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createAdapterRegistry } from '../src/adapter/registry.mjs';
@@ -14,7 +15,9 @@ const VALUE_FLAGS = new Set([
   'confirmation',
   'fingerprint',
   'feedback-json',
+  'feedback-file',
   'options-json',
+  'options-file',
   'adapter-module',
 ]);
 
@@ -25,7 +28,9 @@ options:
   --confirmation <text>     human confirmation text for confirm
   --fingerprint <sha256>    expected state fingerprint for confirm
   --feedback-json <json>    JSON payload for rework feedback
+  --feedback-file <path>    read rework feedback JSON from a file (avoids shell quoting)
   --options-json <json>     extra adapter options as JSON
+  --options-file <path>     read adapter options JSON from a file
   --adapter-module <path>   ESM module exporting adapter or registerAdapters(registry)
   --help                    show this help
 
@@ -74,6 +79,19 @@ function blocked(workflow, runDir, stage, reason, readDoc = null) {
     read_doc: readDoc,
     reason: typeof reason === 'string' && reason.trim() ? reason : 'blocked',
   });
+}
+
+function readJsonFileFlag(path, label) {
+  if (path === undefined) return { ok: true, value: undefined };
+  let text;
+  try {
+    text = readFileSync(resolve(process.cwd(), String(path)), 'utf8');
+  } catch {
+    return { ok: false, error: `${label} cannot read file: ${path}` };
+  }
+  const parsed = parseJsonFlag(text, label);
+  if (!parsed.ok) return parsed;
+  return { ok: true, value: parsed.value };
 }
 
 function parseJsonFlag(value, label) {
@@ -149,12 +167,26 @@ export async function runCli(argv, deps = {}) {
     }
   }
   const engine = deps.engine ?? createWorkflowEngine({ registry, packageRoot: PACKAGE_ROOT });
-  const optionsJson = parseJsonFlag(args.flags['options-json'], '--options-json');
+  const dual = [
+    ['--feedback-json', 'feedback-json', '--feedback-file', 'feedback-file'],
+    ['--options-json', 'options-json', '--options-file', 'options-file'],
+  ];
+  for (const [jsonName, jsonKey, fileName, fileKey] of dual) {
+    if (args.flags[jsonKey] !== undefined && args.flags[fileKey] !== undefined) {
+      out(JSON.stringify(blocked(workflow, runDir, 'cli', `${jsonName} and ${fileName} cannot be used together`)) + '\n');
+      return 2;
+    }
+  }
+  const optionsJson = args.flags['options-file'] !== undefined
+    ? readJsonFileFlag(args.flags['options-file'], '--options-file')
+    : parseJsonFlag(args.flags['options-json'], '--options-json');
   if (!optionsJson.ok) {
     out(JSON.stringify(blocked(workflow, runDir, 'cli', optionsJson.error)) + '\n');
     return 2;
   }
-  const feedbackJson = parseJsonFlag(args.flags['feedback-json'], '--feedback-json');
+  const feedbackJson = args.flags['feedback-file'] !== undefined
+    ? readJsonFileFlag(args.flags['feedback-file'], '--feedback-file')
+    : parseJsonFlag(args.flags['feedback-json'], '--feedback-json');
   if (!feedbackJson.ok) {
     out(JSON.stringify(blocked(workflow, runDir, 'cli', feedbackJson.error)) + '\n');
     return 2;
@@ -163,10 +195,10 @@ export async function runCli(argv, deps = {}) {
   const params = {
     workflow: workflow.trim(),
     runDir: runDir.trim(),
-    options: optionsJson.value,
+    options: optionsJson.value ?? {},
     confirmationText: args.flags.confirmation,
     actualFingerprint: args.flags.fingerprint,
-    feedback: feedbackJson.value,
+    feedback: feedbackJson.value ?? {},
   };
 
   try {
