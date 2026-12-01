@@ -62,7 +62,7 @@ npm run torchlightweb -- --handoff <dir> --demo <dir>
 
 - 运行环境：Node.js ≥20（GitHub Actions 用 22）。仓库根没有总 `package.json`，每个 skill / standard 自己装依赖、自己 `npm test`。
 - PR：[`.github/workflows/pr-gate.yml`](./.github/workflows/pr-gate.yml) 跑仓内健康检查；[`.github/workflows/personal-ci.yml`](./.github/workflows/personal-ci.yml) 做 workflow 语法与敏感信息扫描。
-- 夜间：[`.github/workflows/nightly-health.yml`](./.github/workflows/nightly-health.yml) 每天北京 0 点扫 `skills/*` 与 `standards/*`。
+- 夜间：[`.github/workflows/nightly-health.yml`](./.github/workflows/nightly-health.yml) 每天北京 00:23 扫 `skills/*` 与 `standards/*`（cron `23 16 * * *`，刻意避开整点排队）。
 
 ## 详细约定
 
