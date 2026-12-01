@@ -228,12 +228,12 @@ btn/更多@link="details@event"
 | --- | --- | --- | --- |
 | `@link` | btn / hot | 外链跳转入口。填已登记的链接键，正式 http(s) 地址由配置提供；links 项须自有 url 属性，仅显式写 url: null 时不阻断并进入开发待办，缺 url 字段会报错（LINK_CONFIG）。 | `btn/了解更多@link=details` |
 | `@go` | btn / hot | 开弹窗或触发非外链动作。开弹窗直接抄完整弹窗名（如 modal/详情）；其它非外链动作填已登记的 actions 配置键。 | `btn/详情@go=modal/详情` |
-| `@sec`（扩展） | btn | 滚动跳转到第 N 屏或下一屏。填正整数屏号或 next；@sec=next 跳到下一个可见屏、末屏回首页（不是轮播翻页）。 | `btn/下一屏@sec=next` |
+| `@sec`（扩展） | btn | 滚动跳转到第 N 屏或下一屏。英文 next 必须照写（AI 直接按英文识别）；只用于页面分屏滚动，不用于轮播翻页。<br>`N` **指定第 N 屏**：填正整数屏号（如 @sec=2），跳到对应分屏<br>`next` **下一屏**：跳到下一个可见屏，到最后一屏再点会回到首页 | `btn/下一屏@sec=next` |
 | `@from` | fix | 从第 N 屏起显示固定块。N 为正整数且对应分屏存在；不写表示进页即固定。 | `fix/悬浮导航@from=2` |
 | `@parallax` | kv | 声明主视觉视差系数。取值 0～1；系数不能代替明确的视差规则，规则确认后才接入。 | `kv/主视觉@parallax=0.4` |
-| `@x` / `@y` | scroll | 局部滚动方向（横滑 / 纵滑）。纯标记无值、两者互斥；不写默认横滑，竖滑写 @y。 | `scroll/活动记录@y` |
-| `@lang` | 独立 btn / hot | 仅在指定语言显示该独立入口。精确小写 cn / tw / en / jp / kr，逗号分隔、不重复无空格；不用于图片、语言组内按钮或弹窗内容。 | `btn/地区提示@go=modal/地区提示@lang=cn,tw` |
-| `@part`（新增） | 按职责选对象 | 标明前景、页码或空态身份（画了才标）。前景装饰用 img/kv/grp；轮播页码外层用 dyn（拆两段再加 page-current / page-total）；空态用 grp/img。不改变遮挡顺序，没画就不用标。 | `img/装饰@part=foreground` |
+| `@x` / `@y` | scroll | 局部滚动方向（横滑 / 纵滑）。纯标记无值、两者互斥；不写默认横滑。<br>`@x` **横向滚动**：默认横滑，一般可省略<br>`@y` **纵向滚动**：局部区域上下滑动时标在 scroll/ 上 | `scroll/活动记录@y` |
+| `@lang` | 独立 btn / hot | 仅在指定语言显示该独立入口。精确小写 cn / tw / en / jp / kr，逗号分隔、不重复无空格；不用于图片、语言组内按钮或弹窗内容（中文对照见文末多语言码表）。 | `btn/地区提示@go=modal/地区提示@lang=cn,tw` |
+| `@part`（新增） | 按职责选对象 | 标明前景、页码或空态身份（画了才标）。英文关键字必须照写（AI 直接按英文识别）；不改变图层遮挡顺序，没画就不用标。<br>`foreground` **前景装饰层**：飘在主体或内容前面的点缀元素（标在 img/、kv/、grp/）<br>`pager` **轮播页码（常用）**：实时变化的页码，如 1/5（外层标 dyn/；单层一个 pager 就够）<br>`empty` **空状态**：列表或轮播暂无数据时的占位图/文案（标在 grp/、img/）<br>`page-current` **当前页数字（拆层才用）**：仅当“当前页”和“总页数”做成两个样式不同的文字层时标在当前页 TEXT 上<br>`page-total` **总页数数字（拆层才用）**：拆成两层时标在总页数 TEXT 上；合在同一层用 pager 就不用写 | `img/装饰@part=foreground` |
 | `@for`（新增） | pager / ind / empty / tab 等 | 指明“我归哪个轮播/列表管”。仅嵌套在目标 switch/（或 list/）内部时可省略；作为同屏兄弟摆放须显式写 @for=switch/名称，跨屏写 sec/2::switch/名称。只定目标，不产生点击动作。 | `dyn/页码@part=pager@for=switch/奖励轮播` |
 
 ### 进阶选填 ① · 接后台动态数据（one-page 新增 5 个参数）
@@ -242,7 +242,7 @@ btn/更多@link="details@event"
 
 | 写法 | 适用对象 | 作用与边界 | 完整例子 |
 | --- | --- | --- | --- |
-| `@data`（新增） | list / 数据容器 | 告诉程序这里要接后台列表或对象。list: 后台给几条排几条；slots: 格子数写死只往里填值；object: 只给子字段定路径基准。list/slots 仅用于 list/。 | `list/奖励@data=list:rewards` |
+| `@data`（新增） | list / 数据容器 | 告诉程序这里要接后台列表或对象。冒号前的英文前缀必须照写（AI 直接按英文识别），冒号后接后台字段路径。<br>`list:` **动态列表**：后台返回几条就排几张卡（仅用于 list/，须配 1 张 @template 样板卡）<br>`slots:` **固定槽位**：稿上格子数写死，只往里依次填后台数据（仅用于 list/）<br>`object:` **单条对象容器**：不循环，只给内部 @field 提供统一的路径起点 | `list/奖励@data=list:rewards` |
 | `@template`（新增） | 可变列表里的 item | 指定可变列表唯一的样板卡片。纯标记无值；同一个 @data=list: 下只挑一张样板 item/ 标 @template，且列表须有 Auto Layout 或等价排布。 | `item/奖励卡@template` |
 | `@field`（新增） | TEXT / img / 链接入口 / 合同 dyn | 指明哪段字、哪张图要换成后台字段。相对路径取当前条目字段，$.路径 取根字段；不能拆绑 bg/、kv/ 内文字，普通 TEXT 绑定前先另起用途名。 | `奖励名称@field=name` |
 | `@show`（新增） | 产品对象或 TEXT | 按后台开关控制是否显示。不用在 ref/ 或 bg/kv 内部；只做显示开关，不会主动打开 modal/ 或 dropmenu/。整屏隐藏时对应导航同步隐藏。 | `sec/3-奖励@show=is_rewards_visible` |
