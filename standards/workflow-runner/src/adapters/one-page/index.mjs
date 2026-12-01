@@ -80,8 +80,9 @@ function isDigest(value) {
 // adapter factory
 // ---------------------------------------------------------------------------
 
-export function createOnePageAdapter({ onePageDir, execCli } = {}) {
+export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {}) {
   const runner = createCliRunner({ onePageDir, execCli });
+  runner.options = options;
 
   function cmd(binName, args = []) {
     return renderCommand(binName, args, { onePageDir: runner.onePageDir });
@@ -163,7 +164,7 @@ export function createOnePageAdapter({ onePageDir, execCli } = {}) {
   // ---- detectState -----------------------------------------------------------
 
   async function detectState(runDir) {
-    const state = readOnePageState(runDir);
+    const state = readOnePageState(runDir, runner.options ?? {});
     state.options = state.options ?? {};
     return state;
   }
@@ -326,9 +327,20 @@ export function createOnePageAdapter({ onePageDir, execCli } = {}) {
         return {
           stage: 'H',
           action: 'WAIT_HUMAN',
-          summary: 'G 交付包已通过；H 冻结交付为预留人工/待接态，等待下游签收',
-          reason: 'h-freeze reserved (CLI not yet landed)',
+          summary: 'G 交付包已通过；请设计师/负责人明确确认冻结发布并提供 slug 与 version 后调用 confirm',
+          reason: 'awaiting human freeze confirmation (h-freeze gate)',
         };
+
+      case 'H-passed': {
+        const h = state.entries?.h;
+        return {
+          stage: 'H',
+          action: 'WAIT_HUMAN',
+          done: true,
+          summary: `H freeze delivered: ${h?.slug ?? ''}-${h?.release ?? ''} pack ${h?.pack ?? ''}`,
+          reason: 'terminal h-freeze delivered',
+        };
+      }
 
       default:
         return {
@@ -367,16 +379,313 @@ export function createOnePageAdapter({ onePageDir, execCli } = {}) {
 
   // ---- planRework -------------------------------------------------------------
 
-  async function planRework(state) {
-    // 完整 D/F/xdsite 返工分流留切片 3；本期对未知/冲突反馈稳定返回 WAIT_HUMAN，
-    // 严禁引导手改成品 HTML/CSS。
+  async function planRework(state, feedback = {}) {
+    return routeRework(state, feedback);
+  }
+
+
+  // ---- rework routing ---------------------------------------------------------
+
+  const MANUAL_EDIT_FILE_RE = /(^|\/|\\)page\/(css|js)\/|(^|\/|\\)page\/[^\/\\]+\.html$|styles\.css|mobile\.css|locales\.css|main\.js/;
+
+  // Hard gate: any feedback that tries to hand-edit produced deliverables is
+  // BLOCKED outright (never suggest a direct-edit command).
+  function blocksManualEdit(feedback) {
+    if (!isPlainObject(feedback)) return null;
+    if (feedback.directEdit === true || feedback.manualEdit === true || feedback.mode === 'manual-edit') {
+      return 'feedback requests a direct manual edit of deliverables';
+    }
+    const targets = []
+      .concat(Array.isArray(feedback.files) ? feedback.files : [])
+      .concat(typeof feedback.path === 'string' ? [feedback.path] : [])
+      .concat(typeof feedback.file === 'string' && !feedback.scope ? [feedback.file] : []);
+    for (const row of targets) {
+      const p = String(row?.path ?? row ?? '');
+      if (MANUAL_EDIT_FILE_RE.test(p.replaceAll('\\', '/'))) {
+        return `feedback targets deliverable file ${p}`;
+      }
+    }
+    return null;
+  }
+
+  function conflict(reason, summary) {
     return {
-      stage: state.stage,
+      stage: 'unknown',
       action: 'WAIT_HUMAN',
-      summary: '返工分流未在本切片覆盖，请人工确认返工目标（严禁手改成品 HTML/CSS）',
-      reason: 'rework routing reserved for slice 3',
+      summary: summary ?? '返工反馈存在冲突/新需求/不明确，需人工裁决',
+      read_doc: 'rework-conflict',
+      reason,
       ambiguous: true,
     };
+  }
+
+  function routeTo(stage, summary, bin, args, reworkTarget) {
+    return {
+      stage,
+      action: 'RUN_NEXT',
+      summary,
+      command: cmd(bin, args),
+      rework_target: reworkTarget ?? stage,
+      autoChain: true,
+      step: { bin, args, stage },
+    };
+  }
+
+  // C4 patch input: design instruction (d:accept --design) or b-delta pack.
+  function c4Args(state, { deltaPack, deltaVersion, designPath, designSha256, decisionChoice, decisionFingerprint } = {}) {
+    const e = state.entries;
+    const check = e.c4 ?? e.c3;
+    const pagePack = e.c4?.build?.pagePack ?? e.c4?.pagePack ?? e.c2.dir.dir;
+    const pageVersion = e.c4?.build?.pageVersion ?? e.c2.record.output.version;
+    const args = [
+      '--base-check', check.path,
+      '--base-check-version', check.record.output.version,
+      '--page-pack', pagePack,
+      '--page-version', pageVersion,
+      '--scope-version', state.scope.scopeVersion,
+      '--handoff-pack', e.b3.dir.dir,
+      '--run-dir', state.runDir,
+    ];
+    if (state.options?.consumerContract) args.push('--consumer-contract', state.options.consumerContract);
+    if (deltaPack && deltaVersion) args.push('--delta-pack', deltaPack, '--delta-version', deltaVersion);
+    if (designPath && designSha256) args.push('--design', designPath, '--design-sha256', designSha256);
+    if (decisionChoice) args.push('--decision', decisionChoice);
+    if (decisionFingerprint) args.push('--decision-fingerprint', decisionFingerprint);
+    return args;
+  }
+
+  // E rebuild: re-run e-build binding the PREVIOUS e round (--previous-e) plus
+  // optional locale locks produced by an earlier F edit.
+  function eArgs(state, { localeLocks, localeLocksSha256 } = {}) {
+    const e = state.entries;
+    const args = [...approvalArgs(state), '--run-dir', state.runDir];
+    if (e.e) args.push('--previous-e', e.e.path, '--previous-e-version', e.e.record.output.version);
+    if (localeLocks && localeLocksSha256) {
+      args.push('--locale-locks', localeLocks, '--locale-locks-sha256', localeLocksSha256);
+    }
+    return args;
+  }
+
+  function bDeltaArgs(state) {
+    const e = state.entries;
+    const args = [
+      '--run-dir', state.runDir,
+      '--base-pack', e.b3.dir.dir,
+      '--expect-version', e.b3.record.output.version,
+      '--scope-version', state.scope.scopeVersion,
+    ];
+    if (state.options?.consumerContract) args.push('--consumer-contract', state.options.consumerContract);
+    return args;
+  }
+
+  // d:accept --design flag set (shared base upstream flags, no output dir).
+  function designInstructionArgs(state) {
+    const e = state.entries;
+    const check = e.c4 ?? e.c3;
+    const pagePack = e.c4?.build?.pagePack ?? e.c4?.pagePack ?? e.c2.dir.dir;
+    const pageVersion = e.c4?.build?.pageVersion ?? e.c2.record.output.version;
+    return [
+      '--check', check.path,
+      '--check-version', check.record.output.version,
+      '--page-pack', pagePack,
+      '--page-version', pageVersion,
+      '--scope-version', state.scope.scopeVersion,
+    ];
+  }
+
+  // Resolve xdsite comment triage: either consume a caller-supplied
+  // onepage-xdsite-triage/v1 object (feedback.triage), or run the real
+  // xdsite-triage bin black-box over provided comments/batches paths.
+  function resolveTriage(state, feedback) {
+    if (isPlainObject(feedback.triage) && feedback.triage.schema === 'onepage-xdsite-triage/v1') {
+      return { comments: feedback.triage.comments ?? [] };
+    }
+    const batches = Array.isArray(feedback.comments) ? feedback.comments
+      : Array.isArray(feedback.batches) ? feedback.batches : null;
+    if (batches) {
+      const build = state.entries?.xdsite?.build;
+      if (!build) return { error: conflict('xdsite 缺 build 轮次，无法归类评论') };
+      const args = [
+        '--round-dir', build.dir,
+        '--manifest-sha256', build.manifestSha256,
+        ...batches.flatMap((p) => ['--comments', p]),
+      ];
+      if (feedback.decisions) args.push('--decisions', feedback.decisions);
+      const result = runner.run('xdsite-triage', args);
+      if (!result.ok) {
+        return { error: conflict('xdsite-triage CLI 执行失败', `xdsite-triage 失败: ${firstLine(result.stderr) || firstLine(result.stdout)}`) };
+      }
+      const parsed = parseJsonResult(result.stdout);
+      if (parsed?.schema !== 'onepage-xdsite-triage/v1') {
+        return { error: conflict('xdsite-triage 输出非 onepage-xdsite-triage/v1') };
+      }
+      return { comments: parsed.comments ?? [] };
+    }
+    return { comments: [] };
+  }
+
+  function routeRework(state, feedback) {
+    const st = state.stage;
+
+    // Hard gate first: hand-editing deliverables is never a rework route.
+    const blocked = blocksManualEdit(feedback);
+    if (blocked) {
+      return {
+        stage: st,
+        action: 'BLOCKED',
+        summary: '严禁手改成品；返工只能走 b-delta/c-patch/e-build 受控链',
+        read_doc: 'manual-edit-forbidden',
+        reason: blocked,
+      };
+    }
+
+    switch (st) {
+      // ---- D acceptance gate (C4-passed / D-passed) -------------------------
+      case 'C4-passed':
+      case 'D-passed': {
+        const kind = feedback.kind ?? feedback.type;
+        const conflicted = feedback.conflict === true || feedback.newRequirement === true
+          || feedback.ambiguous === true || kind === 'conflict' || kind === 'newRequirement';
+        if (conflicted) return conflict('D 返工反馈存在冲突或新需求，需人工裁决');
+
+        // Figma source changed -> a delta pack must exist, else wait for b-delta.
+        const deltaPack = feedback.deltaPack ?? feedback.delta?.pack;
+        const deltaVersion = feedback.deltaVersion ?? feedback.delta?.version;
+        if (kind === 'figma-delta' || deltaPack || feedback.figmaDelta === true) {
+          if (deltaPack && isDigest(deltaVersion)) {
+            return routeTo('C4', 'Figma 源稿变更 -> c-patch 局部点改 (C4)', 'c-patch',
+              c4Args(state, { deltaPack, deltaVersion, decisionChoice: feedback.decision, decisionFingerprint: feedback.decisionFingerprint }), 'C4');
+          }
+          // No delta pack yet: surface the real b-delta command (fail-closed wait).
+          return {
+            stage: 'B4',
+            action: 'WAIT_HUMAN',
+            summary: 'Figma 源稿变更但尚无 delta 包；请先执行 b-delta 增量抓取后再返工',
+            command: cmd('b-delta', bDeltaArgs(state)),
+            rework_target: 'B4',
+            reason: 'delta pack missing for figma-delta rework',
+            ambiguous: true,
+          };
+        }
+
+        // Designer local tweak -> d:accept --design binds a fingerprint-scoped
+        // instruction first; its path+sha then feed c-patch --design.
+        const designPath = feedback.design ?? feedback.designPath;
+        const designSha256 = feedback.designSha256 ?? feedback.designSha;
+        if (kind === 'design' || designPath) {
+          if (designPath && isDigest(designSha256)) {
+            return routeTo('C4', '设计师局部微调 -> c-patch --design (C4)', 'c-patch',
+              c4Args(state, { designPath, designSha256 }), 'C4');
+          }
+          return {
+            stage: 'D',
+            action: 'WAIT_HUMAN',
+            summary: '设计师局部微调需先用 d:accept --design 绑定当前验收指纹，再交 c-patch',
+            command: cmd('d-accept', ['accept', ...designInstructionArgs(state), '--design', designPath ?? '<design.json>', '--design-sha256', designSha256 ?? '<sha256>']),
+            rework_target: 'D',
+            reason: 'design instruction not yet bound (missing design/designSha256)',
+            ambiguous: true,
+          };
+        }
+        return conflict('D 返工反馈不明确（缺锚点/kind），无法安全分流');
+      }
+
+      // ---- F multi-language gate (E-passed / E-skipped / F-passed) ---------
+      case 'E-passed':
+      case 'E-skipped':
+      case 'F-passed': {
+        const scope = feedback.scope ?? feedback.kind;
+        const conflicted = feedback.conflict === true || feedback.newRequirement === true || feedback.ambiguous === true;
+        if (conflicted) return conflict('F 返工反馈存在冲突或新需求，需人工裁决');
+        const removed = state.entries?.f?.binding?.removed === true;
+
+        if (scope === 'shared') {
+          const file = feedback.file;
+          const note = feedback.note;
+          if (!['styles.css', 'mobile.css', 'locales.css', 'main.js'].includes(file) || typeof note !== 'string' || !note.trim()) {
+            return conflict('F shared 回改缺少合法 file 或非空 note');
+          }
+          // shared CSS/JS -> back to C4, then E must be re-run after.
+          return routeTo('C4', `F 共用回改(${file}) -> 回 C4 点改，随后需重跑 E`, 'c-patch',
+            c4Args(state, { designPath: feedback.design, designSha256: feedback.designSha256 }), 'C4');
+        }
+        if (scope === 'locale') {
+          if (removed || !Array.isArray(feedback.rows) || !feedback.rows.length) {
+            return conflict('F locale 回改：未剥离语言包且 rows 为空/非法');
+          }
+          // Precise E rebuild with locale locks; never back to C4.
+          return routeTo('E', 'F 语言包局部手调 -> 精准重跑 E（带 locale locks）', 'e-build',
+            eArgs(state, { localeLocks: feedback.localeLocks, localeLocksSha256: feedback.localeLocksSha256 }), 'E');
+        }
+        if (scope === 'strip-lang') {
+          const lang = feedback.lang;
+          const decision = feedback.decision;
+          const decisionSha256 = feedback.decisionSha256;
+          if (lang && decision && isDigest(decisionSha256)) {
+            const args = [...siteArgs(state), 'strip-lang', '--lang', lang, '--decision', decision, '--decision-sha256', decisionSha256, '--output', approvalOutputDir(state, 'f-strip')];
+            return routeTo('F', `剥离语言包 ${lang} -> f:accept strip-lang`, 'f-accept', args, 'F');
+          }
+          return conflict('F strip-lang 缺完整 lang 或绑定 decision/decisionSha256');
+        }
+        return conflict(`F 返工未知 scope: ${String(scope)}`);
+      }
+
+      // ---- xdsite stakeholder gate ------------------------------------------
+      case 'xdsite-built':
+      case 'xdsite-approved': {
+        const triage = resolveTriage(state, feedback);
+        if (triage.error) return triage.error;
+        const comments = triage.comments;
+        if (!Array.isArray(comments) || !comments.length) {
+          return conflict('xdsite 评论归类为空，需人工裁决', 'xdsite 评论为空，无法自动分流');
+        }
+        const manual = comments.filter((c) => c.route === 'manual' || (c.conflicts?.length ?? 0) > 0
+          || c.decision?.conflict || c.decision?.newRequirement || !['C4-then-E', 'E', 'manual'].includes(c.route));
+        if (manual.length) {
+          const ids = manual.map((c) => c.commentId).join(', ');
+          return conflict(`xdsite 评论需人工裁决: ${ids}`, `xdsite 评论含冲突/人工裁决项 (${ids})`);
+        }
+        const routes = new Set(comments.map((c) => c.route));
+        if (routes.has('C4-then-E')) {
+          const summary = state.isMultilang
+            ? 'xdsite 评论命中共用规则 -> 回 C4 点改，随后重跑 E'
+            : 'xdsite 评论命中共用规则 -> 回 C4 点改（单语回 D->xdsite）';
+          return routeTo('C4', summary, 'c-patch', c4Args(state, {}), 'C4');
+        }
+        if (routes.size === 1 && routes.has('E')) {
+          return routeTo('E', 'xdsite 评论均为语言包调整 -> 精准重跑 E', 'e-build', eArgs(state, {}), 'E');
+        }
+        return conflict('xdsite 评论路由组合不明确');
+      }
+
+      // ---- G defect stop ----------------------------------------------------
+      case 'G-stopped': {
+        const outcome = state.gOutcome ?? {};
+        const problems = Array.isArray(outcome.problems) ? outcome.problems : [];
+        const routes = new Set(problems.map((p) => p?.returnTo).filter(Boolean));
+        const conflicted = feedback.conflict === true || feedback.newRequirement === true || feedback.ambiguous === true;
+        if (conflicted) return conflict('G-stopped 返工反馈冲突/新需求');
+        if (routes.size === 1 && routes.has('C4')) {
+          return routeTo('C4', 'G 缺陷(audit/verify)归属 C4 -> 回 C4 点改', 'c-patch', c4Args(state, {}), 'C4');
+        }
+        if (routes.size === 1 && routes.has('E')) {
+          return routeTo('E', 'G 缺陷归属 E -> 精准重跑 E', 'e-build', eArgs(state, {}), 'E');
+        }
+        // fail-closed: mixed/unknown defect routes wait for human with the
+        // g-outcome diagnostic summary attached.
+        return {
+          stage: 'G',
+          action: 'WAIT_HUMAN',
+          summary: 'G stopped, awaiting human: ' + (outcome.reason ?? problems.map((p) => p?.reason).filter(Boolean).join('; ') ?? 'unknown defect'),
+          read_doc: 'rework-conflict',
+          reason: 'g-stopped defect route ambiguous',
+          ambiguous: true,
+        };
+      }
+
+      default:
+        return conflict(`阶段 ${st} 不支持自动返工分流`);
+    }
   }
 
   // ---- executeStep --------------------------------------------------------------
@@ -455,6 +764,9 @@ export function createOnePageAdapter({ onePageDir, execCli } = {}) {
     }
     if (st === 'G-needs-input' || st === 'G-stopped') {
       return confirmG(state, options);
+    }
+    if (st === 'G-passed') {
+      return confirmH(state, quote, options);
     }
     throw new Error(`confirm not supported at stage ${st}`);
   }
@@ -669,6 +981,111 @@ export function createOnePageAdapter({ onePageDir, execCli } = {}) {
     return { ok: true, result };
   }
 
+  // ---- H freeze ---------------------------------------------------------------
+
+  const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+  const H_VER_RE = /^v([1-9]\d{0,5})\.(0|[1-9]\d{0,5})$/;
+
+  function hDeliverablesRoot(state, options) {
+    if (options?.hOutputDir) return ensureDir(resolve(options.hOutputDir));
+    return ensureDir(`${state.runDir}.h`);
+  }
+
+  // Build the full h:freeze input JSON. It must carry every upstream field
+  // h-freeze.mjs needs for inspectSiteSource + checkGPackage, bound to the
+  // CURRENT G round's record + manifest, plus the freeze confirmation
+  // credential and an isolated deliverables/ output dir.
+  function buildHFreezeInput(state, confirmation, outputDir, options) {
+    const e = state.entries;
+    const g = e.g;
+    const input = {
+      slug: options.slug,
+      version: options.version,
+      gRecord: g.path,
+      gVersion: g.record.output.version,
+      approval: e.d.path,
+      approvalVersion: e.d.record.output.version,
+      pagePack: e.c4?.build?.pagePack ?? e.c4?.pagePack ?? e.c2.dir.dir,
+      pageVersion: e.c4?.build?.pageVersion ?? e.c2.record.output.version,
+      check: (e.c4 ?? e.c3).path,
+      checkVersion: (e.c4 ?? e.c3).record.output.version,
+      scopeVersion: state.scope.scopeVersion,
+      handoffPack: e.b3.dir.dir,
+      handoffVersion: e.b3.record.output.version,
+      assetsPack: e.c1.dir.dir,
+      assetsVersion: e.c1.record.output.version,
+      assetsSha256: e.c1.record.output.digest,
+      confirmation: confirmation.path,
+      confirmationSha256: confirmation.sha256,
+      output: outputDir,
+    };
+    if (state.options?.consumerContract) input.consumerContract = state.options.consumerContract;
+    if (state.isMultilang) {
+      input.eRecord = e.e.path;
+      input.eVersion = e.e.record.output.version;
+      if (e.f) { input.fRecord = e.f.path; input.fVersion = e.f.record.output.version; }
+      if (state.options?.stripRecord && state.options?.stripVersion) {
+        input.stripRecord = state.options.stripRecord;
+        input.stripVersion = state.options.stripVersion;
+      }
+    }
+    if (e.xdsite?.approval) {
+      input.xdsiteRecord = e.xdsite.approval.path;
+      input.xdsiteVersion = e.xdsite.approval.record.output.version;
+    } else if (state.g?.gate?.kind === 'approved-skip' || state.skipXdsite) {
+      input.skipXdsite = true;
+    }
+    return input;
+  }
+
+  // confirm at G-passed: mint the onepage-h-freeze-confirmation/v1 credential
+  // bound to THIS G, write the h:freeze input JSON (its basename dir must be
+  // `deliverables`), then black-box invoke h-freeze --input/--input-sha256.
+  function confirmH(state, quote, options) {
+    const slug = options?.slug;
+    const version = options?.version ?? 'v1.0';
+    if (typeof slug !== 'string' || !SLUG_RE.test(slug) || slug.length > 64) {
+      const err = new Error('H freeze requires a valid slug (lowercase kebab, <=64)');
+      err.code = 'MISSING_INPUT';
+      throw err;
+    }
+    if (!H_VER_RE.test(version)) {
+      const err = new Error(`H freeze requires version like v1.0 (got ${version})`);
+      err.code = 'MISSING_INPUT';
+      throw err;
+    }
+    const g = state.entries?.g;
+    if (!g?.record?.output) {
+      const err = new Error('H freeze requires a passed G round');
+      err.code = 'MISSING_INPUT';
+      throw err;
+    }
+    const gVersion = g.report?.version ?? g.record.output.version;
+    const gDigest = g.record.output.digest;
+    const confirmation = materializeCredential(state.runDir, 'h-freeze-confirmation', {
+      schema: 'onepage-h-freeze-confirmation/v1',
+      slug,
+      version,
+      gVersion,
+      gDigest,
+      actor: options.actor ?? 'user',
+      basis: quote || 'freeze release confirmed',
+    });
+    // h-freeze requires options.output's basename dir to literally be
+    // `deliverables`; keep it in the isolated sibling <runDir>.h deliverables
+    // root so the runDir stays read-only.
+    const outputParent = join(hDeliverablesRoot(state, options), 'deliverables');
+    ensureDir(outputParent);
+    const input = buildHFreezeInput(state, confirmation, outputParent, { ...options, slug, version });
+    const inputMat = materializeCredential(state.runDir, 'h-freeze-input', input);
+    const result = runner.run('h-freeze', ['--input', inputMat.path, '--input-sha256', inputMat.sha256]);
+    const parsed = parseJsonResult(result.stdout);
+    if (!result.ok || parsed?.status !== 'pass') {
+      throw cliError('h:freeze', result, parsed);
+    }
+    return { ok: true, result, parsed };
+  }
+
   // ---- mapErrorToCard ------------------------------------------------------------
 
   function mapErrorToCard(err) {
@@ -678,6 +1095,12 @@ export function createOnePageAdapter({ onePageDir, execCli } = {}) {
     }
     if (err?.code === 'CLI_STEP_FAILED') {
       return { card: 'cli-step-failed', reason: err.message };
+    }
+    if (err?.code === 'MANUAL_EDIT_FORBIDDEN') {
+      return { card: 'manual-edit-forbidden', reason: err.message };
+    }
+    if (err?.code === 'REWORK_CONFLICT') {
+      return { card: 'rework-conflict', reason: err.message };
     }
     const message = String(err?.message ?? err);
     if (/missing|required|not found|不存在|缺|必须/i.test(message)) {

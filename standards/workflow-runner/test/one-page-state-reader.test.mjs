@@ -58,11 +58,11 @@ test('xdsite build round exposes source fingerprint', () => {
   assert.equal(state.entries.xdsite.build.sourceFingerprint, xdsiteSourceFp);
 });
 
-test('G-passed reaches terminal', () => {
+test('G-passed reaches the H-freeze human gate (awaiting_human)', () => {
   const { runDir } = buildRunDir({ stopAt: 'G', multilang: false });
   const state = readOnePageState(runDir);
   assert.equal(state.stage, 'G-passed');
-  assert.equal(state.status, 'complete');
+  assert.equal(state.status, 'awaiting_human');
 });
 
 test('missing runDir throws MISSING_INPUT', () => {

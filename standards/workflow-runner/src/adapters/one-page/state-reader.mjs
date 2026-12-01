@@ -13,6 +13,12 @@ const ROUND_DIR_RE = /^([a-z0-9-]+)\.r([1-9][0-9]*)$/;
 const STAGE_FILE_RE = /^stage-([A-Z]|xdsite)-([0-9a-f]{64})\.json$/;
 const SCOPE_FILE_RE = /^scope\.v([1-9][0-9]*)\.json$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
+const H_VERSION_RE = /^v([1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$/;
+
+function versionOrder(version) {
+  const match = H_VERSION_RE.exec(String(version ?? ''));
+  return match ? Number(match[1]) * 1_000_000 + Number(match[2]) : 0;
+}
 
 function corrupt(message) {
   return new StateReadError(message, 'STAGE_RECORD_CORRUPT');
@@ -179,6 +185,59 @@ function latestRoundDir(rootReal, prefix) {
     if (!best || round > best.round) best = { round, dir: path, name };
   }
   return best;
+}
+
+// Deliverable freeze packs are siblings of the runDir under <runDir>.h/
+// (or an explicit options.hOutputDir). Each release lives at
+// deliverables/<slug>-<version>/handoff-evidence/stage-record.json.
+const H_DIR_RE = /^([a-z0-9]+(?:-[a-z0-9]+)*)-(v[1-9][0-9]{0,5}\.(?:0|[1-9][0-9]{0,5}))$/;
+
+function scanHFreezeDir(hRootReal) {
+  if (!hRootReal) return [];
+  const out = [];
+  let names;
+  try {
+    names = readdirSync(hRootReal);
+  } catch {
+    return out;
+  }
+  for (const name of names) {
+    const match = H_DIR_RE.exec(name);
+    if (!match) continue;
+    const path = join(hRootReal, name);
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink()) throw corrupt(`H 鍐荤粨鐩綍涓嶈兘鏄鍙烽摼鎺? ${name}`);
+    if (!stat.isDirectory()) continue;
+    out.push({ slug: match[1], version: match[2], dir: path, name });
+  }
+  return out;
+}
+
+// Read + verify a frozen H deliverable's stage-record.json against the
+// on-disk freeze.json proof. Returns { path, record, report, slug, version }
+// or throws StateReadError on any corruption (fail-closed).
+function readHFreezeRecord(hRootReal, hDir) {
+  const evidenceDir = join(hDir.dir, 'handoff-evidence');
+  const recordPath = join(evidenceDir, 'stage-record.json');
+  if (!existsSync(recordPath)) return null;
+  const record = readJsonInside(hRootReal, recordPath, `H stage-record ${hDir.name}`);
+  verifyStageRecordShape(record, `H stage-record ${hDir.name}`);
+  if (record.stage !== 'H') throw corrupt(`H 闃舵璁板綍 stage 涓嶆槸 H: ${hDir.name}`);
+  if (record.output?.kind !== 'h-freeze') throw corrupt(`H 闃舵璁板綍 output.kind 涓嶆槸 h-freeze: ${hDir.name}`);
+  const reportPath = join(evidenceDir, 'freeze.json');
+  if (!existsSync(reportPath)) throw corrupt(`H 缂?freeze.json: ${hDir.name}`);
+  const report = readJsonInside(hRootReal, reportPath, `H freeze.json ${hDir.name}`);
+  if (!isPlainObject(report)) throw corrupt(`H freeze.json 涓嶆槸瀵硅薄: ${hDir.name}`);
+  // Self-consistency: version field must equal sha256(body) AND equal the
+  // stage-record's bound output.version, proving freeze.json was not swapped.
+  const { version: proof, ...body } = report;
+  if (!isDigest(proof) || sha256Hex(body) !== proof) {
+    throw corrupt(`H freeze.json 鐗堟湰鎸囩汗涓嶈嚜娲? ${hDir.name}`);
+  }
+  if (record.output.version !== proof) {
+    throw corrupt(`H stage-record.output.version != freeze.json version: ${hDir.name}`);
+  }
+  return { path: recordPath, record, report, reportPath, slug: hDir.slug, version: hDir.version };
 }
 
 function latestC3CheckDir(runDirReal) {
@@ -392,6 +451,21 @@ function gReportNeedsInput(gRoot, gDir) {
   }
 }
 
+// Read the full g-report.json manifest (the G pack's binding source). Needed
+// for the H-freeze fingerprint (binds gVersion) and the h:freeze input's
+// upstream fields. Returns null when absent/unreadable.
+function readGReport(gRoot, gDir) {
+  if (!gRoot || !gDir) return null;
+  const reportPath = join(gDir, 'g-report.json');
+  if (!existsSync(reportPath)) return null;
+  try {
+    const report = readJsonInside(gRoot, reportPath, 'g-report.json');
+    return isPlainObject(report) ? report : null;
+  } catch {
+    return null;
+  }
+}
+
 // The real g-package CLI writes no round dir on needs-input/stopped; the
 // adapter persists that terminal outcome to .wf-confirm/g-outcome.json inside
 // the runDir so the next detectState can surface a stable human gate.
@@ -418,7 +492,7 @@ function readGOutcomeMarker(runDirReal) {
   }
 }
 
-export function readOnePageState(runDir) {
+export function readOnePageState(runDir, options = {}) {
   if (typeof runDir !== 'string' || !runDir.trim()) {
     throw new StateReadError('runDir 必填', 'MISSING_INPUT');
   }
@@ -465,6 +539,16 @@ export function readOnePageState(runDir) {
   const xdsiteDir = xdsiteRoot ? latestRoundDir(xdsiteRoot, 'xdsite-deploy') : null;
   const gRoot = safeSiblingDir(runDirReal + '.g');
   const gDir = gRoot ? latestRoundDir(gRoot, 'g-package') : null;
+  // H freeze packs: isolated deliverables under <runDir>.h/ (or options.hOutputDir).
+  // Each release is a self-contained <slug>-<version>/ dir; a symlinked
+  // deliverables root or pack dir fails closed, never silently skipped.
+  const hRootOption = options?.hOutputDir;
+  const hRootReal = hRootOption
+    ? safeSiblingDir(resolve(hRootOption))
+    : safeSiblingDir(runDirReal + '.h');
+  // Freeze packs live under <hRoot>/deliverables/<slug>-<version>/.
+  const hDeliverables = hRootReal ? safeSiblingDir(join(hRootReal, 'deliverables')) : null;
+  const hDirs = scanHFreezeDir(hDeliverables);
 
   const bStages = stageFiles.filter((item) => item.stageLetter === 'B');
   const b1Record = b1Dir
@@ -495,6 +579,7 @@ export function readOnePageState(runDir) {
   const e = eDir ? readStageRecordInDir(eRoot, eDir.dir, 'e stage-record.json') : null;
   const g = gDir ? readStageRecordInDir(gRoot, gDir.dir, 'g-package stage-record.json') : null;
   const gOutcome = readGOutcomeMarker(runDirReal);
+  const gReport = gDir ? readGReport(gRoot, gDir.dir) : null;
 
   const runId = identity?.runId ?? basename(runDirReal);
   const approvals = findApprovalDirs(runDirReal);
@@ -547,9 +632,49 @@ export function readOnePageState(runDir) {
         ? { dir: xdsiteApproval, ...xdsiteAppr, fingerprint: approvalFingerprint(xdsiteApproval) }
         : null,
     },
-    g: g && gDir ? { dir: gDir, ...g, needsInput: gReportNeedsInput(gRoot, gDir) } : null,
+    g: g && gDir ? { dir: gDir, ...g, needsInput: gReportNeedsInput(gRoot, gDir), report: gReport } : null,
     h: null,
   };
+
+  // ---- H freeze pack selection -------------------------------------------
+  // Scan every <slug>-<version> deliverable dir; keep the latest VALID pack
+  // (highest versionOrder). A pack is only "current" when its stage-record
+  // inputs[0] still equals the live G record.output 鈥?an H frozen against an
+  // older G is stale and must be ignored (fail-closed stays at G-passed).
+  const gOutput = entries.g?.record?.output ?? null;
+  let hCurrent = null;
+  let hStaleSeen = false;
+  for (const hDir of hDirs) {
+    let pack;
+    try {
+      pack = readHFreezeRecord(hDeliverables, hDir);
+    } catch (err) {
+      if (err instanceof StateReadError) throw err;
+      continue;
+    }
+    if (!pack) continue;
+    const inputs = Array.isArray(pack.record.inputs) ? pack.record.inputs : [];
+    const bound = inputs[0] ?? null;
+    const fresh = gOutput
+      && bound
+      && bound.kind === gOutput.kind
+      && bound.version === gOutput.version
+      && bound.path === gOutput.path
+      && bound.digest === gOutput.digest;
+    const order = versionOrder(pack.version);
+    if (fresh) {
+      if (!hCurrent || order > hCurrent.order) {
+        hCurrent = { order, ...pack, dir: hDir.dir, name: hDir.name, slug: hDir.slug, release: hDir.version };
+      }
+    } else {
+      hStaleSeen = true;
+    }
+  }
+  entries.h = hCurrent
+    ? { dir: hCurrent.dir, path: hCurrent.path, record: hCurrent.record,
+        report: hCurrent.report, slug: hCurrent.slug, release: hCurrent.release,
+        pack: hCurrent.dir, dist: join(hCurrent.dir, hCurrent.name), zip: join(hCurrent.dir, hCurrent.name + '.zip') }
+    : null;
 
   const partial = { entries, scope: latestScope, isMultilang, languages, baseLanguage };
 
@@ -580,11 +705,26 @@ export function readOnePageState(runDir) {
     scope: latestScope ? scopeSummary(latestScope) : null,
   });
 
+  // Rework counter drives the engine's maxReworkLoops fuse. Count every
+  // executed patch/rebuild round beyond the first pass: each c4.rN is one
+  // C4 rework, each e.rN beyond e.r1 is one E rework.
+  let reworkCount = 0;
+  try {
+    const c4Rounds = readdirSync(runDirReal).filter((name) => /^c4\.r[1-9][0-9]*$/.test(name)).length;
+    reworkCount += c4Rounds;
+  } catch { /* unreadable runDir already threw above */ }
+  try {
+    if (eRoot) {
+      const eRounds = readdirSync(eRoot).filter((name) => /^e\.r[1-9][0-9]*$/.test(name)).length;
+      reworkCount += Math.max(0, eRounds - 1);
+    }
+  } catch { /* sibling e root unreadable -> count 0 extra */ }
+
   return {
     stage,
     status: statusFor(stage),
     fingerprint,
-    rework_count: 0,
+    rework_count: reworkCount,
     runDir: runDirReal,
     runId,
     identity,
@@ -617,6 +757,7 @@ function scopeSummary(latestScope) {
 }
 
 function currentStage(entries, ctx = {}) {
+  if (entries.h?.record?.result === 'pass') return 'H-passed';
   if (entries.g?.record?.result === 'pass') return 'G-passed';
   if (entries.g?.record?.result === 'needs-input') return 'G-needs-input';
   if (entries.g?.record?.result === 'stopped') return 'G-stopped';
@@ -650,7 +791,8 @@ function statusFor(stage) {
   // 'complete' is reserved for the terminal G-passed end state only.
   // Gates awaiting human confirmation use 'awaiting_human' so the engine's
   // approval-guard accepts `confirm`; every other stage is machine-drivable.
-  if (stage === 'G-passed') return 'complete';
+  if (stage === 'H-passed') return 'completed';
+  if (stage === 'G-passed') return 'awaiting_human';
   if (['D-passed', 'F-passed', 'xdsite-approved'].includes(stage)) return 'gate_passed';
   if (['A-scope-pending', 'B2-needs-input', 'C4-passed', 'E-passed', 'E-skipped',
        'xdsite-built', 'G-needs-input', 'G-stopped'].includes(stage)) {
@@ -688,6 +830,17 @@ function computeFingerprint(entries, ctx = {}) {
   if (ctx.stage === 'A-scope-pending') {
     const fp = entries.scope?.record?.scopeVersion;
     return isDigest(fp) ? fp : null;
+  }
+  // G-passed is the H-freeze human gate: bind THIS G round's identity
+  // (gManifest.version + gRecord.output.digest) so the freeze confirmation
+  // cannot be replayed against a different G.
+  if (ctx.stage === 'G-passed') {
+    const gVersion = entries.g?.report?.version ?? entries.g?.record?.output?.version;
+    const gDigest = entries.g?.record?.output?.digest;
+    if (isDigest(gVersion) && isDigest(gDigest)) {
+      return sha256Hex({ gVersion, gDigest });
+    }
+    return null;
   }
   const gate = entries.d?.fingerprint
     ?? entries.f?.fingerprint
