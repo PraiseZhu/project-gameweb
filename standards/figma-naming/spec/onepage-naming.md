@@ -4,6 +4,8 @@
 
 本规范用于显式新 one-page 入口；旧 naming-spec.md / spec.mjs、旧游戏入口及 mix 保持兼容。确认稿保留原字节作授权凭据，不作为现役说明。
 
+设计师做稿可先查[可搜索命名速查（离线 HTML）](onepage-naming-guide.html)或[同源 Markdown](onepage-naming-guide.md)；判定以本规范为准。
+
 ## 前缀总表
 
 | 前缀 | 已定身份／边界 |

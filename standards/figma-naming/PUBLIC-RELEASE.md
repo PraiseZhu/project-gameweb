@@ -13,6 +13,7 @@
 可发布的是**方法本身**，不是跑过的那一稿：
 
 - `spec/` —— 命名规范正文与下游消费假定，这是公共价值所在，拿掉工具照样能用来指导命名
+- `scripts/build-onepage-naming-guide.mjs` 与 `spec/onepage-naming-guide.{html,md}` —— 独立 one-page 设计师速查；生成器与产物使用通用示例，无真稿或外链资源。旧版生成器仍不公开。
 - `tool/src/` / `tool/plugin/` / `tool/bin/` —— 解析、判定、报告、`inventory/v2` 抽取、Figma 插件与命令行入口
 - `tool/test/` / `tool/test-private/` / `tool/scripts/` —— 测试与工具脚本。`test-private/` 只是**跑起来需要**本地真稿快照，它的源码本身不含真稿信息，所以公开、但在没有证据时显式非零退出
 - `tool/docs/` —— 规则清单、实施计划与判据挖掘记录
