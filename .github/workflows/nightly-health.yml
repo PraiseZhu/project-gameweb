@@ -1,11 +1,13 @@
-# 夜间健康检查：每天北京 0 点扫仓内 skills/* 与 standards/*，可手动触发。
+# 夜间健康检查：每天北京 00:23 扫仓内 skills/* 与 standards/*，可手动触发。
 # 每个进仓目录必须有 npm test；有 release:audit / fonts:check 就一并跑。
 # 不打开宣发页，不是 e2e，不调模型。
 name: nightly-health
 
 on:
   schedule:
-    - cron: '0 16 * * *'   # UTC 16:00 = 北京时间 0:00
+    # 错开整点：GitHub 对整点定时的排队最挤，实测会晚发 2–11 小时，
+    # 甚至直接丢弃。16:23 UTC = 北京 00:23，目标不变但落到低峰。
+    - cron: '23 16 * * *'
   workflow_dispatch:
 
 permissions:

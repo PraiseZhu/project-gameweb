@@ -85,7 +85,7 @@ Project Gameweb/
 
 - PR：`.github/workflows/pr-gate.yml` 在 `pull_request` 上跑同一把 `.github/scripts/nightly-health.mjs`（会先调内容保护）。挂了看 Job Summary（错误 / 问题 / 导致）。红叉不锁 Merge。翻译层单测入口：`node --test .github/scripts/pr-gate-summary.test.mjs`。闸没跑（例如 fork 未授权 Actions）不等于通过。
 - 云端语法与密钥扫描：`.github/workflows/personal-ci.yml` 在 push / PR 上跑 actionlint、敏感文件名检查、gitleaks。
-- 夜间：`.github/workflows/nightly-health.yml` 每天北京 0 点跑 `.github/scripts/nightly-health.mjs`，也可手点；触发器仍只有 schedule 与手动，不加 `pull_request`。挂了看 Actions 红点和 GitHub 失败邮件。
+- 夜间：`.github/workflows/nightly-health.yml` 每天北京 00:23（cron `23 16 * * *`，避开整点排队）跑 `.github/scripts/nightly-health.mjs`，也可手点；触发器仍只有 schedule 与手动，不加 `pull_request`。GitHub 的 schedule 本身会晚发，历史晚 2–11 小时，偶尔整次丢弃；判定看「今天有没有 run」，不能只看「00:23 有没有触发」，缺 run 时到 Actions 手点补跑即可。挂了看 Actions 红点和 GitHub 失败邮件。
 - 伊瑟 / 火炬公开测试由各自 skill 的 `scripts/test-public.mjs` 自动收 `scripts/__tests__/*.test.mjs`。`_*.test.mjs` 和依赖当前页的文件走 `test:demo`，不进夜间。实现已和断言脱节的文件暂列在该脚本的 `BROKEN_PUBLIC`，修完删掉即自动进夜间。
 - 这是仓内健康检查，不是页面 e2e。完整 e2e 要这个项目**当前那一页**（demo：能打开的 HTML 目录，含 `index.html` / `spec.json` / `truth.json`）。没有页，浏览器验不了今天的产出；skill 单测用的是假目录，代替不了。
 
