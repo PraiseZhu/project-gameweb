@@ -517,6 +517,33 @@ function readGOutcomeMarker(runDirReal) {
   }
 }
 
+
+// ---- adapter-private Stage A pending marker ----------------------------------
+// a:scope's first step only prints { ok, step:'validate', summary, fingerprint,
+// fingerprintPrefix, runDir, runId } and writes run.json inside the ALLOCATED
+// dir. The adapter persists that pending payload as a sibling marker at
+// <allocatedRunDir>.wf-runner/a-scope-pending.json (mirrored at the originally
+// requested dir when they differ), so a weak model can keep passing the OLD
+// directory and still reach the same human confirmation gate.
+const A_SCOPE_PENDING_SCHEMA = 'wf-runner-a-scope-pending/v1';
+const A_SCOPE_PENDING_FILE = 'a-scope-pending.json';
+
+function readAScopePending(runDirReal) {
+  const path = join(runDirReal + '.wf-runner', A_SCOPE_PENDING_FILE);
+  if (!existsSync(path)) return null;
+  try {
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink() || !stat.isFile()) return null;
+    const parsed = JSON.parse(readFileSync(path, 'utf8'));
+    if (!isPlainObject(parsed)) return null;
+    if (!isDigest(parsed.fingerprint)) return null;
+    if (!isPlainObject(parsed.summary)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 export function readOnePageState(runDir, options = {}) {
   if (typeof runDir !== 'string' || !runDir.trim()) {
     throw new StateReadError('runDir 必填', 'MISSING_INPUT');
@@ -605,6 +632,7 @@ export function readOnePageState(runDir, options = {}) {
   const g = gDir ? readStageRecordInDir(gRoot, gDir.dir, 'g-package stage-record.json') : null;
   const gOutcome = readGOutcomeMarker(runDirReal);
   const gReport = gDir ? readGReport(gRoot, gDir.dir) : null;
+  const aScopePending = !latestScope ? readAScopePending(runDirReal) : null;
 
   const runId = identity?.runId ?? basename(runDirReal);
   const approvals = findApprovalDirs(runDirReal);
@@ -744,11 +772,20 @@ export function readOnePageState(runDir, options = {}) {
     if (!have || !want || want !== have) { stale.xdsite = true; entries.xdsite.approval = null; }
   }
 
-  const stage = currentStage(entries, { isMultilang, gOutcome });
-  const fingerprint = computeFingerprint(entries, {
+  let stage = currentStage(entries, { isMultilang, gOutcome });
+  // Stage A two-step bootstrap: the first a:scope call only validates and
+  // prints a fingerprint; the adapter's pending marker IS the human gate until
+  // the real second step writes scope.vN + stage-A.
+  if (stage === 'empty' && aScopePending && !entries.a) {
+    stage = 'A-scope-pending';
+  }
+  let fingerprint = computeFingerprint(entries, {
     stale, gOutcome, stage,
     scope: latestScope ? scopeSummary(latestScope) : null,
   });
+  if (stage === 'A-scope-pending' && !latestScope && aScopePending) {
+    fingerprint = aScopePending.fingerprint;
+  }
 
   // Rework counter drives the engine's maxReworkLoops fuse. Count every
   // executed patch/rebuild round beyond the first pass: each c4.rN is one
@@ -773,7 +810,14 @@ export function readOnePageState(runDir, options = {}) {
     runDir: runDirReal,
     runId,
     identity,
-    scope: latestScope ? scopeSummary(latestScope) : null,
+    scope: latestScope ? scopeSummary(latestScope)
+      : (aScopePending ? {
+          ...aScopePending.summary,
+          scopeVersion: aScopePending.fingerprint,
+          pendingRunDir: aScopePending.runDir ?? null,
+          pendingRunRoot: aScopePending.runRoot ?? null,
+          fingerprintPrefix: aScopePending.fingerprintPrefix ?? null,
+        } : null),
     isMultilang,
     languages,
     baseLanguage,

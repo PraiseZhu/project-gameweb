@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { readOnePageState, StateReadError } from './state-reader.mjs';
@@ -29,6 +29,38 @@ function materializeCredential(runDirReal, name, payload) {
   const path = join(dir, `${name}.json`);
   writeFileSync(path, bytes);
   return { path, sha256 };
+}
+
+// ---- Stage A two-step bootstrap scratch --------------------------------------
+// The first a:scope call (validate) writes run.json inside the ALLOCATED run
+// dir but never scope.vN/stage-A. The pending payload lives in the adapter's
+// sibling scratch so both the allocated dir and the originally requested dir
+// can resolve the human gate.
+const A_SCOPE_PENDING_SCHEMA = 'wf-runner-a-scope-pending/v1';
+const A_SCOPE_PENDING_FILE = 'a-scope-pending.json';
+function aScopePendingPath(runDirReal) { return join(runnerScratchDir(runDirReal), A_SCOPE_PENDING_FILE); }
+function writeAScopePending(runDirReal, pending) {
+  writeFileSync(aScopePendingPath(runDirReal), JSON.stringify(pending, null, 2) + '\n');
+}
+function clearAScopePending(runDirReal) {
+  try { rmSync(aScopePendingPath(runDirReal)); } catch { /* absent */ }
+}
+
+// Resolve the run-root one-page CLIs expect: --run-root <dir containing runs/>.
+// Explicit options.runRoot wins; otherwise a runDir already inside runs/
+// implies its grandparent. Returns null when neither applies (callers decide).
+function inferRunRoot(runDir, options = {}) {
+  if (typeof options?.runRoot === 'string' && options.runRoot.trim()) return options.runRoot;
+  if (typeof runDir === 'string' && basename(dirname(runDir)) === 'runs') {
+    return dirname(dirname(runDir));
+  }
+  return null;
+}
+
+// Merge adapter options the same way planNext does: explicit call options win,
+// persisted state.options keep values from earlier turns.
+function mergedOptions(state, options) {
+  return { ...(state?.options ?? {}), ...(options ?? {}) };
 }
 
 const G_OUTCOME_FILE = 'g-outcome.json';
@@ -177,7 +209,49 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
     const e = state.entries;
 
     switch (st) {
-      case 'empty':
+      case 'empty': {
+        // Stage A cold start: a complete scope input lets the runner drive the
+        // a:scope validate step itself instead of bouncing back to the model.
+        const merged = mergedOptions(state, options);
+        const url = typeof merged.url === 'string' ? merged.url.trim() : '';
+        const languages = Array.isArray(merged.languages)
+          ? merged.languages
+          : (typeof merged.languages === 'string' && merged.languages.trim()
+            ? merged.languages.split(',').map((s) => s.trim()).filter(Boolean)
+            : null);
+        const baseLanguage = typeof merged.baseLanguage === 'string' ? merged.baseLanguage.trim() : '';
+        const platform = typeof merged.platform === 'string' ? merged.platform.trim() : '';
+        if (url && Array.isArray(languages) && languages.length && baseLanguage && platform) {
+          // The a:scope validate step needs a run-root (a dir that contains
+          // runs/). Caller-supplied runRoot wins; a runDir already inside
+          // runs/ implies its grandparent; otherwise the requested dir itself
+          // becomes the root so a fresh runs/<runId> is allocated under it.
+          const runRoot = inferRunRoot(state.runDir, merged) ?? state.runDir;
+          const args = [
+            '--url', url,
+            '--languages', languages.join(','),
+            '--base-language', baseLanguage,
+            '--platform', platform,
+            '--run-root', runRoot,
+          ];
+          // Reuse an already-allocated run dir only when it actually owns a
+          // run identity; a bare scratch dir must let a:scope allocate.
+          if (existsSync(join(state.runDir, 'run.json'))) {
+            args.push('--run-dir', state.runDir);
+          }
+          if (merged.envFile) args.push('--env-file', merged.envFile);
+          if (merged.timeoutMs) args.push('--timeout-ms', String(merged.timeoutMs));
+          return {
+            stage: 'A',
+            action: 'RUN_NEXT',
+            run_dir: runRoot,
+            summary: 'Stage A cold start: run a:scope step 1 to produce the scope summary + fingerprint for human confirmation',
+            command: cmd('a-scope', args),
+            autoChain: true,
+            executeOnStart: true,
+            step: { bin: 'a-scope', args, stage: 'A', coldStart: true },
+          };
+        }
         return {
           stage: 'A',
           action: 'SHOW_CARD',
@@ -185,24 +259,48 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
           card_spec: 'scope-confirm',
           reason: 'no scope record found in runDir',
         };
+      }
 
-      case 'A-scope-pending':
+      case 'A-scope-pending': {
+        const scope = state.scope;
+        const lines = [
+          'A 范围校验摘要已生成待确认；用户明确确认后由 confirm 走第二步写记录。',
+        ];
+        if (scope?.link) lines.push('link: ' + scope.link);
+        if (scope?.fileVersion) lines.push('fileVersion: ' + scope.fileVersion);
+        if (Array.isArray(scope?.languages) && scope.languages.length) {
+          lines.push('languages: ' + scope.languages.join(','));
+        }
+        if (scope?.platform) lines.push('platform: ' + scope.platform);
+        lines.push('runDir: ' + (scope?.pendingRunDir ?? state.runDir));
+        if (scope?.fingerprintPrefix) lines.push('fingerprintPrefix: ' + scope.fingerprintPrefix);
+        if (state.fingerprint) lines.push('fingerprint: ' + state.fingerprint);
         return {
           stage: 'A',
           action: 'SHOW_CARD',
-          summary: 'A 范围校验摘要已生成待确认；用户明确确认后由 confirm 走第二步写记录',
+          run_dir: scope?.pendingRunDir ?? state.runDir,
+          summary: lines.join('\n'),
           card_spec: 'scope-confirm',
-          reason: 'scope.vN present but stage-A record missing',
+          reason: 'scope validate summary pending human confirmation',
         };
+      }
 
       case 'A-passed': {
+        const mergedA = mergedOptions(state, options);
         const args = ['--run-dir', state.runDir];
+        const rrA = inferRunRoot(state.runDir, mergedA);
+        if (rrA) args.push('--run-root', rrA);
+        if (mergedA.envFile) args.push('--env-file', mergedA.envFile);
         return run('B1', 'B1 抽取设计稿清单与快照', 'b-extract', args);
       }
 
       case 'B1-passed': {
+        const mergedB = mergedOptions(state, options);
         const args = ['--run-dir', state.runDir];
-        if (options.l10nSnapshot) args.push('--l10n-snapshot', options.l10nSnapshot);
+        const rrB = inferRunRoot(state.runDir, mergedB);
+        if (rrB) args.push('--run-root', rrB);
+        if (mergedB.envFile) args.push('--env-file', mergedB.envFile);
+        if (mergedB.l10nSnapshot) args.push('--l10n-snapshot', mergedB.l10nSnapshot);
         return run('B2', 'B2 收集补充说明与待答问题', 'b-supplement', args);
       }
 
@@ -265,7 +363,8 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
         return {
           stage: 'D',
           action: 'WAIT_HUMAN',
-          summary: 'D 第一验收停靠点：先运行 d:preview 供设计师验收，用户明确确认后 confirm',
+          summary: 'D 第一验收停靠点：先运行 d:preview 供设计师验收，用户明确确认后 confirm'
+            + (state.fingerprint ? '（fingerprint: ' + state.fingerprint + '）' : ''),
           preview_url: options.dPreviewUrl ?? null,
           reason: 'awaiting human confirmation for d:approve',
         };
@@ -285,7 +384,8 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
         return {
           stage: 'F',
           action: 'WAIT_HUMAN',
-          summary: 'F 第二验收停靠点：先运行 f:preview 供设计师验收，用户明确确认后 confirm',
+          summary: 'F 第二验收停靠点：先运行 f:preview 供设计师验收，用户明确确认后 confirm'
+            + (state.fingerprint ? '（fingerprint: ' + state.fingerprint + '）' : ''),
           preview_url: options.fPreviewUrl ?? null,
           reason: 'awaiting human confirmation for f:approve',
         };
@@ -299,7 +399,8 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
         return {
           stage: 'xdsite',
           action: 'WAIT_HUMAN',
-          summary: 'xdsite 部署/终审停靠点：请完成 deploy + approve，用户明确确认后 confirm',
+          summary: 'xdsite 部署/终审停靠点：请完成 deploy + approve，用户明确确认后 confirm'
+            + (state.fingerprint ? '（fingerprint: ' + state.fingerprint + '）' : ''),
           preview_url: options.previewUrl ?? null,
           reason: 'awaiting human deployment & stakeholder approve',
         };
@@ -327,7 +428,8 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
         return {
           stage: 'H',
           action: 'WAIT_HUMAN',
-          summary: 'G 交付包已通过；请设计师/负责人明确确认冻结发布并提供 slug 与 version 后调用 confirm',
+          summary: 'G 交付包已通过；请设计师/负责人明确确认冻结发布并提供 slug 与 version 后调用 confirm'
+            + (state.fingerprint ? '（fingerprint: ' + state.fingerprint + '）' : ''),
           reason: 'awaiting human freeze confirmation (h-freeze gate)',
         };
 
@@ -712,6 +814,35 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
   function handleCliResult(binName, result, state) {
     const parsed = parseJsonResult(result.stdout);
     const status = parsed?.status ?? parsed?.result;
+    // Stage A cold start: a:scope's validate step returns the allocated runDir
+    // + scope fingerprint but writes no scope record. Persist the pending
+    // payload in BOTH the allocated dir's and the requested dir's sibling
+    // scratch so a weak model can keep passing either path. Compare REAL paths
+    // so junction/8.3 aliasing cannot bypass the mirror.
+    if (binName === 'a-scope' && result.ok && parsed?.ok === true
+        && parsed.step === 'validate' && isDigest(parsed.fingerprint)) {
+      const allocatedDir = typeof parsed.runDir === 'string' && parsed.runDir.trim()
+        ? realpathSync(resolve(parsed.runDir))
+        : null;
+      if (allocatedDir) {
+        const pending = {
+          schema: A_SCOPE_PENDING_SCHEMA,
+          summary: parsed.summary ?? {},
+          fingerprint: parsed.fingerprint,
+          fingerprintPrefix: parsed.fingerprintPrefix ?? null,
+          runDir: allocatedDir,
+          runId: parsed.runId ?? null,
+          runRoot: inferRunRoot(allocatedDir, state?.options ?? {})
+            ?? (state?.runDir ? resolve(state.runDir) : null),
+        };
+        writeAScopePending(allocatedDir, pending);
+        if (state?.runDir) {
+          const callerReal = realpathSync(resolve(state.runDir));
+          if (callerReal !== allocatedDir) writeAScopePending(callerReal, pending);
+        }
+        return { ok: true, result, parsed, runDir: allocatedDir };
+      }
+    }
     // g-package writes nothing to disk for needs-input/stopped; persist the
     // terminal outcome so the next detectState exposes the human gate.
     if (binName === 'g-package' && state?.runDir
@@ -780,9 +911,13 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
 
   // B2 needs-input confirm: user confirmed the question card; the agent has
   // already written the answers JSON (its path+sha256 come via options).
-  function confirmB2(state, options) {
-    const answers = options.answers ?? options.answersPath;
+  function confirmB2(state, options = {}) {
+    const merged = mergedOptions(state, options);
+    const answers = merged.answers ?? merged.answersPath;
     const args = ['--run-dir', state.runDir];
+    const rrB2 = inferRunRoot(state.runDir, merged);
+    if (rrB2) args.push('--run-root', rrB2);
+    if (merged.envFile) args.push('--env-file', merged.envFile);
     if (answers) args.push('--answers', answers);
     const result = runner.run('b-answer', args);
     if (!result.ok) throw cliError('b:answer', result, parseJsonResult(result.stdout));
@@ -803,22 +938,35 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
       err.code = 'MISSING_INPUT';
       throw err;
     }
+    // The pending validate step may have allocated a DIFFERENT runDir than the
+    // one the caller passed (e.g. confirm called against the scratch dir).
+    // Bind the second a:scope step to the allocated dir recorded in scope.
+    const targetRunDir = scope?.pendingRunDir ?? state.runDir;
+    const merged = mergedOptions(state, options);
     const args = [
       '--url', options.url ?? scope?.link ?? '',
-      '--languages', options.languages ?? (scope?.languages ?? []).join(','),
+      '--languages', options.languages ?? (Array.isArray(scope?.languages) ? scope.languages.join(',') : ''),
       '--base-language', options.baseLanguage ?? scope?.baseLanguage ?? '',
       '--platform', options.platform ?? scope?.platform ?? '',
       '--shown-fp', String(shownFp).slice(0, 64),
       '--confirm-quote', credential?.confirmation_text ?? '',
       '--confirm-source', options.confirmSource ?? 'cindy-card',
-      '--run-dir', state.runDir,
-      ...(options.envFile ? ['--env-file', options.envFile] : []),
-      ...(options.runRoot ? ['--run-root', options.runRoot] : []),
-      ...(options.timeoutMs ? ['--timeout-ms', String(options.timeoutMs)] : []),
+      '--run-dir', targetRunDir,
     ];
+    const targetRunRoot = merged.runRoot ?? scope?.pendingRunRoot ?? inferRunRoot(targetRunDir, merged);
+    if (targetRunRoot) args.push('--run-root', targetRunRoot);
+    if (merged.envFile) args.push('--env-file', merged.envFile);
+    if (options.timeoutMs) args.push('--timeout-ms', String(options.timeoutMs));
     const result = runner.run('a-scope', args);
     if (!result.ok) throw cliError('a:scope', result, parseJsonResult(result.stdout));
-    return { ok: true, result };
+    // The pending marker is consumed once scope.vN + stage-A exist; clear it
+    // from both the allocated dir and the dir the caller originally used.
+    clearAScopePending(targetRunDir);
+    if (state.runDir) {
+      const callerReal = realpathSync(resolve(state.runDir));
+      if (callerReal !== realpathSync(resolve(targetRunDir))) clearAScopePending(callerReal);
+    }
+    return { ok: true, result, runDir: targetRunDir };
   }
 
   function confirmD(state, quote, options) {
