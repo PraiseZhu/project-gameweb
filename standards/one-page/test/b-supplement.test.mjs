@@ -1033,3 +1033,40 @@ function buildTinyTtf(chars) {
   ]);
   return Buffer.concat([header, rec, cmap, maxp]);
 }
+
+test('正式 B2 收集列表候选、读取回答并核验动态标注产物', async () => {
+  const confirmed = await confirmA({
+    body: canvasBody([namedPc([frame('10:8', 'list/Players', [
+      frame('10:9', 'item/Card', [text('10:10', 'Player', 'Alice'), frame('10:11', 'img/Avatar')]),
+    ], { layoutMode: 'VERTICAL' })])]),
+  });
+  const b1 = await runB1(confirmed);
+  assert.equal(b1.ok, true, JSON.stringify(b1));
+  const options = { runRoot: tmp, runDir: confirmed.runDir, tokenValue: STUB };
+  const first = await runBSupplement({ ...options, dynamicNaming: true });
+  const cards = first.questions.filter(card => card.type === 'dynamic-naming');
+  assert.deepEqual(cards.map(card => [card.candidate.kind, card.candidate.nodeId]).sort(), [
+    ['image', '10:11'], ['list', '10:8'], ['text', '10:10'],
+  ]);
+  const choices = { list: { choice: 'list', path: 'players' },
+    text: { choice: 'dynamic', path: 'player' }, image: { choice: 'dynamic', path: 'avatar' } };
+  const result = await runBAnswer({ ...options, answersValue: cards.map(card => ({
+    id: card.id, fingerprint: card.fingerprint, value: choices[card.candidate.kind],
+  })) });
+  assert.equal(result.answered, true, JSON.stringify(result));
+  const paths = result.dynamicNaming.pc;
+  const plan = readJson(paths.plan.path);
+  assert.deepEqual(plan.entries.map(({ to }) => to), [
+    'list/Players@data=list:players', 'item/Card@template', 'Player@field=player', 'img/Avatar@field=avatar',
+  ]);
+  assert.match(readFileSync(paths.markdown.path, 'utf8'), /img\/Avatar@field=avatar/);
+  const output = readJson(result.supplementPath);
+  assert.deepEqual(output.artifacts.dynamicNaming.pc, paths);
+  const inspect = () => checkEntry(result.stagePath, {
+    expectedStage: 'B', expectedOutputVersion: output.version, expectedOutputKind: 'b-supplement',
+    inspectB2NeedsInput: true, fontDiscovery: ISOLATED_FONT_DISCOVERY,
+  });
+  assert.equal(inspect().result, 'needs-input', JSON.stringify(inspect()));
+  writeFileSync(paths.markdown.path, 'tampered');
+  assert.match(inspect().reason, /动态标注成果内容/);
+});

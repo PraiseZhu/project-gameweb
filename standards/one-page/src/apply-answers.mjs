@@ -4,6 +4,8 @@ import { suggestLinkKey, linkKeyStyle, linkKeysInInventories } from './inventory
 import { basename } from 'node:path';
 import { assignLibraryFont, faceKey, FONT_CONTEXT, rejectionKey, verifyCandidate, verifyManualFont } from './fonts-b2.mjs';
 import { confirmedLicenseText, copyProjectFont, registerFonts } from './font-library.mjs';
+import { DYNAMIC_NAMING_CARD } from './b-dynamic-naming.mjs';
+import { parseDataPath } from '../../figma-naming/tool/src/onepage/paths.mjs';
 
 function asObject(value, label) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -345,6 +347,18 @@ export function applyAnswers({ config, questions, answers, inventories, now }) {
       if (!next.meta.l10n.choices) next.meta.l10n.choices = {};
       next.meta.l10n.choices[card.componentKey] = picked;
       remember(next.meta, card, value, at);
+    } else if (card.type === DYNAMIC_NAMING_CARD) {
+      if (!card.options.some(option => option.id === value.choice)) throw new StoppedError('answer-invalid', `${card.id} 动态标注选项无效`);
+      if (value.choice !== 'static' && (value.path !== undefined || card.apiPaths.length)) {
+        try { parseDataPath(value.path); }
+        catch (error) { throw new StoppedError('answer-invalid', `${card.id} ${error.message}`); }
+      }
+      if (value.property !== undefined && !card.candidate.axes?.some(axis => axis.property === value.property)) {
+        throw new StoppedError('answer-invalid', `${card.id} 变体属性无效`);
+      }
+      const { choice, path, property, values } = value;
+      remember(next.meta, card, { choice, ...(path === undefined ? {} : { path }),
+        ...(property === undefined ? {} : { property }), ...(values === undefined ? {} : { values }) }, at);
     } else if (card.type === 'data-static-or-dynamic') {
       const items = Array.isArray(card.items) && card.items.length
         ? card.items

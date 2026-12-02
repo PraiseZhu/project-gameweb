@@ -1,3 +1,5 @@
+export { collectB2DynamicNaming } from './b-dynamic-naming.mjs';
+import { dynamicNamingRound } from './b-dynamic-naming.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { compileOnePage } from '../../figma-naming/tool/src/onepage/compile.mjs';
 import { assertDesignSets } from './design-sets.mjs';
@@ -53,6 +55,7 @@ const TYPE_ORDER = [
   'font-map',
   'font-candidates',
   'data-static-or-dynamic',
+  'dynamic-naming',
   'data-contract-exception',
   'component-input',
 ];
@@ -549,8 +552,10 @@ export function collectB2({
   const orphanPagination = !(carousel.questions || []).length
     ? (compiled.problems || []).filter((item) => item.code === 'PAGINATION' && !structureIds.has(item.nodeId))
     : [];
+  const wizard = dynamicNamingRound(snapshot, scope, working, compiled.design.selected);
   const data = buildDataHintQuestions(compiled.inventories, {
     confirmedRefs: new Set([
+      ...wizard.covered,
       ...Object.keys(liveMeta.staticCopy || {}),
       ...Object.keys(liveMeta.dynamicNeeded || {}),
     ]),
@@ -630,6 +635,7 @@ export function collectB2({
     ...discovery.questions,
     ...fonts.questions,
     ...data,
+    ...wizard.questions,
     ...dataContract.questions,
   ]);
   const questions = numberCards(rawQuestions);
@@ -726,6 +732,13 @@ export function collectB2({
   }
 
   const b2Problems = [
+    ...Object.entries(wizard.outputs).flatMap(([end, output]) => {
+      if (output.preflight.ok && !output.plan?.entries.length && !output.manualActions.length) return [];
+      const missing = output.preflight.ok
+        ? '请按改名清单写回 Figma，再更新 B1 并复查 B2'
+        : output.preflight.diagnostics.map(row => row.message).join('、');
+      return [problem({ end, object: '动态数据标注', missing, code: 'DYNAMIC_NAMING', returnTo: 'B2' })];
+    }),
     ...c2.faults.map((item) => problem({ end: item.end, nodeId: item.nodeId, object: 'C2 制作声明', missing: item.message, code: 'C2_DECLARATION', returnTo: 'B2' })),
     ...compiled.problems.filter((item) => {
       if (item.returnTo !== 'B2') return false;
@@ -753,6 +766,7 @@ export function collectB2({
     inventories: compiled.inventories,
     pairing: compiled.pairing,
     questions,
+    dynamicNaming: wizard.outputs,
     translations: l10n.translations,
     todos,
     problems,
