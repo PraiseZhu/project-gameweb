@@ -8,6 +8,7 @@
     "figma-naming-lint": "bin/cli.mjs"
   },
   "scripts": {
+    "onepage:dynamic-wizard": "node bin/dynamic-wizard.mjs",
     "onepage:rules": "node scripts/gen-onepage-rules.mjs",
     "onepage:inventory": "node bin/onepage.mjs",
     "lint": "node bin/cli.mjs",

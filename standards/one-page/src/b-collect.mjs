@@ -1,3 +1,4 @@
+export { collectB2DynamicNaming } from './b-dynamic-naming.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { compileOnePage } from '../../figma-naming/tool/src/onepage/compile.mjs';
 import { assertDesignSets } from './design-sets.mjs';

@@ -8,15 +8,9 @@ import {
 } from './inventory-walk.mjs';
 import { fingerprintOf } from './questions.mjs';
 
-const AMOUNT = /[¥$€£￥]|元|万|金额|USD|CNY/;
-const DATE = /\d{4}\s*[-/.年]\s*\d{1,2}\s*[-/.月]\s*\d{1,2}|\d{1,2}\s*[/-]\s*\d{1,2}/;
-const DIGITS = /\d/;
+import { looksDynamicText } from '../../figma-naming/tool/src/onepage/dynamic-fields.mjs';
 
-export function looksDynamicText(text) {
-  const value = String(text || '');
-  if (!value.trim()) return false;
-  return AMOUNT.test(value) || DATE.test(value) || DIGITS.test(value);
-}
+export { looksDynamicText };
 
 export function suggestedFieldName(node) {
   const label = String(node.label || node.name || 'value')
