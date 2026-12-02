@@ -517,6 +517,72 @@ function readGOutcomeMarker(runDirReal) {
   }
 }
 
+
+// ---- adapter-private Stage A pending marker ----------------------------------
+// a:scope's first step only prints { ok, step:'validate', summary, fingerprint,
+// fingerprintPrefix, runDir, runId } and writes run.json inside the ALLOCATED
+// dir. The adapter persists that pending payload as a sibling marker at
+// <allocatedRunDir>.wf-runner/a-scope-pending.json (mirrored at the originally
+// requested dir when they differ), so a weak model can keep passing the OLD
+// directory and still reach the same human confirmation gate.
+const A_SCOPE_PENDING_SCHEMA = 'wf-runner-a-scope-pending/v1';
+const A_SCOPE_PENDING_FILE = 'a-scope-pending.json';
+
+function readAScopePending(runDirReal) {
+  const path = join(runDirReal + '.wf-runner', A_SCOPE_PENDING_FILE);
+  if (!existsSync(path)) return null;
+  try {
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink() || !stat.isFile()) return null;
+    const parsed = JSON.parse(readFileSync(path, 'utf8'));
+    if (!isPlainObject(parsed)) return null;
+    if (parsed.schema !== A_SCOPE_PENDING_SCHEMA) return null;
+    if (!isDigest(parsed.fingerprint)) return null;
+    if (!isPlainObject(parsed.summary)) return null;
+    // The pending run dir must still exist as a real (non-symlink) directory;
+    // a deleted or poisoned target fails closed back to stage 'empty'.
+    if (typeof parsed.runDir !== 'string' || !parsed.runDir.trim()) return null;
+    const target = resolve(parsed.runDir);
+    if (!existsSync(target)) return null;
+    const targetStat = lstatSync(target);
+    if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+// ---- single-hop run-pointer redirect -----------------------------------------
+// Written by the adapter at <scratch>.wf-runner/run-pointer.json when a:scope
+// allocated a DIFFERENT run dir than the one the caller passed. Reading an
+// otherwise-empty dir follows exactly ONE hop (no recursion, so a pointer loop
+// can never form) to the authoritative run dir.
+const RUN_POINTER_SCHEMA = 'wf-runner-run-pointer/v1';
+const RUN_POINTER_FILE = 'run-pointer.json';
+
+function readRunPointer(runDirReal) {
+  const path = join(runDirReal + '.wf-runner', RUN_POINTER_FILE);
+  if (!existsSync(path)) return null;
+  try {
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink() || !stat.isFile()) return null;
+    const parsed = JSON.parse(readFileSync(path, 'utf8'));
+    if (!isPlainObject(parsed)) return null;
+    if (parsed.schema !== RUN_POINTER_SCHEMA) return null;
+    const target = parsed.targetRunDir;
+    if (typeof target !== 'string' || !target.trim()) return null;
+    const targetAbs = resolve(target);
+    if (!existsSync(targetAbs)) return null;
+    const targetStat = lstatSync(targetAbs);
+    if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) return null;
+    const targetReal = realpathSync(targetAbs);
+    if (targetReal === runDirReal) return null;
+    return targetReal;
+  } catch {
+    return null;
+  }
+}
+
 export function readOnePageState(runDir, options = {}) {
   if (typeof runDir !== 'string' || !runDir.trim()) {
     throw new StateReadError('runDir 必填', 'MISSING_INPUT');
@@ -532,7 +598,19 @@ export function readOnePageState(runDir, options = {}) {
   if (!stat.isDirectory()) {
     throw new StateReadError(`运行目录不是目录: ${runDir}`, 'MISSING_INPUT');
   }
-  const runDirReal = realpathSync(absolute);
+  let runDirReal = realpathSync(absolute);
+
+  // A bare scratch dir may carry only a single-hop run-pointer written when
+  // the authoritative run dir was allocated elsewhere. Follow it once (never
+  // recursively) so every entry point lands on the same run.
+  {
+    const pointer = readRunPointer(runDirReal);
+    if (pointer && !existsSync(join(runDirReal, 'run.json'))
+        && scanScopeFiles(runDirReal).length === 0
+        && scanTopLevelStageFiles(runDirReal).length === 0) {
+      runDirReal = pointer;
+    }
+  }
 
   const identity = readRunIdentity(runDirReal);
   const scopes = scanScopeFiles(runDirReal);
@@ -605,6 +683,7 @@ export function readOnePageState(runDir, options = {}) {
   const g = gDir ? readStageRecordInDir(gRoot, gDir.dir, 'g-package stage-record.json') : null;
   const gOutcome = readGOutcomeMarker(runDirReal);
   const gReport = gDir ? readGReport(gRoot, gDir.dir) : null;
+  const aScopePending = !latestScope ? readAScopePending(runDirReal) : null;
 
   const runId = identity?.runId ?? basename(runDirReal);
   const approvals = findApprovalDirs(runDirReal);
@@ -744,11 +823,20 @@ export function readOnePageState(runDir, options = {}) {
     if (!have || !want || want !== have) { stale.xdsite = true; entries.xdsite.approval = null; }
   }
 
-  const stage = currentStage(entries, { isMultilang, gOutcome });
-  const fingerprint = computeFingerprint(entries, {
+  let stage = currentStage(entries, { isMultilang, gOutcome });
+  // Stage A two-step bootstrap: the first a:scope call only validates and
+  // prints a fingerprint; the adapter's pending marker IS the human gate until
+  // the real second step writes scope.vN + stage-A.
+  if (stage === 'empty' && aScopePending && !entries.a) {
+    stage = 'A-scope-pending';
+  }
+  let fingerprint = computeFingerprint(entries, {
     stale, gOutcome, stage,
     scope: latestScope ? scopeSummary(latestScope) : null,
   });
+  if (stage === 'A-scope-pending' && !latestScope && aScopePending) {
+    fingerprint = aScopePending.fingerprint;
+  }
 
   // Rework counter drives the engine's maxReworkLoops fuse. Count every
   // executed patch/rebuild round beyond the first pass: each c4.rN is one
@@ -773,7 +861,14 @@ export function readOnePageState(runDir, options = {}) {
     runDir: runDirReal,
     runId,
     identity,
-    scope: latestScope ? scopeSummary(latestScope) : null,
+    scope: latestScope ? scopeSummary(latestScope)
+      : (aScopePending ? {
+          ...aScopePending.summary,
+          scopeVersion: aScopePending.fingerprint,
+          pendingRunDir: aScopePending.runDir ?? null,
+          pendingRunRoot: aScopePending.runRoot ?? null,
+          fingerprintPrefix: aScopePending.fingerprintPrefix ?? null,
+        } : null),
     isMultilang,
     languages,
     baseLanguage,

@@ -66,7 +66,9 @@ export function createWorkflowEngine({
     const base = isPlainObject(plan) ? plan : {};
     const mapped = {
       workflow,
-      run_dir: runDir,
+      // adapter may legitimately move the run (e.g. a bootstrap step that
+      // allocates a fresh run directory); keep the caller's runDir otherwise.
+      run_dir: isNonEmptyString(base.run_dir) ? base.run_dir : runDir,
       stage: base.stage ?? stateStage(state),
       action: base.action ?? 'WAIT_HUMAN',
       summary: base.summary ?? null,
@@ -77,7 +79,7 @@ export function createWorkflowEngine({
       read_doc: base.read_doc ?? null,
       reason: base.reason ?? null,
     };
-    return { mapped, meta: { autoChain: base.autoChain === true, step: base.step ?? null, done: base.done === true, ambiguous: base.ambiguous === true } };
+    return { mapped, meta: { autoChain: base.autoChain === true, step: base.step ?? null, done: base.done === true, ambiguous: base.ambiguous === true, executeOnStart: base.executeOnStart === true } };
   }
 
   function blockedFromError(err, adapter, { workflow, runDir, stage }) {
@@ -115,8 +117,21 @@ export function createWorkflowEngine({
     }
     try {
       const state = await adapter.detectState(runDir);
+      const resolvedDir = isNonEmptyString(state?.runDir) ? state.runDir : runDir;
       const plan = await adapter.planNext(state, { ...options, start: true });
-      const { mapped } = normalizePlan(plan, { workflow, runDir, state });
+      const { mapped, meta } = normalizePlan(plan, { workflow, runDir: resolvedDir, state });
+      // Some adapters need to execute one bootstrap step immediately at
+      // `start` (e.g. materialize the first summary a human can confirm).
+      // `executeOnStart` is opt-in per adapter; when the step relocates the
+      // run directory the follow-up detect/plan must use the new location.
+      if (mapped.action === 'RUN_NEXT' && meta.executeOnStart && typeof adapter.executeStep === 'function') {
+        const execResult = await adapter.executeStep(meta.step ?? { stage: mapped.stage }, { state, options });
+        const nextRunDir = isNonEmptyString(execResult?.runDir) ? execResult.runDir : mapped.run_dir;
+        const nextState = await adapter.detectState(nextRunDir);
+        const nextPlan = await adapter.planNext(nextState, { ...options, start: true });
+        const { mapped: followUp } = normalizePlan(nextPlan, { workflow, runDir: nextRunDir, state: nextState });
+        return emit(followUp);
+      }
       return emit(mapped);
     } catch (err) {
       return blockedFromError(err, adapter, { workflow, runDir, stage: 'start' });
@@ -129,12 +144,18 @@ export function createWorkflowEngine({
       return fail('BLOCKED', { workflow, runDir, stage: 'unknown', reason: `unknown workflow: ${workflow}` });
     }
     let stage = 'unknown';
+    // Steps may relocate the run directory (bootstrap steps that allocate a
+    // canonical dir); track the live one so follow-up detect/plan use it.
+    let currentRunDir = runDir;
     try {
-      let state = await adapter.detectState(runDir);
+      let state = await adapter.detectState(currentRunDir);
+      // Adapters that resolve aliases/pointers report the authoritative dir in
+      // state.runDir; adopt it so run_dir in emitted actions is the real run.
+      if (isNonEmptyString(state?.runDir)) currentRunDir = state.runDir;
       stage = stateStage(state);
       for (let stepIndex = 0; ; stepIndex += 1) {
         const plan = await adapter.planNext(state, options);
-        const { mapped, meta } = normalizePlan(plan, { workflow, runDir, state });
+        const { mapped, meta } = normalizePlan(plan, { workflow, runDir: currentRunDir, state });
         stage = mapped.stage;
         if (!['RUN_NEXT','SHOW_CARD','WAIT_HUMAN','BLOCKED'].includes(mapped.action)) {
           return fail('BLOCKED', {
@@ -156,12 +177,14 @@ export function createWorkflowEngine({
             reason: 'auto chain safety limit reached',
           });
         }
-        await adapter.executeStep(meta.step ?? { stage: mapped.stage }, { state, options });
-        state = await adapter.detectState(runDir);
+        const execResult = await adapter.executeStep(meta.step ?? { stage: mapped.stage }, { state, options });
+        if (isNonEmptyString(execResult?.runDir)) currentRunDir = execResult.runDir;
+        state = await adapter.detectState(currentRunDir);
+        if (isNonEmptyString(state?.runDir)) currentRunDir = state.runDir;
         stage = stateStage(state);
       }
     } catch (err) {
-      return blockedFromError(err, adapter, { workflow, runDir, stage });
+      return blockedFromError(err, adapter, { workflow, runDir: currentRunDir, stage });
     }
   }
 
@@ -172,8 +195,9 @@ export function createWorkflowEngine({
     }
     try {
       const state = await adapter.detectState(runDir);
+      const resolvedDir = isNonEmptyString(state?.runDir) ? state.runDir : runDir;
       const plan = await adapter.planNext(state, { ...options, status: true });
-      const { mapped } = normalizePlan(plan, { workflow, runDir, state });
+      const { mapped } = normalizePlan(plan, { workflow, runDir: resolvedDir, state });
       return emit({ ...mapped, command: null });
     } catch (err) {
       return blockedFromError(err, adapter, { workflow, runDir, stage: 'status' });
@@ -188,11 +212,12 @@ export function createWorkflowEngine({
     let stage = 'confirm';
     try {
       const state = await adapter.detectState(runDir);
+      const resolvedDir = isNonEmptyString(state?.runDir) ? state.runDir : runDir;
       stage = stateStage(state);
       if (state?.status !== 'awaiting_human') {
         return emit({
           workflow,
-          run_dir: runDir,
+          run_dir: resolvedDir,
           stage,
           action: 'BLOCKED',
           summary: 'state is not at a human confirmation gate',
@@ -207,7 +232,7 @@ export function createWorkflowEngine({
       if (!verdict.ok) {
         return emit({
           workflow,
-          run_dir: runDir,
+          run_dir: resolvedDir,
           stage,
           action: 'BLOCKED',
           summary: verdict.reason,
@@ -215,10 +240,13 @@ export function createWorkflowEngine({
           reason: verdict.problems.join(', '),
         });
       }
-      await adapter.executeStep({ type: 'confirm', stage }, { state, credential: verdict.credential, options });
-      const nextState = await adapter.detectState(runDir);
+      const execResult = await adapter.executeStep({ type: 'confirm', stage }, { state, credential: verdict.credential, options });
+      // A confirm may relocate the run directory (bootstrap confirms can
+      // allocate a canonical run dir different from the caller's scratch dir).
+      const nextRunDir = isNonEmptyString(execResult?.runDir) ? execResult.runDir : resolvedDir;
+      const nextState = await adapter.detectState(nextRunDir);
       const plan = await adapter.planNext(nextState, options);
-      const { mapped } = normalizePlan(plan, { workflow, runDir, state: nextState });
+      const { mapped } = normalizePlan(plan, { workflow, runDir: nextRunDir, state: nextState });
       return emit(mapped);
     } catch (err) {
       return blockedFromError(err, adapter, { workflow, runDir, stage });
