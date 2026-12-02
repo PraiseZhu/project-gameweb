@@ -110,6 +110,54 @@ export function createWorkflowEngine({
     return adapter;
   }
 
+  // Shared auto-chain driver: keep executing adapter steps while the plan
+  // says RUN_NEXT + autoChain, stopping at the first human gate (SHOW_CARD /
+  // WAIT_HUMAN), a BLOCKED plan, meta.done, a non-autoChain step, or the
+  // maxAutoSteps circuit breaker. Both next() and confirm() funnel through
+  // this so a single human confirmation resumes the machine-driven stretch.
+  async function advanceAutoChain(adapter, { workflow, initialRunDir, options = {}, initialState = null }) {
+    let stage = 'unknown';
+    let currentRunDir = initialRunDir;
+    let state = initialState;
+    try {
+      if (!state) state = await adapter.detectState(currentRunDir);
+      if (isNonEmptyString(state?.runDir)) currentRunDir = state.runDir;
+      stage = stateStage(state);
+      for (let stepIndex = 0; ; stepIndex += 1) {
+        const plan = await adapter.planNext(state, options);
+        const { mapped, meta } = normalizePlan(plan, { workflow, runDir: currentRunDir, state });
+        stage = mapped.stage;
+        if (!['RUN_NEXT','SHOW_CARD','WAIT_HUMAN','BLOCKED'].includes(mapped.action)) {
+          return fail('BLOCKED', {
+            workflow,
+            runDir: currentRunDir,
+            stage: mapped.stage,
+            reason: `invalid adapter action: ${String(mapped.action)}`,
+          });
+        }
+        if (meta.done || TERMINAL_ACTIONS.has(mapped.action) || mapped.action !== 'RUN_NEXT' || !meta.autoChain) {
+          return emit(mapped);
+        }
+        if (stepIndex >= maxAutoSteps) {
+          return emit({
+            ...mapped,
+            action: 'BLOCKED',
+            summary: `auto-chain exceeded maxAutoSteps=${maxAutoSteps}`,
+            read_doc: 'rework-loop-limit',
+            reason: 'auto chain safety limit reached',
+          });
+        }
+        const execResult = await adapter.executeStep(meta.step ?? { stage: mapped.stage }, { state, options });
+        if (isNonEmptyString(execResult?.runDir)) currentRunDir = execResult.runDir;
+        state = await adapter.detectState(currentRunDir);
+        if (isNonEmptyString(state?.runDir)) currentRunDir = state.runDir;
+        stage = stateStage(state);
+      }
+    } catch (err) {
+      return blockedFromError(err, adapter, { workflow, runDir: currentRunDir, stage });
+    }
+  }
+
   async function start({ workflow, runDir, options = {} }) {
     const adapter = await resolveAdapter(workflow);
     if (!adapter) {
@@ -143,49 +191,7 @@ export function createWorkflowEngine({
     if (!adapter) {
       return fail('BLOCKED', { workflow, runDir, stage: 'unknown', reason: `unknown workflow: ${workflow}` });
     }
-    let stage = 'unknown';
-    // Steps may relocate the run directory (bootstrap steps that allocate a
-    // canonical dir); track the live one so follow-up detect/plan use it.
-    let currentRunDir = runDir;
-    try {
-      let state = await adapter.detectState(currentRunDir);
-      // Adapters that resolve aliases/pointers report the authoritative dir in
-      // state.runDir; adopt it so run_dir in emitted actions is the real run.
-      if (isNonEmptyString(state?.runDir)) currentRunDir = state.runDir;
-      stage = stateStage(state);
-      for (let stepIndex = 0; ; stepIndex += 1) {
-        const plan = await adapter.planNext(state, options);
-        const { mapped, meta } = normalizePlan(plan, { workflow, runDir: currentRunDir, state });
-        stage = mapped.stage;
-        if (!['RUN_NEXT','SHOW_CARD','WAIT_HUMAN','BLOCKED'].includes(mapped.action)) {
-          return fail('BLOCKED', {
-            workflow,
-            runDir,
-            stage: mapped.stage,
-            reason: `invalid adapter action: ${String(mapped.action)}`,
-          });
-        }
-        if (meta.done || TERMINAL_ACTIONS.has(mapped.action) || mapped.action !== 'RUN_NEXT' || !meta.autoChain) {
-          return emit(mapped);
-        }
-        if (stepIndex >= maxAutoSteps) {
-          return emit({
-            ...mapped,
-            action: 'BLOCKED',
-            summary: `auto-chain exceeded maxAutoSteps=${maxAutoSteps}`,
-            read_doc: 'rework-loop-limit',
-            reason: 'auto chain safety limit reached',
-          });
-        }
-        const execResult = await adapter.executeStep(meta.step ?? { stage: mapped.stage }, { state, options });
-        if (isNonEmptyString(execResult?.runDir)) currentRunDir = execResult.runDir;
-        state = await adapter.detectState(currentRunDir);
-        if (isNonEmptyString(state?.runDir)) currentRunDir = state.runDir;
-        stage = stateStage(state);
-      }
-    } catch (err) {
-      return blockedFromError(err, adapter, { workflow, runDir: currentRunDir, stage });
-    }
+    return advanceAutoChain(adapter, { workflow, initialRunDir: runDir, options });
   }
 
   async function status({ workflow, runDir, options = {} }) {
@@ -245,9 +251,9 @@ export function createWorkflowEngine({
       // allocate a canonical run dir different from the caller's scratch dir).
       const nextRunDir = isNonEmptyString(execResult?.runDir) ? execResult.runDir : resolvedDir;
       const nextState = await adapter.detectState(nextRunDir);
-      const plan = await adapter.planNext(nextState, options);
-      const { mapped } = normalizePlan(plan, { workflow, runDir: nextRunDir, state: nextState });
-      return emit(mapped);
+      // The user just confirmed: resume the machine-driven stretch so one
+      // confirm call carries the run straight to the NEXT human gate.
+      return advanceAutoChain(adapter, { workflow, initialRunDir: nextRunDir, options, initialState: nextState });
     } catch (err) {
       return blockedFromError(err, adapter, { workflow, runDir, stage });
     }

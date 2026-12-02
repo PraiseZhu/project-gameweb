@@ -5,6 +5,10 @@ import { readOnePageState, StateReadError } from './state-reader.mjs';
 import { createCliRunner, renderCommand } from './cli-runner.mjs';
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
+// Shared default for Figma-facing one-page CLIs (a:scope / b:extract):
+// real pages can take ~27s just to download, well past one-page's own
+// 20s DEFAULT_TIMEOUT_MS. Callers may override via options.timeoutMs.
+const DEFAULT_FIGMA_TIMEOUT_MS = 120_000;
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -253,7 +257,7 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
             args.push('--run-dir', state.runDir);
           }
           if (merged.envFile) args.push('--env-file', merged.envFile);
-          if (merged.timeoutMs) args.push('--timeout-ms', String(merged.timeoutMs));
+          args.push('--timeout-ms', String(merged.timeoutMs ?? DEFAULT_FIGMA_TIMEOUT_MS));
           return {
             stage: 'A',
             action: 'RUN_NEXT',
@@ -304,6 +308,7 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
         const rrA = inferRunRoot(state.runDir, mergedA);
         if (rrA) args.push('--run-root', rrA);
         if (mergedA.envFile) args.push('--env-file', mergedA.envFile);
+        args.push('--timeout-ms', String(mergedA.timeoutMs ?? DEFAULT_FIGMA_TIMEOUT_MS));
         return run('B1', 'B1 抽取设计稿清单与快照', 'b-extract', args);
       }
 
@@ -319,10 +324,12 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
 
       case 'B2-needs-input': {
         const count = Array.isArray(state.b2Questions) ? state.b2Questions.length : 0;
+        const questionsPath = state.entries?.b2?.questionsPath ?? null;
         return {
           stage: 'B2',
           action: 'SHOW_CARD',
-          summary: `B2 有 ${count || '若干'} 项必需信息待用户确认（needs-input），请展示 b2 卡片并用 b:answer 回填`,
+          summary: `B2 有 ${count || '若干'} 项必需信息待用户确认（needs-input），请展示 b2 卡片并用 b:answer 回填`
+            + (questionsPath ? `\nquestionsPath: ${questionsPath}` : ''),
           card_spec: 'b2-needs-input',
           reason: 'B2 result=needs-input',
         };
@@ -875,13 +882,14 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
       throw cliError(binName, result, parsed);
     }
     if (parsed) {
-      if (status === 'fail' || status === 'stopped' || parsed.ok === false) {
-        throw cliError(binName, result, parsed);
-      }
-      // needs-input is a legitimate terminal outcome (e.g. b-supplement):
-      // detectState will surface it on the next plan cycle.
+      // needs-input is a legitimate terminal outcome (e.g. b-supplement
+      // exits 0 with { ok:false, result:'needs-input' }): detectState
+      // surfaces the B2 questions card on the next plan cycle.
       if (status === 'needs-input') {
         return { ok: true, result, parsed };
+      }
+      if (status === 'fail' || status === 'stopped' || parsed.ok === false) {
+        throw cliError(binName, result, parsed);
       }
     }
     return { ok: true, result, parsed };
@@ -974,7 +982,7 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
     const targetRunRoot = merged.runRoot ?? scope?.pendingRunRoot ?? inferRunRoot(targetRunDir, merged);
     if (targetRunRoot) args.push('--run-root', targetRunRoot);
     if (merged.envFile) args.push('--env-file', merged.envFile);
-    if (options.timeoutMs) args.push('--timeout-ms', String(options.timeoutMs));
+    args.push('--timeout-ms', String(merged.timeoutMs ?? DEFAULT_FIGMA_TIMEOUT_MS));
     const result = runner.run('a-scope', args);
     if (!result.ok) throw cliError('a:scope', result, parseJsonResult(result.stdout));
     // The authoritative pending marker is consumed once scope.vN + stage-A

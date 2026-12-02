@@ -61,7 +61,7 @@ test('A-passed issues b-extract as first RUN_NEXT', async () => {
   const { engine } = makeEngine(rec);
   await engine.next({ workflow: 'one-page', runDir });
   assert.equal(rec.calls[0].ctx.binName, 'b-extract');
-  assert.deepEqual(rec.calls[0].argv.slice(2), ['--run-dir', runDir]);
+  assert.deepEqual(rec.calls[0].argv.slice(2), ['--run-dir', runDir, '--timeout-ms', '120000']);
   assert.match(rec.calls[0].argv.join(' '), /b-extract.mjs/);
 });
 
@@ -347,4 +347,228 @@ test('confirmD after C4 binds patched page pack/version and acceptance fingerpri
   // credential fingerprint binds the C4 patched binding
   const { dFingerprint: df } = await import('./helpers/one-page-fixture.mjs');
   assert.equal(cred.fingerprint, df({ c2, check: c4, scope, stage: 'C4', pageVersion: patchedPageVersion, files: patchedFiles }));
+});
+
+
+// ---------------------------------------------------------------------------
+// Issue #213: confirm() auto-chains to the next human gate; b-extract/a-scope
+// default --timeout-ms; b-supplement needs-input precedence.
+// ---------------------------------------------------------------------------
+
+const CONFIRM_WORDS = '范围摘要我核对过，范围指纹与确认文本一致，可以提交';
+
+// Drive the a-scope step-2 mock: writes stage-A so detectState lands on
+// A-passed and the auto-chain can resume at b-extract.
+function aScopeConfirmWritesStageA(calls, scopeVersion) {
+  return (argv, ctx) => {
+    calls.push({ argv, ctx });
+    const runDir = argv[argv.indexOf('--run-dir') + 1];
+    const aRec = mkStage({ stage: 'A', kind: 'scope', version: scopeVersion, path: 'scope.v1.json' });
+    writeJson(joinPath(runDir, 'stage-A-' + aRec.version + '.json'), aRec);
+    return { stdout: JSON.stringify({ ok: true, step: 'confirm', result: 'pass', runDir }), status: 0 };
+  };
+}
+
+// B2 needs-input: writes the real b-supplement layout (round dir +
+// b-supplement.json + needs-input stage record + questions.json).
+function bSupplementNeedsInput(runDir) {
+  mkdirSync(joinPath(runDir, 'b2.r1'), { recursive: true });
+  const rec = mkStage({ stage: 'B', round: 2, kind: 'b-supplement', path: joinPath(runDir, 'b2.r1', 'b-supplement.json'), result: 'needs-input' });
+  writeJson(joinPath(runDir, 'b2.r1', 'b-supplement.json'), { version: rec.output.version, recordDigest: '0'.repeat(64) });
+  writeJson(joinPath(runDir, 'b2.r1', 'questions.json'), [{ id: 'q-001', text: 'pick one' }]);
+  writeJson(joinPath(runDir, 'stage-B-' + rec.version + '.json'), rec);
+}
+
+test('confirm at A-scope-pending auto-chains B1->C3 and stops at the D gate', async () => {
+  const { runDir, scope } = buildRunDir({ stopAt: 'A-scope', multilang: false });
+  const calls = [];
+  const confirmA = aScopeConfirmWritesStageA(calls, scope.scopeVersion);
+  const execCli = (argv, ctx) => {
+    if (ctx.binName === 'a-scope') return confirmA(argv, ctx);
+    calls.push({ argv, ctx });
+    if (ctx.binName === 'b-supplement') {
+      advance(runDir, 'b-supplement');
+      return { stdout: JSON.stringify({ ok: true, result: 'pass' }), status: 0 };
+    }
+    advance(runDir, ctx.binName);
+    return { stdout: JSON.stringify({ status: 'pass' }), status: 0 };
+  };
+  const registry = createAdapterRegistry();
+  registry.register(createOnePageAdapter({ onePageDir, execCli }));
+  const engine = createWorkflowEngine({ registry, packageRoot });
+
+  const out = await engine.confirm({
+    workflow: 'one-page', runDir,
+    confirmationText: CONFIRM_WORDS,
+    actualFingerprint: scope.scopeVersion,
+    options: { shownFp: scope.scopeVersion },
+  });
+  // a single confirm carried the run through every machine step to the D gate.
+  assert.equal(out.action, 'WAIT_HUMAN');
+  assert.equal(out.stage, 'D');
+  const bins = calls.map((c) => c.ctx.binName);
+  assert.deepEqual(bins, ['a-scope', 'b-extract', 'b-supplement', 'b-handoff', 'c-assets', 'c-generate', 'c-check']);
+});
+
+test('confirm auto-chain stops at B2 needs-input SHOW_CARD with questionsPath', async () => {
+  const { runDir, scope } = buildRunDir({ stopAt: 'A-scope', multilang: false });
+  const calls = [];
+  const confirmA = aScopeConfirmWritesStageA(calls, scope.scopeVersion);
+  const execCli = (argv, ctx) => {
+    if (ctx.binName === 'a-scope') return confirmA(argv, ctx);
+    calls.push({ argv, ctx });
+    if (ctx.binName === 'b-supplement') {
+      // real b-supplement: exit 0 with { ok:false, result:'needs-input' }
+      bSupplementNeedsInput(runDir);
+      return { stdout: JSON.stringify({ ok: false, result: 'needs-input' }), status: 0 };
+    }
+    advance(runDir, ctx.binName);
+    return { stdout: JSON.stringify({ status: 'pass' }), status: 0 };
+  };
+  const registry = createAdapterRegistry();
+  registry.register(createOnePageAdapter({ onePageDir, execCli }));
+  const engine = createWorkflowEngine({ registry, packageRoot });
+
+  const out = await engine.confirm({
+    workflow: 'one-page', runDir,
+    confirmationText: CONFIRM_WORDS,
+    actualFingerprint: scope.scopeVersion,
+    options: { shownFp: scope.scopeVersion },
+  });
+  assert.equal(out.action, 'SHOW_CARD');
+  assert.equal(out.stage, 'B2');
+  assert.equal(out.card_spec, 'b2-needs-input');
+  // weak models get the questions file path directly, no directory guessing
+  assert.match(out.summary, /questionsPath: .*b2.r1.*questions.json/);
+  const bins = calls.map((c) => c.ctx.binName);
+  assert.deepEqual(bins, ['a-scope', 'b-extract', 'b-supplement']);
+});
+
+test('b-supplement needs-input with a NON-zero exit is still BLOCKED', async () => {
+  const { runDir, scope } = buildRunDir({ stopAt: 'A-scope', multilang: false });
+  const calls = [];
+  const confirmA = aScopeConfirmWritesStageA(calls, scope.scopeVersion);
+  const execCli = (argv, ctx) => {
+    if (ctx.binName === 'a-scope') return confirmA(argv, ctx);
+    calls.push({ argv, ctx });
+    if (ctx.binName === 'b-supplement') {
+      return { stdout: JSON.stringify({ ok: false, result: 'needs-input' }), status: 1, stderr: 'boom' };
+    }
+    advance(runDir, ctx.binName);
+    return { stdout: JSON.stringify({ status: 'pass' }), status: 0 };
+  };
+  const registry = createAdapterRegistry();
+  registry.register(createOnePageAdapter({ onePageDir, execCli }));
+  const engine = createWorkflowEngine({ registry, packageRoot });
+
+  const out = await engine.confirm({
+    workflow: 'one-page', runDir,
+    confirmationText: CONFIRM_WORDS,
+    actualFingerprint: scope.scopeVersion,
+    options: { shownFp: scope.scopeVersion },
+  });
+  assert.equal(out.action, 'BLOCKED');
+  assert.equal(out.read_doc, 'cli-step-failed');
+});
+
+test('confirm auto-chain hits the maxAutoSteps circuit breaker', async () => {
+  const fp = 'f'.repeat(64);
+  const adapter = {
+    id: 'loop-forever',
+    store: { confirmed: false },
+    async detectState() {
+      return this.store.confirmed
+        ? { stage: 'working', status: 'running', fingerprint: null, rework_count: 0 }
+        : { stage: 'gate', status: 'awaiting_human', fingerprint: fp, rework_count: 0 };
+    },
+    async planNext(state) {
+      if (state.stage === 'working') {
+        return { stage: 'working', action: 'RUN_NEXT', summary: 'spin', autoChain: true, step: { go: true } };
+      }
+      return { stage: state.stage, action: 'WAIT_HUMAN', summary: 'gate' };
+    },
+    async executeStep(step) {
+      if (step?.type === 'confirm') this.store.confirmed = true;
+      return { ok: true };
+    },
+    async planRework() { return { stage: 'x', action: 'WAIT_HUMAN', summary: 'n/a' }; },
+    mapErrorToCard() { return null; },
+  };
+  const registry = createAdapterRegistry();
+  registry.register(adapter);
+  const engine = createWorkflowEngine({ registry, packageRoot, maxAutoSteps: 3 });
+  const out = await engine.confirm({
+    workflow: 'loop-forever', runDir: '/tmp/loop',
+    confirmationText: 'I confirm the gate and approve continuing the run.',
+    actualFingerprint: fp,
+  });
+  assert.equal(out.action, 'BLOCKED');
+  assert.equal(out.read_doc, 'rework-loop-limit');
+});
+
+test('b-extract and a-scope default --timeout-ms 120000, options.timeoutMs wins', async () => {
+  const { runDir } = buildRunDir({ stopAt: 'A', multilang: false });
+  const { adapter } = makeEngine(makeCliRecorder());
+
+  // b-extract default
+  let state = await adapter.detectState(runDir);
+  let plan = adapter.planNext(state, {});
+  assert.equal(plan.step.bin, 'b-extract');
+  assert.equal(plan.step.args[plan.step.args.indexOf('--timeout-ms') + 1], '120000');
+
+  // caller override wins
+  plan = adapter.planNext(state, { timeoutMs: 180000 });
+  assert.equal(plan.step.args[plan.step.args.indexOf('--timeout-ms') + 1], '180000');
+
+  // a-scope step-1 default (cold start with full scope options)
+  const { runDir: emptyDir } = buildRunDir({ stopAt: 'empty' });
+  state = await adapter.detectState(emptyDir);
+  plan = adapter.planNext(state, {
+    url: 'https://figma.com/design/x?node-id=1-2',
+    languages: ['cn'], baseLanguage: 'cn', platform: 'pc',
+  });
+  assert.equal(plan.step.bin, 'a-scope');
+  assert.equal(plan.step.args[plan.step.args.indexOf('--timeout-ms') + 1], '120000');
+});
+
+test('confirm() auto-chain is a generic engine capability (mock adapter)', async () => {
+  const fp = 'e'.repeat(64);
+  const execCalls = [];
+  const adapter = {
+    id: 'generic-chain',
+    store: { confirmed: false, steps: 0 },
+    async detectState() {
+      if (!this.store.confirmed) {
+        return { stage: 'gate1', status: 'awaiting_human', fingerprint: fp, rework_count: 0 };
+      }
+      return this.store.steps < 2
+        ? { stage: 'working', status: 'running', fingerprint: null, rework_count: 0 }
+        : { stage: 'gate2', status: 'awaiting_human', fingerprint: 'a'.repeat(64), rework_count: 0 };
+    },
+    async planNext(state) {
+      if (state.stage === 'working') {
+        return { stage: 'working', action: 'RUN_NEXT', summary: 'auto step', autoChain: true, step: { bin: 'work' } };
+      }
+      return { stage: state.stage, action: 'WAIT_HUMAN', summary: 'gate ' + state.stage };
+    },
+    async executeStep(step) {
+      execCalls.push(step?.type === 'confirm' ? 'confirm' : 'step');
+      if (step?.type === 'confirm') this.store.confirmed = true;
+      else this.store.steps += 1;
+      return { ok: true };
+    },
+    async planRework() { return { stage: 'x', action: 'WAIT_HUMAN', summary: 'n/a' }; },
+    mapErrorToCard() { return null; },
+  };
+  const registry = createAdapterRegistry();
+  registry.register(adapter);
+  const engine = createWorkflowEngine({ registry, packageRoot });
+  const out = await engine.confirm({
+    workflow: 'generic-chain', runDir: '/tmp/gen',
+    confirmationText: 'I confirm the gate and approve continuing.',
+    actualFingerprint: fp,
+  });
+  assert.equal(out.action, 'WAIT_HUMAN');
+  assert.equal(out.stage, 'gate2');
+  assert.deepEqual(execCalls, ['confirm', 'step', 'step']);
 });
