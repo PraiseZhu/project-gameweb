@@ -134,3 +134,85 @@ test('--adapter-module rejects a missing file', () => {
   const out = parseStdout(result);
   assert.equal(out.action, 'BLOCKED');
 });
+
+// ---- --feedback-file / --options-file ---------------------------------------
+
+test('--feedback-file reads a real JSON file', async () => {
+  const { writeFileSync, mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'wf-fb-'));
+  const fb = join(dir, 'feedback.json');
+  writeFileSync(fb, JSON.stringify({ kind: 'design' }));
+  const result = runCli(['rework', '--workflow', 'one-page', '--run-dir', 'C:/Users/XINDONG/AppData/Local/Temp/run', '--feedback-file', fb]);
+  // runDir does not exist -> engine reports a BLOCKED, but the flag itself parsed.
+  const out = parseStdout(result);
+  assert.equal(out.schema, 'workflow-next/v1');
+  assert.doesNotMatch(out.summary, /feedback-file|not valid JSON|cannot read file/);
+});
+
+test('--feedback-file missing file is BLOCKED exit 2', () => {
+  const result = runCli(['rework', '--workflow', 'one-page', '--run-dir', 'C:/Users/XINDONG/AppData/Local/Temp/run', '--feedback-file', '/does/not/exist.json']);
+  assert.equal(result.status, 2);
+  const out = parseStdout(result);
+  assert.equal(out.action, 'BLOCKED');
+  assert.match(out.summary, /cannot read file/);
+});
+
+test('--feedback-file non-JSON content is BLOCKED exit 2', async () => {
+  const { writeFileSync, mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'wf-fb-'));
+  const fb = join(dir, 'bad.json');
+  writeFileSync(fb, '{oops');
+  const result = runCli(['rework', '--workflow', 'one-page', '--run-dir', 'C:/Users/XINDONG/AppData/Local/Temp/run', '--feedback-file', fb]);
+  assert.equal(result.status, 2);
+  assert.equal(parseStdout(result).action, 'BLOCKED');
+});
+
+test('--feedback-file array JSON is BLOCKED exit 2', async () => {
+  const { writeFileSync, mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'wf-fb-'));
+  const fb = join(dir, 'arr.json');
+  writeFileSync(fb, '[1,2]');
+  const result = runCli(['rework', '--workflow', 'one-page', '--run-dir', 'C:/Users/XINDONG/AppData/Local/Temp/run', '--feedback-file', fb]);
+  assert.equal(result.status, 2);
+  const out = parseStdout(result);
+  assert.match(out.summary, /must be a JSON object/);
+});
+
+test('--feedback-json + --feedback-file together is BLOCKED exit 2', async () => {
+  const { writeFileSync, mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'wf-fb-'));
+  const fb = join(dir, 'feedback.json');
+  writeFileSync(fb, '{}');
+  const result = runCli(['rework', '--workflow', 'one-page', '--run-dir', 'C:/Users/XINDONG/AppData/Local/Temp/run', '--feedback-file', fb, '--feedback-json', '{}']);
+  assert.equal(result.status, 2);
+  const out = parseStdout(result);
+  assert.match(out.summary, /cannot be used together/);
+});
+
+test('--options-json + --options-file together is BLOCKED exit 2', async () => {
+  const { writeFileSync, mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'wf-opt-'));
+  const opt = join(dir, 'options.json');
+  writeFileSync(opt, '{}');
+  const result = runCli(['status', '--workflow', 'one-page', '--run-dir', 'C:/Users/XINDONG/AppData/Local/Temp/run', '--options-file', opt, '--options-json', '{}']);
+  assert.equal(result.status, 2);
+  const out = parseStdout(result);
+  assert.match(out.summary, /cannot be used together/);
+});
+
+test('--options-file missing file is BLOCKED exit 2', () => {
+  const result = runCli(['status', '--workflow', 'one-page', '--run-dir', 'C:/Users/XINDONG/AppData/Local/Temp/run', '--options-file', '/does/not/exist.json']);
+  assert.equal(result.status, 2);
+  const out = parseStdout(result);
+  assert.match(out.summary, /cannot read file/);
+});

@@ -10,8 +10,10 @@ Trigger: driving any registered multi-stage workflow (start, next step, status, 
 Entry command (the only entry):
 
 ```bash
-npm --prefix standards/workflow-runner run wf -- <start|next|status|confirm|rework> --workflow <id> --run-dir <dir> [--confirmation <text>] [--fingerprint <sha256>] [--feedback-json <json>] [--options-json <json>]
+npm --prefix standards/workflow-runner run wf -- <start|next|status|confirm|rework> --workflow <id> --run-dir <dir> [--confirmation <text>] [--fingerprint <sha256>] [--feedback-json <json> | --feedback-file <path>] [--options-json <json> | --options-file <path>]
 ```
+
+Prefer `--feedback-file`/`--options-file` for JSON payloads to avoid shell quoting. Pick the subcommand by intent: `status` to inspect progress, `next` to advance, `rework` for ANY change/rework request (including "just edit the file") so the kernel routes or blocks it, `confirm` only with the user's real words.
 
 Output is one `workflow-next/v1` JSON object per run. Read `action` and follow exactly one row:
 
