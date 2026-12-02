@@ -185,3 +185,29 @@ test('CLI 写出确定性双产物，失败目录没有插件计划', t => {
   assert.equal(blocked.status, 1);
   assert.throws(() => readFileSync(join(cwd, 'blocked', 'apply-plan.json')), { code: 'ENOENT' });
 });
+
+test('母版传播遇到明确静态或未选的实例时保留原稿', () => {
+  const source = snapshot([
+    instance('1:1', 'master', [text('I1:1;5:6', 'Title', '1')]),
+    instance('2:2', 'master', [text('I2:2;5:6', 'Title', '2')]),
+  ], [component('master', 'grp/card', [text('5:6', 'Title', '1')])]);
+  for (const other of [{}, { 'I2:2;5:6': 'static' }]) {
+    const result = buildDynamicRenamePlan(source, { answers: { 'I1:1;5:6': dynamic('chosen'), ...other } });
+    assert.equal(result.preflight.ok, true, JSON.stringify(result.preflight));
+    assert.deepEqual(result.plan.entries, []);
+    assert.equal(result.manualActions[0].code, 'MASTER_STATIC_CONFLICT');
+    assert.deepEqual(result.manualActions[0].nodes.map(row => row.nodeId), ['I1:1;5:6', 'I2:2;5:6']);
+  }
+});
+
+test('样本中同名根字段和对象内字段分别按所选路径编译', () => {
+  const source = snapshot([node('group', 'grp/group@data=object:person', [text('title', 'Title', '1')])]);
+  for (const [path, expected] of [['name', '$.name'], ['person.name', '$.person.name']]) {
+    const result = buildDynamicRenamePlan(source, {
+      apiSample: { name: 'selected', person: { name: 'wrong' } },
+      answers: { title: dynamic(path) },
+    });
+    assert.equal(result.preflight.ok, true, JSON.stringify(result.preflight));
+    assert.equal(result.plan.entries[0].to, 'Title@field=' + expected);
+  }
+});

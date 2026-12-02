@@ -45,7 +45,22 @@ export function shareFields(fields, tree, { warn, canEdit, sample, boundStates }
   }
   const contexts = new Map();
   const plans = [];
+  const propagation = new Map();
+  for (const row of tree.byId.values()) {
+    if (!row.instance) continue;
+    const master = masterOf(row, tree);
+    if (!groups.has(master)) continue;
+    if (!propagation.has(master)) propagation.set(master, []);
+    propagation.get(master).push(row);
+  }
   for (const [master, desired] of groups) {
+    const selected = new Set(desired.map(field => field.row));
+    const staticRows = (propagation.get(master) ?? []).filter(row => !selected.has(row));
+    if (staticRows.length) {
+      warn('MASTER_STATIC_CONFLICT', [...desired, ...staticRows.map(row => ({ row, path: 'static' }))],
+        '改母版会同时改动未选动态的实例。请统一选择，或先分离需独立标注的实例。');
+      continue;
+    }
     const paths = [...new Set(desired.map(field => field.path))];
     if (paths.length === 1) {
       plans.push({ master, desired, path: paths[0], anchors: [] });

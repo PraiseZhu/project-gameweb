@@ -31,7 +31,7 @@ export function sampleFields(sample, tokens = [], catalog = new Map(), collectIt
       row.items = [...items.values()];
     }
   } else if (type === 'object') {
-    for (const [key, value] of Object.entries(sample)) sampleFields(value, [...tokens, key], catalog, collectItems);
+    for (const key of Object.keys(sample).sort()) sampleFields(sample[key], [...tokens, key], catalog, collectItems);
   } else if (!row.values.includes(sample)) {
     row.values.push(sample);
   }

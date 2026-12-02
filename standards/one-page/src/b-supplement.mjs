@@ -17,13 +17,14 @@ import {
 import { parseArgv, prepareEnv } from './a-scope.mjs';
 import { loadProjectConfig, writeProjectConfigAtomic } from './project-config.mjs';
 import { collectB2 } from './b-collect.mjs';
-import { canonicalJson } from './canonical.mjs';
+import { canonicalJson, sha256Hex } from './canonical.mjs';
+import { dynamicNamingFiles } from './b-dynamic-naming.mjs';
 
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const DEFAULT_RUN_ROOT = resolve(PACKAGE_ROOT, '../..');
 
 export const USAGE = `用法：
-  npm --prefix standards/one-page run b:supplement -- --run-dir <A/B1 的运行目录>
+  npm --prefix standards/one-page run b:supplement -- --run-dir <A/B1 的运行目录> [--dynamic-naming]
 
 读最新有效 B1 记录，把稿上定不了的项合并成卡片。可选 --l10n-snapshot <飞书表快照>。字体文件按配置 fonts.resources[].file 相对项目配置目录读取。
 不出交接包。`;
@@ -135,7 +136,10 @@ async function runBSupplementInner(options) {
   const collected = collectB2({
     snapshot: materials.snapshot,
     scope: materials.scope,
-    config: loaded.config,
+    config: options.dynamicNaming === true ? {
+      ...loaded.config,
+      meta: { ...loaded.config.meta, dynamicNaming: { ...loaded.config.meta?.dynamicNaming, enabled: true } },
+    } : loaded.config,
     l10nSnapshot: l10n,
     configDir: dirname(loaded.path),
     fontDiscovery: options.fontDiscovery,
@@ -186,6 +190,24 @@ function writeB2Outputs({ dir, runId, allocated, materials, collected, config, l
   const sampleIndexPath = join(outDir, 'data-samples.json');
   const dataCheckPath = join(outDir, 'data-check.json');
   const supplementPath = join(outDir, 'b-supplement.json');
+  const namingArtifacts = {};
+  const namingFiles = dynamicNamingFiles(collected.dynamicNaming);
+  assertNoSecret(namingFiles, secret);
+  for (const [end, files] of Object.entries(namingFiles)) {
+    const endDir = join(outDir, 'dynamic-naming', end);
+    mkdirSync(endDir, { recursive: true });
+    namingArtifacts[end] = {};
+    for (const [key, { filename, value, text }] of Object.entries(files)) {
+      const path = join(endDir, filename);
+      if (text) {
+        writeFileSync(path, value, { encoding: 'utf8', flag: 'wx' });
+        namingArtifacts[end][key] = { path: resolve(path), digest: sha256Hex(value) };
+      } else {
+        writeJsonFile(path, value);
+        namingArtifacts[end][key] = artifact(path);
+      }
+    }
+  }
   let l10nPath = null;
   assertNoSecret(collected.questions, secret);
   assertNoSecret(collected.translations, secret);
@@ -220,6 +242,7 @@ function writeB2Outputs({ dir, runId, allocated, materials, collected, config, l
       dataContract: artifact(dataContractPath),
       sampleIndex: artifact(sampleIndexPath),
       dataCheck: artifact(dataCheckPath),
+      ...(Object.keys(namingArtifacts).length ? { dynamicNaming: namingArtifacts } : {}),
     },
     completionContract: 'b2-input-completion/v1',
   });
@@ -289,13 +312,15 @@ function writeB2Outputs({ dir, runId, allocated, materials, collected, config, l
     problemsPath: resolve(problemsPath),
     stageVersion: stageDraft.version,
     problems: collected.problems,
+    ...(Object.keys(namingArtifacts).length ? { dynamicNaming: namingArtifacts } : {}),
   };
 }
 
 export async function main(argv, extras = {}) {
+  const dynamicNaming = argv.includes('--dynamic-naming');
   let args;
   try {
-    args = parseArgv(argv);
+    args = parseArgv(argv.filter(arg => arg !== '--dynamic-naming'));
   } catch (err) {
     return emitStopped(err, extras);
   }
@@ -312,6 +337,7 @@ export async function main(argv, extras = {}) {
     runRoot: args.runRoot,
     runDir: args.runDir,
     runId: args.runId,
+    dynamicNaming,
     l10nSnapshot: args.l10nSnapshot,
     tokenValue: extras.tokenValue,
     fontDiscovery: extras.fontDiscovery,

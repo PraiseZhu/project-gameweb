@@ -23,6 +23,7 @@ export const QUESTION_TYPES = Object.freeze([
   'l10n-batches',
   'l10n-choice',
   'data-static-or-dynamic',
+  'dynamic-naming',
   'data-contract-exception',
 ]);
 
@@ -57,6 +58,7 @@ export function fingerprintOf(card) {
     suggested: card.suggested ?? null,
     prompt: card.prompt ?? null,
     ...(card.fontNeeds ? { fontNeeds: card.fontNeeds } : {}),
+    ...(card.type === 'dynamic-naming' ? { candidate: card.candidate, apiPaths: card.apiPaths } : {}),
   });
 }
 

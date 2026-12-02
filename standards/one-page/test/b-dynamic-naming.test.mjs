@@ -23,3 +23,20 @@ test('B2 快照与编译清单共用同一向导和改名产物', () => {
   assert.deepEqual(fromInventory.plan, expected.plan, JSON.stringify(fromInventory.preflight));
   assert.equal(fromInventory.markdown, expected.markdown);
 });
+
+test('B2 清单按 ID 合并页面节点与同级组件定义并保留变体', () => {
+  const ready = frame('variant-ready', 'Stage=ready', [], { type: 'COMPONENT' });
+  const done = frame('variant-done', 'Stage=done', [], { type: 'COMPONENT' });
+  const set = frame('set', 'grp/states', [ready, done], {
+    type: 'COMPONENT_SET', componentPropertyDefinitions: { Stage: { type: 'VARIANT', variantOptions: ['ready', 'done'] } },
+  });
+  const instance = frame('card', 'grp/card', [], { type: 'INSTANCE', componentId: ready.id });
+  const document = frame('page', 'cn_pc', [frame('home', 'sec/1-Home', [instance]), set]);
+  const snapshot = { document, fileKey: 'example-file', sectionId: 'page' };
+  const inventory = compileOnePage(document, { requestedNodeId: 'page', fileKey: snapshot.fileKey });
+  const expected = collectB2DynamicNaming({ snapshot });
+  assert(expected.candidates.some(row => row.kind === 'state' && row.nodeId === instance.id));
+  assert.deepEqual(collectB2DynamicNaming({ inventory }), expected);
+  const answers = { card: { choice: 'dynamic', path: 'state' } };
+  assert.deepEqual(collectB2DynamicNaming({ inventory, answers }), collectB2DynamicNaming({ snapshot, answers }));
+});

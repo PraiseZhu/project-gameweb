@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { allNodesOf } from '../inventory.mjs';
 import { matchEntries, validatePlan } from '../../plugin/apply-plan.mjs';
 import { compileOnePage, validateOnePageData } from './compile.mjs';
@@ -37,21 +38,27 @@ function listContext(candidate, rowsById, lists) {
   return { ...list, slot: list.candidate.itemIds.indexOf(item.node.id) };
 }
 
-function selectedPath(raw, fallback, sample, context) {
+function selectedPath(raw, fallback, sample, context, row) {
   if (sample !== undefined && raw == null) throw new Error('接口样本模式需要明确选择字段路径');
   const path = parseDataPath(raw ?? fallback);
-  if (!context) return path.raw;
-  const parent = parseDataPath(context.path).tokens;
-  if (path.tokens.length > parent.length + 1 && parent.every((key, i) => key === path.tokens[i])
+  const parent = context && parseDataPath(context.path).tokens;
+  if (parent && path.tokens.length > parent.length + 1 && parent.every((key, i) => key === path.tokens[i])
       && typeof path.tokens[parent.length] === 'number') {
     const index = path.tokens[parent.length];
     if (context.kind === 'slots' && index !== context.slot) throw new Error('接口字段属于其他固定槽位');
     if (sample !== undefined && !valuesAtPath(sample, path.tokens).some(value => value !== undefined)) {
       throw new Error('接口样本中缺少所选数组字段');
     }
-    return pathName(path.tokens.slice(parent.length + 1));
+    const tokens = path.tokens.slice(parent.length + 1);
+    return { path: pathName(tokens), intent: sample === undefined ? null : { tokens, context } };
   }
-  return path.raw;
+  if (sample === undefined) return { path: path.raw };
+  const root = path.absolute || !context || valuesAtPath(sample, path.tokens).some(value => value !== undefined);
+  const scoped = context || [row, ...ancestors(row)].some(node => node.parsed.params.data?.startsWith('object:'));
+  const canonical = pathName(path.tokens);
+  const declaration = root && scoped && !path.absolute
+    ? '$' + (canonical.startsWith('[') ? '' : '.') + canonical : path.raw;
+  return { path: declaration, intent: { tokens: path.tokens, context: root ? null : context } };
 }
 
 function selectedState(candidate, answer) {
@@ -102,10 +109,24 @@ function compilerPreflight(tree, entries, config, sample, expected) {
   const diagnostics = (inventory.issues || []).filter(issue => dynamicCode.test(issue.code)
     || (issue.code === 'NAME' && (touched.has(issue.nodeId) || /@(data|field|state|show|template)\b/.test(issue.message))));
   const nodes = new Map(all.map(node => [node.id, node]));
-  for (const { row, key } of expected) {
+  for (const { row, key, intent } of expected) {
     const node = nodes.get(row.node.id);
-    if (!(key === 'data' ? node?.dataBinding : key === 'template' ? node?.params?.template : node?.bindings?.[key])) {
+    const binding = key === 'data' ? node?.dataBinding : key === 'template' ? node?.params?.template : node?.bindings?.[key];
+    if (!binding) {
       diagnostics.push({ code: 'DATA_BINDING_MISSING', nodeId: row.node.id, message: '编译结果缺少 @' + key });
+    } else if (intent) {
+      const { tokens, context } = intent;
+      const actual = binding.path;
+      const listId = context?.candidate.nodeId;
+      const parent = listId && nodes.get(listId)?.dataBinding?.path;
+      const item = parent && actual?.[parent.length];
+      const matches = context
+        ? parent && isDeepStrictEqual(actual?.slice(0, parent.length), parent)
+          && (context.kind === 'list' ? item?.itemOf === listId : item?.slotOf === listId
+            && (item.field ? item.key === nodes.get(listId).dataBinding.mapping.keys[context.slot] : item.index === context.slot))
+          && isDeepStrictEqual(actual.slice(parent.length + 1), tokens)
+        : isDeepStrictEqual(actual, tokens);
+      if (!matches) diagnostics.push({ code: 'DATA_SAMPLE_BINDING_PATH', nodeId: row.node.id, message: '编译路径与接口所选字段不一致' });
     }
   }
   if (sample !== undefined) {
@@ -250,7 +271,7 @@ export function buildDynamicRenamePlan(snapshot, options = {}) {
       }
       const kind = answer.choice;
       if (!['list', 'slots'].includes(kind)) throw new Error('列表选项须为 static、list 或 slots');
-      const path = selectedPath(answer.path, candidate.suggestedPath, sample);
+      const { path, intent } = selectedPath(answer.path, candidate.suggestedPath, sample, null, row);
       const item = tree.byId.get(candidate.templateId);
       const marked = candidate.itemIds.filter(id => tree.byId.get(id).parsed.params.template);
       if (!item || (kind === 'list' && marked.length > 1) || (kind === 'slots' && marked.length)) throw new Error('需要合法的直属 item/ 与唯一可变列表模板');
@@ -267,7 +288,7 @@ export function buildDynamicRenamePlan(snapshot, options = {}) {
         if (config.dataContract?.exceptions?.[display]?.missing === undefined) bindingConfig(config, row, 'missing', 'design-default');
       }
       if (rename(row, 'data', kind + ':' + path, candidate)) {
-        expected.push({ row, key: 'data' });
+        expected.push({ row, key: 'data', intent });
         if (kind === 'list' && rename(item, 'template', true, candidate)) expected.push({ row: item, key: 'template' });
         lists.set(candidate.nodeId, { candidate, kind, path });
       }
@@ -287,9 +308,9 @@ export function buildDynamicRenamePlan(snapshot, options = {}) {
         throw new Error('可变列表字段须位于代表模板内');
       }
       const fallback = candidate.listId && !scope ? fieldWord(tree.byId.get(candidate.listId).parsed.label, 'items') + '.' + candidate.suggestedPath : candidate.suggestedPath;
-      const path = selectedPath(answer.path, fallback, sample, scope);
+      const { path, intent } = selectedPath(answer.path, fallback, sample, scope, row);
       if (candidate.kind === 'text' || candidate.kind === 'image') {
-        fields.push({ row, candidate, path, listContext: scope });
+        fields.push({ row, candidate, path, intent, listContext: scope });
         continue;
       }
       const key = candidate.kind;
@@ -300,7 +321,7 @@ export function buildDynamicRenamePlan(snapshot, options = {}) {
       const state = key === 'state' ? selectedState(candidate, answer) : null;
       if (rename(row, key, path, candidate)) {
         if (state) bindingConfig(config, row, 'state', state);
-        expected.push({ row, key });
+        expected.push({ row, key, intent });
       }
     } catch (error) {
       diagnostics.push({ code: 'DATA_ANSWER', nodeId: row.node.id, message: error.message });
@@ -313,7 +334,7 @@ export function buildDynamicRenamePlan(snapshot, options = {}) {
         for (const { instance, prefix } of anchors) {
           if (rename(instance, 'data', 'object:' + prefix, desired[0].candidate)) expected.push({ row: instance, key: 'data' });
         }
-        for (const { row } of desired) expected.push({ row, key: 'field' });
+        for (const { row, intent } of desired) expected.push({ row, key: 'field', intent });
       }
     } catch (error) {
       diagnostics.push({ code: 'DATA_ANSWER', nodeId: master.node.id, message: error.message });

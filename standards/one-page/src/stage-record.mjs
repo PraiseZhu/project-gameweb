@@ -12,6 +12,7 @@ import {
   INVENTORY_SCHEMA as ONEPAGE_INVENTORY_SCHEMA,
 } from '../../figma-naming/spec/onepage.mjs';
 import { collectB2 } from './b-collect.mjs';
+import { dynamicNamingFiles } from './b-dynamic-naming.mjs';
 import { checkHandoff } from './handoff-check.mjs';
 import { checkDelta } from './delta-check.mjs';
 import { ASSET_STAGE, checkAssets } from './assets-manifest.mjs';
@@ -894,6 +895,28 @@ function verifyBSupplementOutputInner(output, record, recordPath, fontDiscovery)
   }
   if (!sameCanonical(collected.questions, questions.value)) {
     return { ok: false, reason: 'questions 与当前 B1/配置派生结果不一致' };
+  }
+  const namingFiles = dynamicNamingFiles(collected.dynamicNaming);
+  const namingArtifacts = arts.dynamicNaming ?? {};
+  if (!sameCanonical(Object.keys(namingFiles).sort(), Object.keys(namingArtifacts).sort())) {
+    return { ok: false, reason: '动态标注成果与当前 B2 轮次不一致' };
+  }
+  for (const [end, files] of Object.entries(namingFiles)) {
+    const artifacts = namingArtifacts[end] ?? {};
+    if (!sameCanonical(Object.keys(files).sort(), Object.keys(artifacts).sort())) {
+      return { ok: false, reason: '动态标注成果文件不完整' };
+    }
+    for (const [key, { filename, value, text }] of Object.entries(files)) {
+      const artifact = artifacts[key];
+      const expectedPath = join(dirname(record.output.path), 'dynamic-naming', end, filename);
+      if (artifact?.path !== expectedPath || !inB2(artifact.path).ok) {
+        return { ok: false, reason: '动态标注成果不在本轮目录' };
+      }
+      const digest = text ? sha256Hex(readFileSync(artifact.path, 'utf8')) : readJsonFileDigest(artifact.path);
+      if (digest !== artifact.digest || digest !== sha256Hex(value)) {
+        return { ok: false, reason: '动态标注成果内容与复查不一致' };
+      }
+    }
   }
   if (!sameCanonical(collected.todos, todos.value)) {
     return { ok: false, reason: 'todos 与当前派生结果不一致' };
