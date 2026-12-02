@@ -38,9 +38,22 @@ function materializeCredential(runDirReal, name, payload) {
 // can resolve the human gate.
 const A_SCOPE_PENDING_SCHEMA = 'wf-runner-a-scope-pending/v1';
 const A_SCOPE_PENDING_FILE = 'a-scope-pending.json';
+// Single-hop redirect marker: when the caller's scratch dir differs from the
+// a:scope-allocated run dir, the scratch keeps ONLY this pointer and the state
+// reader follows exactly one hop to the authoritative dir. No second pending
+// copy exists to drift or deadlock.
+const RUN_POINTER_SCHEMA = 'wf-runner-run-pointer/v1';
+const RUN_POINTER_FILE = 'run-pointer.json';
 function aScopePendingPath(runDirReal) { return join(runnerScratchDir(runDirReal), A_SCOPE_PENDING_FILE); }
+function runPointerPath(runDirReal) { return join(runnerScratchDir(runDirReal), RUN_POINTER_FILE); }
 function writeAScopePending(runDirReal, pending) {
   writeFileSync(aScopePendingPath(runDirReal), JSON.stringify(pending, null, 2) + '\n');
+}
+function writeRunPointer(runDirReal, targetRunDir) {
+  writeFileSync(runPointerPath(runDirReal), JSON.stringify({
+    schema: RUN_POINTER_SCHEMA,
+    targetRunDir,
+  }, null, 2) + '\n');
 }
 function clearAScopePending(runDirReal) {
   try { rmSync(aScopePendingPath(runDirReal)); } catch { /* absent */ }
@@ -835,10 +848,15 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
           runRoot: inferRunRoot(allocatedDir, state?.options ?? {})
             ?? (state?.runDir ? resolve(state.runDir) : null),
         };
+        // Authoritative pending lives ONLY at the allocated dir; the caller's
+        // scratch gets a single-hop run-pointer instead of a second pending
+        // copy (two drifting copies deadlocked mixed-path confirm flows).
         writeAScopePending(allocatedDir, pending);
         if (state?.runDir) {
           const callerReal = realpathSync(resolve(state.runDir));
-          if (callerReal !== allocatedDir) writeAScopePending(callerReal, pending);
+          if (callerReal !== allocatedDir) {
+            writeRunPointer(callerReal, allocatedDir);
+          }
         }
         return { ok: true, result, parsed, runDir: allocatedDir };
       }
@@ -933,7 +951,7 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
     // be supplied explicitly by the caller. Never fall back to the on-disk
     // fingerprint, which would rubber-stamp whatever is there.
     const shownFp = options.shownFp ?? options.shown_fp ?? credential?.fingerprint;
-    if (typeof shownFp !== 'string' || !/^[0-9a-f]{8,64}$/.test(shownFp)) {
+    if (typeof shownFp !== 'string' || !/^[0-9a-f]{12,64}$/.test(shownFp)) {
       const err = new Error('A-scope confirm requires the fingerprint prefix the user was shown (options.shownFp); refusing to derive it from disk');
       err.code = 'MISSING_INPUT';
       throw err;
@@ -959,13 +977,11 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
     if (options.timeoutMs) args.push('--timeout-ms', String(options.timeoutMs));
     const result = runner.run('a-scope', args);
     if (!result.ok) throw cliError('a:scope', result, parseJsonResult(result.stdout));
-    // The pending marker is consumed once scope.vN + stage-A exist; clear it
-    // from both the allocated dir and the dir the caller originally used.
+    // The authoritative pending marker is consumed once scope.vN + stage-A
+    // exist. The caller's run-pointer is intentionally kept: after confirm it
+    // keeps redirecting scratch -> allocated so mixed-path callers still land
+    // on the same run instead of revalidating a second runDir.
     clearAScopePending(targetRunDir);
-    if (state.runDir) {
-      const callerReal = realpathSync(resolve(state.runDir));
-      if (callerReal !== realpathSync(resolve(targetRunDir))) clearAScopePending(callerReal);
-    }
     return { ok: true, result, runDir: targetRunDir };
   }
 

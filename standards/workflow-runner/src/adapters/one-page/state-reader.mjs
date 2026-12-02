@@ -536,9 +536,48 @@ function readAScopePending(runDirReal) {
     if (stat.isSymbolicLink() || !stat.isFile()) return null;
     const parsed = JSON.parse(readFileSync(path, 'utf8'));
     if (!isPlainObject(parsed)) return null;
+    if (parsed.schema !== A_SCOPE_PENDING_SCHEMA) return null;
     if (!isDigest(parsed.fingerprint)) return null;
     if (!isPlainObject(parsed.summary)) return null;
+    // The pending run dir must still exist as a real (non-symlink) directory;
+    // a deleted or poisoned target fails closed back to stage 'empty'.
+    if (typeof parsed.runDir !== 'string' || !parsed.runDir.trim()) return null;
+    const target = resolve(parsed.runDir);
+    if (!existsSync(target)) return null;
+    const targetStat = lstatSync(target);
+    if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) return null;
     return parsed;
+  } catch {
+    return null;
+  }
+}
+
+// ---- single-hop run-pointer redirect -----------------------------------------
+// Written by the adapter at <scratch>.wf-runner/run-pointer.json when a:scope
+// allocated a DIFFERENT run dir than the one the caller passed. Reading an
+// otherwise-empty dir follows exactly ONE hop (no recursion, so a pointer loop
+// can never form) to the authoritative run dir.
+const RUN_POINTER_SCHEMA = 'wf-runner-run-pointer/v1';
+const RUN_POINTER_FILE = 'run-pointer.json';
+
+function readRunPointer(runDirReal) {
+  const path = join(runDirReal + '.wf-runner', RUN_POINTER_FILE);
+  if (!existsSync(path)) return null;
+  try {
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink() || !stat.isFile()) return null;
+    const parsed = JSON.parse(readFileSync(path, 'utf8'));
+    if (!isPlainObject(parsed)) return null;
+    if (parsed.schema !== RUN_POINTER_SCHEMA) return null;
+    const target = parsed.targetRunDir;
+    if (typeof target !== 'string' || !target.trim()) return null;
+    const targetAbs = resolve(target);
+    if (!existsSync(targetAbs)) return null;
+    const targetStat = lstatSync(targetAbs);
+    if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) return null;
+    const targetReal = realpathSync(targetAbs);
+    if (targetReal === runDirReal) return null;
+    return targetReal;
   } catch {
     return null;
   }
@@ -559,7 +598,19 @@ export function readOnePageState(runDir, options = {}) {
   if (!stat.isDirectory()) {
     throw new StateReadError(`运行目录不是目录: ${runDir}`, 'MISSING_INPUT');
   }
-  const runDirReal = realpathSync(absolute);
+  let runDirReal = realpathSync(absolute);
+
+  // A bare scratch dir may carry only a single-hop run-pointer written when
+  // the authoritative run dir was allocated elsewhere. Follow it once (never
+  // recursively) so every entry point lands on the same run.
+  {
+    const pointer = readRunPointer(runDirReal);
+    if (pointer && !existsSync(join(runDirReal, 'run.json'))
+        && scanScopeFiles(runDirReal).length === 0
+        && scanTopLevelStageFiles(runDirReal).length === 0) {
+      runDirReal = pointer;
+    }
+  }
 
   const identity = readRunIdentity(runDirReal);
   const scopes = scanScopeFiles(runDirReal);
