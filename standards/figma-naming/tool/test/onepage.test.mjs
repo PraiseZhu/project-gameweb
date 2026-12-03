@@ -337,3 +337,50 @@ test('节点诊断带所属 sec 编号，无所属屏为 null，配置级诊断�
   const configIssue = compile([node('title', 'title/标题')], { extra: {} }).issues.find((row) => row.code === 'CONFIG_KEY');
   assert.equal(Object.hasOwn(configIssue, 'section'), false);
 });
+
+test('title 允许组件实例/母版；组件母版定义不误报页面落位和动作缺失，页面实例仍严格校验', () => {
+  const titleMaster = node('comp-title', 'title/标题模块', [text('t-copy', '标题', '标题')], { type: 'COMPONENT' });
+  const itemMaster = node('comp-item', 'item/选手', [text('m-name', 'name@field=name', 'A')], { type: 'COMPONENT' });
+  const tabVarA = node('tab-a', 'prop=国服', [], { type: 'COMPONENT' });
+  const tabVarB = node('tab-b', 'prop=亚服', [], { type: 'COMPONENT' });
+  const tabSet = node('set-tab', 'tab/切换按钮', [tabVarA, tabVarB], { type: 'COMPONENT_SET' });
+  const btnVar = node('btn-v', 'state=normal', [], { type: 'COMPONENT' });
+  const btnSet = node('set-btn', 'btn/社媒按钮', [btnVar], { type: 'COMPONENT_SET' });
+
+  const titleInst = node('inst-title', 'title/标题模块', [text('I-t', '标题', '标题')], { type: 'INSTANCE', componentId: 'comp-title' });
+  const list = node('list-p', 'list/选手@data=list:players', [
+    node('inst-item', 'item/选手@template', [text('I-n', 'name@field=name', 'A')], { type: 'INSTANCE', componentId: 'comp-item' }),
+  ], { layoutMode: 'HORIZONTAL' });
+  const sw = node('sw-1', 'switch/赛区', [
+    node('inst-tab', 'tab/切换按钮', [], { type: 'INSTANCE', componentId: 'tab-a' }),
+  ]);
+  const btnInst = node('inst-btn', 'btn/社媒按钮@link=twitter', [], { type: 'INSTANCE', componentId: 'btn-v' });
+
+  const doc = node('page', 'cn_pc', [
+    node('s1', 'sec/1-首页'),
+    node('s2', 'sec/2-内容', [titleInst, list, sw, btnInst]),
+    titleMaster, itemMaster, tabSet, btnSet,
+  ]);
+  const okInv = compileOnePage(doc, {
+    requestedNodeId: 'page',
+    config: { links: { twitter: { url: null } } },
+    data: { players: [{ name: 'Alice' }] },
+  });
+  good(okInv);
+  assert.equal(okInv.bindings.filter((b) => b.type === 'field').length, 1);
+  assert.equal(okInv.bindings.find((b) => b.type === 'field').node.scope, 'page');
+
+  // 非容器图层标 title 仍阻断；页面里游离的 item 实例和无动作 btn 实例仍阻断
+  assert(has(compile([text('bad-title', 'title/纯文字', '标题')]), 'TITLE_FRAME'));
+  const badPage = node('page', 'cn_pc', [
+    node('s1', 'sec/1-首页'),
+    node('s2', 'sec/2-内容', [
+      node('orphan-item', 'item/选手', [], { type: 'INSTANCE', componentId: 'comp-item' }),
+      node('orphan-btn', 'btn/社媒按钮', [], { type: 'INSTANCE', componentId: 'btn-v' }),
+    ]),
+    itemMaster, btnSet,
+  ]);
+  const badInv = compileOnePage(badPage, { requestedNodeId: 'page' });
+  assert(has(badInv, 'ITEM_OWNER'));
+  assert(has(badInv, 'ACTION_MISSING'));
+});

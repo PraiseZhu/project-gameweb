@@ -8,6 +8,9 @@ const own = (obj, key) => obj != null && Object.hasOwn(obj, key) ? obj[key] : un
 const object = x => x != null && typeof x === 'object' && !Array.isArray(x);
 const nonempty = x => typeof x === 'string' && x.trim().length > 0;
 const product = n => n?.status === 'determined' && n.role !== 'ref';
+const isDefinitionScope = n => typeof n?.scope === 'string' && (n.scope.startsWith('component:') || n.scope.startsWith('component-set:'));
+const runtimeProduct = n => product(n) && !isDefinitionScope(n);
+const TITLE_CONTAINER_TYPES = new Set(['FRAME', 'INSTANCE', 'COMPONENT', 'COMPONENT_SET']);
 const refOf = n => ({ id: n.id, scope: n.scope });
 const keyOf = n => `${n.role}/${n.label}`;
 const BINDING_KEYS = ['state', 'fieldTarget', 'slotMapping', 'missing', 'layout', 'pagination', 'motionRequired', 'motion', 'for', 'action', 'functionContract'];
@@ -229,7 +232,7 @@ export function compileOnePage(document, options = {}) {
       n.label = p.prefix || Object.keys(p.params).length ? p.label : src.type === 'TEXT' ? n.name : n.label;
       n.params = p.params; n.behavior = ROLE_BEHAVIOR[role]; n.part = p.params.part ?? null; n.designVisible = src.visible !== false;
       if (p.params.lang) n.langs=p.params.lang.split(',');
-      if (role === 'title' && src.type !== 'FRAME') fail('TITLE_FRAME', n, 'title 只标外层 Frame');
+      if (role === 'title' && !TITLE_CONTAINER_TYPES.has(src.type)) fail('TITLE_FRAME', n, 'title 只标外层 Frame');
       if (['modal','dropmenu'].includes(role)) n.initialState = 'closed';
       if (['bg','kv'].includes(role)) n.exportPolicy = { mode: 'fixed-whole-image', includeText: true };
       if (role === 'img') {
@@ -245,13 +248,13 @@ export function compileOnePage(document, options = {}) {
     if (!nonempty(reference)) { fail('TARGET', origin, '目标引用必须是非空字符串'); return null; }
     if (reference.startsWith('node:')) {
       const node = byId.get(reference.slice(5));
-      if (!product(node) || (roles && !roles.includes(node.role))) {
-        fail('TARGET', origin, `${reference} 需要唯一且类型正确的对象，命中 ${product(node) ? 1 : 0}`);
+      if (!runtimeProduct(node) || (roles && !roles.includes(node.role))) {
+        fail('TARGET', origin, `${reference} 需要唯一且类型正确的对象，命中 ${runtimeProduct(node) ? 1 : 0}`);
         return null;
       }
       return node;
     }
-    let candidates = nodes.filter(product), local = reference;
+    let candidates = nodes.filter(runtimeProduct), local = reference;
     const split = reference.split('::');
     if (split.length === 2) {
       const match = /^sec[/]([1-9][0-9]*)$/.exec(split[0]);
@@ -270,11 +273,11 @@ export function compileOnePage(document, options = {}) {
     if (!nonempty(reference)) return [];
     if (reference.startsWith('node:')) {
       const node = byId.get(reference.slice(5));
-      return product(node) ? [node] : [];
+      return runtimeProduct(node) ? [node] : [];
     }
     if (reference.startsWith('component:')) {
       const id = reference.slice(10);
-      return nodes.filter((n) => product(n) && n.componentId === id);
+      return nodes.filter((n) => runtimeProduct(n) && n.componentId === id);
     }
     const one = resolve(reference, null);
     return one ? [one] : [];
@@ -306,7 +309,7 @@ export function compileOnePage(document, options = {}) {
   };
   const env = { inv, nodes, byId, raw, ancestors, children, descendants, section, sectionNumber, sectionNodes, resolve, cfg, merge, fail, stateOptions, config };
   compileData(env); compileRelations(env, config); compileMotion(env, config);
-  for (const n of nodes.filter(product)) {
+  for (const n of nodes.filter(runtimeProduct)) {
     const c=cfg(n);
     if (n.params?.from && !numbers.includes(Number(n.params.from))) fail('FROM_SECTION',n,'fix 的 from 指向不存在的屏');
     if (c.state && !n.params?.state) fail('STATE_DECLARATION',n,'状态字段必须在设计稿声明');
@@ -339,7 +342,7 @@ function compileData({ inv, nodes, byId, raw, ancestors, children, cfg, merge, f
       incoming=[...d.path || [],token];
     }
     contexts.set(n.id, incoming);
-    if (!product(n)) continue;
+    if (!runtimeProduct(n)) continue;
     const p = n.params || {}, c = cfg(n);
     let context = incoming;
     const path = (value, base) => { try { return joinDataPath(base, parseDataPath(value)); } catch (e) { fail('DATA_PATH', n, e.message); return null; } };
@@ -465,7 +468,7 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
   const relations = inv.relations.filter(r => ['instance-uses-variant','component-set-has-variant'].includes(r.kind));
   const add = (n,t,kind,source) => { if(t) relations.push({ from:refOf(n),to:refOf(t),kind,source,status:'determined' }); };
   const devTodo = [];
-  for (const n of nodes.filter(product)) {
+  for (const n of nodes.filter(runtimeProduct)) {
     const p = n.params || {}, c = cfg(n), candidates = [];
     if (p.link) {
       const declared = declaredOpenLink(config, p.link);
@@ -597,7 +600,7 @@ function nestedStandardAllowed(outers, childRule) {
 }
 
 function compileMotion({ nodes,ancestors,children,section,sectionNumber,resolve,cfg,merge,fail },config) {
-  for (const n of nodes.filter(product)) {
+  for (const n of nodes.filter(runtimeProduct)) {
     const c = cfg(n), key = merge(n.params?.motion,c.motion,n,'motion');
     if (c.motionRequired && !key) fail('MOTION_MISSING',n,'应有动效却未明确选择');
     if (!key) continue;
