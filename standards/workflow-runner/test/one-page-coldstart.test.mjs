@@ -236,7 +236,19 @@ test('real confirm calls a-scope step 2, clears pending, and follows allocated r
     if (argv.includes('--confirm-quote')) return aScopeConfirm(calls)(argv, ctx);
     return aScopeValidate(calls)(argv, ctx);
   };
-  const engine = makeEngine(calls, execCli);
+  // This mock only models the a-scope steps; wrap the adapter with
+  // autoChain:false so confirm() still returns the single next RUN_NEXT
+  // (Issue #213: confirm auto-chains only when the adapter opts in).
+  const registry = createAdapterRegistry();
+  const base = createOnePageAdapter({ onePageDir, execCli });
+  registry.register({
+    ...base,
+    planNext(state, opts) {
+      const plan = base.planNext(state, opts);
+      return plan && plan.action === 'RUN_NEXT' ? { ...plan, autoChain: false } : plan;
+    },
+  });
+  const engine = createWorkflowEngine({ registry, packageRoot });
 
   const start = await engine.start({ workflow: 'one-page', runDir: scratch, options: SCOPE_OPTS });
   const allocated = start.run_dir;
@@ -475,7 +487,9 @@ test('CASE 1: scratch confirm -> scratch next still lands on the SAME run at B1 
     confirmationText: '范围摘要我核对过，就是这份稿件和这套语言，请继续。',
     actualFingerprint: pending.fingerprint,
   });
-  assert.equal(confirmed.stage, 'B1');
+  // confirm() auto-chains through to the D human gate.
+  assert.equal(confirmed.action, 'WAIT_HUMAN');
+  assert.equal(confirmed.stage, 'D');
   assert.equal(confirmed.run_dir, allocated);
   const validatesBefore = calls.filter((c) => c.ctx.binName === 'a-scope'
     && !c.argv.includes('--confirm-quote')).length;
@@ -511,14 +525,17 @@ test('CASE 2: allocatedDir confirm -> scratch status/next never deadlocks at A-s
     confirmationText: '范围摘要我核对过，就是这份稿件和这套语言，请继续。',
     actualFingerprint: pending.fingerprint,
   });
-  assert.equal(confirmed.stage, 'B1');
+  // confirm() auto-chains through to the D human gate.
+  assert.equal(confirmed.action, 'WAIT_HUMAN');
+  assert.equal(confirmed.stage, 'D');
   assert.ok(!existsSync(pendingPath(allocated)));
 
   // weak model still calls status/next against scratch -> pointer redirects
-  // to allocated which is now A-passed, never stuck at A-scope-pending and
-  // never hitting a-scope scope-exists.
+  // to allocated which is now at the D gate (confirm auto-chained the B/C
+  // stages), never stuck at A-scope-pending and never hitting a-scope
+  // scope-exists.
   const status = await engine.status({ workflow: 'one-page', runDir: scratch });
-  assert.equal(status.stage, 'B1');
+  assert.equal(status.stage, 'D');
   assert.notEqual(status.stage, 'A');
   assert.equal(status.run_dir, allocated);
 
