@@ -211,3 +211,21 @@ test('样本中同名根字段和对象内字段分别按所选路径编译', ()
     assert.equal(result.plan.entries[0].to, 'Title@field=' + expected);
   }
 });
+
+test('按钮的 highlight/selected/current 交互态不误判为后台状态候选', () => {
+  const navSet = node('nav-set', 'btn/顶部导航按钮', [
+    component('nav-on', 'Property 1=highlight'),
+    component('nav-off', 'Property 1=normal'),
+  ], { type: 'COMPONENT_SET', componentPropertyDefinitions: { 'Property 1': { type: 'VARIANT', variantOptions: ['highlight', 'normal'] } } });
+  const cardSet = node('card-set', 'item/角色选手卡片', [
+    component('card-ok', 'Property 1=已有选手'),
+    component('card-tbd', 'Property 1=待确定选手'),
+  ], { type: 'COMPONENT_SET', componentPropertyDefinitions: { 'Property 1': { type: 'VARIANT', variantOptions: ['已有选手', '待确定选手'] } } });
+  const source = snapshot([
+    instance('nav-inst', 'nav-on', [], 'btn/顶部导航按钮@sec=2'),
+    instance('card-inst', 'card-ok', [], 'item/角色选手卡片'),
+  ], [navSet, cardSet]);
+  const scanned = scanDynamicCandidates(source);
+  const states = scanned.candidates.filter(row => row.kind === 'state').map(row => row.nodeId);
+  assert.deepEqual(states, ['card-inst']);
+});

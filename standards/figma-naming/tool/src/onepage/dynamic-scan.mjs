@@ -6,7 +6,7 @@ import { fieldWord, looksDynamicText, sampleFields } from './dynamic-fields.mjs'
 
 const slice = new Set(['img', 'bg', 'kv']);
 const definitions = new Set(['COMPONENT', 'COMPONENT_SET']);
-const interaction = /^(default|normal|hover|pressed|active|disabled|focus|focused|rest|up|down|idle)$/i;
+const interaction = /^(default|normal|hover|pressed|active|disabled|focus|focused|rest|up|down|idle|highlight|selected|current)$/i;
 export const cleanImageName = name => name.replace(/\s*\[replaceable\]/gi, '');
 
 export function wizardTree(snapshot, options) {
