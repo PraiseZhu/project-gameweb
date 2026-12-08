@@ -19,6 +19,7 @@ function loadBound(path, digest) {
 }
 
 export function designInstruction(accepted, request) {
+  requireD(!(request && Object.hasOwn(request, 'debugDraftDigest')), '调试意见不能进入正式设计指令');
   const { target, property, value, caseId, basis, fingerprint } = request;
   const { page, binding, report } = accepted;
   requireD(fingerprint === accepted.fingerprint, '局部意见未绑定当前验收版本');
@@ -27,7 +28,9 @@ export function designInstruction(accepted, request) {
   planDesign({ instruction, page, base });
   if (basis !== undefined) {
     const entry = pixelScope(page).find((row) => row.screen.end === target.end && row.screen.nodeId === target.module && row.caseId === caseId);
-    const pixels = report.pixels.filter((row) => row.screenId === entry?.screen.domId && row.domId === row.screenId && row.caseId === caseId && row.region === null);
+    const targetId = entry?.evidenceType === 'variant-panel' ? entry.panel.domId : entry?.screen.domId;
+    const pixels = report.pixels.filter((row) => row.screenId === entry?.screen.domId && row.domId === targetId
+      && row.evidenceType === entry?.evidenceType && row.caseId === caseId && row.region === null);
     requireD(pixels.length === 1, '局部确认必须对应同版已查屏与 TAB 状态');
     const [{ viewport }] = pixels;
     const node = page.nodes.find((row) => row.domId === target.domId);

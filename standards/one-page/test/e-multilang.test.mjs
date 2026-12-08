@@ -30,6 +30,7 @@ import { runAutoOnePage } from '../src/orchestrator/auto-onepage.mjs';
 import { inspectRound, inspectSiteSource } from '../src/xdsite/build-preview-site.mjs';
 import { runAScope } from '../src/a-scope.mjs';
 import { runBExtract } from '../src/b-extract.mjs';
+import { runBAnswer } from '../src/b-answer.mjs';
 import { runBSupplement } from '../src/b-supplement.mjs';
 
 test('E：译文、缺字、占位符、RTL 和独立排版组失败闭锁', async () => {
@@ -326,13 +327,18 @@ test('H Chromium：单语穿过 B2 首次商用和 xdsite 评论关口后冻结'
       id:card.options[0].id,license:'SIL Open Font License 1.1',evidence:basis,
     }]}}]);
     stages.B2.answers = answer.path;
+    stages.B2.confirmSource = "user-explicit";
+    stages.B2.confirmQuote = actor;
+    stages.B2.confirmedAt = "2026-12-03T00:00:00.000Z";
+
+
     const beforeC3 = await run();
     assert.equal(beforeC3.step,'C3',JSON.stringify(beforeC3));
     assert.equal(jsonFile(join(libraryDir,'registry.json')).entries.length,1);
     const c2 = state().receipts.find(item => item.step === 'C2');
     const meta = jsonFile(join(dirname(c2.path),'c2-build-meta.json'));
     const refs = directory('refs');
-    const screenshot = execFileSync(pillowPython(),['-B','-c','from PIL import Image; import sys; Image.new("RGB",(1280,720),"white").save(sys.stdout.buffer,"PNG")']);
+    const screenshot = execFileSync(pillowPython(),['-B','-c','from PIL import Image; import sys; Image.new("RGB",(1280,720),"#0a0b10").save(sys.stdout.buffer,"PNG")']);
     writeFileSync(join(refs,'screen.png'),screenshot);
     const index = Buffer.from(JSON.stringify({schema:'onepage-pixel-reference/v1',baseLanguage:meta.baseLanguage,scopeVersion:meta.scopeVersion,
       b3Digest:meta.b3.digest,screens:[{end:'pc',nodeId:'10:2',viewport:{width:1280,height:720},path:'screen.png',sha256:byteDigest(screenshot),local:[]}]}));
@@ -387,6 +393,11 @@ test('H Chromium：单语穿过 B2 首次商用和 xdsite 评论关口后冻结'
     assert.equal(trace.E.status,'skipped');
     assert.equal(trace.F.status,'skipped');
     assert.equal(trace.xdsite.previewUrl,plan.previewUrl);
+    const release = state().receipts.filter(({step})=>step==='G'||step==='H');
+    for (const receipt of release) {
+      const files = Object.keys(fileHashes(dirname(receipt.path)));
+      assert.deepEqual(files.filter((name)=>/(?:^|\/)(?:qa-preview|qa-shell|xdsite-toolbar|qa-[a-z])/.test(name)),[]);
+    }
     assert.deepEqual(await run(),frozen);
   });
 
@@ -471,7 +482,7 @@ test('E/F Chromium：同版 A→D 合成凭证、独立页验收、锁区迁移�
       const screen = meta.nodes.find((node) => node.nodeId === id);
       const controls = [nav,link].map(({id:nodeId}) => meta.nodes.find((node) => node.nodeId === nodeId));
       const local = number === 0 ? controls.map(button => ({domId:button.domId,region:targetRegion(meta,screen,button,viewport).region})) : [];
-      const png = execFileSync(pillowPython(),['-B','-c','from PIL import Image, ImageDraw; import json,sys; image=Image.new("RGB",(1280,720),"white"); [ImageDraw.Draw(image).rectangle((x,y,x+w-1,y+h-1),fill="#efefef") for x,y,w,h in json.loads(sys.argv[1])]; image.save(sys.stdout.buffer,"PNG")',JSON.stringify(local.map(({ region }) => region))]);
+      const png = execFileSync(pillowPython(),['-B','-c','from PIL import Image; import sys; image=Image.new("RGB",(1280,720),"#0a0b10"); image.save(sys.stdout.buffer,"PNG")']);
       const path = 'screen-' + number + '.png';
       writeFileSync(join(refs,path),png);
       return { end:'pc',nodeId:id,viewport,path,sha256:byteDigest(png),local };
@@ -481,7 +492,7 @@ test('E/F Chromium：同版 A→D 合成凭证、独立页验收、锁区迁移�
       const screen = meta.nodes.find((node) => node.nodeId === id);
       const controls = [mobileNav,mobileLink].map(({id:nodeId}) => meta.nodes.find((node) => node.nodeId === nodeId));
       const local = id === mobileFirst.id ? controls.map(button => ({domId:button.domId,region:targetRegion(meta,screen,button,mobileViewport).region})) : [];
-      const mobilePng = execFileSync(pillowPython(),['-B','-c','from PIL import Image, ImageDraw; import json,sys; image=Image.new("RGB",(375,715),"white"); [ImageDraw.Draw(image).rectangle((x,y,x+w-1,y+h-1),fill="#efefef") for x,y,w,h in json.loads(sys.argv[1])]; image.save(sys.stdout.buffer,"PNG")',JSON.stringify(local.map(({ region }) => region))]);
+      const mobilePng = execFileSync(pillowPython(),['-B','-c','from PIL import Image; import sys; image=Image.new("RGB",(375,715),"#0a0b10"); image.save(sys.stdout.buffer,"PNG")']);
       const path = 'mobile-' + id.split(':')[1] + '.png';
       writeFileSync(join(refs,path),mobilePng);
       screens.push({ end:'mobile',nodeId:id,viewport:mobileViewport,path,sha256:byteDigest(mobilePng),local });
@@ -551,7 +562,19 @@ test('E/F Chromium：同版 A→D 合成凭证、独立页验收、锁区迁移�
           writeProjectConfigAtomic(nextConfig,config);
           assert.ok((await runAScope({...current,shownFp:draft.fingerprintPrefix,confirmQuote:actor,confirmSource:'test'})).ok);
           assert.ok((await runBExtract(current)).ok);
-          assert.equal((await runBSupplement({...current,l10nSnapshot,fontDiscovery:{directories:[]}})).result,'pass');
+          let supplemented = await runBSupplement({...current,l10nSnapshot,fontDiscovery:{directories:[]}});
+          if (supplemented.result === 'needs-input') {
+            const answers = (supplemented.questions ?? []).filter((card) => card.object === 'external-link').map((card) => ({
+              id: card.id, fingerprint: card.fingerprint, value: { key: card.evidence?.key || 'event', identity: '活动', url: null },
+            }));
+            assert.ok(answers.length, JSON.stringify(supplemented.questions));
+            supplemented = await runBAnswer({
+              runRoot: revision.runRoot, runDir: current.runDir, answersValue: answers,
+              confirmSource: 'user-explicit', confirmQuote: actor, confirmedAt: '2026-12-03T00:00:00.000Z',
+              l10nSnapshot, fontDiscovery: { directories: [] },
+            });
+          }
+          assert.equal(supplemented.result,'pass',JSON.stringify(supplemented));
           engine.revision = {id:'layout-2',runDir:draft.runDir};
           const patchRoot = prepare('auto-c4');
           stages.C4 = {runDir:patchRoot,references,referencesSha256:byteDigest(index),fontDiscovery:{directories:[]}};

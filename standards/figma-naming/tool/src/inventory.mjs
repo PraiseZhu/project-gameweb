@@ -324,10 +324,29 @@ function textOf(node) {
   if (style.textAutoResize != null) out.autoResize = style.textAutoResize;
   if (style.textCase != null) out.textCase = style.textCase;
   if (style.textTruncation != null) out.truncation = style.textTruncation;
-  const fills = node.fills || [];
-  if (fills.length) {
-    const f0 = fills[0];
-    out.color = f0?.type === "SOLID" && f0.color ? f0.color : f0;
+  const fills = Array.isArray(node.fills) ? node.fills : [];
+  const visibleFills = fills.filter((fill) => fill && fill.visible !== false);
+  if (visibleFills.length) {
+    const f0 = visibleFills[0];
+    out.color = f0?.type === "SOLID" && f0.color
+      ? { ...f0.color, ...(typeof f0.opacity === "number" ? { opacity: f0.opacity } : {}) }
+      : f0;
+    if (visibleFills.length > 1) out.fills = visibleFills;
+  }
+  const effects = Array.isArray(node.effects) ? node.effects.filter((effect) => effect && effect.visible !== false
+    && ["DROP_SHADOW", "INNER_SHADOW", "LAYER_BLUR"].includes(effect.type)
+  ).map(({ type, color, offset, radius, spread }) => ({
+    type,
+    ...(color ? { color } : {}),
+    ...(offset ? { offset } : {}),
+    ...(radius != null ? { radius } : {}),
+    ...(spread != null ? { spread } : {}),
+  })) : [];
+  if (effects.length) out.effects = effects;
+  const strokes = Array.isArray(node.strokes) ? node.strokes.filter((stroke) => stroke && stroke.visible !== false) : [];
+  if (strokes.length) {
+    out.strokes = strokes;
+    if (node.strokeWeight !== undefined) out.strokeWeight = node.strokeWeight;
   }
   const overrides = node.characterStyleOverrides;
   const overrideTable = node.styleOverrideTable;

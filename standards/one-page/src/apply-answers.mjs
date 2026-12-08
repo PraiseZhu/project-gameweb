@@ -1,3 +1,4 @@
+import { checkObligationAnswer, isTestUrl } from './obligations.mjs';
 import { StoppedError } from './stopped.mjs';
 import { componentInputValid, sameC2Scope, tabSelectionValid } from './c2-contract.mjs';
 import { suggestLinkKey, linkKeyStyle, linkKeysInInventories } from './inventory-walk.mjs';
@@ -56,6 +57,7 @@ function applyButtonAction(config, card, value, style) {
       const key = value.linkKey || card.suggestedLinkKey || suggestLinkKey(card.object, style);
       if (!config.links) config.links = {};
       const url = Object.hasOwn(value, 'url') ? value.url : null;
+      if (isTestUrl(url)) throw new StoppedError('answer-invalid', '制作外链不能使用测试地址');
       config.links[key] = { url };
       config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'open-link', key, url } };
     } else if (choice === 'go-section') {
@@ -305,6 +307,16 @@ export function applyAnswers({ config, questions, answers, inventories, now }) {
         }
       }
       remember(next.meta, card, { choice }, at);
+    } else if (card.type === 'obligation') {
+      const decision = card.object === 'next-section' && value.choice && !value.action
+        ? card.options?.find((option) => option.id === value.choice)?.value : value;
+      if (!checkObligationAnswer(card,decision,card.evidence.validLanguages ?? card.evidence.languages ?? [])) {
+        throw new StoppedError('answer-invalid', `${card.id} 缺合法义务确认值`);
+      }
+      next.dataContract ??= {};
+      next.dataContract.obligations ??= {};
+      next.dataContract.obligations[card.obligationId] = {basis:card.basis,value:decision};
+      remember(next.meta,card,decision,at);
     } else if (card.type === 'button-action') {
       applyButtonAction(next, card, value, style);
       remember(next.meta, card, value, at);

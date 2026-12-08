@@ -127,7 +127,7 @@ export function runtime() {
         stage(query('[data-hero-background]',screen),'background',[{opacity:0},{opacity:1}],'--intro-duration');
         if (first) {
           stage(query('[data-intro-nav]',device),'navigation',move('0 calc(-1 * ' + shift + ')'),'--intro-chrome-duration',time('--intro-nav-delay'));
-          for (const crystal of query('[data-intro-nav] [data-foreground]',device)) {
+          for (const crystal of [...query('[data-foreground-group]', device)].flatMap((group) => resolveNodeElements(device, group.id)).concat(query('[data-intro-nav] [data-foreground]', device).filter((node) => !node.closest('[data-foreground-group]')))) {
             const from = own(directions,crystal.dataset.motionDirection);
             if (from) stage([crystal],'crystal',[{opacity:0,transform:from},{opacity:1,transform:'none'}],'--intro-crystal-duration',time('--intro-crystal-delay'));
           }
@@ -157,6 +157,7 @@ export function runtime() {
         .map((id)=>children.find((child)=>child.id===id || child.dataset.motionRef===id)).filter(visible)).filter((batch)=>batch.length)
         : unit === 'items' ? [...node.children].filter(visible).map((item)=>[item]) : [[node]];
       const frames = {
+        'tab-panel': ['translateY(.12rem)','--panel-duration','ease-out'],
         'section-title': ['translateY(-.24rem)','--title-duration','cubic-bezier(.16,1,.3,1)'],
         'content-left': ['translateX(-.18rem)','--content-duration','cubic-bezier(.22,.61,.36,1)'],
         'first-screen': ['none','--intro-duration','ease'],
@@ -234,9 +235,20 @@ export function runtime() {
     };
     intro?.finished.then((ready) => { if (ready && heroTicket === ticket) startPlayback(); });
   }
+  function menuHosts(menu) {
+    const hosts = [];
+    for (let node = menu?.parentElement; node && !node.matches('[data-screen], [data-device]'); node = node.parentElement) {
+      if (node.matches('[data-viewport-rail], [data-viewport-side], [data-fixed], .module')) hosts.push(node);
+    }
+    return hosts;
+  }
+  function markMenuHost(menu, open) {
+    for (const host of menuHosts(menu)) host.classList.toggle('has-open-menu', open);
+  }
   function closeOverlay(restore = true) {
     if (!overlay) return;
     const previous = overlay;
+    markMenuHost(previous, false);
     if (previous.hasAttribute('data-menu')) {
       trigger?.setAttribute('aria-expanded', 'false');
       previous.inert = true;
@@ -260,6 +272,56 @@ export function runtime() {
     if (restore && visible(trigger)) trigger.focus({ preventScroll: true });
     trigger = null;
   }
+  function fitMenu(menu, opener) {
+    if (!menu || !opener) return;
+    const triggerBox = opener.getBoundingClientRect();
+    const viewport = window.visualViewport;
+    const top = viewport?.offsetTop ?? 0;
+    const bottom = top + Math.min(innerHeight, viewport?.height ?? innerHeight);
+    const containingTop = menu.offsetParent?.getBoundingClientRect().top ?? triggerBox.top;
+    const current = getComputedStyle(menu);
+    const specified = current.getPropertyValue('--menu-height').trim();
+    let design = NaN;
+    if (specified.endsWith('rem')) design = parseFloat(specified) * parseFloat(getComputedStyle(root).fontSize);
+    else if (specified.endsWith('px')) design = parseFloat(specified);
+    else if (specified) {
+      const probe = document.createElement('div');
+      probe.style.cssText = 'position:absolute;visibility:hidden;pointer-events:none;height:' + specified;
+      menu.appendChild(probe);
+      design = probe.getBoundingClientRect().height;
+      probe.remove();
+    }
+    const below = Math.max(0, bottom - triggerBox.top);
+    const above = Math.max(0, triggerBox.bottom - top);
+    const natural = Number.isFinite(design) && design > 0 ? design : menu.scrollHeight;
+    const upward = natural > below && above > below;
+    const space = upward ? above : below;
+    const start = upward ? triggerBox.bottom - Math.min(natural, space) : triggerBox.top;
+    menu.style.setProperty('--menu-space', space + 'px');
+    menu.style.setProperty('--menu-offset', start - containingTop + 'px');
+    const sideHost = opener.closest('[data-viewport-side]');
+    const safeWidth = Math.min(innerWidth, viewport?.width ?? innerWidth);
+    const safeLeft = viewport?.offsetLeft ?? 0;
+    if (sideHost && safeWidth > 0 && innerWidth / Math.max(1, bottom - top) >= 8 / 3) {
+      const inward = sideHost.dataset.viewportSide === 'right';
+      menu.dataset.sidePopover = inward ? 'right' : 'left';
+      menu.style.left = inward ? 'auto' : '100%';
+      menu.style.right = inward ? '100%' : 'auto';
+      const placed = menu.getBoundingClientRect();
+      if (placed.left < safeLeft) menu.style.left = (safeLeft - (menu.offsetParent?.getBoundingClientRect().left ?? 0)) + 'px';
+      if (placed.right > safeLeft + safeWidth) menu.style.right = '0px';
+      if (placed.height > bottom - top) {
+        menu.style.maxHeight = Math.max(0, bottom - top) + 'px';
+        menu.style.overflowY = 'auto';
+      }
+    }
+  }
+  function resolveNodeElements(root, domId) {
+    const owner = root?.querySelector?.('#' + CSS.escape(domId));
+    if (!owner) return [];
+    if (owner.hasAttribute('data-foreground-group')) return [...owner.querySelectorAll('[data-foreground-owner="' + domId + '"]')];
+    return [owner];
+  }
   function openOverlay(node, opener) {
     if (!node || !node.closest('[data-device]') || node.closest('[data-device]') !== device) return;
     if (overlay === node) return;
@@ -276,6 +338,8 @@ export function runtime() {
       overlay.showPopover();
     }
     if (menu) {
+      markMenuHost(overlay, true);
+      fitMenu(overlay,trigger);
       trigger.setAttribute('aria-expanded', 'true');
       if (!reduced.matches && overlay.animate) {
         const target = overlay;
@@ -305,9 +369,14 @@ export function runtime() {
     else current?.focus({ preventScroll: true });
     return true;
   }
-  function present(screen, animate = false) {
-    if (screen !== current) { intro = undefined; finishTracks(); cancelEntrances(); }
-    if (screen !== current) stopVideo();
+  function present(screen, animate = false, fromSwipe = false) {
+    if (screen !== current) {
+      if (!fromSwipe) suppressClick = 0;
+      intro = undefined;
+      finishTracks();
+      cancelEntrances();
+      stopVideo();
+    }
     if (footerOpen) moveFooter(false);
     const previous = current;
     current = screen;
@@ -347,14 +416,14 @@ export function runtime() {
     }
     prepareVideo();
   }
-  function step(delta, arrow = false, absolute) {
+  function step(delta, arrow = false, absolute, fromSwipe = false) {
     if (overlay || Math.max(transition, footerUntil) > performance.now()) return;
     if (footerOpen) { if (delta < 0 || absolute != null) moveFooter(false); return; }
     const active = screens();
     const index = active.indexOf(current);
     if (absolute == null && delta > 0 && !arrow && index === active.length - 1 && moveFooter(true)) return;
     const next = absolute ?? (arrow && index === active.length - 1 ? 0 : index + delta);
-    if (active[next] && active[next] !== current) present(active[next], true);
+    if (active[next] && active[next] !== current) present(active[next], true, fromSwipe);
   }
   function renderTabs(animate = false) {
     const groups = new Map();
@@ -364,16 +433,46 @@ export function runtime() {
       groups.get(key).push(button);
     }
     for (const [key, buttons] of groups) {
-      const currentTab = buttons.find((button) => button.dataset.contentKey === tabs.get(key)) ?? buttons[0];
+      const inHiddenPanel = (node) => {
+        const panel = node.closest('[role="tabpanel"]');
+        return Boolean(panel && (panel.hidden || panel.inert));
+      };
+      const panelGroups = Map.groupBy(buttons,(button) => button.closest('[role=tabpanel]') ?? button.closest('[data-screen]'));
+      for (const grouped of panelGroups.values()) {
+        let common = grouped[0].parentElement;
+        while (common && !grouped.every((button) => common.contains(button))) common = common.parentElement;
+        if (common && !common.matches('[role=tabpanel],[data-screen]')) {
+          common.setAttribute('role','tablist');
+          if (!common.hasAttribute('aria-label')) common.setAttribute('aria-label', config.language === 'zh-CN' ? '内容分类' : 'Content tabs');
+        }
+      }
+      const live = buttons.filter((button) => !inHiddenPanel(button));
+      const pool = live.length ? live : buttons;
+      const initialKey = pool.find((button) => {
+        const target = get(button.dataset.tabTarget);
+        return target && !target.hidden;
+      })?.dataset.contentKey;
+      const wantedKey = tabs.get(key) ?? initialKey;
+      const currentTab = pool.find((button) => button.dataset.contentKey === wantedKey)
+        ?? buttons.find((button) => button.dataset.contentKey === wantedKey)
+        ?? pool[0];
+      if (!currentTab) continue;
       const previous = buttons.find((button) => button.getAttribute('aria-selected') === 'true');
-      tabs.set(key, currentTab.dataset.contentKey);
+      const activeKey = currentTab.dataset.contentKey;
+      const activeVariant = currentTab.dataset.tabVariant;
+      tabs.set(key, activeKey);
+      const targets = new Set();
+      for (const button of buttons) if (button.dataset.tabTarget) targets.add(button.dataset.tabTarget);
+      for (const targetId of targets) hide(get(targetId), targetId !== currentTab.dataset.tabTarget);
       for (const button of buttons) {
-        const active = currentTab === button;
+        const active = button.dataset.contentKey === activeKey && !inHiddenPanel(button);
         button.classList.toggle('is-selected', active);
         button.setAttribute('aria-selected', String(active));
         button.tabIndex = active ? 0 : -1;
-        hide(get(button.dataset.tabTarget), !active);
+        if (button.dataset.state !== undefined && activeVariant) setVariant(button, activeVariant);
       }
+      const shown = get(currentTab.dataset.tabTarget);
+      if (shown && visible(shown)) images(shown);
       const selectedArt = currentTab.querySelector('[data-selected-art]');
       if (animate && previous && previous !== currentTab && selectedArt && !reduced.matches
         && buttons.every((button) => button.dataset.selectedImage && button.dataset.selectedImage === currentTab.dataset.selectedImage)) {
@@ -387,7 +486,14 @@ export function runtime() {
           { transform: 'none' }], { duration: cssDuration('--slide-duration'), easing: 'ease-out' });
       }
       if (selectedArt) tabGeometry.set(selectedArt, selectedArt.getBoundingClientRect());
-      if (animate && previous !== currentTab) enter(get(currentTab.dataset.tabTarget), 'tab-change');
+      if (animate && previous !== currentTab) {
+        const panel = get(currentTab.dataset.tabTarget);
+        if (panel?.dataset.motionTrigger !== 'tab-change' && !reduced.matches) {
+          animateEntry(panel,'tab-change-'+panel.id,[{opacity:0.55,transform:'translateY(.12rem)'},{opacity:1,transform:'none'}],
+            cssDuration('--panel-duration'),0,'ease-out');
+        }
+        enter(panel,'tab-change');
+      }
     }
     if (current) images(current);
   }
@@ -470,7 +576,32 @@ export function runtime() {
     const first = panels[index * size];
     if (first && (!state || move || page != null || anchor < 0)) carouselState.set(key, { anchor: itemKey(first) });
     panels.forEach((panel, position) => hide(panel, Math.floor(position / size) !== index));
-    findFor('empty', list?.id ?? container.id).concat(list ? findFor('empty', container.id) : []).forEach((node) => hide(node, count !== 0 || list && !listRows.has(list.id)));
+    const empty = findFor('empty',list?.id ?? container.id).concat(list ? findFor('empty',container.id) : []);
+    if (list && listRows.has(list.id) && !count && !empty.length) {
+      const notice = document.createElement('div');
+      notice.className = 'list-empty-fallback carousel-empty';
+      notice.dataset.emptyFor = list.id;
+      notice.setAttribute('role','status');
+      const label = document.createElement('span');
+      label.textContent = ({'zh-CN':'暂无内容','zh-TW':'暫無內容',ja:'表示できる項目はありません',ko:'표시할 항목이 없습니다'})[config.language] ?? 'No items to display';
+      notice.append(label);
+      container.append(notice);
+      empty.push(notice);
+    }
+    for (const notice of empty) {
+      hide(notice, count !== 0 || list && !listRows.has(list.id));
+      if (list && count === 0 && !notice.hidden) {
+        for (const image of notice.querySelectorAll('img[data-src]')) {
+          if (!image.dataset.src) continue;
+          image.src = image.dataset.src;
+          image.removeAttribute('data-src');
+        }
+        images(notice);
+      }
+    }
+    if (list && listRows.has(list.id)) {
+      for (const node of query('[data-nonempty-for="' + list.id + '"]')) hide(node, count === 0);
+    }
     for (const pager of findFor('pager', container.id)) {
       hide(pager, !count);
       const currentPage = String(index + 1).padStart(2, '0');
@@ -480,8 +611,24 @@ export function runtime() {
       else pager.textContent = currentPage + '/' + totalPages;
     }
     for (const indicator of findFor('ind', container.id)) {
-      hide(indicator, count <= 1);
-      indicator.replaceChildren();
+      if (indicator.hasAttribute('data-carousel-segment')) {
+        if (indicator.hasAttribute('data-carousel-segment-static')) {
+          hide(indicator,count!==1 || !indicator.hasAttribute('data-carousel-segment-selected'));
+        } else {
+          hide(indicator,count<=1 || Number(indicator.dataset.carouselPage)>=count);
+          indicator.setAttribute('aria-pressed',String(Number(indicator.dataset.carouselPage) === index));
+        }
+        continue;
+      }
+      const design = [...indicator.children].find((child) => child.hasAttribute('data-carousel-design'));
+      const art = [...indicator.children].find(child => child.matches('template[data-ind-art]'));
+      const single = count === 1 && art;
+      const showDesign = !art && Boolean(design && list && !listRows.has(list.id) && count === 1);
+      indicator.toggleAttribute('data-ind-single',Boolean(single));
+      hide(indicator, count <= 1 && !showDesign && !single);
+      if (design) hide(design, !showDesign);
+      for (const child of [...indicator.children]) if (child !== design && child !== art) child.remove();
+      if (single) indicator.append(art.content.cloneNode(true));
       if (count <= 1) continue;
       for (let target = 0; target < count; target++) {
         const dot = document.createElement('button');
@@ -495,7 +642,12 @@ export function runtime() {
     }
     for (const control of query('[data-action]', device)) {
       const action = own(config.actions, control.id);
-      if (['next-page','previous-page'].includes(action?.type) && action.targets.includes(container.id)) hide(control, count <= 1);
+      if (['next-page','previous-page'].includes(action?.type) && action.targets.includes(container.id)) {
+        hide(control, count === 0);
+        control.disabled = count <= 1;
+        if (count === 1) control.setAttribute('aria-disabled','true');
+        else control.removeAttribute('aria-disabled');
+      }
     }
     if (visible(container)) images(container);
     if (index !== old && (move || page != null)) {
@@ -505,12 +657,12 @@ export function runtime() {
       for (const item of panels.slice(index * size, (index + 1) * size)) enter(item, 'page-change');
     }
   }
-  function setVariant(node, value) {
+  function setVariant(node, value, loadImages = true) {
     const faces = [...node.children].filter((child) => child.hasAttribute('data-variant-value'));
     if (!faces.some((child) => child.dataset.variantValue === value)) return;
     node.dataset.state = value;
     for (const child of faces) hide(child, child.dataset.variantValue !== value);
-    if (visible(node)) images(node);
+    if (loadImages && visible(node)) images(node);
   }
   const allCarousels = () => query('[data-carousel]', device).forEach((node) => {
     if (!query('[data-tab-group]', device).some((tab) => tab.dataset.tabGroup === node.dataset.carousel)) carousel(node);
@@ -522,18 +674,33 @@ export function runtime() {
     const screenKey = current?.dataset.screen;
     const changed = device !== next;
     const recoverFocus = changed && device.contains(document.activeElement);
+    const focusedTab = recoverFocus && document.activeElement.closest('[data-tab-group]');
     if (changed) { closeOverlay(false); finishMenuMotion(); if (footerOpen) moveFooter(false); footerUntil = 0; }
     device = next;
     for (const panel of devices) hide(panel, panel !== device);
     root.classList.add('is-aligning');
+    const live = screens();
+    const exact = live.find((node) => node.dataset.screen === screenKey);
+    const nearest = exact ?? (screenKey == null ? live[0] : live.reduce((best, node) => !best
+      || Math.abs(Number(node.dataset.screen) - Number(screenKey)) < Math.abs(Number(best.dataset.screen) - Number(screenKey)) ? node : best, null));
+    const displaced = current?.hidden;
+    const returnFocus = displaced && (overlay || current?.contains(document.activeElement));
+    if (displaced && overlay) closeOverlay(false);
+    if (changed || displaced || !overlay && !footerOpen) present(nearest);
+    if (returnFocus) current?.focus({preventScroll:true});
     renderTabs();
     allCarousels();
-    if (changed || !overlay && !footerOpen) present(screens().find((node) => node.dataset.screen === screenKey) ?? screens()[0]);
-    if (recoverFocus) current?.focus({preventScroll:true});
+    if (recoverFocus) {
+      const peer = current && focusedTab && query('[data-tab-group]',current).find((button) => visible(button)
+        && button.dataset.tabGroup === focusedTab.dataset.tabGroup && button.dataset.contentKey === focusedTab.dataset.contentKey);
+      (peer || current)?.focus({preventScroll:true});
+    }
     images(device);
     root.getBoundingClientRect();
     root.classList.remove('is-aligning');
     root.style.setProperty('--viewport-height', Math.min(innerHeight, window.visualViewport?.height ?? innerHeight) + 'px');
+    if (overlay?.hasAttribute('data-menu')) fitMenu(overlay,trigger);
+    root.style.setProperty('--vh', (innerHeight / 100) + 'px');
   }
   function actionAddress(key) {
     const language = own(config.languageUrls, key);
@@ -548,33 +715,73 @@ export function runtime() {
   function openLink(url, tell) {
     const target = http(url);
     if (target) window.open(target.href, '_blank', 'noopener,noreferrer');
-    else if (tell) announce(messages[0]);
+    else if (tell) announce(typeof tell === 'string' ? tell : messages[0]);
+  }
+  function hitsOverlayContent(host, point) {
+    const layout = host.querySelector('.overlay-layout');
+    if (!layout) return false;
+    return [...layout.querySelectorAll(':scope > .module:not(.overlay-backdrop):not([data-dialog-close])')].some((child) => {
+      const box = child.getBoundingClientRect();
+      return box.width > 0 && box.height > 0 && point.x >= box.left && point.x <= box.right && point.y >= box.top && point.y <= box.bottom;
+    });
   }
   document.addEventListener('click', (event) => {
     if (performance.now() < suppressClick && event.detail !== 0) { event.preventDefault(); event.stopImmediatePropagation(); return; }
     const node = event.target;
-    if (overlay && node === overlay && overlay.hasAttribute('data-dismiss-backdrop')) { closeOverlay(); return; }
+    const blankOverlay = overlay?.hasAttribute('data-dismiss-backdrop') && (node === overlay || overlay.classList.contains('overlay-fullscreen') && (
+      node.classList?.contains('overlay-mask') || node.classList?.contains('overlay-backdrop')
+      || node.classList?.contains('overlay-content') && node.parentElement === overlay
+      || node.classList?.contains('overlay-layout') && node.parentElement?.parentElement === overlay));
+    if (blankOverlay && !hitsOverlayContent(overlay, { x: event.clientX, y: event.clientY })) { closeOverlay(); return; }
     if (overlay?.hasAttribute('data-dismiss-outside') && !overlay.contains(node) && !trigger?.contains(node)) {
       closeOverlay();
     }
     const button = node.closest('[data-action],[data-tab-group],[data-carousel-page],[data-dynamic-link]');
     if (!visible(button) || overlay && !overlay.contains(button) && button !== trigger) return;
     if (button.hasAttribute('data-tab-group')) {
-      if (tabs.get(button.dataset.tabGroup) !== button.dataset.contentKey) { cancelEntrances(); tabs.set(button.dataset.tabGroup, button.dataset.contentKey); renderTabs(true); }
+      let contentKey = button.dataset.contentKey;
+      if (button.dataset.tabRegions) {
+        try {
+          const regions = JSON.parse(button.dataset.tabRegions);
+          const box = button.getBoundingClientRect();
+          const x = (event.clientX - box.left) / Math.max(1, box.width);
+          const y = (event.clientY - box.top) / Math.max(1, box.height);
+          const hit = regions.find((region) => {
+            const designW = Number(button.dataset.designW) || box.width;
+            const designH = Number(button.dataset.designH) || box.height;
+            const dx = x * designW;
+            const dy = y * designH;
+            return dx >= region.x && dx <= region.x + region.w && dy >= region.y && dy <= region.y + region.h;
+          });
+          if (hit?.key) contentKey = hit.key;
+        } catch {}
+      }
+      if (tabs.get(button.dataset.tabGroup) !== contentKey) { cancelEntrances(); tabs.set(button.dataset.tabGroup, contentKey); renderTabs(true); }
       return;
     }
     if (button.hasAttribute('data-carousel-page')) {
       const target = get(button.dataset.carouselTarget);
       carousel(target, 0, Number(button.dataset.carouselPage));
-      findFor('ind', target.id).flatMap((node) => query('[data-carousel-page]', node)).find((node) => node.dataset.carouselPage === button.dataset.carouselPage)?.focus();
+      findFor('ind', target.id).flatMap((node) => node.hasAttribute('data-carousel-segment') ? [node] : query('[data-carousel-page]', node))
+        .find((node) => visible(node) && node.dataset.carouselPage === button.dataset.carouselPage)?.focus();
       return;
     }
-    if (button.hasAttribute('data-dynamic-link')) { openLink(button.dataset.dynamicLink, true); return; }
+    if (button.hasAttribute('data-dynamic-link')) { openLink(button.dataset.dynamicLink, button.dataset.missingLink || true); return; }
     const action = own(config.actions, button.dataset.originalAction ?? button.id);
     if (!action) return;
-    const targets = action.targets.map(get).filter(Boolean);
+    const rowRoot = button.closest('[data-carousel-item]');
+    const targets = action.targets.map((id) => rowRoot?.querySelector('[data-motion-ref="' + id + '"]') ?? get(id)).filter(Boolean);
     switch (action.type) {
-      case 'go-section': { const index = screens().indexOf(targets[0]); if (index >= 0) step(0, false, index); break; }
+      case 'go-section': {
+        const index = screens().indexOf(targets[0]);
+        if (index >= 0) {
+          const fromOverlay = Boolean(overlay);
+          if (fromOverlay) closeOverlay(false);
+          step(0, false, index);
+          if (fromOverlay) current?.focus({ preventScroll:true });
+        }
+        break;
+      }
       case 'next-section': step(1, true); break;
       case 'next-page': case 'previous-page': targets.forEach((target) => carousel(target, action.type === 'next-page' ? 1 : -1)); break;
       case 'open-modal': case 'open-menu': openOverlay(targets[0], button); break;
@@ -582,7 +789,7 @@ export function runtime() {
       case 'toggle-menu': if (targets.includes(overlay)) closeOverlay(); else openOverlay(targets[0], button); break;
       case 'open-link':
         if (overlay?.hasAttribute('data-menu') && http(actionAddress(action.key))) closeOverlay();
-        openLink(actionAddress(action.key), false);
+        openLink(actionAddress(action.key), true);
         break;
       case 'copy-text': navigator.clipboard?.writeText(action.value).then(() => announce(messages[1]), () => {}); break;
       case 'show-target': case 'hide-target': targets.forEach((target) => hide(target, action.type === 'hide-target')); images(device); break;
@@ -604,11 +811,20 @@ export function runtime() {
     }
     const tab = event.target.closest('[data-tab-group]');
     if (tab && ['ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End'].includes(event.key)) {
-      const group = query('[data-tab-group]', device).filter((button) => button.dataset.tabGroup === tab.dataset.tabGroup);
+      const group = query('[data-tab-group]', device).filter((button) => button.dataset.tabGroup === tab.dataset.tabGroup && visible(button))
+        .map((button) => ({button,box:button.getBoundingClientRect()}))
+        .sort((a,b) => a.box.left-b.box.left || a.box.top-b.box.top).map(({button}) => button);
       const index = group.indexOf(tab);
       const diff = ['ArrowLeft','ArrowUp'].includes(event.key) ? -1 : 1;
       const next = event.key === 'Home' ? group[0] : event.key === 'End' ? group.at(-1) : group[(index + diff + group.length) % group.length];
-      event.preventDefault(); next.click(); next.focus(); return;
+      if (!next) return;
+      event.preventDefault();
+      const targetKey = next.dataset.contentKey;
+      next.click();
+      const activeButton = query('[data-tab-group]', device).find((button) => button.dataset.tabGroup === tab.dataset.tabGroup
+        && button.dataset.contentKey === targetKey && visible(button)) ?? next;
+      activeButton.focus();
+      return;
     }
     if (event.repeat || event.target.closest(ignore) || event.altKey || event.ctrlKey || event.metaKey) return;
     if (['ArrowDown','ArrowUp','PageDown','PageUp','Home','End'].includes(event.key)) {
@@ -642,13 +858,18 @@ export function runtime() {
     if (Math.max(Math.abs(dx), Math.abs(dy)) < 12) return;
     suppressClick = performance.now() + 350;
     if (Math.abs(dx) >= 40 && Math.abs(dx) > 1.25 * Math.abs(dy) && origin.carousel) carousel(origin.carousel, -Math.sign(dx));
-    else if (Math.abs(dy) >= (footerOpen && origin.touch ? 30 : 64) && Math.abs(dy) > 1.25 * Math.abs(dx) && (origin.touch || !origin.interactive)) step(-Math.sign(dy));
+    else if (Math.abs(dy) >= (footerOpen && origin.touch ? 30 : 64) && Math.abs(dy) > 1.25 * Math.abs(dx) && (origin.touch || !origin.interactive)) step(-Math.sign(dy), false, undefined, true);
   });
   for (const type of ['contextmenu','copy','cut','selectstart','dragstart']) document.addEventListener(type, (event) => {
     if (!event.target.closest?.(edit + ',[data-copy]')) event.preventDefault();
   });
   function dataValue(rootValue, path, row, listKey) {
-    return (path ?? []).reduce((value, token) => typeof token === 'object' ? (token.itemOf === listKey || token.slotOf === listKey ? row : undefined) : own(value, token), rootValue);
+    return (path ?? []).reduce((value, token) => {
+      if (typeof token !== 'object') return own(value,token);
+      if (listKey && (token.itemOf === listKey || token.slotOf === listKey)) return row;
+      if (!token.slotOf || !Array.isArray(value)) return undefined;
+      return token.key == null ? value[token.index] : value.find((item) => dataValue(item,token.field) === token.key);
+    }, rootValue);
   }
   function locale(value) {
     if (value && typeof value === 'object' && !Array.isArray(value)) {
@@ -658,6 +879,11 @@ export function runtime() {
     return value;
   }
   function fill(node, bindings, data, row, listKey) {
+    if (bindings?.state) {
+      const state = bindings.state;
+      const value = own(state.mapping?.values, dataValue(data, state.path, row, listKey));
+      if (value != null) setVariant(node, String(value), false);
+    }
     const field = bindings?.field;
     if (field) {
       const raw = dataValue(data, field.path, row, listKey);
@@ -665,13 +891,18 @@ export function runtime() {
       if (field.target === 'component-input') {
         if (raw !== undefined) node.textContent = String(raw);
       } else if (field.target === 'text') {
-        if (typeof value === 'string' || typeof value === 'number') node.textContent = String(value);
+        if (typeof value === 'string' || typeof value === 'number') {
+          node.textContent = String(value);
+          if (node.hasAttribute('data-text-slot')) node.setAttribute('data-bound-text','');
+        }
         else if (value == null && raw != null) hide(node, true);
       } else if (field.target === 'link') node.dataset.dynamicLink = http(value)?.href ?? '';
       else if (field.target === 'image') {
         const image = node.querySelector('img');
         const url = http(value);
-        if (image && url) {
+        if (!image) return;
+        if (value == null) { delete image.dataset.remoteSrc; return; }
+        if (url) {
           const fallback = image.dataset.src || image.getAttribute('src');
           image.dataset.src = fallback || '';
           image.dataset.remoteSrc = url.href;
@@ -682,11 +913,7 @@ export function runtime() {
       const show = dataValue(data, bindings.show.path, row, listKey);
       if (typeof show === 'boolean') node.hidden = !show;
     }
-    if (bindings?.state) {
-      const state = bindings.state;
-      const value = own(state.mapping?.values, dataValue(data, state.path, row, listKey));
-      if (value != null) setVariant(node, String(value));
-    }
+
   }
   function validateInputs(data) {
     for (const binding of Object.values(config.bindings)) {
@@ -717,10 +944,11 @@ export function runtime() {
       const rows = dataValue(data, binding.data.path);
       if (!Array.isArray(rows)) continue;
       const template = [...node.children].find((child) => child.hasAttribute('data-item-template'));
-      const slots = binding.data.kind === 'slots' && binding.data.slots
-        ? binding.data.slots.map(get).filter((child) => child && node.contains(child))
-        : [...node.children].filter((child) => child.hasAttribute('data-carousel-item'));
+      const items = () => node.querySelectorAll(':scope > [data-carousel-item]:not(template)');
       if (binding.data.kind === 'slots') {
+        const slots = binding.data.slots
+          ? binding.data.slots.map(get).filter((child) => child && node.contains(child))
+          : items();
         slots.forEach((slot, index) => {
           const fields = [slot, ...query('[id]', slot)];
           const token = fields.map((item) => own(config.bindings, item.id)?.fields?.field?.path.find((part) => part?.slotOf === node.dataset.nodeKey)).find(Boolean);
@@ -733,20 +961,40 @@ export function runtime() {
         });
       } else if (template) {
         listRows.set(id, rows);
-        slots.forEach((slot) => slot.remove());
+        items().forEach((item) => item.remove());
+        const keys = rows.map((row) => ['id','key','uid','slug'].flatMap((field) => {
+          const value = own(row,field);
+          return typeof value === 'string' && value.trim() || typeof value === 'number' && Number.isFinite(value) ? [String(value)] : [];
+        }));
+        const frequencies = new Map();
+        for (const candidates of keys) for (const key of new Set(candidates)) frequencies.set(key,(frequencies.get(key) ?? 0)+1);
         rows.forEach((row, index) => {
           const fragment = template.content.cloneNode(true);
           const item = fragment.firstElementChild;
-          item.dataset.itemKey = String(index);
-          for (const element of [item, ...query('[id]', item)]) {
+          const key = keys[index].find((candidate) => frequencies.get(candidate) === 1);
+          item.dataset.rowIndex = String(index);
+          if (key !== undefined) item.dataset.rowKey = key;
+          item.dataset.itemKey = key === undefined ? 'index:' + index : 'key:' + key;
+          const locals = [item, ...query('[id]', item)];
+          const ids = new Map();
+          for (const element of locals) if (element.id) ids.set(element.id, element.id + '-' + index);
+          for (const element of locals) {
             const original = element.id;
             if (!original) continue;
             if (element.hasAttribute('data-action')) element.dataset.originalAction = original;
             element.dataset.motionRef = original;
             fill(element, own(config.bindings, original)?.fields, data, row, node.dataset.nodeKey);
-            element.id = original + '-' + index;
+            element.id = ids.get(original);
+          }
+          for (const element of [item, ...item.querySelectorAll('*')]) {
+            for (const name of ['aria-controls', 'aria-labelledby', 'aria-describedby']) {
+              const value = element.getAttribute(name);
+              if (!value) continue;
+              element.setAttribute(name, value.split(/\s+/).map((token) => ids.get(token) ?? token).join(' '));
+            }
           }
           node.append(fragment);
+          if (visible(item)) images(item);
         });
       }
     }
@@ -765,6 +1013,7 @@ export function runtime() {
       if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('JSON');
       validateInputs(data);
       populate(data);
+      images(device);
       root.dataset.dataState = 'ready';
     } catch { root.dataset.dataState = 'unavailable'; }
   }
@@ -772,6 +1021,21 @@ export function runtime() {
   root.classList.add('is-enhanced');
   align();
   window.addEventListener('resize', () => align(true));
+  window.addEventListener('onepage-show-screen', (event) => {
+    const screen = typeof event.detail === 'string' ? document.getElementById(event.detail) : null;
+    if (screen) present(screen);
+  });
+  window.addEventListener('onepage-load-images', () => images(device));
+  window.addEventListener('onepage-show-tab', (event) => {
+    const panel = typeof event.detail === 'string' ? document.getElementById(event.detail) : null;
+    if (!panel) return;
+    const buttons = [...device.querySelectorAll('[data-tab-target="' + panel.id + '"]')];
+    const button = buttons.find((item) => visible(item)) || buttons[0];
+    if (!button) return;
+    tabs.set(button.dataset.tabGroup, button.dataset.contentKey);
+    renderTabs(false);
+  });
+  window.addEventListener('orientationchange', () => align(true));
   window.visualViewport?.addEventListener('resize', () => align(true));
   reduced.addEventListener('change', () => {
     if (reduced.matches) { finishTracks(); finishMenuMotion(); cancelEntrances(); stopVideo(); }

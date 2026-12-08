@@ -2,7 +2,11 @@ import { canonicalJson, sha256Hex } from './canonical.mjs';
 
 const same = (left, right) => canonicalJson(left) === canonicalJson(right);
 const need = (condition, message) => { if (!condition) throw new Error(message); };
-const withoutLinks = ({ links, fonts, meta, ...rest }) => rest;
+const withoutLinks = ({ links, fonts, meta, dataContract, ...rest }) => {
+  const { obligations, ...contractRest } = dataContract ?? {};
+  void obligations;
+  return Object.keys(contractRest).length ? { ...rest, dataContract: contractRest } : rest;
+};
 const comparable = ({ fonts, meta, ...config }) => config;
 
 function linkValue(entry) {

@@ -13,6 +13,7 @@ import {
   REPLACEABLE_ROLES, LANG_CODE_SET,
 } from "./spec.mjs";
 import { parseName, usesPrefixSyntax, nearestParam } from "./parse.mjs";
+import { foregroundWarnings } from "./foreground-diagnostic.mjs";
 import { RULES, severityOf, dispositionOf, basisOf, SEVERITIES } from "./rules.mjs";
 import { DISPOSITIONS } from "./spec.mjs";
 import { hasLangVariantAxis, langValueOfVariant, unprefixedLangShellSet } from "./lang-axis.mjs";
@@ -512,6 +513,30 @@ export function lint(root) {
   if (rootCompKids > 0) {
     warnings.push(`体检根的直接子层里有 ${rootCompKids} 个组件定义（COMPONENT / COMPONENT_SET），这看起来是工作区画板而不是页面稿`);
   }
+  const foregroundNodes = [];
+  const visitForeground = (node) => {
+    if (String(node?.name ?? '').includes('@part=foreground')) foregroundNodes.push(node);
+    for (const child of node?.children ?? []) visitForeground(child);
+  };
+  visitForeground(root);
+  const screenOf = (node) => {
+    let current = node;
+    while (current) {
+      if (String(current.name ?? '').startsWith('sec/') && current.absoluteBoundingBox) return current;
+      current = current.parent;
+    }
+    return null;
+  };
+  for (const warning of foregroundWarnings(foregroundNodes.map((node) => {
+    const origin = screenOf(node)?.absoluteBoundingBox ?? null;
+    return {
+      id: node.id, part: 'foreground', stage: origin ? { w: origin.width, h: origin.height } : null,
+      children: (node.children ?? []).map((child) => ({ box: child.absoluteBoundingBox && origin ? {
+        x: child.absoluteBoundingBox.x - origin.x, y: child.absoluteBoundingBox.y - origin.y,
+        w: child.absoluteBoundingBox.width, h: child.absoluteBoundingBox.height,
+      } : child.parentBox ?? null })),
+    };
+  }))) warnings.push(warning.warning + '：' + warning.id);
   const root_ = {
     name: root?.name ?? null,
     type: rootType,

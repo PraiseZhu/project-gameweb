@@ -2320,3 +2320,41 @@ test("实例 TEXT 保留 characters override，图层名可以仍是母版", () 
     overriddenFields: ["characters"],
   }]);
 });
+
+test("TEXT 采集可见阴影、描边、非首个填充与透明度，过滤隐藏项", () => {
+  const tree = {
+    id: "r", name: "pc", type: "FRAME",
+    absoluteBoundingBox: { x: 0, y: 0, width: 400, height: 200 },
+    children: [{
+      id: "copy", name: "标题", type: "TEXT", characters: "标题",
+      absoluteBoundingBox: { x: 10, y: 8, width: 140, height: 24 },
+      style: { fontFamily: "Noto Sans SC", fontSize: 20, fontWeight: 500 },
+      fills: [
+        { type: "SOLID", visible: true, opacity: 0.64, color: { r: 1, g: 0, b: 0, a: 1 } },
+        { type: "SOLID", visible: true, color: { r: 0, g: 0, b: 1, a: 0.5 } },
+      ],
+      effects: [
+        { type: "DROP_SHADOW", visible: true, color: { r: 0, g: 0, b: 0, a: 0.5 }, offset: { x: 2, y: 4 }, radius: 8, spread: 1 },
+        { type: "DROP_SHADOW", visible: false, color: { r: 1, g: 1, b: 1, a: 1 }, offset: { x: 0, y: 0 }, radius: 2 },
+      ],
+      strokes: [
+        { type: "SOLID", visible: true, color: { r: 0, g: 0, b: 0, a: 1 } },
+        { type: "SOLID", visible: false, color: { r: 1, g: 1, b: 1, a: 1 } },
+      ],
+      strokeWeight: 2,
+    }],
+  };
+  const inv = buildInventory(tree, { requestedNodeId: "r" });
+  const copy = inv.nodes.find((n) => n.id === "copy");
+  assert.deepEqual(copy.text.color, { r: 1, g: 0, b: 0, a: 1, opacity: 0.64 });
+  assert.equal(copy.text.fills.length, 2);
+  assert.deepEqual(copy.text.effects, [{
+    type: "DROP_SHADOW",
+    color: { r: 0, g: 0, b: 0, a: 0.5 },
+    offset: { x: 2, y: 4 },
+    radius: 8,
+    spread: 1,
+  }]);
+  assert.deepEqual(copy.text.strokes, [{ type: "SOLID", visible: true, color: { r: 0, g: 0, b: 0, a: 1 } }]);
+  assert.equal(copy.text.strokeWeight, 2);
+});

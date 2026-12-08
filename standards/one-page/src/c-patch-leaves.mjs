@@ -37,8 +37,13 @@ export function planLeafChanges({ page, delta, before, after }) {
       'B4 局部布局不是可定位的同屏直接子节点：' + key(fact));
     }
     if (fact.previousFingerprint) need(fact.previousFingerprint === original.visualFingerprint, 'B4 旧节点指纹不匹配');
+    const inBlueprint = (original.ancestorIds ?? []).some((id) => {
+      const ancestor = before[fact.end].get(id);
+      return ancestor?.template || ancestor?.params?.template;
+    });
     edits.push({ end:fact.end,scope:fact.scope,nodeId:fact.nodeId,domId:trace.domId,fromText:oldText,toText:newText,
-      fromBox:original.pageBox,toBox:next.pageBox,fromParent:original.parentBox,toParent:next.parentBox, changedBox });
+      fromBox:original.pageBox,toBox:next.pageBox,fromParent:original.parentBox,toParent:next.parentBox, changedBox,
+      ...(inBlueprint ? { inBlueprint:true } : {}) });
   }
   need(edits.length > 0 && facts.every((fact) => edits.some((row) => key(row) === key(fact)) || (fact.kind === 'visual'
     && [...edits,...assets].some((row) => row.end === fact.end && (key(row) === key(fact)
@@ -56,15 +61,89 @@ export function verifyLeaves(page, delta, edits) {
 
 const escapeText = (value) => value.replace(/[&<>"']/g, (char) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[char]));
 
+// Index source ranges in C2's explicitly closed markup. Keep the original
+// bytes outside the edited text and keep each template in its own scope.
+function markupScopes(html) {
+  const root = { children: [], ids: new Map() };
+  const stack = [root];
+  const templates = [];
+  const tokens = /<!--[\s\S]*?-->|<!(?:[^>"']|"[^"]*"|'[^']*')*>|<\/?[a-z][\w:-]*(?:[^>"']|"[^"]*"|'[^']*')*>/gi;
+  const voidTag = /^(?:area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/;
+  for (let token; (token = tokens.exec(html));) {
+    const tag = /^<(\/?)([a-z][\w:-]*)/i.exec(token[0]);
+    if (!tag) continue;
+    const name = tag[2].toLowerCase();
+    if (tag[1]) {
+      const current = stack.pop();
+      need(current?.name === name, '成品 HTML 标签未闭合：' + name);
+      current.close = token.index;
+      continue;
+    }
+    const parent = stack.at(-1);
+    const scope = parent.content ?? parent.scope ?? root;
+    const attrs = new Map([...token[0].slice(tag[0].length, -1)
+      .matchAll(/([^\s"'=<>/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>]+)))?/g)]
+      .map(([, key, double, single, bare]) => [key.toLowerCase(), double ?? single ?? bare ?? '']));
+    const node = { name, parent, scope, attrs, children: [], open: tokens.lastIndex };
+    parent.children.push(node);
+    if (attrs.has('id')) {
+      const id = attrs.get('id');
+      if (!scope.ids.has(id)) scope.ids.set(id, []);
+      scope.ids.get(id).push(node);
+    }
+    if (name === 'template') {
+      node.content = { ids: new Map() };
+      templates.push(node);
+    }
+    if (voidTag.test(name)) continue;
+    stack.push(node);
+    if (/^(?:script|style|textarea|title)$/.test(name)) {
+      const closing = new RegExp('</' + name + '\\s*>', 'ig');
+      closing.lastIndex = tokens.lastIndex;
+      const end = closing.exec(html);
+      need(end, '成品 HTML 标签未闭合：' + name);
+      tokens.lastIndex = end.index;
+    }
+  }
+  need(stack.length === 1, '成品 HTML 标签未闭合');
+  return { root, templates };
+}
+
 export function applyLeafMarkup(html, edit) {
   if (edit.fromText === edit.toText) return html;
-  const pattern = new RegExp('<(p|h[1-6]) id="' + edit.domId + '"[^>]*>[^<]*(?:<span data-slogan-ink>[^<]*</span>)?</\\1>','g');
-  const matches = [...html.matchAll(pattern)];
-  need(matches.length === 1, '修改对象不属于唯一可核的原生文字');
-  const [markup] = matches[0];
-  const before = '>' + escapeText(edit.fromText) + '</';
-  need(markup.split(before).length === 2, '已验文案锚点发生漂移');
-  return html.slice(0,matches[0].index) + markup.replace(before,() => '>' + escapeText(edit.toText) + '</') + html.slice(matches[0].index + markup.length);
+  const { root, templates } = markupScopes(html);
+  const matches = root.ids.get(edit.domId) ?? [];
+  need(matches.length === 1, '修改对象不属于唯一可核的正文原生文字');
+  const leaves = [...matches];
+  for (const template of templates) {
+    const copies = template.content.ids.get(edit.domId) ?? [];
+    const source = template.parent.children[template.parent.children.indexOf(template) + 1];
+    const sourceLeaves = template.scope.ids.get(edit.domId) ?? [];
+    const corresponding = sourceLeaves.filter((leaf) => {
+      for (let node = leaf; node && node !== template.parent; node = node.parent) if (node === source) return true;
+      return false;
+    });
+    if (!copies.length && !(corresponding.length && template.attrs.has('data-item-template'))) continue;
+    const [blueprint] = template.children;
+    need(template.attrs.has('data-item-template') && template.children.length === 1 && blueprint.attrs.get('id')
+      && source?.attrs.get('id') === blueprint.attrs.get('id') && corresponding.length === 1 && copies.length === 1,
+    '修改对象在模板蓝本中缺失、孤立或重号');
+    leaves.push(copies[0]);
+  }
+  need(!edit.inBlueprint || leaves.length > 1, '修改对象在模板蓝本中缺失');
+  const from = escapeText(edit.fromText);
+  const to = escapeText(edit.toText);
+  const ranges = leaves.map((leaf) => {
+    need(/^(?:p|h[1-6])$/.test(leaf.name), '修改对象不属于唯一可核的原生文字');
+    const [ink] = leaf.children;
+    const target = leaf.children.length === 1 && ink.name === 'span' && ink.attrs.has('data-slogan-ink') ? ink : leaf;
+    need(target.children.length === 0 && html.slice(target.open, target.close) === from, '已验文案锚点发生漂移');
+    return target;
+  });
+  for (const { open, close } of ranges.sort((a, b) => b.open - a.open)) {
+    html = html.slice(0, open) + to + html.slice(close);
+  }
+  return html;
 }
 
 export function applyLeafLayout(css, edit) {

@@ -1,3 +1,4 @@
+import { deriveObligations, obligationCards } from './obligations.mjs';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { canonicalJson } from './canonical.mjs';
 import { dirname, join, resolve } from 'node:path';
@@ -35,7 +36,7 @@ export const USAGE = `用法：
 读 A 的范围记录，按同一稿重新取快照并抽取事实。文件版本变化、非规范稿、设计集合不唯一或范围端别不在稿上会停。
 不出交接包。
 
-可选：--env-file <path>  --run-root <dir>  --run-id <id>  --timeout-ms <n>`;
+可选：--env-file <path>  --run-root <dir>  --run-id <id>  --timeout-ms <n>  --pinned-version`;
 
 function asText(value) {
   if (value == null || value === true || value === false) return '';
@@ -164,6 +165,7 @@ async function runBExtractInner(options) {
     const snapshot = await fetchSnapshot({
       fileKey: a.scope.fileKey,
       nodeId: a.scope.nodeId,
+      ...(options.pinnedVersion ? {fileVersion:a.scope.fileVersion} : {}),
     });
     ctx.snapshot = snapshot;
     ctx.snapshotBody = {
@@ -266,6 +268,13 @@ function writeBOutputs({ dir, ctx, secret, runId, beforePublish }) {
   const problemsPath = join(outDir, 'problems.json');
   const pairingPath = join(outDir, 'pairing.json');
   const extractPath = join(outDir, 'b-extract.json');
+  const obligationPath = ctx.scope && ctx.result === 'pass' ? join(outDir, 'obligation-candidates.json') : null;
+  if (obligationPath) {
+    const obligations = deriveObligations({ inventories:ctx.inventories, scope:ctx.scope, config:ctx.config });
+    const candidates = { ...obligations, cards:obligationCards(obligations) };
+    assertNoSecret(candidates,secret);
+    writeJsonFile(obligationPath,candidates);
+  }
   assertNoSecret(ctx.problems, secret);
   assertNoSecret(ctx.pairing, secret);
   writeJsonFile(problemsPath, ctx.problems);
@@ -289,6 +298,7 @@ function writeBOutputs({ dir, ctx, secret, runId, beforePublish }) {
         pc: ctx.inventories.pc ? artifact(join(outDir, 'inventory-pc.json')) : null,
         mobile: ctx.inventories.mobile ? artifact(join(outDir, 'inventory-mobile.json')) : null,
       },
+      ...(obligationPath ? { obligationCandidates:artifact(obligationPath) } : {}),
       problems: artifact(problemsPath),
       pairing: artifact(pairingPath),
     },
@@ -373,6 +383,7 @@ export async function main(argv, extras = {}) {
     runDir: args.runDir,
     runId: args.runId,
     timeoutMs: args.timeoutMs,
+    pinnedVersion: args.pinnedVersion === true,
     fetchImpl: extras.fetchImpl,
     fetchSnapshot: extras.fetchSnapshot,
     tokenValue: extras.tokenValue,

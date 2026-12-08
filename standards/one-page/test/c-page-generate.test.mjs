@@ -84,7 +84,7 @@ async function golden(context, settings = {}) {
   if (settings.answerCurrent) b2 = await settings.answerCurrent({ b2, config, b2Options, root, confirmedScope });
   if (settings.answer) {
     const answers = join(root,'answers.json');
-    writeFileSync(answers,JSON.stringify({ answers:b2.questions.map((card) => ({ id:card.id, fingerprint:card.fingerprint, value:settings.answer(card) })) }));
+    writeFileSync(answers,JSON.stringify({ confirmSource:'cindy-card', confirmQuote:'测试确认回执', confirmedAt:'2026-01-01T00:00:00.000Z', answers:b2.questions.map((card) => ({ id:card.id, fingerprint:card.fingerprint, value:settings.answer(card) })) }));
     b2 = await runBAnswer({ ...b2Options, answers });
   }
   assert.equal(b2.ok && b2.result === 'pass', true, JSON.stringify(b2));
@@ -1036,7 +1036,7 @@ test('P1：旧 fileVersion 重新发卡，拒旧卡及坏答，分两次答复�
     const answer=(card,value=values(card),fingerprint=card.fingerprint)=>({id:card.id,fingerprint,value});
     const submit=async (answers)=>{
       const path=join(root,'versioned-answers.json');
-      writeFileSync(path,JSON.stringify({answers}));
+      writeFileSync(path,JSON.stringify({confirmSource:'cindy-card',confirmQuote:'测试确认回执',confirmedAt:'2026-01-01T00:00:00.000Z',answers}));
       return runBAnswer({...b2Options,answers:path});
     };
     const [first,second]=cards;
@@ -1652,3 +1652,174 @@ async function browserAssertions(origin) {
   }), '源组件菜单焦点、减少动画或状态切换异常');
   console.log('C2_BROWSER_PASS');
 }
+
+test('G5 C3 到 D/C4 的双端实例面板贯通，含 W2 单页禁用与变体字段', { timeout:compositeCaseMs }, async (context) => {
+  const { runCReferences } = await import('../src/c-references.mjs');
+  const { inspectAcceptance } = await import('../src/d-proof.mjs');
+  const { designInstruction } = await import('../src/d-accept.mjs');
+  const { sharedExpansion, verifySharedExpansion } = await import('../src/c-patch-expansion.mjs');
+  const { PNG } = await import('../../stop1-figma-pixel/tool/node_modules/pngjs/lib/png.js');
+  const ref = (id) => 'node:' + id;
+  const backgroundPng = new PNG({width:3840,height:2160});
+  for (let i=0;i<backgroundPng.data.length;i+=4) backgroundPng.data.set([10,11,16,255],i);
+  const settings = {
+    platform:'pc+mobile',
+    downloads:{
+      '70:1':Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="3840" height="2160" viewBox="0 0 3840 2160"><path d="M0 0H3840V2160H0Z" fill="#0a0b10"/></svg>'),
+      '70:1/png':PNG.sync.write(backgroundPng),
+      '70:5':vector,
+    },
+    answer(card) {
+      assert.equal(card.object,'panel-data');
+      return {fields:[{nodeId:'70:8',path:'badge'}]};
+    },
+    config:{
+      pairing:{singleEnd:['sec/1::tab/甲','sec/1::tab/乙','sec/1::bg/底图','sec/1::btn/后页','sec/1::grp/内容','sec/1::switch/单页']},
+      bindings:{
+        'node:70:2':{pagination:{kind:'panels',panels:[ref('70:3')]}},
+        'node:70:4':{action:{type:'next-page',target:ref('70:2')}},
+        'node:60:3':{pagination:{kind:'panels',panels:[ref('62:1'),ref('62:2')]}},
+        'node:61:3':{pagination:{kind:'panels',panels:[ref('63:1'),ref('63:2')]}},
+      },
+      dataContract:{c2:{fileVersion:version,tabs:['60:4','60:5'].map((tabId,index) => ({
+        end:'pc',tabId,switchId:'60:3',panelId:'62:'+(index+1),source:'显式测试变体映射',selection:{kind:'none'},
+      })),componentInputs:[]}},
+    },
+    mutateDocument(document) {
+      const node=(id,name,x,y,width,height,children=[],props={}) =>
+        frame(id,name,children,{absoluteBoundingBox:{x,y,width,height},...props});
+      document.children=['pc','mobile'].flatMap((end,index)=>{
+        const p=String(60+index)+':', s=String(62+index)+':';
+        const [width,height]=index?[750,1624]:[3840,2160];
+        const x=index*5000;
+        const panel=node(p+'3','switch/比赛',x+40,240,400,340,[],{type:'INSTANCE',componentId:s+'1'});
+        const tabs=index?[]:[node(p+'4','tab/甲@for=switch/比赛',x+40,110,110,60),
+          node(p+'5','tab/乙@for=switch/比赛',x+170,110,110,60)];
+        const optionB=index?[]:[
+          node('70:1','bg/底图',0,0,3840,2160,[]),
+          node('70:7','状态@field=badge',1000,900,100,40,[],{type:'TEXT',characters:'首页',style:{fontFamily:'One Page Fixture',fontWeight:400}}),
+          node('70:2','switch/单页',600,600,120,80,[node('70:3','grp/内容',600,600,80,60)]),
+          node('70:4','btn/后页',800,800,8,8,[node('70:5','img/箭头',800,800,8,8,
+            [node('70:6','shape',800,800,8,8,[],{type:'VECTOR',fills:[{type:'SOLID'}]})])]),
+        ];
+        const page=node(p+'1','cn_'+end,x,0,width,height,[node(p+'2','sec/1-首页',x,0,width,height,[...optionB,...tabs,panel])]);
+        const variants=['甲','乙'].map((value,i)=>{
+          const left=x+40+i*470;
+          const art=i===1&&!index?[node('10:3','img/矢量',left+10,810,8,8,[
+            node('10:4','shape',left+10,810,8,8,[],{type:'VECTOR',fills:[{type:'SOLID'}]})]),
+            node('70:8','变体标记@field=badge',left+30,820,40,20,[],{type:'TEXT',characters:'',style:{fontFamily:'One Page Fixture',fontWeight:400}})]:[];
+          return node(s+(i+1),'State='+value,left,800,400,340,art,{type:'COMPONENT'});
+        });
+        return [page,node(s+'0','switch/比赛',x+30,790,900,375,variants,
+          {type:'COMPONENT_SET',componentPropertyDefinitions:{State:{type:'VARIANT',variantOptions:['甲','乙']}}})];
+      });
+    },
+  };
+  const { root,options }=await inputs(context,settings);
+  const product=runCGenerate(options);
+  assert.ok(product.ok,JSON.stringify(product));
+  const makePng=(id)=>{
+    const [width,height]=({'60:2':[1920,1080],'61:2':[750,1624],'62:2':[200,170],'63:2':[400,340],'70:1':[1920,1080],'70:4':[4,4]})[id];
+    const image=new PNG({width,height});
+    if(id.endsWith(':2')&&['60:2','61:2'].includes(id)){
+      for(let i=0;i<image.data.length;i+=4) image.data.set([10,11,16,255],i);
+    }
+    if(id==='70:1')for(let i=0;i<image.data.length;i+=4) image.data.set([10,11,16,255],i);
+    if(id==='60:2')for(let y=400;y<404;y++)for(let x=400;x<404;x++)image.data.set([255,0,0,255],(y*width+x)*4);
+    if(id==='70:4')for(let i=0;i<image.data.length;i+=4)image.data.set([255,0,0,255],i);
+    if(id==='62:2')for(let y=5;y<9;y++)for(let x=5;x<9;x++)image.data.set([255,0,0,255],(y*width+x)*4);
+    return PNG.sync.write(image);
+  };
+  const references=await runCReferences({handoff:options.pack,pack:product.pack,out:join(root,'references'),tokenValue,
+    fetchImpl:async(address)=>{
+      const url=new URL(address);
+      if(url.hostname==='cdn.phase3.test')return new Response(makePng(url.pathname.slice(1)));
+      assert.equal(url.searchParams.get('version'),version);
+      const ids=url.searchParams.get('ids').split(',');
+      return Response.json({images:Object.fromEntries(ids.map((id)=>[id,'https://cdn.phase3.test/'+id]))});
+    },
+  });
+  assert.equal(references.count,4);
+  const out=join(root,'check'); mkdirSync(out);
+  const checked=await runCCheck({pack:product.pack,expectVersion:product.version,scopeVersion:product.scopeVersion,
+    handoffPack:options.pack,consumerContract:HANDOFF_CONSUMER,out,...references});
+  assert.equal(checked.status,'pass',JSON.stringify(checked.rounds[0].problems));
+  const accepted=inspectAcceptance({check:join(checked.rounds[0].root,'stage-record.json'),pagePack:product.pack,
+    pageVersion:product.version,scopeVersion:product.scopeVersion,checkVersion:checked.rounds[0].version});
+  const panes=accepted.report.pixels.filter((row)=>row.evidenceType==='variant-panel'&&row.region===null);
+  assert.equal(panes.length,2);
+  const pcPanel=panes.find((row)=>row.viewport.width===1920);
+  const node=accepted.page.nodes.find((row)=>row.nodeId==='10:3'&&row.end==='pc');
+  const configSource = readFileSync(join(product.pack,'page/js/config.js'),'utf8');
+  const productConfig = JSON.parse(JSON.parse(configSource.match(/JSON\.parse\((.*)\);/)[1]));
+  const projected = accepted.page.nodes.find((row) => row.nodeId==='70:8');
+  assert.deepEqual(productConfig.bindings[projected.domId].fields.field,{path:['badge'],target:'text'});
+  const index = json(references.references);
+  const derived = index.screens.find((screen) => screen.disabledArrows);
+  assert.ok(derived && derived.disabledArrows.layers.length === 1);
+  assert.ok(accepted.report.pixels.some((row) => row.domId === derived.disabledArrows.layers[0].domId && row.region && row.status === 'pass'));
+  const { checkedReferences } = await import('../src/c-check/references.mjs');
+  delete derived.disabledArrows;
+  const altered = join(root,'references/missing-disabled-proof.json');
+  const alteredBytes = JSON.stringify(index);
+  writeFileSync(altered,alteredBytes);
+  assert.throws(() => checkedReferences(altered,byteDigest(alteredBytes),accepted.page,product.pack,[],[],version,productConfig),
+    /单页箭头缺同版独立派生证明/);
+  const target=Object.fromEntries(['domId','nodeId','end','module'].map((key)=>[key,node[key]]));
+  assert.equal(designInstruction(accepted,{target,property:'opacity',value:.9,basis:'测试变体图层',caseId:pcPanel.caseId,
+    fingerprint:accepted.fingerprint}).confirmation.caseId,pcPanel.caseId);
+  const { startPreview } = await import('../src/d-preview.mjs');
+  const preview = await startPreview({check:join(checked.rounds[0].root,'stage-record.json'),pagePack:product.pack,
+    pageVersion:product.version,scopeVersion:product.scopeVersion,checkVersion:checked.rounds[0].version});
+  let browser;
+  try {
+    ({browser} = await launchChromium());
+    const page = await browser.newPage({viewport:{width:1450,height:900},reducedMotion:'reduce'});
+    await page.goto(preview.url);
+    await page.locator('#product[data-locale-state=ready]').waitFor();
+    const productFrame=page.frameLocator('#product');
+    const state=accepted.page.nodes.find((row)=>row.domId===pcPanel.domId).panelState;
+    const opener=accepted.page.nodes.find((row)=>row.panelState?.initial&&row.panelState.owner===state.owner)
+      .panelState.tabOpeners[pcPanel.domId];
+    await productFrame.locator('#'+opener).click();
+    const box=await productFrame.locator('#'+node.domId).boundingBox();
+    await page.locator('#locate').click();
+    await page.mouse.click(box.x+box.width/2,box.y+box.height/2);
+    await page.locator('#comment').fill('夹具非默认面板意见');
+    await page.locator('#comments button[type=submit]').click();
+    const download=page.waitForEvent('download');
+    await page.locator('#export').click();
+    const comments=json(await (await download).path());
+    const anchor=comments.located[0].location;
+    assert.equal(anchor.caseId,pcPanel.caseId);
+    assert.equal(anchor.target.domId,node.domId);
+    assert.equal(designInstruction(accepted,{target:anchor.target,property:'opacity',value:.9,basis:'同版导出意见',
+      caseId:anchor.caseId,fingerprint:comments.fingerprint}).confirmation.caseId,pcPanel.caseId);
+  } finally { await browser?.close(); await preview.close(); }
+  const expansion=sharedExpansion(accepted.page,{...accepted.page.files,'page/css/styles.css':{sha256:'prior'}});
+  verifySharedExpansion(accepted.page,accepted.report,expansion);
+});
+
+test('正式 C3 与 Stage D 拒绝无分页的旧 C2 缺 obligations 包', async (context) => {
+  const {root,options}=await inputs(context);
+  const product=runCGenerate(options);
+  assert.ok(product.ok,JSON.stringify(product));
+  const metaPath=join(product.pack,'c2-build-meta.json');
+  const recordPath=join(product.pack,'stage-record.json');
+  const {version:_,obligations,...body}=json(metaPath);
+  const config=JSON.parse(JSON.parse(readFileSync(join(product.pack,'page/js/config.js'),'utf8').match(/JSON\.parse\((.*)\)/)[1]));
+  assert.ok(obligations);
+  assert.ok(!Object.values(config.bindings).some((binding)=>binding.pagination));
+  const version=sha256Hex(body);
+  const source=JSON.stringify({...body,version});
+  writeFileSync(metaPath,source);
+  const {version:__,...stage}=json(recordPath);
+  writeFileSync(recordPath,JSON.stringify(buildStageRecord({...stage,output:{...stage.output,version,digest:byteDigest(source)}})));
+  const out=join(root,'old-check');
+  mkdirSync(out);
+  const checked=await checkPage({pack:product.pack,expectVersion:version,scopeVersion:options.scopeVersion,out});
+  assert.ok(checked.rounds[0].problems.some((finding)=>finding.target==='obligations'));
+  const {inspectAcceptance}=await import('../src/d-proof.mjs');
+  assert.throws(()=>inspectAcceptance({check:join(checked.rounds[0].root,'stage-record.json'),pagePack:product.pack,
+    pageVersion:version,checkVersion:checked.rounds[0].version,scopeVersion:options.scopeVersion}),/缺 obligations/);
+});

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { CAPABILITIES, CONTRACT_VERSION, CONFIG_KEYS } from '../../figma-naming/spec/onepage.mjs';
@@ -12,14 +12,18 @@ import { pairEnds } from './same-modules.mjs';
 import { aggregateLinkTodos } from './b-collect.mjs';
 import { compiledC2Declarations } from './c2-contract.mjs';
 
+import { deriveObligations, obligationCards, OBLIGATIONS_RULE, isTestUrl } from './obligations.mjs';
+
 export const HANDOFF_SCHEMA = 'onepage-b-handoff/v1';
-export const HANDOFF_CAPABILITIES = Object.freeze([
+const LEGACY_HANDOFF_CAPABILITIES = Object.freeze([
   ...Object.values(CAPABILITIES), 'portable-fonts', 'visual-fingerprints', 'isolated-validation',
 ]);
+export const HANDOFF_CAPABILITIES = Object.freeze([...LEGACY_HANDOFF_CAPABILITIES, OBLIGATIONS_RULE]);
 export const HANDOFF_CONSUMER = Object.freeze({ schema: HANDOFF_SCHEMA, contract: CONTRACT_VERSION, capabilities: HANDOFF_CAPABILITIES });
 export const STAGE_FILE = 'stage-record.json';
 export const PACK_FILES = Object.freeze({
   config: 'production/config.json',
+  obligations: 'production/obligations.json',
   pairing: 'production/pairing.json',
   translations: 'production/translations.json',
   dataContract: 'production/data-contract.json',
@@ -63,21 +67,40 @@ function listFiles(root, prefix = '') {
   return paths.sort();
 }
 
-export function assetPlan(inventories) {
-  return Object.entries(inventories).flatMap(([end, inventory]) => allNodesOf(inventory)
-    .filter((node) => node.status === 'determined' && (node.exportPolicy || node.sliceExport))
-    .map((node) => ({
-      end, scope: node.scope, nodeId: node.id, fileKey: inventory.fileKey,
-      visualFingerprint: node.visualFingerprint,
-      exportPolicy: node.exportPolicy ?? null, sliceExport: node.sliceExport ?? null,
-    })));
+function buttonArtwork(node, byParent, byId) {
+  if (node.role !== 'btn' || node.designVisible === false || !isDigest(node.visualFingerprint)
+    || node.ancestorIds?.some((id) => byId.get(id)?.exportPolicy)) return null;
+  const branch = (owner) => [owner,...(byParent.get(nodeKey(owner)) ?? [])
+    .filter((child) => child.designVisible !== false && child.visible !== false).flatMap(branch)];
+  const nodes = branch(node);
+  if (nodes.some((child) => ['img','copy','slot'].includes(child.role) || child.type === 'TEXT' || child.text?.characters?.trim())) return null;
+  if (nodes.slice(1).some((child) => child.role && child.action)) return null;
+  const drawn = (item) => item.box?.w > 0 && item.box?.h > 0 && item.opacity !== 0
+    && [...(item.style?.fills ?? []),...(item.style?.strokes ?? [])].some((paint) =>
+      paint.visible !== false && paint.opacity !== 0 && paint.color?.a !== 0);
+  return nodes.some(drawn) ? { kind:'button-artwork' } : null;
 }
 
-export function blackboxGuide(version, ends) {
+export function assetPlan(inventories, { legacy = false } = {}) {
+  return Object.entries(inventories).flatMap(([end, inventory]) => {
+    const nodes = allNodesOf(inventory);
+    const byId = new Map(nodes.map((node) => [node.id,node]));
+    const byParent = Map.groupBy(nodes,(node) => nodeKey({id:node.parentId,scope:node.scope}));
+    return nodes.flatMap((node) => {
+      if (node.status !== 'determined') return [];
+      const exportPolicy = node.exportPolicy ?? (!legacy && !node.sliceExport ? buttonArtwork(node,byParent,byId) : null);
+      if (!exportPolicy && !node.sliceExport) return [];
+      return [{end,scope:node.scope,nodeId:node.id,fileKey:inventory.fileKey,visualFingerprint:node.visualFingerprint,
+        exportPolicy,sliceExport:node.sliceExport ?? null}];
+    });
+  });
+}
+
+export function blackboxGuide(version, ends, legacy = false) {
   return {
     scopeVersion: version,
     inventories: ends.map(endFile),
-    production: [PACK_FILES.config, PACK_FILES.pairing, PACK_FILES.translations, PACK_FILES.dataContract, PACK_FILES.assets, PACK_FILES.fonts],
+    production: [PACK_FILES.config, ...(!legacy ? [PACK_FILES.obligations] : []), PACK_FILES.pairing, PACK_FILES.translations, PACK_FILES.dataContract, PACK_FILES.assets, PACK_FILES.fonts],
     validation: { testData: true, usage: 'qa-only', neverShip: true, files: [PACK_FILES.samples, PACK_FILES.dataCheck] },
   };
 }
@@ -121,7 +144,7 @@ function rejectTestData(value, path) {
   for (const item of Object.values(value)) rejectTestData(item, path);
 }
 
-function checkContents(payloads, manifest, consumer) {
+function checkContents(payloads, manifest, consumer, legacy) {
   const read = (path) => {
     try { return JSON.parse(payloads.get(path).toString()); }
     catch { requireAt(false, path, '缺 JSON 文件或格式损坏'); }
@@ -130,6 +153,10 @@ function checkContents(payloads, manifest, consumer) {
   const config = read(PACK_FILES.config);
   requireAt(object(config) && Object.keys(config).every((key) => CONFIG_KEYS.includes(key) && key !== 'meta'), PACK_FILES.config, '制作配置含未批准的字段');
   rejectTestData(config, PACK_FILES.config);
+  if (!legacy) {
+    const links = [...Object.values(config.links ?? {}), ...Object.values(config.bindings ?? {}).map((row) => row?.action)];
+    requireAt(!links.some((row) => isTestUrl(typeof row === 'string' ? row : row?.url)), PACK_FILES.config, '制作配置含测试地址');
+  }
   const inventories = Object.create(null);
   const nodesByEnd = Object.create(null);
   for (const end of ends) {
@@ -143,6 +170,7 @@ function checkContents(payloads, manifest, consumer) {
     requireAt(inventory.fileKey === scope.fileKey && inventory.scope?.snapshotRootId === scope.nodeId
       && inventory.page?.id === upstream.designSets?.[end] && same(inventory.fonts, config.fonts), path, '清单与范围、设计集合或字体配置不符');
     for (const node of nodes) {
+      if (!legacy) requireAt(!isTestUrl(node.action?.url), path, '节点动作含测试地址：' + node.id);
       requireAt(isDigest(node.visualFingerprint), path, '节点缺视觉指纹：' + node.id);
       for (const ref of [node.action?.target, ...(node.action?.targets ?? []), ...(node.action?.navigation?.order ?? [])]) {
         if (ref != null) requireAt(refs.has(nodeKey(ref)), path, '节点动作存在坏引用：' + node.id);
@@ -155,9 +183,12 @@ function checkContents(payloads, manifest, consumer) {
     nodesByEnd[end] = new Set(nodes.map((node) => node.id));
     rejectTestData(inventory, path);
   }
-  requireAt(same(read(PACK_FILES.pairing), pairEnds({ platform: scope.platform, ...inventories })), PACK_FILES.pairing, '配对与清单不一致');
-  requireAt(same(read(PACK_FILES.assets), assetPlan(inventories)), PACK_FILES.assets, '素材来源、导出计划或指纹不符');
-  requireAt(same(read(PACK_FILES.guide), blackboxGuide(scope.scopeVersion, ends)), PACK_FILES.guide, '黑盒指引路径或 QA 隔离条件不符');
+  if (!legacy) requireAt(same(read(PACK_FILES.obligations), deriveObligations({ inventories, scope, config, upstream })),
+    PACK_FILES.obligations, '义务条目、规则版本或源事实不一致');
+  requireAt(same(read(PACK_FILES.pairing), pairEnds({ platform: scope.platform, ...inventories, pairingConfig: config.pairing ?? null })), PACK_FILES.pairing, '配对与清单不一致');
+  const assets = read(PACK_FILES.assets);
+  requireAt(same(assets, assetPlan(inventories)) || (legacy && same(assets, assetPlan(inventories,{legacy:true}))), PACK_FILES.assets, '素材来源、导出计划或指纹不符');
+  requireAt(same(read(PACK_FILES.guide), blackboxGuide(scope.scopeVersion, ends, legacy)), PACK_FILES.guide, '黑盒指引路径或 QA 隔离条件不符');
   requireAt(same(read(PACK_FILES.sources), upstream), PACK_FILES.sources, '来源与版本摘要不一致');
   const translations = read(PACK_FILES.translations);
   const expectedLanguages = scope.languages.filter((lang) => lang !== scope.baseLanguage);
@@ -208,7 +239,6 @@ export function checkHandoff({ pack, expectVersion, scopeVersion, consumerContra
     requireAt(isDigest(expectVersion) && isDigest(scopeVersion), '调用参数', '必须外传完整预期包版本和范围版本');
     const consumer = typeof consumerContract === 'string' ? JSON.parse(readFileSync(consumerContract, 'utf8')) : consumerContract;
     requireAt(consumer?.schema === HANDOFF_SCHEMA && consumer.contract === CONTRACT_VERSION && Array.isArray(consumer.capabilities), 'consumer-contract', '未知或缺失的消费者契约');
-    for (const capability of HANDOFF_CAPABILITIES) requireAt(consumer.capabilities.includes(capability), 'consumer-contract', '消费者缺能力 ' + capability);
     requireAt(typeof pack === 'string' && pack.length, '包目录', '必须提供包目录');
     const root = resolve(pack);
     requireAt(lstatSync(root).isDirectory(), '包目录', '必须是普通目录，不接受符号链接');
@@ -218,7 +248,10 @@ export function checkHandoff({ pack, expectVersion, scopeVersion, consumerContra
     const manifestBytes = readFileSync(join(root, 'manifest.json'));
     const manifest = JSON.parse(manifestBytes.toString());
     const { version, ...body } = manifest;
-    requireAt(manifest.schema === HANDOFF_SCHEMA && manifest.contract === CONTRACT_VERSION && same(manifest.requiredCapabilities, HANDOFF_CAPABILITIES), 'manifest.json', '包契约或能力不支持');
+    const legacy = same(manifest.requiredCapabilities, LEGACY_HANDOFF_CAPABILITIES);
+    const capabilities = legacy ? LEGACY_HANDOFF_CAPABILITIES : HANDOFF_CAPABILITIES;
+    for (const capability of capabilities) requireAt(consumer.capabilities.includes(capability), 'consumer-contract', '消费者缺能力 ' + capability);
+    requireAt(manifest.schema === HANDOFF_SCHEMA && manifest.contract === CONTRACT_VERSION && same(manifest.requiredCapabilities, capabilities), 'manifest.json', '包契约或能力不支持');
     requireAt(version === expectVersion && version === sha256Hex(body), 'manifest.json', '包版本与外部预期或内容不符');
     const { scope, ends, upstream } = manifest;
     requireAt(['pc', 'mobile', 'pc+mobile'].includes(scope?.platform) && same(ends, requiredEndsOf(scope.platform))
@@ -239,8 +272,8 @@ export function checkHandoff({ pack, expectVersion, scopeVersion, consumerContra
       requireAt(bytes.length === manifest.files[path]?.size && byteDigest(bytes) === manifest.files[path]?.sha256, path, '文件大小或 SHA-256 不符');
       payloads.set(path, bytes);
     }
-    const fontPaths = checkContents(payloads, manifest, consumer);
-    requireAt(same(files, [...Object.values(PACK_FILES), ...ends.map(endFile), ...fontPaths, 'README.md'].sort()), 'manifest.json', '缺必需文件或混入未授权资料');
+    const fontPaths = checkContents(payloads, manifest, consumer, legacy);
+    requireAt(same(files, [...Object.values(PACK_FILES).filter((path) => !legacy || path !== PACK_FILES.obligations), ...ends.map(endFile), ...fontPaths, 'README.md'].sort()), 'manifest.json', '缺必需文件或混入未授权资料');
     const manifestSha256 = byteDigest(manifestBytes);
     let stage;
     if (!beforePublish) {
@@ -258,9 +291,96 @@ export function checkHandoff({ pack, expectVersion, scopeVersion, consumerContra
   }
 }
 
+export function deriveFrozenHandoffObligations(options) {
+  const checked = checkHandoff(options, { includePayloads:true });
+  if (!checked.ok) throw new Error(checked.message);
+  if (checked.payloads.has(PACK_FILES.obligations)) throw new Error('该包已有权威义务，无需冻结补推');
+  const read = (path) => JSON.parse(checked.payloads.get(path));
+  const inventories = Object.fromEntries(checked.ends.map((end) => [end,read(endFile(end)).inventory]));
+  const result = deriveObligations({ inventories, scope:checked.manifest.scope, config:read(PACK_FILES.config),
+    upstream:checked.manifest.upstream, frozenPackSha256:checked.manifestSha256 });
+  return { ...result, cards:obligationCards(result) };
+}
+
 export function stageInputs(upstream) {
   return [['scope', upstream.a], ['b-extract', upstream.b1], ['b-supplement', upstream.b2]]
     .map(([kind, source]) => ({ kind, version: source.version, digest: source.stageVersion }));
+}
+
+const PRODUCTION_B2_CONFIRM_SOURCES = Object.freeze(['cindy-card', 'cindy-chat', 'user-explicit']);
+const TEST_B2_CONFIRM_SOURCES = Object.freeze(['internal-object-input']);
+
+function isB2TestRuntime(env = process.env) {
+  return Boolean(env.NODE_TEST_CONTEXT);
+}
+
+function readJsonStrict(path) {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function questionRoundsNeedingConfirmation(runDir) {
+  const rounds = [];
+  for (const name of readdirSync(runDir)) {
+    const match = /^b2\.r([1-9]\d*)$/.exec(name);
+    if (!match) continue;
+    const questionsPath = join(runDir, name, 'questions.json');
+    if (!existsSync(questionsPath)) continue;
+    const questions = readJsonStrict(questionsPath);
+    if (!Array.isArray(questions) || !questions.length) continue;
+    rounds.push({ round: Number(match[1]), dir: join(runDir, name), questionsPath, digest: sha256Hex(questions) });
+  }
+  return rounds.sort((left, right) => left.round - right.round);
+}
+
+function validateB2ConfirmationRecord(value, { env = process.env } = {}) {
+  if (!object(value)) return '回执不是合法 JSON 对象';
+  const allowed = isB2TestRuntime(env) ? [...PRODUCTION_B2_CONFIRM_SOURCES, ...TEST_B2_CONFIRM_SOURCES] : PRODUCTION_B2_CONFIRM_SOURCES;
+  if (value.schema !== 'onepage-b2-confirmation/v1') return '回执 schema 不符';
+  if (!allowed.includes(value.confirmSource)) return '回执来源不是 Cindy 卡片或用户显式确认';
+  if (typeof value.confirmQuote !== 'string' || !value.confirmQuote.trim()) return '回执缺用户确认原话或摘要';
+  if (typeof value.confirmedAt !== 'string' || Number.isNaN(Date.parse(value.confirmedAt))) return '回执缺有效 confirmedAt 时间';
+  for (const key of ['questionsDigest', 'answersDigest', 'configDigest']) {
+    if (!isDigest(value[key])) return `回执缺有效 ${key}`;
+  }
+  return null;
+}
+
+export function verifyB2UserConfirmations(runDir, { env = process.env } = {}) {
+  const rounds = questionRoundsNeedingConfirmation(runDir);
+  if (!rounds.length) return { ok: true, required: false, rounds: [] };
+  const receipts = [];
+  const byDigest = new Map(rounds.map((item) => [item.digest, item]));
+  const failures = [];
+  for (const item of rounds) {
+    const receiptPath = join(item.dir, 'b2-confirmation.json');
+    if (!existsSync(receiptPath)) continue;
+    const receipt = readJsonStrict(receiptPath);
+    const invalid = validateB2ConfirmationRecord(receipt, { env });
+    if (invalid) {
+      failures.push({ path: receiptPath, reason: invalid });
+      continue;
+    }
+    if (!byDigest.has(receipt.questionsDigest)) {
+      failures.push({ path: receiptPath, reason: '未绑定任何当前待答卡片轮次' });
+      continue;
+    }
+    receipts.push({ round: item.round, path: receiptPath, digest: byteDigest(readFileSync(receiptPath)) });
+  }
+  if (!receipts.length) {
+    const first = rounds[0];
+    const detail = failures[0] ? `；已发现回执但无效（${failures[0].reason}）` : '';
+    return {
+      ok: false,
+      code: failures[0] ? 'b2-confirm-invalid' : 'b2-confirm-missing',
+      location: failures[0]?.path ?? join(first.dir, 'b2-confirmation.json'),
+      message: `${failures[0] ? 'b2-confirm-invalid' : 'b2-confirm-missing'}：B2 曾有待答卡片，但没有任何绑定待答轮次的合法用户确认回执${detail}。禁止跳过 Cindy 确认卡直接发包。`,
+    };
+  }
+  return { ok: true, required: true, rounds, receipts };
 }
 
 export function main(argv) {

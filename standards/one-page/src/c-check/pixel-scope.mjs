@@ -1,4 +1,7 @@
+import { resolveNodeElements } from '../foreground-layout.mjs';
+
 export function pixelScope(meta) {
+  if (meta.nodes.some((node) => node.panelState || node.capturePrecondition)) return instancePixelScope(meta);
   const screens = meta.nodes.filter((node) => node.role === 'sec');
   const cases = screens.map((screen) => ({ screen, caseId: 'default' }));
   for (const row of meta.tabBindings) {
@@ -21,10 +24,67 @@ export function pixelScope(meta) {
   });
 }
 
+function instancePixelScope(meta) {
+  const states = [];
+  for (const screen of meta.nodes.filter((node) => node.role === 'sec')) {
+    const screenNodes = meta.nodes.filter((node) => node.end === screen.end && node.module === screen.nodeId);
+    const panels = screenNodes.filter((node) => node.panelState);
+    const initial = panels.filter((node) => node.panelState.initial);
+    const capturePreconditions = screenNodes.flatMap((node) => node.capturePrecondition ? [node.capturePrecondition] : []);
+    const hiddenPanels = panels.filter((node) => !node.panelState.initial).map((node) => node.nodeId);
+    const selectedTabs = initial.flatMap((node) => node.panelState.tabOpeners[node.domId] ?? []);
+    states.push({ screen, caseId: 'default', evidenceType:'full-screen', selectedTabs, hiddenPanels, capturePreconditions });
+    for (const panel of panels.filter((node) => !node.panelState.initial)) {
+      const { owner, group, index, logicalKey } = panel.panelState;
+      const siblings = panels.filter((node) => node.panelState.owner === owner);
+      const defaults = siblings.filter((node) => node.panelState.initial);
+      if (defaults.length !== 1) throw new Error('缺唯一 B3 初始面板：' + panel.domId);
+      const opener = defaults[0].panelState.tabOpeners[panel.domId];
+      const activator = opener ? { kind:'tab', owner, opener, group, logicalKey }
+        : { kind:'pagination', owner, index, logicalKey };
+      states.push({ screen, panel, caseId:panel.domId, evidenceType:'variant-panel', activator, selectedTabs,
+        siblingPanels:siblings.map((node) => node.domId),
+        hiddenPanels:siblings.filter((node) => node !== panel).map((node) => node.nodeId), capturePreconditions:[] });
+    }
+  }
+  return states;
+}
+
+export function panelGeometry(state, viewport) {
+  const { screen, panel } = state;
+  const box = panel.pageDesignBox;
+  if (!box) throw new Error('缺同版面板实例坐标');
+  const scale = viewportScale(screen, viewport);
+  const screenBox = screen.designBox;
+  return { expectedScreenBox: [(viewport.width - screenBox.w * scale) / 2 + (box.x - screenBox.x) * scale,
+    (viewport.height - screenBox.h * scale) / 2 + (box.y - screenBox.y) * scale, box.w * scale, box.h * scale],
+  panelSize:{ width:Math.round(box.w * scale), height:Math.round(box.h * scale) } };
+}
+
+export const viewportScale = (screen,{ width,height }) => screen.end === 'pc' ? Math.min(width / 3840, height / 2160) : Math.min(width / 750, height / 1430);
+
+export function caseTargetRegion(meta, state, target, viewport) {
+  if (state.evidenceType !== 'variant-panel') return visibleTargetRegion(meta, state.screen, target, viewport);
+  const { panelSize, expectedScreenBox } = panelGeometry(state, viewport);
+  const visible = visibleTargetRegion(meta, state.screen, target, viewport);
+  if (!visible) return null;
+  const [x,y] = expectedScreenBox;
+  const left = Math.max(0, Math.floor(visible.edges[0] - x + 1e-6));
+  const top = Math.max(0, Math.floor(visible.edges[1] - y + 1e-6));
+  const right = Math.min(panelSize.width, Math.ceil(visible.edges[2] - x - 1e-6));
+  const bottom = Math.min(panelSize.height, Math.ceil(visible.edges[3] - y - 1e-6));
+  return right > left && bottom > top ? { ...visible, region:[left,top,right-left,bottom-top] } : null;
+}
+
+export const overlayExceptions = (meta, state) => criticalModules(meta, state.screen, state)
+  .filter((node) => node.hiddenOverlay).map((node) => ({
+    ...node.hiddenOverlay, end:state.screen.end, screen:state.screen.domId, state:state.caseId, control:node.domId,
+  }));
+
 export function targetRegion(meta, screen, target, viewport) {
   const { width, height } = viewport;
   const screenBox = screen.designBox;
-  const box = target.designBox;
+  const box = target.pageDesignBox ?? target.designBox;
   if (![width, height].every((size) => Number.isSafeInteger(size) && size > 0) || !screenBox || !box) throw new Error('缺绑定的局部设计框');
   const scale = screen.end === 'pc' ? Math.min(width / 3840, height / 2160) : Math.min(width / 750, height / 1430);
   const x = (width - screenBox.w * scale) / 2 + (box.x - screenBox.x) * scale;
@@ -37,8 +97,44 @@ export function targetRegion(meta, screen, target, viewport) {
   return { edges, region: [left, top, Math.ceil(edges[2] - 1e-6) - left, Math.ceil(edges[3] - 1e-6) - top] };
 }
 
+/**
+ * 按视口边界裁剪关键模块的局部框：
+ * - 贴边出血（外发光、负偏移）裁剪到视口交集内，交集部分继续像素复比；
+ * - 完全在视口外（交集面积为 0，如设计框外的固定导航/下拉节点）返回 null，
+ *   由调用方显式记录并在验收时按 n_a 跳过，而不是把模块整块静默排除。
+ */
+export function foregroundPieceBoxes(root, domId) {
+  return resolveNodeElements(root, domId).map((node) => node.getBoundingClientRect?.() ?? node);
+}
+
+export function visibleTargetRegion(meta, screen, target, viewport) {
+  const { width, height } = viewport;
+  const screenBox = screen.designBox;
+  const box = target.pageDesignBox ?? target.designBox;
+  if (![width, height].every((size) => Number.isSafeInteger(size) && size > 0) || !screenBox || !box) throw new Error('缺绑定的局部设计框');
+  const scale = screen.end === 'pc' ? Math.min(width / 3840, height / 2160) : Math.min(width / 750, height / 1430);
+  const x = (width - screenBox.w * scale) / 2 + (box.x - screenBox.x) * scale;
+  const y = (height - screenBox.h * scale) / 2 + (box.y - screenBox.y) * scale;
+  const rawEdges = [x, y, x + box.w * scale, y + box.h * scale];
+  if (!rawEdges.every(Number.isFinite) || box.w <= 0 || box.h <= 0) throw new Error('缺绑定的局部设计框');
+  const left = Math.max(0, Math.min(width, Math.floor(Math.max(x, 0) + 1e-6)));
+  const top = Math.max(0, Math.min(height, Math.floor(Math.max(y, 0) + 1e-6)));
+  const right = Math.max(0, Math.min(width, Math.ceil(Math.min(x + box.w * scale, width) - 1e-6)));
+  const bottom = Math.max(0, Math.min(height, Math.ceil(Math.min(y + box.h * scale, height) - 1e-6)));
+  if (right <= left || bottom <= top) return null;
+  const edges = [
+    Math.max(0, Math.min(width, x)),
+    Math.max(0, Math.min(height, y)),
+    Math.max(0, Math.min(width, x + box.w * scale)),
+    Math.max(0, Math.min(height, y + box.h * scale)),
+  ];
+  const clipped = x < -1e-6 || y < -1e-6 || x + box.w * scale > width + 1e-6 || y + box.h * scale > height + 1e-6;
+  return { edges, region: [left, top, right - left, bottom - top], clipped };
+}
+
 export const criticalModules = (meta, screen, state) => meta.nodes.filter((node) => node.end === screen.end && node.module === screen.nodeId
-  && (['btn', 'tab', 'nav', 'title', 'kv'].includes(node.role) || meta.c4?.affectedDomIds.includes(node.domId))
+  && (['btn', 'tab', 'nav', 'title', 'kv'].includes(node.role) || node.singleIndicator || meta.c4?.affectedDomIds.includes(node.domId))
+  && (state.evidenceType !== 'variant-panel' || node.ancestors?.includes(state.panel.nodeId))
   && !state.hiddenPanels.some((id) => (meta.c4 && id === node.nodeId) || node.ancestors?.includes(id)));
 
 export function affectedDomIds(page, delta, material) {
@@ -62,5 +158,27 @@ export const hasHiddenPaginationEvidence = (rows, { end, screen, caseId }, actio
     const detail = row.detail;
     return row.check === 'D08' && row.target === [end, screen, caseId, '@initial', owner, actionId, 'pagination-hidden'].join(':')
       && row.status === 'pass' && detail?.end === end && detail.screen === screen && detail.caseId === caseId
-      && detail.sampleId === '@initial' && detail.owner === owner && detail.actionId === actionId && detail.hidden === true && [0, 1].includes(detail.pages);
+      && detail.sampleId === '@initial' && detail.owner === owner && detail.actionId === actionId && detail.hidden === true && detail.pages === 0;
   }));
+
+export function initialPaginationPages(domId, end, meta, config) {
+  const action = config?.actions?.[domId];
+  if (!['next-page', 'previous-page'].includes(action?.type) || action.targets?.length !== 1) return null;
+  return initialOwnerPages(action.targets[0], end, meta, config);
+}
+
+export function initialOwnerPages(ownerId, end, meta, config) {
+  {
+    const paging = config?.bindings?.[ownerId]?.pagination;
+    if (!paging) return null;
+    if (paging.kind === 'panels') return paging.panels?.length ?? 0;
+    if (paging.kind === 'cards' && paging.list && paging.perPage >= 1) {
+      const listNode = meta.nodes.find((node) => node.end === end && node.domId === paging.list);
+      if (!listNode) return null;
+      const items = meta.nodes.filter((node) => node.end === end && node.role === 'item'
+        && node.ancestors?.at(-1) === listNode.nodeId);
+      return Math.ceil(items.length / paging.perPage);
+    }
+    return null;
+  }
+}

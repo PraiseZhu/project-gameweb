@@ -11,6 +11,7 @@ export function renderOnePageRules() {
     '| 前缀 | 职责 |','|---|---|',
     ...Object.entries(ACTIVE_PREFIXES).map(([k,v])=>'| '+k+'/ | '+v.desc+' |'),
     '', '参数：'+PARAM_NAMES.map(x=>'@'+x).join('、')+'。错挂、重复、冲突阻断。',
+    '', '默认 `@part=foreground` 在 bg/kv 之上、正文之下。`@layer=top` 只抬高本屏这一层，不挡住全局菜单和弹窗。',
     '', 'part 枚举：'+PARTS.join('、')+'。',
     '', '配置顶层：'+CONFIG_KEYS.join('、')+'。fonts 与 dataContract 可选；不写则与旧配置完全一致。meta 仅保存 B2 回答痕迹，编译器不解释。',
     '', 'fonts.faces 键为「中文字体名/字重」，值按 cn/tw/en/jp/kr 映射到 resources 资源名。',

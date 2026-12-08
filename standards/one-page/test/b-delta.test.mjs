@@ -162,7 +162,7 @@ test('B4 未定位 Figma 变化不会被同期配置变化覆盖', async (contex
   assert.equal(first.changeKind, 'unlocated-version-change', JSON.stringify(first));
   const configPath = join(root, 'projects', 'B4DELTA-1-2', 'config.json');
   const config = json(configPath);
-  config.links.event.url = 'https://example.com/event';
+  config.links.event.url = 'https://www.iana.org/';
   writeProjectConfigAtomic(configPath, config);
   const b2 = await runBSupplement({ runRoot: root, runDir: input.runDir, tokenValue: input.tokenValue, fontDiscovery: { directories: [] } });
   assert.equal(b2.ok, true, JSON.stringify(b2));
@@ -262,7 +262,7 @@ test('B4 仅未导出的译文备注变化不影响语言', async (context) => {
   assert.deepEqual(manifest.affectedLanguages, []);
   assert.deepEqual(manifest.blackboxGuide.languages, []);
   const config = json(input.configPath);
-  config.links.event.url = 'https://updated.example.invalid/';
+  config.links.event.url = 'https://www.iana.org/domains';
   writeProjectConfigAtomic(input.configPath, config);
   assert.equal((await runBSupplement(input.b2Options)).ok, true);
   const changedConfig = json(delta(input).manifestPath);

@@ -40,6 +40,10 @@ test('xdsite Worker：隔离真实与模拟配置，保留样例 HTTP 状态，�
   const ASSETS = { fetch(request) {
     const path = new URL(request.url).pathname;
     if (path === '/qa-preview/samples.json') return Response.json(samples);
+    if (path === '/qa-preview/config.json') return Response.json({
+      fingerprint:manifestSha256,
+      dataContract:{ fields:[{ path:'title',tokens:['title'],kind:'field',target:'text',types:['string'] }],links:[] },
+    });
     if (path === '/product/js/config.js') return new Response(config,{ headers:{ 'Content-Type':'text/javascript' } });
     return new Response(null,{ status:404 });
   } };
@@ -47,6 +51,12 @@ test('xdsite Worker：隔离真实与模拟配置，保留样例 HTTP 状态，�
   assert.equal(await (await get('/product/real/js/config.js')).text(),config);
   assert.match(await (await get('/product/sample-0/js/config.js')).text(),/dataUrl = null/);
   assert.match(await (await get('/product/sample-4/js/config.js')).text(),/sample-4\/__data__/);
+  const debugOk = await get('/product/debug/js/config.js');
+  assert.equal(debugOk.status,200);
+  assert.match(await debugOk.text(),/function validateDraft/);
+  const debugMissing = await get('/product/debug/js/config-missing.js');
+  assert.equal(debugMissing.status,404);
+  assert.equal(await debugMissing.text(),'');
   for (const [index,status] of [404,404,503,200,200,404].entries()) assert.equal((await get('/product/sample-' + index + '/__data__')).status,status);
   assert.deepEqual(await (await get('/product/sample-3/__data__')).json(),[]);
   assert.deepEqual(await (await get('/product/sample-4/__data__')).json(),samples[4].data);
@@ -62,10 +72,11 @@ test('xdsite Chromium：同源预览、二级模拟菜单、分享参数、正�
   { skip:process.env.ONEPAGE_XDSITE_BROWSER !== '1',timeout:browserCaseMs },async () => {
     const sample = { testData:true,state:'success',data:[] };
     const config = { entry:'cn.html',language:'cn',fingerprint:manifestSha256,siteRound:1,
-      nodes:[{ end:'pc',role:'sec',domId:'first',nodeId:'1:2',module:'1:2' }],cases:[],
+      nodes:[{ end:'pc',role:'sec',domId:'first',nodeId:'1:2',module:'1:2' },
+        {end:'pc',role:'sec',domId:'second',nodeId:'1:3',module:'1:3'}],cases:[],
       states:[{ id:'real',label:'真实配置' },{ id:'sample-0',label:'空态' }] };
     const files = new Map([...previewShellFiles(config,[sample])].map(([name,data]) => ['/qa-preview/' + name,data]));
-    files.set('/product/cn.html','<!doctype html><html lang="zh-CN"><title>合成</title><section id="first" class="is-current" data-screen>合成</section><script src="js/config.js"></script>');
+    files.set('/product/cn.html','<!doctype html><html lang="zh-CN"><title>合成</title><div data-device="pc"><section id="first" class="is-current" data-screen="1">合成</section><section id="second" data-screen="2" inert>第二屏</section></div><script src="js/config.js"></script><script>document.addEventListener("keydown",e=>{if(e.key==="PageDown"){first.classList.remove("is-current");first.inert=true;second.inert=false;second.classList.add("is-current")}})</script>');
     files.set('/product/js/config.js','window.OnePageConfig = {dataUrl:null};');
     const types = { html:'text/html',css:'text/css',mjs:'text/javascript',js:'text/javascript',json:'application/json' };
     const ASSETS = { fetch(request) {
@@ -91,15 +102,20 @@ test('xdsite Chromium：同源预览、二级模拟菜单、分享参数、正�
       await product.locator('#first').waitFor();
       assert.equal(await page.locator('#states').isVisible(),false);
       assert.equal(await page.locator('#simulation').isVisible(),false);
+      await page.locator('#next').click();
+      await product.locator('#second.is-current').waitFor();
       await page.locator('#data-menu summary').click();
       await page.locator('#states').selectOption('sample-0');
       await page.waitForFunction(() => document.getElementById('product').contentWindow?.OnePageConfig?.dataUrl?.endsWith('/__data__'));
+      await product.locator('#second.is-current').waitFor();
       assert.match(await page.locator('#simulation').textContent(),/模拟数据/);
       assert.equal(await page.locator('#simulation').evaluate((element) => getComputedStyle(element).backgroundColor),'rgb(255, 155, 54)');
       assert.deepEqual(await page.evaluate(async () => (await fetch('/product/sample-0/__data__')).json()),[]);
       await page.locator('#share').click();
       await page.waitForFunction(() => document.getElementById('status').textContent.startsWith('已复制'));
-      assert.equal(await page.evaluate(() => navigator.clipboard.readText()),origin + '/qa-preview/?v=' + version);
+      const shared = new URL(await page.evaluate(() => navigator.clipboard.readText()));
+      assert.equal(shared.origin+shared.pathname+shared.search,origin + '/qa-preview/?v=' + version);
+      assert.equal(new URLSearchParams(shared.hash.slice(1)).get('state'),'sample-0');
       assert.equal(await page.locator('header strong').evaluate((node) => node.dispatchEvent(new Event('copy',{ bubbles:true,cancelable:true }))),false);
       await page.locator('#comment').fill('可编辑且不需要定位');
       assert.equal(await page.locator('#comment').evaluate((node) => node.dispatchEvent(new Event('copy',{ bubbles:true,cancelable:true }))),true);

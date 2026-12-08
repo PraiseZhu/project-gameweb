@@ -1,28 +1,141 @@
+import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
+import { once } from 'node:events';
 import { createSafeStaticServer } from '../../../stop1-figma-pixel/tool/src/safe-server.mjs';
-import { launchChromium } from '../../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
+import { launchChromium, resolveModule } from '../../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
 import { observed, finding, usesData } from './static-audit.mjs';
-import { auditDataPresentation, dataValue } from './data-presentation.mjs';
-import { hasHiddenPaginationEvidence } from './pixel-scope.mjs';
-import { auditPaging } from './pagination-audit.mjs';
+import { auditDataPresentation, auditIndicators, auditTouchPages, dataValue } from './data-presentation.mjs';
+import { allNodesOf } from '../../../figma-naming/tool/src/inventory.mjs';
+import { viewportRail } from '../viewport-layout.mjs';
+import { readRgba } from '../foreground-bitmap.mjs';
+import { bitmapToDesign, bottomAnchorCandidate, bottomAnchorHits, canSplitForeground, designScale, foregroundAnchor, heroKvCover, opaquePixelBox, pieceGridStable, sameAnchor, sideFix, splitTransparentIslands } from '../foreground-layout.mjs';
+import { existsSync } from 'node:fs';
+import { railControlGroups } from '../rail-groups.mjs';
+import { proveStateHosts } from '../state-hosts.mjs';
+import { join } from 'node:path';
+import { foregroundPieceBoxes, hasHiddenPaginationEvidence, pixelScope } from './pixel-scope.mjs';
+import { auditPaging, observeIndicatorCount } from './pagination-audit.mjs';
+import { fullscreenModal, soleCornerClose, visibleBackdrop } from '../c-page-render.mjs';
+
+export function planFullscreenDialogs(inventories) {
+  const groups = new Map();
+  for (const [end, inventory] of Object.entries(inventories ?? {})) {
+    const nodes = allNodesOf(inventory).filter((node) => node.designVisible !== false && node.visible !== false);
+    const childrenOf = (node) => nodes.filter((item) => item.parentId === node.id && item.scope === node.scope);
+    for (const opener of nodes.filter((node) => node.action?.type === 'open-modal')) {
+      const target = opener.action.targets?.[0];
+      const modal = nodes.find((node) => node.id === target?.id && node.scope === target?.scope) ?? nodes.find((node) => node.id === target?.id);
+      if (!modal) continue;
+      let screen = opener;
+      const seen = new Set();
+      while (screen && screen.role !== 'sec' && !seen.has(screen.id)) {
+        seen.add(screen.id);
+        screen = nodes.find((node) => node.id === screen.parentId);
+      }
+      if (screen?.role !== 'sec') continue;
+      const stage = { w: screen.box?.w, h: screen.box?.h };
+      const children = childrenOf(modal);
+      if (!fullscreenModal(modal, children, stage)) continue;
+      const variant = String(modal.variant ?? '');
+      const key = [end, screen.id, variant].join('\n');
+      const group = groups.get(key) ?? { end, screenId: screen.id, variant, targets: new Map() };
+      const targetKey = (target.scope ?? modal.scope) + '\n' + target.id;
+      const row = group.targets.get(targetKey) ?? {
+        scope: target.scope ?? modal.scope, targetNodeId: target.id,
+        needsClose: Boolean(soleCornerClose(children, modal, childrenOf)),
+        needsScrim: !visibleBackdrop(modal, children, stage), openers: [],
+      };
+      if (!row.openers.some((item) => (item.id ?? item) === opener.id)) row.openers.push({ id: opener.id, scope: opener.scope });
+      group.targets.set(targetKey, row);
+      groups.set(key, group);
+    }
+  }
+  return [...groups.values()].map((group) => ({ ...group, targets: [...group.targets.values()] }));
+}
+
+export function screenDialogGroups(designDialogs, end, screenId) {
+  return (designDialogs ?? []).filter((item) => item.end === end && item.screenId === screenId);
+}
+
+export function judgeAdaptive(expected, actual) {
+  const failures = [];
+  for (const row of expected ?? []) {
+    const fact = (actual ?? []).find((item) => item.id === row.id);
+    if (!fact) { failures.push(row.id + ':missing'); continue; }
+    if (row.kind === 'foreground' && (Math.abs((fact.left ?? 99) - row.left) > 2 || Math.abs((fact.top ?? 99) - row.top) > 2)) failures.push(row.id + ':place');
+    if (row.kind === 'kv' && (!fact.cover || fact.left > 2 || fact.right < (fact.viewportWidth ?? 0) - 2)) failures.push(row.id + ':cover');
+    if (row.kind === 'copy' && (fact.bottom > (fact.viewportHeight ?? 0) + 2 || fact.overlapsBar)) failures.push(row.id + ':collision');
+    if (row.kind === 'fix' && Math.abs((fact.size ?? 0) - row.size) > 2) failures.push(row.id + ':unit');
+  }
+  return { ok: failures.length === 0, failures };
+}
+
+export function judgeFullscreenDialogs(groups, observed) {
+  const failures = [];
+  for (const group of groups ?? []) {
+    for (const target of group.targets ?? []) {
+      const fact = (observed ?? []).find((row) => row.end === group.end && row.scope === target.scope && row.targetNodeId === target.targetNodeId);
+      if (!fact) { failures.push(target.targetNodeId + ':missing'); continue; }
+      if (!fact.domFullscreen || !fact.metaFullscreen) failures.push(target.targetNodeId + ':fullscreen');
+      if (target.needsScrim && (!fact.scrim || !(fact.alpha >= 0.45 && fact.alpha <= 0.85))) failures.push(target.targetNodeId + ':scrim');
+      if (target.needsClose && (!fact.close || fact.anchored === false)) failures.push(target.targetNodeId + ':close');
+      if (target.needsScrim && fact.contentStayed === false) failures.push(target.targetNodeId + ':content');
+      for (const opener of target.openers ?? []) {
+        const openerId = opener?.id ?? opener;
+        if (fact.openerFocus?.[openerId] !== true) failures.push(openerId + ':focus');
+      }
+    }
+  }
+  return { ok: failures.length === 0, failures };
+}
 
 const sizes = {
-  pc: [[1280,720],[1366,768],[1440,810],[1440,900],[1840,1000],[1920,1080],[2560,1440],[2560,1080],[2560,720]],
+  pc: [[1280,720],[1366,768],[1440,810],[1440,900],[1840,1000],[1700,768],[1920,1080],[2560,1440],[2560,1080],[2560,720]],
   mobile: [[320,568],[375,667],[375,812],[390,844],[812,375],[844,390],[690,829],[768,1024],[1024,768]],
 };
+
+const auditLog = (label) => {
+  if (process.env.C3_AUDIT_TRACE) console.error('[c3-audit] ' + label);
+};
+
+export function railEdgeFact(node) {
+  const rect = node.getBoundingClientRect();
+  const controls = [...node.querySelectorAll('button,[href]')].filter((el) => el.checkVisibility() && !el.closest('[inert],[hidden]'));
+  const arts = [...node.querySelectorAll('[data-rail-bleed]')].flatMap((bleed) => {
+    const painted = [...bleed.querySelectorAll(':scope > .art, :scope > .cover')];
+    const targets = painted.length ? painted : [bleed];
+    return targets.map((art) => {
+      const box = art.getBoundingClientRect();
+      return { id: bleed.id, left: box.left, right: box.right,
+        covers: box.width > 0 && box.left <= 1 && box.right >= innerWidth - 1 };
+    });
+  });
+  return { edge: node.dataset.viewportRail, left: rect.left, right: rect.right,
+    controls: controls.map((control) => {
+      const box = control.getBoundingClientRect();
+      return { id: control.id, hit: box.left >= -1 && box.right <= innerWidth + 1 && box.top >= -1 && box.bottom <= innerHeight + 1
+        && control.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)) };
+    }), arts };
+}
 
 export async function readyForCapture(page, selector) {
   await page.waitForFunction((target) => {
     const section = document.querySelector(target);
     return section?.classList.contains('is-current') && document.fonts.status === 'loaded'
-      && !document.getAnimations().some((animation) => animation.pending || animation.playState === 'running');
+      && !document.getAnimations().some((animation) => Number.isFinite(animation.effect?.getComputedTiming().endTime) && (animation.pending || animation.playState === 'running'));
   }, selector);
-  return page.evaluate(async () => {
+  return page.evaluate(async (target) => {
+    const scope = document.querySelector(target) ?? document;
     const visible = (node) => node.checkVisibility({ visibilityProperty: true, opacityProperty: true });
-    const images = [...document.images].filter((image) => visible(image) && image.getBoundingClientRect().width > 0);
+    const images = [...scope.querySelectorAll('img')].filter((image) => visible(image) && image.currentSrc
+      && image.getBoundingClientRect().width > 0);
     await document.fonts.ready;
-    await Promise.all(images.map((image) => image.decode()));
+    await Promise.all(images.map((image) => Promise.race([
+      image.decode().catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, 10000)),
+    ])));
     return { images: images.map((image) => new URL(image.currentSrc).pathname), fonts: [...document.fonts].filter((font) => font.status === 'loaded').map((font) => ({ family: font.family, weight: font.weight })) };
-  });
+  }, selector);
 }
 
 async function liveTextProof(page, context, screen, meta) {
@@ -45,7 +158,10 @@ async function liveTextProof(page, context, screen, meta) {
         const box = range.getBoundingClientRect();
         const style = getComputedStyle(node);
         const copy = style.fontFamily.split(',')[0].replace(/["']/g, '').trim();
-        const loaded = [...document.fonts].some((face) => face.family === copy && face.status === 'loaded' && face.weight.split(' ').includes(style.fontWeight));
+        const loaded = [...document.fonts].some((face) => {
+          const [min, max = min] = face.weight.split(' ').map(Number);
+          return face.family === copy && face.status === 'loaded' && Number(style.fontWeight) >= min && Number(style.fontWeight) <= max;
+        });
         return { text: node.textContent.trim(), visible: node.checkVisibility(), overflow: node.scrollWidth > node.clientWidth + 1,
           font: copy, weight: style.fontWeight, loaded, rect: [Math.floor(box.x), Math.floor(box.y), Math.ceil(box.right) - Math.floor(box.x), Math.ceil(box.bottom) - Math.floor(box.y)] };
       });
@@ -73,8 +189,10 @@ const screenSelector = (end) => '[data-device="' + end + '"] [data-screen]';
 const idSelector = (id) => '#' + id;
 
 async function showScreen(page, end, id) {
+  auditLog('show-enter:' + end + ':' + id);
   await page.locator('body').evaluate((body) => { document.activeElement?.blur(); body.focus(); });
   await page.keyboard.press('Home');
+  auditLog('show-home:' + end + ':' + id);
   const screens = await page.locator(screenSelector(end)).evaluateAll((nodes) => nodes.map((node) => node.id));
   const order = screens.indexOf(id);
   if (order < 0) throw new Error('找不到外置追溯指定的屏：' + id);
@@ -82,7 +200,9 @@ async function showScreen(page, end, id) {
     await readyForCapture(page, idSelector(screens[index]));
     await page.keyboard.press('PageDown');
   }
+  auditLog('show-scanning:' + end + ':' + id);
   await readyForCapture(page, idSelector(id));
+  auditLog('show-ready:' + end + ':' + id);
 }
 
 async function enterScreenState(page, { end, domId, selectedTabs, activation }) {
@@ -107,30 +227,249 @@ async function enterScreenState(page, { end, domId, selectedTabs, activation }) 
 
 const enterPagingState = (page, { screen, selectedTabs }) => enterScreenState(page, { ...screen, selectedTabs });
 
-async function contentChecks(page, meta, end) {
-  return page.evaluate(({ nodes, end }) => {
-    const inTemplates = (root) => [...root.querySelectorAll('template')].flatMap((template) => [...template.content.querySelectorAll('[id]')]);
-    const elements = [...document.querySelectorAll('[id]'), ...inTemplates(document)];
-    const index = new Map();
-    for (const node of elements) index.set(node.id, [...(index.get(node.id) ?? []), node]);
+export async function contentChecks(page, meta, end, bindings = {}) {
+  return page.evaluate(({ nodes, end, listIds }) => {
+    const indexOf = (root) => {
+      const index = new Map();
+      for (const node of root.querySelectorAll('[id]')) {
+        if (!index.has(node.id)) index.set(node.id, []);
+        index.get(node.id).push(node);
+      }
+      return index;
+    };
+    const index = indexOf(document);
+    const listsWithoutBlueprint = listIds.flatMap((id) => (index.get(id) ?? []).filter((node) =>
+      node.querySelectorAll(':scope > template[data-item-template]').length !== 1));
+    const containers = [{ root: document, anchor: null }];
+    const templates = [];
+    for (const { root, anchor } of containers) {
+      for (const template of root.querySelectorAll('template')) {
+        const source = template.nextElementSibling;
+        const blueprint = template.content.firstElementChild;
+        const pairing = template.hasAttribute('data-item-template') && Boolean(blueprint?.id)
+          && template.content.childElementCount === 1 && source?.id === blueprint.id;
+        const sourceIds = source ? indexOf(source) : new Map();
+        if (source?.id) sourceIds.set(source.id, [source, ...(sourceIds.get(source.id) ?? [])]);
+        templates.push({ lookup: indexOf(template.content), source, sourceIds, pairing, declared: template.hasAttribute('data-item-template'), anchor: anchor ?? template });
+        containers.push({ root: template.content, anchor: anchor ?? template });
+      }
+    }
+    const copies = (row, node) => {
+      const leaf = node?.querySelector('.copy-text,[data-slogan-ink]') ?? node;
+      return row.text == null || leaf?.textContent?.trim() === row.text.trim()
+        || [...(leaf?.childNodes ?? [])].some((child) => child.nodeType === Node.TEXT_NODE && child.textContent.trim() === row.text.trim());
+    };
+    const art = (row, node) => {
+      if (!row.asset) return true;
+      const owns = (child) => child.matches?.('img') && (child.getAttribute('data-src') === row.asset || child.getAttribute('src') === row.asset);
+      if ([...(node?.children ?? [])].some(owns)) return true;
+      return Boolean(node?.hasAttribute('data-foreground-group') && [...node.querySelectorAll('[data-foreground] > img')].some(owns));
+    };
     return nodes.filter((row) => row.end === end).map((row) => {
       const found = index.get(row.domId) ?? [];
       const node = found[0];
-      const copy = node?.querySelector('.copy-text') ?? node;
-      const text = row.text === null || row.text === undefined || copy?.textContent?.trim() === row.text.trim()
-        || [...(node?.childNodes ?? [])].some((child) => child.nodeType === Node.TEXT_NODE && child.textContent.trim() === row.text.trim());
       const screen = node?.closest('[data-screen]');
       const module = nodes.find((entry) => entry.end === end && entry.role === 'sec' && entry.nodeId === row.module);
-      const location = !module || screen?.id === module.domId || !node?.isConnected;
-      const image = !row.asset || [...(node?.children ?? [])].some((child) => child.matches('img')
-        && (child.getAttribute('data-src') === row.asset || child.getAttribute('src') === row.asset));
-      const device = node && (!node.isConnected || node.closest('[data-device]')?.dataset.device === end);
-      return { id: row.domId, matches: found.length, text, location, image, device };
+      const blueprintScopes = templates.flatMap(({ lookup, source, sourceIds, pairing, declared, anchor }) => {
+        const matches = lookup.get(row.domId) ?? [];
+        const sourceMatches = sourceIds.get(row.domId)?.length ?? 0;
+        if (!matches.length && !(sourceMatches && declared)) return [];
+        const valid = pairing && sourceMatches === 1 && anchor.closest('[data-device]')?.dataset.device === end
+          && (!module || anchor.closest('[data-screen]')?.id === module.domId)
+          && matches.length === 1 && copies(row, matches[0]) && art(row, matches[0]);
+        return [{ item: source?.id ?? null, matches: matches.length, valid }];
+      });
+      for (const list of listsWithoutBlueprint) {
+        if (node && list.contains(node)) blueprintScopes.push({ item: list.id, matches: 0, valid: false });
+      }
+      return { id: row.domId, matches: found.length, text: copies(row, node), location: !module || screen?.id === module.domId,
+        image: art(row, node), device: node?.closest('[data-device]')?.dataset.device === end, blueprintScopes };
     });
-  }, { nodes: meta.nodes, end });
+  }, { nodes: meta.nodes, end, listIds: Object.entries(bindings).filter(([, binding]) => binding.data?.kind === 'list').map(([id]) => id) });
 }
 
-async function interactionChecks(page, meta, end, screen, config, add) {
+async function waitForHoverFilter(page) {
+  await page.evaluate(async () => {
+    // Flush the style change from pointer movement before reading transitions.
+    document.documentElement.getBoundingClientRect();
+    if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      await Promise.allSettled(document.getAnimations()
+        .filter(animation => animation.transitionProperty === 'filter')
+        .map(animation => animation.finished));
+    }
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+  });
+}
+
+const require = createRequire(import.meta.url);
+
+export async function auditHover(page, selector) {
+  const control=page.locator(selector);
+  const hit=await hitTarget(page,selector);
+  if (!hit.ok) return {ok:false,hit};
+  const measure=()=>control.evaluate(node=>{
+    const style=getComputedStyle(node);
+    return {filter:style.filter,shadow:style.boxShadow,border:style.border,disabled:node.disabled,
+      focus:node.matches(':focus-visible') && style.outlineStyle!=='none' && parseFloat(style.outlineWidth)>0};
+  });
+  await page.mouse.move(-1,-1);
+  await waitForHoverFilter(page);
+  const geometry=await control.evaluate(node=>{
+    const rect=node.getBoundingClientRect();
+    const spread=Math.ceil(parseFloat(getComputedStyle(document.documentElement).fontSize)*.12)+2;
+    const x=Math.max(0,Math.floor(rect.left)-spread), y=Math.max(0,Math.floor(rect.top)-spread);
+    const width=Math.min(innerWidth,Math.ceil(rect.right)+spread)-x;
+    const height=Math.min(innerHeight,Math.ceil(rect.bottom)+spread)-y;
+    const art=[...node.querySelectorAll('svg,img')].filter(el=>el.checkVisibility({visibilityProperty:true}))
+      .map(el=>el.getBoundingClientRect());
+    // Only check corners outside the art and its glow. Full-bleed art may occupy all corners.
+    const corners=[[rect.left,rect.top],[rect.right-2,rect.top],[rect.left,rect.bottom-2],[rect.right-2,rect.bottom-2]]
+      .map(([left,top])=>[Math.ceil(left),Math.ceil(top)])
+      .filter(([left,top])=>left>=x && top>=y && left+2<=x+width && top+2<=y+height
+        && art.length>0 && art.every(box=>left+2<box.left-spread || left>box.right+spread
+          || top+2<box.top-spread || top>box.bottom+spread));
+    return {clip:{x,y,width,height},corners};
+  });
+  const {PNG}=require(resolveModule('pngjs'));
+  const frame=async()=>{
+    // Crop after rasterization so the clipped capture cannot move the compositor's origin.
+    const image=PNG.sync.read(await page.screenshot({scale:'css'}));
+    const {x,y,width,height}=geometry.clip;
+    const crop=Buffer.alloc(width*height*4);
+    for (let row=0;row<height;row++) {
+      const source=((y+row)*image.width+x)*4;
+      image.data.copy(crop,row*width*4,source,source+width*4);
+    }
+    return crop;
+  };
+  const before=await measure(), still=await frame();
+  await page.mouse.move(hit.x,hit.y);
+  await waitForHoverFilter(page);
+  const hovered=await measure(), active=await frame();
+  await page.mouse.move(-1,-1);
+  await waitForHoverFilter(page);
+  const restored=await measure(), after=await frame();
+  let changed=0, unrestored=0, cornerChanges=0;
+  for (let index=0; index<still.length; index+=4) {
+    if (!still.subarray(index,index+4).equals(after.subarray(index,index+4))) unrestored++;
+    if (still.subarray(index,index+4).equals(active.subarray(index,index+4))) continue;
+    changed++;
+    const {x,y,width}=geometry.clip, pixel=index/4;
+    const px=x+pixel%width, py=y+Math.floor(pixel/width);
+    if (geometry.corners.some(([left,top])=>px>=left && px<left+2 && py>=top && py<top+2)) cornerChanges++;
+  }
+  if (!before.disabled) {
+    await page.keyboard.press('Tab');
+    await control.focus();
+  }
+  const focused=await measure();
+  const pixels={region:geometry.clip,changed,unrestored,cornerChanges,blankCorners:geometry.corners.length,
+    sha256:[still,active,after].map(bytes=>createHash('sha256').update(bytes).digest('hex'))};
+  return {before,hovered,restored,focused,pixels,ok:before.shadow===hovered.shadow && before.border===hovered.border
+    && before.filter===restored.filter && unrestored===0 && cornerChanges===0
+    && (before.disabled ? changed===0 && before.filter===hovered.filter
+      : changed>0 && hovered.filter!==before.filter && hovered.filter.includes('brightness(1.12)')
+        && hovered.filter.includes('drop-shadow(') && focused.focus)};
+}
+
+export async function auditOverlaySpace(target, opener) {
+  const openerBox=await opener.boundingBox();
+  return target.evaluate((node,openerBox)=>{
+    const menu=node.hasAttribute('data-menu');
+    const scroll=menu ? node : node.querySelector('[data-overlay-content]') ?? node;
+    const style=getComputedStyle(scroll), box=scroll.getBoundingClientRect();
+    const borders=['borderLeftWidth','borderRightWidth','borderTopWidth','borderBottomWidth'].map(key=>parseFloat(style[key]));
+    const gutter=[scroll.offsetWidth-scroll.clientWidth-borders[0]-borders[1],
+      scroll.offsetHeight-scroll.clientHeight-borders[2]-borders[3]];
+    const viewport=window.visualViewport;
+    const top=viewport?.offsetTop ?? 0, left=viewport?.offsetLeft ?? 0;
+    const bottom=top+Math.min(innerHeight,viewport?.height ?? innerHeight);
+    const right=left+Math.min(innerWidth,viewport?.width ?? innerWidth);
+    const above=openerBox && Math.max(0,Math.min(bottom,openerBox.y+openerBox.height)-top);
+    const below=openerBox && Math.max(0,bottom-Math.max(top,openerBox.y));
+    // Menus include the trigger row in the expanded face. Dialogs occupy their own viewport.
+    const available=menu ? Math.max(above,below) : bottom-top;
+    const natural=scroll.scrollHeight;
+    const fits=natural+borders[2]+borders[3]<=available+1;
+    const clipped=box.left<left-1 || box.right>right+1 || box.top<top-1 || box.bottom>bottom+1;
+    const before=scroll.scrollTop;
+    const controls=[...scroll.querySelectorAll('button,[href],[data-action]')
+      ].filter(el=>el.checkVisibility() && !el.closest('[inert],[hidden]'))
+      .sort((a,b)=>a.getBoundingClientRect().top-b.getBoundingClientRect().top);
+    const first=controls[0], last=controls.at(-1);
+    const hitControl=control=>{
+      if (!control) return false;
+      const rect=control.getBoundingClientRect();
+      return rect.width>0 && rect.height>0 && rect.left>=Math.max(left,box.left)-1 && rect.right<=Math.min(right,box.right)+1
+        && rect.top>=Math.max(top,box.top)-1 && rect.bottom<=Math.min(bottom,box.bottom)+1
+        && control.contains(document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2));
+    };
+    scroll.scrollTop=0;
+    const initial={first:hitControl(first),last:hitControl(last)};
+    scroll.scrollTop=scroll.scrollHeight;
+    const end=scroll.scrollTop, hit=hitControl(last);
+    scroll.scrollTop=before;
+    const scrollable=natural>scroll.clientHeight+1;
+    const noGutter=style.scrollbarWidth==='none' && gutter.every(value=>Math.abs(value)<=1) && scroll.scrollWidth<=scroll.clientWidth+1;
+    return {menu,gutter,scrollbarWidth:style.scrollbarWidth,clipped,scrollable,natural,available,above,below,fits,
+      first:first?.id ?? null,last:last?.id ?? null,initial,hit,end,
+      ok:Boolean(openerBox && !clipped && noGutter && (fits ? !scrollable && (!menu && !last || initial.first && initial.last)
+        : scrollable && end>0 && hit))};
+  },openerBox);
+}
+
+export function dialogCloseAnchor(dialog) {
+  const close = dialog.querySelector('[data-dialog-close]');
+  const box = close?.getBoundingClientRect();
+  const token = getComputedStyle(dialog).getPropertyValue('--dialog-close-right').trim();
+  const probe = document.createElement('span');
+  probe.style.cssText = 'position:absolute;visibility:hidden;width:' + (token || '0px');
+  document.body.appendChild(probe);
+  const expected = token ? probe.getBoundingClientRect().width : Number.NaN;
+  probe.remove();
+  const gap = box ? innerWidth - box.right : Number.NaN;
+  const hit = Boolean(box && box.width > 0 && box.top >= -1 && box.bottom <= innerHeight + 1
+    && close.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)));
+  return { gap, expected, left: box?.left ?? null, right: box?.right ?? null, hit,
+    ok: hit && Number.isFinite(expected) && Math.abs(gap - expected) <= 1 };
+}
+
+async function auditNavDialog(page,target,allVisible) {
+  return target.evaluate((dialog,allVisible)=>{
+    const scroll=dialog.querySelector('[data-overlay-content]');
+    const close=dialog.querySelector('[data-dialog-close]');
+    const visible=node=>node.checkVisibility() && !node.closest('[inert],[hidden]');
+    const controls=[...dialog.querySelectorAll('[data-action]')].filter(visible);
+    const hit=node=>{
+      const box=node.getBoundingClientRect();
+      return box.left>=-1 && box.right<=innerWidth+1 && box.top>=-1 && box.bottom<=innerHeight+1
+        && node.contains(document.elementFromPoint(box.x+box.width/2,box.y+box.height/2));
+    };
+    const original=close.getBoundingClientRect();
+    const initial=controls.map(node=>({id:node.id,hit:hit(node)}));
+    const prior=scroll.scrollTop;
+    const focus=dialog.contains(document.activeElement);
+    const height=scroll.clientHeight, total=scroll.scrollHeight;
+    scroll.scrollTop=total;
+    const last=controls.filter(node=>scroll.contains(node)).sort((a,b)=>a.getBoundingClientRect().bottom-b.getBoundingClientRect().bottom).at(-1);
+    const final=close.getBoundingClientRect();
+    const fixed=hit(close) && original.x===final.x && original.y===final.y;
+    const reachable=Boolean(last && hit(last));
+    scroll.scrollTop=prior;
+    const token=getComputedStyle(dialog).getPropertyValue('--dialog-close-right').trim();
+    const probe=document.createElement('span');
+    probe.style.cssText='position:absolute;visibility:hidden;width:'+(token||'0px');
+    document.body.appendChild(probe);
+    const expected=token?probe.getBoundingClientRect().width:Number.NaN;
+    probe.remove();
+    const edge=innerWidth-final.right;
+    const anchored=Number.isFinite(expected) && Math.abs(edge-expected)<=1;
+    return {initial,focus,height,total,close:close.id,fixed,reachable,anchored,edge,expected,
+      ok:focus && fixed && reachable && anchored && (!allVisible || total<=height+1 && initial.length>0 && initial.every(row=>row.hit))};
+  },allVisible);
+}
+
+export async function interactionChecks(page, meta, end, screen, config, add) {
   const active = async (id) => await page.locator(idSelector(id)).count() === 1 && await page.locator(idSelector(id)).evaluate((node) =>
     node.checkVisibility() && !node.closest('[inert],[hidden]'));
   const click = async (id) => {
@@ -138,6 +477,27 @@ async function interactionChecks(page, meta, end, screen, config, add) {
     if (hit.ok) await page.mouse.click(hit.x, hit.y);
     return hit.ok;
   };
+  for (const node of meta.nodes.filter((item) => item.end === end && item.module === screen.nodeId && item.scrollCue === 'bounce')) {
+    const cue = page.locator(idSelector(node.domId));
+    const fact = await cue.count() === 1 ? await cue.evaluate((element) => {
+      const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const style = getComputedStyle(element);
+      const animation = element.getAnimations().find((effect) => effect.animationName === 'onepage-scroll-cue-bounce');
+      return { visible:element.checkVisibility(), passive:!element.matches('button,a,[data-action],[tabindex]')
+        && element.getAttribute('aria-hidden') === 'true' && style.pointerEvents === 'none',
+        motion:reduced ? element.getAnimations().length === 0 && style.translate === 'none'
+          : Boolean(animation?.playState === 'running' && animation.effect.getKeyframes().some((frame) => /[1-9]/.test(frame.translate ?? ''))) };
+    }) : null;
+    add('D08',node.domId+':scroll-cue',Boolean(fact?.visible && fact.passive && fact.motion),fact);
+  }
+  for (const node of meta.nodes.filter(row => row.end === end && row.module === screen.nodeId
+    && (row.indicator?.mode === 'static' || row.variantDecorative))) {
+    const locator = page.locator(idSelector(node.domId));
+    if (!await locator.isVisible()) continue;
+    const passive = await locator.evaluate(el => !el.matches('button,a,[data-action],[tabindex]')
+      && !el.querySelector('button,a,[data-action],[tabindex]'));
+    add('D08',node.domId+(node.indicator ? ':indicator:static' : ':variant-decorative'),passive,{passive});
+  }
   for (const row of meta.tabBindings.filter((entry) => entry.end === end)) {
     const find = (ref) => meta.nodes.find((node) => node.end === end && node.scope === ref.scope && node.nodeId === ref.id);
     const tab = find(row.tab);
@@ -147,30 +507,60 @@ async function interactionChecks(page, meta, end, screen, config, add) {
       add('D08', tab.domId + ':activation', false, 'TAB 在适用屏不可操作');
       continue;
     }
-    const tabNode = page.locator(idSelector(tab.domId));
+    const group = await page.locator(idSelector(tab.domId)).getAttribute('data-tab-group');
+    const snapshot = () => page.evaluate((group) => {
+      const all = [...document.querySelectorAll('[data-tab-group]')].filter((node) => node.dataset.tabGroup === group
+        && node.closest('[data-device]')?.checkVisibility());
+      const live = all.filter((node) => node.checkVisibility() && !node.closest('[inert],[hidden]'));
+      live.sort((a,b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left
+        || a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+      const selected = live.filter((node) => node.getAttribute('aria-selected') === 'true');
+      const panels = [...new Set(all.map((node) => node.dataset.tabTarget))].map((id) => document.getElementById(id));
+      const active = panels.filter((node) => node?.checkVisibility() && !node.closest('[hidden],[inert]'));
+      return { keys:live.map((node) => node.dataset.contentKey), selected:selected.map((node) => node.dataset.contentKey),
+        id:selected[0]?.id, focused:document.activeElement?.id, panel:active[0]?.id,
+        exclusive:active.length === 1 && panels.every((node) => node && (node === active[0] || node.hidden && node.inert)) };
+    }, group);
     const clicked = await click(tab.domId);
-    const selected = await tabNode.getAttribute('aria-selected');
-    const target = await active(panel.domId);
-    const inactivePanels = await tabNode.evaluate((node) => {
-      const group = node.closest('[data-device]');
-      const otherTargets = [...group.querySelectorAll('[role=tab]')].filter((other) => other !== node
-        && other.dataset.tabGroup === node.dataset.tabGroup && other.dataset.contentKey !== node.dataset.contentKey);
-      return otherTargets.every((other) => {
-        const panel = document.getElementById(other.getAttribute('aria-controls'));
-        return panel && panel.hidden && panel.inert && !panel.checkVisibility();
-      });
-    });
-    await tabNode.focus();
-    await page.keyboard.press('ArrowRight');
-    const keyboard = await tabNode.evaluate((node) => {
-      const group = [...document.querySelectorAll('[data-tab-group]')].filter((item) => item.dataset.tabGroup === node.dataset.tabGroup
-        && item.checkVisibility() && !item.closest('[inert],[hidden]'));
-      const next = group[(group.indexOf(node) + 1) % group.length];
-      return next === document.activeElement && next?.getAttribute('aria-selected') === 'true';
-    });
-    add('D08', tab.domId + ':activation', clicked && selected === 'true' && target && keyboard && inactivePanels,
-      { clicked, selected, target, keyboard, inactivePanels });
+    const initial = await snapshot();
+    const expectedKey = await page.locator(idSelector(tab.domId)).getAttribute('data-content-key');
+    const steps = [];
+    if (initial.id) await page.locator(idSelector(initial.id)).focus();
+    for (const [key, delta] of [['ArrowRight',1],['ArrowLeft',-1],['Home',0],['End',0]]) {
+      for (let i = 0; i < (delta ? initial.keys.length : 1); i += 1) {
+        const before = await snapshot();
+        const index = before.keys.indexOf(before.selected[0]);
+        const expected = key === 'Home' ? before.keys[0] : key === 'End' ? before.keys.at(-1)
+          : before.keys[(index + delta + before.keys.length) % before.keys.length];
+        await page.keyboard.press(key);
+        const after = await snapshot();
+        const focused = Boolean(after.id && after.id === after.focused);
+        steps.push({ key,index,expected,selected:after.selected,focused,exclusive:after.exclusive });
+      }
+    }
+    add('D08', tab.domId + ':activation', clicked && initial.panel === panel.domId && initial.exclusive
+      && initial.selected.length === 1 && initial.selected[0] === expectedKey && steps.length > 0
+      && steps.every((step) => step.index >= 0 && step.focused && step.exclusive && step.selected.length === 1 && step.selected[0] === step.expected),
+    { clicked,initial,steps });
   }
+  const selectedNav = async (id, expected) => {
+    const node = page.locator(idSelector(id));
+    if (await node.count() !== 1) return;
+    const fact = await node.evaluate((control) => {
+      const region = control.closest('[role=dialog],[data-screen],[data-device]');
+      const deck = control.closest('.is-current');
+      const current = control.getAttribute('aria-current') === 'true' && control.classList.contains('is-selected');
+      const art = [...control.querySelectorAll('img')].find((image) => image.checkVisibility({visibilityProperty:true})
+        && image.getBoundingClientRect().height > 0 && image.complete && image.naturalWidth);
+      const peers = [...region.querySelectorAll('[data-nav-control][aria-current=true]')]
+        .filter((button) => button.checkVisibility() && !button.closest('[hidden],[inert]'));
+      return { current, selected:control.classList.contains('is-selected'), aria:control.getAttribute('aria-current'),
+        unique:peers.length === 1 && (peers[0] === control) === current, art:art?.getAttribute('src'), screen:deck?.id };
+    });
+    add('D08',id+':navigation-selection:'+screen.domId,fact.unique && fact.current === expected
+      && fact.selected === expected && (fact.aria === 'true') === expected && Boolean(fact.art) === expected,
+    {actionId:id,expected,...fact});
+  };
   for (const [id, action] of Object.entries(config?.actions ?? {})) {
     if (!['open-modal', 'open-menu', 'toggle-menu', 'go-section', 'next-section', 'show-target', 'hide-target', 'set-state', 'copy-text', 'open-link'].includes(action.type)) continue;
     const control = page.locator(idSelector(id));
@@ -191,6 +581,7 @@ async function interactionChecks(page, meta, end, screen, config, add) {
       await page.evaluate(() => navigator.clipboard.writeText('c3-before-copy'));
     }
     if (action.type === 'open-link') await page.evaluate(() => window.c3Opened.splice(0));
+    if (action.type === 'go-section' && meta.obligations) await selectedNav(id,screen.domId === action.targets[0]);
     const clicked = await click(id);
     if (action.type === 'copy-text') {
       const copied = clicked && await page.waitForFunction(async (value) => await navigator.clipboard.readText() === String(value), action.value,
@@ -226,11 +617,59 @@ async function interactionChecks(page, meta, end, screen, config, add) {
       continue;
     }
     const opened = await active(targetId);
+    if (opened && meta.obligations) {
+      const layout=await auditOverlaySpace(target,control);
+      add('D08',screen.domId+':'+id+':overlay-space',layout.ok,layout);
+    }
     const focus = opened && await target.evaluate((node) => node.contains(document.activeElement));
     await page.keyboard.press('Tab');
     const trapped = opened && await target.evaluate((node) => node.contains(document.activeElement));
+    if (opened && !await target.getAttribute('data-menu').then((value) => value !== null)) {
+      const backgroundBlocked = await page.locator(idSelector(screen.domId)).evaluate((node) => Boolean(node.closest('[inert]')));
+      await page.keyboard.press('Shift+Tab');
+      const reverseTrapped = await target.evaluate((node) => node.contains(document.activeElement));
+      add('D08', screen.domId + ':' + id + ':modal-boundary', backgroundBlocked && reverseTrapped,
+        { actionId:id, backgroundBlocked, reverseTrapped });
+      for (const [child, internal] of Object.entries(config.actions)) {
+        if (!['open-link','go-section'].includes(internal.type) || await target.locator(idSelector(child)).count() !== 1) continue;
+        if (await active(child)) {
+          await target.locator(idSelector(child)).scrollIntoViewIfNeeded();
+          if (internal.type === 'go-section' && meta.obligations) await selectedNav(child,screen.domId === internal.targets[0]);
+        }
+        if (internal.type === 'open-link') {
+          await page.evaluate(() => window.c3Opened.splice(0));
+          const activated = await active(child) && await click(child);
+          const expected = config.languageUrls?.[internal.key] ?? config.links?.[internal.key] ?? config.social?.[internal.key]?.url;
+          const links = await page.evaluate(() => window.c3Opened.splice(0));
+          add('D10',screen.domId + ':modal-link:' + child,activated && (expected ? links.length === 1 && links[0].url === new URL(expected).href
+            && links[0].target === '_blank' && links[0].features?.includes('noopener') : !links.length), { actionId:child, links });
+        } else {
+          const destination = page.locator(idSelector(internal.targets[0]));
+          const activated = await active(child) && await click(child);
+          const selected = await destination.evaluate((node) => node.classList.contains('is-current') && document.activeElement === node);
+          const closed = !await active(targetId);
+          add('D08',screen.domId + ':modal-navigation:' + child,activated && selected && closed,{ actionId:child, selected, closed });
+          if (!closed) await page.keyboard.press('Escape');
+          await showScreen(page,end,screen.domId);
+          await click(id);
+        }
+      }
+    }
+    if (opened && meta.obligations && await target.getAttribute('data-menu') !== null) {
+      for (const [child, internal] of Object.entries(config.actions)) {
+        if (internal.type !== 'open-link' || await target.locator(idSelector(child)).count() !== 1) continue;
+        await page.evaluate(() => window.c3Opened.splice(0));
+        const activated = await active(child) && await click(child);
+        const links = await page.evaluate(() => window.c3Opened.splice(0));
+        const expected = config.links?.[internal.key];
+        add('D10',screen.domId + ':menu-link:' + child,activated && (expected
+          ? links.length === 1 && links[0].url === new URL(expected).href && links[0].features?.includes('noopener')
+          : links.length === 0),{actionId:child,links});
+      }
+    }
     const closers = Object.entries(config.actions).filter(([, row]) => ['close-modal','close-menu'].includes(row.type) && row.targets.includes(targetId));
     for (const [closer] of closers) {
+      if (await active(closer)) await page.locator(idSelector(closer)).scrollIntoViewIfNeeded();
       const activation = await active(closer) && await click(closer);
       const shut = !await active(targetId);
       add('D08', screen.domId + ':' + closer + ':close', activation && shut, { actionId: closer, activation, shut });
@@ -272,12 +711,883 @@ async function interactionChecks(page, meta, end, screen, config, add) {
       }
       const after = await visiblePanels();
       add('D08', screen.domId + ':' + id + ':drag', hit.ok && JSON.stringify(after) === JSON.stringify(expected), { hit, expected, after });
+      if (paging.panels?.length > 1 && !meta.nodes.some((row) => row.panelState?.owner === id)) {
+        await readyForCapture(page,idSelector(screen.domId));
+        const swipe = await auditTouchPages(page,page.context(),{ owner:id,id,ids:panels,perPage:size,pageCount:count });
+        for (const fact of await auditIndicators(page,id)) add('D08',fact.id+':indicator:initial',fact.ok,fact);
+        add('D08', id + ':touch:@initial',swipe.ok,swipe);
+      }
     }
   }
 }
 
-export async function auditBrowser({ root, meta, config, manifest, samples, referenceCases, capture }) {
+export async function prepareInstanceCapture(page, reference) {
+  const { activator, panelDomId, expectedScreenBox, siblingPanels, hiddenOverlays, capturePreconditions = [] } = reference;
+  const screenshotOnly = new Set(capturePreconditions.map(({ opener }) => opener));
+  const overlays = new Map();
+  for (const overlay of [...hiddenOverlays, ...capturePreconditions]) {
+    if (!overlays.has(overlay.opener)) overlays.set(overlay.opener,{ ...overlay, controls:[] });
+    if (overlay.control) overlays.get(overlay.opener).controls.push(overlay);
+  }
+  const overlayProof = [];
+  for (const [opener,{ container, controls }] of overlays) {
+    const menu = page.locator(idSelector(container));
+    const closed = await menu.count() === 1 && await menu.evaluate((el) => el.hidden && el.inert && !el.checkVisibility());
+    if (!closed || !await hitTarget(page,idSelector(opener)).then(({ ok }) => ok)) throw new Error('隐藏例外缺关闭态或可点 opener：' + opener);
+    for (const control of controls) {
+      if (await page.locator(idSelector(control.control)).isVisible()) throw new Error('默认关闭态控制仍然可见：' + control.control);
+    }
+    await page.locator(idSelector(opener)).click();
+    await readyForCapture(page,idSelector(reference.domId));
+    for (const control of controls) {
+      const locator = menu.locator(idSelector(control.control));
+      const hit = await locator.count() === 1 && (await hitTarget(page,idSelector(control.control))).ok;
+      if (!hit) throw new Error('展开后控制不可点：' + control.control);
+      overlayProof.push({ ...control, closed:true, opened:true, hit:true });
+    }
+    if (!screenshotOnly.has(opener)) {
+      await page.keyboard.press('Escape');
+      await menu.waitFor({ state:'hidden' });
+    }
+  }
+  if (!activator) return { overlayProof, panelProof:null };
+  const owner = page.locator(idSelector(activator.owner));
+  let touchProof;
+  if (activator.kind === 'tab') {
+    const hit = await hitTarget(page,idSelector(activator.opener));
+    if (!hit.ok) throw new Error('变体 Tab 被遮挡：' + activator.opener);
+    await page.mouse.click(hit.x,hit.y);
+  } else {
+    {
+      const bounds = await owner.boundingBox();
+      if (!bounds) throw new Error('分页控件没有可触达的轮播区域');
+      const x = bounds.x + bounds.width * .7, y = bounds.y + bounds.height * .5;
+      const distance = bounds.width * .35;
+      const cdp = await page.context().newCDPSession(page);
+      const send = (type,point) => cdp.send('Input.dispatchTouchEvent',{ type,touchPoints:point == null ? [] : [{x:point,y}] });
+      try {
+        await cdp.send('Emulation.setTouchEmulationEnabled',{ enabled:true });
+        const steps = [];
+        for (let i = 0; i < activator.index; i += 1) {
+          await send('touchStart',x);
+          await send('touchMove',x - distance/2);
+          await send('touchMove',x - distance);
+          await send('touchEnd');
+          const movingTrack = await owner.locator('[data-moving-track]').count();
+          await readyForCapture(page,idSelector(reference.domId));
+          steps.push({ movingTrack });
+        }
+        if (!steps.length || steps.some(({ movingTrack }) => movingTrack !== 1)) throw new Error('面板触摸切换未观察到整轨过渡');
+        touchProof = { owner:activator.owner, panel:panelDomId, steps };
+      } finally { await cdp.detach(); }
+    }
+  }
+  await readyForCapture(page,idSelector(reference.domId));
+  const panel = page.locator(idSelector(panelDomId));
+  const bounding = await panel.boundingBox();
+  const box = bounding && [bounding.x,bounding.y,bounding.width,bounding.height];
+  if (!box || box.some((value,index) => Math.abs(value - expectedScreenBox[index]) > .1)) {
+    throw new Error('面板真实页面几何不符：' + panelDomId + ' ' + JSON.stringify(box));
+  }
+  const panelProof = await page.evaluate(({ panelDomId, siblingPanels, activator, box }) => {
+    const node = document.getElementById(panelDomId);
+    const states = siblingPanels.map((id) => {
+      const sibling = document.getElementById(id);
+      return [id, Boolean(sibling?.checkVisibility()), sibling?.hidden, sibling?.inert];
+    });
+    const selected = [...document.querySelectorAll('[role=tab][aria-selected=true]')]
+      .filter((el) => el.dataset.tabGroup === activator.group && el.checkVisibility());
+    const primary = activator.kind === 'tab' ? selected[0] : node;
+    const rect = primary?.getBoundingClientRect();
+    const hit = rect && document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2);
+    return { box, states, selected:selected.map((el) => el.id),
+      selectedKey:selected[0]?.dataset.contentKey ?? null, hit:Boolean(primary?.contains(hit)) };
+  }, { panelDomId,siblingPanels,activator,box });
+  if (!panelProof.hit || panelProof.states.some(([id,visible,hidden,inert]) => id === panelDomId ? !visible || hidden || inert : visible || !hidden || !inert)
+    || activator.kind === 'tab' && (panelProof.selected.length !== 1 || panelProof.selectedKey !== activator.logicalKey)) {
+    throw new Error('变体展开、互斥、选中或可点性不符：' + panelDomId + ' ' + JSON.stringify(panelProof));
+  }
+  return { overlayProof, panelProof, touchProof };
+}
+
+export async function captureInstancePanel(page, reference, proof) {
+  const { panelDomId, panelSize } = reference;
+  const panel = page.locator(idSelector(panelDomId));
+  const id = idSelector(panelDomId);
+  const style = await page.addStyleTag({ content:'html,body{background:transparent!important} body *{visibility:hidden!important}'
+    + id + ',' + id + ' *{visibility:visible!important}' });
+  try {
+    const { x,y,width,height } = await panel.boundingBox();
+    if ([x,y,width,height].some((value,index) => Math.abs(value-proof.box[index]) > .001)) throw new Error('隔离改变了面板几何');
+    const stable = await page.evaluate(({ states,selected }) => states.every(([key,,hidden,inert]) => {
+      const node = document.getElementById(key);
+      return node?.hidden === hidden && node?.inert === inert;
+    }) && selected.every((key) => document.getElementById(key)?.getAttribute('aria-selected') === 'true'),proof);
+    if (!stable) throw new Error('隔离改变了面板选中态');
+    return await page.screenshot({ omitBackground:true, scale:'css', clip:{ x:Math.floor(x),y:Math.floor(y),...panelSize } });
+  } finally { await style.evaluate((el) => el.remove()); }
+}
+
+export async function auditTabMotion(page, screen, end, reduced) {
+  await showScreen(page,end,screen.domId);
+  return page.locator(idSelector(screen.domId)).evaluate((section,reduced) => {
+    const visible = (node) => node.checkVisibility() && !node.closest('[hidden],[inert]');
+    const groups = Map.groupBy([...section.querySelectorAll('[role=tab]')].filter(visible),(node) => node.dataset.tabGroup);
+    return [...groups.values()].flatMap((tabs) => {
+      const selected = tabs.find((tab) => tab.getAttribute('aria-selected') === 'true');
+      const trigger = tabs.find((tab) => tab !== selected);
+      if (!trigger) return [];
+      trigger.click();
+      const panel = document.getElementById(trigger.dataset.tabTarget);
+      if (!panel || !visible(panel)) return [{id:trigger.id,ok:false}];
+      const animations = panel.getAnimations({subtree:true}).filter((motion) => motion.effect?.target instanceof Element
+        && visible(motion.effect.target) && Number.isFinite(motion.effect.getTiming().duration));
+      const motion = animations.find((candidate) => candidate.effect.target === panel);
+      const duration = motion?.effect.getTiming().duration;
+      const read = (target) => {
+        const style = getComputedStyle(target);
+        return [style.opacity,style.transform];
+      };
+      let frames;
+      if (motion && duration > 0) {
+        motion.pause();
+        frames = [0,duration/2,duration-1].map((time) => {
+          motion.currentTime = time;
+          return read(panel);
+        });
+        motion.finish();
+      }
+      const final = read(panel);
+      const ok = reduced ? animations.length === 0 && final[0] === '1'
+        : Boolean(frames && Number(frames[0][0]) < Number(frames[1][0]) && Number(frames[1][0]) < Number(frames[2][0])
+          && frames[0][1] !== frames[1][1] && frames[1][1] !== frames[2][1]);
+      return [{id:trigger.id,panel:panel.id,ok,reduced,duration:duration ?? 0,frames,final}];
+    });
+  },reduced);
+}
+
+export function designFixUnit(viewport, stage, box, kind) {
+  const stageW = stage?.w > 0 ? stage.w : 3840;
+  const stageH = stage?.h > 0 ? stage.h : 2160;
+  const wide = viewport.width / viewport.height >= stageW / stageH;
+  const font = wide ? viewport.height / (stageH / 200) : viewport.width / (stageW / 200);
+  const social = viewport.width / (stageW / 200);
+  if (kind === 'side') return Math.min(social, viewport.height / Math.max((box?.h ?? stageH) / 200, 0.01));
+  if (kind === 'top' && wide && viewport.width > 1024) return Math.min(social, font * 1.08);
+  return font;
+}
+
+export function adaptiveExpected(source, end, viewport) {
+  const nodes = source?.nodes ?? [];
+  const idKey = (scope, id) => end + '\0' + (scope || 'page') + '\0' + id;
+  const ids = new Map((source?.ids ?? []).map((row) => [idKey(row.scope, row.nodeId), row.domId]));
+  const domOf = (id, scope) => ids.get(idKey(scope, id)) ?? id;
+  const sectionNumber = (node) => Number.parseInt(node.label, 10) || Number(/^sec\/([0-9]+)/.exec(node.name ?? '')?.[1]) || Number.MAX_SAFE_INTEGER;
+  const screens = nodes.filter((node) => node.role === 'sec').sort((left, right) => sectionNumber(left) - sectionNumber(right));
+  const stage = screens[0]?.box ?? screens[0]?.parentBox ?? { w: end === 'mobile' ? 750 : 3840, h: end === 'mobile' ? 1624 : 2160 };
+  const planned = new Map();
+  const piecesOf = (node, screen, railH) => {
+    if (planned.has(node.id)) return planned.get(node.id);
+    const asset = (source.assets ?? []).find((item) => item.nodeId === node.id && (!item.end || item.end === end));
+    const file = asset?.path && source.assetsRoot ? join(source.assetsRoot, asset.path) : '';
+    let result = [];
+    if (asset?.box && file && existsSync(file) && canSplitForeground(node)) {
+      const image = readRgba(file);
+      if (image && !pieceGridStable(node, asset.box, image)) { planned.set(node.id, []); return []; }
+      const scale = image ? designScale(asset.box, image) : null;
+      const islands = image ? splitTransparentIslands(image, { ...scale, stageW: screen.box?.w, stageH: screen.box?.h }) : [];
+      const rows = islands.map((island) => {
+        const design = bitmapToDesign(node, asset.box, island, image);
+        return { design, anchor: foregroundAnchor(design, screen.box ?? stage, railH) };
+      });
+      if (rows.length > 1 && !sameAnchor(rows.map((item) => item.anchor))) result = rows;
+    }
+    planned.set(node.id, result);
+    return result;
+  };
+  const childrenOf = (owner) => nodes.filter((node) => node.parentId === owner.id && node.scope === owner.scope);
+  const foreground = [];
+  const kv = [];
+  const slogans = [];
+  const fixes = [];
+  const actions = [];
+  screens.forEach((screen, index) => {
+    const screenId = domOf(screen.id, screen.scope);
+    const kids = childrenOf(screen).map((node) => ({ ...node, viewportRail: viewportRail(node, screen) }));
+    const rail = kids.find((node) => node.viewportRail === 'bottom');
+    for (const node of kids.filter((item) => item.part === 'foreground' && item.parentBox)) {
+      const domId = domOf(node.id, node.scope);
+      const pieces = piecesOf(node, screen, rail?.parentBox?.h ?? 0);
+      if (pieces.length) pieces.forEach((piece, index) => foreground.push({ id: domId + '--p' + index, owner: domId, anchor: piece.anchor.hAnchor + '-' + piece.anchor.vAnchor, screen: screenId, piece: true, width: piece.design.w, height: piece.design.h, rightDesign: piece.anchor.hAnchor === 'right' ? (screen.box?.w ?? stage.w) - piece.design.x - piece.design.w : null, leftDesign: piece.anchor.hAnchor === 'left' ? piece.design.x : null }));
+      else {
+        const asset = (source.assets ?? []).find((item) => item.nodeId === node.id && (!item.end || item.end === end));
+        const file = asset?.path && source.assetsRoot ? join(source.assetsRoot, asset.path) : '';
+        const image = file && existsSync(file) ? readRgba(file) : null;
+        const pixel = opaquePixelBox(image);
+        const painted = pixel && asset?.box ? bitmapToDesign(node, asset.box, pixel, image) : null;
+        const anchor = foregroundAnchor(node.parentBox, screen.box ?? stage, rail?.parentBox?.h ?? 0, painted);
+        const stageW = screen.box?.w ?? stage.w;
+        foreground.push({ id: domId, anchor: anchor.hAnchor + '-' + anchor.vAnchor, screen: screenId, rightDesign: anchor.hAnchor === 'right' ? stageW - node.parentBox.x - node.parentBox.w : null, leftDesign: anchor.hAnchor === 'left' ? node.parentBox.x : null });
+      }
+    }
+    for (const node of kids.filter((item) => item.role === 'kv')) {
+      const decision = heroKvCover(node, screen, kids, index, nodes.filter((item) => (item.ancestorIds ?? []).includes(node.id)));
+      if (decision) kv.push({ id: domOf(node.id, node.scope), screen: screenId });
+    }
+    if (end === 'mobile') {
+      for (const node of kids) {
+        if (!node.parentBox || ['bg', 'kv', 'fix'].includes(node.role) || node.part === 'foreground') continue;
+        const decision = bottomAnchorCandidate(node.parentBox, screen.box ?? stage, rail?.parentBox?.h ?? 0);
+        const siblings = kids.filter((item) => item !== node);
+        if (decision && !bottomAnchorHits(node.parentBox, siblings, screen.box ?? stage, rail?.parentBox?.h ?? 0)) {
+          slogans.push({ id: domOf(node.id, node.scope), screen: screenId, railId: rail ? domOf(rail.id, rail.scope) : null });
+        }
+      }
+    }
+    if (end === 'pc') {
+      for (const node of kids) {
+        const side = sideFix(node, screen, childrenOf(node));
+        const edge = viewportRail(node, screen);
+        if (!side && edge !== 'top') continue;
+        const kind = side ? 'side' : 'top';
+        const unit = designFixUnit(viewport, screen.box ?? stage, node.parentBox, kind);
+        fixes.push({ id: domOf(node.id, node.scope), kind, screen: screenId, expectedWidth: (node.parentBox?.w ?? 0) / 200 * unit, expectedHeight: (node.parentBox?.h ?? 0) / 200 * unit });
+        if (side && viewport.width / viewport.height >= 8 / 3) {
+          for (const child of childrenOf(node)) {
+            const type = child.action?.type;
+            if (type !== 'open-menu' && type !== 'toggle-menu' && type !== 'open-modal') continue;
+            const raw = child.action?.targets?.[0] ?? child.action?.target;
+            const targetId = raw && typeof raw === 'object' ? raw.id : raw;
+            const targetScope = raw && typeof raw === 'object' ? raw.scope : child.scope;
+            const panelNode = nodes.find((item) => item.id === targetId && item.scope === (targetScope || 'page'));
+            const panelId = domOf(panelNode?.id ?? targetId, targetScope || panelNode?.scope);
+            if (typeof panelId === 'string') actions.push({ openerId: domOf(child.id, child.scope), panelId, side, screen: screenId, screenNumber: sectionNumber(screen) });
+          }
+        }
+      }
+    }
+  });
+  return { foreground, kv, slogans, fixes, actions, flip: actions.length > 0, stage };
+}
+
+export function readAdaptiveInPage(device) {
+  const box = (node) => {
+    const rect = node.getBoundingClientRect();
+    return { id: node.id, left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, width: rect.width, height: rect.height };
+  };
+  const piecePainted = (node) => {
+    if (!node.hasAttribute('data-foreground-piece')) return true;
+    const image = node.querySelector(':scope > img.art');
+    if (!image || !image.complete || image.naturalWidth <= 0 || image.naturalHeight <= 0) return false;
+    const style = getComputedStyle(image);
+    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) <= 0) return false;
+    const rect = image.getBoundingClientRect();
+    const clip = node.getBoundingClientRect();
+    const width = Math.min(rect.right, clip.right) - Math.max(rect.left, clip.left);
+    const height = Math.min(rect.bottom, clip.bottom) - Math.max(rect.top, clip.top);
+    return rect.width > 0 && rect.height > 0 && width > 0 && height > 0;
+  };
+  const root = document.querySelector('[data-device="' + device + '"]');
+  if (!root) return { width: window.innerWidth, height: window.innerHeight, foreground: [], kv: [], slogans: [], rails: [], fixes: [], popovers: [] };
+  const screens = [...root.querySelectorAll('[data-screen]')];
+  const saved = screens.map((screen) => screen.classList.contains('is-current'));
+  const foreground = [];
+  const kv = [];
+  const slogans = [];
+  const rails = [];
+  for (const screen of screens) {
+    screens.forEach((item) => item.classList.toggle('is-current', item === screen));
+    foreground.push(...[...screen.querySelectorAll('[data-foreground], [data-foreground-group]')].map((node) => ({ ...box(node), anchor: node.getAttribute('data-fg-anchor') || '', owner: node.getAttribute('data-foreground-owner') || '', screen: screen.id, painted: piecePainted(node) })));
+    kv.push(...[...screen.querySelectorAll('img.cover, img[data-hero-background]')].map((node) => ({ ...box(node), id: node.closest('[id]')?.id, cover: node.classList.contains('cover'), screen: screen.id })));
+    slogans.push(...[...screen.querySelectorAll('[data-slogan]')].map((node) => ({ ...box(node), screen: screen.id })));
+    for (const rail of screen.querySelectorAll('[data-viewport-rail="bottom"]')) rails.push({ ...box(rail), edge: 'bottom', screen: screen.id });
+  }
+  screens.forEach((screen, index) => screen.classList.toggle('is-current', saved[index]));
+  return {
+    width: window.innerWidth, height: window.innerHeight, fontSize: Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 0, foreground, kv, slogans,
+    rails,
+    fixes: [...root.querySelectorAll('[data-viewport-side], [data-viewport-rail="top"]')].map((node) => {
+      const was = node.hidden; node.hidden = false; const measured = box(node); node.hidden = was; return measured;
+    }),
+    popovers: [...root.querySelectorAll('[data-viewport-side] :is(.menu-panel,[data-side-popover],[data-overlay-inline])')].map((node) => ({ id: node.id, opener: node.dataset.opener || node.previousElementSibling?.id || '' })),
+  };
+}
+
+export function judgeAdaptiveViewport(expected, actual) {
+  const failures = [];
+  const fact = actual ?? {};
+  const plan = expected ?? {};
+  if (!plan.foreground && !plan.kv && !plan.fixes) return ['missing-contract'];
+  for (const item of plan.foreground ?? []) {
+    const rows = (fact.foreground ?? []).filter((row) => row.id === item.id || row.owner === item.id);
+    const pieces = rows.filter((row) => row.owner === item.id);
+    const targets = pieces.length ? pieces : rows.filter((row) => row.id === item.id);
+    if (!targets.length) { failures.push('missing:' + item.id); continue; }
+    for (const found of targets) {
+      if (item.piece && found.painted !== true) failures.push('piece-image:' + item.id);
+      if (found.bottom > fact.height + 1 || found.top < -1) failures.push('foreground-crop:' + found.id);
+      if (!pieces.length && item.anchor && found.anchor && found.anchor !== item.anchor) failures.push('anchor:' + item.id);
+      const font = fact.fontSize || 0;
+      if (String(found.anchor).includes('right')) {
+        const gap = item.rightDesign == null ? 0 : item.rightDesign / 200 * font;
+        if (Math.abs(fact.width - found.right - gap) > 8) failures.push('foreground-right:' + found.id);
+      }
+      if (String(found.anchor || '').startsWith('left')) {
+        const gap = item.leftDesign == null ? 0 : item.leftDesign / 200 * font;
+        if (Math.abs(found.left - gap) > 8) failures.push('foreground-left:' + found.id);
+      }
+    }
+  }
+  for (const item of plan.kv ?? []) {
+    const found = (fact.kv ?? []).find((row) => row.id === item.id);
+    if (!found || !found.cover) failures.push('kv:' + item.id);
+    else if (found.left > 2 || found.right < fact.width - 2 || found.bottom < fact.height - 2) failures.push('kv-edge:' + item.id);
+  }
+  for (const item of plan.slogans ?? []) {
+    const found = (fact.slogans ?? []).find((row) => row.id === item.id);
+    const rail = (fact.rails ?? []).find((row) => row.id === item.railId) ?? (fact.rails ?? []).find((row) => row.edge === 'bottom' && row.screen === item.screen);
+    if (!found || !rail) failures.push('slogan:' + item.id);
+    else if (found.bottom > rail.top + 1 || found.bottom > fact.height + 1) failures.push('slogan-rail:' + item.id);
+  }
+  for (const item of plan.fixes ?? []) {
+    const found = (fact.fixes ?? []).find((row) => row.id === item.id);
+    if (!found) failures.push('fix:' + item.id);
+    else if (item.kind === 'side' && Math.abs(found.width - item.expectedWidth) > 2) failures.push('fix-unit:' + item.id);
+    else if (item.kind === 'top' && Math.abs(found.height - item.expectedHeight) > 2) failures.push('fix-unit:' + item.id);
+    if (found && found.bottom > fact.height + 1) failures.push('fix-height:' + item.id);
+  }
+  if (plan.missingSource) failures.push('missing-source');
+  for (const action of plan.actions ?? []) {
+    const flip = (fact.flips ?? []).find((row) => row.id === action.openerId);
+    if (!flip?.opened) failures.push('flip:' + action.openerId);
+    else if (flip.inside !== true || flip.safe !== true) failures.push('flip-place:' + action.openerId);
+    else if (flip.overflow && flip.scrollable !== true) failures.push('flip-scroll:' + action.openerId);
+  }
+  return failures;
+}
+
+export async function readFlips(actions) {
+  document.documentElement.classList.add('is-enhanced', 'is-aligning');
+  const results = [];
+  for (const action of actions ?? []) {
+    const opener = document.getElementById(action.openerId);
+    const screen = action.screen ? document.getElementById(action.screen) : opener?.closest('[data-screen]');
+    if (screen) for (const item of document.querySelectorAll('[data-screen]')) item.classList.toggle('is-current', item === screen);
+    const rect = opener?.getBoundingClientRect();
+    const hit = rect && rect.width > 0 && rect.height > 0 ? document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2) : null;
+    if (!opener || !hit || (hit !== opener && !opener.contains(hit))) {
+      results.push({ id: action.openerId, panelId: action.panelId, opened: false, hit: false });
+      continue;
+    }
+    const panel = document.getElementById(action.panelId);
+    const wasHidden = panel ? panel.hidden : true;
+    opener.click();
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    const opened = Boolean(panel && !panel.hidden && panel.getClientRects().length);
+    if (!opened) results.push({ id: action.openerId, panelId: action.panelId, opened: false, hit: true });
+    else {
+      const trigger = opener.getBoundingClientRect();
+      const box = panel.getBoundingClientRect();
+      const view = window.visualViewport;
+      const safeTop = view?.offsetTop ?? 0;
+      const safeLeft = view?.offsetLeft ?? 0;
+      const safeRight = safeLeft + Math.min(innerWidth, view?.width ?? innerWidth);
+      const safeBottom = safeTop + Math.min(innerHeight, view?.height ?? innerHeight);
+      const inward = action.side === 'right' ? box.right <= trigger.left + 2 : box.left >= trigger.right - 2;
+      results.push({ id: action.openerId, panelId: panel.id, opened: true, hit: true, inside: inward,
+        safe: box.left >= safeLeft - 1 && box.right <= safeRight + 1 && box.top >= safeTop - 1 && box.bottom <= safeBottom + 1,
+        overflow: panel.scrollHeight > panel.clientHeight + 1, scrollable: getComputedStyle(panel).overflowY === 'auto' || panel.scrollHeight > panel.clientHeight });
+    }
+    if (panel) {
+      panel.hidden = wasHidden;
+      if (panel.matches('[popover], :popover-open')) { try { panel.hidePopover(); } catch { /* 本来就不是弹出层 */ } }
+    }
+  }
+  return results;
+}
+
+export function judgeStateFaces(expected, actual) {
+  const failures = [];
+  for (const face of expected ?? []) {
+    const row = (actual ?? []).find((item) => item.hostId === face.hostId && item.stateKey === face.stateKey && item.value === face.label);
+    const where = face.hostId + ':' + face.stateKey + ':' + (face.label ?? '');
+    if (!row) { failures.push('state-missing:' + where); continue; }
+    if (row.visibleCount !== 1) failures.push('state-value:' + where);
+    for (const field of face.fields ?? []) {
+      const found = (row.fields ?? []).find((item) => item.key === field.key);
+      if (!found || found.value !== String(field.value)) failures.push('state-text:' + where + ':' + field.key);
+    }
+    const counts = (items) => {
+      const tally = new Map();
+      for (const item of items) tally.set(item, (tally.get(item) ?? 0) + 1);
+      return tally;
+    };
+    const expectedAssets = face.assets ?? [];
+    const actualAssets = (row.sources ?? []).map((source) => expectedAssets.find((asset) => source.endsWith('/' + asset) || source.endsWith(asset)) ?? source);
+    if (expectedAssets.length > 0 && (row.decoded !== true || actualAssets.length !== expectedAssets.length)) failures.push('state-decode:' + where);
+    const wanted = counts(expectedAssets);
+    const seen = counts(actualAssets);
+    if ([...wanted].some(([asset, count]) => seen.get(asset) !== count) || [...seen].some(([asset]) => !wanted.has(asset))) failures.push('state-asset:' + where);
+    for (const field of face.fields ?? []) {
+      const found = (row.fields ?? []).find((item) => item.key === field.key);
+      if (found?.visible === false) failures.push('state-text:' + where + ':' + field.key);
+    }
+  }
+  return [...new Set(failures)];
+}
+
+export function readStateFaces(plan) {
+  const show = (screen) => {
+    for (const item of document.querySelectorAll('[data-screen]')) {
+      const on = item === screen;
+      item.classList.toggle('is-current', on);
+      item.inert = !on;
+    }
+  };
+  return (async () => {
+    const facts = [];
+    for (const host of plan ?? []) {
+      const device = document.querySelector('[data-device]:not([hidden])') || document;
+      const sample = device.querySelector('[data-state-host="' + (host.marker || '') + '"]');
+      const screen = sample?.closest('[data-screen]') || (host.screenId && document.getElementById(host.screenId)) || device.querySelector('[data-screen="' + host.screen + '"]');
+      if (screen) {
+        show(screen);
+        window.dispatchEvent(new CustomEvent('onepage-show-screen', { detail: screen.id }));
+        const started = performance.now();
+        while (performance.now() - started < 800) {
+          const style = getComputedStyle(screen);
+          const box = screen.getBoundingClientRect();
+          if (box.width > 0 && box.height > 0 && style.display !== 'none' && style.visibility === 'visible' && Number.parseFloat(style.opacity) > 0.9) break;
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+        }
+      }
+      const samplePanel = sample?.closest('[role="tabpanel"]');
+      if (samplePanel?.hidden) window.dispatchEvent(new CustomEvent('onepage-show-tab', { detail: samplePanel.id }));
+      const list = host.listId ? document.querySelector('[data-node-key="' + host.listId + '"]') : null;
+      const panel = (host.domId ? document.getElementById(host.domId) : null)?.closest('[role="tabpanel"]') || list?.closest('[role="tabpanel"]');
+      if (panel?.hidden) window.dispatchEvent(new CustomEvent('onepage-show-tab', { detail: panel.id }));
+      window.dispatchEvent(new Event('onepage-load-images'));
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      const marked = [...device.querySelectorAll('[data-state-host="' + (host.marker || '') + '"]')];
+      const rows = marked.length ? marked.map((node) => node.closest('[data-row-index]') || node)
+        : (host.domId
+          ? [...document.querySelectorAll('[data-row-index]')].filter((row) => row.dataset.motionRef === host.domId || row.id === host.domId || row.id.startsWith(host.domId + '-'))
+          : [...(list?.querySelectorAll(':scope > [data-row-index]') ?? [])]);
+      for (const row of rows) {
+        const faces = [...row.querySelectorAll('[data-variant-value]')].filter((face) => (face.closest('[data-row-index]') || row) === row);
+        if (!faces.length) continue;
+        const drawn = (node) => {
+          if (!node) return false;
+          const style = getComputedStyle(node);
+          const box = node.getBoundingClientRect();
+          const visibleApi = typeof node.checkVisibility !== 'function' || node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+          return visibleApi && box.width > 0 && box.height > 0 && style.display !== 'none' && style.visibility === 'visible' && Number.parseFloat(style.opacity) > 0;
+        };
+        const markedVisible = faces.filter((face) => !face.hidden);
+        const shown = markedVisible.length === 1 ? markedVisible[0] : null;
+        const painted = faces.filter((face) => drawn(face));
+        window.dispatchEvent(new Event('resize'));
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+        const images = shown ? [...shown.querySelectorAll('img.art')].filter((image) => !image.closest('noscript')) : [];
+        await Promise.all(images.filter((image) => image.getAttribute('src') && !image.complete).map((image) => new Promise((resolve) => {
+          image.addEventListener('load', resolve, { once: true });
+          image.addEventListener('error', resolve, { once: true });
+        })));
+        let decoded = images.length > 0;
+        for (const image of images) {
+          if (!image.complete || image.naturalWidth <= 0) { decoded = false; continue; }
+          try { await image.decode(); }
+          catch { decoded = false; }
+        }
+        const fields = shown ? [...shown.querySelectorAll('[data-field-key]')].map((node) => ({ key: node.dataset.fieldKey, value: node.textContent, visible: drawn(node) })) : [];
+        const textFields = fields.filter((field) => String(field.value ?? '').trim());
+        const shownDrawn = painted.length === 1 && drawn(shown) && textFields.every((field) => field.visible) && images.every((image) => drawn(image));
+        facts.push({ hostId: host.hostId, stateKey: host.stateKey, value: shown ? shown.dataset.variantValue : '',
+          visibleCount: shownDrawn ? 1 : painted.length === 1 ? 0 : painted.length,
+          fields,
+          sources: images.map((image) => image.currentSrc || '').filter(Boolean), decoded });
+      }
+    }
+    return facts;
+  })();
+}
+
+export function occlusionPlan({ inventories, meta, manifest, assetsRoot }) {
+  const plan = [];
+  for (const end of ['pc', 'mobile']) {
+    const inventory = inventories?.[end];
+    if (!inventory) continue;
+    const nodes = allNodesOf(inventory);
+    const expected = adaptiveExpected({
+      nodes,
+      ids: (meta?.nodes ?? []).filter((node) => node.end === end).map((node) => ({ nodeId: node.nodeId, domId: node.domId, scope: node.scope })),
+      assets: (manifest?.assets ?? []).filter((item) => !item.end || item.end === end),
+      assetsRoot,
+    }, end, end === 'mobile' ? { width: 375, height: 812 } : { width: 1920, height: 1080 });
+    const tops = new Set(nodes.filter((node) => node.part === 'foreground' && (node.layer ?? node.params?.layer) === 'top').map((node) => (meta?.nodes ?? []).find((row) => row.end === end && row.nodeId === node.id && (row.scope || 'page') === (node.scope || 'page'))?.domId).filter(Boolean));
+    for (const item of expected.foreground ?? []) {
+      if (tops.has(item.owner || item.id)) continue;
+      plan.push({ id: item.id, screen: item.screen, end, piece: Boolean(item.piece) });
+    }
+  }
+  return plan;
+}
+
+export function readForegroundOcclusion(expected) {
+  const failures = [];
+  const plan = Array.isArray(expected) ? expected : null;
+  const device = document.querySelector('[data-device]:not([hidden])');
+  const screens = plan
+    ? [...new Set(plan.map((item) => item.screen))].map((id) => document.getElementById(id)).filter((screen) => screen && (!device || device.contains(screen)))
+    : [...document.querySelectorAll('[data-screen]')];
+  const saved = [...document.querySelectorAll('[data-screen]')].map((screen) => screen.classList.contains('is-current'));
+  const scan = (screen, pieces) => {
+    const foreground = pieces ?? [...screen.querySelectorAll('[data-foreground]')].filter((node) => node.dataset.fgLayer !== 'top' && !node.querySelector('[data-foreground]'));
+    const paintedFill = (node) => {
+      const style = getComputedStyle(node);
+      const color = style.backgroundColor || '';
+      const channels = color.match(/[\d.]+/g)?.map(Number) ?? [];
+      const opaque = channels.length >= 3 && (channels.length < 4 || channels[3] > 0);
+      const image = style.backgroundImage && style.backgroundImage !== 'none';
+      const border = ['Top', 'Right', 'Bottom', 'Left'].some((edge) => Number.parseFloat(style['border' + edge + 'Width']) > 0 && style['border' + edge + 'Style'] !== 'none');
+      return opaque || image || border;
+    };
+    const content = [...screen.querySelectorAll('.screen-content :is(.module, button, a, .copy, img, svg, canvas)')].filter((node) => {
+      if (node.closest('[data-foreground], [data-foreground-group], [data-viewport-rail]')) return false;
+      if (node.matches('.cover, [data-hero-background]')) return false;
+      if (node.matches('img, svg, canvas')) return true;
+      const nested = [...node.querySelectorAll(':scope :is(.module, button, a, .copy, img, svg, canvas)')];
+      if (node.matches('button, a, .copy') || nested.length === 0) return true;
+      return paintedFill(node);
+    });
+    for (const piece of foreground) {
+      const image = piece.querySelector('img.art, img');
+      const pieceBox = piece.getBoundingClientRect();
+      for (const block of content) {
+        const blockBox = block.getBoundingClientRect();
+        const left = Math.max(pieceBox.left, blockBox.left);
+        const top = Math.max(pieceBox.top, blockBox.top);
+        const right = Math.min(pieceBox.right, blockBox.right);
+        const bottom = Math.min(pieceBox.bottom, blockBox.bottom);
+        if (right - left < 2 || bottom - top < 2) continue;
+        const imageBox = image?.getBoundingClientRect();
+        const step = Math.max(2, Math.min(8, Math.floor(Math.min(right - left, bottom - top) / 4)));
+        let hit = null;
+        if (image?.complete && image.naturalWidth > 0 && imageBox?.width > 0 && imageBox?.height > 0) {
+          const canvas = document.createElement('canvas');
+          canvas.width = 1; canvas.height = 1;
+          const context = canvas.getContext('2d', { willReadFrequently: true });
+          for (let y = top + 1; y < bottom && !hit; y += step) for (let x = left + 1; x < right && !hit; x += step) {
+            const sx = (x - imageBox.left) / imageBox.width * image.naturalWidth;
+            const sy = (y - imageBox.top) / imageBox.height * image.naturalHeight;
+            if (sx < 0 || sy < 0 || sx >= image.naturalWidth || sy >= image.naturalHeight) continue;
+            context.clearRect(0, 0, 1, 1);
+            context.drawImage(image, sx, sy, 1, 1, 0, 0, 1, 1);
+            if (context.getImageData(0, 0, 1, 1).data[3] > 0) hit = { x, y };
+          }
+        }
+        if (!hit) continue;
+        const enableHit = (node) => {
+          const value = node.style.getPropertyValue('pointer-events');
+          const priority = node.style.getPropertyPriority('pointer-events');
+          node.style.setProperty('pointer-events', 'auto', 'important');
+          return () => {
+            if (!value && !priority) node.style.removeProperty('pointer-events');
+            else node.style.setProperty('pointer-events', value, priority);
+          };
+        };
+        const restore = [piece, block].filter((node, index, list) => node && list.indexOf(node) === index).map(enableHit);
+        let stack = [];
+        try { stack = document.elementsFromPoint(hit.x, hit.y); }
+        finally { restore.forEach((undo) => undo()); }
+        const foregroundAt = stack.findIndex((node) => node === piece || piece.contains(node));
+        const contentAt = stack.findIndex((node) => node === block || block.contains(node));
+        if (foregroundAt >= 0 && contentAt >= 0 && foregroundAt < contentAt) failures.push('foreground-cover:' + (piece.id || screen.id));
+      }
+    }
+  };
+  const finish = () => {
+    [...document.querySelectorAll('[data-screen]')].forEach((screen, index) => screen.classList.toggle('is-current', saved[index]));
+    return failures;
+  };
+  if (!plan) {
+    for (const screen of screens) {
+      screens.forEach((item) => item.classList.toggle('is-current', item === screen));
+      scan(screen);
+    }
+    return finish();
+  }
+  return (async () => {
+    for (const screen of screens) {
+      window.dispatchEvent(new CustomEvent('onepage-show-screen', { detail: screen.id }));
+      window.dispatchEvent(new Event('onepage-load-images'));
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      const wanted = plan.filter((item) => item.screen === screen.id);
+      const pieces = [];
+      for (const item of wanted) {
+        const piece = document.getElementById(item.id);
+        const image = piece?.querySelector('img.art, img');
+        if (!piece || !image) { failures.push('foreground-load:' + item.id); continue; }
+        if (image.getAttribute('src') && !image.complete) await new Promise((resolve) => {
+          image.addEventListener('load', resolve, { once: true });
+          image.addEventListener('error', resolve, { once: true });
+        });
+        let decoded = image.complete && image.naturalWidth > 0;
+        if (decoded) { try { await image.decode(); } catch { decoded = false; } }
+        if (!decoded) failures.push('foreground-load:' + item.id);
+        else pieces.push(piece);
+      }
+      scan(screen, pieces);
+    }
+    return finish();
+  })();
+}
+
+function actionContract(action) {
+  if (!action || typeof action.type !== 'string') return null;
+  const key = action.key ?? action.target ?? (Array.isArray(action.targets) ? action.targets[0] : undefined) ?? action.value ?? null;
+  return { type: action.type, key: key == null ? null : String(key) };
+}
+
+export function menuPlan(meta, end, actions = {}) {
+  const nodes = meta?.nodes ?? [];
+  return nodes.filter((node) => node.end === end && node.role === 'dropmenu' && String(node.domId).startsWith('dropmenu-') && !String(node.domId).includes('-dropmenu-')).map((menu) => ({
+    id: menu.domId,
+    toggleId: menu.domId + '-toggle',
+    panelId: menu.domId + '-expanded',
+    screenId: nodes.find((node) => node.end === end && node.role === 'sec' && node.nodeId === menu.module)?.domId ?? '',
+    items: nodes.filter((node) => node.end === end && node.role === 'btn' && String(node.domId).includes(menu.domId) && node.domId !== menu.domId).map((node) => ({ id: node.domId, action: actionContract(actions[node.domId]) })),
+  })).map((menu) => ({ ...menu, expectedItems: menu.items.length }));
+}
+
+export function readMenuHits(plan) {
+  return (async () => {
+    const problems = [];
+    let checkedMenus = 0;
+    let checkedItems = 0;
+    let expectedItems = 0;
+    for (const menu of plan ?? []) {
+      expectedItems += Number(menu.expectedItems) || 0;
+      if (menu.screenId) {
+        const screen = document.getElementById(menu.screenId);
+        if (screen) {
+          window.dispatchEvent(new CustomEvent('onepage-show-screen', { detail: screen.id }));
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+        }
+      }
+      const toggle = document.getElementById(menu.toggleId);
+      if (!toggle || toggle.disabled || toggle.getClientRects().length === 0) {
+        problems.push('menu-missing:' + menu.id);
+        continue;
+      }
+      toggle.click();
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      const panel = document.getElementById(menu.panelId);
+      if (!panel || panel.hidden || panel.getClientRects().length === 0) {
+        problems.push('menu-closed:' + menu.id);
+        continue;
+      }
+      checkedMenus += 1;
+      for (const spec of menu.items ?? []) {
+        const control = document.getElementById(spec.id);
+        if (!control || !panel.contains(control) || !control.hasAttribute('data-action')) {
+          problems.push('menu-item:' + spec.id);
+          continue;
+        }
+        if (control.disabled || control.getAttribute('aria-disabled') === 'true') {
+          problems.push('menu-disabled:' + spec.id);
+          continue;
+        }
+        if (!control.getClientRects().length) {
+          problems.push('menu-hidden:' + spec.id);
+          continue;
+        }
+        const box = control.getBoundingClientRect();
+        const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+        if (hit !== control && !control.contains(hit)) { problems.push('menu-hit:' + spec.id); continue; }
+        const dispatchId = control.dataset.originalAction ?? control.id;
+        const raw = window.OnePageConfig?.actions?.[dispatchId];
+        const key = raw?.key ?? raw?.target ?? (Array.isArray(raw?.targets) ? raw.targets[0] : undefined) ?? raw?.value ?? null;
+        const actual = raw && typeof raw.type === 'string' ? { type: raw.type, key: key == null ? null : String(key) } : null;
+        if (!spec.action || !actual || spec.action.type !== actual.type || spec.action.key !== actual.key) {
+          problems.push('menu-action:' + spec.id + ':expected:' + (spec.action?.type ?? '') + ':' + (spec.action?.key ?? '') + ':actual:' + (actual?.type ?? '') + ':' + (actual?.key ?? ''));
+          continue;
+        }
+        checkedItems += 1;
+      }
+      const motions = typeof panel.getAnimations === 'function' ? panel.getAnimations() : [];
+      if (motions.length) await Promise.all(motions.map((motion) => motion.finished.catch(() => {})));
+      panel.scrollTop = 0;
+      const panelBox = panel.getBoundingClientRect();
+      const viewportBottom = (window.visualViewport?.offsetTop ?? 0) + (window.visualViewport?.height ?? innerHeight);
+      if (viewportBottom - panelBox.bottom > 1) {
+        if (panel.scrollHeight > panel.clientHeight + 1) problems.push('menu-clip:' + menu.id);
+        const fits = (rect) => rect.top >= panelBox.top - 0.5 && rect.bottom <= panelBox.bottom + 0.5;
+        for (const spec of menu.items ?? []) {
+          const control = document.getElementById(spec.id);
+          if (!control || !panel.contains(control)) continue;
+          const box = control.getBoundingClientRect();
+          const range = document.createRange();
+          let ink = null;
+          const walker = document.createTreeWalker(control, NodeFilter.SHOW_TEXT);
+          while (walker.nextNode()) {
+            if (!walker.currentNode.textContent.trim()) continue;
+            range.selectNodeContents(walker.currentNode);
+            const rect = range.getBoundingClientRect();
+            if (rect.width <= 0 && rect.height <= 0) continue;
+            ink = ink ? { top: Math.min(ink.top, rect.top), bottom: Math.max(ink.bottom, rect.bottom) } : { top: rect.top, bottom: rect.bottom };
+          }
+          if (!fits(box) || (ink && !fits(ink))) problems.push('menu-clip:' + spec.id);
+        }
+      }
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      if (document.activeElement !== toggle) problems.push('menu-focus:' + menu.id);
+    }
+    return { problems, expectedMenus: (plan ?? []).length, checkedMenus, expectedItems, checkedItems };
+  })();
+}
+
+export function readRailGroups(plan) {
+  return (async () => {
+    const problems = [];
+    const rootStyle = getComputedStyle(document.documentElement);
+    const rem = parseFloat(rootStyle.fontSize) || 16;
+    const probe = document.createElement('div');
+    probe.style.cssText = 'position:absolute;visibility:hidden;width:var(--fix-unit)';
+    document.body.append(probe);
+    const fix = probe.getBoundingClientRect().width || rem;
+    probe.remove();
+    for (const group of plan ?? []) {
+      if (group.missing) { problems.push('rail-missing:' + group.groupId); continue; }
+      const scale = (group.unit === 'fix' ? fix : rem) / 200;
+      const screen = group.screenDomId ? document.getElementById(group.screenDomId) : null;
+      if (screen) {
+        window.dispatchEvent(new CustomEvent('onepage-show-screen', { detail: screen.id }));
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      }
+      const rail = document.getElementById(group.railDomId);
+      const members = (group.members ?? []).map((item) => document.getElementById(item.domId));
+      if (!rail || members.some((node) => !node)) { problems.push('rail-missing:' + group.groupId); continue; }
+      const railBox = rail.getBoundingClientRect();
+      const boxes = members.map((node) => node.getBoundingClientRect());
+      for (let index = 1; index < boxes.length; index += 1) {
+        const gap = boxes[index].left - boxes[index - 1].right;
+        if (group.members[index].gap >= 0 && Math.abs(gap - group.members[index].gap * scale) > 2) problems.push('rail-gap:' + group.members[index].domId);
+      }
+      const left = Math.min(...boxes.map((box) => box.left)) - railBox.left;
+      const right = railBox.right - Math.max(...boxes.map((box) => box.right));
+      const bias = group.quadrant === 'center' ? (group.edge + group.span / 2 - group.railWidth / 2) * scale : 0;
+      const expected = group.quadrant === 'end' ? group.edgeRight * scale : group.quadrant === 'center' ? railBox.width / 2 - group.span * scale / 2 + bias : group.edge * scale;
+      if (Math.abs((group.quadrant === 'end' ? right : left) - expected) > 2) problems.push('rail-edge:' + group.groupId);
+      for (const node of members) {
+        const box = node.getBoundingClientRect();
+        const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+        if (hit !== node && !node.contains(hit)) problems.push('rail-hit:' + node.id);
+      }
+    }
+    return { problems };
+  })();
+}
+
+export function readPanelScalars(plan) {
+  return (async () => {
+    const problems = [];
+    for (const item of plan ?? []) {
+      const screen = item.screenId ? document.getElementById(item.screenId) : null;
+      if (screen) {
+        window.dispatchEvent(new CustomEvent('onepage-show-screen', { detail: screen.id }));
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      }
+      const tabs = item.label ? [...document.querySelectorAll('[data-tab-variant]')].filter((node) => node.dataset.tabVariant === item.label) : [];
+      const tab = tabs.find((node) => node.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) || node.getClientRects().length);
+      if (item.label && !tab) { problems.push('panel-tab:' + item.path); continue; }
+      tab?.click();
+      const matches = Object.entries(window.OnePageConfig?.bindings ?? {}).flatMap(([id, binding]) => {
+        const path = (binding.fields?.field?.path ?? []).filter((part) => typeof part === 'string').join('.');
+        return path === item.path ? [document.getElementById(id)] : [];
+      }).filter(Boolean);
+      const element = document.getElementById(item.domId) || matches.find((node) => node.closest('[data-device]') && !node.closest('[data-device]').hidden) || matches[0];
+      if (!element) { problems.push('panel-missing:' + item.path); continue; }
+      for (let attempt = 0; attempt < 12 && !element.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }); attempt += 1) {
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      }
+      if (!element.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true })) { problems.push('panel-hidden:' + item.path); continue; }
+      const text = element.innerText?.replace(/\s+/g, ' ').trim() ?? '';
+      if (text !== item.expected) problems.push('panel-value:' + item.path + ':' + text);
+    }
+    return { problems };
+  })();
+}
+
+function writeListRows(data, path, rows, keyName) {
+  const parts = path.split('.');
+  let cursor = data;
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index];
+    if (part.startsWith('slot:')) {
+      const key = part.slice(5);
+      if (!keyName || !Array.isArray(cursor)) return;
+      let slot = cursor.find((item) => item?.[keyName] === key);
+      if (!slot) { slot = { [keyName]: key }; cursor.push(slot); }
+      const leaf = parts[index + 1];
+      if (!leaf) return;
+      if (index + 1 === parts.length - 1) slot[leaf] = rows;
+      else { slot[leaf] ??= {}; cursor = slot[leaf]; }
+      index += 1;
+      continue;
+    }
+    if (index === parts.length - 1) { cursor[part] = rows; return; }
+    const next = parts[index + 1];
+    if (next?.startsWith('slot:')) cursor[part] = Array.isArray(cursor[part]) ? cursor[part] : [];
+    else cursor[part] ??= {};
+    cursor = cursor[part];
+  }
+}
+
+export function stateAuditRounds({ dataContract, hosts, manifest }) {
+  const fields = dataContract?.fields ?? [];
+  const rounds = [];
+  for (const end of [...new Set((hosts ?? []).map((host) => host.end))]) {
+    const payload = {};
+    const expected = [];
+    const plan = [];
+    for (const host of hosts.filter((item) => item.end === end)) {
+      const keys = Object.keys(host.mapping?.values ?? {});
+      if (!keys.length) continue;
+      const children = [];
+      for (const field of fields) {
+        if (!field.path?.startsWith(host.listPath + '.*.')) continue;
+        const leaf = field.path.split('.').at(-1);
+        if (!leaf || leaf === host.leafField || children.some((item) => item.leaf === leaf) || !['text', 'image', 'link'].includes(field.target)) continue;
+        children.push({ leaf, target: field.target, types: field.valueTypes ?? [] });
+      }
+      const rows = Array.from({ length: Math.max(keys.length, 2) }, (_, index) => {
+        const key = keys[index % keys.length];
+        const row = { [host.leafField]: key };
+        for (const child of children) row[child.leaf] = child.types.includes('number') && !child.types.includes('string') ? index + 1 : child.leaf + '-' + (index + 1);
+        return row;
+      });
+      const slotsPath = host.listPath.includes('.slot:') ? host.listPath.slice(0, host.listPath.indexOf('.slot:')) : '';
+      const slots = fields.find((field) => field.bindingKind === 'slots' && field.path === slotsPath);
+      writeListRows(payload, host.listPath, rows, slots?.mapping?.field ?? null);
+      plan.push({ hostId: end + ':' + host.hostRef.id, marker: host.hostRef.id, listId: host.listRef?.id, screen: host.screen, stateKey: host.leafField });
+      for (const row of rows) {
+        const key = row[host.leafField];
+        expected.push({
+          hostId: end + ':' + host.hostRef.id, stateKey: host.leafField, label: host.mapping.values[key],
+          fields: children.filter((child) => child.target === 'text' && (host.faces.find((face) => face.key === key)?.fields ?? []).includes(child.leaf)).map((child) => ({ key: child.leaf, value: String(row[child.leaf]) })),
+          assets: (host.faces.find((face) => face.key === key)?.assetNodeIds ?? []).map((id) => manifest?.assets?.find((asset) => asset.end === end && asset.nodeId === id)?.path).filter(Boolean),
+        });
+      }
+    }
+    rounds.push({ end, viewport: end === 'mobile' ? { width: 375, height: 812 } : { width: 1440, height: 900 }, payload, expected, plan });
+  }
+  return rounds;
+}
+
+export async function auditBrowser({ root, meta, config, manifest, samples, referenceCases, sourceRails, designDialogs, capture, sourceInventories = null, dataContract = null, obligations = null }) {
   const server = createSafeStaticServer(root);
+  const watchdog = setInterval(() => {}, 60000);
   const results = [];
   const screenshots = [];
   let browser;
@@ -285,6 +1595,7 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
   try {
     const origin = await server.listen();
     ({ browser } = await launchChromium(null, { headless: true }));
+    browser.on('disconnected', () => auditLog('BROWSER-DISCONNECTED'));
     const errors = [];
     const setup = async (viewport, options = {}, sample, probe) => {
       const context = await browser.newContext({ viewport, deviceScaleFactor: 1, serviceWorkers: 'block', ...options });
@@ -332,6 +1643,8 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         return route.continue();
       });
       const page = await context.newPage();
+      page.on('crash', () => auditLog('PAGE-CRASH'));
+      page.on('close', () => auditLog('page-close'));
       page.on('pageerror', (error) => errors.push({ kind: 'pageerror', message: error.message }));
       page.on('console', (message) => {
         if (message.type() === 'error' && !(sample && (message.location().url.startsWith(origin + '/__c3_sample__?')
@@ -342,21 +1655,150 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
       return { page, context, requests, failedImages, releaseResponse: responseGate.resolve };
     };
     for (const end of meta.ends) {
+      auditLog('end-start:' + end);
       for (const [width, height] of sizes[end]) {
+        auditLog('layout:' + end + ':' + width + 'x' + height);
         const { page, context } = await setup({ width, height }, { reducedMotion: 'reduce' });
         try {
           const tested = [];
           for (const screen of meta.nodes.filter((row) => row.end === end && row.role === 'sec')) {
+            auditLog('layout-screen:' + end + ':' + screen.domId);
             await showScreen(page, end, screen.domId);
+            auditLog('layout-shown:' + end + ':' + screen.domId);
             const fact = await page.evaluate(() => ({ width: innerWidth, height: innerHeight, documentWidth: document.documentElement.scrollWidth,
               ends: [...document.querySelectorAll('[data-device]')].filter((node) => node.checkVisibility()).map((node) => node.dataset.device) }));
+            const rails=(sourceRails??[]).filter(row=>row.end===end && row.screen===screen.domId);
+            for (const rail of rails) {
+              const target=page.locator(idSelector(rail.domId));
+              const box=await target.count()===1 ? await target.evaluate(railEdgeFact) : null;
+              add('D07',rail.domId+':rail:'+width+'x'+height,Boolean(box && box.edge===rail.edge
+                && Math.abs(box.left)<=1 && Math.abs(box.right-width)<=1 && box.controls.every(control=>control.hit)
+                && box.arts.every((art)=>art.covers)),box);
+            }
+            if (end==='mobile' && [[375,667],[320,568],[812,375],[375,812],[390,844]].some(([w,h])=>w===width && h===height)) {
+              for (const [id,action] of Object.entries(config.actions)) {
+                if (action.type!=='open-modal' || !meta.nodes.some(row=>row.end===end && row.module===screen.nodeId && row.domId===id)
+                  || !meta.nodes.some(row=>row.domId===action.targets[0] && row.navDialog)) continue;
+                const opener=page.locator(idSelector(id));
+                const modal=page.locator(idSelector(action.targets[0]));
+                const hit=await hitTarget(page,idSelector(id));
+                if (hit.ok) await page.mouse.click(hit.x,hit.y);
+                const layout=hit.ok && await modal.isVisible() ? await auditNavDialog(page,modal,height>=667) : null;
+                const scroll=layout && await auditOverlaySpace(modal,opener);
+                await page.keyboard.press('Escape');
+                const focus=await opener.evaluate(element=>document.activeElement===element);
+                add('D08',id+':nav-dialog:'+width+'x'+height,Boolean(layout?.ok && scroll?.ok && focus),{layout,scroll,focus});
+              }
+            }
+            if ([[390,844],[375,812],[375,667],[320,568],[812,375]].some(([w,h]) => w === width && h === height)) {
+              for (const group of screenDialogGroups(designDialogs, end, screen.nodeId)) {
+                const observed = [];
+                for (const target of group.targets) {
+                  const dialog = meta.nodes.find((row) => row.end === end && row.scope === target.scope && row.nodeId === target.targetNodeId);
+                  const fact = { end, scope: target.scope, targetNodeId: target.targetNodeId, domFullscreen: false, metaFullscreen: dialog?.fullscreen === true, scrim: false, alpha: 0, close: false, anchored: false, contentStayed: !target.needsScrim, openerFocus: {} };
+                  for (const openerRef of target.openers) {
+                    const openerId = openerRef?.id ?? openerRef;
+                    const openerNode = meta.nodes.find((row) => row.end === end && row.nodeId === openerId && (!openerRef?.scope || row.scope === openerRef.scope));
+                    const opener = openerNode ? page.locator(idSelector(openerNode.domId)) : null;
+                    const hit = openerNode ? await hitTarget(page, idSelector(openerNode.domId)) : { ok:false };
+                    if (hit.ok) await page.mouse.click(hit.x, hit.y);
+                    const measured = dialog && hit.ok ? await page.locator(idSelector(dialog.domId)).evaluate((node) => {
+                      const close = node.querySelector(':scope > [data-dialog-close]');
+                      const token = getComputedStyle(node).getPropertyValue('--dialog-close-right').trim();
+                      const probe = document.createElement('span');
+                      probe.style.cssText = 'position:absolute;visibility:hidden;width:' + (token || '0px');
+                      document.body.appendChild(probe);
+                      const expected = token ? probe.getBoundingClientRect().width : null;
+                      probe.remove();
+                      const box = close?.getBoundingClientRect();
+                      const color = getComputedStyle(node).backgroundColor;
+                      const parts = color.match(/rgba?\(([^)]+)\)/)?.[1].split(',').map((part) => part.trim()) ?? [];
+                      const alpha = parts.length >= 4 ? Number(parts[3]) : (color === 'transparent' ? 0 : 1);
+                      return { domFullscreen: node.classList.contains('overlay-fullscreen') && !node.hidden,
+                        close: Boolean(box?.width), gap: box ? innerWidth - box.right : null, expected,
+                        scrim: node.hasAttribute('data-overlay-scrim'), alpha };
+                    }) : null;
+                    if (measured) {
+                      fact.domFullscreen = measured.domFullscreen;
+                      fact.scrim = measured.scrim;
+                      fact.alpha = measured.alpha;
+                      fact.close = measured.close;
+                      fact.anchored = !target.needsClose || (measured.close && measured.expected != null && Math.abs((measured.gap ?? 99) - measured.expected) <= 1);
+                    }
+                    if (hit.ok && target.needsScrim && dialog) {
+                      const point = await page.locator(idSelector(dialog.domId)).evaluate((node) => {
+                        const child = node.querySelector('.overlay-layout > .module:not(.overlay-backdrop):not([data-dialog-close])');
+                        const box = child?.getBoundingClientRect();
+                        return box?.width ? { x: box.left + Math.min(16, box.width / 2), y: box.top + Math.min(16, box.height / 2) } : null;
+                      });
+                      if (point) {
+                        await page.mouse.click(point.x, point.y);
+                        fact.contentStayed = await page.locator(idSelector(dialog.domId)).evaluate((node) => !node.hidden);
+                      }
+                    }
+                    if (hit.ok) await page.keyboard.press('Escape');
+                    fact.openerFocus[openerId] = Boolean(hit.ok && opener && await opener.evaluate((element) => document.activeElement === element));
+                  }
+                  observed.push(fact);
+                }
+                const verdict = judgeFullscreenDialogs([group], observed);
+                for (const target of group.targets) {
+                  const reasons = verdict.failures.filter((item) => item.startsWith(target.targetNodeId) || target.openers.some((openerRef) => item.startsWith((openerRef?.id ?? openerRef) + ':')));
+                  add('D08', group.screenId + ':' + target.targetNodeId + ':fullscreen:' + width + 'x' + height, reasons.length === 0, { reasons });
+                }
+              }
+            }
+            for (const row of meta.nodes.filter((item) => item.end === end && item.part === 'foreground' && item.module === screen.nodeId)) {
+              const present = await page.locator(idSelector(row.domId)).count();
+              add('D08', row.domId + ':foreground:' + width + 'x' + height, present === 1, { present });
+            }
             tested.push({ screen: screen.domId, fact, ok: fact.width === width && fact.height === height && fact.documentWidth <= width
               && fact.ends.length === 1 && fact.ends[0] === end });
           }
           add('D07', end + ':' + width + 'x' + height, tested.length > 0 && tested.every((row) => row.ok), tested);
         } finally { await context.close(); }
       }
+      const adaptive = end === 'pc'
+        ? [[1920, 1080], [2560, 1080], [2560, 961], [2560, 960], [2560, 720], [2560, 400]]
+        : [[375, 812], [360, 740], [375, 667], [320, 568], [768, 1024], [812, 375]];
+      if (sourceInventories) for (const [width, height] of adaptive) {
+        auditLog('adaptive:' + end + ':' + width + 'x' + height);
+        const { page, context } = await setup({ width, height });
+        try {
+          const inventory = sourceInventories?.[end];
+          const expected = inventory ? adaptiveExpected({
+            nodes: allNodesOf(inventory),
+            ids: meta.nodes.filter((node) => node.end === end).map((node) => ({ nodeId: node.nodeId, domId: node.domId, scope: node.scope })),
+            assets: (manifest?.assets ?? []).filter((item) => !item.end || item.end === end),
+            assetsRoot: root,
+          }, end, { width, height }) : { missingSource: true };
+          await page.evaluate(async () => {
+            const images = [...document.querySelectorAll('[data-foreground-piece] > img')];
+            await Promise.all(images.map((image) => {
+              if (!image.getAttribute('src') && image.dataset.src) image.src = image.dataset.src;
+              if (image.complete && image.naturalWidth > 0) return null;
+              return new Promise((resolve) => {
+                image.addEventListener('load', resolve, { once: true });
+                image.addEventListener('error', resolve, { once: true });
+              });
+            }));
+          });
+          const fact = await page.evaluate(readAdaptiveInPage, end);
+          if (expected.actions?.length) fact.flips = await page.evaluate(readFlips, expected.actions);
+          const foreground = expected.foreground ?? [];
+          const ownerId = foreground.find((item) => item.anchor)?.id?.split('--p')[0] ?? foreground[0]?.id ?? 'none';
+          foregroundPieceBoxes({ querySelector(selector) {
+            const id = String(selector).startsWith('#') ? selector.slice(1) : '';
+            const node = (fact.foreground ?? []).find((row) => row.id === id);
+            if (!node) return null;
+            return { hasAttribute: (name) => name === 'data-foreground-group' && !node.anchor, querySelectorAll: () => (fact.foreground ?? []).filter((row) => row.owner === id) };
+          } }, ownerId);
+          const failures = judgeAdaptiveViewport(expected, fact);
+          add('D08', end + ':adaptive:' + width + 'x' + height, failures.length === 0, { failures });
+        } finally { await context.close(); }
+      }
       const [width, height] = sizes[end][0];
+      auditLog('static-nojs:' + end);
       const { page: staticPage, context: staticContext } = await setup({ width, height }, { javaScriptEnabled: false });
       try {
         const fact = await staticPage.locator(screenSelector(end)).evaluateAll((nodes) => nodes.map((node) => ({ id: node.id,
@@ -364,8 +1806,9 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
             visible: image.checkVisibility({ visibilityProperty: true }), loaded: image.complete && image.naturalWidth > 0 })) })));
         add('D01', end + ':no-js', fact.length > 0 && fact.every((screen) => screen.screenVisible
           && screen.images.every((image) => image.source ? image.loaded : !image.visible)), fact);
-        const checks = await contentChecks(staticPage, meta, end);
-        for (const row of checks) add('D02', row.id, row.matches === 1 && row.text && row.location && row.image && row.device, row);
+        const checks = await contentChecks(staticPage, meta, end, config.bindings);
+        for (const row of checks) add('D02', row.id, row.matches === 1 && row.text && row.location && row.image && row.device
+          && row.blueprintScopes.every(({ valid }) => valid), row);
         const ids = await staticPage.locator('[id]').evaluateAll((nodes) => nodes.map((node) => node.id));
         add('D03', end + ':unique-ids', new Set(ids).size === ids.length, { total: ids.length, unique: new Set(ids).size });
         const css = await staticPage.evaluate((end) => {
@@ -391,6 +1834,21 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
           && JSON.stringify(css.paths) === JSON.stringify(['/css/styles.css','/css/mobile.css','/css/locales.css']), css);
       } finally { await staticContext.close(); }
 
+      const tabScreens = meta.nodes.filter((screen) => screen.end === end && screen.role === 'sec'
+        && meta.tabBindings.some((row) => row.end === end && meta.nodes.some((node) =>
+          node.end === end && node.nodeId === row.tab.id && node.scope === row.tab.scope && node.module === screen.nodeId)));
+      if (tabScreens.length) {
+        for (const reduced of [false,true]) {
+          const { page: motionPage, context: motionContext } = await setup({width,height},{reducedMotion:reduced ? 'reduce' : 'no-preference'});
+          try {
+            for (const screen of tabScreens) {
+              const observations = await auditTabMotion(motionPage,screen,end,reduced);
+              for (const observation of observations) add('D08',observation.id+':tab-motion:'+reduced,observation.ok,observation);
+            }
+          } finally { await motionContext.close(); }
+        }
+      }
+      auditLog('reduced-assets:' + end);
       const initialRequests = server.requestedPaths().length;
       const { page, context } = await setup({ width, height }, { reducedMotion: 'reduce' }, undefined, true);
       try {
@@ -399,6 +1857,7 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         await session.send('DOM.enable');
         await session.send('CSS.enable');
         for (const screen of screens) {
+          auditLog('screen:' + end + ':' + screen.domId);
           await showScreen(page, end, screen.domId);
           const selector = idSelector(screen.domId);
           const state = await readyForCapture(page, selector);
@@ -423,7 +1882,21 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
           const text = await page.locator(selector + ' .copy').evaluateAll((nodes) => nodes.filter((node) => node.checkVisibility()).map((node) => {
             const style = getComputedStyle(node);
             const font = style.fontFamily.split(',')[0].replace(/["']/g, '').trim();
-            return { id: node.id, width: node.clientWidth, scroll: node.scrollWidth, weight: style.fontWeight, font,
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            const ink = [...range.getClientRects()];
+            const ownControl = node.closest('button,a,[role=button],[role=tab]');
+            const screen = node.closest('[data-screen]');
+            const neighbours = [...(screen?.querySelectorAll('button,a,[role=button],[role=tab]') ?? [])].filter((control) =>
+              control !== ownControl && !control.contains(node) && !node.contains(control)
+              && control.checkVisibility() && !control.closest('[hidden],[inert]'));
+            const overlaps = neighbours.flatMap((control) => {
+              const bounds = control.getBoundingClientRect();
+              const overlap = ink.some((rect) => Math.min(rect.right,bounds.right)-Math.max(rect.left,bounds.left)>1
+                && Math.min(rect.bottom,bounds.bottom)-Math.max(rect.top,bounds.top)>1);
+              return overlap ? [control.id] : [];
+            });
+            return { id: node.id, width: node.clientWidth, scroll: node.scrollWidth, weight: style.fontWeight, font, overlaps,
               loaded: [...document.fonts].some((face) => {
                 const [lower, upper = lower] = face.weight.split(' ').map(Number);
                 return face.family === font && face.status === 'loaded' && Number(style.fontWeight) >= lower && Number(style.fontWeight) <= upper;
@@ -433,7 +1906,17 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
           for (const row of text) {
             const query = await session.send('DOM.querySelector', { nodeId: dom.root.nodeId, selector: idSelector(row.id) });
             const { fonts } = await session.send('CSS.getPlatformFontsForNode', { nodeId: query.nodeId });
-            add('D05', row.id, row.loaded && row.scroll <= row.width + 1 && fonts.length > 0 && fonts.every((font) => font.isCustomFont), { ...row, fonts });
+            const trace = meta.nodes.find((node) => node.domId === row.id);
+            const box = trace?.pageDesignBox ?? trace?.designBox;
+            const unexpected = row.overlaps.filter((id) => {
+              const candidate = meta.nodes.find((node) => node.domId === id);
+              const other = candidate?.pageDesignBox ?? candidate?.designBox;
+              return !box || !other || !(box.x < other.x+other.w && box.x+box.w > other.x
+                && box.y < other.y+other.h && box.y+box.h > other.y);
+            });
+            add('D05', row.id, row.loaded && row.scroll <= row.width + 1 && fonts.length > 0
+              && fonts.every((font) => font.isCustomFont) && !unexpected.length, { ...row,fonts,unexpected });
+
           }
           if (text.length) {
             const neutral = await page.locator(selector).evaluate((screen) => {
@@ -462,9 +1945,35 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
             results.push(neutral.compared ? observed('D05', screen.domId + ':text-geometry', neutral.unchanged, neutral)
               : finding('D05', screen.domId + ':text-geometry', 'n_a', '本屏未声明底图或盖层，不适用文字推动它们的检查'));
           }
+          auditLog('interactions:' + end + ':' + screen.domId);
           await interactionChecks(page, meta, end, screen, config, add);
+          if (meta.obligations && await page.evaluate(()=>matchMedia('(hover: hover)').matches)) {
+            const candidates=await page.locator(selector+' button:is([data-action],[data-tab-group],[data-dynamic-link]):visible:not([inert] *)')
+              .evaluateAll(nodes=>nodes.filter(node=>node.id).flatMap(node=>{
+                if (node.matches('[data-tab-group],[role=tab]')) return [{id:node.id,kind:'tab',selected:node.getAttribute('aria-selected')==='true'}];
+                return node.querySelector('svg,img') ? [{id:node.id,kind:node.disabled?'disabled':'action'}] : [];
+              }).sort((a,b)=>Number(Boolean(b.selected))-Number(Boolean(a.selected))));
+            if (candidates.length) await readyForCapture(page,selector);
+            for (const [kind,controls] of Map.groupBy(candidates,row=>row.kind)) {
+              let candidate;
+              for (const row of controls) {
+                if (!(await hitTarget(page,idSelector(row.id))).ok) continue;
+                candidate=row;
+                break;
+              }
+              if (!candidate) {
+                add('D08',screen.domId+':'+kind+':hover',false,{kind,candidates:controls.map(row=>row.id)});
+                continue;
+              }
+              const fact=await auditHover(page,idSelector(candidate.id));
+              add('D08',candidate.id+':hover',fact.ok,{...fact,kind,screen:screen.domId,selected:candidate.selected??null});
+            }
+          }
+          auditLog('interactions-done:' + end + ':' + screen.domId);
         }
+        auditLog('paging-enter:' + end);
         await auditPaging(page, { meta, config, end, enter: (state) => enterPagingState(page,state), hitTarget, add });
+        auditLog('paging-done:' + end);
         const protectedEvents = await page.evaluate(() => {
           const content = document.querySelector('.is-current');
           const targets = [content, ...document.querySelectorAll('input,textarea,[contenteditable],[data-copy]')];
@@ -501,6 +2010,7 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
           const pasted = await field.evaluate((node) => node.value ?? node.textContent);
           add('D12', end + ':editable:' + index, copied === 'c3-edit' && empty && pasted === 'c3-edit', { copied: copied === 'c3-edit', empty, pasted: pasted === 'c3-edit' });
         }
+        auditLog('asset-decode-enter:' + end);
         const assetEntries = manifest.assets.filter((row) => row.end === end);
         const decodes = await page.evaluate(async (entries) => Promise.all(entries.map(async ({ path, format, width, height, original, hasAlpha, lossless }) => {
           try {
@@ -518,13 +2028,21 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
                 const response = await fetch(original.path);
                 const source = await response.blob();
                 const before = await createImageBitmap(source);
-                const canvas = new OffscreenCanvas(before.width, before.height);
-                const context = canvas.getContext('2d');
-                context.drawImage(before, 0, 0);
-                const input = context.getImageData(0, 0, before.width, before.height).data;
-                context.clearRect(0, 0, before.width, before.height);
-                context.drawImage(image, 0, 0);
-                const output = context.getImageData(0, 0, before.width, before.height).data;
+                if (typeof ImageDecoder !== 'function') throw new Error('ImageDecoder 不可用，无法核对透明通道原始字节');
+                const decodeRaw = async (blob, type) => {
+                  const decoder = new ImageDecoder({ data: await blob.arrayBuffer(), type, premultiplyAlpha:'none', colorSpaceConversion:'none' });
+                  try {
+                    const { image:frame } = await decoder.decode();
+                    try {
+                      const bytes = new Uint8Array(frame.allocationSize({ format:'RGBA' }));
+                      await frame.copyTo(bytes,{ format:'RGBA' });
+                      return bytes;
+                    } finally { frame.close(); }
+                  } finally { decoder.close(); }
+                };
+                const input = await decodeRaw(source,'image/png');
+                const output = await decodeRaw(asset,asset.type.split(';')[0] || 'image/webp');
+                if (input.length !== output.length) throw new Error('ImageDecoder RGBA 字节数不同');
                 let alpha = false;
                 let alphaChanged = false;
                 let differing = 0;
@@ -537,18 +2055,20 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
                 }
                 originalOk = response.ok && source.type === 'image/png' && before.width === image.naturalWidth
                   && before.height === image.naturalHeight && alpha === hasAlpha && !alphaChanged && (!lossless || differing === 0);
-                pixels = { alpha, alphaChanged, differing };
+                pixels = { engine:'ImageDecoder',format:'RGBA',alpha,alphaChanged,differing };
                 before.close();
               }
               return { path, ok: response.ok && correctFormat && (width === undefined || width === image.naturalWidth)
                 && (height === undefined || height === image.naturalHeight) && originalOk, width: image.naturalWidth, height: image.naturalHeight, pixels };
             } finally { URL.revokeObjectURL(url); }
-          } catch { return { path, ok: false }; }
+          } catch (error) { return { path,ok:false,engine:original ? 'ImageDecoder' : 'HTMLImageElement',error:String(error) }; }
         })), assetEntries);
         for (const row of decodes) add('D06', end + ':' + row.path, row.ok, row);
+        auditLog('asset-decode-done:' + end);
       } finally { await context.close(); }
       const linkActions = Object.entries(config?.actions ?? {}).filter(([id, action]) => action.type === 'open-link'
         && meta.nodes.some((row) => row.end === end && row.domId === id));
+      auditLog('link-actions:' + end);
       if (linkActions.length) {
         for (const link of [origin + '/__c3_external__', 'mailto:c3@example.invalid']) {
           const { page: linkPage, context: linkContext } = await setup({ width, height }, { reducedMotion: 'reduce' }, undefined, { link });
@@ -575,21 +2095,36 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
           } finally { await linkContext.close(); }
         }
       }
+      auditLog('data-samples:' + end);
       if (usesData(config) && samples?.length) {
         const baseline = new Map();
         const donor = samples.find((row) => row.id === 'success-full');
-        const imageCases = donor ? meta.nodes.filter((row) => row.end === end).flatMap((row) => {
-          const field = config.bindings[row.domId]?.fields?.field;
-          if (field?.target !== 'image' || typeof dataValue(donor.data, field.path) !== 'string' || !field.path.length) return [];
+        const bindings = meta.nodes.filter((row) => row.end === end && config.bindings[row.domId]?.fields?.field?.target === 'image');
+        const imageGroups = new Map();
+        for (const node of bindings) {
+          const path = config.bindings[node.domId].fields.field.path;
+          const fieldKey = JSON.stringify(path);
+          if (!imageGroups.has(fieldKey)) imageGroups.set(fieldKey,{ path,nodes:[] });
+          imageGroups.get(fieldKey).nodes.push(node);
+        }
+        const imageCases = donor ? [...imageGroups.values()].flatMap(({path,nodes}) => {
           const data = structuredClone(donor.data);
-          const parent = dataValue(data, field.path.slice(0, -1));
-          const key = field.path.at(-1);
-          if (!parent || !Object.hasOwn(parent, key)) return [];
-          parent[key] = 'https://onepage-c3.invalid/' + row.domId + '.webp';
-          return [{ ...donor, id: 'offline-' + row.domId, data }];
+          const owner = path.find((token) => token?.itemOf)?.itemOf;
+          const parent = dataValue(data,path.slice(0,-1),0,owner);
+          const key = path.at(-1);
+          if (!parent || typeof key !== 'string' || !Object.hasOwn(parent,key)) return [];
+          const address = 'https://onepage-c3.invalid/' + nodes[0].domId + '.webp';
+          if (typeof parent[key] === 'string') parent[key] = address;
+          else if (parent[key] && typeof parent[key] === 'object') {
+            const language = ({ cn:'zh_CN',tw:'zh_TW',en:'en_US',jp:'ja_JP',kr:'ko_KR' })[meta.baseLanguage];
+            if (!Object.hasOwn(parent[key],language)) return [];
+            parent[key][language] = address;
+          } else return [];
+          return [{ ...donor,id:'offline-' + nodes[0].domId,data,imageProbe:{nodes,owner,address} }];
         }) : [];
         for (const sample of [...samples].sort((left, right) => Number(right.state === 'missing') - Number(left.state === 'missing'))
           .concat({ id: 'request-404', state: '404', data: {}, testData: true }, imageCases)) {
+          auditLog('sample:' + end + ':' + sample.id);
           if (sample.testData !== true || (sample.coverage?.ends && !(end in sample.coverage.ends))) continue;
           const { page: dataPage, context: dataContext, requests, failedImages, releaseResponse } = await setup({ width, height }, { hasTouch: true }, sample);
           try {
@@ -610,7 +2145,7 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
             const lists = fact.lists.filter(({ id }) => meta.nodes.some((node) => node.end === end && node.domId === id));
             const valueAt = (path) => Array.isArray(path) && path.every((key) => typeof key === 'string' || typeof key === 'number')
               ? path.reduce((value, key) => value != null && Object.hasOwn(value, key) ? value[key] : undefined, sample.data) : undefined;
-            const expectedListCount = (path) => valueAt(path)?.length;
+            const expectedListCount = (path) => dataValue(sample.data,path)?.length;
             const configured = fact.fields.every((actual) => {
               const row = config.bindings[actual.id];
               const text = row.fields?.field;
@@ -636,28 +2171,41 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
             await auditPaging(dataPage, { meta, config, end, sampleId: sample.id, enter: (state) => enterPagingState(dataPage,state), hitTarget, add });
             await showScreen(dataPage, end, meta.nodes.find((row) => row.end === end && row.role === 'sec').domId);
             if (expected === 'ready' && fact.state === 'ready') {
-              await auditDataPresentation({ page: dataPage, context: dataContext, end, config, sample, add });
-              for (const target of meta.nodes.filter((row) => row.end === end && config.bindings[row.domId]?.fields?.field?.target === 'image')) {
-                const value = dataValue(sample.data, config.bindings[target.domId].fields.field.path);
-                const language = ({ cn:'zh_CN', tw:'zh_TW', en:'en_US', jp:'ja_JP', kr:'ko_KR' })[meta.baseLanguage];
-                const address = typeof value === 'string' ? value : value?.[language];
-                let url;
-                try { url = new URL(address); } catch { continue; }
-                if (!['http:', 'https:'].includes(url.protocol) || url.origin === origin) continue;
-                const screen = meta.nodes.find((row) => row.end === end && row.role === 'sec' && row.nodeId === target.module);
-                if (screen) await showScreen(dataPage, end, screen.domId);
-                const image = dataPage.locator(idSelector(target.domId) + ' > img').first();
-                if (!await image.count()) continue;
-                const fallback = await dataPage.waitForFunction(({ id, asset, expectedOrigin }) => {
-                  const image = document.getElementById(id)?.querySelector('img');
-                  if (!image) return false;
-                  return asset ? image.complete && image.naturalWidth > 0 && image.src === new URL(asset, expectedOrigin).href
-                    : !image.hasAttribute('src') && !image.hasAttribute('data-remote-src');
-                }, { id: target.domId, asset: target.asset, expectedOrigin: origin }, { timeout: 1500 }).then(() => true, () => false);
-                const attempts = failedImages.get(url.href) ?? 0;
-                add('D11', target.domId + ':fallback:' + sample.id, fallback && attempts === 1,
-                  { fallback, attempts, expectedFallback: Boolean(target.asset) });
+              await auditDataPresentation({ page: dataPage, context: dataContext, end, config, sample, meta, add,
+                enter: async (owner) => {
+                  const trace = meta.nodes.find((node) => node.domId === owner && node.end === end);
+                  const screen = meta.nodes.find((node) => node.nodeId === trace?.module && node.role === 'sec' && node.end === end);
+                  if (!screen) throw new Error('分页宿主缺本端屏：' + owner);
+                  const state = pixelScope(meta).find((row) => row.screen.domId === screen.domId
+                    && !row.hiddenPanels.some((id) => trace.ancestors?.includes(id)));
+                  if (!state) throw new Error('分页宿主缺可进入状态：' + owner);
+                  await enterPagingState(dataPage,state);
+                } });
+              if (sample.imageProbe) {
+                const { nodes, owner, address } = sample.imageProbe;
+                const screen = meta.nodes.find((row) => row.end === end && row.role === 'sec' && row.nodeId === nodes[0].module);
+                if (screen) await showScreen(dataPage,end,screen.domId);
+                const rendered = [];
+                for (const target of nodes) {
+                  const id = owner ? target.domId + '-0' : target.domId;
+                  const image = dataPage.locator(idSelector(id) + ' > img').first();
+                  if (!await image.count()) continue;
+                  if (await image.isVisible()) await image.evaluate((node) => {node.loading='eager';});
+                  const fallback = await dataPage.waitForFunction(({id,asset,expectedOrigin}) => {
+                    const image=document.getElementById(id)?.querySelector('img');
+                    if (!image) return false;
+                    return asset ? image.complete && image.naturalWidth > 0 && image.src === new URL(asset,expectedOrigin).href
+                      : !image.hasAttribute('src') && !image.hasAttribute('data-remote-src');
+                  },{id,asset:target.asset,expectedOrigin:origin},{timeout:3000}).then(() => true,() => false);
+                  rendered.push({ id,fallback,asset:target.asset });
+                }
+                const attempts = failedImages.get(address) ?? 0;
+                for (const target of nodes) {
+                  add('D11',target.domId + ':fallback:' + sample.id,rendered.length > 0 && rendered.every((row) => row.fallback) && attempts === 1,
+                    { attempts,rendered,owner,rowIndex:0 });
+                }
               }
+
             }
           } finally { releaseResponse(); await dataContext.close(); }
         }
@@ -689,19 +2237,27 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         const pairedTabs = await page.locator('[data-device="mobile"] [role=tab]').evaluateAll((nodes) => nodes.flatMap((tab) => {
           const peer = [...document.querySelectorAll('[data-device="pc"] [role=tab]')].find((candidate) =>
             candidate.dataset.tabGroup === tab.dataset.tabGroup && candidate.dataset.contentKey === tab.dataset.contentKey);
-          return peer && tab.closest('[data-screen]') ? [{ tab: tab.id, peer: peer.id, screen: tab.closest('[data-screen]').id }] : [];
+          return peer && tab.closest('[data-screen]') ? [{ tab: tab.id, peer: peer.id, screen: tab.closest('[data-screen]').id, key:tab.dataset.contentKey }] : [];
         }));
         for (const row of pairedTabs) {
           await showScreen(page, 'mobile', row.screen);
           const hit = await hitTarget(page, idSelector(row.tab));
           if (hit.ok) await page.mouse.click(hit.x, hit.y);
-          const selectedMobile = () => page.locator(idSelector(row.tab)).getAttribute('aria-selected');
-          const initial = await selectedMobile();
+          const tabFacts = (id) => page.locator(idSelector(id)).evaluate((node) => ({
+            selected:node.getAttribute('aria-selected') === 'true',
+            highlighted:node.classList.contains('is-selected'),
+            key:node.dataset.contentKey,
+            focused:document.activeElement === node,
+            overlay:Boolean(node.closest('[data-device]').querySelector('[data-overlay]:not([hidden])')),
+          }));
+          if (hit.ok) await page.locator(idSelector(row.tab)).focus();
+          const initial = await tabFacts(row.tab);
           await pairedSwitch('pc');
-          const peer = await page.locator(idSelector(row.peer)).getAttribute('aria-selected');
+          const peer = await tabFacts(row.peer);
           await pairedSwitch('mobile');
-          const restored = await selectedMobile();
-          add('D07', row.tab + ':tab-roundtrip', hit.ok && [initial, peer, restored].every((value) => value === 'true'), { hit, initial, peer, restored });
+          const restored = await tabFacts(row.tab);
+          add('D07', row.tab + ':tab-roundtrip', hit.ok && [initial,peer,restored].every((fact) =>
+            fact.selected && fact.highlighted && fact.key === row.key && fact.focused && !fact.overlay),{ hit,initial,peer,restored });
         }
         for (const [id, action] of Object.entries(config?.actions ?? {})) {
           if (!['open-modal','open-menu','toggle-menu'].includes(action.type)) continue;
@@ -722,6 +2278,7 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         }
       } finally { await context.close(); }
     }
+    auditLog('video-phase');
     const desktopScreens = meta.nodes.filter((row) => row.end === 'pc' && row.role === 'sec');
     if (desktopScreens.length > 1) {
       const { page, context } = await setup({ width: 1280, height: 720 }, {}, undefined, { video: true });
@@ -749,10 +2306,24 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         results.push(finding('D11', 'video-stub-lifecycle', 'not_run', error.message));
       } finally { await context.close(); }
     }
+    auditLog('reference-cases:' + referenceCases.length);
     for (const reference of referenceCases) {
       const { page, context } = await setup(reference.viewport);
       try {
-        const ready = await enterScreenState(page, reference);
+        auditLog('ref-enter:' + reference.domId + ':' + reference.caseId);
+        const ready = reference.evidenceType ? (await showScreen(page,reference.end,reference.domId), await readyForCapture(page,idSelector(reference.domId)))
+          : await enterScreenState(page, reference);
+        const { overlayProof, panelProof, touchProof } = reference.evidenceType
+          ? await prepareInstanceCapture(page, reference) : { overlayProof:[], panelProof:null };
+        for (const proof of overlayProof) add('D04',reference.domId + ':' + reference.caseId + ':' + proof.control + ':hidden-overlay',true,proof);
+        if (panelProof) add('D04',reference.domId + ':' + reference.caseId + ':in-page',true,panelProof);
+        if (touchProof) add('D08',touchProof.owner + ':touch:variant:' + reference.caseId,true,touchProof);
+        // Clear hover and let its transition finish before changing capture media.
+        await page.mouse.move(-1,-1);
+        await waitForHoverFilter(page);
+        await page.emulateMedia({reducedMotion:'reduce'});
+        await readyForCapture(page,idSelector(reference.domId));
+        auditLog('ref-entered:' + reference.domId + ':' + reference.caseId);
         for (const domId of reference.requiredLocal) {
           if (reference.local.some((item) => item.domId === domId)) continue;
           const control = page.locator(idSelector(domId));
@@ -762,11 +2333,28 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
             results.push(finding('D04', domId + ':' + reference.caseId + ':local', 'not_run', '缺当前可见关键模块的完整局部参考框'));
           }
         }
+        for (const domId of reference.skippedLocal ?? []) {
+          results.push(finding('D04', domId + ':' + reference.caseId + ':offscreen', 'n_a',
+            '关键模块的设计框完全处于屏视口外，整屏参考图不包含该节点，像素复比对交互默认态不适用，由 D07/D08 动作实测覆盖'));
+        }
         const liveText = await liveTextProof(page, context, reference, meta);
         for (const target of reference.local) {
           const bounds = await page.locator(idSelector(target.domId)).boundingBox();
-          if (!bounds || [bounds.x, bounds.y, bounds.x + bounds.width, bounds.y + bounds.height].some((value, index) =>
-            Math.abs(value - target.edges[index]) > 0.1)) throw new Error('实景局部目标与权威设计框不符：' + target.domId);
+          if (!bounds) {
+            add('D04',reference.domId + ':' + reference.caseId + ':' + target.domId + ':geometry',false,{ expected:target.edges, actual:null });
+            continue;
+          }
+          const liveEdges = target.clipped
+            ? [
+              Math.max(0, Math.min(reference.viewport.width, bounds.x)),
+              Math.max(0, Math.min(reference.viewport.height, bounds.y)),
+              Math.max(0, Math.min(reference.viewport.width, bounds.x + bounds.width)),
+              Math.max(0, Math.min(reference.viewport.height, bounds.y + bounds.height)),
+            ]
+            : [bounds.x, bounds.y, bounds.x + bounds.width, bounds.y + bounds.height];
+          if (liveEdges.some((value, index) => Math.abs(value - target.edges[index]) > 0.1)) {
+            add('D04',reference.domId + ':' + reference.caseId + ':' + target.domId + ':geometry',false,{ expected:target.edges,actual:liveEdges });
+          }
         }
         for (const approval of reference.approved ?? []) {
           const art = page.locator(idSelector(approval.domId) + ' > .art');
@@ -778,17 +2366,165 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
           }
           add('D04', reference.domId + ':' + reference.caseId + ':' + approval.domId + ':designer-confirmed', true, approval);
         }
-        const png = await page.screenshot({ animations: 'allow', scale: 'css' });
-        screenshots.push(...await capture(reference, png, { ...ready, chromium: browser.version(), liveText }));
+        auditLog('ref-shoot:' + reference.domId + ':' + reference.caseId);
+        const png = panelProof ? await captureInstancePanel(page, reference, panelProof) : await page.screenshot({ animations: 'allow', scale: 'css' });
+        for (const { container } of reference.capturePreconditions ?? []) {
+          await page.keyboard.press('Escape');
+          await page.locator(idSelector(container)).waitFor({ state:'hidden' });
+        }
+        auditLog('ref-shot:' + reference.domId + ':' + reference.caseId);
+        screenshots.push(...await capture(reference, png, { ...ready, chromium: browser.version(), liveText, ...(panelProof ? { panelProof } : {}),
+          ...(reference.disabledArrows ? { disabledArrows:reference.disabledArrows } : {}) }, results));
+        if (meta.obligations) {
+          const state = reference.panelDomId ?? reference.domId;
+          if (reference.activator?.kind === 'pagination' || reference.evidenceType === 'full-screen') {
+            const expected=meta.nodes.filter(row=>row.end===reference.end && row.module===reference.nodeId
+              && row.indicator?.segment && row.indicator.mode==='interactive'
+              && (!reference.panelDomId || row.ancestors.includes(reference.variantNodeId)));
+            for (const [owner,segments] of Map.groupBy(expected,row=>row.indicator.owner)) {
+              const pages=config.bindings[owner]?.pagination?.panels?.length;
+              const fact=await observeIndicatorCount(page,owner,segments.map(row=>({domId:row.domId,ind:'segment'})),pages);
+              add('D08',owner+':indicator-count:'+reference.caseId,fact.ok,fact);
+            }
+            const owners = await page.locator(idSelector(state) + ' [data-ind-for]:visible:not([inert] *)')
+              .evaluateAll(nodes => [...new Set(nodes.filter(node => node.hasAttribute('data-carousel-segment'))
+                .map(node => node.dataset.indFor))]);
+            if (owners.length && touchProof) await page.waitForTimeout(350);
+            for (const owner of owners) for (const fact of await auditIndicators(page,owner)) {
+              add('D08',fact.id+':indicator:'+reference.caseId,fact.ok,fact);
+            }
+          }
+          const host = reference.panelDomId ?? reference.domId;
+          const selected = await page.locator(idSelector(host) + ' [role=tab]:visible').evaluateAll(nodes =>
+            nodes.map(node => node.id));
+          const controls = meta.nodes.filter(node => node.end === reference.end
+            && node.variantTabTarget && selected.includes(node.domId));
+          for (const [index,node] of controls.entries()) {
+            const control = page.locator(idSelector(node.domId));
+            if (index && await control.evaluate(element => Boolean(element.closest('[inert],[hidden]')))) {
+              const parentPanel = await control.evaluate(element => element.closest('[role=tabpanel]')?.id);
+              const restore = page.locator('[role=tab][data-tab-target="'+parentPanel+'"]:visible:not([inert] *)').first();
+              if (await restore.count()) await restore.click();
+            }
+            const hit = await hitTarget(page,idSelector(node.domId));
+            if (hit.ok) await page.mouse.click(hit.x,hit.y);
+            const fact = await control.evaluate((tab,targetId) => {
+              const visible = (node) => node?.checkVisibility() && !node.closest('[hidden],[inert]');
+              const target = document.getElementById(targetId);
+              const group = tab.dataset.tabGroup;
+              const live = [...document.querySelectorAll('[data-tab-group]')].filter(node => node.dataset.tabGroup === group && visible(node));
+              const current = live.filter(node => node.getAttribute('aria-selected') === 'true');
+              return {target:tab.dataset.tabTarget,visible:visible(target), selected:current.map(node => node.dataset.tabTarget)};
+            },node.variantTabTarget);
+            add('D08',node.domId+':variant-tab:'+reference.caseId,hit.ok && fact.target === node.variantTabTarget
+              && fact.visible && fact.selected.length === 1 && fact.selected[0] === node.variantTabTarget,fact);
+          }
+        }
       } catch (error) {
         results.push(finding('D04', reference.domId + ':' + reference.caseId, 'not_run', error.message));
+      } finally { await context.close(); }
+    }
+    if (sourceInventories && dataContract) {
+      const hosts = proveStateHosts({ inventories: sourceInventories, dataContract });
+      for (const round of stateAuditRounds({ dataContract, hosts, manifest })) {
+        const { page, context } = await setup(round.viewport);
+        try {
+          await page.route('**/js/config.js', async (route) => {
+            const response = await route.fetch();
+            const origin = new URL(route.request().url()).origin;
+            const body = (await response.text()).replace('\\"dataUrl\\":null', '\\"dataUrl\\":\\"' + origin + '/__state__.json\\"').replace('"dataUrl":null', '"dataUrl":"' + origin + '/__state__.json"');
+            await route.fulfill({ contentType: 'text/javascript', body });
+          });
+          await page.route('**/__state__.json*', (route) => route.fulfill({ json: round.payload }));
+          await page.reload({ waitUntil: 'load' });
+          await page.waitForFunction(() => ['ready', 'unavailable', 'unpublished'].includes(document.documentElement.dataset.dataState));
+          const facts = await page.evaluate(readStateFaces, round.plan);
+          const stateFailures = judgeStateFaces(round.expected, facts);
+          add('D08', 'state-hosts:' + round.end, stateFailures.length === 0, { failures: stateFailures, rows: facts.length });
+        } finally { await context.close(); }
+      }
+      const { page, context } = await setup({ width: 1440, height: 900 });
+      try {
+        const viewports = [[1920, 1080], [2560, 720], [375, 812], [375, 667], [360, 740], [320, 568], [768, 1024], [812, 375]];
+        for (const [width, height] of viewports) {
+          await page.setViewportSize({ width, height });
+          await page.waitForTimeout(50);
+          const covered = await page.evaluate(readForegroundOcclusion, occlusionPlan({ inventories: sourceInventories, meta, manifest, assetsRoot: root }));
+          add('D08', 'foreground-cover:' + width + 'x' + height, covered.length === 0, { failures: covered });
+        }
+      } finally { await context.close(); }
+    }
+    if (sourceInventories) {
+      const plans = Object.entries(sourceInventories).flatMap(([end, inventory]) => railControlGroups(inventory, end).map((group) => {
+        const rail = meta.nodes.find((node) => node.end === end && node.nodeId === group.railId);
+        const screen = meta.nodes.find((node) => node.end === end && node.role === 'sec' && node.nodeId === group.screenId);
+        const members = group.members.map((member) => ({ ...member, domId: meta.nodes.find((node) => node.end === end && node.nodeId === member.nodeId)?.domId || '' }));
+        return { ...group, unit: end === 'pc' ? 'fix' : 'rem', railDomId: rail?.domId || '', screenDomId: screen?.domId || '', members, missing: !rail || !screen || members.some((member) => !member.domId) };
+      }));
+      for (const [width, height] of [[375, 812], [375, 667], [320, 568], [768, 1024], [812, 375], [1920, 1080], [2560, 720]]) {
+        const { page, context } = await setup({ width, height });
+        try {
+          const fact = await page.evaluate(readRailGroups, plans.filter((group) => (width <= 1024) === (group.end === 'mobile')));
+          add('D08', 'rail-group:' + width + 'x' + height, fact.problems.length === 0, fact);
+        } finally { await context.close(); }
+      }
+      const scalars = [];
+      const payload = {};
+      for (const row of obligations?.obligations ?? []) {
+        if (row.status !== 'determined' || row.kind !== 'panel-data') continue;
+        const screen = meta.nodes.find((node) => node.end === row.end && node.role === 'sec' && node.nodeId === row.screen?.id);
+        (row.contract?.fields ?? []).forEach((field) => {
+          const path = typeof field.path === 'string' ? field.path : field.field?.raw || field.declaration;
+          const nodeId = field.nodeId || field.node?.id;
+          if (typeof path !== 'string' || !path.startsWith('bracket.') || !nodeId) return;
+          const node = meta.nodes.find((item) => item.end === row.end && item.nodeId === nodeId);
+          if (!path.startsWith('bracket.')) return;
+          const expected = path;
+          let cursor = payload;
+          path.split('.').forEach((part, partIndex, parts) => {
+            if (partIndex === parts.length - 1) cursor[part] = expected;
+            else cursor = cursor[part] ?? (cursor[part] = {});
+          });
+          scalars.push({ end: row.end, domId: node?.domId || '', path, label: row.evidence?.logicalKey || '', screenId: screen?.domId || '', expected });
+        });
+      }
+      if (scalars.length) {
+        for (const end of ['pc', 'mobile']) {
+          const { page, context } = await setup(end === 'pc' ? { width: 1440, height: 900 } : { width: 375, height: 812 });
+          try {
+            await page.route('**/js/config.js', async (route) => {
+              const response = await route.fetch();
+              const origin = new URL(route.request().url()).origin;
+              const body = (await response.text()).replace('\\"dataUrl\\":null', '\\"dataUrl\\":\\"' + origin + '/__panel__.json\\"').replace('"dataUrl":null', '"dataUrl":"' + origin + '/__panel__.json"');
+              await route.fulfill({ contentType: 'text/javascript', body });
+            });
+            await page.route('**/__panel__.json*', (route) => route.fulfill({ json: payload }));
+            await page.reload({ waitUntil: 'load' });
+            await page.waitForFunction(() => ['ready', 'unavailable', 'unpublished'].includes(document.documentElement.dataset.dataState));
+            const fact = await page.evaluate(readPanelScalars, scalars.filter((item) => item.end === end));
+            add('D08', 'panel-scalar:' + end, fact.problems.length === 0, fact);
+          } finally { await context.close(); }
+        }
+      }
+    }
+    for (const [width, height] of [[1920, 1080], [2560, 720]]) {
+      const { page, context } = await setup({ width, height });
+      try {
+        const plan = menuPlan(meta, width >= 1024 ? 'pc' : 'mobile', config?.actions);
+        const fact = await page.evaluate(readMenuHits, plan);
+        add('D08', 'menu-hit:' + width + 'x' + height, fact.problems.length === 0 && fact.checkedMenus === fact.expectedMenus && fact.checkedItems >= fact.expectedItems, fact);
       } finally { await context.close(); }
     }
     const missing = server.requestedPaths().filter(({ status }) => status >= 400);
     add('D01', 'runtime', errors.length === 0 && missing.length === 0, { errors, missing });
     return { results, screenshots, environment: { chromium: browser.version() } };
   } finally {
-    await browser?.close();
+    clearInterval(watchdog);
+    if (browser?.isConnected()) {
+      // The disconnected event confirms Chromium has ended the audit session.
+      // Playwright can still be waiting for its browser profile cleanup.
+      await Promise.race([once(browser,'disconnected'),browser.close()]);
+    }
     await server.close();
   }
 }

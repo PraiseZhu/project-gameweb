@@ -223,3 +223,5 @@ export function autoMotions(inventories, existing = {}) {
 
   return { motions, bindings, applied, skipped };
 }
+
+export const tabChangeMotion = Object.freeze({ rule:'tab-panel', trigger:'tab-change', unit:'whole' });

@@ -531,6 +531,7 @@ export function checkFontFiles({
   fonts = {},
   configDir = null,
   translations = null,
+  substitutions = null,
 }) {
   const blockers = [];
   const fontInputs = [];
@@ -657,6 +658,8 @@ export function checkFontFiles({
         });
         continue;
       }
+      const sub = substitutions && typeof substitutions === 'object' ? substitutions[key] : null;
+      const approvedSub = Boolean(sub && typeof sub.reason === 'string' && sub.reason.trim());
       if (!identity.ok) {
         blockers.push({
           code: 'FONT_IDENTITY',
@@ -665,7 +668,7 @@ export function checkFontFiles({
           missing: `无法读取字体身份（资源 ${ref}）`,
           locations: face.locations,
         });
-      } else if (!namesMatchFace(identity, face.family)) {
+      } else if (!namesMatchFace(identity, face.family) && !approvedSub) {
         blockers.push({
           code: 'FONT_IDENTITY',
           object: key,
@@ -710,6 +713,19 @@ export function checkFontFiles({
         continue;
       }
       if (!needed) continue;
+      if (missing.length && approvedSub && Array.isArray(sub.fallbackResources) && configDir) {
+        for (const fbRef of sub.fallbackResources) {
+          const fbRes = resources[fbRef];
+          if (!fbRes?.file || !missing.length) continue;
+          try {
+            const fbResolved = resolveFontFile(fbRes, configDir);
+            if (!fbResolved.ok) continue;
+            const fbBuf = readFileSync(fbResolved.path);
+            if (normalizeDigest(fbRes.digest) !== sha256File(fbBuf)) continue;
+            missing = missingGlyphs(fbBuf, missing.join(''));
+          } catch { /* keep missing */ }
+        }
+      }
       if (missing.length) {
         const hits = parts.filter((row) => missing.some((ch) => row.text.includes(ch))).map((row) => row.loc);
         blockers.push({

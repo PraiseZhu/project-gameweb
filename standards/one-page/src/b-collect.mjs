@@ -1,3 +1,4 @@
+import { deriveObligations, obligationCards } from './obligations.mjs';
 export { collectB2DynamicNaming } from './b-dynamic-naming.mjs';
 import { dynamicNamingRound } from './b-dynamic-naming.mjs';
 import { isDeepStrictEqual } from 'node:util';
@@ -58,6 +59,7 @@ const TYPE_ORDER = [
   'dynamic-naming',
   'data-contract-exception',
   'component-input',
+  'obligation',
 ];
 
 function metaOf(config) {
@@ -199,10 +201,12 @@ function sortQuestions(items) {
   });
 }
 
-function recompile(snapshot, config, platform) {
+export function recompile(snapshot, config, platform) {
   const design = assertDesignSets(snapshot.document, platform);
   const inventories = {};
   const compilerConfig = { ...config };
+  delete compilerConfig.pairing;
+  delete compilerConfig.fontSubstitutions;
   if (Object.hasOwn(config.dataContract ?? {}, 'c2')) {
     compilerConfig.dataContract = { ...config.dataContract };
     delete compilerConfig.dataContract.c2;
@@ -218,6 +222,7 @@ function recompile(snapshot, config, platform) {
     platform,
     pc: inventories.pc ?? null,
     mobile: inventories.mobile ?? null,
+    pairingConfig: config.pairing ?? null,
   });
   return { design, inventories, pairing, problems: problemsFromInventories(inventories, pairing) };
 }
@@ -588,6 +593,7 @@ export function collectB2({
     fonts: working.fonts,
     configDir,
     translations: l10n.translations,
+    substitutions: working.fontSubstitutions ?? null,
   });
   let c2 = compiledC2Declarations(compiled.inventories, working, scope);
   if (c2.expired && !c2.hasObjects && c2.faults.length === 1 && Object.values(compiled.inventories).length > 0
@@ -595,12 +601,14 @@ export function collectB2({
     delete working.dataContract.c2;
     c2 = compiledC2Declarations(compiled.inventories, working, scope);
   }
+  const obligations = deriveObligations({ inventories:compiled.inventories, scope, config:working });
   const dataContract = buildDataContractResult({
     inventories: compiled.inventories,
     config: working,
     languages: scope.languages,
     baseLanguage: scope.baseLanguage,
     c2: c2.contract,
+    obligations,
   });
   const fontBlockers = [...fontCheck.blockers.map((item) => {
     const missing = item.code === 'FONT_UNSET' && discovery.missing.find((row) => row.key === item.object && row.lang === item.lang);
@@ -627,6 +635,7 @@ export function collectB2({
   const langVariants = missingLangVariants(compiled.inventories, scope.languages);
 
   const rawQuestions = sortQuestions([
+    ...obligationCards(obligations),
     ...l10n.questions,
     ...button.questions,
     ...(carousel.questions || carousel),
@@ -670,7 +679,7 @@ export function collectB2({
       returnTo: '设计稿',
     })),
     ...fontDesign,
-    ...dataContract.problems.map((item) => problem({
+    ...dataContract.problems.filter((item) => item.code !== 'STATE_MAPPING').map((item) => problem({
       end: item.locations?.[0]?.end ?? null,
       section: item.locations?.[0]?.section ?? null,
       nodeId: item.locations?.[0]?.nodeId ?? null,
@@ -766,6 +775,7 @@ export function collectB2({
     inventories: compiled.inventories,
     pairing: compiled.pairing,
     questions,
+    obligations,
     dynamicNaming: wizard.outputs,
     translations: l10n.translations,
     todos,

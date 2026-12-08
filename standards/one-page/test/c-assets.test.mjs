@@ -4,7 +4,7 @@ import { symlinkProbe } from './helpers/symlink.mjs';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { execFileSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -13,11 +13,12 @@ import { runAScope } from '../src/a-scope.mjs';
 import { runBExtract } from '../src/b-extract.mjs';
 import { runBSupplement } from '../src/b-supplement.mjs';
 import { runBHandoff } from '../src/b-handoff.mjs';
-import { runCAssets } from '../src/c-assets.mjs';
+import { exportSelectedAssets, runCAssets } from '../src/c-assets.mjs';
 import { byteDigest, HANDOFF_CONSUMER } from '../src/handoff-check.mjs';
 import { projectConfigPath, writeProjectConfigAtomic } from '../src/project-config.mjs';
 import { checkEntry } from '../src/stage-record.mjs';
 import { measureAssets } from '../src/assets-manifest.mjs';
+import { indexVisualFingerprints } from '../src/visual-fingerprint.mjs';
 import { svgFallbackReason } from '../src/svg-eligibility.mjs';
 
 const nodeId = '1:2';
@@ -410,4 +411,94 @@ test('独立网页文字不能被误烘焙进整图；只读导出不满足时�
   assert.match(result.message, /独立网页文字/);
   assert.deepEqual(calls, []);
   assert.deepEqual(readdirSync(options.runDir), []);
+});
+
+
+test('V2 分层 PNG 按实际绘制边界粘贴，保留纵向和左侧外溢并排除正文', async (context) => {
+  const root = mkdtempSync(join(tmpdir(), 'onepage-c1-overflow-'));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const graphic = frame('1:4', 'shape', [], {
+    absoluteBoundingBox:{x:102,y:203,width:8,height:6},
+    absoluteRenderBounds:{x:96,y:201,width:14,height:8},
+  });
+  const copy = frame('1:5','copy',[],{type:'TEXT',characters:'Independent copy'});
+  const contained = frame('1:6','clipped shape',[],{
+    absoluteBoundingBox:{x:102,y:201,width:8,height:8},
+    absoluteRenderBounds:{x:102,y:203,width:8,height:6},
+  });
+  const art = frame('1:3','img/art',[graphic,contained,copy],{absoluteBoundingBox:{x:100,y:200,width:16,height:12}});
+  const document = frame(nodeId,'root',[art],{type:'CANVAS'});
+  const plan = {end:'pc',nodeId:art.id,scope:'page',fileKey,visualFingerprint:indexVisualFingerprints(document).get(art.id),
+    exportPolicy:{excludeTextIds:[copy.id]}};
+  const assetNode = {id:art.id,scope:'page',name:art.name,role:'img',pageBox:{x:10,y:20,w:16,h:12}};
+  const calls = [];
+  const fetchImpl = async (address) => {
+    const url = new URL(address);
+    if (url.hostname === 'cdn.c1.test') return new Response(png(0,url.pathname === '/overflow.png' ? 14 : 8));
+    assert.equal(url.searchParams.get('version'), version);
+    if (url.pathname.endsWith('/nodes')) return response({version,nodes:{[nodeId]:{document}}});
+    calls.push([url.searchParams.get('ids'),url.searchParams.get('use_absolute_bounds')]);
+    return response({images:{[graphic.id]:'https://cdn.c1.test/overflow.png',[contained.id]:'https://cdn.c1.test/contained.png'}});
+  };
+  const [asset] = await exportSelectedAssets({scope:{fileKey,fileVersion:version,nodeId},plans:[plan],root,
+    nodes:{pc:new Map([[art.id,assetNode]])},options:{fetchImpl,tokenValue,compositeTextExcluded:true,python:pillowPython()}});
+  assert.deepEqual(calls,[[graphic.id,'false'],[contained.id,'true']]);
+  assert.deepEqual(asset.box,{x:6,y:20,w:20,h:12});
+  assert.deepEqual([asset.width,asset.height,asset.lossless,asset.meanAbsoluteError],[20,12,true,[0,0,0,0]]);
+  const bounds = execFileSync(pillowPython(),['-B','-c',
+    'from PIL import Image; import sys; print(Image.open(sys.argv[1]).getchannel("A").getbbox())',join(root,asset.original.path)],{encoding:'utf8'});
+  assert.equal(bounds.trim(),'(0, 1, 14, 9)');
+});
+
+test('C1 V2 分层合成使用 options.python 并在解释器缺失时保留 encoder-unavailable 语义', async (context) => {
+  const root = mkdtempSync(join(tmpdir(), 'onepage-c1-v2-python-'));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const copy = frame('1:4','copy',[],{type:'TEXT',characters:'独立文字',absoluteBoundingBox:{x:100,y:200,width:10,height:10}});
+  const graphic = frame('1:5','bg',[],{absoluteBoundingBox:{x:100,y:200,width:16,height:8}});
+  const art = frame('1:3','img/art',[graphic,copy],{absoluteBoundingBox:{x:100,y:200,width:16,height:12}});
+  const document = frame(nodeId,'root',[art],{type:'CANVAS'});
+  const plan = {end:'pc',nodeId:art.id,scope:'page',fileKey,visualFingerprint:indexVisualFingerprints(document).get(art.id),
+    exportPolicy:{excludeTextIds:[copy.id]}};
+  const assetNode = {id:art.id,scope:'page',name:art.name,role:'img',pageBox:{x:10,y:20,w:16,h:12}};
+  const fetchImpl = async (address) => {
+    const url = new URL(address);
+    if (url.hostname === 'cdn.c1.test') return new Response(png(0,16));
+    if (url.pathname.endsWith('/nodes')) return response({version,nodes:{[nodeId]:{document}}});
+    return response({images:{[graphic.id]:'https://cdn.c1.test/bg.png'}});
+  };
+
+  let customPython = pillowPython();
+  const traceFile = join(root, 'python-calls.log');
+  if (process.platform !== 'win32') {
+    customPython = join(root, 'custom-pillow-py');
+    writeFileSync(customPython, `#!/bin/sh\necho "CALL:$*" >> ${JSON.stringify(traceFile)}\nexec ${JSON.stringify(pillowPython())} "$@"\n`);
+    chmodSync(customPython, 0o755);
+  }
+  const outOk = join(root, 'ok');
+  mkdirSync(outOk, { recursive: true });
+  const [asset] = await exportSelectedAssets({
+    scope: { fileKey, fileVersion: version, nodeId },
+    plans: [plan],
+    root: outOk,
+    nodes: { pc: new Map([[art.id, assetNode]]) },
+    options: { fetchImpl, tokenValue, compositeTextExcluded: true, python: customPython },
+  });
+  assert.equal(asset.fallbackReason, 'text-excluded-composite');
+  if (process.platform !== 'win32') {
+    const lines = readFileSync(traceFile, 'utf8').trim().split('\n').filter(Boolean);
+    assert.ok(lines.length >= 2, '分层合成与 WebP 编码都必须调用 options.python，而不是硬编码 python3');
+  }
+
+  const outBad = join(root, 'missing-py');
+  mkdirSync(outBad, { recursive: true });
+  await assert.rejects(
+    () => exportSelectedAssets({
+      scope: { fileKey, fileVersion: version, nodeId },
+      plans: [plan],
+      root: outBad,
+      nodes: { pc: new Map([[art.id, assetNode]]) },
+      options: { fetchImpl, tokenValue, compositeTextExcluded: true, python: join(root, 'no-such-python') },
+    }),
+    (error) => error?.code === 'encoder-unavailable',
+  );
 });

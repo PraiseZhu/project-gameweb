@@ -1,31 +1,24 @@
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { readRegular } from '../c-check/evidence.mjs';
-import { pixelScope } from '../c-check/pixel-scope.mjs';
+import { shellFiles } from '../../qa-shell/shell-files.mjs';
 import { sha256Hex } from '../canonical.mjs';
-import { inspectAcceptance } from '../d-proof.mjs';
+import { inspectAcceptance, previewCases } from '../d-proof.mjs';
 import { checkInputs, equal, fileHashes, need } from '../e-multilang/e-check.mjs';
 import { isolatedOutputRoot } from '../e-multilang/e-build.mjs';
 import { checkFApproved } from '../f-proof.mjs';
-import { byteDigest, HANDOFF_CONSUMER, PACK_FILES } from '../handoff-check.mjs';
+import { byteDigest, endFile, HANDOFF_CONSUMER, PACK_FILES } from '../handoff-check.mjs';
+import { buildDebugUi, compactContract } from '../debug-data.mjs';
 
 export const SITE_MANIFEST = 'xdsite-manifest.json';
-const shell = new URL('../../qa-shell/',import.meta.url);
 const preview = new URL('../../xdsite/',import.meta.url);
-const shellFiles = ['qa-chrome.mjs','qa-comments.mjs','qa-devices.json','qa.css','locale-switcher.mjs','multilang-guide.mjs'];
 export const json = (value) => Buffer.from(JSON.stringify(value,null,2) + '\n');
 
 export function previewShellFiles(config,samples) {
-  return new Map([
-    ...shellFiles.map((file) => [file,readFileSync(new URL(file,shell))]),
-    ['index.html',readFileSync(new URL('index.html',shell),'utf8')
-      .replaceAll('One Page · 设计验收','One Page · 需求方预览')
-      .replace('<label>数据 <select id="states"></select></label>', '<details id="data-menu" hidden><summary>预览选项</summary><label>数据 <select id="states"></select></label></details><button id="share" type="button">复制分享链接</button>')
-      .replace('请使用 d:preview 提供的本机 HTTP 地址；不支持 file://。','请使用内部预览链接；不支持 file://。')
-      .replace('src="qa-toolbar.mjs"','src="xdsite-toolbar.mjs"')],
-    ['xdsite-toolbar.mjs',readFileSync(new URL('toolbar.mjs',preview))],
-    ['config.json',json(config)],['samples.json',json(samples)],
-  ]);
+  const files = shellFiles({remote:true});
+  files.set('config.json',json(config));
+  files.set('samples.json',json(samples));
+  return files;
 }
 
 export function plainPath(value) {
@@ -70,8 +63,11 @@ export function inspectSiteSource(options) {
   const samples = JSON.parse(b3.payloads.get(PACK_FILES.samples)).samples.filter((row) => row.testData === true);
   const config = { entry:meta.baseLanguage + '.html',language:meta.baseLanguage,fingerprint,
     nodes:meta.nodes.map(({ end,module,nodeId,domId,role }) => ({ end,module,nodeId,domId,role })),
-    cases:pixelScope(meta).map(({ screen,caseId,selectedTabs }) => ({ screen:screen.domId,caseId,selectedTabs })),
-    states:[{ id:'real',label:'真实配置' },...samples.map((sample,index) => ({ id:'sample-' + index,label:sample.id }))],
+    cases:previewCases(meta),
+    states:[{ id:'real',label:'真实配置' },...samples.map((sample,index) => ({ id:'sample-' + index,label:sample.id, caption:sample.label ?? sample.coverage?.label ?? sample.scenario }))],
+    capabilities:{ imageUpload:false },
+    dataContract:compactContract(JSON.parse(b3.payloads.get(PACK_FILES.dataContract)), JSON.parse(b3.payloads.get(PACK_FILES.obligations)), Object.fromEntries((b3.ends ?? []).map((end) => [end, JSON.parse(b3.payloads.get(endFile(end))).inventory]))),
+    debugUi:buildDebugUi({ dataContract:JSON.parse(b3.payloads.get(PACK_FILES.dataContract)), obligations:JSON.parse(b3.payloads.get(PACK_FILES.obligations)), inventories:Object.fromEntries((b3.ends ?? []).map((end) => [end, JSON.parse(b3.payloads.get(endFile(end))).inventory])), page:meta }),
     ...(guide ? { languages,guide } : {}) };
   const sources = paths.filter((key) => options[key]).map((key) => ['approval','check','eRecord','fRecord','stripRecord'].includes(key)
     ? dirname(resolve(options[key])) : resolve(options[key]));

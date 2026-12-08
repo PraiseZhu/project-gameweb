@@ -69,3 +69,15 @@ export function verifyDeltaConflicts(page, delta, material, manifest) {
   return { manualTweaks:plan.manualTweaks, revised:material.assets.filter((asset) => !plan.kept.includes(nodeKey(asset))),
     retained:manifest.assets.filter((asset) => plan.kept.includes(nodeKey(asset))) };
 }
+
+export function verifyObligationDelta(page, change, expected) {
+  if (!page.obligations) return;
+  if (!change || change.previousDigest !== page.obligations.digest || !same(change,expected)) {
+    throw new Error('B4 义务清单与原版及当前版对账不符');
+  }
+  const contract = (row) => row?.kind === 'external-link' && row.contract ? { key: row.contract.key, url: row.contract.url ?? null } : row?.contract;
+  const semantic = (row) => row && [row.kind,row.end,row.screen,row.subject,row.status,contract(row)];
+  if (change.changed.some(({ before,after }) => !same(semantic(before),semantic(after)))) {
+    throw new Error('B4 修改了业务义务，原有白盒与黑盒凭据已失效，需用新 B3 完整生成');
+  }
+}

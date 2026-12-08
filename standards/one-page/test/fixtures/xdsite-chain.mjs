@@ -195,7 +195,9 @@ export async function verifyXdsiteChain(options,root) {
     await product.locator('html[lang=en] #' + secondScreen + '.is-current').waitFor();
     await page.locator('#share').click();
     await page.waitForFunction(() => document.getElementById('status').textContent.startsWith('已复制'));
-    assert.equal(await page.evaluate(() => navigator.clipboard.readText()),origin + '/qa-preview/?v=' + first.manifestSha256.slice(0,12));
+    const shared = new URL(await page.evaluate(() => navigator.clipboard.readText()));
+    assert.equal(shared.origin+shared.pathname+shared.search,origin + '/qa-preview/?v=' + first.manifestSha256.slice(0,12));
+    assert.equal(new URLSearchParams(shared.hash.slice(1)).get('screen'),secondScreen);
     assert.equal(await page.locator('#simulation').isVisible(),false);
     await page.locator('#comment').fill('未定位合成意见');
     await page.locator('#comments button[type=submit]').click();

@@ -3,6 +3,7 @@ import { buildInventory, allNodesOf, rebuildInventoryIndexes } from '../inventor
 import { parseOnePageName } from './names.mjs';
 import { parseDataPath, joinDataPath, valuesAtPath } from './paths.mjs';
 import { CONTRACT_VERSION, INVENTORY_SCHEMA, CAPABILITIES, ACTION_TYPES, ROLE_BEHAVIOR, diagnostic, nodeSectionNumber, CONFIG_KEYS, FONT_RESOURCE_REQUIRED, LANG_CODES, PAGINATION_ENDS } from '../../../spec/onepage.mjs';
+import { foregroundWarnings } from '../foreground-diagnostic.mjs';
 
 const own = (obj, key) => obj != null && Object.hasOwn(obj, key) ? obj[key] : undefined;
 const object = x => x != null && typeof x === 'object' && !Array.isArray(x);
@@ -13,7 +14,7 @@ const runtimeProduct = n => product(n) && !isDefinitionScope(n);
 const TITLE_CONTAINER_TYPES = new Set(['FRAME', 'INSTANCE', 'COMPONENT', 'COMPONENT_SET']);
 const refOf = n => ({ id: n.id, scope: n.scope });
 const keyOf = n => `${n.role}/${n.label}`;
-const BINDING_KEYS = ['state', 'fieldTarget', 'slotMapping', 'missing', 'layout', 'pagination', 'motionRequired', 'motion', 'for', 'action', 'functionContract'];
+const BINDING_KEYS = ['state', 'fieldTarget', 'slotMapping', 'missing', 'layout', 'pagination', 'motionRequired', 'motion', 'for', 'action', 'functionContract', 'indicator'];
 const LANG_CODE_SET = new Set(LANG_CODES);
 const FONT_RESOURCE_KEYS = [...FONT_RESOURCE_REQUIRED, 'axes', 'licenseReview', 'licenseConfirmed'];
 const LICENSE_REVIEW_KEYS = ['status', 'evidence', 'note'];
@@ -152,7 +153,11 @@ function validateFonts(fonts, fail) {
 }
 function validateDataContract(dataContract, fail) {
   for (const key of Object.keys(dataContract)) {
-    if (!['exceptions'].includes(key)) fail('DATA_CONTRACT', null, `未知配置 dataContract.${key}`);
+    if (!['exceptions','obligations'].includes(key)) fail('DATA_CONTRACT', null, `未知配置 dataContract.${key}`);
+  }
+  if (dataContract.obligations !== undefined && (!object(dataContract.obligations)
+    || Object.values(dataContract.obligations).some((row) => !object(row) || !/^[a-f0-9]{64}$/.test(row.basis) || !object(row.value)))) {
+    fail('DATA_CONTRACT', null, 'dataContract.obligations 缺义务来源摘要或确认值');
   }
   if (dataContract.exceptions !== undefined) {
     if (!object(dataContract.exceptions)) fail('DATA_CONTRACT', null, 'dataContract.exceptions 必须是对象');
@@ -230,7 +235,7 @@ export function compileOnePage(document, options = {}) {
     if (role) {
       n.status = 'determined'; delete n.why; n.role = role;
       n.label = p.prefix || Object.keys(p.params).length ? p.label : src.type === 'TEXT' ? n.name : n.label;
-      n.params = p.params; n.behavior = ROLE_BEHAVIOR[role]; n.part = p.params.part ?? null; n.designVisible = src.visible !== false;
+      n.params = p.params; n.behavior = ROLE_BEHAVIOR[role]; n.part = p.params.part ?? null; n.layer = p.params.layer === 'top' ? 'top' : null; n.designVisible = src.visible !== false;
       if (p.params.lang) n.langs=p.params.lang.split(',');
       if (role === 'title' && !TITLE_CONTAINER_TYPES.has(src.type)) fail('TITLE_FRAME', n, 'title 只标外层 Frame');
       if (['modal','dropmenu'].includes(role)) n.initialState = 'closed';
@@ -277,7 +282,7 @@ export function compileOnePage(document, options = {}) {
     }
     if (reference.startsWith('component:')) {
       const id = reference.slice(10);
-      return nodes.filter((n) => runtimeProduct(n) && n.componentId === id);
+      return nodes.filter((n) => product(n) && (n.componentId === id || isDefinitionScope(n) && n.id === id));
     }
     const one = resolve(reference, null);
     return one ? [one] : [];
@@ -293,7 +298,12 @@ export function compileOnePage(document, options = {}) {
       settings.set(target.id, value);
     }
   }
-  const cfg = n => settings.get(n.id) || {};
+  const cfg = (n) => settings.get(n.id) || {};
+  for (const n of nodes) {
+    if (!isDefinitionScope(n) || !['btn','hot'].includes(n.role) || cfg(n).action) continue;
+    const componentAction = own(config.bindings, 'component:' + n.componentId)?.action;
+    if (componentAction) settings.set(n.id, { ...cfg(n), action:componentAction });
+  }
   const merge = (a,b,n,what) => {
     if (a !== undefined && b !== undefined && !isDeepStrictEqual(a,b)) fail('CONFLICT', n, `${what} 的命名和配置冲突`);
     return a ?? b;
@@ -323,6 +333,7 @@ export function compileOnePage(document, options = {}) {
   if (object(config.fonts)) inv.fonts = structuredClone(config.fonts);
   rebuildInventoryIndexes(inv);
   if (options.data !== undefined) issues.push(...validateOnePageData(inv, options.data, { state: options.dataState || 'success' }).issues);
+  inv.foregroundWarnings = foregroundWarnings(nodes.filter((node) => node.part === 'foreground').map((node) => ({ ...node, stage: section(node)?.box ?? section(node)?.parentBox ?? null, children: children(node).map((child) => ({ ...child, box: child.parentBox ?? child.box })) })));
   inv.issues = issues; inv.ok = issues.length === 0; inv.status = inv.ok ? 'ready' : 'blocked';
   return inv;
 }
@@ -468,7 +479,8 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
   const relations = inv.relations.filter(r => ['instance-uses-variant','component-set-has-variant'].includes(r.kind));
   const add = (n,t,kind,source) => { if(t) relations.push({ from:refOf(n),to:refOf(t),kind,source,status:'determined' }); };
   const devTodo = [];
-  for (const n of nodes.filter(runtimeProduct)) {
+  for (const n of nodes.filter((node) => runtimeProduct(node)
+    || product(node) && ['btn','hot'].includes(node.role) && (node.params?.link || node.params?.sec || cfg(node).action))) {
     const p = n.params || {}, c = cfg(n), candidates = [];
     if (p.link) {
       const declared = declaredOpenLink(config, p.link);
@@ -526,6 +538,7 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
             if (a.type === 'set-state' && (!stateOptions(t,a.property).includes(a.value) || ['lang','language','open'].includes(a.property) || ['switch','modal','dropmenu'].includes(t.role))) fail('ACTION_STATE',n,'动作须引用已画出且不绕过语言/开合/分页控制的状态');
             add(n,t,'action-target',out.source); return refOf(t);
           });
+          delete out.target;
         }
       }
       if (p.for || c.for) {
@@ -550,6 +563,10 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
     if (n.bindings?.field?.target === 'link' && n.action?.type !== 'open-link') fail('FIELD_ACTION',n,'链接字段须有明确 open-link 动作');
     const role = n.part === 'pager' ? 'pager' : n.part === 'empty' ? 'empty' : ['tab','ind'].includes(n.role) ? n.role : null;
     if (role) {
+      if (role === 'ind' && c.indicator !== undefined) {
+        if (!['static','interactive'].includes(c.indicator)) fail('INDICATOR_MODE',n,'指示条模式必须是 static 或 interactive');
+        else n.indicatorMode = c.indicator;
+      }
       const allowed = role === 'empty' ? ['list','switch'] : ['switch'];
       const structural = ancestors(n).reverse().find(x => product(x) && allowed.includes(x.role));
       const reference = merge(p.for,c.for,n,'for');
@@ -579,8 +596,15 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
         if (!list?.ancestorIds?.includes(n.id) || perPage == null) fail('PAGINATION',n,'卡片分页需要内部 list 与正整数 perPage 或 {pc,mobile}');
         else n.pagination = { ...paging, perPage, list:refOf(list) };
       } else {
-        const panels = Array.isArray(paging.panels) ? paging.panels.map(r => resolve(r,n)) : [];
-        if (!panels.length || panels.some(x => !x?.ancestorIds?.includes(n.id)) || new Set(panels.map(x => x?.id)).size !== panels.length) fail('PAGINATION',n,'独立页面分页需要明确无重复的内部面板');
+        const usedVariant = relations.find(r => r.kind === 'instance-uses-variant' && r.from?.id === n.id)?.to?.id;
+        const setId = usedVariant && relations.find(r => r.kind === 'component-set-has-variant' && r.to?.id === usedVariant)?.from?.id;
+        const variantIds = new Set(setId ? relations.filter(r => r.kind === 'component-set-has-variant' && r.from?.id === setId).map(r => r.to?.id) : []);
+        const byId = new Map(nodes.map(x => [x.id, x]));
+        const panels = Array.isArray(paging.panels) ? paging.panels.map(r => {
+          if (typeof r === 'string' && r.startsWith('node:') && variantIds.has(r.slice(5))) return byId.get(r.slice(5)) ?? null;
+          return resolve(r, n);
+        }) : [];
+        if (!panels.length || panels.some(x => !x || (!x.ancestorIds?.includes(n.id) && !variantIds.has(x.id))) || new Set(panels.map(x => x?.id)).size !== panels.length) fail('PAGINATION',n,'独立页面分页需要明确无重复的内部面板');
         else n.pagination = { kind:'panels',panels:panels.map(refOf) };
       }
     }

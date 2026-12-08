@@ -156,6 +156,14 @@ function includesMachinePath(text,expected,binary = false,first = true,explicitO
     const [,boundary,token] = match;
     if (/^(?:(?:https?:)?\/\/|(?:data|mailto|tel):)/i.test(token)) continue;
     if (binary && ((!boundary && !first) || (boundary && !/[\0\r\n"'\x60=]/.test(boundary)) || /[^\x20-\x7e]/.test(token))) continue;
+    if (binary && token.startsWith('\\')) {
+      const parts = token.replace(/^\\+|\\+$/g,'').split(/\\+/).filter(Boolean);
+      if (parts.length < 2 || !parts.some((part) => part.length >= 2)) continue;
+    }
+    if (binary && /^[a-z]:[/\\]/i.test(token)) {
+      const parts = token.slice(3).replace(/[/\\]+$/,'').split(/[/\\]+/).filter(Boolean);
+      if (!/^[a-z]:[/\\][\p{L}\p{N}_.~@%+\-]/iu.test(token) || parts.length === 0 || (parts.length === 1 && parts[0].length < 2)) continue;
+    }
     if (explicitOnly && !/^(?:file:|[a-z]:)/i.test(token)) continue;
     if (!token.startsWith('/')) return true;
     if (binary && !token.slice(1).replace(/\/$/,'').includes('/')) continue;

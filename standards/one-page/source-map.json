@@ -23,7 +23,7 @@
     {
       "id": "fixed",
       "path": "docs/web-page-spec/html-standard-checklist.md",
-      "sha256": "c235c879fce3f0f78eddb2fbc2fb96499ac3df37a96f4055805702a85751c29e",
+      "sha256": "38493007bd5282d1159f7135cc48ca163dc02953522c2b6b21113300ebad91cf",
       "selectionHeading": null,
       "category": "已定成品要求；暂定建议及历史状态按原标注",
       "units": [
@@ -80,8 +80,8 @@
           "title": "3.1 结构、排布与层级细则",
           "startLine": 62,
           "endLine": 69,
-          "sourceSha256": "deb06d92d167f821a0470e41ec5283d266d651a3bbbf6b8b47bf61ef57847ac0",
-          "renderedSha256": "61f08b47f3b1e9182b9a5b562345347d4c226cfc9d5373592b6c40f5e47e8a03"
+          "sourceSha256": "cd81a5485fdbbd06f1a54547ae0ed7d50d05e082e56a2ef3e6d06351cda4aae8",
+          "renderedSha256": "8cfe2e2656ddba9dfd47bd92bdce4e3fbe7113b5a4f59032ab48e96296981ede"
         },
         {
           "id": "fixed-008",
@@ -296,7 +296,7 @@
     {
       "id": "workflow",
       "path": "docs/web-page-spec/gameweb-workflow-discussion.md",
-      "sha256": "2dddd36fa0d340fcc807ffd9a9ab99b9201f8653606aa19a95b9a507a4013d55",
+      "sha256": "683d84ba758b10d49ad6680dad449cd0c71ba8a1e54929fac2878be2801ae0da",
       "selectionHeading": null,
       "category": "流程待讨论；其中已定方向与未决做法分开保留",
       "units": [
@@ -505,8 +505,8 @@
           "title": "C3 前景层级差异验证",
           "startLine": 173,
           "endLine": 178,
-          "sourceSha256": "b1ce61af9111afc26e9ac1b5f1d6d53ac4340d9ce29c8b47c291876f9acebcb5",
-          "renderedSha256": "6c85d7881140cdd9e93564e9fefe0288fa86e4624da25f715ccf6204dc13d63e"
+          "sourceSha256": "4c3e67b2518c3a94fd9e04f9ee37bab53d2c286eb98d9def6b526157da7c4bff",
+          "renderedSha256": "9962985558c7662c88001d86d8967b41f672bfe20d005ae203f845cf727d2629"
         },
         {
           "id": "workflow-027",

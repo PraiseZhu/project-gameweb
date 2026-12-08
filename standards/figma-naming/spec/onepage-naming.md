@@ -53,7 +53,7 @@
 
 这些是最终标准已经要求识别的通用职责，不增加具体业务类型。
 
-例：`img/晶体装饰@part=foreground`。工具记录其前景身份，但不改变稿上遮挡顺序、不强制置于所有文字之上，也不自动添加动画。归属从明确的sec或fix显示范围取得；不明确时报告，不按名字里的“前景”猜。
+例：`img/晶体装饰@part=foreground`。工具记录其前景身份。默认放在背景之上、正文之下，不自动添加动画。需要压住本屏正文时再写 `@layer=top`。这一层仍不能挡住菜单和弹窗。归属从明确的sec或fix显示范围取得；不明确时报告，不按名字里的“前景”猜。
 
 页码/空状态的目标使用第三类规则。只有确实设计了它们才标，不因加了轮播就凭空生成。
 
@@ -255,3 +255,21 @@ cards-center 还需明确 device=pc/mobile、count=1～4（只表示当前已覆
 acceptOnePagePack(pack, {contract, capabilities}) 或 CLI --pack ... --consumer ... 检查版本、能力、清单摘要及关系闭合。消费者能力为 onepage.contract.v1、onepage.targets.v1、onepage.data.v1、onepage.states.v1、onepage.motion.v1、onepage.text-exclusion-export.v1。声明能力是接口合同，不是实际页面测试证据。
 
 本次只提供命名/绑定编译和信息交接，未提供 one-page 页面生成器；现有游戏入口不支持新 schema，会拒绝。实际分层导出、真实接口接入、DOM/交互/动效效果和像素门均须由后续消费者实现并验收，不能用本工具测试代替。旧在线命名速查与旧 RULES 仍服务旧契约，本轮未发布站点。
+
+### Wave 2 的 B1/B2 确认与 B3 义务
+
+导航目标以显式 `@sec`、确定组件身份及 B2 确认值为准。重复目标、应覆盖而漏掉的屏、
+以及当前屏和选中素材不一致均进入确认卡。底部翻屏箭头优先用 `@sec=next`，
+仅名称或图形提示下滑时要确认用途。每种语言和每个社媒目的地需独立键，
+合法未填写地址用 `null`。测试域名只出现在 QA 样例。
+
+指示条以在 `switch` 下的结构或显式 `for` 绑定归属，`bindings.indicator` 用
+`static` 或 `interactive` 声明绘制和点击模式。整屏可用 `@show` 绑定显示字段，
+并同步该屏导航。无显示开关的设计可明确为不适用。视频链接及缺值提示、
+业务变体字段和空态按各自来源确认。
+
+B3 的 `production/obligations.json` 绑定同版 B1/B2，条目状态为
+`determined`、`not_applicable` 或 `needs_b2`。旧冻结包的补推绑定原清单摘要，
+仅用于收集未决事实。
+
+靠不同视口边、并且中间完全分开的前景，应各自写成独立的 @part=foreground，不要合成一张图。

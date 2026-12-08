@@ -185,16 +185,17 @@ test('D Chromium：同版 C3、外置 QA 样例/定位/焦点、C4 局部确认�
         assert.equal(comments.located[0].location.target.domId,art.domId);
         assert.deepEqual(comments.unlocated,[{ text:'未定位意见', location:null }]);
         assert.equal(comments.located[0].location.caseId,'default');
+        await page.locator('#data-menu summary').click();
         for (const [name,state] of [['empty-list','ready'],['request-failure','unavailable'],['request-missing','unpublished'],['list-many','ready'],['success-full','ready']]) {
-          const labels = await page.locator('#states option').allTextContents();
-          assert.ok(labels.includes(name), name + ' 不在已核验 B3 样例：' + labels.join(', '));
+          const option = page.locator('#states option[data-scenario="'+name+'"]');
+          assert.equal(await option.count(),1, name);
           const old = frame().url();
-          await page.locator('#states').selectOption({ label:name });
-          await page.waitForFunction(({ name,state,old }) => {
+          await page.locator('#states').selectOption(await option.getAttribute('value'));
+          await page.waitForFunction(({ state,old }) => {
             const iframe = document.querySelector('iframe');
-            return iframe.src !== old && document.querySelector('#simulation').textContent.includes(name)
-              && iframe.contentDocument?.URL === iframe.src && iframe.contentDocument.documentElement?.dataset.dataState === state;
-          },{ name,state,old });
+            return iframe.src !== old && iframe.contentDocument?.URL === iframe.src
+              && iframe.contentDocument.documentElement?.dataset.dataState === state && iframe.dataset.localeState === 'ready';
+          },{ state,old });
           const next = meta.nodes.find((node) => node.nodeId === '10:10');
           if (name === 'list-many') await frame().locator('#' + next.domId).waitFor({ state:'visible' });
           if (name === 'empty-list') assert.equal(await frame().locator('#' + next.domId).isVisible(),false);

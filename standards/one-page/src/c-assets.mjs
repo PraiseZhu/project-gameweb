@@ -1,4 +1,6 @@
+import { spawnSync } from 'node:child_process';
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -7,8 +9,8 @@ import { allNodesOf, findNode } from '../../figma-naming/tool/src/inventory.mjs'
 import { ASSET_MANIFEST, ASSET_SCHEMA, ASSET_STAGE, AssetError, RETENTION, assetInputs, checkAssets,
   describeFile, measureAssets, requireAssets, retainedFilesUnder } from './assets-manifest.mjs';
 import { sha256Hex } from './canonical.mjs';
-import { fetchFigmaRender, fetchFigmaSnapshot } from './figma-access.mjs';
-import { PACK_FILES, checkHandoff, endFile } from './handoff-check.mjs';
+import { fetchFigmaRender, fetchFigmaRenderBatch, fetchFigmaSnapshot } from './figma-access.mjs';
+import { assetPlan, PACK_FILES, checkHandoff, endFile } from './handoff-check.mjs';
 import { buildStageRecord } from './stage-record.mjs';
 import { StoppedError } from './stopped.mjs';
 import { svgFallbackReason } from './svg-eligibility.mjs';
@@ -88,43 +90,220 @@ function moduleOf(node, byId) {
   return node.scope;
 }
 
-function matchesBox(image, box, format) {
+function matchesDim(actual, pos, size) {
+  if (actual === Math.round(size)) return true;
+  if (!Number.isInteger(pos) || !Number.isInteger(size)) {
+    const raster = Math.ceil(pos + size) - Math.floor(pos);
+    if (actual === raster || actual === Math.ceil(size) || actual === Math.floor(size)) return true;
+  }
+  return false;
+}
+
+function matchesBox(image, box, format, sourceNode = null) {
   if (format === 'svg') return Math.abs(image.width - box.w) <= 0.01 && Math.abs(image.height - box.h) <= 0.01;
-  return image.width === Math.round(box.w) && image.height === Math.round(box.h);
+  if (matchesDim(image.width, box.x, box.w) && matchesDim(image.height, box.y, box.h)) return true;
+  const rb = sourceNode?.absoluteRenderBounds;
+  if (rb && Number.isFinite(rb.width) && Number.isFinite(rb.height)) {
+    if (matchesDim(image.width, rb.x, rb.width) && matchesDim(image.height, rb.y, rb.height)) return true;
+  }
+  return false;
 }
 
 async function exportAssets(input, nodes, root, options) {
   const scope = input.manifest.scope;
-  const plans = checkedRead(input, PACK_FILES.assets).filter((item) => inLanguage(nodes[item.end].get(item.nodeId), nodes[item.end], scope.baseLanguage));
+  const inventories = Object.fromEntries(input.ends.map((end) => [end,checkedRead(input,endFile(end)).inventory]));
+  const plans = assetPlan(inventories).filter((item) => inLanguage(nodes[item.end].get(item.nodeId), nodes[item.end], scope.baseLanguage));
   return exportSelectedAssets({ scope, plans, nodes, root, options });
+}
+
+function subtreeContainsAny(node, ids) {
+  if (!node) return false;
+  if (ids.has(node.id)) return true;
+  return (node.children || []).some((child) => subtreeContainsAny(child, ids));
+}
+
+function collectNonTextSubtrees(sourceNode, excludeIds) {
+  if (!sourceNode || (sourceNode.fills || []).some((f) => f.visible !== false)) return null;
+  const excludeSet = new Set(excludeIds);
+  const out = [];
+  const visit = (node) => {
+    for (const child of node.children || []) {
+      if (child.visible === false || excludeSet.has(child.id)) continue;
+      if (!subtreeContainsAny(child, excludeSet)) {
+        const layout = child.absoluteBoundingBox;
+        const ink = child.absoluteRenderBounds;
+        // Figma's absolute export uses the layout crop. Use the ink crop only
+        // when the layout box would cut off part of the rendered subtree.
+        const precision = 0.01;
+        const useLayoutBounds = Boolean(layout && (!ink || (ink.x >= layout.x - precision && ink.y >= layout.y - precision
+          && ink.x + ink.width <= layout.x + layout.width + precision && ink.y + ink.height <= layout.y + layout.height + precision)));
+        const b = useLayoutBounds ? layout : ink;
+        if (b && Number.isFinite(b.x) && Number.isFinite(b.y) && b.width > 0 && b.height > 0) {
+          out.push({ id: child.id, useLayoutBounds, box: { x: b.x, y: b.y, w: b.width, h: b.height } });
+        }
+      } else {
+        if ((child.fills || []).some((f) => f.visible !== false)) return false;
+        if (visit(child) === false) return false;
+      }
+    }
+    return true;
+  };
+  if (visit(sourceNode) === false || !out.length) return null;
+  return out;
+}
+
+function compositeBounds(layout, layers) {
+  const left = Math.min(0, ...layers.map(({ x }) => x));
+  const top = Math.min(0, ...layers.map(({ y }) => y));
+  const right = Math.max(Math.round(layout.w), ...layers.map(({ x, width }) => x + width));
+  const bottom = Math.max(Math.round(layout.h), ...layers.map(({ y, height }) => y + height));
+  return { x:left, y:top, w:right-left, h:bottom-top };
+}
+
+function compositePngSubtrees(parentBox, layers, { python = 'python3' } = {}) {
+  const work = mkdtempSync(join(tmpdir(), 'onepage-c1-comp-'));
+  try {
+    const manifest = {
+      width: Math.max(1, Math.round(parentBox.w)),
+      height: Math.max(1, Math.round(parentBox.h)),
+      layers: layers.map((layer, index) => {
+        const file = join(work, `layer-${index}.png`);
+        writeFileSync(file, layer.bytes);
+        return { file, dx: layer.x - parentBox.x, dy: layer.y - parentBox.y };
+      }),
+      out: join(work, 'out.png'),
+    };
+    const specFile = join(work, 'spec.json');
+    writeFileSync(specFile, JSON.stringify(manifest));
+    const result = spawnSync(python, ['-B', '-c', `
+import json, sys
+try:
+    from PIL import Image
+except ImportError:
+    sys.exit(3)
+spec = json.load(open(sys.argv[1]))
+canvas = Image.new("RGBA", (spec["width"], spec["height"]), (0, 0, 0, 0))
+for layer in spec["layers"]:
+    img = Image.open(layer["file"]).convert("RGBA")
+    dx, dy = layer["dx"], layer["dy"]
+    sx = max(0, -dx)
+    sy = max(0, -dy)
+    tx = max(0, dx)
+    ty = max(0, dy)
+    cw = min(img.width - sx, spec["width"] - tx)
+    ch = min(img.height - sy, spec["height"] - ty)
+    if cw > 0 and ch > 0:
+        crop = img.crop((sx, sy, sx + cw, sy + ch))
+        canvas.alpha_composite(crop, (tx, ty))
+if canvas.getextrema()[3][1] == 0:
+    raise RuntimeError("composited asset is completely transparent")
+canvas.save(spec["out"], format="PNG")
+`, specFile], { encoding: 'utf8', timeout: 120_000, windowsHide: true });
+    if (result.error?.code === 'ENOENT' || result.status === 3) {
+      throw new StoppedError('encoder-unavailable', 'C1 需要现有 Python 3 和支持 WebP 的 Pillow，未发布素材包。');
+    }
+    if (result.error || result.status !== 0) {
+      requireAssets(false, '含独立网页文字的素材无法只读分层导出；禁止以含字截图代替');
+    }
+    return readFileSync(manifest.out);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
 }
 
 export async function exportSelectedAssets({ scope, plans, nodes, root, options }) {
   if (!plans.length) return [];
-  requireAssets(plans.every((item) => !item.exportPolicy?.excludeTextIds?.length), '含独立网页文字的素材无法只读分层导出；禁止以含字截图代替');
+  if (!options.compositeTextExcluded) {
+    requireAssets(plans.every((item) => !item.exportPolicy?.excludeTextIds?.length), '含独立网页文字的素材无法只读分层导出；禁止以含字截图代替');
+  }
   const request = { fileKey: scope.fileKey, fileVersion: scope.fileVersion, fetchImpl: options.fetchImpl,
-    timeoutMs: options.timeoutMs, tokenValue: options.tokenValue };
+    timeoutMs: options.timeoutMs ?? 120_000, tokenValue: options.tokenValue };
   const snapshot = await fetchFigmaSnapshot({ ...request, nodeId: scope.nodeId });
   requireAssets(snapshot.fileVersion === scope.fileVersion, 'Figma 快照版本与 B3 不符');
   const fingerprints = indexVisualFingerprints(snapshot.document);
-  const assets = [];
+
+  // Pre-validate & plan decompositions (and collect batch IDs for live Figma runs)
+  const subtreesByItem = new Map();
+  const batchSvgAbs = [];
+  const batchSvgRel = [];
+  const batchPngAbs = [];
+  const batchPngRel = [];
+  const useBatch = !options.fetchImpl && plans.length > 5;
+
   for (const item of plans) {
     const byId = nodes[item.end];
     const node = byId.get(item.nodeId);
     const sourceNode = findNode(snapshot.document, item.nodeId);
     requireAssets(sourceNode && item.fileKey === scope.fileKey && fingerprints.get(item.nodeId) === item.visualFingerprint, 'Figma 节点视觉指纹与导出计划不符');
+    const excludeIds = item.exportPolicy?.excludeTextIds ?? [];
+    if (excludeIds.length) {
+      const subtrees = collectNonTextSubtrees(sourceNode, excludeIds);
+      requireAssets(subtrees && subtrees.length > 0, '含独立网页文字的素材无法只读分层导出；禁止以含字截图代替');
+      subtreesByItem.set(item, subtrees);
+      if (useBatch) for (const st of subtrees) (st.useLayoutBounds ? batchPngAbs : batchPngRel).push(st.id);
+      continue;
+    }
+    if (useBatch) {
+      const abs = item.exportPolicy?.kind === 'button-artwork' || ['img', 'bg', 'kv'].includes(node.role);
+      const isSvg = !svgFallbackReason(sourceNode);
+      if (isSvg) (abs ? batchSvgAbs : batchSvgRel).push(item.nodeId);
+      (abs ? batchPngAbs : batchPngRel).push(item.nodeId);
+    }
+  }
+
+  const prefetchedSvgAbs = useBatch && batchSvgAbs.length ? await fetchFigmaRenderBatch({ ...request, nodeIds: batchSvgAbs, format: 'svg', absoluteBounds: true }) : new Map();
+  const prefetchedSvgRel = useBatch && batchSvgRel.length ? await fetchFigmaRenderBatch({ ...request, nodeIds: batchSvgRel, format: 'svg', absoluteBounds: false }) : new Map();
+  const prefetchedPngAbs = useBatch && batchPngAbs.length ? await fetchFigmaRenderBatch({ ...request, nodeIds: batchPngAbs, format: 'png', absoluteBounds: true }) : new Map();
+  const prefetchedPngRel = useBatch && batchPngRel.length ? await fetchFigmaRenderBatch({ ...request, nodeIds: batchPngRel, format: 'png', absoluteBounds: false }) : new Map();
+
+  const assets = [];
+  for (const item of plans) {
+    const byId = nodes[item.end];
+    const node = byId.get(item.nodeId);
+    const sourceNode = findNode(snapshot.document, item.nodeId);
     const box = item.sliceExport?.box ?? node.pageBox ?? node.box;
     requireAssets([box?.x, box?.y, box?.w, box?.h].every(Number.isFinite) && box.w > 0 && box.h > 0, 'B3 缺少有效素材尺寸');
     const id = item.end + '-' + sha256Hex([item.scope, item.nodeId]);
-    const absoluteBounds = ['img', 'bg', 'kv'].includes(node.role);
-    const render = (format) => fetchFigmaRender({ ...request, nodeId: item.nodeId, format, absoluteBounds });
+    const absoluteBounds = item.exportPolicy?.kind === 'button-artwork' || ['img', 'bg', 'kv'].includes(node.role);
+    const getRender = async (nodeId, format, abs = absoluteBounds) => {
+      const cache = format === 'svg' ? (abs ? prefetchedSvgAbs : prefetchedSvgRel) : (abs ? prefetchedPngAbs : prefetchedPngRel);
+      if (cache.has(nodeId)) return cache.get(nodeId);
+      return fetchFigmaRender({ ...request, nodeId, format, absoluteBounds: abs });
+    };
     const facts = { end: item.end, module: moduleOf(node, byId), layer: node.name, nodeId: item.nodeId, box,
       visualFingerprint: item.visualFingerprint, source: { fileKey: scope.fileKey, fileVersion: scope.fileVersion } };
+
+    if (subtreesByItem.has(item)) {
+      const subtrees = subtreesByItem.get(item);
+      const origin = sourceNode.absoluteBoundingBox;
+      requireAssets(Number.isFinite(origin?.x) && Number.isFinite(origin?.y), 'Figma 分层素材缺布局原点');
+      const layers = [];
+      for (const st of subtrees) {
+        const bytes = await getRender(st.id, 'png', Boolean(st.useLayoutBounds));
+        requireAssets(bytes.length >= 33 && bytes.toString('hex',0,8) === '89504e470d0a1a0a'
+          && bytes.toString('ascii',12,16) === 'IHDR', 'Figma 分层素材缺 PNG IHDR：' + st.id);
+        const width = bytes.readUInt32BE(16), height = bytes.readUInt32BE(20);
+        requireAssets(matchesBox({ width, height }, st.box, 'png'),
+          `Figma 分层素材尺寸与绘制边界不符 (${st.id}: ${width}x${height} vs ${st.box.w}x${st.box.h})`);
+        layers.push({ bytes, width, height, x:Math.round(st.box.x-origin.x), y:Math.round(st.box.y-origin.y) });
+      }
+      const compBox = compositeBounds(box, layers);
+      const composed = compositePngSubtrees(compBox, layers, { python: options.python });
+      const artBox = { ...compBox, x:box.x+compBox.x, y:box.y+compBox.y };
+      const original = write(root, 'assets/retained/original/figma/' + id + '.png', composed);
+      const path = 'assets/' + id + '.webp';
+      const image = inspectImage('webp', join(root, original.path), { ...options, target: join(root, path) });
+      requireAssets(image.width === artBox.w && image.height === artBox.h, 'Figma 分层合成画布与位图尺寸不符：' + item.nodeId);
+      assets.push({ ...facts, box:artBox, ...describeFile(root, path), ...image, format: 'webp', fallbackReason: 'text-excluded-composite',
+        original: { ...original, format: 'png', lossless: true, width: image.width, height: image.height } });
+      continue;
+    }
+
     let fallbackReason = svgFallbackReason(sourceNode);
     if (!fallbackReason) {
       const path = 'assets/' + id + '.svg';
       let bytes;
-      try { bytes = await render('svg'); } catch (error) {
+      try { bytes = await getRender(item.nodeId, 'svg'); } catch (error) {
         if (error.code !== 'render-missing') throw error;
         fallbackReason = 'svg-render-unavailable';
       }
@@ -139,10 +318,10 @@ export async function exportSelectedAssets({ scope, plans, nodes, root, options 
         fallbackReason = image ? 'svg-size-mismatch' : 'svg-outside-supported-subset';
       }
     }
-    const original = write(root, 'assets/retained/original/figma/' + id + '.png', await render('png'));
+    const original = write(root, 'assets/retained/original/figma/' + id + '.png', await getRender(item.nodeId, 'png'));
     const path = 'assets/' + id + '.webp';
     const image = inspectImage('webp', join(root, original.path), { ...options, target: join(root, path) });
-    requireAssets(matchesBox(image, box, 'webp'), 'Figma 位图尺寸不符，未裁切或缩放');
+    requireAssets(matchesBox(image, box, 'webp', sourceNode), `Figma 位图尺寸不符，未裁切或缩放 (${item.nodeId}: ${image.width}x${image.height} vs ${box.w}x${box.h})`);
     assets.push({ ...facts, ...describeFile(root, path), ...image, format: 'webp', fallbackReason,
       original: { ...original, format: 'png', lossless: true, width: image.width, height: image.height } });
   }
@@ -209,14 +388,15 @@ export async function main(argv) {
   try {
     const { values } = parseArgs({ args: argv, options: { pack: { type: 'string' }, 'run-dir': { type: 'string' },
       'expect-version': { type: 'string' }, 'scope-version': { type: 'string' }, 'consumer-contract': { type: 'string' },
-      'retained-dir': { type: 'string' }, help: { type: 'boolean' } } });
+      'retained-dir': { type: 'string' }, 'composite-text-excluded': { type: 'boolean' }, help: { type: 'boolean' } } });
     if (values.help) {
-      console.log('c:assets --pack <B3 包目录> --expect-version <B3 SHA-256> --scope-version <范围 SHA-256> --consumer-contract <JSON> --run-dir <运行目录> [--retained-dir <H23 素材目录>]');
+      console.log('c:assets --pack <B3 包目录> --expect-version <B3 SHA-256> --scope-version <范围 SHA-256> --consumer-contract <JSON> --run-dir <运行目录> [--retained-dir <H23 素材目录>] [--composite-text-excluded]');
       return 0;
     }
     loadEnv(fileURLToPath(new URL('../../figma-naming/tool/', import.meta.url)));
     const result = await runCAssets({ pack: values.pack, runDir: values['run-dir'], retainedDir: values['retained-dir'],
-      expectVersion: values['expect-version'], scopeVersion: values['scope-version'], consumerContract: values['consumer-contract'] });
+      expectVersion: values['expect-version'], scopeVersion: values['scope-version'], consumerContract: values['consumer-contract'],
+      compositeTextExcluded: Boolean(values['composite-text-excluded']) });
     console.log(JSON.stringify(result));
     return result.ok ? 0 : 1;
   } catch {
