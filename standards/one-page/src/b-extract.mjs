@@ -207,6 +207,7 @@ async function runBExtractInner(options) {
       platform: a.scope.platform,
       pc: ctx.inventories.pc ?? null,
       mobile: ctx.inventories.mobile ?? null,
+      pairingConfig: loaded.config?.pairing ?? null,
     });
     ctx.result = extractFailed ? 'fail' : 'pass';
   } catch (err) {

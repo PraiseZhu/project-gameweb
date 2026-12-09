@@ -320,6 +320,33 @@ test('双端配对：已配对 / 真单端 / 歧义', async () => {
   assert.ok(readJson(ambiguousResult.problemsPath).some((row) => row.returnTo === '设计稿' && row.code === 'pair-ambiguous'));
 });
 
+test('config.pairing 贯穿抽取与验收：singleEnd 模块不进 unmatchedDual，checkEntry 通过', async () => {
+  const body = canvasBody([
+    namedPc(),
+    namedMobile([
+      frame('20:3', 'grp/奖励说明'),
+      frame('20:4', 'btn/领取'),
+      frame('20:9', 'grp/手机专属面板'),
+    ]),
+  ]);
+  const confirmed = await confirmA({ platform: 'pc+mobile', body });
+  const configDir = join(tmp, 'projects', `${FILE_ID.slice(0, 8)}-1-2`);
+  mkdirSync(configDir, { recursive: true });
+  writeFileSync(join(configDir, 'config.json'), canonicalJson({ pairing: { singleEnd: ['grp/手机专属面板'] } }));
+  const result = await runB(confirmed);
+  assert.equal(result.ok, true, result.message);
+  const pairing = readJson(result.pairingPath);
+  assert.ok(pairing.trueSingleEnd.some((row) => row.id === '20:9' && row.end === 'mobile-only'),
+    'config.pairing.singleEnd 未参与抽取配对：' + JSON.stringify(pairing));
+  assert.deepEqual(pairing.unmatchedDual.filter((row) => row.id === '20:9'), []);
+  const problems = readJson(result.problemsPath);
+  assert.equal(problems.some((row) => row.code === 'pair-unmatched' && row.nodeId === '20:9'), false,
+    JSON.stringify(problems));
+  const extract = readJson(result.extractPath);
+  const gate = checkB(result.stagePath, extract.version);
+  assert.equal(gate.ok, true, '验收未把 config.pairing 传给 pairEnds：' + gate.reason);
+});
+
 test('坏的项目配置停止，不按空配置继续', async () => {
   const confirmed = await confirmA({ body: canvasBody([namedPc()]) });
   const configDir = join(tmp, 'projects', `${FILE_ID.slice(0, 8)}-1-2`);

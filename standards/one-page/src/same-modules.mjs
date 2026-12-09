@@ -5,7 +5,10 @@ function matchesModulePattern(key, pattern) {
   if (key === pattern) return true;
   const suffix = key.includes('::') ? key.split('::').slice(1).join('::') : key;
   if (suffix === pattern) return true;
-  if (pattern.endsWith('/') && (key.startsWith(pattern) || suffix.startsWith(pattern))) return true;
+  // 关键词不带参数时也能命中带动作参数的模块名（btn/顶部导航按钮 命中 btn/顶部导航按钮@sec=1）。
+  const bare = suffix.replace(/(?:@[A-Za-z0-9_]+=[^@]*)+$/, '');
+  if (bare === pattern) return true;
+  if (pattern.endsWith('/') && (key.startsWith(pattern) || suffix.startsWith(pattern) || bare.startsWith(pattern))) return true;
   return false;
 }
 
@@ -57,9 +60,14 @@ export function pairEnds({ platform, pc = null, mobile = null, pairingConfig = n
   }
 
   // 3. Explicitly allowed repeated interactive roles (e.g. multiple btn/社媒按钮 or btn/切换语言 in one section)
-  const allowedRoles = new Set(Array.isArray(pairingConfig.allowRepeatedRoles) ? pairingConfig.allowRepeatedRoles : []);
+  // 条目可以是组件角色（btn），也可以是模块名（btn/社媒按钮）；带 “/” 的条目按模块名匹配。
+  const allowedEntries = Array.isArray(pairingConfig.allowRepeatedRoles) ? pairingConfig.allowRepeatedRoles : [];
+  const allowedRoles = new Set(allowedEntries.filter((entry) => typeof entry === 'string' && !entry.includes('/')));
+  const allowedPatterns = allowedEntries.filter((entry) => typeof entry === 'string' && entry.includes('/'));
+  const repeatedAllowed = (row) => allowedRoles.has(row.role)
+    || allowedPatterns.some((pattern) => matchesModulePattern(row.key, pattern));
   for (const row of raw.ambiguous) {
-    if (row.reason === 'duplicate-module' && allowedRoles.has(row.role)) {
+    if (row.reason === 'duplicate-module' && repeatedAllowed(row)) {
       for (const id of row.pcIds || []) trueSingleEnd.push({ key: row.key, end: 'pc-only', id });
       for (const id of row.mobileIds || []) trueSingleEnd.push({ key: row.key, end: 'mobile-only', id });
     } else {

@@ -310,6 +310,43 @@ test('open-link url 为 null 写入 devTodo；已填 url 不收；无动作仍�
   assert(has(compile([node('none', 'btn/无动作')]), 'ACTION_MISSING'));
 });
 
+test('隐含点击：tab 项、语言行打标不报 ACTION_MISSING；反例仍按原逻辑', () => {
+  // tab/ 内的无动作 btn 是页签项：已解析 tab→switch 关系时打 implicitClick 标记
+  const tabs = compile([node('sw','switch/总决赛模块切换',[node('tab','tab/切换按钮',[node('bt','btn/切换按钮'),node('bt2','btn/线上赛')])])]);
+  good(tabs);
+  assert.equal(has(tabs, 'ACTION_MISSING'), false);
+  for (const id of ['bt','bt2']) {
+    assert.deepEqual(get(tabs,id).implicitClick, { kind:'tab-item', tab:{ id:'tab', scope:'page' }, switch:{ id:'sw', scope:'page' } });
+  }
+  // 带显式动作的按钮仍走原 action，不产生标记
+  const explicit = compile([node('sw','switch/总决赛模块切换',[node('tab','tab/切换按钮',[node('bt','btn/下一屏@sec=next')])])]);
+  good(explicit);
+  assert.equal(get(explicit,'bt').action.type, 'next-section');
+  assert.equal(get(explicit,'bt').implicitClick, undefined);
+  // dropmenu 行内文字命中封闭自称表 → 语言选项（空格与大小写归一）
+  const lang = compile([node('dm','dropmenu/语言',[node('row','btn/简体中文'),node('row2','btn/行',[text('t','文字',' 한국어 ')])])]);
+  good(lang);
+  assert.deepEqual(get(lang,'row').implicitClick, { kind:'lang-option', dropmenu:{ id:'dm', scope:'page' }, locale:'zh-CN' });
+  assert.deepEqual(get(lang,'row2').implicitClick, { kind:'lang-option', dropmenu:{ id:'dm', scope:'page' }, locale:'ko' });
+  // 判不出语言的行不猜：dropmenu 内非语言行仍按 ACTION_MISSING 阻断
+  const plain = compile([node('dm','dropmenu/语言',[node('row','btn/普通选项')])]);
+  assert(has(plain, 'ACTION_MISSING'));
+  assert.equal(get(plain,'row').implicitClick, undefined);
+  // 反例：tab 外普通无动作按钮仍按原逻辑报 ACTION_MISSING
+  const loose = compile([node('x','btn/无动作')]);
+  assert(has(loose, 'ACTION_MISSING'));
+  assert.equal(get(loose,'x').implicitClick, undefined);
+  // dropmenu 外的语言文字不构成语言选项
+  const outside = compile([node('x','btn/简体中文')]);
+  assert(has(outside, 'ACTION_MISSING'));
+  assert.equal(get(outside,'x').implicitClick, undefined);
+  // 未解析 tab 关系的页签按钮（缺 switch）：不按 tab-item 豁免，RELATION_MISSING/ACTION_MISSING 照旧
+  const unlinked = compile([node('tab','tab/页签',[node('bt','btn/线上赛')])]);
+  assert(has(unlinked, 'RELATION_MISSING'));
+  assert(has(unlinked, 'ACTION_MISSING'));
+  assert.equal(get(unlinked,'bt').implicitClick, undefined);
+});
+
 test('links 缺 url 字段阻断且不进 devTodo', () => {
   const inv = compile([node('b', 'btn/官网@link=site')], { links: { site: {} } });
   assert(has(inv, 'LINK_CONFIG'));

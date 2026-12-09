@@ -96,6 +96,8 @@ function groupButtons(inventories) {
     for (const node of productNodes(inv)) {
       if (!['btn', 'hot'].includes(node.role)) continue;
       if (declaredAction(node)) continue;
+      // 隐含点击语义只读 compile 打上的唯一标记（tab 项 / 语言行），此处不重复发明规则。
+      if (node.implicitClick) continue;
       const key = node.componentId ? `component:${node.componentId}` : `name:${node.role}/${node.label}`;
       if (!groups.has(key)) {
         groups.set(key, {

@@ -547,6 +547,14 @@ export function collectB2({
   const tabs = buildTabQuestions(compiled.inventories);
   const structureDesign = [...(carousel.designProblems || []), ...(tabs.designProblems || [])];
   const structureIds = new Set(structureDesign.map((item) => item.nodeId).filter(Boolean));
+  // 按钮卡覆盖的节点：答完卡就应有动作（含预留外链），不再重复报 ACTION_MISSING。
+  const clickCardIds = new Set();
+  for (const card of button.questions || []) {
+    for (const loc of card.locations || []) {
+      if (loc.nodeId) clickCardIds.add(loc.nodeId);
+      if (loc.ref) clickCardIds.add(String(loc.ref).replace(/^node:/, ''));
+    }
+  }
   const pageClickIds = new Set();
   for (const end of ['pc', 'mobile']) {
     for (const node of productNodes(compiled.inventories[end])) {
@@ -754,6 +762,7 @@ export function collectB2({
       if (item.code === 'PAGINATION' && (!(carousel.questions || []).length || structureIds.has(item.nodeId))) return false;
       if (item.code === 'RELATION_MISSING' && (structureIds.has(item.nodeId) || (item.nodeId && !pageClickIds.has(item.nodeId)))) return false;
       if (item.code === 'ACTION_MISSING' && item.nodeId && !pageClickIds.has(item.nodeId)) return false;
+      if (item.code === 'ACTION_MISSING' && item.nodeId && clickCardIds.has(item.nodeId)) return false;
       return true;
     }),
     ...fontBlocking,

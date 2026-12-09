@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { buildInventory, allNodesOf, rebuildInventoryIndexes } from '../inventory.mjs';
 import { parseOnePageName } from './names.mjs';
 import { parseDataPath, joinDataPath, valuesAtPath } from './paths.mjs';
+import { localeOfSelfName } from './language-selfnames.mjs';
 import { CONTRACT_VERSION, INVENTORY_SCHEMA, CAPABILITIES, ACTION_TYPES, ROLE_BEHAVIOR, diagnostic, nodeSectionNumber, CONFIG_KEYS, FONT_RESOURCE_REQUIRED, LANG_CODES, PAGINATION_ENDS } from '../../../spec/onepage.mjs';
 import { foregroundWarnings } from '../foreground-diagnostic.mjs';
 
@@ -479,6 +480,7 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
   const relations = inv.relations.filter(r => ['instance-uses-variant','component-set-has-variant'].includes(r.kind));
   const add = (n,t,kind,source) => { if(t) relations.push({ from:refOf(n),to:refOf(t),kind,source,status:'determined' }); };
   const devTodo = [];
+  const implicitClickCandidates = [];
   for (const n of nodes.filter((node) => runtimeProduct(node)
     || product(node) && ['btn','hot'].includes(node.role) && (node.params?.link || node.params?.sec || cfg(node).action))) {
     const p = n.params || {}, c = cfg(n), candidates = [];
@@ -559,7 +561,7 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
         source: n.action.source === 'config.bindings:action' ? 'config.bindings:action' : 'figma:name:@link',
       });
     }
-    if (['btn','hot'].includes(n.role) && !n.action) fail('ACTION_MISSING',n,'点击入口缺明确动作');
+    if (['btn','hot'].includes(n.role) && !n.action) implicitClickCandidates.push(n);
     if (n.bindings?.field?.target === 'link' && n.action?.type !== 'open-link') fail('FIELD_ACTION',n,'链接字段须有明确 open-link 动作');
     const role = n.part === 'pager' ? 'pager' : n.part === 'empty' ? 'empty' : ['tab','ind'].includes(n.role) ? n.role : null;
     if (role) {
@@ -608,6 +610,26 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
         else n.pagination = { kind:'panels',panels:panels.map(refOf) };
       }
     }
+  }
+  // 唯一来源判定：btn/hot 无显式动作时的隐含点击语义在此打标（n.implicitClick）。
+  // 下游 ACTION_MISSING、B2 按钮卡与统计都只读这个标记，不得在别处重复发明判定规则。
+  // 必须在主循环之后跑：tab/ → switch/ 的关系在各节点迭代的动作判定之后才闭合。
+  for (const n of implicitClickCandidates) {
+    const chain = [...ancestors(n)].reverse(); // 由近到远
+    const tabAncestor = chain.find((a) => a?.role === 'tab' && product(a));
+    const tabLink = tabAncestor && relations.find((r) => r.kind === 'tab' && r.status === 'determined' && r.from?.id === tabAncestor.id && r.from?.scope === tabAncestor.scope);
+    if (tabLink) n.implicitClick = { kind: 'tab-item', tab: refOf(tabAncestor), switch: tabLink.to };
+    else {
+      const dropmenuAncestor = chain.find((a) => a?.role === 'dropmenu' && product(a));
+      if (dropmenuAncestor) {
+        const candidates = [n.label];
+        if (n.text?.characters) candidates.push(n.text.characters);
+        for (const child of descendants(n)) if (child.type === 'TEXT' && child.text?.characters) candidates.push(child.text.characters);
+        const locales = [...new Set(candidates.map((text) => localeOfSelfName(text)).filter(Boolean))];
+        if (locales.length === 1) n.implicitClick = { kind: 'lang-option', dropmenu: refOf(dropmenuAncestor), locale: locales[0] };
+      }
+    }
+    if (!n.implicitClick) fail('ACTION_MISSING',n,'点击入口缺明确动作');
   }
   inv.relations = relations;
   inv.devTodo = devTodo;
