@@ -12,7 +12,7 @@ const source = readFileSync(new URL('onepage-naming.md', spec), 'utf8');
 const descriptions = new Map([...source.matchAll(/^\| ([a-z]+)\/ \| ([^|]+?) \|$/gm)]
   .map(([, name, text]) => [name, text]));
 
-const EDITION = '2026-12-01';
+const EDITION = '2026-12-09';
 
 // [prefix, 想要做什么, 简短职责, 标在哪, 照着写, 注意边界, 依据, badge?]
 const prefixGroups = [
@@ -152,9 +152,9 @@ const prefixGroups = [
       ],
       [
         'tab', '用一整排页签点击切换内容', '整组页签条',
-        '标在页签条容器，并确保与对应 switch/ 的内容对应和选中态清楚。',
+        '标在页签条容器，并确保与对应 switch/ 的内容对应和选中态清楚。switch 组件集的变体属性值就是每个面板的页签状态（例：Property 1=国服 的面板对应国服页签）；每个面板变体内嵌的页签条实例，其变体属性值必须等于该面板变体值；页签按钮对象名（去掉 btn/ 前缀）等于哪个变体值就切到哪个面板，画稿时保持两边名字一一对应。',
         'tab/奖励分类@for=switch/奖励分类',
-        '只关联 switch/；仅当嵌套在目标 switch/ 内部时可省略 @for，作为兄弟摆放时须显式写 @for=switch/名称。',
+        '只关联 switch/；仅当嵌套在目标 switch/ 内部时可省略 @for，作为兄弟摆放时须显式写 @for=switch/名称。按钮名对不上任何变体值、对出多个变体、或页签条变体值与面板变体值不一致时工具报 TAB_VARIANT_MISMATCH，不会猜。这套对应只适用于组件集里带 tab/ 页签条的 switch/；不嵌页签条的 switch/（如只有有视频/空状态的数据状态变体）不适用。选中态直接画在页签条各变体内，不用另外声明。',
         '前缀总表 / §三',
       ],
       [

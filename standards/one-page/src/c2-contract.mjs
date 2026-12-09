@@ -1,5 +1,6 @@
 import { allNodesOf } from '../../figma-naming/tool/src/inventory.mjs';
 import { sha256Hex } from './canonical.mjs';
+import { analyzeTabSwitch } from './tab-switch-binding.mjs';
 
 const plain = (value) => value && typeof value === 'object' && !Array.isArray(value);
 const exact = (value, names) => plain(value) && Object.keys(value).length === names.length && names.every((name) => Object.hasOwn(value, name));
@@ -105,6 +106,45 @@ export function inspectC2Contract(inventories, declaration, { scopeVersion, file
       const matches = block.tabs.filter((row) => row?.end === end && row.tabId === tab.id);
       const fail = (message) => faults.push({ end, nodeId: tab.id, message });
       if (!matches.length) {
+        // 面板对应能由 switch 组件集变体属性值完整推出（含每个按钮唯一对应一个面板变体）、
+        // 且内嵌页签条变体一致性校验通过时，不再发 tab-panel 卡（consumer-assumptions.md A4；
+        // selection 默认 none、source 固定值）。校验失败输出 TAB_VARIANT_MISMATCH 诊断（不写死错误，
+        // 卡照出）；变体烘焙之外出现额外选中视觉机制（如页签条变体外另有选中素材/指示条）时，
+        // 保留缩窄后的 tab-panel 卡，不静默当成 selection: none。
+        const analysis = group ? analyzeTabSwitch(inventory, group, tab) : null;
+        if (analysis?.derivable) {
+          // 「变体烘焙之外的额外选中视觉机制」（已确认决定 12）只认 ind/ 角色——
+          // 命名词表里唯一表示指示视觉的结构（onepage-naming.md「ind/ 轮播进度指示」）。
+          // img/、普通导出图、装饰图不管放在哪里都不算选中机制。两类位置：
+          // (a) 页签条容器子树内、且不属于页签条组件集变体自带内容的可见 ind/：
+          //     展平 id 取末段叶子对照组件集变体的叶子集合，在集合里的就是变体
+          //     自带内容（按决定 12 属变体烘焙，不算额外）；
+          // (b) switch group 子树内、不在任何面板变体、也不在页签条里的可见 ind/
+          //     （与页签条同级的跨按钮指示条）。
+          const canonicalLeafIds = new Set((analysis.tabSetId
+            ? (inventory.attachments?.componentSets ?? []).find((item) => item.id === analysis.tabSetId)?.nodes ?? []
+            : []).map((node) => node.id));
+          const leafOf = (id) => String(id ?? '').split(';').at(-1);
+          const inTabBarExtraIndicators = nodes.filter((node) => node.role === 'ind' && visible(node)
+            && node.ancestorIds?.includes(tab.id)
+            && !canonicalLeafIds.has(leafOf(node.id)) && !canonicalLeafIds.has(node.id));
+          const looseIndicators = nodes.filter((node) => node.role === 'ind' && visible(node)
+            && node.ancestorIds?.includes(group.id)
+            && !node.ancestorIds?.includes(tab.id)
+            && !candidates.some((variant) => node.ancestorIds?.includes(variant.id) || node.id === variant.id));
+          const extra = [...new Map([...inTabBarExtraIndicators, ...looseIndicators].map((node) => [node.id, node])).values()];
+          if (!extra.length) continue;
+          missing('tab-panel', tab, { switchId: group.id, panelIds: candidates.map((item) => item.id), artworkIds: artwork.map((item) => item.id),
+            extraSelectionArtwork: extra.map((item) => item.id) }, '检测到变体烘焙之外的选中素材/指示条，需要确认选中图方式与来源');
+          continue;
+        }
+        if (analysis?.diagnosis?.length) {
+          for (const diag of analysis.diagnosis) {
+            if (diag.code !== 'TAB_VARIANT_MISMATCH') continue;
+            faults.push({ end, nodeId: tab.id, diagnostic: diag.code,
+              message: `TAB_VARIANT_MISMATCH ${diag.message}${diag.expected !== undefined ? `（期望「${diag.expected}」实际「${diag.actual ?? '缺失'}」）` : ''}` });
+          }
+        }
         if (candidates.length) missing('tab-panel', tab, { switchId: group.id, panelIds: candidates.map((item) => item.id), artworkIds: artwork.map((item) => item.id) }, '需要逐 TAB 的明确面板、选中图方式与来源');
         else fail('H29 当前语言 TAB 没有可见的组内候选面板');
         continue;
