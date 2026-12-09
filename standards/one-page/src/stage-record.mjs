@@ -584,6 +584,7 @@ function verifyProducerMaterials({ output, scope, snapshot, config, problems, pa
     platform: scope.platform,
     pc: inventories.pc,
     mobile: inventories.mobile,
+    pairingConfig: config.pairing ?? null,
   });
   const pairingOk = verifyPairingShape(pairing);
   if (!pairingOk.ok) return pairingOk;

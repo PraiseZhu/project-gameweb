@@ -169,3 +169,88 @@ test("sameModules：限定 sec 后仍保留入口语言条件，不修改输入�
   assert.ok(result.unmatched.some((row) => row.id === "mobile-btn"));
   assert.equal(JSON.stringify([pc, mobile]), before);
 });
+
+test("sameModules：同名按钮 @sec 不同是不同模块，分别跨端配对，不折叠成歧义", () => {
+  const pc = page("pc", [{ number: 2, modules: [
+    group("pc-btn-first", "奖励入口", { role: "btn", params: { sec: "3" } }),
+    group("pc-btn-second", "奖励入口", { role: "btn", params: { sec: "5" } }),
+  ] }]);
+  const mobile = page("mobile", [{ number: 2, modules: [
+    group("mobile-btn-first", "奖励入口", { role: "btn", params: { sec: "3" } }),
+    group("mobile-btn-second", "奖励入口", { role: "btn", params: { sec: "5" } }),
+  ] }]);
+  const result = sameModulesOf(pc, mobile);
+  assert.deepEqual(result.ambiguous, []);
+  assert.ok(pairs(result).some(([pcId, mobileId]) => pcId === "pc-btn-first" && mobileId === "mobile-btn-first"),
+    JSON.stringify(result));
+  assert.ok(pairs(result).some(([pcId, mobileId]) => pcId === "pc-btn-second" && mobileId === "mobile-btn-second"),
+    JSON.stringify(result));
+  const keys = result.paired.map((row) => row.key);
+  assert.ok(keys.some((key) => key.includes("btn/奖励入口@sec=3")), JSON.stringify(keys));
+  assert.ok(keys.some((key) => key.includes("btn/奖励入口@sec=5")), JSON.stringify(keys));
+});
+
+test("sameModules：同名同参数按钮跨端配对；一端多一个参数版本落单端", () => {
+  const pc = page("pc", [{ number: 2, modules: [
+    group("pc-btn-shared", "奖励入口", { role: "btn", params: { sec: "3" } }),
+    group("pc-btn-extra", "奖励入口", { role: "btn", params: { sec: "5" } }),
+  ] }]);
+  const mobile = page("mobile", [{ number: 2, modules: [
+    group("mobile-btn-shared", "奖励入口", { role: "btn", params: { sec: "3" } }),
+  ] }]);
+  const result = sameModulesOf(pc, mobile);
+  assert.deepEqual(result.ambiguous, []);
+  assert.ok(pairs(result).some(([pcId, mobileId]) => pcId === "pc-btn-shared" && mobileId === "mobile-btn-shared"));
+  assert.ok(result.unmatched.some((row) => row.id === "pc-btn-extra" && row.end === "pc-only"));
+});
+
+test("sameModules：@motion 两端不同但 @sec 相同，仍跨端配对（表现参数不进模块身份）", () => {
+  const pc = page("pc", [{ number: 2, modules: [
+    group("pc-btn", "奖励入口", { role: "btn", params: { sec: "3", motion: "fade" } }),
+  ] }]);
+  const mobile = page("mobile", [{ number: 2, modules: [
+    group("mobile-btn", "奖励入口", { role: "btn", params: { sec: "3", motion: "slide" } }),
+  ] }]);
+  const result = sameModulesOf(pc, mobile);
+  assert.deepEqual(result.ambiguous, []);
+  assert.deepEqual(result.unmatched.filter((row) => ["pc-btn", "mobile-btn"].includes(row.id)), [],
+    JSON.stringify(result.unmatched));
+  assert.ok(pairs(result).some(([pcId, mobileId]) => pcId === "pc-btn" && mobileId === "mobile-btn"),
+    JSON.stringify(result));
+});
+
+test("sameModules：@link 值含 &/= 与白名单键碰撞时，两个按钮是不同模块", () => {
+  const pc = page("pc", [{ number: 2, modules: [
+    group("pc-btn-collide", "领奖", { role: "btn", params: { link: "x&sec=2" } }),
+    group("pc-btn-plain", "领奖", { role: "btn", params: { link: "x", sec: "2" } }),
+  ] }]);
+  const mobile = page("mobile", [{ number: 2, modules: [
+    group("mobile-btn-collide", "领奖", { role: "btn", params: { link: "x&sec=2" } }),
+    group("mobile-btn-plain", "领奖", { role: "btn", params: { link: "x", sec: "2" } }),
+  ] }]);
+  const result = sameModulesOf(pc, mobile);
+  assert.deepEqual(result.ambiguous, [], JSON.stringify(result.ambiguous));
+  assert.ok(pairs(result).some(([pcId, mobileId]) => pcId === "pc-btn-collide" && mobileId === "mobile-btn-collide"),
+    JSON.stringify(result));
+  assert.ok(pairs(result).some(([pcId, mobileId]) => pcId === "pc-btn-plain" && mobileId === "mobile-btn-plain"),
+    JSON.stringify(result));
+  const keys = result.paired.map((row) => row.key);
+  // 两个键必须不同：碰撞键被 percent-encode，裸键保持可读外形。
+  const collideKey = keys.find((key) => key.includes("link=x"));
+  assert.ok(keys.some((key) => key.includes("link=x%26sec%3D2")), JSON.stringify(keys));
+  assert.ok(keys.some((key) => key.includes("link=x&sec=2")), JSON.stringify(keys));
+});
+
+test("sameModules：值 percent-encode 后无参关键词剥离正则仍按 @k=v 外形命中", async () => {
+  // one-page same-modules.mjs 的剥离正则要求尾参外形保持 @key=value（值不含 @）。
+  const { pairEnds } = await import("../../../one-page/src/same-modules.mjs");
+  const pc = page("pc", [{ number: 2, modules: [
+    group("pc-btn", "领奖", { role: "btn", params: { link: "x&sec=2" } }),
+  ] }]);
+  const result = pairEnds({
+    platform: "pc+mobile", pc, mobile: page("mobile", [{ number: 2, modules: [] }]),
+    pairingConfig: { singleEnd: ["btn/领奖"] },
+  });
+  assert.deepEqual(result.unmatchedDual, [], JSON.stringify(result));
+  assert.ok(result.trueSingleEnd.some((row) => row.id === "pc-btn"));
+});

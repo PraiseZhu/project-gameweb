@@ -89,17 +89,19 @@ function applyButtonAction(config, card, value, style) {
 function applyCarousel(config, card, value) {
   const kind = value.kind || value.choice;
   for (const loc of card.locations || []) {
-    if (!loc.ref) continue;
+    // 按页实例绑定：component: 引用会展开到所有同组件实例，写成节点引用才不会互相覆盖。
+    const ref = loc.nodeId ? `node:${loc.nodeId}` : loc.ref;
+    if (!ref) continue;
     if (!config.bindings) config.bindings = {};
     if (kind === 'cards') {
       const perPage = value.perPage;
-      config.bindings[loc.ref] = {
-        ...(config.bindings[loc.ref] || {}),
+      config.bindings[ref] = {
+        ...(config.bindings[ref] || {}),
         pagination: { kind: 'cards', list: value.list, perPage },
       };
     } else if (kind === 'panels') {
-      config.bindings[loc.ref] = {
-        ...(config.bindings[loc.ref] || {}),
+      config.bindings[ref] = {
+        ...(config.bindings[ref] || {}),
         pagination: { kind: 'panels', panels: value.panels },
       };
     } else {

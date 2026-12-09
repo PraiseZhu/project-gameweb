@@ -116,12 +116,32 @@ function langsKeyOf(node) {
   return (Array.isArray(node?.langs) ? node.langs.filter(Boolean) : []).join(",");
 }
 
+// 模块身份参数白名单：只有动作参数（@sec / @link / @go）决定「这是不是同一个模块」。
+// 表现参数（如 @motion）两端可以不同，纳入身份键会把同一模块错拆成 unmatchedDual。
+const MODULE_IDENTITY_PARAMS = Object.freeze(["sec", "link", "go"]);
+
+function moduleParamKeyOf(node) {
+  const params = node?.params && typeof node.params === "object" && !Array.isArray(node.params)
+    ? node.params : {};
+  return MODULE_IDENTITY_PARAMS
+    .map((name) => [name, params[name]])
+    .filter(([, value]) => value != null && String(value) !== "")
+    // 值必须 encodeURIComponent：原样拼接时 @link="x&sec=2" 与 @link=x@sec=2 会撞成同一键。
+    // 键来自白名单字面量，编码后整串不含 @ & =，one-page 的尾部参数剥离正则仍按外形识别。
+    .map(([name, value]) => `${name}=${encodeURIComponent(String(value))}`)
+    .sort()
+    .join("&");
+}
+
 function moduleKeyOf(node) {
   if (node?.status !== "determined" || !CROSS_END_MODULE_ROLES.includes(node.role)) return null;
   const label = String(node.label ?? "").trim() || String(node.name ?? "").replace(/^[^/]+\//, "").trim();
   if (!label) return null;
   const langs = langsKeyOf(node);
-  return langs ? `${node.role}/${label}@lang=${langs}` : `${node.role}/${label}`;
+  // 动作参数（@sec / @link / @go）决定模块身份：同名按钮点不同分区就是不同模块，不能折叠成一组歧义。
+  const paramKey = moduleParamKeyOf(node);
+  const base = paramKey ? `${node.role}/${label}@${paramKey}` : `${node.role}/${label}`;
+  return langs ? `${base}@lang=${langs}` : base;
 }
 
 function sectionNumberOf(node) {
