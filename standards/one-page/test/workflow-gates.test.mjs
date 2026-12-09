@@ -14,6 +14,7 @@ import { checkedReferences } from '../src/c-check/references.mjs';
 import { byteDigest, HANDOFF_CONSUMER, isDigest } from '../src/handoff-check.mjs';
 import { pixelScope, criticalModules } from '../src/c-check/pixel-scope.mjs';
 import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
+import { skipWithoutPlaywright } from './helpers/env.mjs';
 
 const ISOLATED_FONT_DISCOVERY = Object.freeze({ directories: [] });
 const runBSupplement = (options = {}) => runBSupplementRaw({ fontDiscovery: ISOLATED_FONT_DISCOVERY, ...options });
@@ -343,10 +344,13 @@ test('c:references 物理隔离校验拦截 Windows 分隔符与符号链接祖�
   }
 });
 
-test('Chromium 硬依赖可解析到本机 Chrome，不再静默依赖人工环境变量', async () => {
+test('Chromium 硬依赖可解析到本机 Chrome，不再静默依赖人工环境变量', { skip: skipWithoutPlaywright() }, async () => {
   const loaded = await launchChromium(null, { headless: true });
   try {
-    assert.match(loaded.executablePath, /Google Chrome\.app\/Contents\/MacOS\/Google Chrome$/);
+    assert.ok(loaded.executablePath && existsSync(loaded.executablePath));
+    if (process.platform === 'darwin') {
+      assert.match(loaded.executablePath, /Google Chrome\.app\/Contents\/MacOS\/Google Chrome$/);
+    }
     assert.equal(typeof loaded.browser.version, 'function');
     assert.match(await loaded.browser.version(), /^\d+\./);
   } finally {

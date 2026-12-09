@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { skipWithoutPlaywright } from './helpers/env.mjs';
 import test from 'node:test';
 import { buildPage, fontWeightDescriptor } from '../src/c-page-render.mjs';
 import { auditDataPresentation } from '../src/c-check/data-presentation.mjs';
@@ -30,7 +31,7 @@ function pageFrom(nodes,modals=[],assets=[]) {
     inventories:{mobile:{nodes,attachments:{modals},fonts,relations:[]}}});
 }
 
-test('V1 全屏弹窗遮住原页，等价链接图标保留单一键盘入口与原尺寸', async () => {
+test('V1 全屏弹窗遮住原页，等价链接图标保留单一键盘入口与原尺寸', { skip: skipWithoutPlaywright() }, async () => {
   const screen = figmaNode('screen','sec',null,rect(0,0,750,1624),{label:'1'});
   const scope = 'modal:overlay';
   const link = {type:'open-link',key:'channel',url:'https://destination.fixture.internal/'};
@@ -69,7 +70,7 @@ test('V1 全屏弹窗遮住原页，等价链接图标保留单一键盘入口�
   } finally { await browser.close(); }
 });
 
-test('短视口导航使用单层全宽背景，滚动后可点击底部链接', async () => {
+test('短视口导航使用单层全宽背景，滚动后可点击底部链接', { skip: skipWithoutPlaywright() }, async () => {
   const screen = figmaNode('screen','sec',null,rect(0,0,750,1624),{label:'1'});
   const scope = 'modal:overlay';
   const dialog = figmaNode('overlay','modal',null,screen.box,{scope});
@@ -144,7 +145,7 @@ test('V3–V6 版面保留数字矢量前缀、字距、变量字重、大小写
 });
 
 
-test('V6 数据态分页审计接受隐藏装饰，并拒绝可见或可聚焦的装饰', async () => {
+test('V6 数据态分页审计接受隐藏装饰，并拒绝可见或可聚焦的装饰', { skip: skipWithoutPlaywright() }, async () => {
   const {browser} = await launchChromium();
   try {
     const page = await browser.newPage();

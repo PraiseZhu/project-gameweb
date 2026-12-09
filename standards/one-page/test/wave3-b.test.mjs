@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { combineSkip, ensureTmpDir, skipWithoutLocalFixtures, skipWithoutPlaywright } from './helpers/env.mjs';
 import test from 'node:test';
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -139,7 +140,7 @@ test('xdsite Worker 调试脚本同源读取且 real/sample 字节不变', async
   assert.equal((await get('/product/debug/js/config.js?x=1')).status, 404);
 });
 
-test('Chromium 调试抽屉改行、改外链、重置且不污染分享', async () => {
+test('Chromium 调试抽屉改行、改外链、重置且不污染分享', { skip: skipWithoutPlaywright() }, async () => {
   const root = mkdtempSync(join(tmpdir(),'w3b-browser-'));
   const { mkdirSync } = await import('node:fs');
   const { createHash } = await import('node:crypto');
@@ -239,7 +240,7 @@ test('Chromium 调试抽屉改行、改外链、重置且不污染分享', async
   } finally { await browser?.close(); await preview.close(); rmSync(root,{ recursive:true, force:true }); }
 });
 
-test('只改一个列表时保留其余列表、分支字段和视频外链', async () => {
+test('只改一个列表时保留其余列表、分支字段和视频外链', { skip: skipWithoutPlaywright() }, async () => {
   const local = compactContract({ fields:[
     { path:'featuredPlayers', bindingKind:'list', target:'list', valueTypes:['array'] },
     { path:'featuredPlayers.*.name', bindingKind:'field', target:'text', valueTypes:['string'] },
@@ -334,7 +335,7 @@ test('只改一个列表时保留其余列表、分支字段和视频外链', as
   } finally { await browser?.close(); await preview.close(); rmSync(root,{ recursive:true, force:true }); }
 });
 
-test('C2 页面经 G/H 组装后逐字节不变且不含调试壳', async () => {
+test('C2 页面经 G/H 组装后逐字节不变且不含调试壳', { skip: skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/c2gen/c2.r28/c2-build-meta.json') }, async () => {
   const pack = join(repoRoot, 'runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/c2gen/c2.r28');
   const meta = JSON.parse(readFileSync(pack + '/c2-build-meta.json'));
   const root = mkdtempSync(join(tmpdir(),'w3b-gh-'));
@@ -356,7 +357,7 @@ test('C2 页面经 G/H 组装后逐字节不变且不含调试壳', async () => 
   rmSync(root,{ recursive:true, force:true });
 });
 
-test('真实 c2.r28 在 d-preview 中只改一个列表并保留当前屏', { timeout:240000 }, async () => {
+test('真实 c2.r28 在 d-preview 中只改一个列表并保留当前屏', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/c2gen/c2.r28/c2-build-meta.json')), timeout:240000 }, async () => {
   const run = join(repoRoot, 'runs/2026-12-03-FMGPo4jD-1429-3019-798d5989');
   const preview = await startPreview({
     pagePack: run + '/c2gen/c2.r28',
@@ -415,11 +416,11 @@ test('真实 c2.r28 在 d-preview 中只改一个列表并保留当前屏', { ti
     await page.locator('#reset-debug').click();
     await page.locator('#product[data-locale-state=ready]').waitFor();
     assert.equal((await (await fetch(origin + '/product/sample-0/__data__')).json()).featuredPlayers.length, 4);
-    writeFileSync(join(repoRoot,'_tmp/w3b-real-preview.json'), JSON.stringify({ screen, featured:1, videos:4, digest:exported.debug[0].debugDraftDigest }, null, 2));
+    writeFileSync(join(ensureTmpDir(),'w3b-real-preview.json'), JSON.stringify({ screen, featured:1, videos:4, digest:exported.debug[0].debugDraftDigest }, null, 2));
   } finally { await browser?.close(); await preview.close(); }
 });
 
-test('真实页面经本地 xdsite Worker 调试，非法字段被拒', { timeout:180000 }, async () => {
+test('真实页面经本地 xdsite Worker 调试，非法字段被拒', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/c2gen/c2.r28/c2-build-meta.json')), timeout:180000 }, async () => {
   const run = join(repoRoot, 'runs/2026-12-03-FMGPo4jD-1429-3019-798d5989');
   const meta = JSON.parse(readFileSync(run + '/c2gen/c2.r28/c2-build-meta.json'));
   const dataContract = compactContract(JSON.parse(readFileSync(run + '/b3.r5/production/data-contract.json')), JSON.parse(readFileSync(run + '/b3.r5/production/obligations.json')));
@@ -491,6 +492,6 @@ test('真实页面经本地 xdsite Worker 调试，非法字段被拒', { timeou
     assert.equal(rejected.status, 422);
     assert.equal(rejected.body.includes('"bad"'), false);
     assert.equal((await (await fetch(origin + '/product/sample-0/__data__')).json()).featuredPlayers.length, 4);
-    writeFileSync(join(repoRoot,'_tmp/w3b-real-worker.json'), JSON.stringify({ screen, featured:1, videos:4, rejected:true }, null, 2));
+    writeFileSync(join(ensureTmpDir(),'w3b-real-worker.json'), JSON.stringify({ screen, featured:1, videos:4, rejected:true }, null, 2));
   } finally { await browser?.close(); await new Promise((resolve) => server.close(resolve)); }
 });

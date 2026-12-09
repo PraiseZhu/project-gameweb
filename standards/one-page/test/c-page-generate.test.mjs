@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { pillowPython } from './helpers/python.mjs';
+import { combineSkip, loadPngClass, skipWithoutPlaywright, skipWithoutPngjs } from './helpers/env.mjs';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { once } from 'node:events';
@@ -1653,12 +1654,12 @@ async function browserAssertions(origin) {
   console.log('C2_BROWSER_PASS');
 }
 
-test('G5 C3 到 D/C4 的双端实例面板贯通，含 W2 单页禁用与变体字段', { timeout:compositeCaseMs }, async (context) => {
+test('G5 C3 到 D/C4 的双端实例面板贯通，含 W2 单页禁用与变体字段', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutPngjs()), timeout:compositeCaseMs }, async (context) => {
   const { runCReferences } = await import('../src/c-references.mjs');
   const { inspectAcceptance } = await import('../src/d-proof.mjs');
   const { designInstruction } = await import('../src/d-accept.mjs');
   const { sharedExpansion, verifySharedExpansion } = await import('../src/c-patch-expansion.mjs');
-  const { PNG } = await import('../../stop1-figma-pixel/tool/node_modules/pngjs/lib/png.js');
+  const PNG = loadPngClass();
   const ref = (id) => 'node:' + id;
   const backgroundPng = new PNG({width:3840,height:2160});
   for (let i=0;i<backgroundPng.data.length;i+=4) backgroundPng.data.set([10,11,16,255],i);

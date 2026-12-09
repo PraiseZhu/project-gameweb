@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { skipWithoutPlaywright, skipWithoutPngjs } from './helpers/env.mjs';
 import test from 'node:test';
 import { createRequire } from 'node:module';
 import { launchChromium, resolveModule } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
@@ -28,7 +29,7 @@ test('只对贴边且占满宿主的固定条启用通栏', () => {
   assert.equal(viewportRail({...node,parentBox:{x:0,y:201,w:800,h:50}},host),null);
 });
 
-test('独立指示条重放拒绝一目标像素偏移、缺少锁版图层及伪造统计', () => {
+test('独立指示条重放拒绝一目标像素偏移、缺少锁版图层及伪造统计', { skip: skipWithoutPngjs() }, () => {
   const PNG=createRequire(import.meta.url)(resolveModule('pngjs')).PNG;
   const pixels=(w,h,art)=>{
     const image=new PNG({width:w,height:h});
@@ -66,7 +67,7 @@ test('独立指示条重放拒绝一目标像素偏移、缺少锁版图层及�
   assert.throws(()=>replay({...proof,native:{...proof.native,sha256:'0'.repeat(64)}},false),/源图 SHA-256/);
 });
 
-test('深色和纯白图形按钮提亮、复原、禁用与键盘可见聚焦均可观察',async()=>{
+test('深色和纯白图形按钮提亮、复原、禁用与键盘可见聚焦均可观察', { skip: skipWithoutPlaywright() },async()=>{
   const {browser}=await launchChromium();
   try {
     const page=await browser.newPage({viewport:{width:1200,height:750}});
@@ -94,7 +95,7 @@ test('深色和纯白图形按钮提亮、复原、禁用与键盘可见聚焦�
   } finally {await browser.close();}
 });
 
-test('经典滚动条环境下菜单末项可命中且隐藏两轴原生滚动条',async()=>{
+test('经典滚动条环境下菜单末项可命中且隐藏两轴原生滚动条', { skip: skipWithoutPlaywright() },async()=>{
   const {browser}=await launchChromium(null,{ignoreDefaultArgs:['--hide-scrollbars'],args:['--disable-features=OverlayScrollbar,OverlayScrollbars']});
   try {
     const page=await browser.newPage({viewport:{width:1200,height:400}});
@@ -116,7 +117,7 @@ test('经典滚动条环境下菜单末项可命中且隐藏两轴原生滚动�
   } finally {await browser.close();}
 });
 
-test('全屏弹窗短视口滚至末项时关闭按钮留在同一弹窗且保持命中',async()=>{
+test('全屏弹窗短视口滚至末项时关闭按钮留在同一弹窗且保持命中', { skip: skipWithoutPlaywright() },async()=>{
   const {browser}=await launchChromium();
   try {
     const page=await browser.newPage({viewport:{width:320,height:568}});
@@ -147,7 +148,7 @@ test('全屏弹窗短视口滚至末项时关闭按钮留在同一弹窗且保�
   } finally {await browser.close();}
 });
 
-test('菜单自然高度放得下时首末项无需滚动，压成 30px 即使滚到底可点也拒绝',async()=>{
+test('菜单自然高度放得下时首末项无需滚动，压成 30px 即使滚到底可点也拒绝', { skip: skipWithoutPlaywright() },async()=>{
   const {browser}=await launchChromium();
   try {
     const page=await browser.newPage({viewport:{width:1280,height:1080}});
@@ -190,7 +191,7 @@ test('通栏满宽底图的绘图层跟着外框拉满', () => {
   assert.match(product.files['cn.html'], /data-rail-bleed="1"/);
 });
 
-test('外框已满宽但内部图未铺到右缘时通栏门禁拒签', async () => {
+test('外框已满宽但内部图未铺到右缘时通栏门禁拒签', { skip: skipWithoutPlaywright() }, async () => {
   const { browser } = await launchChromium();
   try {
     const page = await browser.newPage({ viewport:{ width:400, height:300 } });
@@ -209,7 +210,7 @@ test('外框已满宽但内部图未铺到右缘时通栏门禁拒签', async ()
   } finally { await browser.close(); }
 });
 
-test('关闭按钮跟着居中窄列时横屏门禁拒签', async () => {
+test('关闭按钮跟着居中窄列时横屏门禁拒签', { skip: skipWithoutPlaywright() }, async () => {
   const { browser } = await launchChromium();
   try {
     const page = await browser.newPage({ viewport:{ width:375, height:812 } });

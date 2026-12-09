@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { servePreview } from '../src/d-preview.mjs';
 import { byteDigest } from '../src/handoff-check.mjs';
 import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
+import { ensureTmpDir, skipWithoutPlaywright } from './helpers/env.mjs';
 import { shareState } from '../qa-shell/qa-chrome.mjs';
 
 test('QA 分享 fragment 拒绝重复键、未知键和超界值', () => {
@@ -15,8 +16,8 @@ test('QA 分享 fragment 拒绝重复键、未知键和超界值', () => {
     assert.equal(shareState(bad,limits),null);
 });
 
-test('QA 第二幅平铺的非默认态点选、独立分享重放及草稿隔离', async () => {
-  const root = mkdtempSync(fileURLToPath(new URL('../../../_tmp/w2p4-shell-',import.meta.url)));
+test('QA 第二幅平铺的非默认态点选、独立分享重放及草稿隔离', { skip: skipWithoutPlaywright() }, async () => {
+  const root = mkdtempSync(join(ensureTmpDir(),'w2p4-shell-'));
   const product = join(root,'page');
   mkdirSync(product);
   const nodes = ['pc','mobile'].flatMap((end) => {

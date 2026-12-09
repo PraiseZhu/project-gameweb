@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { combineSkip, ensureTmpDir, skipWithoutLocalFixtures, skipWithoutPlaywright } from './helpers/env.mjs';
 import test from 'node:test';
 import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -218,7 +219,7 @@ test('首屏按屏号而不是数组顺序，动作目标按 scope 和 id 解析
   assert.ok(offset.left < 0 && offset.top < 0);
 });
 
-test('正式包删掉前景碎片或把首屏图缩成 1 像素会被拒', { timeout: 180000 }, async () => {
+test('正式包删掉前景碎片或把首屏图缩成 1 像素会被拒', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/b3.r5', 'runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/c1.r5-official/assets/manifest.json', 'runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/c2gen/c2.r28/c2-build-meta.json', '_tmp/w2p6/consumer.json')), timeout: 180000 }, async () => {
   const run = join(repoRoot, 'runs/2026-12-03-FMGPo4jD-1429-3019-798d5989');
   const handoff = checkHandoff({ pack: join(run, 'b3.r5'), expectVersion: '17e3a4d3a486360314fa1a4f754fda81790e8f358786dcc4e3c9a35c3e00f54a', scopeVersion: 'a3eb375bfa5c8abeaa8121b6c88ec3f2ed2a4b44022a48ed12214820b2aa6a3f', consumerContract: join(repoRoot, '_tmp/w2p6/consumer.json') }, { includePayloads: true });
   const inventory = JSON.parse(handoff.payloads.get(endFile('mobile'))).inventory;
@@ -269,7 +270,7 @@ test('正式包删掉前景碎片或把首屏图缩成 1 像素会被拒', { tim
   }
 });
 
-test('2 倍裁切和分数坐标不能拆出和原图不同的像素', { timeout: 120000 }, async () => {
+test('2 倍裁切和分数坐标不能拆出和原图不同的像素', { skip: skipWithoutPlaywright(), timeout: 120000 }, async () => {
   const node = { parentBox: { x: 14.25, y: 10.5, w: 80, h: 60 }, pageBox: { x: 14.25, y: 10.5, w: 80, h: 60 }, clipsContent: true, part: 'foreground' };
   const asset = { x: 9.25, y: 7.5, w: 90, h: 70 };
   const paint = (scale) => {
@@ -316,7 +317,7 @@ test('2 倍裁切和分数坐标不能拆出和原图不同的像素', { timeout
       await page.waitForFunction(() => [...document.images].every((image) => image.complete && image.naturalWidth > 0));
       const left = await page.locator('#reference').screenshot({ type: 'png' });
       const right = await page.locator('#split').screenshot({ type: 'png' });
-      const dir = join(repoRoot, '_tmp/w5');
+      const dir = ensureTmpDir('w5');
       writeFileSync(join(dir, 'rgba-' + scale + '-a.png'), left);
       writeFileSync(join(dir, 'rgba-' + scale + '-b.png'), right);
       const compared = spawnSync('python3', ['-c', 'from PIL import Image; a=list(Image.open("' + join(dir, 'rgba-' + scale + '-a.png') + '").convert("RGBA").getdata()); b=list(Image.open("' + join(dir, 'rgba-' + scale + '-b.png') + '").convert("RGBA").getdata()); print(sum(p!=q for p,q in zip(a,b)))'], { encoding: 'utf8' });
@@ -325,7 +326,7 @@ test('2 倍裁切和分数坐标不能拆出和原图不同的像素', { timeout
   } finally { await browser.close(); }
 });
 
-test('异屏侧栏和同号异范围弹层点到正确的一块', { timeout: 60000 }, async () => {
+test('异屏侧栏和同号异范围弹层点到正确的一块', { skip: skipWithoutPlaywright(), timeout: 60000 }, async () => {
   const box = { w: 1920, h: 1080 };
   const screen = (n) => ({ id: 's' + n, role: 'sec', label: String(n), name: 'sec/' + n, scope: 'page', box });
   const side = { id: 'side', role: 'fix', parentId: 's2', scope: 'page', parentBox: { x: 1800, y: 200, w: 80, h: 360 } };

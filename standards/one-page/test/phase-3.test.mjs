@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { PNG } from '../../stop1-figma-pixel/tool/node_modules/pngjs/lib/png.js';
+import { loadPngClass, skipWithoutPlaywright, skipWithoutPngjs } from './helpers/env.mjs';
 import { compareOnePage } from '../../stop1-figma-pixel/tool/src/one-page-pixel.mjs';
 import { instancePageBox } from '../src/c-page-render.mjs';
 import { panelGeometry, pixelScope } from '../src/c-check/pixel-scope.mjs';
@@ -57,7 +57,8 @@ test('G4/G5 分段验收拒绝遗漏展开证据或真实面板断言，C4 扩�
   assert.throws(() => verifySharedExpansion(meta,{pixels:report.pixels.slice(0,1)},expansion),/缺同版/);
 });
 
-test('G5 面板 PNG 无遮罩，Stage D 校验尺寸、摘要和像素指纹', async (context) => {
+test('G5 面板 PNG 无遮罩，Stage D 校验尺寸、摘要和像素指纹', { skip: skipWithoutPngjs() }, async (context) => {
+  const PNG = loadPngClass();
   const root=mkdtempSync(join(process.cwd(),'.phase-3-fixture-'));
   context.after(() => rmSync(root,{recursive:true,force:true}));
   const imageSize={width:5,height:8};
@@ -98,7 +99,7 @@ test('G6 底栏按版面归底，真正居中的社媒栏继续居中', async ()
   }
 });
 
-test('G4 Chromium 拒绝缺 opener 或展开后不可点的菜单', async () => {
+test('G4 Chromium 拒绝缺 opener 或展开后不可点的菜单', { skip: skipWithoutPlaywright() }, async () => {
   const {launchChromium}=await import('../../stop1-figma-pixel/tool/src/resolve-playwright.mjs');
   const {prepareInstanceCapture}=await import('../src/c-check/browser-audit.mjs');
   const {browser}=await launchChromium();

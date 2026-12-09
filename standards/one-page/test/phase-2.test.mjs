@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { skipWithoutPlaywright } from './helpers/env.mjs';
 import { test } from 'node:test';
 import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
 import { contentChecks } from '../src/c-check/browser-audit.mjs';
@@ -34,7 +35,7 @@ test('G1 C4 原子更新正文和蓝本，拒绝重号、孤立和漂移', () =>
   }
 });
 
-test('G1 Chromium 正文和 Fragment 独立核验，C4 后 E 文案同步与 H31 注入', async () => {
+test('G1 Chromium 正文和 Fragment 独立核验，C4 后 E 文案同步与 H31 注入', { skip: skipWithoutPlaywright() }, async () => {
   const { browser } = await launchChromium();
   try {
     const page = await browser.newPage();
@@ -93,7 +94,7 @@ test('G2 仅放行同组件集且具备确定页面宿主的结构根', () => {
   assert.equal(check().get('panel:trace'),'fail');
 });
 
-test('G10 Chromium 横拖和纵滑保留点击保护，键盘切屏解除', async () => {
+test('G10 Chromium 横拖和纵滑保留点击保护，键盘切屏解除', { skip: skipWithoutPlaywright() }, async () => {
   const { browser } = await launchChromium();
   try {
     const page = await browser.newPage({ viewport:{ width:390,height:844 }, isMobile:true, hasTouch:true,reducedMotion:'reduce' });

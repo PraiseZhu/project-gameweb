@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { combineSkip, skipWithoutLocalFixtures, skipWithoutPlaywright } from './helpers/env.mjs';
 import test from 'node:test';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -29,7 +30,7 @@ function preview() {
   });
 }
 
-test('右侧改字能应用到画布，隐藏标签会自动打开', { timeout: 180000 }, async () => {
+test('右侧改字能应用到画布，隐藏标签会自动打开', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/b3.r5', '_tmp/w2p6/consumer.json')), timeout: 180000 }, async () => {
   const server = await preview();
   const { browser } = await launchChromium(repoRoot, { headless: true });
   try {
@@ -69,7 +70,7 @@ test('右侧改字能应用到画布，隐藏标签会自动打开', { timeout: 
   }
 });
 
-test('空列表直编是新增按钮，不是左上角小方框', { timeout: 240000 }, async () => {
+test('空列表直编是新增按钮，不是左上角小方框', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/b3.r5', '_tmp/w2p6/consumer.json')), timeout: 240000 }, async () => {
   const server = await preview();
   const { browser } = await launchChromium(repoRoot, { headless: true });
   try {
@@ -137,7 +138,7 @@ test('空列表直编是新增按钮，不是左上角小方框', { timeout: 240
   }
 });
 
-test('视频清空后用设计稿的空状态', { timeout: 180000 }, async () => {
+test('视频清空后用设计稿的空状态', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/b3.r5', '_tmp/w2p6/consumer.json')), timeout: 180000 }, async () => {
   const server = await preview();
   const { browser } = await launchChromium(repoRoot, { headless: true });
   try {
@@ -205,7 +206,7 @@ test('视频清空后用设计稿的空状态', { timeout: 180000 }, async () =>
   }
 });
 
-test('连续两张图可以直接应用到画布', { timeout: 300000 }, async () => {
+test('连续两张图可以直接应用到画布', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/b3.r5', '_tmp/w2p6/consumer.json', '_tmp/w7-quadrant.png', '_tmp/w9-noisy.png')), timeout: 300000 }, async () => {
   const server = await preview();
   const { browser } = await launchChromium(repoRoot, { headless: true });
   try {

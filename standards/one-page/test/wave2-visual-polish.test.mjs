@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import test from 'node:test';
 import { launchChromium, resolveModule } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
+import { combineSkip, skipWithoutPlaywright, skipWithoutPngjs } from './helpers/env.mjs';
 import { buildPage } from '../src/c-page-render.mjs';
 import { generateSamples } from '../src/data-contract.mjs';
 
@@ -23,7 +24,7 @@ test('QA 短值首字符显示序号，同行区分组别，长文案使用独�
   assert.ok(long.regionOne[0].name.length>100 && long.regionOne[0].date.length>100);
 });
 
-test('Chromium 双端姓名、比分和日期可见且不越界，缺链接提示可读',async()=>{
+test('Chromium 双端姓名、比分和日期可见且不越界，缺链接提示可读',{ skip: combineSkip(skipWithoutPlaywright(), skipWithoutPngjs()) },async()=>{
   const box=(x,y,w,h)=>({x,y,w,h});
   const inventory=end=>{
     const unit=end==='pc'?2:1;

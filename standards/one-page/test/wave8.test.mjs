@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { combineSkip, skipWithoutLocalFixtures, skipWithoutPlaywright } from './helpers/env.mjs';
 import test from 'node:test';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -56,7 +57,7 @@ function signedPreview() {
   });
 }
 
-test('原位直编和空列表', { timeout: 240000 }, async () => {
+test('原位直编和空列表', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/b3.r5', '_tmp/w2p6/consumer.json', '_tmp/w7-quadrant.png')), timeout: 240000 }, async () => {
   const preview = await signedPreview();
   const { browser } = await launchChromium(repoRoot, { headless: true });
   try {
@@ -182,7 +183,7 @@ test('原位直编和空列表', { timeout: 240000 }, async () => {
   }
 });
 
-test('右侧文字输入会定位并实时改到页面上', { timeout: 180000 }, async () => {
+test('右侧文字输入会定位并实时改到页面上', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/b3.r5', '_tmp/w2p6/consumer.json')), timeout: 180000 }, async () => {
   const preview = await signedPreview();
   const { browser } = await launchChromium(repoRoot, { headless: true });
   try {
@@ -221,7 +222,7 @@ test('右侧文字输入会定位并实时改到页面上', { timeout: 180000 },
   }
 });
 
-test('右侧换图后在页面原位裁切', { timeout: 180000 }, async () => {
+test('右侧换图后在页面原位裁切', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/b3.r5', '_tmp/w2p6/consumer.json', '_tmp/w7-quadrant.png')), timeout: 180000 }, async () => {
   const preview = await signedPreview();
   const { browser } = await launchChromium(repoRoot, { headless: true });
   try {
@@ -293,7 +294,7 @@ test('右侧换图后在页面原位裁切', { timeout: 180000 }, async () => {
   }
 });
 
-test('未应用的预览会收回，上传失败会说清楚', { timeout: 180000 }, async () => {
+test('未应用的预览会收回，上传失败会说清楚', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/b3.r5', '_tmp/w2p6/consumer.json', '_tmp/w7-quadrant.png')), timeout: 180000 }, async () => {
   const preview = await signedPreview();
   const { browser } = await launchChromium(repoRoot, { headless: true });
   try {
@@ -354,7 +355,7 @@ test('未应用的预览会收回，上传失败会说清楚', { timeout: 180000
   }
 });
 
-test('Esc 和点选位置关闭抽屉时未应用预览会收回', { timeout: 180000 }, async () => {
+test('Esc 和点选位置关闭抽屉时未应用预览会收回', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/b3.r5', '_tmp/w2p6/consumer.json')), timeout: 180000 }, async () => {
   const preview = await signedPreview();
   const { browser } = await launchChromium(repoRoot, { headless: true });
   try {
@@ -400,7 +401,7 @@ test('Esc 和点选位置关闭抽屉时未应用预览会收回', { timeout: 18
   }
 });
 
-test('提交成功后切标签不会把已保存的字改回去', { timeout: 180000 }, async () => {
+test('提交成功后切标签不会把已保存的字改回去', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/b3.r5', '_tmp/w2p6/consumer.json')), timeout: 180000 }, async () => {
   const preview = await signedPreview();
   const { browser } = await launchChromium(repoRoot, { headless: true });
   const text = 'W8_COMMIT_KEEP';

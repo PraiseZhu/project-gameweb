@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { combineSkip, loadPngClass, skipWithoutPlaywright, skipWithoutPngjs } from './helpers/env.mjs';
 import test from 'node:test';
 import { buildPage } from '../src/c-page-render.mjs';
 import { runtime } from '../src/c-page-runtime.mjs';
@@ -22,7 +23,7 @@ test('重复导航不按顺序改目标，新配置拒绝测试外链', () => {
   assert.throws(build,/生产外链含测试地址/);
 });
 
-test('链接鼠键三态、末屏箭头循环、数据隐藏当前屏与导航同步', async () => {
+test('链接鼠键三态、末屏箭头循环、数据隐藏当前屏与导航同步', { skip: skipWithoutPlaywright() }, async () => {
   const {browser} = await launchChromium();
   try {
     const page = await browser.newPage({reducedMotion:'reduce'});
@@ -75,7 +76,7 @@ test('链接鼠键三态、末屏箭头循环、数据隐藏当前屏与导航�
   } finally { await browser.close(); }
 });
 
-test('分页审计拒绝空态露箭头、单页全亮和多页不能恢复', async () => {
+test('分页审计拒绝空态露箭头、单页全亮和多页不能恢复', { skip: skipWithoutPlaywright() }, async () => {
   const { auditDataPresentation } = await import('../src/c-check/data-presentation.mjs');
   const { browser } = await launchChromium();
   try {
@@ -96,10 +97,10 @@ test('分页审计拒绝空态露箭头、单页全亮和多页不能恢复', as
 });
 
 
-test('原稿禁用图层只接受同组件集显式变体，合成保留原色', async () => {
+test('原稿禁用图层只接受同组件集显式变体，合成保留原色', { skip: skipWithoutPngjs() }, async () => {
   const { authoredDisabledArrow } = await import('../src/c2-contract.mjs');
   const { composeDisabledArrows } = await import('../src/c-check/references.mjs');
-  const { PNG } = await import('../../stop1-figma-pixel/tool/node_modules/pngjs/lib/png.js');
+  const PNG = loadPngClass();
   const scope = 'component-set:set';
   const arrow = {id:'arrow',scope:'page',box:{w:1,h:1}};
   const root = {id:'disabled',scope};
@@ -128,7 +129,7 @@ test('原稿禁用图层只接受同组件集显式变体，合成保留原色',
   assert.throws(() => composeDisabledArrows(bright,background,[{region:[0,0,1,1],arrow:authored}]),/无法复现/);
 });
 
-test('未命名有图按钮进入 B 素材计划，可见文字排除并沿用版本化降亮', async () => {
+test('未命名有图按钮进入 B 素材计划，可见文字排除并沿用版本化降亮', { skip: skipWithoutPngjs() }, async () => {
   const {assetPlan}=await import('../src/handoff-check.mjs');
   const parent={id:'arrow',scope:'page',role:'btn',status:'determined',visualFingerprint:'a'.repeat(64)};
   const art={id:'unknown',scope:'page',parentId:'arrow',type:'RECTANGLE',status:'unknown',box:{w:100,h:100},style:{fills:[{type:'IMAGE'}]}};
@@ -136,15 +137,15 @@ test('未命名有图按钮进入 B 素材计划，可见文字排除并沿用�
   assert.deepEqual(assetPlan({pc:inventory}).map(({nodeId,exportPolicy})=>[nodeId,exportPolicy]),[['arrow',{kind:'button-artwork'}]]);
   assert.deepEqual(assetPlan({pc:{...inventory,nodes:[parent,art,{...art,id:'text',type:'TEXT'}]}}),[]);
   const {composeDisabledArrows}=await import('../src/c-check/references.mjs');
-  const {PNG}=await import('../../stop1-figma-pixel/tool/node_modules/pngjs/lib/png.js');
+  const PNG = loadPngClass();
   const pixel=(value)=>{const image=new PNG({width:1,height:1});image.data.set([value,value,value,255]);return PNG.sync.write(image)};
   const white=pixel(255);
   const result=PNG.sync.read(composeDisabledArrows(white,pixel(10),[{region:[0,0,1,1],arrow:white}]));
   assert.deepEqual([...result.data],[103,103,103,255]);
 });
 
-test('白色箭头的禁用态在浅底、深底均产生可见像素差，分页和行标识保持真实', async () => {
-  const {PNG}=await import('../../stop1-figma-pixel/tool/node_modules/pngjs/lib/png.js');
+test('白色箭头的禁用态在浅底、深底均产生可见像素差，分页和行标识保持真实', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutPngjs()) }, async () => {
+  const PNG = loadPngClass();
   const design={x:0,y:0,w:100,h:60};
   const node=(id,role,parent,props={})=>({id,role,name:id,status:'determined',label:id,scope:'page',
     box:design,parentBox:design,pageBox:design,parentId:parent,
@@ -203,7 +204,7 @@ test('白色箭头的禁用态在浅底、深底均产生可见像素差，分�
   } finally {await browser.close();}
 });
 
-test('导航弹窗 S1 → S3 → S1 同步切换渐变字与底线，保留独立强调并归焦', async () => {
+test('导航弹窗 S1 → S3 → S1 同步切换渐变字与底线，保留独立强调并归焦', { skip: skipWithoutPlaywright() }, async () => {
   const box = (x,y,w,h) => ({x,y,w,h});
   const scope = 'modal:menu';
   const variantScope = 'component-set:nav';
@@ -290,7 +291,7 @@ test('导航弹窗 S1 → S3 → S1 同步切换渐变字与底线，保留独�
   } finally { await browser.close(); }
 });
 
-test('装饰下滑提示不翻屏，只在当前屏跳动并尊重降动效', async () => {
+test('装饰下滑提示不翻屏，只在当前屏跳动并尊重降动效', { skip: skipWithoutPlaywright() }, async () => {
   const {deriveObligations,obligationCards} = await import('../src/obligations.mjs');
   const {applyAnswers} = await import('../src/apply-answers.mjs');
   const box = {x:0,y:0,w:750,h:1450};
@@ -358,9 +359,9 @@ test('装饰下滑提示不翻屏，只在当前屏跳动并尊重降动效', as
   } finally { await browser.close(); }
 });
 
-test('独立禁用参照保留重叠底板并按半像素落位，错底图必拒', async () => {
+test('独立禁用参照保留重叠底板并按半像素落位，错底图必拒', { skip: skipWithoutPngjs() }, async () => {
   const {composeLayeredDisabledArrows} = await import('../src/c-check/references.mjs');
-  const {PNG} = await import('../../stop1-figma-pixel/tool/node_modules/pngjs/lib/png.js');
+  const PNG = loadPngClass();
   const png = (width,height,rgba) => {
     const image = new PNG({width,height});
     for(let i=0;i<width*height;i++) image.data.set(rgba,i*4);

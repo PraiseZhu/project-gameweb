@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { combineSkip, skipWithoutLocalFixtures, skipWithoutPlaywright } from './helpers/env.mjs';
 import test from 'node:test';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -33,7 +34,7 @@ test('左右两个独立水平组不会并成一组', () => {
   assert.deepEqual(groups.map((group) => group.groupId).sort(), ['left', 'right']);
 });
 
-test('整组平移但间距不变时栏边距检查会拒绝', async () => {
+test('整组平移但间距不变时栏边距检查会拒绝', { skip: skipWithoutPlaywright() }, async () => {
   const { browser } = await launchChromium(repoRoot, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 375, height: 812 } });
@@ -66,7 +67,7 @@ test('视口宽度按端放开到 320 和 4096', () => {
   assert.deepEqual(viewportWidthLimits(['pc']), [1025, 4096]);
 });
 
-test('已确认的线下赛标量会进入调试契约', () => {
+test('已确认的线下赛标量会进入调试契约', { skip: skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/b3.r5/production') }, () => {
   const run = join(repoRoot, 'runs/2026-12-03-FMGPo4jD-1429-3019-798d5989');
   const obligations = JSON.parse(readFileSync(join(run, 'b3.r5/production/obligations.json'), 'utf8'));
   const inventories = {
@@ -93,7 +94,7 @@ test('图片地址只接受空、普通外链和本会话上传路径', () => {
   assert.equal(validateDraft(contract, { base: 'real', values: { avatar: 'not-a-url' } }, {}).ok, false);
 });
 
-test('上传只认本会话，坏图和超限会被拒绝', { timeout: 60000 }, async () => {
+test('上传只认本会话，坏图和超限会被拒绝', { skip: skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/c2gen/c2.r31'), timeout: 60000 }, async () => {
   const preview = await servePreview({ pagePack: join(repoRoot, 'runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/c2gen/c2.r31'), debugContract: { fields: [{ path: 'avatar', kind: 'field', target: 'image', types: ['string'], tokens: ['avatar'] }] }, debugSamples: [] }, {
     binding: { language: 'cn', fingerprint: 'c'.repeat(64), pageVersion: 'p', checkVersion: 'c', checkDigest: 'd', scopeVersion: 's', stage: 'C3', files: {} },
     page: { b3: { version: 'b3', digest: 'x' }, scopeVersion: 's', nodes: [], tabBindings: [] },
@@ -133,7 +134,7 @@ function latestOfficialCheck() {
   return { check: join(run, round, dir, 'stage-record.json'), checkVersion: stage.output.version, pagePack: join(run, 'c2gen', pageRound), pageVersion };
 }
 
-test('真实预览壳能打开画布直编，第 4 屏能看到线下赛', { timeout: 180000 }, async () => {
+test('真实预览壳能打开画布直编，第 4 屏能看到线下赛', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/b3.r5', '_tmp/w2p6/consumer.json')), timeout: 180000 }, async () => {
   const run = join(repoRoot, 'runs/2026-12-03-FMGPo4jD-1429-3019-798d5989');
   const signed = latestOfficialCheck();
   const preview = await startPreview({
@@ -230,7 +231,7 @@ test('真实预览壳能打开画布直编，第 4 屏能看到线下赛', { tim
   }
 });
 
-test('跨过 1024 像素切换端时不重载页面', { timeout: 60000 }, async () => {
+test('跨过 1024 像素切换端时不重载页面', { skip: skipWithoutPlaywright(), timeout: 60000 }, async () => {
   const { browser } = await launchChromium(repoRoot, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
@@ -243,7 +244,7 @@ test('跨过 1024 像素切换端时不重载页面', { timeout: 60000 }, async 
   } finally { await browser.close(); }
 });
 
-test('高刷屏转场超过 60 帧后直编层仍会重画', async () => {
+test('高刷屏转场超过 60 帧后直编层仍会重画', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/b3.r5', '_tmp/w2p6/consumer.json')) }, async () => {
   const { browser } = await launchChromium(repoRoot, { headless: true });
   try {
     const page = await browser.newPage();
@@ -302,7 +303,7 @@ function signedPreview() {
   });
 }
 
-test('Gate 2 预览壳角标、直编点击、裁切和上传开关', { timeout: 240000 }, async () => {
+test('Gate 2 预览壳角标、直编点击、裁切和上传开关', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/b3.r5', '_tmp/w2p6/consumer.json', '_tmp/w7-quadrant.png')), timeout: 240000 }, async () => {
   const preview = await signedPreview();
   const { browser } = await launchChromium(repoRoot, { headless: true });
   const quadrant = join(repoRoot, '_tmp/w7-quadrant.png');
@@ -458,7 +459,7 @@ test('Gate 2 预览壳角标、直编点击、裁切和上传开关', { timeout:
   }
 });
 
-test('裁切小距离拖动按画布内部像素跟手', async () => {
+test('裁切小距离拖动按画布内部像素跟手', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('_tmp/w7-quadrant.png')) }, async () => {
   const { browser } = await launchChromium(repoRoot, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 800, height: 700 } });
@@ -496,7 +497,7 @@ test('裁切小距离拖动按画布内部像素跟手', async () => {
   } finally { await browser.close(); }
 });
 
-test('淡入结束后线下赛会自己重画，清空头像跨屏仍保留', { timeout: 240000 }, async () => {
+test('淡入结束后线下赛会自己重画，清空头像跨屏仍保留', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/b3.r5', '_tmp/w2p6/consumer.json', '_tmp/w7-quadrant.png')), timeout: 240000 }, async () => {
   const preview = await signedPreview();
   const { browser } = await launchChromium(repoRoot, { headless: true });
   const drafts = (page) => page.evaluate(() => Object.fromEntries(Object.entries(sessionStorage).filter(([key]) => /^onepage-debug:[0-9a-f]{64}:/.test(key)).map(([key, value]) => [key.split(':').at(-1), JSON.parse(value)])));
@@ -563,7 +564,7 @@ test('淡入结束后线下赛会自己重画，清空头像跨屏仍保留', { 
   }
 });
 
-test('裁切拖出画面后松手再移向确认不会拖偏', async () => {
+test('裁切拖出画面后松手再移向确认不会拖偏', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('_tmp/w7-quadrant.png')) }, async () => {
   const { browser } = await launchChromium(repoRoot, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 900, height: 700 } });
@@ -610,7 +611,7 @@ test('裁切拖出画面后松手再移向确认不会拖偏', async () => {
   } finally { await browser.close(); }
 });
 
-test('抽屉里的视频封面按可见克隆算宽图比例', { timeout: 180000 }, async () => {
+test('抽屉里的视频封面按可见克隆算宽图比例', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/b3.r5', '_tmp/w2p6/consumer.json', '_tmp/w7-quadrant.png')), timeout: 180000 }, async () => {
   const preview = await signedPreview();
   const { browser } = await launchChromium(repoRoot, { headless: true });
   try {

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { skipWithoutPlaywright } from './helpers/env.mjs';
 import test from 'node:test';
 import { buildPage } from '../src/c-page-render.mjs';
 import { dataValue } from '../src/c-check/data-presentation.mjs';
@@ -10,7 +11,7 @@ const node = (id,role,props={}) => ({id,role,name:role,status:'determined',scope
   box,parentBox:box,pageBox:box,...props});
 const path = ['players',{itemOf:'list'},'avatar'];
 
-test('G11 仅确定主定义映射进入状态模板克隆，离网回落同版图片', async () => {
+test('G11 仅确定主定义映射进入状态模板克隆，离网回落同版图片', { skip: skipWithoutPlaywright() }, async () => {
   const scope='component-set:set';
   const root=node('face',null,{scope,type:'COMPONENT',name:'State=ready'});
   const variant=(id)=>node(id,'img',{scope,parentId:'face',ancestorIds:['face']});
@@ -73,7 +74,7 @@ test('G9 触摸必测矩阵来自分页声明，即使没有 drag 证据也不�
   assert.equal(dataValue({players:[{avatar:'a'}]},path,0,'different'),undefined);
 });
 
-test('G7 Chromium Tab 对焦点错位和同时选中两个按钮判失败', async () => {
+test('G7 Chromium Tab 对焦点错位和同时选中两个按钮判失败', { skip: skipWithoutPlaywright() }, async () => {
   const { interactionChecks } = await import('../src/c-check/browser-audit.mjs');
   const { runtime } = await import('../src/c-page-runtime.mjs');
   const { browser } = await launchChromium();

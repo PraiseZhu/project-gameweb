@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { combineSkip, ensureTmpDir, skipWithoutLocalFixtures, skipWithoutPlaywright } from './helpers/env.mjs';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -45,7 +46,7 @@ test('同屏两个全画布弹窗缺标记或暗幕时真实门禁拒签', () =>
   assert.equal(judgeFullscreenDialogs(groups, observed.map((row) => row.targetNodeId === 'b' ? { ...row, ...sound, openerFocus: row.openerFocus } : row)).ok, true);
 });
 
-test('调试展示名去掉技术前缀并且两次结果相同', () => {
+test('调试展示名去掉技术前缀并且两次结果相同', { skip: skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/b3.r5', 'runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/c2gen/c2.r18/c2-build-meta.json', '_tmp/w2p6/consumer.json') }, () => {
   assert.equal(cleanDebugLabel('list/duiwu@data=slots:qualifiers.cn.groups'), 'duiwu');
   assert.equal(cleanDebugLabel('item/角色选手卡片@template@state=status'), '角色选手卡片');
   assert.equal(cleanDebugLabel('item/xuanshou@template@state=rankTier'), 'xuanshou');
@@ -79,7 +80,7 @@ test('调试展示名去掉技术前缀并且两次结果相同', () => {
   assert.deepEqual(mapped.links.languageUrls.map((link) => link.label).sort(), ['English', '简体中文', '繁體中文', '日本語', '한국인'].sort());
 });
 
-test('点击 LANGUAGE 标题栏不误关弹窗', async () => {
+test('点击 LANGUAGE 标题栏不误关弹窗', { skip: skipWithoutPlaywright() }, async () => {
   const { runtime } = await import('../src/c-page-runtime.mjs');
   const { browser } = await launchChromium();
   try {
@@ -107,7 +108,7 @@ test('点击 LANGUAGE 标题栏不误关弹窗', async () => {
   } finally { await browser.close(); }
 });
 
-test('无底板的满画布弹窗是半透明暗幕，纯黑会被拒绝', async () => {
+test('无底板的满画布弹窗是半透明暗幕，纯黑会被拒绝', { skip: skipWithoutPlaywright() }, async () => {
   const { browser } = await launchChromium();
   try {
     const page = await browser.newPage();
@@ -123,7 +124,7 @@ test('无底板的满画布弹窗是半透明暗幕，纯黑会被拒绝', async
   } finally { await browser.close(); }
 });
 
-test('d-preview 和 xdsite 的调试展示来自同一次真实输出', async () => {
+test('d-preview 和 xdsite 的调试展示来自同一次真实输出', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/b3.r5', '_tmp/w2p6/consumer.json')) }, async () => {
   const run = join(repoRoot, 'runs/2026-12-03-FMGPo4jD-1429-3019-798d5989');
   const shared = {
     pagePack: join(run, 'c2gen/c2.r28'),
@@ -143,7 +144,7 @@ test('d-preview 和 xdsite 的调试展示来自同一次真实输出', async ()
     assetsSha256: '87a5feec6cb6f087b9d14007a3e337db2a01fd3c941032dc359b339444f777ec',
   };
   const accepted = inspectAcceptance(shared);
-  const root = mkdtempSync(join(repoRoot, '_tmp/w4-preview-'));
+  const root = mkdtempSync(join(ensureTmpDir(), 'w4-preview-'));
   const confirmationPath = join(root, 'confirmation.json');
   writeFileSync(confirmationPath, JSON.stringify({
     schema: 'onepage-d-dialogue-confirmation/v1', fingerprint: accepted.fingerprint, designer: '对照测试', basis: '只比较两端调试展示',
@@ -200,7 +201,7 @@ test('正式契约没有视频叶子字段时，链接仍只改被操作的那�
   assert.equal(validateDraft(contract, { base: 'sample-0', items: { videos: [{ link: 27 }] } }, baseline).ok, false);
 });
 
-test('正式契约的视频卡可以改第一条并单独清空', async () => {
+test('正式契约的视频卡可以改第一条并单独清空', { skip: skipWithoutPlaywright() }, async () => {
   const local = compactContract({
     fields: [
       { path: 'videos', bindingKind: 'list', target: 'list', valueTypes: ['array'], locations: [{ nodeId: 'list-1', scope: 'page', end: 'pc' }] },
@@ -208,7 +209,7 @@ test('正式契约的视频卡可以改第一条并单独清空', async () => {
     ],
   }, { obligations: [{ status: 'determined', kind: 'video-link', subject: { id: 'list-1', scope: 'page' }, contract: { path: 'link' } }] });
   const data = { videos: [{ title: '开幕', link: 'https://example.test/a' }, { title: '复盘', link: 'https://example.test/b' }] };
-  const root = mkdtempSync(join(repoRoot, '_tmp/w4-video-'));
+  const root = mkdtempSync(join(ensureTmpDir(), 'w4-video-'));
   mkdirSync(join(root, 'page/js'), { recursive: true });
   const html = '<!doctype html><html><body><div data-device="pc"><section id="s" class="is-current" data-screen="1"><output id="name"></output></section></div><script src="js/config.js"></script><script src="js/main.js" defer></script></body></html>';
   const runtime = '(()=>{const config=window.OnePageConfig;if(!config.dataUrl)return;fetch(config.dataUrl).then(r=>r.json()).then(data=>{document.getElementById("name").textContent=data.videos.map(row=>row.link||"").join(",");document.documentElement.dataset.dataState="ready"})})();';
@@ -222,8 +223,9 @@ test('正式契约的视频卡可以改第一条并单独清空', async () => {
   }));
   const accepted = { binding: { language: 'cn', fingerprint: 'a'.repeat(64), pageVersion: 'p', checkVersion: 'c', checkDigest: 'd', scopeVersion: 's', stage: 'C3', files }, page: { b3: { version: 'b3', digest: 'x' }, scopeVersion: 's', nodes: [{ end: 'pc', role: 'sec', domId: 's', nodeId: '1', module: '1' }], tabBindings: [] }, fingerprint: 'a'.repeat(64), localeReview: { languages: ['cn'], guide: { cn: { missingTranslations: [], missingImages: [], adjustments: [], translationWarnings: [] } } } };
   const preview = await servePreview({ pagePack: root, debugContract: local, debugSamples: [{ id: 'success-full', testData: true, state: 'success', label: '满数据', data }] }, accepted);
-  const { browser } = await launchChromium();
+  let browser;
   try {
+    ({ browser } = await launchChromium());
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     await page.goto(preview.url);
     await page.locator('#product[data-locale-state=ready]').waitFor();
@@ -248,7 +250,7 @@ test('正式契约的视频卡可以改第一条并单独清空', async () => {
     assert.equal(applied.videos[0].link, null);
     assert.equal(applied.videos[1].link, 'https://example.test/b');
   } finally {
-    await browser.close();
+    await browser?.close();
     await preview.close();
     rmSync(root, { recursive: true, force: true });
   }

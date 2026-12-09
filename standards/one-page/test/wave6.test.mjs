@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { combineSkip, ensureTmpDir, skipWithoutLocalFixtures, skipWithoutPlaywright } from './helpers/env.mjs';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -55,7 +56,7 @@ test('标了 top 的前景压住正文', () => {
   assert.ok(z[1] > z[0]);
 });
 
-test('非默认面板的状态宿主能从清单里补出来', () => {
+test('非默认面板的状态宿主能从清单里补出来', { skip: skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/b3.r5/production') }, () => {
   const run = join(repoRoot, 'runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/b3.r5/production');
   const inventories = {
     pc: JSON.parse(readFileSync(join(run, 'inventory-pc.json'), 'utf8')).inventory,
@@ -139,7 +140,7 @@ test('环和无法还原的结构覆写会报出来', () => {
   assert.doesNotThrow(() => rejectStructuralOverride(['name', 'pluginData'], ['Property 1'], new Set(['Property 1']), 'pc / 3 / node'));
 });
 
-test('半透明前景压住正文时正式判定会失败', { timeout: 60000 }, async () => {
+test('半透明前景压住正文时正式判定会失败', { skip: skipWithoutPlaywright(), timeout: 60000 }, async () => {
   const { browser } = await launchChromium(repoRoot, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 375, height: 812 }, deviceScaleFactor: 1 });
@@ -160,7 +161,7 @@ test('半透明前景压住正文时正式判定会失败', { timeout: 60000 }, 
   } finally { await browser.close(); }
 });
 
-test('交集中点透明但左侧不透明盖住正文时会被拒', { timeout: 60000 }, async () => {
+test('交集中点透明但左侧不透明盖住正文时会被拒', { skip: skipWithoutPlaywright(), timeout: 60000 }, async () => {
   const { browser } = await launchChromium(repoRoot, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 375, height: 812 }, deviceScaleFactor: 1 });
@@ -180,7 +181,7 @@ test('交集中点透明但左侧不透明盖住正文时会被拒', { timeout: 
   } finally { await browser.close(); }
 });
 
-test('传计划时不透明前景盖住正文按钮会被拒', { timeout: 60000 }, async () => {
+test('传计划时不透明前景盖住正文按钮会被拒', { skip: skipWithoutPlaywright(), timeout: 60000 }, async () => {
   const { browser } = await launchChromium(repoRoot, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 375, height: 812 }, deviceScaleFactor: 1 });
@@ -199,7 +200,7 @@ test('传计划时不透明前景盖住正文按钮会被拒', { timeout: 60000 
   } finally { await browser.close(); }
 });
 
-test('复合卡片里的头像被前景盖住时会被拒，前景在卡片下面时可以通过', { timeout: 60000 }, async () => {
+test('复合卡片里的头像被前景盖住时会被拒，前景在卡片下面时可以通过', { skip: skipWithoutPlaywright(), timeout: 60000 }, async () => {
   const { browser } = await launchChromium(repoRoot, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 375, height: 812 }, deviceScaleFactor: 1 });
@@ -225,7 +226,7 @@ test('复合卡片里的头像被前景盖住时会被拒，前景在卡片下�
   } finally { await browser.close(); }
 });
 
-test('打不开或没有菜单项时不能算通过', { timeout: 60000 }, async () => {
+test('打不开或没有菜单项时不能算通过', { skip: skipWithoutPlaywright(), timeout: 60000 }, async () => {
   const { browser } = await launchChromium(repoRoot, { headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 375, height: 812 } });
@@ -241,7 +242,7 @@ test('打不开或没有菜单项时不能算通过', { timeout: 60000 }, async 
   } finally { await browser.close(); }
 });
 
-test('正式包把英语按钮的动作偷换成日语时必须被拒', { timeout: 120000 }, async () => {
+test('正式包把英语按钮的动作偷换成日语时必须被拒', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/c2gen/c2.r28')), timeout: 120000 }, async () => {
   const run = join(repoRoot, 'runs/2026-12-03-FMGPo4jD-1429-3019-798d5989');
   const meta = JSON.parse(readFileSync(join(run, 'c2gen/c2.r29/c2-build-meta.json'), 'utf8'));
   const source = readFileSync(join(run, 'c2gen/c2.r29/page/js/config.js'), 'utf8');
@@ -263,7 +264,7 @@ test('正式包把英语按钮的动作偷换成日语时必须被拒', { timeou
   } finally { await browser.close(); server.kill(); }
 });
 
-test('正式包英语按钮的空动作串必须被拒，去掉该属性则通过', { timeout: 120000 }, async () => {
+test('正式包英语按钮的空动作串必须被拒，去掉该属性则通过', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/c2gen/c2.r28')), timeout: 120000 }, async () => {
   const run = join(repoRoot, 'runs/2026-12-03-FMGPo4jD-1429-3019-798d5989');
   const meta = JSON.parse(readFileSync(join(run, 'c2gen/c2.r30/c2-build-meta.json'), 'utf8'));
   const source = readFileSync(join(run, 'c2gen/c2.r30/page/js/config.js'), 'utf8');
@@ -288,7 +289,7 @@ test('正式包英语按钮的空动作串必须被拒，去掉该属性则通�
   } finally { await browser.close(); server.kill(); }
 });
 
-test('普通正文里的下拉菜单在超宽屏上跟内容贴合', { timeout: 120000 }, async () => {
+test('普通正文里的下拉菜单在超宽屏上跟内容贴合', { skip: skipWithoutPlaywright(), timeout: 120000 }, async () => {
   const box = { x: 0, y: 0, width: 140, height: 520 };
   const frame = (id, name, children = [], props = {}) => ({ id, name, type: 'FRAME', absoluteBoundingBox: { ...box }, children, ...props });
   const menu = frame('2:4', 'dropmenu/菜单', [
@@ -302,7 +303,7 @@ test('普通正文里的下拉菜单在超宽屏上跟内容贴合', { timeout: 
   const inventory = compileOnePage(document, { requestedNodeId: '2:2', config: { bindings: {}, actions: {} } });
   assert.equal(inventory.ok, true, JSON.stringify(inventory.issues));
   const built = buildPage({ baseLanguage: 'cn', ends: ['pc'], inventories: { pc: inventory }, manifest: { fonts: [], assets: [] }, pairing: {} });
-  const root = mkdtempSync(join(repoRoot, '_tmp/w6-menu-'));
+  const root = mkdtempSync(join(ensureTmpDir(), 'w6-menu-'));
   mkdirSync(join(root, 'css'), { recursive: true });
   mkdirSync(join(root, 'js'), { recursive: true });
   for (const [path, text] of Object.entries(built.files)) writeFileSync(join(root, path), text);
@@ -329,7 +330,7 @@ test('普通正文里的下拉菜单在超宽屏上跟内容贴合', { timeout: 
   }
 });
 
-test('正式包超宽语言菜单不裁字，压短 14px 必须被拒', { timeout: 120000 }, async () => {
+test('正式包超宽语言菜单不裁字，压短 14px 必须被拒', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/c2gen/c2.r28')), timeout: 120000 }, async () => {
   const run = join(repoRoot, 'runs/2026-12-03-FMGPo4jD-1429-3019-798d5989');
   const meta = JSON.parse(readFileSync(join(run, 'c2gen/c2.r31/c2-build-meta.json'), 'utf8'));
   const source = readFileSync(join(run, 'c2gen/c2.r31/page/js/config.js'), 'utf8');
@@ -360,7 +361,7 @@ test('正式包超宽语言菜单不裁字，压短 14px 必须被拒', { timeou
   } finally { await browser.close(); server.kill(); }
 });
 
-test('正式包把语言按钮换成禁用占位时必须被拒', { timeout: 120000 }, async () => {
+test('正式包把语言按钮换成禁用占位时必须被拒', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/c2gen/c2.r28')), timeout: 120000 }, async () => {
   const run = join(repoRoot, 'runs/2026-12-03-FMGPo4jD-1429-3019-798d5989');
   const meta = JSON.parse(readFileSync(join(run, 'c2gen/c2.r29/c2-build-meta.json'), 'utf8'));
   const plan = menuPlan(meta, 'pc');
@@ -386,8 +387,8 @@ test('正式包把语言按钮换成禁用占位时必须被拒', { timeout: 120
   } finally { await browser.close(); server.kill(); }
 });
 
-test('清空的视频和站点外链在重开后再提交仍然是空', { timeout: 180000 }, async () => {
-  const root = mkdtempSync(join(repoRoot, '_tmp/w6-clear-'));
+test('清空的视频和站点外链在重开后再提交仍然是空', { skip: skipWithoutPlaywright(), timeout: 180000 }, async () => {
+  const root = mkdtempSync(join(ensureTmpDir(), 'w6-clear-'));
   mkdirSync(join(root, 'page/js'), { recursive: true });
   const html = '<!doctype html><html><body><div data-device="pc"><section id="s5" data-screen="5"></section><section id="s6" data-screen="6" class="is-current"></section></div><script src="js/config.js"></script><script src="js/main.js" defer></script></body></html>';
   const runtime = '(()=>{const config=window.OnePageConfig;document.documentElement.dataset.dataState="ready";if(!config.dataUrl)return;fetch(config.dataUrl).then((response)=>response.json()).then(()=>{document.documentElement.dataset.dataState="ready"})})();';
@@ -452,7 +453,7 @@ test('清空的视频和站点外链在重开后再提交仍然是空', { timeou
   }
 });
 
-test('正式包禁用当前屏语言开关时菜单命中必须失败', { timeout: 120000 }, async () => {
+test('正式包禁用当前屏语言开关时菜单命中必须失败', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/c2gen/c2.r28')), timeout: 120000 }, async () => {
   const run = join(repoRoot, 'runs/2026-12-03-FMGPo4jD-1429-3019-798d5989');
   const meta = JSON.parse(readFileSync(join(run, 'c2gen/c2.r29/c2-build-meta.json'), 'utf8'));
   const plan = menuPlan(meta, 'pc');
@@ -474,7 +475,7 @@ test('正式包禁用当前屏语言开关时菜单命中必须失败', { timeou
   } finally { await browser.close(); server.kill(); }
 });
 
-test('真实预览重开抽屉后第二次跨屏提交仍被接受', { timeout: 240000 }, async () => {
+test('真实预览重开抽屉后第二次跨屏提交仍被接受', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/b3.r5', '_tmp/w2p6/consumer.json')), timeout: 240000 }, async () => {
   const run = join(repoRoot, 'runs/2026-12-03-FMGPo4jD-1429-3019-798d5989');
   const preview = await startPreview({
     pagePack: join(run, 'c2gen/c2.r29'),
@@ -534,7 +535,7 @@ test('真实预览重开抽屉后第二次跨屏提交仍被接受', { timeout: 
   }
 });
 
-test('正式包非首屏左下角晶体压住正文时会被拒', { timeout: 120000 }, async () => {
+test('正式包非首屏左下角晶体压住正文时会被拒', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/c2gen/c2.r28')), timeout: 120000 }, async () => {
   const run = join(repoRoot, 'runs/2026-12-03-FMGPo4jD-1429-3019-798d5989');
   const pageRoot = join(run, 'c2gen/c2.r28/page');
   const inventories = {
@@ -568,7 +569,7 @@ test('正式包非首屏左下角晶体压住正文时会被拒', { timeout: 120
   }
 });
 
-test('正式包把激活状态用样式藏起来时两端都会被拒', { timeout: 180000 }, async () => {
+test('正式包把激活状态用样式藏起来时两端都会被拒', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/c2gen/c2.r28')), timeout: 180000 }, async () => {
   const run = join(repoRoot, 'runs/2026-12-03-FMGPo4jD-1429-3019-798d5989');
   const contract = JSON.parse(readFileSync(join(run, 'b3.r5/production/data-contract.json'), 'utf8'));
   const inventories = {
@@ -605,7 +606,7 @@ test('正式包把激活状态用样式藏起来时两端都会被拒', { timeou
   }
 });
 
-test('正式包上换掉非默认状态的图会被拒', { timeout: 180000 }, async () => {
+test('正式包上换掉非默认状态的图会被拒', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutLocalFixtures('runs/2026-12-03-FMGPo4jD-1429-3019-798d5989/c2gen/c2.r28')), timeout: 180000 }, async () => {
   const run = join(repoRoot, 'runs/2026-12-03-FMGPo4jD-1429-3019-798d5989');
   const pageRoot = join(run, 'c2gen/c2.r28/page');
   const contract = JSON.parse(readFileSync(join(run, 'b3.r5/production/data-contract.json'), 'utf8'));

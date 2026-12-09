@@ -3,13 +3,14 @@ import test from 'node:test';
 import { localeRuntime } from '../src/e-multilang/locale-html.mjs';
 import { runtime } from '../src/c-page-runtime.mjs';
 import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
+import { skipWithoutPlaywright } from './helpers/env.mjs';
 import { verifyObligationDelta } from '../src/c-patch-conflict.mjs';
 import { auditObligations } from '../src/c-check/source-audit.mjs';
 import { sha256Hex } from '../src/canonical.mjs';
 import { byteDigest } from '../src/handoff-check.mjs';
 import { diffObligations, OBLIGATIONS_RULE } from '../src/obligations.mjs';
 
-test('E/F H31 对同一列表过滤后多页、单页与空态同步', async () => {
+test('E/F H31 对同一列表过滤后多页、单页与空态同步', { skip: skipWithoutPlaywright() }, async () => {
   const {browser} = await launchChromium();
   try {
     const page = await browser.newPage({reducedMotion:'reduce'});
