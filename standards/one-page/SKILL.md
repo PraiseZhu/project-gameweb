@@ -89,6 +89,8 @@ B1 不出交接包（归 B3）。不写回 Figma，不新增命名前缀。项�
 
 B2 读最新有效 B1（`checkEntry`：`expectedStage='B'`，`expectedOutputKind='b-extract'`）。稿上已写清的自动采用；其余合并成 Cindy 卡片。用户点选确认后由 Agent 整理答案文件，用户不手写 JSON。卡片未点确认不算数。
 
+**空态不问人**。列表或轮播的空态以稿上 `@part=empty` 为准：可以画在列表旁，也可以画成 switch 组件集的一个状态变体（变体里标 `@part=empty`），工具自动关联，0 条时显示它。稿上没画就不显示任何空态，不编文案、不出卡。任何任务不得再就「这个列表有没有空态 / 空态显示什么」向用户提问；只有出现 `EMPTY_VARIANT_UNMARKED` 或 `EMPTY_VARIANT_AMBIGUOUS` 时，报出组件集、变体与节点事实。
+
 ```bash
 npm --prefix standards/one-page run b:supplement -- --run-dir "<A 的运行目录>" --l10n-snapshot "<运行目录内的表快照>"
 ```

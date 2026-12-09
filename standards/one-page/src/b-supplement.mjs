@@ -293,7 +293,7 @@ function writeB2Outputs({ dir, runId, allocated, materials, collected, config, l
     result: collected.result,
     problems: collected.problems,
     tools: [{ name: 'b-supplement', version: supplement.version, result: collected.result }],
-    devTodo: collected.todos.filter((item) => item.kind === 'link-url-pending'),
+    devTodo: collected.todos.filter((item) => ['link-url-pending','social-identity-pending'].includes(item.kind)),
   });
   assertNoSecret(stageDraft, secret);
   const stagePath = join(dir, `stage-B-${stageDraft.version}.json`);

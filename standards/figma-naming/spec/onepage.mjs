@@ -2,7 +2,7 @@
 import { PREFIXES as LEGACY_PREFIXES, PARAM_NAMES as LEGACY_PARAMS, LANG_CODES } from './spec.mjs';
 
 export const CONTRACT_VERSION = 'onepage-naming/v1';
-export const CONTRACT_DATE = '2026-11-19';
+export const CONTRACT_DATE = '2026-12-09';
 export const CONTRACT_DOC = 'spec/onepage-naming.md';
 export const INVENTORY_SCHEMA = 'inventory/onepage-v1';
 export const HANDOFF_SCHEMA = 'handoff/onepage-v1';

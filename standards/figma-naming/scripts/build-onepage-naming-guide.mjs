@@ -12,7 +12,7 @@ const source = readFileSync(new URL('onepage-naming.md', spec), 'utf8');
 const descriptions = new Map([...source.matchAll(/^\| ([a-z]+)\/ \| ([^|]+?) \|$/gm)]
   .map(([, name, text]) => [name, text]));
 
-const EDITION = '2026-12-01';
+const EDITION = '2026-12-09';
 
 // [prefix, 想要做什么, 简短职责, 标在哪, 照着写, 注意边界, 依据, badge?]
 const prefixGroups = [
@@ -214,7 +214,7 @@ const paramGroups = [
       [['part'], `@part=<${PARTS.join(' | ')}>`, '按职责选对象', '标明前景、页码或空态身份（画了才标）', '英文关键字必须照写（AI 直接按英文识别）；不改变图层遮挡顺序，没画就不用标。', 'img/装饰@part=foreground', '新增', [
         ['foreground', '前景装饰层', '飘在主体或内容前面的点缀元素（标在 img/、kv/、grp/）'],
         ['pager', '轮播页码（常用）', '实时变化的页码，如 1/5（外层标 dyn/；单层一个 pager 就够）'],
-        ['empty', '空状态', '列表或轮播暂无数据时的占位图/文案（标在 grp/、img/）'],
+        ['empty', '空状态', '列表或轮播暂无数据时的占位图/文案（标在 grp/、img/）；也可以画成 switch 组件集的一个状态变体，变体里照常标 @part=empty，两者等效，0 条时自动显示它'],
         ['page-current', '当前页数字（拆层才用）', '仅当“当前页”和“总页数”做成两个样式不同的文字层时标在当前页 TEXT 上'],
         ['page-total', '总页数数字（拆层才用）', '拆成两层时标在总页数 TEXT 上；合在同一层用 pager 就不用写'],
       ]],

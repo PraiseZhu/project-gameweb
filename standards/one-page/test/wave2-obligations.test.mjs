@@ -54,7 +54,10 @@ test('变体、视频、空态、指示、外链分别保留未决，明确 null
   ],{}, {componentSets:[{id:'set',nodes:[initial,alternate,field],variants:[initial,alternate]}]});
   const cards = obligationCards(result);
   assert.ok(cards.some((c)=>c.object==='video-link'));
-  assert.ok(cards.some((c)=>c.object==='list-empty'));
+  // #222 PR-A ②：稿上没画空态不再是未决卡——直接 determined {empty:'none'}（9.4d 不显示空态）
+  const emptyRows = result.obligations.filter((r)=>r.kind==='list-empty');
+  assert.ok(emptyRows.every((r)=>r.status==='determined' && r.contract.empty==='none'));
+  assert.ok(!cards.some((c)=>c.object==='list-empty'),'没画空态不出卡');
   assert.ok(cards.some((c)=>c.object==='panel-data' && c.locations[0].nodeId==='alt'));
   assert.ok(result.obligations.some((r)=>r.kind==='logical-state' && r.contract.logicalKey==='alternate'));
   assert.equal(result.obligations.find((r)=>r.kind==='indicator').contract.mode,'static');
