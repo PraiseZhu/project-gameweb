@@ -1,3 +1,4 @@
+import { pixelScope } from './c-check/pixel-scope.mjs';
 import { basename, dirname } from 'node:path';
 import { parameters } from '../../stop1-figma-pixel/tool/src/one-page-pixel.mjs';
 import { canonicalJson, sha256Hex } from './canonical.mjs';
@@ -13,17 +14,32 @@ export function requireD(condition, message) {
 }
 
 export function verifyPixels(report, root) {
+  const navigation = report.navigationSelection;
   for (const pixel of report.pixels) {
-    const { engine, binding, viewport, region, referenceSha256, screenshotSha256, textMasks, designMasks } = pixel;
+    const { engine, binding, viewport, imageSize, region, referenceSha256, screenshotSha256, textMasks, designMasks } = pixel;
+    const confirmed = navigation?.cases.find(row=>row.screenId===pixel.screenId && row.caseId===pixel.caseId);
+    requireD(confirmed ? pixel.ready?.navigationSelection===sha256Hex(confirmed.proof)
+      && binding===sha256Hex({page:report.pageVersion,index:navigation.indexSha256,scopeVersion:report.scopeVersion,
+        screen:pixel.screenId,state:pixel.caseId,target:pixel.domId,ready:pixel.ready})
+      : pixel.ready?.navigationSelection===undefined,'像素指纹缺同版 B2 确认导航绑定');
+    const indicator=report.indicatorEvidence?.cases.find(row=>row.screenId===pixel.screenId && row.caseId===pixel.caseId);
+    requireD(indicator ? pixel.ready?.indicatorEvidence===sha256Hex(indicator.proof)
+      && binding===sha256Hex({page:report.pageVersion,index:report.indicatorEvidence.indexSha256,scopeVersion:report.scopeVersion,
+        screen:pixel.screenId,state:pixel.caseId,target:pixel.domId,ready:pixel.ready})
+      : pixel.ready?.indicatorEvidence===undefined,'像素指纹缺同版指示条派生绑定');
     const masks = designMasks?.length ? { designMasks } : {};
     requireD(engine?.name === 'pixelmatch' && typeof engine.version === 'string' && engine.version
       && same(pixel.parameters, parameters) && isDigest(binding) && isDigest(referenceSha256) && isDigest(screenshotSha256)
       && Number.isSafeInteger(pixel.effectivePixels) && pixel.effectivePixels > 0
       && Number.isSafeInteger(pixel.differingPixels) && pixel.differingPixels >= 0
       && pixel.differingPixels / pixel.effectivePixels <= parameters.maxDifference
-      && pixel.fingerprint === byteDigest(Buffer.from(JSON.stringify({ engine, parameters, binding, viewport, region,
+      && (pixel.evidenceType === 'variant-panel') === Boolean(imageSize)
+      && (!imageSize || ([imageSize.width,imageSize.height].every((side) => Number.isSafeInteger(side) && side > 0)
+        && imageSize.width <= viewport.width && imageSize.height <= viewport.height && !textMasks.length && !designMasks?.length))
+      && pixel.fingerprint === byteDigest(Buffer.from(JSON.stringify({ engine, parameters, binding, viewport, ...(imageSize ? { imageSize } : {}), region,
         referenceSha256, screenshotSha256, textMasks, ...masks }))), '像素证据的规则或指纹不是当前版');
-    const size = region ? region.slice(2) : [viewport.width, viewport.height];
+    const geometry = imageSize ?? viewport;
+    const size = region ? region.slice(2) : [geometry.width,geometry.height];
     for (const role of ['reference', 'actual', 'diff']) {
       const bytes = readRegular(root, pixel.artifacts[role]);
       requireD(bytes.length >= 33 && bytes.subarray(0, 8).toString('hex') === '89504e470d0a1a0a'
@@ -80,4 +96,14 @@ export function checkDesignApproved(recordPath, options) {
   } catch (error) {
     return { ok: false, reason: 'D 验包失败：' + error.message };
   }
+}
+
+
+export function previewCases(page) {
+  return pixelScope(page).map(({screen,caseId,evidenceType,activator,panel,tab,selectedTabs}) => ({
+    screen:screen.domId,caseId,evidenceType:evidenceType ?? 'full-screen',
+    activator:activator ?? (tab ? {kind:'tab',opener:tab.domId} : null),
+    panelDomId:panel?.domId ?? null,pageKey:activator?.kind === 'pagination' ? activator.logicalKey : null,
+    selectedTabs,
+  }));
 }

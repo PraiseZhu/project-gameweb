@@ -1,5 +1,7 @@
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
+import { recompile } from './b-collect.mjs';
+import { deriveObligations, diffObligations } from './obligations.mjs';
 import { parseArgv } from './a-scope.mjs';
 import { canonicalJson, sha256Hex } from './canonical.mjs';
 import { HANDOFF_CONSUMER, checkHandoff, byteDigest } from './handoff-check.mjs';
@@ -134,7 +136,7 @@ export function runBDelta(options = {}) {
   try {
     const runDir = resolve(options.runDir ?? ''); const basePack = resolve(options.basePack ?? options.pack ?? ''); const expectVersion = options.expectVersion ?? options.basePackVersion; const scopeVersion = options.scopeVersion; const consumerContract = baseContract(options.consumerContract);
     fail('调用参数', absolute(runDir) && existsSync(runDir) && lstatSync(runDir).isDirectory(), '必须提供有效 --run-dir'); fail('调用参数', absolute(basePack) && existsSync(basePack) && lstatSync(basePack).isDirectory(), '必须提供有效 --base-pack'); fail('调用参数', /^[a-f0-9]{64}$/.test(String(expectVersion ?? '')), '必须外传完整 B3 --expect-version'); fail('调用参数', /^[a-f0-9]{64}$/.test(String(scopeVersion ?? '')), '必须外传完整 --scope-version');
-    const baseChecked = checkHandoff({ pack: basePack, expectVersion, scopeVersion, consumerContract }); fail('B3', baseChecked.ok, baseChecked.message);
+    const baseChecked = checkHandoff({ pack: basePack, expectVersion, scopeVersion, consumerContract }, {includePayloads:true}); fail('B3', baseChecked.ok, baseChecked.message);
     const baseManifest = readJson(join(basePack, 'manifest.json'));
     const basePairing = readJson(join(basePack, 'production/pairing.json'));
     const inspectScope = (scope, extract) => {
@@ -162,6 +164,15 @@ export function runBDelta(options = {}) {
     const baseFonts = comparableFonts(baseConfig.fonts);
     const currentFonts = comparableFonts(currentConfig.fonts);
     const inventory = compareInventories(basePack, current);
+    const oldObligations = baseChecked.payloads.has('production/obligations.json')
+      ? JSON.parse(baseChecked.payloads.get('production/obligations.json'))
+      : deriveObligations({ inventories:Object.fromEntries(baseManifest.ends.map((end) =>
+        [end,readJson(join(basePack, 'production/inventory-' + end + '.json')).inventory])),
+        scope:baseScope,config:baseConfig,upstream:baseManifest.upstream,frozenPackSha256:baseChecked.manifestSha256 });
+    const collected = recompile(current.snapshot,currentConfig,current.scope.platform);
+    const newObligations = deriveObligations({ inventories:collected.inventories,scope:current.scope,config:currentConfig,
+      upstream:{b1:current.b1.extract,b2:current.b2.output} });
+    const obligationChanges = diffObligations(oldObligations,newObligations,inventory.changes);
     const configChanged = !same(comparableConfig(baseConfig), comparableConfig(currentConfig));
     const translationChanged = !same(baseExportedTranslations,currentExportedTranslations);
     const fontsChanged = !same(baseFonts, currentFonts);
@@ -182,7 +193,7 @@ export function runBDelta(options = {}) {
     if (translationChanged) shared.push({ kind: 'translations', previousDigest: sha256Hex(baseTranslations), digest: sha256Hex(currentTranslations), languages: translationLanguages });
     if (fontsChanged) shared.push({ kind: 'fonts', previousDigest: sha256Hex(baseFonts), digest: sha256Hex(currentFonts), languages: current.scope.languages });
     const requestedAnchors = options.manualTweakAnchors ?? []; for (const anchor of requestedAnchors) fail('B4', object(anchor) && /^[a-f0-9]{64}$/.test(anchor.basePackVersion) && anchor.basePackVersion === expectVersion, '历史人工微调锚点必须显式绑定当前 B3 基线'); const anchors = requestedAnchors.map((anchor) => ({ ...anchor }));
-    const body = { schema: DELTA_SCHEMA, basePackVersion: expectVersion, basePackDigest: baseChecked.manifestSha256, baseScopeVersion: baseScope.scopeVersion, scopeVersion: current.scope.scopeVersion, changeSources: { figma: inventory.changes.length > 0 || fileVersionChanged, nonFigma: configChanged || translationChanged || fontsChanged }, source: { fileVersion: current.scope.fileVersion, b1Version: current.b1.extract.version, b2Version: current.b2.output.version }, changeKind, affectedModules: inventory.modules, affectedAssets: inventory.assets, affectedLanguages, affectedSharedDeps: shared, whiteboxScope: { modules: inventory.modules, relatedModules: relatedModules.map((item) => ({ relation: item.relation ?? 'affected-or-associated', ...item })), globalChecks: ['cross-end-pairing', 'scope-uniqueness', 'shared-dependencies'] }, blackboxGuide: { changeKind, modules: [...inventory.modules.map(({ changes, ...module }) => module), ...relatedModules.map(({ end, nodeId, name }) => ({ end, nodeId, name }))], languages: affectedLanguages, checks: ['retest affected modules', 'retest associated modules', 'verify shared dependencies'], fullPackRequired: false, message: changeKind === 'unlocated-version-change' ? '无法定位稿件变动，不能按局部范围安全点改。' : '按变化范围复验，不要读取原运行目录。' }, manualTweakAnchors: anchors, currentInputs: currentInputs(current), evidence: { nodeChanges: inventory.changes, baseScopeVersion: baseManifest.scope.scopeVersion, fileVersionChanged, located: figmaLocated } };
+    const body = { schema: DELTA_SCHEMA, basePackVersion: expectVersion, basePackDigest: baseChecked.manifestSha256, baseScopeVersion: baseScope.scopeVersion, scopeVersion: current.scope.scopeVersion, changeSources: { figma: inventory.changes.length > 0 || fileVersionChanged, nonFigma: configChanged || translationChanged || fontsChanged }, source: { fileVersion: current.scope.fileVersion, b1Version: current.b1.extract.version, b2Version: current.b2.output.version }, changeKind, obligationChanges, affectedModules: inventory.modules, affectedAssets: inventory.assets, affectedLanguages, affectedSharedDeps: shared, whiteboxScope: { modules: inventory.modules, relatedModules: relatedModules.map((item) => ({ relation: item.relation ?? 'affected-or-associated', ...item })), globalChecks: ['cross-end-pairing', 'scope-uniqueness', 'shared-dependencies'] }, blackboxGuide: { changeKind, modules: [...inventory.modules.map(({ changes, ...module }) => module), ...relatedModules.map(({ end, nodeId, name }) => ({ end, nodeId, name }))], languages: affectedLanguages, checks: ['retest affected modules', 'retest associated modules', 'verify shared dependencies'], fullPackRequired: false, message: changeKind === 'unlocated-version-change' ? '无法定位稿件变动，不能按局部范围安全点改。' : '按变化范围复验，不要读取原运行目录。' }, manualTweakAnchors: anchors, currentInputs: currentInputs(current), evidence: { nodeChanges: inventory.changes, baseScopeVersion: baseManifest.scope.scopeVersion, fileVersionChanged, located: figmaLocated } };
     lock = join(runDir, '.b4.lock');
     try { mkdirSync(lock); } catch (error) {
       if (error.code === 'EEXIST') fail('B4', false, 'B4 正在运行或上次中断留锁，未覆盖');

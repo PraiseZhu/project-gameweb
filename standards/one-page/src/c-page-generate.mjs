@@ -4,8 +4,9 @@ import { parseArgs } from 'node:util';
 import { ASSET_MANIFEST, ASSET_STAGE, AssetError, describeFile, requireAssets } from './assets-manifest.mjs';
 import { assetFiles, checkPage, itemDigest, pageInputs, PAGE_KIND, PAGE_META, PAGE_SCHEMA, PAGE_STAGE, validLanguage } from './c-page-check.mjs';
 import { canonicalJson, sha256Hex } from './canonical.mjs';
-import { byteDigest, checkHandoff, endFile, isDigest, PACK_FILES } from './handoff-check.mjs';
+import { assetPlan, byteDigest, checkHandoff, endFile, isDigest, PACK_FILES } from './handoff-check.mjs';
 import { buildStageRecord, checkEntry } from './stage-record.mjs';
+import { deriveObligations } from './obligations.mjs';
 import { buildPage } from './c-page-render.mjs';
 import { c2NodeView, inspectC2Contract } from './c2-contract.mjs';
 
@@ -27,7 +28,7 @@ function checkInputs(options) {
   const inventories = Object.fromEntries(b3.ends.map((end) => [end, readPayload(b3, endFile(end)).inventory]));
   const views = Object.fromEntries(b3.ends.map((end) => [end, c2NodeView(inventories[end], baseLanguage)]));
   const includesLanguage = ({ end, nodeId }) => views[end].visible(views[end].byId.get(nodeId));
-  const plan = readPayload(b3, PACK_FILES.assets).filter(includesLanguage);
+  const plan = assetPlan(inventories).filter(includesLanguage);
   const key = ({ end, nodeId, visualFingerprint }) => JSON.stringify([end, nodeId, visualFingerprint]);
   requireAssets(json(plan.map(key).sort()) === json(manifest.assets.map(key).sort()), 'C1 素材未覆盖 B3 的导出计划');
   requireAssets(manifest.fonts.every((font) => font.language === baseLanguage), 'C1 包含非基础语言字体');
@@ -41,17 +42,21 @@ function checkInputs(options) {
   const tabDeclarations = checked.tabs.map((row) => ({ end:row.end, tab:ref(row.end,row.tabId), switch:ref(row.end,row.switchId),
     panel:ref(row.end,row.panelId), source:row.source, selection:row.selection.kind,
     ...(row.selection.kind === 'asset' ? { selectedArt:ref(row.end,row.selection.nodeId) } : {}) }));
-  return { b3, c1, baseLanguage, inventories, tabDeclarations, componentInputs:checked.inputs };
+  const obligations = b3.payloads.has(PACK_FILES.obligations) ? readPayload(b3, PACK_FILES.obligations)
+    : deriveObligations({ inventories, scope:b3.manifest.scope, config:readPayload(b3,PACK_FILES.config),
+      upstream:b3.manifest.upstream, frozenPackSha256:b3.manifestSha256 });
+  return { b3, c1, baseLanguage, inventories, tabDeclarations, componentInputs:checked.inputs, obligations };
 }
 
 export function runCGenerate(options = {}) {
   let lock;
   let scratch;
   try {
-    const { b3, c1, baseLanguage, inventories, tabDeclarations, componentInputs } = checkInputs(options);
+    const { b3, c1, baseLanguage, inventories, tabDeclarations, componentInputs, obligations } = checkInputs(options);
     requireAssets(typeof options.runDir === 'string' && options.runDir, '必须指定运行目录');
     const result = buildPage({ baseLanguage, ends: b3.ends, manifest: c1.manifest,
-      inventories, tabDeclarations, componentInputs, pairing: readPayload(b3, PACK_FILES.pairing) });
+      inventories, tabDeclarations, componentInputs, obligations, pairing: readPayload(b3, PACK_FILES.pairing), assetsRoot: options.assetsPack,
+      dataContract: readPayload(b3, PACK_FILES.dataContract) });
     const root = resolve(options.runDir);
     mkdirSync(root, { recursive: true });
     requireAssets(lstatSync(root).isDirectory(), 'C2 运行目录必须是普通目录');
@@ -81,6 +86,9 @@ export function runCGenerate(options = {}) {
     const meta = { schema: PAGE_SCHEMA, baseLanguage, ends: b3.ends, scopeVersion: b3.scopeVersion,
       b3: { kind: 'b-handoff', version: b3.version, digest: b3.manifestSha256 },
       c1: { kind: 'c-assets', version: c1.manifest.version, digest: c1.record.output.digest },
+      ...(obligations ? { obligations:{ digest:obligations.digest, version:obligations.ruleVersion,
+        sha256:byteDigest(b3.payloads.get(PACK_FILES.obligations) ?? json(obligations)),
+        ...(obligations.source.frozenPackSha256 ? { frozenPackSha256:obligations.source.frozenPackSha256 } : {}) } } : {}),
       ...result.trace, files };
     const version = sha256Hex(meta);
     const metaBytes = json({ ...meta, version });

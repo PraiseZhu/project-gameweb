@@ -280,7 +280,7 @@ export function buildDynamicRenamePlan(snapshot, options = {}) {
         continue;
       }
       if (kind === 'list' && !candidate.autoLayout) {
-        warnings.push({ code: 'AUTO_LAYOUT', nodeId: row.node.id, location: row.path, message: '可变列表未启用横向或纵向 Auto Layout，请核对排布。' });
+        warnings.push({ code: 'AUTO_LAYOUT', nodeId: row.node.id, location: row.path, message: '可变列表未启用 Auto Layout（横向/纵向/网格），请核对排布。' });
       }
       if (kind === 'slots') {
         bindingConfig(config, row, 'slotMapping', { kind: 'array-order' });

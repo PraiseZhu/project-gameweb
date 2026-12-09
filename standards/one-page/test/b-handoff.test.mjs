@@ -46,7 +46,7 @@ function design(end, index, dynamic, localized, { family, characters }) {
     frame(index + ':4', '文案', [], { type: 'TEXT', characters, style: { fontFamily: family, fontWeight: 400 } }),
     frame(index + ':5', 'btn/活动@link=event'),
     ...(localized ? [frame(index + ':6', '英文栏目', [], { type: 'TEXT', characters: 'NEWS', style: { fontFamily: 'Bebas Neue', fontWeight: 400 } })] : []),
-    ...(dynamic ? [frame(index + ':7', 'switch/轮播', [list]), frame(index + ':11', 'grp/状态@show=enabled', [], { visible: false })] : []),
+    ...(dynamic ? [frame(index + ':7', 'switch/轮播', [list, frame(index + ':12', 'grp/暂无内容@part=empty')]), frame(index + ':11', 'grp/状态@show=enabled', [], { visible: false })] : []),
   ])]);
 }
 
@@ -288,6 +288,7 @@ test('接收侧拒绝缺文件、改字节、坏引用、路径逃逸、错版�
   const variants = [
     ['missing', (pack) => rmSync(join(pack, PACK_FILES.fonts)), /缺文件/],
     ['changed', (pack) => write(join(pack, PACK_FILES.dataContract), {}), /SHA-256/],
+    ['changed-obligations', (pack) => write(join(pack, PACK_FILES.obligations), {}), /SHA-256/],
     ['notPublished', (pack) => rmSync(join(pack, STAGE_FILE)), /缺文件/],
   ];
   for (const [name, alter, reason] of variants) {
@@ -315,6 +316,14 @@ test('接收侧拒绝缺文件、改字节、坏引用、路径逃逸、错版�
       const bytes = readFileSync(join(pack, path));
       body.files[path] = { size: bytes.length, sha256: byteDigest(bytes) };
     }, /黑盒指引/],
+    ['resealed-obligations', (body, pack) => {
+      const path = PACK_FILES.obligations;
+      const obligations = json(join(pack,path));
+      obligations.obligations.pop();
+      write(join(pack,path),obligations);
+      const bytes = readFileSync(join(pack,path));
+      body.files[path] = { size:bytes.length, sha256:byteDigest(bytes) };
+    }, /义务条目/],
     ['escaped-manifest', (body) => { body.files['../README.md'] = body.files['README.md']; }, /非法包内路径/],
   ]) {
     const pack = join(root, name);

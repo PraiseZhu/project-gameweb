@@ -186,3 +186,49 @@ export async function fetchFigmaRender({ fileKey, fileVersion, nodeId, format, a
     throw new StoppedError('render-download', '无法下载 Figma 导出素材。');
   }
 }
+
+export async function fetchFigmaRenderBatch({ fileKey, fileVersion, nodeIds, format, absoluteBounds,
+  fetchImpl = globalThis.fetch, timeoutMs = 120_000, tokenValue, chunkSize = 40, concurrency = 8 }) {
+  const secret = readToken(tokenValue);
+  const unique = [...new Set(nodeIds)].filter(Boolean);
+  const results = new Map();
+  if (!unique.length) return results;
+  const urls = new Map();
+  for (let i = 0; i < unique.length; i += chunkSize) {
+    const chunk = unique.slice(i, i + chunkSize);
+    const query = new URLSearchParams({ ids: chunk.join(','), version: fileVersion, format, scale: '1',
+      contents_only: 'true', use_absolute_bounds: String(absoluteBounds), svg_outline_text: 'true' });
+    const data = await figmaGet('/v1/images/' + encodeURIComponent(fileKey) + '?' + query,
+      { fetchImpl, timeoutMs, tokenValue: secret, redirect: 'error' });
+    if (data?.err) throw new StoppedError('render-missing', 'Figma 批量导出返回错误。');
+    for (const id of chunk) {
+      const address = data?.images?.[id];
+      const url = typeof address === 'string' && URL.canParse(address) ? new URL(address) : null;
+      if (url?.protocol === 'https:' && !url.username && !url.password) urls.set(id, url.href);
+    }
+  }
+  const entries = [...urls.entries()];
+  let cursor = 0;
+  async function worker() {
+    while (cursor < entries.length) {
+      const idx = cursor++;
+      const [id, href] = entries[idx];
+      let lastErr;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const response = await fetchImpl(href, { signal: AbortSignal.timeout(timeoutMs), redirect: 'error' });
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          results.set(id, Buffer.from(await response.arrayBuffer()));
+          lastErr = null;
+          break;
+        } catch (err) {
+          lastErr = err;
+          await new Promise((r) => setTimeout(r, 400 * (attempt + 1)));
+        }
+      }
+      if (lastErr) throw new StoppedError('render-download', `无法下载 Figma 导出素材：${id}`);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, entries.length) }, () => worker()));
+  return results;
+}

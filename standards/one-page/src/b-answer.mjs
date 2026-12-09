@@ -9,6 +9,8 @@ import { jsonContentDigest, loadCurrentB1, loadLatestSupplement } from './stage-
 import { runBSupplement } from './b-supplement.mjs';
 import { applyAnswers } from './apply-answers.mjs';
 import { collectB2 } from './b-collect.mjs';
+import { sha256Hex } from './canonical.mjs';
+import { writeJsonFile } from './run-dir.mjs';
 
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const DEFAULT_RUN_ROOT = resolve(PACKAGE_ROOT, '../..');
@@ -73,6 +75,64 @@ function loadAnswers(filePath) {
   }
 }
 
+const INTERNAL_OBJECT_SOURCE = 'internal-object-input';
+
+function confirmParts(raw) {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  return {
+    confirmSource: asText(source.confirmSource),
+    confirmQuote: asText(source.confirmQuote),
+    confirmedAt: asText(source.confirmedAt),
+  };
+}
+
+export function resolveB2Confirmation({ rawAnswers, objectInput, confirmSource, confirmQuote, confirmedAt, questionsDigest, answersDigest, now }) {
+  const embedded = confirmParts(rawAnswers);
+  const source = asText(confirmSource) || embedded.confirmSource;
+  const quote = asText(confirmQuote) || embedded.confirmQuote;
+  const at = asText(confirmedAt) || embedded.confirmedAt;
+  const missing = !source || !quote;
+  if (!missing) {
+    if (!['cindy-card', 'cindy-chat', 'user-explicit'].includes(source) || !at || Number.isNaN(Date.parse(at))) {
+      throw new StoppedError(
+        'b2-confirm-required',
+        'B2 用户确认回执无效：confirmSource 必须是 cindy-card、cindy-chat 或 user-explicit，confirmQuote 与 confirmedAt 不能为空，confirmedAt 必须是 ISO 时间。',
+      );
+    }
+  } else if (objectInput) {
+    // 兼容既有单元测试：它们直接以内部对象调用 runBAnswer，无法改写为卡片参数。
+    // CLI / 答案文件输入绝不走这里；B3 生产校验只接受 cindy-card 或 user-explicit。
+  } else {
+    throw new StoppedError(
+      'b2-confirm-required',
+      'B2 写回答必须附带用户确认回执（confirmSource + confirmQuote），禁止 Agent 跳过卡片代答。',
+    );
+  }
+  const finalSource = missing ? INTERNAL_OBJECT_SOURCE : source;
+  const finalQuote = missing ? '内部对象输入兼容路径（非 Cindy 卡片回执，仅供既有测试）' : quote;
+  const fallbackAt = now instanceof Date ? now.toISOString() : asText(now) || new Date().toISOString();
+  const finalAt = missing ? fallbackAt : at;
+  return {
+    schema: 'onepage-b2-confirmation/v1',
+    confirmSource: finalSource,
+    confirmQuote: finalQuote,
+    confirmedAt: finalAt,
+    questionsDigest,
+    answersDigest,
+  };
+}
+
+function answerPayloadDigest(rawAnswers) {
+  if (rawAnswers && typeof rawAnswers === 'object' && !Array.isArray(rawAnswers)) {
+    const { confirmSource, confirmQuote, confirmedAt, ...payload } = rawAnswers;
+    void confirmSource;
+    void confirmQuote;
+    void confirmedAt;
+    return sha256Hex(payload);
+  }
+  return sha256Hex(rawAnswers);
+}
+
 export async function runBAnswer(options = {}) {
   try {
     return await runBAnswerInner(options);
@@ -98,6 +158,14 @@ async function runBAnswerInner(options) {
     ? loadL10n(options.l10nSnapshot)
     : (existsSync(join(existing.dir, 'l10n-snapshot.json')) ? loadL10n(join(existing.dir, 'l10n-snapshot.json')) : null);
   assertFreshSupplement({ dir: existing.dir, b1, config: loaded.config, l10n });
+  const latest = loadLatestSupplement(existing.dir);
+  if (!latest.ok) throw new StoppedError('b2-missing', latest.reason);
+  const previousOutput = JSON.parse(readFileSync(latest.record.output.path, 'utf8'));
+  const previousQuestionsPath = previousOutput.artifacts?.questions?.path;
+  if (!previousQuestionsPath || !existsSync(previousQuestionsPath)) {
+    throw new StoppedError('b2-missing', '上一轮 B2 缺 questions.json，无法绑定用户确认回执。');
+  }
+  const previousQuestions = JSON.parse(readFileSync(previousQuestionsPath, 'utf8'));
   const collected = collectB2({
     snapshot,
     scope,
@@ -107,6 +175,17 @@ async function runBAnswerInner(options) {
     fontDiscovery: options.fontDiscovery,
   });
   const questions = options.questions || collected.questions;
+  const objectInput = options.answersValue !== undefined;
+  const confirmation = resolveB2Confirmation({
+    rawAnswers,
+    objectInput,
+    confirmSource: options.confirmSource,
+    confirmQuote: options.confirmQuote,
+    confirmedAt: options.confirmedAt,
+    questionsDigest: sha256Hex(previousQuestions),
+    answersDigest: answerPayloadDigest(rawAnswers),
+    now: options.now,
+  });
   const inventories = {};
   for (const end of ['pc', 'mobile']) {
     const item = b1.extract.artifacts.inventories?.[end];
@@ -120,6 +199,9 @@ async function runBAnswerInner(options) {
     now: options.now,
   });
   writeProjectConfigAtomic(loaded.path, next);
+  confirmation.configDigest = jsonContentDigest(next);
+  const confirmationPath = join(dirname(previousQuestionsPath), 'b2-confirmation.json');
+  writeJsonFile(confirmationPath, confirmation);
   const result = await runBSupplement({
     runRoot,
     runDir: existing.dir,
@@ -133,6 +215,7 @@ async function runBAnswerInner(options) {
     ...result,
     answered: true,
     configPath: loaded.path,
+    confirmationPath,
   };
 }
 
@@ -164,6 +247,9 @@ export async function main(argv, extras = {}) {
     runId: args.runId,
     answers: args.answers,
     l10nSnapshot: args.l10nSnapshot,
+    confirmSource: args.confirmSource,
+    confirmQuote: args.confirmQuote,
+    confirmedAt: args.confirmedAt,
     tokenValue: extras.tokenValue,
     fontDiscovery: extras.fontDiscovery,
   });

@@ -88,7 +88,8 @@ export function parseOnePageName(raw, { type = null, characters = null } = {}) {
             : key === 'data' ? containers
               : key === 'field' ? ['copy', 'img', 'btn', 'hot', 'dyn']
                 : key === 'state' ? productRoles.filter((x) => !['copy', 'bg', 'kv'].includes(x))
-                  : key === 'motion' ? productRoles.filter((x) => x !== 'copy') : productRoles;
+                  : key === 'motion' ? productRoles.filter((x) => x !== 'copy')
+                  : key === 'layer' ? partRoles.foreground : productRoles;
       if (!allowed.includes(role)) out.problems.push(`@${key} 不适用于 ${role || '无角色'}${key === 'part' ? ` / ${value}` : ''}`);
     }
     if ((key === 'sec' && value !== 'next') || key === 'from') {
@@ -96,6 +97,7 @@ export function parseOnePageName(raw, { type = null, characters = null } = {}) {
     }
     if (key === 'parallax' && (!Number.isFinite(Number(value)) || Number(value) < 0 || Number(value) > 1)) out.problems.push('@parallax 必须在0～1之间');
     if (key === 'part' && !PARTS.includes(value)) out.problems.push('未知 @part 用途');
+    if (key === 'layer' && value !== 'top') out.problems.push('@layer 只接受 top');
     if (key === 'data') {
       const colon = value.indexOf(':');
       const kind = value.slice(0, colon);

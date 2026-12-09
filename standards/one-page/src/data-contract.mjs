@@ -178,7 +178,7 @@ function setPath(root, tokens, value) {
   return root;
 }
 
-function sampleValue(field, flavor) {
+function sampleValue(field, flavor, rowNumber) {
   if (field.target === 'component-input') {
     if (flavor === 'missing') return undefined;
     if (field.valueTypes.includes('number')) return flavor === 'zero' ? 0 : 7;
@@ -196,7 +196,28 @@ function sampleValue(field, flavor) {
     if (flavor === 'empty') return '';
     if (flavor === 'missing') return undefined;
     if (flavor === 'pending') return PENDING_COPY;
-    return 'ok';
+    const parts = field.path?.split(/[.\[\]]/).filter((token) => token && !/^\d+$/.test(token));
+    const ordinal = rowNumber ?? 1;
+    const key = parts?.at(-1)?.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z]+/u) ?? [];
+    const numberOnly = field.valueTypes?.includes('number') && !field.valueTypes.includes('string');
+    if (numberOnly || key.some((token) => ['score','count','point','points','rank','quantity','total','amount'].includes(token))) {
+      return field.valueTypes?.includes('number') ? ordinal : String(ordinal);
+    }
+    if (flavor === 'long') return String(ordinal).padStart(2,'0') + ' ' + 'Long text for narrow layout. '.repeat(8).trimEnd();
+    const sequence = String(ordinal).padStart(2,'0');
+    if (key.includes('date') || key.includes('time')) {
+      const day = String((ordinal - 1) % 28 + 1).padStart(2,'0');
+      const month = String((Math.floor((ordinal - 1) / 28) + 7) % 12 + 1).padStart(2,'0');
+      return key.includes('date') ? month + '.' + day
+        : '08:' + String((ordinal - 1) % 60).padStart(2,'0');
+    }
+    const slot = parts?.findLastIndex((token) => token.startsWith('slot:')) ?? -1;
+    const item = parts?.findLastIndex((token) => token === '*') ?? -1;
+    const initial = (label) => Array.from(label?.normalize('NFKC').match(/[\p{L}\p{N}]/gu)?.[0]?.toUpperCase() ?? '')[0] ?? '';
+    const context = initial(slot >= 0 ? parts[slot - 2] ?? parts[slot - 1] : parts?.[(item >= 0 ? item : parts.length - 1) - 1]);
+    const group = slot >= 0 ? initial(parts[slot].slice('slot:'.length)) : '';
+    if (key.some((token) => ['region','tag','area','badge'].includes(token))) return sequence + (context || group || 'A');
+    return sequence + context + (group ? '-' + group : '');
   }
   if (field.target === 'image' || field.target === 'link') {
     if (flavor === 'empty') return '';
@@ -296,7 +317,7 @@ function itemCountFor(flavor, root) {
  * directly; itemOf/slotOf leaf fields are expanded into populated list/slot
  * items so samples match the template schema instead of `{}` placeholders.
  */
-function fillFromFields(fields, flavorByPath = {}, countByPath = {}) {
+function fillFromFields(fields, flavorByPath = {}, countByPath = {}, rowNumber) {
   const data = {};
   const roots = [];
   const leavesByRoot = new Map();
@@ -309,7 +330,7 @@ function fillFromFields(fields, flavorByPath = {}, countByPath = {}) {
         continue;
       }
       const flavor = flavorByPath[field.path] || 'ok';
-      const value = sampleValue(field, flavor);
+      const value = sampleValue(field, flavor, rowNumber);
       if (value === undefined) continue;
       setPath(data, tokens, value);
       continue;
@@ -335,17 +356,19 @@ function fillFromFields(fields, flavorByPath = {}, countByPath = {}) {
       if (keyMapping && keyTokens && Array.isArray(keyMapping.keys) && keyMapping.keys[i] != null) {
         setDeep(item, keyTokens, keyMapping.keys[i]);
       }
+      const slotSubFields = [];
       for (const { field, split } of leaves) {
         // 固定槽位的叶子只属于自己的槽位下标；可变列表的叶子填满每条
         if (split.containerToken.slotOf) {
           const slotIndex = split.containerToken.index;
           if (Number.isSafeInteger(slotIndex) && slotIndex !== i) continue;
+          const slotKey = split.containerToken.key;
+          if (slotKey != null && keyMapping?.keys?.[i] != null && slotKey !== keyMapping.keys[i]) continue;
         }
-        const leafFlavor = flavorByPath[field.path] || 'ok';
-        const value = sampleValue(field, leafFlavor);
-        if (value === undefined) continue;
-        setDeep(item, split.rest, value);
+        slotSubFields.push({ ...field, tokens: split.rest });
       }
+      const nested = fillFromFields(slotSubFields, flavorByPath, countByPath, i + 1);
+      Object.assign(item, nested);
       arr.push(item);
     }
     setPath(data, root.tokens || [], arr);
@@ -401,6 +424,8 @@ export function generateSamples(fields, inventories, { baseLanguage = 'cn' } = {
     push('partial-missing', '部分缺字段沿用默认', 'partial-default', fillFromFields(fields, { [first.path]: 'missing' }));
     push('partial-empty', '空串沿用默认，示例待公布', 'partial-default', fillFromFields(fields, { [first.path]: 'empty' }));
     push('valid-zero', '0 是有效数字', 'pass', fillFromFields(fields, { [first.path]: 'zero' }));
+    const longFields = Object.fromEntries(textFields.filter((field) => field.valueTypes.includes('string')).map((field) => [field.path,'long']));
+    if (Object.keys(longFields).length) push('long-copy', '长文案压力测试', 'pass', fillFromFields(fields,longFields));
   }
   const showFields = fields.filter((row) => row.bindingKind === 'show');
   if (showFields.length) {
@@ -537,7 +562,17 @@ export function checkSamples(fields, samples, inventories) {
   return { ok: !issues.length, issues, status: issues.length ? 'fail' : 'pass' };
 }
 
-export function buildDataContractResult({ inventories, config, languages, baseLanguage = 'cn', b1Version, c2 }) {
+export function buildDataContractResult({ inventories, config, languages, baseLanguage = 'cn', b1Version, c2, obligations }) {
+  const projected = (obligations?.obligations ?? []).filter(row => row.kind === 'panel-data'
+    && row.status === 'determined' && row.evidence.projection && row.contract.fields);
+  inventories = Object.fromEntries(Object.entries(inventories).map(([end,inventory]) => {
+    const inferred = projected.filter(row => row.end === end).flatMap(row => row.contract.fields.map(binding => ({
+      id:binding.node.id,scope:binding.node.scope,parentId:row.screen?.id,status:'determined',
+      role:binding.data ? 'list' : binding.field?.target === 'image' ? 'img' : 'copy',
+      dataBinding:binding.data,bindings:binding.field ? {field:binding.field} : {},
+    })));
+    return [end,{...inventory,nodes:[...inventory.nodes,...inferred]}];
+  }));
   const fields = collectDataFields(inventories, { languages });
   const exceptions = config?.dataContract?.exceptions && typeof config.dataContract.exceptions === 'object'
     ? config.dataContract.exceptions

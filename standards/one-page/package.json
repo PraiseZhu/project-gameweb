@@ -17,6 +17,7 @@
     "c:assets": "node bin/c-assets.mjs",
     "c:generate": "node bin/c-generate.mjs",
     "c:check": "node bin/c-check.mjs",
+    "c:references": "node bin/c-references.mjs",
     "c:patch": "node bin/c-patch.mjs",
     "d:accept": "node bin/d-accept.mjs accept",
     "d:preview": "node bin/d-accept.mjs preview",

@@ -1,14 +1,17 @@
+import { indicatorEvidenceFiles, verifyIndicatorEvidence } from './indicator-reference.mjs';
+import { navigationEvidenceFiles, verifyNavigationEvidence } from './navigation-reference.mjs';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, sep } from 'node:path';
 import { canonicalJson, sha256Hex } from '../canonical.mjs';
 import { checkPage, PAGE_KIND } from '../c-page-check.mjs';
 import { byteDigest, isDigest, safeRelative } from '../handoff-check.mjs';
-import { affectedDomIds, criticalModules, hasHiddenPaginationEvidence, pixelScope, targetRegion } from './pixel-scope.mjs';
+import { affectedDomIds, caseTargetRegion, criticalModules, hasHiddenPaginationEvidence, overlayExceptions, panelGeometry, pixelScope, targetRegion } from './pixel-scope.mjs';
+import { auditObligations } from './source-audit.mjs';
 import { auditStatic } from './static-audit.mjs';
 import { hasPagingResult, requiredPaging } from './pagination-audit.mjs';
 import { approvedDesignRegions, designRule, verifyDesign } from '../c-patch-design.mjs';
 import { verifyLinkProof } from '../c-patch-links.mjs';
-import { verifyDeltaConflicts } from '../c-patch-conflict.mjs';
+import { verifyDeltaConflicts, verifyObligationDelta } from '../c-patch-conflict.mjs';
 import { verifyLeaves } from '../c-patch-leaves.mjs';
 import { verifyFontProof } from '../c-patch-fonts.mjs';
 import { verifySharedExpansion } from '../c-patch-expansion.mjs';
@@ -56,6 +59,7 @@ export function checkSinglePageEntry(path, options) {
     assertSeparated(root, pagePack);
     const page = checkPage({ pack: pagePack, expectVersion: pageVersion, scopeVersion });
     if (!page.ok) throw new Error(page.reason);
+    if (!page.manifest.obligations) throw new Error('正式验收缺 obligations 版本绑定');
     const record = JSON.parse(readRegular(root, 'stage-record.json'));
     const { version, ...stage } = record;
     const reportBytes = readRegular(root, REPORT);
@@ -68,7 +72,11 @@ export function checkSinglePageEntry(path, options) {
       || !report.findings.some((row) => row.id === 'D02:handoff-binding' && row.status === 'pass')
       || !CHECKS.every((check) => report.findings.some((row) => row.check === check))
       || !report.findings.every((row) => row.status === 'pass' || (row.status === 'n_a' && typeof row.detail === 'string' && row.detail.trim()))) throw new Error('报告缺证、未通过或绑定不符');
-    const files = ['browser-log.json'];
+    const files = ['browser-log.json',...navigationEvidenceFiles(report.navigationSelection),...indicatorEvidenceFiles(report.indicatorEvidence)];
+    if (page.manifest.obligations) {
+      if (report.obligations?.source !== 'obligations.json') throw new Error('缺同版 B3 义务证据');
+      files.push(report.obligations.source);
+    }
     let tweaks = [];
     if (page.manifest.c4) {
       files.push('c4-patch-meta.json');
@@ -84,6 +92,7 @@ export function checkSinglePageEntry(path, options) {
       }
       if (page.manifest.c4.deltaDigest) {
       const { material, delta } = patch;
+      verifyObligationDelta(page.manifest,delta.obligationChanges,patch.obligationDelta);
       const { version: materialVersion, ...materialBody } = material;
       const { version: deltaVersion, newPackVersion, ...deltaBody } = delta;
       const { config, manifest } = auditStatic(pagePack, page.manifest);
@@ -136,28 +145,70 @@ export function checkSinglePageEntry(path, options) {
     if (!log.environment?.chromium || !Array.isArray(log.findings) || !log.findings.length
       || !log.findings.every((row) => report.findings.some((finding) => same(finding, row)))) throw new Error('缺同版浏览器实跑日志');
     const { config } = auditStatic(pagePack, page.manifest);
+    if (page.manifest.obligations) {
+      const rows = auditObligations(readRegular(root,report.obligations.source),page.manifest,config,log.findings);
+      const findings = report.findings.filter((item) => item.id.startsWith('D13:obligation:'));
+      if (!same(rows,report.obligations.proof) || findings.length !== rows.length || rows.some((row) =>
+        !['pass','n_a'].includes(row.status) || findings.filter((item) => item.id === 'D13:obligation:'+row.id
+          && item.status === row.status).length !== 1)) throw new Error('B3 义务覆盖缺失、重复或过期');
+    }
     if (!Array.isArray(report.pagingSamples) || !requiredPaging(page.manifest, config, report.pagingSamples)
       .every((scope) => hasPagingResult(log.findings, scope))) throw new Error('D08 缺精确分页动作证据');
-    for (const state of pixelScope(page.manifest)) {
-      const { screen, caseId } = state;
-      const pixels = report.pixels.filter((pixel) => pixel.screenId === screen.domId && pixel.caseId === caseId);
-      const full = pixels.filter((pixel) => pixel.domId === screen.domId && pixel.region === null);
-      if (full.length !== 1) throw new Error('D04 缺同版必验屏状态证据：' + caseId);
-      const approvals = approvedDesignRegions(tweaks, screen, caseId, full[0].viewport);
-      const masks = approvals.map(({ domId, rect, digest }) => ({ rect, evidence:{ binding:full[0].binding, kind:'designer-confirmed', domId, digest } }));
-      if (!same(full[0].designMasks ?? [],masks) || pixels.some((pixel) => pixel !== full[0] && pixel.designMasks?.length)
-        || !approvals.every((approval) => log.findings.some((row) => row.id === 'D04:' + screen.domId + ':' + caseId + ':' + approval.domId + ':designer-confirmed'
-          && row.status === 'pass' && same(row.detail, { ...approval, edges:targetRegion(page.manifest,screen,
-            page.manifest.nodes.find((node) => node.domId === approval.domId),full[0].viewport).edges })))) throw new Error('D04 设计确认缺精确同版证据');
-      for (const module of criticalModules(page.manifest, screen, state)) {
-        if (approvals.some((approval) => approval.domId === module.domId)) continue;
-        if (hasHiddenPaginationEvidence(log.findings, { end:screen.end, screen:screen.domId, caseId }, module.domId, config?.actions?.[module.domId])) continue;
-        if (!pixels.some((pixel) => pixel.domId === module.domId && same(pixel.viewport, full[0].viewport)
-          && same(pixel.region, targetRegion(page.manifest, screen, module, pixel.viewport).region))) throw new Error('D04 缺完整局部证据：' + module.domId);
-      }
-    }
+    verifyPixelCoverage(page.manifest, report, log, config, tweaks);
+    const obligations=JSON.parse(readRegular(root,report.obligations.source));
+    verifyNavigationEvidence(page.manifest,report,obligations,rel=>readRegular(root,rel));
+    verifyIndicatorEvidence(page.manifest,report,obligations,config,rel=>readRegular(root,rel));
     return { ok: true, record, manifest: { ...report, version: reportVersion } };
   } catch (error) {
     return { ok: false, reason: 'C3 验包失败：' + error.message };
   }
+}
+
+export function verifyPixelCoverage(meta, report, log, config, tweaks = []) {
+    if (log.findings.some((row) => row.check === 'D04' && !['pass','n_a'].includes(row.status))) {
+      throw new Error('D04 存在未通过的真实页面或参考图诊断');
+    }
+    for (const state of pixelScope(meta)) {
+      const { screen, caseId } = state;
+      const pixels = report.pixels.filter((pixel) => pixel.screenId === screen.domId && pixel.caseId === caseId);
+      const panel = state.evidenceType === 'variant-panel' ? state.panel : null;
+      const full = pixels.filter((pixel) => pixel.domId === (panel?.domId ?? screen.domId) && pixel.region === null);
+      if (full.length !== 1) throw new Error('D04 缺同版必验屏状态证据：' + caseId);
+      if (pixels.some((pixel) => pixel.status !== 'pass' || pixel.evidenceType !== state.evidenceType)) throw new Error('D04 状态类型或像素结果不符：' + caseId);
+      if (panel) {
+        const { expectedScreenBox, panelSize } = panelGeometry(state,full[0].viewport);
+        const proof = log.findings.find((row) => row.id === 'D04:' + screen.domId + ':' + caseId + ':in-page' && row.status === 'pass')?.detail;
+        if (!proof?.hit || !same(full[0].ready?.panelProof,proof) || proof.box?.length !== 4
+          || proof.box.some((n,i) => !Number.isFinite(n) || Math.abs(n - expectedScreenBox[i]) > .1)
+          || !same(proof.states,state.siblingPanels.map((id) => [id,id === panel.domId,id !== panel.domId,id !== panel.domId]))
+          || state.activator.kind === 'tab' && (proof.selected?.length !== 1 || proof.selectedKey !== state.activator.logicalKey)
+          || pixels.some((pixel) => !same(pixel.imageSize,panelSize))) throw new Error('D04 缺同态面板真实页面断言：' + caseId);
+      }
+      const hidden = overlayExceptions(meta,state);
+      for (const item of hidden) {
+        if (!log.findings.some((row) => row.id === 'D04:' + screen.domId + ':' + caseId + ':' + item.control + ':hidden-overlay'
+          && row.status === 'pass' && same(row.detail,{ ...item,closed:true,opened:true,hit:true }))
+          || pixels.some((pixel) => pixel.domId === item.control)) throw new Error('D04 缺隐藏例外关闭与打开证据：' + item.control);
+      }
+      const approvals = approvedDesignRegions(tweaks, screen, caseId, full[0].viewport);
+      const masks = panel ? [] : approvals.map(({ domId, rect, digest }) => ({ rect, evidence:{ binding:full[0].binding, kind:'designer-confirmed', domId, digest } }));
+      if (!same(full[0].designMasks ?? [],masks) || pixels.some((pixel) => pixel !== full[0] && pixel.designMasks?.length)
+        || !approvals.every((approval) => log.findings.some((row) => row.id === 'D04:' + screen.domId + ':' + caseId + ':' + approval.domId + ':designer-confirmed'
+          && row.status === 'pass' && same(row.detail, { ...approval, edges:targetRegion(meta,screen,
+            meta.nodes.find((node) => node.domId === approval.domId),full[0].viewport).edges })))) throw new Error('D04 设计确认缺精确同版证据');
+      for (const module of criticalModules(meta, screen, state)) {
+        if (hidden.some((row) => row.control === module.domId) || (!panel && approvals.some((approval) => approval.domId === module.domId))) continue;
+        if (hasHiddenPaginationEvidence(log.findings, { end:screen.end, screen:screen.domId, caseId }, module.domId, config?.actions?.[module.domId])) continue;
+        const visible = caseTargetRegion(meta, state, module, full[0].viewport);
+        if (!visible) {
+          if (!log.findings.some((row) => row.id === 'D04:' + module.domId + ':' + caseId + ':offscreen'
+            && row.status === 'n_a' && typeof row.detail === 'string' && row.detail.trim())) {
+            throw new Error('D04 视口外关键模块缺显式记录：' + module.domId);
+          }
+          continue;
+        }
+        if (!pixels.some((pixel) => pixel.domId === module.domId && same(pixel.viewport, full[0].viewport)
+          && same(pixel.region, visible.region))) throw new Error('D04 缺完整局部证据：' + module.domId);
+      }
+    }
 }

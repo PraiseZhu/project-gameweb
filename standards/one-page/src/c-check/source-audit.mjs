@@ -1,25 +1,61 @@
+import { parseDataPath } from '../../../figma-naming/tool/src/onepage/paths.mjs';
+import { deriveObligations, isTestUrl, OBLIGATIONS_RULE } from '../obligations.mjs';
 import { c2NodeView } from '../c2-contract.mjs';
-import { endFile, PACK_FILES } from '../handoff-check.mjs';
-import { canonicalJson } from '../canonical.mjs';
+import { assetPlan, byteDigest, endFile, PACK_FILES } from '../handoff-check.mjs';
+import { canonicalJson, sha256Hex } from '../canonical.mjs';
 import { observed } from './static-audit.mjs';
 import { inspectC2Contract } from '../c2-contract.mjs';
 
 const identity = ({ end, scope, nodeId }) => JSON.stringify([end, scope, nodeId]);
+const sameRef = (left, right) => left?.id === right.id && left?.scope === right.scope;
+
+function structuralVariants(inventory, view, end, meta) {
+  const relations = (inventory.relations ?? []).filter((row) => row.status === 'determined');
+  const used = relations.filter((row) => row.kind === 'instance-uses-variant');
+  const membership = relations.filter((row) => row.kind === 'component-set-has-variant');
+  const hosts = new Map();
+  for (const owner of inventory.nodes) {
+    if (owner.scope !== 'page' || owner.type !== 'INSTANCE' || !view.visible(owner) || owner.pagination?.kind !== 'panels') continue;
+    const uses = used.filter((row) => sameRef(row.from, owner));
+    if (uses.length !== 1) continue;
+    const defaults = membership.filter((row) => sameRef(row.to, uses[0].to));
+    if (defaults.length !== 1 || view.resolve(defaults[0].from)?.type !== 'COMPONENT_SET') continue;
+    let screen = view.byId.get(owner.parentId);
+    while (screen && screen.role !== 'sec') screen = view.byId.get(screen.parentId);
+    if (screen?.scope !== 'page' || !view.visible(screen)
+      || !meta.nodes.some((row) => row.end === end && row.scope === owner.scope && row.nodeId === owner.id && row.module === screen.id)) continue;
+    for (const ref of owner.pagination.panels ?? []) {
+      const variant = view.resolve(ref);
+      if (variant?.type !== 'COMPONENT' || variant.parentId !== defaults[0].from.id || variant.scope !== defaults[0].from.scope
+        || (variant.langs?.length && !variant.langs.includes(meta.baseLanguage))) continue;
+      const edges = membership.filter((row) => sameRef(row.to, ref));
+      if (edges.length !== 1 || !sameRef(edges[0].from, defaults[0].from)) continue;
+      if (!hosts.has(variant)) hosts.set(variant, []);
+      hosts.get(variant).push(screen.id);
+    }
+  }
+  return hosts;
+}
 
 export function auditSource(handoff, meta, manifest, revised = [], leaves = []) {
   const read = (path) => JSON.parse(handoff.payloads.get(path));
   const views = {};
   const inventories = {};
+  const variantHosts = {};
   const results = [];
   for (const end of handoff.ends) {
     const inventory = inventories[end] = read(endFile(end)).inventory;
     const view = views[end] = c2NodeView(inventory, meta.baseLanguage);
+    variantHosts[end] = structuralVariants(inventory, view, end, meta);
     const product = [...inventory.nodes, ...(inventory.attachments?.modals ?? []).flatMap((modal) => modal.nodes)];
     const selectionArt = meta.tabBindings.filter((row) => row.end === end && row.selectedArt).map((row) => row.selectedArt.id);
     for (const node of product.filter(view.visible)) {
       const ancestors = (node.ancestorIds ?? []).map((id) => view.byId.get(id)).filter(Boolean);
+      const variantExpanded = (owner) => owner.role === 'dropmenu' || Boolean(owner.bindings?.state)
+        || Boolean(owner.pagination?.panels?.some((panel) => String(panel?.scope ?? '').startsWith('component-set:')));
       const baked = [node, ...ancestors].some((owner) => selectionArt.includes(owner.id))
-        || ancestors.some((owner) => ['bg', 'kv'].includes(owner.role));
+        || ancestors.some((owner) => ['bg', 'kv'].includes(owner.role))
+        || ancestors.some((owner) => variantExpanded(owner) && meta.nodes.some((row) => row.end === end && row.scope === owner.scope && row.nodeId === owner.id));
       if (baked) continue;
       const expected = { end, scope: node.scope, nodeId: node.id };
       const trace = meta.nodes.filter((row) => identity(row) === identity(expected));
@@ -35,7 +71,9 @@ export function auditSource(handoff, meta, manifest, revised = [], leaves = []) 
   for (const row of meta.nodes) {
     const original = views[row.end]?.resolve({ id: row.nodeId, scope: row.scope });
     const edit = leaves.find((item) => item.domId === row.domId);
-    results.push(observed('D02', row.domId + ':trace', Boolean(original && views[row.end].visible(original)
+    const hosts = variantHosts[row.end]?.get(original);
+    const visible = views[row.end]?.visible(original) || (original?.status === 'unknown' && hosts?.length === 1 && hosts[0] === row.module);
+    results.push(observed('D02', row.domId + ':trace', Boolean(original && visible
       && row.role === original.role && row.text === (edit?.toText ?? original.text?.characters ?? null)
       && canonicalJson(row.designBox) === canonicalJson(edit?.toBox ?? original.pageBox ?? null)
       && canonicalJson(row.ancestors) === canonicalJson(original.ancestorIds ?? [])), { nodeId: row.nodeId, end: row.end }));
@@ -47,10 +85,147 @@ export function auditSource(handoff, meta, manifest, revised = [], leaves = []) 
     panelId: row.panel.id, selection: { kind: row.selection, nodeId: row.selectedArt?.id } })).sort();
   results.push(observed('D04', 'bound-tab-scope', !contract.faults.length && !contract.questions.length
     && canonicalJson(declared) === canonicalJson(traced), { declared: declared.length, traced: traced.length }));
-  const planned = read(PACK_FILES.assets).filter((row) => views[row.end].visible(views[row.end].byId.get(row.nodeId)));
+  const planned = assetPlan(inventories).filter((row) => views[row.end].visible(views[row.end].byId.get(row.nodeId)));
   const assetKey = ({ end, nodeId, visualFingerprint }) => JSON.stringify([end, nodeId, visualFingerprint]);
   const expected = planned.map((row) => revised.find((item) => item.end === row.end && item.nodeId === row.nodeId) ?? row);
   results.push(observed('D06', 'b3-export-plan', canonicalJson(expected.map(assetKey).sort()) === canonicalJson(manifest.assets.map(assetKey).sort()),
     { planned: planned.length, actual: manifest.assets.length }));
   return results;
+}
+
+export function handoffObligations(handoff) {
+  const bytes = handoff.payloads.get(PACK_FILES.obligations);
+  if (bytes) return bytes;
+  const payload = (path) => JSON.parse(handoff.payloads.get(path));
+  const inventory = Object.fromEntries(handoff.ends.map((end) => [end,payload(endFile(end)).inventory]));
+  return Buffer.from(canonicalJson(deriveObligations({inventories:inventory, scope:handoff.manifest.scope,
+    config:payload(PACK_FILES.config), upstream:handoff.manifest.upstream, frozenPackSha256:handoff.manifestSha256})) + '\n');
+}
+
+export function auditObligations(bytes, meta, config, browser) {
+  const source = JSON.parse(bytes);
+  const { digest, ...body } = source;
+  if (source.ruleVersion !== OBLIGATIONS_RULE || digest !== sha256Hex(body)
+    || meta.obligations?.digest !== digest || meta.obligations?.version !== source.ruleVersion
+    || meta.obligations?.sha256 !== byteDigest(bytes)
+    || new Set(source.obligations.map((row) => row.id)).size !== source.obligations.length) throw new Error('B3 义务规则或摘要不符');
+  const matches = (row, target) => !target ? [] : meta.nodes.filter((node) => node.end === row.end && (
+    node.scope === target.scope && node.nodeId === target.id
+    || node.sourceNodeId === target.id && node.sourceScope === target.scope
+    || String(target.scope).startsWith('component-set:') && node.nodeId.endsWith(';'+target.id)));
+  const paths = (declaration) => typeof declaration === 'string' ? parseDataPath(declaration).tokens : declaration;
+  const fieldPath = (actual, expected) => canonicalJson(actual ?? null) === canonicalJson(expected ?? null);
+  return source.obligations.map((row) => {
+    const subject = matches(row,row.subject);
+    const contract = row.contract ?? {};
+    const host = matches(row,row.evidence.owner);
+    const actionIds = subject.map((node) => node.domId);
+    const fieldPaths = [];
+    let exact = false;
+    let candidates = [];
+    const action = (type) => actionIds.filter((id) => config.actions?.[id]?.type === type);
+    switch (row.kind) {
+      case 'navigation-target': {
+        const target = matches(row,contract.target);
+        candidates = action('go-section').filter((id) => target.length === 1 && config.actions[id].targets.length === 1
+          && config.actions[id].targets[0] === target[0].domId);
+        exact = candidates.length > 0;
+        break;
+      }
+      case 'next-section':
+        candidates = contract.action === 'decorative' && contract.motion === 'scroll-cue'
+          ? subject.filter((node) => node.scrollCue === 'bounce' && !config.actions?.[node.domId]).map((node) => node.domId)
+          : action('next-section');
+        exact = candidates.length > 0;
+        break;
+      case 'external-link': case 'language-action':
+        candidates = action('open-link').filter((id) => config.actions[id].key === contract.key
+          && Object.hasOwn(config.links ?? {},contract.key)
+          && (config.links[contract.key] === contract.url || (contract.url == null && isTestUrl(config.links[contract.key]))));
+        exact = candidates.length > 0;
+        break;
+      case 'variant-action': {
+        const expected = contract.action;
+        if (expected?.type === 'switch-tab') {
+          const targets = matches(row,expected.panel).map(node => node.domId);
+          candidates = subject.filter(node => targets.includes(node.variantTabTarget) && browser.some(result =>
+            result.status === 'pass' && result.target.startsWith(node.domId+':variant-tab:')
+            && result.detail.target === node.variantTabTarget)).map(node => node.domId);
+        } else if (expected?.type === 'activate-tab') candidates = actionIds;
+        else if (expected?.type === 'decorative') candidates = subject.filter(node => node.variantDecorative && !config.actions?.[node.domId])
+          .map(node => node.domId);
+        else candidates = action(expected?.type).filter(id => {
+          if (expected?.type === 'open-link') return config.actions[id].key === expected.key && config.links[expected.key] === expected.url;
+          if (expected?.target) return matches(row,expected.target).some(node => config.actions[id].targets.includes(node.domId));
+          return true;
+        });
+        exact = candidates.length > 0;
+        break;
+      }
+      case 'panel-data':
+        exact = Boolean(contract.fields?.length) && contract.fields.every((field) => {
+          const declaration = field.field?.path ?? paths(field.path) ?? field.data?.path;
+          const sourceId = field.nodeId ?? field.node?.id;
+          const receivers = meta.nodes.filter((node) => node.end === row.end && (node.nodeId === sourceId || node.sourceNodeId === sourceId)
+            && (node.ancestors?.includes(row.subject.id) || node.panelOwnerDomId && host.some((owner) => owner.domId === node.panelOwnerDomId)));
+          const fitted = receivers.filter((node) => {
+            const binding = config.bindings[node.domId];
+            if (!declaration || !fieldPath(field.data ? binding?.data?.path : binding?.fields?.field?.path,declaration)) return false;
+            if (!field.data) return !field.field?.target || binding.fields.field.target === field.field.target;
+            const {kind,slots,mapping,missing,template} = field.data;
+            if (binding.data.kind !== kind || !fieldPath(binding.data.mapping,mapping) || binding.data.missing !== missing
+              || !fieldPath(binding.data.template,template)) return false;
+            return !slots || slots.length === binding.data.slots?.length && slots.every((slot,index) =>
+              matches(row,slot).some(receiver => receiver.domId === binding.data.slots[index]));
+          });
+          fieldPaths.push({ sourceId, ids:fitted.map((node) => node.domId) });
+          return fitted.length > 0;
+        });
+        candidates = fieldPaths.flatMap((field) => field.ids);
+        break;
+      case 'section-visibility':
+        candidates = actionIds.filter((id) => fieldPath(config.bindings[id]?.fields?.show?.path,paths(contract.path)));
+        exact = candidates.length > 0;
+        break;
+      case 'video-link':
+        candidates = meta.nodes.filter((node) => node.end === row.end && subject.some((list) => node.ancestors?.includes(list.nodeId))
+          && config.bindings[node.domId]?.fields?.field?.target === 'link').map((node) => node.domId);
+        exact = candidates.length > 0;
+        break;
+      case 'logical-state':
+        candidates = actionIds.filter((id) => (meta.nodes.find((node) => node.domId === id)?.panelState
+          || browser.some((result) => result.status === 'pass' && result.detail?.targets?.includes?.(id))));
+        if (!candidates.length && contract.activator?.kind === 'pagination') {
+          candidates = actionIds.filter((id) => host.some((owner) => config.bindings?.[owner.domId]?.pagination?.panels?.includes(id)
+            && browser.some((result) => result.check === 'D08' && result.status === 'pass' && result.detail?.owner === owner.domId)));
+        }
+        if (!candidates.length && contract.activator?.kind === 'toggle') candidates = host
+          .map((node) => node.domId+'-toggle').filter((id) => config.actions[id]?.type === 'toggle-menu');
+        exact = candidates.length > 0;
+        break;
+      case 'list-empty':
+        candidates = actionIds;
+        exact = candidates.some((id) => browser.some((result) => result.check === 'D09' && result.status === 'pass'
+          && result.target.startsWith(id+':presentation:') && result.detail.count === 0));
+        break;
+      case 'navigation-selection': {
+        const targets = matches(row,contract.target);
+        candidates = action('go-section').filter(id => targets.some(target => config.actions[id].targets[0] === target.domId));
+        exact = candidates.some(id => browser.some(result => result.status === 'pass' && result.target.startsWith(id+':navigation-selection:')));
+        break;
+      }
+      case 'indicator':
+        candidates = subject.filter(node => !node.indicator || node.indicator.mode === contract.mode
+          && matches(row,contract.owner).some(owner => owner.domId === node.indicator.owner)).map(node => node.domId);
+        exact = candidates.some(id => browser.some(result => result.status === 'pass' && result.target.startsWith(id+':indicator:')));
+        break;
+    }
+    const runtime = browser.filter((result) => result.status === 'pass' && candidates.some((id) =>
+      result.detail?.actionId === id || result.target === id || result.target.startsWith(id+':') || result.target.endsWith(':'+id)));
+    const requiresRuntime = !['panel-data','section-visibility','logical-state'].includes(row.kind);
+    return { id:row.id, basis:row.basis, status:row.status === 'not_applicable' ? 'n_a'
+      : row.status === 'determined' && exact && (!requiresRuntime || runtime.length) ? 'pass'
+        : row.status === 'needs_b2' ? 'not_run' : 'fail',
+    domIds:[...new Set(candidates)].sort(), findings:[...new Set(runtime.map((result) => result.id))].sort() };
+  });
 }

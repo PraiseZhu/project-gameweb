@@ -26,11 +26,13 @@
 | ind/ | 轮播进度指示（圆点） |
 | title/ | 每屏主标题模块外层 Frame；内部不增加标题标记 |
 
-参数：@link、@go、@sec、@from、@parallax、@x、@y、@lang、@part、@show、@data、@field、@state、@template、@for、@action、@motion。错挂、重复、冲突阻断。
+参数：@link、@go、@sec、@from、@parallax、@x、@y、@lang、@part、@show、@data、@field、@state、@template、@for、@action、@motion、@layer。错挂、重复、冲突阻断。
+
+默认 `@part=foreground` 在 bg/kv 之上、正文之下。`@layer=top` 只抬高本屏这一层，不挡住全局菜单和弹窗。
 
 part 枚举：foreground、pager、empty、page-current、page-total。
 
-配置顶层：bindings、actions、links、motions、fonts、meta、dataContract。fonts 与 dataContract 可选；不写则与旧配置完全一致。meta 仅保存 B2 回答痕迹，编译器不解释。
+配置顶层：bindings、actions、links、motions、fonts、meta、dataContract、pairing、fontSubstitutions。fonts 与 dataContract 可选；不写则与旧配置完全一致。meta 仅保存 B2 回答痕迹，编译器不解释。
 
 fonts.faces 键为「中文字体名/字重」，值按 cn/tw/en/jp/kr 映射到 resources 资源名。
 

@@ -118,6 +118,24 @@ test('G：短 Windows 根路径不能借转义形状绕过普通内容扫描', (
   assert.deepEqual(fileHashes(root),files);
 });
 
+test('G：二进制字体表偶发 \\c\\e 与随机驱动器字节不误报，真实二进制泄露路径（含单字符首段）仍拦截', (context) => {
+  const root = fixture(context);
+  put(root,'index.html','<!doctype html><link rel="stylesheet" href="css/main.css">');
+  put(root,'css/main.css','@font-face{font-family:a;src:url(font/Glyph.ttf)}@font-face{font-family:b;src:url(font/LeakUnc.ttf)}@font-face{font-family:c;src:url(font/LeakDrive.ttf)}@font-face{font-family:d;src:url(font/LeakShortDrive.ttf)}@font-face{font-family:e;src:url(font/LeakShortUnc.ttf)}body{font-family:a,b,c,d,e}');
+  // 真实 16-bit TTF 偏移表字节序列含 `\\c\\e 与随机 D:\\\'z1P
+  put(root,'css/font/Glyph.ttf',Buffer.concat([Buffer.from('00010000','hex'),Buffer.from('455c485c4e5c555c595c5e5c605c635c655c6e5c715c','hex'),Buffer.from('\0D:\\\'z1P\0')]));
+  put(root,'css/font/LeakUnc.ttf',Buffer.concat([Buffer.from('00010000','hex'),Buffer.from('\0\\\\lab-server\\team\\work\0')]));
+  put(root,'css/font/LeakDrive.ttf',Buffer.concat([Buffer.from('00010000','hex'),Buffer.from('\0D:\\team\\build\\font.ttf\0')]));
+  put(root,'css/font/LeakShortDrive.ttf',Buffer.concat([Buffer.from('00010000','hex'),Buffer.from('\0D:\\a\\_work\\repo\0')]));
+  put(root,'css/font/LeakShortUnc.ttf',Buffer.concat([Buffer.from('00010000','hex'),Buffer.from('\0\\\\a\\share\\repo\0')]));
+  const files = fileHashes(root);
+  const problems = auditCleanliness(root,files).problems;
+  assert.equal(problems.some((row) => row.file === 'css/font/Glyph.ttf'), false, JSON.stringify(problems));
+  for (const leaked of ['css/font/LeakUnc.ttf','css/font/LeakDrive.ttf','css/font/LeakShortDrive.ttf','css/font/LeakShortUnc.ttf']) {
+    assert.equal(problems.some((row) => row.file === leaked && /本机绝对路径/.test(row.reason)), true, leaked + ': ' + JSON.stringify(problems));
+  }
+});
+
 test('G：按 JSON 和 JS 字符串语法识别转义，不放过字面 Windows 路径', (context) => {
   const root = fixture(context);
   const slash = String.fromCharCode(92);

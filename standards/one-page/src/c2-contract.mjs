@@ -28,12 +28,26 @@ export function c2NodeView(inventory, baseLanguage) {
     const node = byId.get(reference?.id);
     return sameNode(node, reference) ? node : undefined;
   };
+  const variantPanelRefsOf = (group) => {
+    if (!group) return [];
+    const rels = inventory.relations ?? [];
+    const usedVariant = rels.find((r) => r.kind === 'instance-uses-variant' && r.from?.id === group.id)?.to?.id;
+    const setId = usedVariant && rels.find((r) => r.kind === 'component-set-has-variant' && r.to?.id === usedVariant)?.from?.id;
+    if (!setId) return [];
+    return rels.filter((r) => r.kind === 'component-set-has-variant' && r.from?.id === setId && r.to).map((r) => r.to);
+  };
   const tabGroups = () => (inventory.relations ?? []).flatMap((relation) => {
     if (relation.kind !== 'tab' || relation.status !== 'determined') return [];
     const tab = resolve(relation.from);
     if (!visible(tab)) return [];
     const group = resolve(relation.to);
-    const panels = visible(group) ? (group.pagination?.panels ?? []).filter((reference) => visible(resolve(reference))) : [];
+    if (!visible(group)) return [{ tab, group, panels: [], relation }];
+    const variantRefs = variantPanelRefsOf(group);
+    const variantIds = new Set(variantRefs.map((r) => r.id));
+    const configured = group.pagination?.panels ?? [];
+    const panels = configured.length
+      ? configured.filter((reference) => visible(resolve(reference)) || variantIds.has(reference?.id))
+      : (variantRefs.length >= 2 ? variantRefs : []);
     return [{ tab, group, panels, relation }];
   });
   return { nodes, byId, visible, resolve, tabGroups };
@@ -140,4 +154,22 @@ export function compiledC2Declarations(inventories, config, scope) {
   const contract = declaration !== undefined && !faults.length
     ? { scopeVersion: scope.scopeVersion, fileVersion: scope.fileVersion, tabs, componentInputs: inputs } : undefined;
   return { faults, questions, contract, expired, hasObjects };
+}
+
+export function authoredDisabledArrow(inventory, owner) {
+  const relations = (inventory.relations ?? []).filter((row) => row.status === 'determined');
+  const used = relations.filter((row) => row.kind === 'instance-uses-variant' && sameNode(owner,row.from));
+  if (used.length !== 1) return null;
+  const set = inventory.attachments?.componentSets?.find((row) => row.id === used[0].to.componentSetId);
+  const dimensions = Object.values(set?.componentPropertyDefinitions ?? {}).filter((definition) => definition.type === 'VARIANT');
+  if (dimensions.length !== 1) return null;
+  const variants = set.variants.filter((variant) => /=\s*(disabled|禁用)$/i.test(variant.name)
+    && relations.some((row) => row.kind === 'component-set-has-variant' && row.from.id === set.id && sameNode(variant.nodes.find((node) => node.id === variant.id),row.to)));
+  if (variants.length !== 1 || variants[0].id === used[0].to.id) return null;
+  const variant = variants[0];
+  const images = variant.nodes.filter((node) => node.role === 'img' && node.status === 'determined' && node.parentId === variant.id);
+  if (images.length !== 1 || variant.nodes.some((node) => node.text?.characters?.trim())) return null;
+  const [layer] = images;
+  const box = layer.parentBox;
+  return box?.x === 0 && box.y === 0 && box.w === owner.box?.w && box.h === owner.box?.h ? layer : null;
 }

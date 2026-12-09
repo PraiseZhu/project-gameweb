@@ -163,6 +163,7 @@ async function confirmA({ body, platform = 'pc+mobile', languages = 'cn' } = {})
 }
 
 function answerValueFor(card, fontSpec) {
+  if (card.type === 'obligation' && card.object === 'list-empty') return {text:'暂无内容',successOnly:true};
   if (card.type === 'font-map') {
     const mappings = {};
     for (const lang of card.langs) mappings[lang] = { ...fontSpec };

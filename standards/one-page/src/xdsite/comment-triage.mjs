@@ -11,7 +11,7 @@ export function triageComments({ round,batches,decisions = {} }) {
     need(batch?.schema === 'onepage-xdsite-comments/v1' && Number.isSafeInteger(batch.version) && batch.version > 0
       && batch.version <= manifest.round && (batch.version < manifest.round || batch.fingerprint === manifest.fingerprint)
       && Array.isArray(batch.comments),'评论快照版本或指纹错误');
-    for (const row of batch.comments) {
+    for (const row of batch.comments.filter((item) => !item?.debugDraftDigest)) {
       need(row && typeof row.commentId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(row.commentId)
         && row.version === batch.version && typeof row.text === 'string' && row.text.trim() && row.text.length <= 4000
         && typeof row.lang === 'string' && ['pc','mobile',null].includes(row.end) && (row.screen === null || typeof row.screen === 'string'),'评论缺版本、位置状态或原话');
@@ -22,10 +22,12 @@ export function triageComments({ round,batches,decisions = {} }) {
   }
   for (const id of Object.keys(decisions)) need(comments.has(id),'裁决引用未知评论：' + id);
   const rows = [...comments.values()].map(({ row,addedDuringTriage,conflicts }) => {
+    if (row.debugDraftDigest) return { ...row,status:'isolated',route:'debug-only',decision:null,conflicts,addedDuringTriage,location:null,originalLocation:row.location ?? null };
     const location = row.location;
     const node = config.nodes.find(({ domId }) => domId === location?.target?.domId);
     const screen = config.nodes.find((candidate) => candidate.role === 'sec' && candidate.domId === row.screen && candidate.end === row.end);
     const anchored = row.version === manifest.round && manifest.binding.languages.includes(row.lang) && node && screen
+      && (!location?.caseId || config.cases?.some((entry) => entry.screen === row.screen && entry.caseId === location.caseId))
       && location?.screen === row.screen && node.end === row.end && (node.module === screen.nodeId || node.domId === screen.domId)
       && ['end','module','nodeId','domId'].every((key) => node[key] === location.target[key])
       && [['x','width'],['y','height']].every(([axis,dimension]) => Number.isFinite(location.point?.[axis])

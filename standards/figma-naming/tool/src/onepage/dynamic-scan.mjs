@@ -139,7 +139,7 @@ export function scanDynamicCandidates(snapshot, options = {}) {
       const { items, representative } = listItems.get(row.node.id);
       add(row, 'list', {
         choices: ['static', 'list', 'slots'], existingData: params.data ?? null,
-        autoLayout: ['HORIZONTAL', 'VERTICAL'].includes(row.node.layoutMode),
+        autoLayout: ['HORIZONTAL', 'VERTICAL', 'GRID'].includes(row.node.layoutMode),
         layoutMode: row.node.layoutMode ?? null, itemIds: items.map(item => item.node.id),
         templateId: representative?.node.id ?? null,
       });

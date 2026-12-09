@@ -1,3 +1,4 @@
+import { nextSectionOptions } from './obligations.mjs';
 import { sha256Hex } from './canonical.mjs';
 import {
   productNodes,
@@ -25,6 +26,7 @@ export const QUESTION_TYPES = Object.freeze([
   'data-static-or-dynamic',
   'dynamic-naming',
   'data-contract-exception',
+  'obligation',
 ]);
 
 function locationOf(end, node, byId) {
@@ -131,7 +133,7 @@ function buttonOptions(inventories, style) {
   return [
     { id: 'open-link', label: '打开外链', extra: ['linkKey'] },
     { id: 'go-section', label: '跳到指定屏', suggested: '@sec=2', extra: ['section'], sections: [...sections].sort((a, b) => a - b) },
-    { id: 'next-section', label: '下一屏', suggested: '@sec=next' },
+    { id: 'next-section', label: nextSectionOptions()[0].label, suggested: '@sec=next' },
     { id: 'open-modal', label: '打开弹窗', suggested: '@go=modal/名称', extra: ['modal'], modals: [...new Set(modals)] },
     { id: 'next-page', label: '轮播下一页', suggested: '@action=next-page', extra: ['switch'], switches: [...new Set(switches)] },
     { id: 'previous-page', label: '轮播上一页', suggested: '@action=previous-page', extra: ['switch'], switches: [...new Set(switches)] },
@@ -260,6 +262,15 @@ function childPanels(node, inv) {
   return productNodes(inv).filter((child) => child.parentId === node.id && ['grp', 'sec', 'item'].includes(child.role));
 }
 
+function variantPanelsOf(node, inv) {
+  const rels = inv?.relations || [];
+  const usedVariant = rels.find((r) => r.kind === 'instance-uses-variant' && r.from?.id === node.id)?.to?.id;
+  const setId = usedVariant && rels.find((r) => r.kind === 'component-set-has-variant' && r.to?.id === usedVariant)?.from?.id;
+  if (!setId) return [];
+  const ids = rels.filter((r) => r.kind === 'component-set-has-variant' && r.from?.id === setId && r.to?.id).map((r) => r.to.id);
+  return ids.map((id) => ({ id, isVariant: true }));
+}
+
 export function buildCarouselQuestions(inventories, { answeredKeys = new Set() } = {}) {
   const out = [];
   const designProblems = [];
@@ -275,7 +286,8 @@ export function buildCarouselQuestions(inventories, { answeredKeys = new Set() }
       if (answeredKeys.has(key) || seen.has(key)) continue;
       seen.add(key);
       const lists = childLists(node, inv);
-      const panels = childPanels(node, inv);
+      const directPanels = childPanels(node, inv);
+      const panels = directPanels.length >= 2 ? directPanels : variantPanelsOf(node, inv);
       const object = `switch/${node.label}`;
       const loc = locationOf(end, node, byId);
       if (lists.length === 0 && panels.length < 2) {
@@ -302,7 +314,7 @@ export function buildCarouselQuestions(inventories, { answeredKeys = new Set() }
         ],
         suggested: autoKind === 'cards'
           ? `${object} 卡片分页 list=${autoList} perPage={pc:1,mobile:1}`
-          : `${object} 整屏分页 panels=${panels.map((item) => `${item.role}/${item.label}`).join(',')}`,
+          : `${object} 整屏分页 panels=${panels.map((item) => (item.isVariant ? `node:${item.id}` : `${item.role}/${item.label}`)).join(',')}`,
         prompt: '这个轮播控制哪一块？换整屏还是卡片？PC/手机每页几张？默认不自动播放。',
         splitAllowed: false,
       }));

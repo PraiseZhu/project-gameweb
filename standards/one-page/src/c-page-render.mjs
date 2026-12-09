@@ -1,8 +1,18 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { tightHorizontalGroup } from './rail-groups.mjs';
+import { selectedIndicator, viewportRail } from './viewport-layout.mjs';
+import { readRgba } from './foreground-bitmap.mjs';
+import { bitmapToDesign, bottomAnchorCandidate, bottomAnchorHits, canSplitForeground, designScale, foregroundAnchor, heroKvCover, opaquePixelBox, pieceArtOffset, pieceGridStable, planScreenLayers, sameAnchor, sideFix, splitTransparentIslands, stageMetrics } from './foreground-layout.mjs';
+import { proveStateHosts } from './state-hosts.mjs';
+import { parseDataPath } from '../../figma-naming/tool/src/onepage/paths.mjs';
 import { requireAssets } from './assets-manifest.mjs';
 import { sha256Hex } from './canonical.mjs';
 import { pageFiles } from './c-page-check.mjs';
+import { isTestUrl } from './obligations.mjs';
+import { tabChangeMotion } from './motion-auto.mjs';
 import { runtime } from './c-page-runtime.mjs';
-import { c2NodeView } from './c2-contract.mjs';
+import { authoredDisabledArrow, c2NodeView } from './c2-contract.mjs';
 import { variantPropertyName, variantPropertyPairs, variantPropertyRaw } from '../../figma-naming/tool/src/lang-axis.mjs';
 
 const escape = (value) => String(value).replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
@@ -25,20 +35,115 @@ function variantPlan(inventory, node, property, wanted, end) {
   const values = variantValues(initial);
   const axis = axes.filter(([key,definition]) => property ? variantPropertyName(key) === variantPropertyName(property)
     : definition.variantOptions?.length === 2 && wanted.every((value) => definition.variantOptions.includes(value)));
-  requireAssets(axis.length === 1, '组件状态轴缺失或不唯一：' + context);
-  const key = variantPropertyName(axis[0][0]);
+  const fallback = !axis.length && axes.length === 1 && axes[0][1].variantOptions?.length > 1 ? axes : axis;
+  requireAssets(fallback.length === 1, '组件状态轴缺失或不唯一：' + context);
+  const [axisKey, axisDefinition] = fallback[0];
+  const propertyName = variantPropertyName(axisKey);
   const mapped = new Map();
-  for (const value of new Set([...wanted, values.get(key)])) {
-    requireAssets(typeof value === 'string' && axis[0][1].variantOptions?.includes(value), '组件状态不在声明集合：' + context);
+  const rawOf = (value) => axisDefinition.variantOptions?.includes(value) ? value
+    : axisDefinition.variantOptions?.find((option) => normalizeVariantName(option) === value);
+  const pairs = [...wanted.map((value) => [value, rawOf(value)]), [values.get(propertyName), values.get(propertyName)]];
+  const seen = new Set();
+  for (const [face, value] of pairs) {
+    if (seen.has(face)) continue;
+    seen.add(face);
+    requireAssets(typeof value === 'string' && axisDefinition.variantOptions?.includes(value), '组件状态不在声明集合：' + context);
     const candidates = set.variants.filter((variant) => {
       const properties = variantValues(variant);
-      return properties.get(key) === value && axes.every(([other]) => variantPropertyName(other) === key
+      return properties.get(propertyName) === value && axes.every(([other]) => variantPropertyName(other) === propertyName
         || properties.has(variantPropertyName(other)) && properties.get(variantPropertyName(other)) === values.get(variantPropertyName(other)));
     });
     requireAssets(candidates.length === 1, '组件对应变体缺失或歧义：' + context + ' / ' + value);
-    mapped.set(value, candidates[0]);
+    mapped.set(face, candidates[0]);
   }
-  return { initial: values.get(key), variants: mapped };
+  return { initial: values.get(propertyName), variants: mapped };
+}
+
+function paintAlpha(color, opacity) {
+  const base = Number.isFinite(color?.a) ? color.a : 1;
+  return Math.max(0, Math.min(1, base * (Number.isFinite(opacity) ? opacity : 1)));
+}
+
+function rgb(color, opacity) {
+  if (![color?.r, color?.g, color?.b].every(Number.isFinite)) return null;
+  return 'rgba(' + [color.r, color.g, color.b].map((value) => Math.round(Math.max(0, Math.min(1, value)) * 255)).join(',')
+    + ',' + Number(paintAlpha(color, opacity).toFixed(4)) + ')';
+}
+
+export function fontWeightDescriptor(weight, axis) {
+  return Number.isFinite(axis?.min) && Number.isFinite(axis?.max)
+    && axis.min >= 1 && axis.min < axis.max && axis.max <= 1000
+    && weight >= axis.min && weight <= axis.max ? axis.min + ' ' + axis.max : String(weight);
+}
+
+function vectorArt(node) {
+  const { w, h } = node.localSize ?? {};
+  const box = node.parentBox;
+  const style = node.style ?? {};
+  const fills = (style.fills ?? []).filter((fill) => fill.visible !== false);
+  const paths = node.fillGeometry ?? [];
+  if (node.type !== 'VECTOR' || !box || !(w > 0 && h > 0) || Math.abs(w - box.w) > 0.01 || Math.abs(h - box.h) > 0.01
+    || !(node.relativeTransform?.[0]?.[0] === 1 && node.relativeTransform[0][1] === 0
+      && node.relativeTransform[1]?.[0] === 0 && node.relativeTransform[1][1] === 1)
+    || fills.length !== 1 || fills[0].type !== 'SOLID' || !paths.length
+    || !paths.every(({ path, windingRule }) => typeof path === 'string' && /^[Mm][MmZzLlHhVvCcSsQqTtAaEe0-9.,+\-\s]*$/.test(path)
+      && ['NONZERO','EVENODD'].includes(windingRule))
+    || style.effects?.some((effect) => effect.visible !== false)
+    || (style.strokeWeight > 0 && style.strokeAlign !== 'CENTER')) return '';
+  const fill = rgb(fills[0].color, fills[0].opacity);
+  if (!fill) return '';
+  const stroke = style.strokeWeight > 0 && rgb(style.strokeColor);
+  return '<svg class="art vector-art" aria-hidden="true" viewBox="0 0 ' + w + ' ' + h + '">' + paths.map(({ path, windingRule }) =>
+    '<path' + attr('d', path) + attr('fill', fill) + attr('fill-rule', windingRule === 'EVENODD' ? 'evenodd' : 'nonzero')
+    + (stroke ? attr('stroke', stroke) + attr('stroke-width', style.strokeWeight) : '') + '></path>').join('') + '</svg>';
+}
+
+function linearGradient(paint, box) {
+  const [start, end] = paint?.gradientHandlePositions ?? [];
+  const stops = paint?.gradientStops ?? [];
+  if (!start || !end || !stops.length) return null;
+  const width = box?.w ?? 1;
+  const height = box?.h ?? 1;
+  const dx = (end.x - start.x) * width;
+  const dy = (end.y - start.y) * height;
+  const length = Math.hypot(dx, dy);
+  if (!length) return null;
+  const angle = (Math.atan2(dx, -dy) * 180 / Math.PI + 360) % 360;
+  const span = (Math.abs(dx) * width + Math.abs(dy) * height) / length;
+  const origin = .5 + ((start.x - .5) * width * dx + (start.y - .5) * height * dy) / (length * span);
+  const stopsCss = stops.map((stop) => {
+    const color = rgb(stop.color);
+    return color ? color + ' ' + Number(((origin + stop.position * length / span) * 100).toFixed(5)) + '%' : null;
+  });
+  if (stopsCss.some((item) => !item)) return null;
+  return 'linear-gradient(' + angle + 'deg,' + stopsCss.join(',') + ')';
+}
+
+function normalizeVariantName(name) {
+  const tail = String(name ?? '').split('=').at(-1).trim();
+  return tail.replace(/(?:切换)?按钮$/u, '').trim();
+}
+
+function inferVariantTabBindings(end, inventory, relation, panels, existing, baseLanguage) {
+  const result = [];
+  const tab = relation.from;
+  if (!tab || relation.kind !== 'tab' || panels.length < 2) return result;
+  const nodes = [...(inventory.nodes ?? []), ...(inventory.attachments?.modals ?? []).flatMap((part) => part.nodes ?? [])];
+  const componentSets = inventory.attachments?.componentSets ?? [];
+  const children = nodes.filter((item) => item.parentId === tab.id && item.scope === tab.scope && item.role === 'btn');
+  const claimed = new Set(existing.filter((item) => item.end === end && ref(item.switch) === ref(relation.to)).map((item) => ref(item.panel)));
+  for (const panel of panels) {
+    if (claimed.has(ref(panel))) continue;
+    const setId = String(panel.scope ?? '').replace(/^component-set:/, '');
+    const set = componentSets.find((item) => item.id === setId);
+    const variant = set?.variants?.find((item) => item.id === panel.id);
+    const wanted = normalizeVariantName(variant?.name ?? panel.name);
+    const matches = wanted && children.filter((item) => normalizeVariantName(item.label ?? item.name) === wanted);
+    if (!matches || matches.length !== 1) continue;
+    result.push({ end, tab: matches[0], switch: relation.to, panel, selection: 'none', inferred: true,
+      source: 'inferred: button variant name matches panel variant name' });
+  }
+  return result;
 }
 
 export function resolveTabBindings(inventories, declarations = [], baseLanguage) {
@@ -59,6 +164,8 @@ export function resolveTabBindings(inventories, declarations = [], baseLanguage)
         && ref(item.panel) === ref(binding.panel)), 'H29 同组面板绑定冲突：' + context);
       result.push(binding);
       consumed.add(binding);
+      result.push(...inferVariantTabBindings(end, inventory, relation, panels, result, baseLanguage)
+        .filter((binding) => !result.some((item) => ref(item.switch) === ref(binding.switch) && ref(item.panel) === ref(binding.panel))));
     }
   }
   requireAssets(consumed.size === declarations.length, 'H29 含未消费、跨端或冲突声明');
@@ -67,44 +174,138 @@ export function resolveTabBindings(inventories, declarations = [], baseLanguage)
 
 const common = [
   '/* Global */',
-  ':root{--screen-duration:400ms;--panel-duration:200ms;--hero-duration:1300ms;--slide-duration:320ms;--footer-duration:450ms;--title-duration:560ms;--content-duration:560ms;--cards-duration:650ms;--foreground-duration:720ms;--intro-duration:600ms;--stagger:60ms;--foreground-stagger:120ms;--focus-color:currentColor;--nav-unit:min(calc(100vw / 19.2),1.08rem);--social-unit:calc(100vw / 19.2);--safe-bottom:env(safe-area-inset-bottom,0px);--overlay-layer:10000;--status-layer:10001;font-size:calc(100vw / 19.2)}',
+  ':root{--screen-duration:400ms;--panel-duration:200ms;--hero-duration:1300ms;--slide-duration:320ms;--footer-duration:450ms;--title-duration:560ms;--content-duration:560ms;--cards-duration:650ms;--foreground-duration:720ms;--intro-duration:600ms;--stagger:60ms;--foreground-stagger:120ms;--focus-color:currentColor;--nav-unit:min(calc(100vw / 19.2),1.08rem);--social-unit:calc(100vw / 19.2);--fix-unit:1rem;--safe-bottom:env(safe-area-inset-bottom,0px);--overlay-layer:10000;--status-layer:10001;--status-color:#fff;font-size:calc(100vw / 19.2)}',
   '@media (min-aspect-ratio:16/9){:root{font-size:calc(100vh / 10.8);font-size:calc(100dvh / 10.8)}}',
-  '*,*::before,*::after{box-sizing:border-box}body{margin:0;font-size:.16rem;user-select:none}input,textarea,[contenteditable],[data-copy]{user-select:text}button{color:inherit;font:inherit}img{display:block;max-width:100%;-webkit-user-drag:none}button:focus-visible,a:focus-visible{outline:.03rem solid var(--focus-color);outline-offset:.05rem}[hidden]{display:none!important}',
+  '@media (min-width:1025px) and (min-aspect-ratio:16/9){:root{--fix-unit:var(--nav-unit)}}@media (min-width:1025px) and (min-aspect-ratio:8/3){[data-viewport-side="right"] :is(.menu-panel,[data-side-popover],[data-overlay-inline]){left:auto;right:100%}[data-viewport-side="left"] :is(.menu-panel,[data-side-popover],[data-overlay-inline]){right:auto;left:100%}}',
+  '@media (max-width:1024px) and (min-aspect-ratio:750/1600){html[data-page-platform="mobile"] .screen-content,html[data-page-platform="dual"] [data-device="mobile"] .screen-content{height:min(var(--stage-height),100vh);height:min(var(--stage-height),100dvh)}}',
+  '*,*::before,*::after{box-sizing:border-box}body{margin:0;font-size:.16rem;user-select:none;background:#0a0b10;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}input,textarea,[contenteditable],[data-copy]{user-select:text}button{margin:0;padding:0;border:0;background:none;color:inherit;font:inherit;cursor:pointer;-webkit-font-smoothing:auto;-moz-osx-font-smoothing:auto}img{display:block;max-width:100%;-webkit-user-drag:none}button:focus-visible,a:focus-visible{outline:.03rem solid var(--focus-color);outline-offset:.05rem}[hidden]{display:none!important}',
+  ':root{font-synthesis:none}.vector-art{overflow:visible}.overlay.overlay-fullscreen:popover-open,.overlay.overlay-fullscreen{background:#0a0b10;isolation:isolate;display:grid;grid-template-rows:minmax(0,1fr);place-items:stretch;overflow:hidden}.overlay-fullscreen>.overlay-backdrop{pointer-events:none}.overlay-fullscreen>.overlay-content{display:block;min-height:0;width:100%;max-height:100%;overflow:auto;overscroll-behavior:contain;touch-action:pan-y}.overlay-fullscreen .overlay-layout{display:grid;position:relative;isolation:isolate;margin-inline:auto;width:var(--overlay-width);height:var(--overlay-height);max-width:100%}.overlay-fullscreen .overlay-layout>.module{grid-area:1/1}.overlay-fullscreen .overlay-layout button{flex-shrink:0}.carousel-design{display:contents}[data-carousel-page]{flex:1 1 0;min-width:0;height:100%;background:#dce5f5;box-shadow:0 0 0 1px #25233b;border-radius:1em;opacity:.65}[data-carousel-page][aria-pressed=true]{opacity:1;background:#fff}',
+  'button[data-page-arrow]:disabled{cursor:not-allowed}button[data-page-arrow]:disabled:not([data-authored-disabled]){filter:grayscale(1) brightness(.7);opacity:.55}'
+    + 'button[data-authored-disabled]>.disabled-arrow-art,button[data-authored-disabled]:disabled>:not(.disabled-arrow-art){visibility:hidden}'
+    + 'button[data-authored-disabled]:disabled>.disabled-arrow-art{visibility:visible;inset:0;width:100%;height:100%}',
   '/* Skeleton */',
-  '.stage{position:relative;min-height:100vh;min-height:100dvh}.screen{position:relative;display:grid;place-items:center;isolation:isolate;min-height:100dvh}.screen-content{position:relative;display:grid;width:var(--stage-width);min-height:var(--stage-height)}.module{position:relative;min-width:0}.art{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}.cover{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:-1}.copy{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}.is-enhanced img:not([src]){visibility:hidden}',
+  '[data-text-slot][data-bound-text]{box-sizing:border-box;width:var(--width);max-width:100%;min-width:0;min-height:0;max-height:var(--height);overflow:hidden;text-overflow:ellipsis;overflow-wrap:anywhere;display:block;align-content:var(--text-slot-align,normal);white-space:nowrap}[data-text-slot="multi"][data-bound-text]{display:-webkit-box;white-space:pre-wrap;-webkit-box-orient:vertical;-webkit-line-clamp:var(--text-slot-lines)}',
+  '.stage{position:relative;min-height:100vh;min-height:100dvh}.screen{position:relative;display:grid;place-items:center;isolation:isolate;min-height:100dvh}.screen-content{position:relative;display:grid;width:var(--stage-width);height:var(--stage-height)}.module{position:relative;min-width:0}.art{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}.cover{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:-1}.copy{margin:0;white-space:pre-wrap;overflow-wrap:break-word}.is-enhanced img:not([src]){visibility:hidden}',
   '/* Screens */',
   '.is-enhanced{overflow:hidden}.is-enhanced .screen{position:absolute;inset:0;opacity:0;transition:opacity var(--screen-duration) ease;pointer-events:none}.is-enhanced .screen.is-current{opacity:1;pointer-events:auto}.is-aligning .screen{transition:none}.is-locked{overflow:hidden}.hero-video{position:absolute;inset:0;z-index:-1}.hero-video video{width:100%;height:100%;object-fit:cover}',
   '/* Modules */',
+  '@keyframes onepage-scroll-cue-bounce{0%,20%,50%,80%,100%{translate:0 0}40%{translate:0 .065rem}60%{translate:0 .035rem}}',
+  ':root{--scroll-cue-duration:1600ms}[data-scroll-cue="bounce"]{pointer-events:none;animation:onepage-scroll-cue-bounce var(--scroll-cue-duration) ease-in-out infinite paused}.is-current [data-scroll-cue="bounce"]{animation-play-state:running}',
+  '@media(prefers-reduced-motion:reduce){[data-scroll-cue="bounce"]{animation-name:none;translate:none}}',
+  '[data-stage]{--next-section-duration:2400ms}@keyframes next-section-hint{50%{opacity:.72}}@media(prefers-reduced-motion:no-preference){[data-next-section]{animation:next-section-hint var(--next-section-duration) ease-in-out infinite}}',
+  ':root{--hover-duration:160ms}@media(hover:hover){button:is([data-action],[data-tab-group],[data-dynamic-link],[data-carousel-page]):not(:disabled){transition:filter var(--hover-duration) ease}button:is([data-action],[data-tab-group],[data-dynamic-link],[data-carousel-page]):not(:disabled):hover{filter:brightness(1.12) drop-shadow(0 0 .06rem rgba(255,255,255,.28))}}button:is([data-action],[data-tab-group],[data-dynamic-link],[data-carousel-page]):focus-visible{outline:2px solid currentColor;outline-offset:2px}',
+  '.carousel-empty{--carousel-empty-ink:#fff;display:grid;place-items:center}.list-empty-fallback{position:absolute;inset:0;pointer-events:none}.carousel-empty>span{padding:.08rem .17rem;color:var(--carousel-empty-ink);background:#282442;border:1px solid #8d86a7;border-radius:.06rem;font-size:clamp(14px,.15rem,24px);line-height:1.4}',
+  '.nav-selection{visibility:hidden;pointer-events:none}[data-nav-control][aria-current=true]>.nav-selection{visibility:visible}',
   '[data-fixed-from]{position:fixed;padding-block-end:var(--safe-bottom)}.overlay:popover-open{display:grid;position:fixed;inset:0;width:100%;height:100%;max-width:none;max-height:none;border:0;padding:0;background:none;color:inherit}.menu-panel,.overlay-content,.page-footer-mount{padding-block-end:var(--safe-bottom)}[data-nav-control]{font-size:var(--nav-unit)}',
+  '.module[data-viewport-rail]{position:fixed;left:0;right:auto;width:100%}.module[data-viewport-rail="top"]{top:0;bottom:auto}.module[data-viewport-rail="bottom"]{top:calc(100dvh - var(--height) + clamp(0px,calc(var(--stage-height) - 100dvh),1px));bottom:auto}',
+  '[data-nav-dialog]{--nav-excess:max(0px,calc(var(--nav-content-bottom) - var(--viewport-height,100dvh)));--nav-lift:min(var(--nav-excess),var(--nav-top-room));--nav-gap-cut:min(var(--nav-original-gap),calc((var(--nav-excess) - var(--nav-lift)) / var(--nav-gaps)));--nav-shrink:calc(var(--nav-gap-cut)*var(--nav-gaps))}[data-nav-dialog] .overlay-layout{height:min(var(--overlay-height),max(var(--viewport-height,100dvh),calc(var(--nav-content-bottom) - var(--nav-lift) - var(--nav-shrink))))}.overlay-fullscreen > [data-dialog-close]{position:absolute;z-index:4;top:var(--dialog-close-top);left:auto;right:max(env(safe-area-inset-right, 0px), var(--dialog-close-right));margin:0}.overlay.overlay-fullscreen[data-overlay-scrim]{background:rgba(0, 0, 0, .7)}[data-nav-dialog] [data-dialog-nav]{margin-top:calc(var(--nav-layout-y) - var(--nav-lift));gap:calc(var(--nav-original-gap) - var(--nav-gap-cut));height:calc(var(--height) - var(--nav-shrink))}[data-nav-dialog] [data-dialog-follow]{margin-top:calc(var(--nav-layout-y) - var(--nav-lift) - var(--nav-shrink))}',
+  '[data-single-indicator][data-ind-single]{display:grid;place-items:center}[data-ind-active]{position:relative;width:var(--indicator-width);height:var(--indicator-height);pointer-events:none;display:block}',
   ':root{--track-duration:420ms}.carousel-viewport{position:relative;overflow:clip;min-width:0;width:100%;grid-area:1/1}.carousel-track{display:flex;width:100%}.carousel-page{flex:0 0 100%;min-width:0;justify-content:center;box-sizing:border-box}',
-  '.menu-toggle,.variant-face,.menu-panel{display:grid;position:relative;width:100%;min-height:inherit}.menu-toggle{padding:0;border:0;background:none}.menu-panel{position:absolute;inset:0;z-index:2;max-height:var(--viewport-height,100dvh);overflow:auto}.menu-panel[inert]{pointer-events:none}[data-selected-art]{opacity:0}[aria-selected=true] [data-selected-art]{opacity:1}.tab-indicator{position:absolute;inset:auto 0 0;border-block-end:.03rem solid currentColor;pointer-events:none}',
-  '[data-carousel-items]{justify-content:center}[data-carousel]{touch-action:pan-y}.overlay{position:fixed;inset:0;margin:0;width:auto;min-height:0;display:grid;place-items:center;z-index:2;animation:overlay-in var(--panel-duration) ease}.overlay-content{position:relative;max-height:var(--viewport-height,100dvh);overflow:auto}.status{position:fixed;z-index:3;bottom:env(safe-area-inset-bottom);inset-inline:0;text-align:center;pointer-events:none}.page-footer-mount{max-height:var(--viewport-height,100dvh);overflow:auto;position:absolute;inset:auto 0 0;z-index:2}.is-footer-open [data-fixed],.is-footer-open [data-foreground]{visibility:hidden}@keyframes overlay-in{from{opacity:0}}',
-  '@media (prefers-reduced-motion:reduce){:root{--screen-duration:0ms;--panel-duration:0ms}}',
+  '.menu-panel,.overlay-content,.page-footer-mount{scrollbar-width:none;overflow-x:hidden}.menu-panel::-webkit-scrollbar,.overlay-content::-webkit-scrollbar,.page-footer-mount::-webkit-scrollbar{display:none;width:0;height:0}',
+  '.menu-toggle,.variant-face,.menu-panel{display:grid;position:relative;width:100%;min-height:inherit}.menu-toggle{padding:0;border:0;background:none}.menu-panel{position:absolute;inset:var(--menu-offset,0px) auto auto 0;z-index:40;width:var(--menu-width,100%);height:var(--menu-height,auto);max-height:var(--menu-space,var(--viewport-height,100dvh));min-height:0;padding-block-end:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain}.menu-panel[inert]{pointer-events:none}:is([data-viewport-rail],[data-viewport-side],[data-fixed],.module):is(:has(.menu-panel:not([hidden])),:has([data-menu]:not([hidden])),.has-open-menu){z-index:45}[data-selected-art]{opacity:0}[aria-selected=true] [data-selected-art]{opacity:1}.tab-indicator{position:absolute;inset:auto 0 0;border-block-end:.03rem solid currentColor;pointer-events:none}',
+  '[data-carousel]{touch-action:pan-y}.overlay{position:fixed;inset:0;margin:0;width:auto;min-height:0;display:grid;place-items:center;z-index:50;animation:overlay-in var(--panel-duration) ease}.overlay-content{position:relative;display:grid;max-height:var(--viewport-height,100dvh);overflow:auto}.status{pointer-events:none}.status:empty{display:none}.status:not(:empty){position:fixed;left:50%;transform:translateX(-50%);bottom:max(28px,calc(env(safe-area-inset-bottom,0px) + 20px));z-index:var(--status-layer);box-sizing:border-box;width:max-content;max-width:min(90vw,420px);padding:8px 18px;border-radius:999px;background:rgba(18,20,32,.92);color:var(--status-color);border:1px solid rgba(255,255,255,.24);box-shadow:0 6px 20px rgba(0,0,0,.45);font-size:clamp(14px,.16rem,20px);line-height:1.4;text-align:center;white-space:normal;overflow-wrap:anywhere}.page-footer-mount{max-height:var(--viewport-height,100dvh);overflow:auto;position:absolute;inset:auto 0 0;z-index:2}.is-footer-open [data-fixed],.is-footer-open [data-foreground]{visibility:hidden}@keyframes overlay-in{from{opacity:0}}',
+  '@media (prefers-reduced-motion:reduce){:root{--screen-duration:0ms;--panel-duration:0ms;--hover-duration:0ms}}',
   ':root{--intro-nav-delay:320ms;--intro-crystal-delay:440ms;--intro-social-delay:480ms;--intro-slogan-delay:600ms;--intro-flash-delay:700ms;--return-slogan-delay:80ms;--return-flash-delay:180ms;--intro-chrome-duration:500ms;--intro-slogan-duration:650ms;--intro-flash-duration:200ms;--intro-crystal-duration:600ms;--intro-shift:.18rem;--intro-flash-floor:.5}',
 ].join('\n');
 
-function rule(node, parent, key, index, family, asset) {
-  const box = node.role === 'sec' ? null : node.parentBox;
+function textAppearance(text, box, reset = false) {
+  let css = reset ? 'background-image:none;-webkit-background-clip:border-box;background-clip:border-box;'
+    + '-webkit-text-fill-color:currentColor;color:inherit;text-shadow:none;filter:none;-webkit-text-stroke:0;paint-order:normal;' : '';
+  if (Number.isFinite(text.fontWeight)) css += 'font-weight:' + text.fontWeight + ';';
+  css += /italic/i.test(String(text.fontStyle ?? text.fontPostScriptName ?? '')) ? 'font-style:italic;' : reset ? 'font-style:normal;' : '';
+  const color = text.color;
+  const stops = color?.gradientStops ?? [];
+  const uniformInk = reset && stops.length > 0 && stops.every((stop) => rgb(stop.color) === rgb(stops[0].color))
+    ? stops[0].color : null;
+  const ink = uniformInk ?? color;
+  const gradient = !uniformInk && String(color?.type ?? '').startsWith('GRADIENT') ? linearGradient(color, box) : null;
+  if (gradient) css += 'background-image:' + gradient + ';-webkit-background-clip:text;background-clip:text;color:transparent;';
+  else if ([ink?.r, ink?.g, ink?.b].every(Number.isFinite)) css += '--ink:rgb(' + [ink.r, ink.g, ink.b].map((value) => Math.round(Math.max(0, Math.min(1, value)) * 255)).join(' ')
+    + ' / ' + paintAlpha(ink, ink.opacity) + ');color:var(--ink);';
+  const firstStroke = text.strokes?.[0];
+  const strokeColor = firstStroke?.type === 'SOLID' ? rgb(firstStroke.color, firstStroke.opacity) : null;
+  if (strokeColor && Number.isFinite(text.strokeWeight) && text.strokeWeight > 0) {
+    css += '-webkit-text-stroke:' + text.strokeWeight / 200 + 'rem ' + strokeColor + ';paint-order:stroke fill;';
+  }
+  const shadows = (text.effects ?? []).filter((effect) => effect.type === 'DROP_SHADOW' || effect.type === 'INNER_SHADOW');
+  const blur = (text.effects ?? []).find((effect) => effect.type === 'LAYER_BLUR' && Number.isFinite(effect.radius));
+  if (blur) css += 'filter:blur(' + blur.radius / 200 + 'rem);';
+  const shadowCss = shadows.map((effect) => {
+    const ink = rgb(effect.color);
+    if (!ink) return null;
+    return (effect.offset?.x ?? 0) / 200 + 'rem ' + (effect.offset?.y ?? 0) / 200 + 'rem ' + (effect.radius ?? 0) / 200 + 'rem ' + ink;
+  }).filter(Boolean).join(',');
+  if (shadowCss && !blur) css += gradient ? 'filter:drop-shadow(' + shadowCss + ');' : 'text-shadow:' + shadowCss + ';';
+  return css;
+}
+
+function rule(node, parent, key, index, family, asset, cover = false, gridChildren = [], design = {}, decorativeImg = false, fixUnit = false) {
+  const box = node.role === 'sec' ? null
+    : (parent && node.parentId !== parent.id && node.pageBox && parent.pageBox
+      ? { x: node.pageBox.x - parent.pageBox.x, y: node.pageBox.y - parent.pageBox.y, w: node.pageBox.w, h: node.pageBox.h }
+      : node.parentBox);
+  const filters = [];
   const layout = node.layout ?? {};
   const edge = { MIN: 'start', MAX: 'end', CENTER: 'center', SPACE_BETWEEN: 'space-between', BASELINE: 'baseline' };
-  const size = (property, value) => Number.isFinite(value) ? '--' + property + ':' + value / 200 + 'rem;' + property + ':var(--' + property + ');' : '';
-  let css = size('width', box?.w) + size('height', box?.h) + '--layer:' + index + ';z-index:var(--layer);';
+  const size = (property, value) => {
+    if (!Number.isFinite(value)) return '';
+    if (!fixUnit) return '--' + property + ':' + value / 200 + 'rem;' + property + ':var(--' + property + ');';
+    const number = value / 200;
+    return '--fix-n-' + property + ':' + number + ';--' + property + ':calc(var(--fix-n-' + property + ') * var(--fix-unit));' + property + ':var(--' + property + ');';
+  };
+  let css = size('width', box?.w) + size('height', box?.h) + '--layer:' + index + ';z-index:var(--layer);' + (decorativeImg ? 'pointer-events:none;' : '');
   const mode = layout.layoutMode ?? ({ row:'HORIZONTAL', column:'VERTICAL', grid:'GRID' }[node.dataBinding?.layout?.mode]);
   if (['HORIZONTAL','VERTICAL'].includes(mode)) {
     css += 'display:flex;flex-direction:' + (mode === 'HORIZONTAL' ? 'row' : 'column') + ';';
     if (layout.layoutWrap === 'WRAP') css += 'flex-wrap:wrap;';
     if (edge[layout.primaryAxisAlignItems]) css += 'justify-content:' + edge[layout.primaryAxisAlignItems] + ';';
     if (edge[layout.counterAxisAlignItems]) css += 'align-items:' + edge[layout.counterAxisAlignItems] + ';';
+  } else if (mode === 'GRID') {
+    css += 'display:grid;align-content:start;';
+    const boxes = gridChildren.map((c) => c.parentBox).filter((b) => b && Number.isFinite(b.x) && Number.isFinite(b.y) && b.w > 0 && b.h > 0);
+    if (boxes.length >= 2) {
+      const minY = Math.min(...boxes.map((b) => b.y));
+      const row0 = boxes.filter((b) => Math.abs(b.y - minY) <= 4).sort((a, b) => a.x - b.x);
+      const cols = Math.max(1, row0.length);
+      css += 'grid-template-columns:repeat(' + cols + ',max-content);';
+      if (row0.length >= 2) {
+        const colGap = Math.max(0, row0[1].x - (row0[0].x + row0[0].w));
+        css += size('column-gap', colGap);
+      }
+      const nextRow = boxes.filter((b) => b.y > minY + 4).sort((a, b) => a.y - b.y);
+      if (nextRow.length && row0.length) {
+        const rowGap = Math.max(0, nextRow[0].y - (row0[0].y + row0[0].h));
+        css += size('row-gap', rowGap);
+      }
+    }
   } else css += 'display:grid;';
   if (layout.itemSpacing >= 0) css += size('gap', layout.itemSpacing);
+  const negSpacing = ['HORIZONTAL','VERTICAL'].includes(mode) && layout.itemSpacing < 0
+    ? '.' + key + '>:not(template){flex-shrink:0}.' + key + '>:not(template)+:not(template){margin-' + (mode === 'HORIZONTAL' ? 'left' : 'top') + ':' + (layout.itemSpacing / 200) + 'rem}\n' : '';
   if (node.clipsContent && node.role !== 'scroll') css += 'overflow:clip;';
   if (node.role === 'scroll') css += 'overflow:auto;overscroll-behavior:contain;';
   for (const side of ['Top','Right','Bottom','Left']) css += size('padding-' + side.toLowerCase(), layout['padding' + side]);
   if (node.role === 'sec') {
     if (Number.isFinite(node.box?.w)) css += '--stage-width:' + node.box.w / 200 + 'rem;';
     if (Number.isFinite(node.box?.h)) css += '--stage-height:' + node.box.h / 200 + 'rem;';
-  } else if (node.role === 'bg') css += 'position:absolute;inset:0;width:100%;height:100%;z-index:-1;';
-  else if (box && node.role === 'fix' && !parent) css += 'position:fixed;' + size('left', box.x) + size('top', box.y);
+  } else if (node.role === 'bg' || cover === true) css += 'position:absolute;inset:0;width:100%;height:100%;z-index:-1;';
+  else if (cover === 'below') css += 'position:absolute;left:0;right:0;width:100%;top:' + ((box?.y ?? 0) / 200) + 'rem;bottom:0;height:auto;z-index:-1;';
+  else if (box && node.role === 'fix') {
+    css += 'position:fixed;';
+    const horizontal = layout.constraints?.horizontal;
+    const vertical = layout.constraints?.vertical;
+    const designWidth = Number.isFinite(design.w) ? design.w : null;
+    if (horizontal === 'CENTER' && designWidth && Math.abs(box.x + box.w / 2 - designWidth / 2) <= designWidth * 0.05) css += 'left:0;right:0;width:100vw;';
+    else if (designWidth && box.x + box.w >= designWidth * 0.9) css += size('right', Math.max(0, designWidth - box.x - box.w));
+    else css += size('left', box.x);
+    if (vertical === 'BOTTOM') css += 'top:auto;bottom:0;';
+    else if (vertical === 'CENTER') {
+      const gap = design.h - box.y - box.h;
+      const isBottomAligned = Number.isFinite(gap) && box.y > design.h / 2 && Math.abs(gap) <= 1;
+      css += isBottomAligned ? 'top:auto;' + size('bottom', gap) : 'top:calc((100dvh - var(--height)) / 2);';
+    }
+    else css += size('top', box.y);
+  }
   else if (box && (node.part === 'foreground' || layout.layoutPositioning === 'ABSOLUTE')) css += 'position:absolute;' + size('left', box.x) + size('top', box.y);
   else if (box && !['HORIZONTAL', 'VERTICAL','GRID'].includes(parent?.layout?.layoutMode) && !parent?.dataBinding?.layout) {
     css += 'grid-area:1/1;align-self:start;justify-self:start;' + size('margin-left', box.x) + size('margin-top', box.y);
@@ -113,56 +314,162 @@ function rule(node, parent, key, index, family, asset) {
     css += size('font-size', node.text.fontSize) + size('line-height', node.text.lineHeight) + size('letter-spacing', node.text.letterSpacing);
     if (Number.isFinite(node.text.lineHeightPercent)) css += '--leading:' + node.text.lineHeightPercent + '%;line-height:var(--leading);';
     if (family) css += 'font-family:var(--' + family + ');';
-    if (Number.isFinite(node.text.fontWeight)) css += 'font-weight:' + node.text.fontWeight + ';';
+    const vAlign = { CENTER: 'center', BOTTOM: 'end' }[node.text.vAlign];
+    if (vAlign && Number.isFinite(box?.h) && Number.isFinite(node.text.fontSize) && box.h > node.text.fontSize * 1.2) css += 'display:flex;flex-direction:column;justify-content:' + vAlign + ';';
     const align = { LEFT:'left', RIGHT:'right', CENTER:'center', JUSTIFIED:'justify' }[node.text.align];
     if (align) css += 'text-align:' + align + ';';
-    const color = node.text.color;
-    if ([color?.r, color?.g, color?.b].every(Number.isFinite)) css += '--ink:rgb(' + [color.r, color.g, color.b].map((value) => Math.round(Math.max(0, Math.min(1, value)) * 255)).join(' ')
-      + ' / ' + (Number.isFinite(color.a) ? Math.max(0, Math.min(1, color.a)) : 1) + ');color:var(--ink);';
+    css += textAppearance(node.text,box);
+    if (String(node.text.color?.type ?? '').startsWith('GRADIENT') && linearGradient(node.text.color,box)
+      && node.text.lineHeight === node.text.fontSize) css += 'top:' + node.text.fontSize * (3 / 130) / 200 + 'rem;';
     if (node.text.truncation === 'ENDING') css += 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+    else if (typeof node.text.characters === 'string' && !node.text.characters.includes('\n') && Number.isFinite(box?.h) && Number.isFinite(node.text.fontSize) && box.h < node.text.fontSize * 1.85) {
+      css += 'white-space:pre;width:max-content;min-width:var(--width);';
+    }
+    const textTransform = { UPPER:'uppercase', LOWER:'lowercase', TITLE:'capitalize' }[node.text.textCase];
+    if (textTransform) css += 'text-transform:' + textTransform + ';';
   }
-  const localArt = asset?.box && node.pageBox && node.role !== 'bg' ? '.' + key + '>.art{inset:auto;' + size('left', asset.box.x - node.pageBox.x)
+  const localArt = asset?.box && node.pageBox && node.role !== 'bg' && !cover ? '.' + key + '>.art{inset:auto;' + size('left', asset.box.x - node.pageBox.x)
     + size('top', asset.box.y - node.pageBox.y) + size('width', asset.box.w) + size('height', asset.box.h) + 'max-width:none;}\n' : '';
-  return '.' + key + '{' + css + '}\n' + localArt;
+  return '.' + key + '{' + css + '}\n' + negSpacing + localArt;
 }
 
-export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, tabDeclarations = [], componentInputs = [] }) {
+export function coversCanvas(box, stage) {
+  return Boolean(box && stage && stage.w > 0 && stage.h > 0
+    && Math.abs(box.x) <= 1 && Math.abs(box.y) <= 1
+    && Math.abs(box.x + box.w - stage.w) <= 1 && Math.abs(box.y + box.h - stage.h) <= 1);
+}
+
+export function fullscreenModal(node, children = [], stage) {
+  if (node?.role !== 'modal' || !stage) return false;
+  const frame = node.parentBox ?? node.box;
+  if (coversCanvas(frame, stage)) return true;
+  return children.some((child) => child.role === 'bg' && coversCanvas(child.parentBox && frame
+    ? { x: frame.x + child.parentBox.x, y: frame.y + child.parentBox.y, w: child.parentBox.w, h: child.parentBox.h } : null, stage));
+}
+
+export function visibleBackdrop(node, children, stage) {
+  const frame = node.parentBox ?? node.box;
+  const covered = children.some((child) => child.role === 'bg' && coversCanvas(child.parentBox && frame
+    ? { x: frame.x + child.parentBox.x, y: frame.y + child.parentBox.y, w: child.parentBox.w, h: child.parentBox.h } : null, stage));
+  const fills = [...(node.fills ?? []), ...(node.style?.fills ?? [])];
+  return covered || fills.some((fill) => fill.visible !== false && (fill.opacity ?? fill.color?.a ?? 1) > 0.01);
+}
+
+export function soleCornerClose(children, modal, collect) {
+  const found = [];
+  const walk = (nodes, origin, depth) => {
+    for (const child of nodes ?? []) {
+      const box = child.parentBox;
+      const at = { x: origin.x + (box?.x ?? 0), y: origin.y + (box?.y ?? 0), w: box?.w ?? 0, h: box?.h ?? 0 };
+      if (child.action?.type === 'close-modal') found.push({ child, box: at });
+      else if (depth < 1) walk(collect(child), { x: at.x, y: at.y }, depth + 1);
+    }
+  };
+  walk(children, { x: 0, y: 0 }, 0);
+  const host = modal.box ?? modal.parentBox;
+  const corner = found.filter(({ box }) => host && box.h > 0 && box.y <= host.h * 0.28 && host.w - (box.x + box.w) <= Math.max(host.w * 0.18, 120));
+  return corner.length === 1 ? corner[0] : null;
+}
+
+function panelIsCentered(nodes, modal) {
+  const boxes = nodes.map((item) => item.parentBox).filter((box) => box?.w > 0 && box.h > 0);
+  if (!boxes.length || !(modal.box?.w > 0)) return false;
+  const left = Math.min(...boxes.map((box) => box.x));
+  const right = Math.max(...boxes.map((box) => box.x + box.w));
+  const mid = (left + right) / 2;
+  return right - left < modal.box.w * 0.92 && Math.abs(mid - modal.box.w / 2) <= modal.box.w * 0.12;
+}
+
+export function instancePageBox(node, root, owner, resolveParent) {
+  const result = { ...node.box, x: 0, y: 0 };
+  const seen = new Set();
+  for (let current = node; ref(current) !== ref(root); current = resolveParent(current)) {
+    requireAssets(current?.parentBox && !seen.has(current.id), '实例坐标祖先链断开：' + node.id);
+    seen.add(current.id);
+    result.x += current.parentBox.x;
+    result.y += current.parentBox.y;
+  }
+  requireAssets([result.x - (node.box.x - root.box.x), result.y - (node.box.y - root.box.y)].every((delta) => Math.abs(delta) < .001)
+    && owner.pageBox && ['w','h'].every((side) => result[side] > 0), '实例坐标与画布几何不符：' + node.id);
+  return { ...result, x: result.x + owner.pageBox.x, y: result.y + owner.pageBox.y };
+}
+
+export function rejectVariantCycle(chain, setId, source) {
+  if (setId && chain?.has(setId)) throw new Error('状态变体无法展开：' + source + ' / ' + setId);
+}
+
+export function rejectStructuralOverride(fields, names, allowed, source) {
+  const textual = new Set(['name', 'characters', 'characterStyleOverrides', 'styleOverrideTable', 'pluginData', 'sharedPluginData']);
+  if ([...names].some((name) => allowed.size && !allowed.has(name)) || [...fields].some((field) => !textual.has(field))) {
+    throw new Error('状态变体无法展开：' + source + '：结构覆写无法还原');
+  }
+}
+
+export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, tabDeclarations = [], componentInputs = [], obligations = null, assetsRoot = '', dataContract = null }) {
   const tabBindings = resolveTabBindings(Object.fromEntries(ends.map((end) => [end, inventories[end]])), tabDeclarations, baseLanguage);
   const shared = new Map();
   for (const { pcId, mobileId, key } of pairing.paired ?? []) {
     shared.set('pc:' + pcId, 'paired-' + sha256Hex(key).slice(0, 16));
     shared.set('mobile:' + mobileId, 'paired-' + sha256Hex(key).slice(0, 16));
   }
-  const slug = (end, node) => node.role + '-' + sha256Hex([end, node.scope, node.id]).slice(0, 16);
+  const slug = (end, node) => (node.role ?? 'panel') + '-' + sha256Hex([end, node.scope, node.id]).slice(0, 16);
   const faces = new Map();
-  const fontCss = [];
+  const fontCss = new Set();
   for (const font of manifest.fonts) {
     const alias = 'type-' + font.sha256.slice(0, 16);
     const extension = font.path.split('.').at(-1);
+    const axis = ends.flatMap((end) => Object.values(inventories[end].fonts?.resources ?? {}))
+      .find((resource) => resource.digest === 'sha256:' + font.sha256)?.axes?.wght;
     for (const face of font.faces) {
       const weight = Number(face.split('/').at(-1));
       requireAssets(Number.isInteger(weight) && weight >= 1 && weight <= 1000 && /^css\/font\/[a-f0-9]{64}\.(otf|ttf|woff2?)$/.test(font.path), '字体字重或路径无效');
       faces.set(face, alias);
-      fontCss.push('@font-face{font-family:' + alias + ';src:url("' + font.path.slice(4) + '") format("'
-        + ({ otf:'opentype', ttf:'truetype' }[extension] ?? extension) + '");font-weight:' + weight + ';font-display:swap}');
+      fontCss.add('@font-face{font-family:' + alias + ';src:url("' + font.path.slice(4) + '") format("'
+        + ({ otf:'opentype', ttf:'truetype' }[extension] ?? extension) + '");font-weight:' + fontWeightDescriptor(weight, axis) + ';font-display:swap}');
     }
   }
   const config = { language: langTag(baseLanguage), links: Object.create(null), dataUrl: null, languageUrls: {}, social: {},
     components: { footer: {}, backgroundVideo: { src: null, options: {} }, tracking: {} }, bindings: {}, actions: {} };
+  const stateHosts = dataContract ? proveStateHosts({ inventories: Object.fromEntries(ends.map((end) => [end, inventories[end]])), dataContract }) : [];
   const nodesTrace = [];
   const layouts = { pc: [], mobile: [] };
   const titles = [];
   const preloads = [];
   const markup = ends.map((end) => {
+    const skipClose = new Set();
     const inventory = inventories[end];
     const { visible: available, resolve: resolveNode } = c2NodeView(inventory, baseLanguage);
     const assets = new Map(manifest.assets.filter((item) => item.end === end).map((item) => [item.nodeId, item]));
     const productNodes = [...inventory.nodes, ...(inventory.attachments?.modals ?? []).flatMap((part) => part.nodes)];
     const nodes = [...productNodes, ...(inventory.attachments?.componentSets ?? []).flatMap((part) => part.nodes)];
     const byRef = new Map(nodes.map((node) => [ref(node), node]));
+    const originOf = (node) => byRef.get(ref({ id: node.parentId, scope: node.scope }));
+    const isVariantPanel = (target) => Boolean(target && String(target.scope || '').startsWith('component-set:'));
+    const visualOnly = (item, owner, pool) => {
+      if (item.role || assets.has(owner.id) || !vectorArt(item)) return false;
+      if (owner.role === 'ind' || (owner.role === 'btn' && owner.type === 'INSTANCE' && owner.action?.type === 'open-link')) return true;
+      const box = item.parentBox;
+      return pool.some((copy) => copy.parentId === owner.id && copy.scope === owner.scope && available(copy)
+        && /^\d[\d,.]*$/.test(copy.text?.characters ?? '') && copy.parentBox
+        && Math.abs(copy.parentBox.x - box.x - box.w) <= box.w / 4
+        && box.y >= copy.parentBox.y && box.y + box.h <= copy.parentBox.y + copy.parentBox.h);
+    };
+    const collectChildren = (owner, pool = owner.__pool || nodes) => {
+      const out = [];
+      for (const item of pool) {
+        if (item.parentId !== owner.id || item.scope !== owner.scope) continue;
+        if (available(item)) out.push(item);
+        else if ((item.status === 'skipped' || item.status === 'unknown') && item.visible !== false && (!item.langs?.length || item.langs.includes(baseLanguage))) {
+          if (visualOnly(item, owner, pool)) out.push(item);
+          else out.push(...collectChildren(item, pool));
+        }
+      }
+      return out;
+    };
+    const panelData = (obligations?.obligations ?? []).filter((row) => row.end === end && row.kind === 'panel-data' && row.status === 'determined');
     const renderRef = (target) => {
       const resolved = byRef.get(ref(target));
-      requireAssets(available(resolved), '找不到本语已声明的动作目标：' + end + ' / ' + target.id);
+      requireAssets(available(resolved) || isVariantPanel(resolved), '找不到本语已声明的动作目标：' + end + ' / ' + target.id);
       return slug(end, resolved);
     };
     const groupKey = (node) => shared.get(end + ':' + node.id) ?? slug(end, node);
@@ -180,9 +487,164 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       if (node.bindings?.state) need(node, node.bindings.state.mapping.property, Object.values(node.bindings.state.mapping.values));
       if (node.action?.type === 'set-state') for (const target of node.action.targets ?? [node.action.target]) need(byRef.get(ref(target)), node.action.property, [node.action.value]);
     }
+    for (const host of stateHosts.filter((item) => item.end === end)) {
+      const node = byRef.get(ref(host.hostRef));
+      if (node) need(node, host.mapping.property, Object.values(host.mapping.values));
+    }
+    for (const node of nodes.filter(available)) {
+      const leaf = node.params?.state;
+      if (!leaf) continue;
+      const relation = (inventory.relations ?? []).find((item) => item.status === 'determined' && item.kind === 'instance-uses-variant' && ref(item.from) === ref(node));
+      const host = stateHosts.find((item) => item.end === end && item.componentSetId === relation?.to?.componentSetId && item.leafField === leaf);
+      if (host) need(node, host.mapping.property, Object.values(host.mapping.values));
+    }
+    const hostFor = (node) => stateHosts.find((host) => host.end === end && host.hostRef.id === node.id && host.hostRef.scope === node.scope);
+    const listFor = (node) => stateHosts.find((host) => host.end === end && host.listRef?.id === node.id && host.listRef?.scope === node.scope);
+    for (const binding of tabBindings.filter((item) => item.end === end && item.tab?.type === 'INSTANCE')) {
+      const instance = binding.tab;
+      const panelRef = inventory.relations.find((relation) => relation.kind === 'instance-uses-variant' && ref(relation.from) === ref(instance))?.to;
+      const setRef = panelRef && inventory.relations.find((relation) => relation.kind === 'component-set-has-variant' && ref(relation.to) === ref(panelRef))?.from;
+      const set = setRef && (inventory.attachments?.componentSets ?? []).find((item) => item.id === setRef.id);
+      const values = set?.variants?.map((variant) => normalizeVariantName(variant.name)) ?? [];
+      if (values.length > 1) {
+        need(instance, null, values);
+      }
+    }
+    const tabGroupMaps = new Map();
+    const externalTabOpeners = new Map();
+    for (const binding of tabBindings.filter((item) => item.end === end)) {
+      const key = ref(binding.switch);
+      if (!tabGroupMaps.has(key)) tabGroupMaps.set(key, []);
+      tabGroupMaps.get(key).push(binding);
+    }
+    const confirmed = (kind, node) => (obligations?.obligations ?? []).find((row) =>
+      row.end === end && row.kind === kind && row.status === 'determined' && ref(row.subject) === ref(node))?.contract;
+    const sourceVariant = (owner) => inventory.relations.find((row) => row.kind === 'instance-uses-variant'
+      && row.status === 'determined' && ref(row.from) === ref(owner))?.to;
+    const descendantId = (owner, source) => {
+      const prefix = (owner.id.startsWith('I') ? owner.id : 'I' + owner.id) + ';';
+      return source.id.startsWith(prefix) ? source.id.slice(prefix.length) : null;
+    };
+    const obligationField = (source) => {
+      for (const row of obligations?.obligations ?? []) {
+        if (row.end !== end || row.kind !== 'panel-data' || row.status !== 'determined') continue;
+        const field = (row.contract?.fields ?? []).find((item) => item.node?.id === source.id && item.field?.path);
+        if (field) return field.field;
+      }
+      return null;
+    };
+    const instanceSources = (owner, root, pool) => {
+      const result = new Map();
+      const candidates = (String(owner.scope || '').startsWith('component-set:') ? nodes.filter((item) => item.scope === owner.scope) : productNodes)
+        .filter((source) => available(source) && source.scope === owner.scope && source.ancestorIds?.includes(owner.id));
+      const wrap = (source) => {
+        const pageAlias = productNodes.find((item) => item.scope === 'page' && item.id.endsWith(';' + String(source.id).replace(/^I/, '')));
+        const declared = obligationField(pageAlias || source) || obligationField(source);
+        return { ...source, ...(pageAlias ? { stateHostId: pageAlias.id } : {}), ...(declared ? { bindings: { ...source.bindings, field: { path: declared.path, target: declared.target, raw: declared.raw, source: declared.source } } } : {}) };
+      };
+      const remember = (target, source) => {
+        if (result.has(target.id)) return;
+        result.set(target.id, wrap(source));
+      };
+      if (ref(sourceVariant(owner)) === ref(root)) {
+        const definitions = Map.groupBy(pool, (node) => node.id.replace(/^I/, ''));
+        for (const source of candidates) {
+          const matches = definitions.get(descendantId(owner, source));
+          if (matches?.length !== 1) continue;
+          requireAssets(!result.has(matches[0].id), '实例后代接收器不唯一：' + owner.id + ' / ' + source.id);
+          remember(matches[0], source);
+        }
+      }
+      const fieldKey = (item) => item?.params?.field || item?.bindings?.field?.raw || obligationField(item)?.raw || '';
+      for (const source of candidates) {
+        const key = fieldKey(source);
+        if (!key) continue;
+        const matches = pool.filter((item) => item.id !== root?.id && item.role === source.role && fieldKey(item) === key);
+        if (matches.length === 1) remember(matches[0], source);
+      }
+      return result;
+    };
+    const declaredStateField = (node, placement) => {
+      const owner = placement?.owner;
+      const declared = node.params?.field;
+      if (typeof declared !== 'string' || !owner?.bindings?.state || !(owner.template || owner.params?.template)) return null;
+      const choices = productNodes.filter((source) => available(source) && source.scope === owner.scope
+        && source.ancestorIds?.includes(owner.id) && descendantId(owner,source)
+        && source.bindings?.field?.raw === declared && source.role === node.role);
+      return choices.length === 1 ? choices[0].bindings.field : null;
+    };
+    const navSelection = (owner) => {
+      const authored = sourceVariant(owner);
+      const set = inventory.attachments?.componentSets?.find((row) => row.id === authored?.componentSetId);
+      const wanted = confirmed('navigation-selection',owner)?.selectedArt;
+      const selected = set?.variants.filter((variant) => wanted ? variant.id === wanted.id && wanted.scope === authored.scope
+        : [...variantValues(variant).values()].some((value) => /^(highlight|selected|active|选中|高亮)$/i.test(value)));
+      if (selected?.length !== 1) return null;
+      return {variant:selected[0],authored:selected[0].id === authored.id};
+    };
+    const navArt = (owner) => {
+      const selection = navSelection(owner);
+      const layers = selection?.variant.nodes.filter((node) => node.parentId === selection.variant.id && node.role === 'img' && assets.has(node.id));
+      return layers?.length === 1 ? { layer:layers[0], authored:selection.authored } : null;
+    };
+    const navGroups = new Map();
+    const navCopies = new Map();
+    const directNav = productNodes.filter((node) => available(node) && node.action?.type === 'go-section');
+    for (const group of Map.groupBy(directNav,(node) => ref({id:node.parentId,scope:node.scope})).values()) {
+      const selected = group.filter((node) => navSelection(node)?.authored);
+      if (selected.length !== 1 || group.length < 2) continue;
+      const [initial] = selected;
+      function labelOf(control) {
+        const labels = productNodes.filter((node) => node.role === 'copy' && available(node)
+          && node.scope === control.scope && node.text?.characters?.trim() && node.ancestorIds?.includes(control.id)
+          && !node.ancestorIds.some((id) => id !== control.id && directNav.some((other) =>
+            other.id === id && other.scope === node.scope && other.ancestorIds?.includes(control.id))));
+        return labels.length === 1 ? labels[0] : null;
+      }
+      const selectedCopy = labelOf(initial);
+      if (!selectedCopy) continue;
+      const paint = (node) => textAppearance(node.text,node.parentBox,true);
+      const normal = group.filter((node) => node !== initial).map((control) => ({control,copy:labelOf(control)})).filter((row) => row.copy);
+      const styles = Map.groupBy(normal,(row) => paint(row.copy));
+      const common = [...styles.entries()].find(([,peers]) => peers.length > (group.length-1)/2);
+      if (!common || common[0] === paint(selectedCopy)) continue;
+      const key = slug(end,initial);
+      const selector = '[data-nav-group="' + key + '"][data-nav-control]';
+      for (const {control,copy} of [{control:initial,copy:selectedCopy},...common[1]]) {
+        navGroups.set(ref(control),key);
+        navCopies.set(ref(copy),key);
+      }
+      layouts[end].push(selector + '[aria-current=true] [data-nav-copy="' + key + '"]{' + paint(selectedCopy) + '}\n'
+        + selector + ':not([aria-current=true]) [data-nav-copy="' + key + '"]{' + common[0] + '}\n');
+    }
     let heading;
-    function render(node, parent, index, section, projection = '') {
-      if (!available(node)) return '';
+    const fixUnitNodes = new Set();
+    function designedEmpty(node, section, chain, fixUnit) {
+      if (!node.pagination?.list || inventory.relations.some((item) => item.kind === 'empty' && ref(item.from) === ref(node))) return '';
+      const used = inventory.relations.find((item) => item.status === 'determined' && item.kind === 'instance-uses-variant' && ref(item.from) === ref(node));
+      const set = (inventory.attachments?.componentSets ?? []).find((item) => item.id === used?.to?.componentSetId);
+      if (!set) return '';
+      const candidates = set.variants.filter((variant) => variant.id !== used.to.id && variant.nodes?.some((item) => item.part === 'empty' || item.role === 'empty'));
+      if (candidates.length !== 1) return '';
+      const root = candidates[0].nodes.find((item) => item.part === 'empty' || item.role === 'empty');
+      const variantRoot = candidates[0].nodes.find((item) => item.id === candidates[0].id) ?? candidates[0].nodes[0];
+      if (!root || !variantRoot) return '';
+      for (const item of candidates[0].nodes) item.__pool = candidates[0].nodes;
+      root.__emptyFor = renderRef(node.pagination.list);
+      const emptyParent = { ...variantRoot, layout: node.layout, dataBinding: node.dataBinding };
+      return render(root, emptyParent, 0, section, '-empty', null, null, null, fixUnit, chain);
+    }
+    function render(node, parent, index, section, projection = '', tabCtx = null, placement = null, drawnVariant = null, inheritedFix = false, chain = new Set()) {
+      let traceHero = null;
+      let traceBottom = false;
+      if (skipClose.has(node.id)) return '';
+      if (!available(node)) {
+        const painting = vectorArt(node);
+        if (!painting) return '';
+        const visualId = slug(end, node) + projection + '-art';
+        layouts[end].push(rule(node, parent, visualId, index, null, null));
+        return '<span class="module ' + visualId + '" aria-hidden="true">' + painting + '</span>';
+      }
       const componentInput = componentInputs.find((item) => item.end === end && item.nodeId === node.id);
       requireAssets(node.bindings?.field?.target !== 'component-input' || componentInput, 'H25 缺组件输入接收器：' + end + ' / ' + node.id + ' / ' + node.bindings?.field?.raw);
       const asset = assets.get(node.id);
@@ -191,36 +653,218 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const sectionIndex = sections.indexOf(section);
       const family = node.text && faces.get(node.text.fontFamily + '/' + (node.text.fontWeight ?? 400));
       if (node.text?.characters?.trim()) requireAssets(family, 'C1 缺本语正文核验字体：' + node.text.fontFamily);
-      layouts[end].push(rule(node, parent, id, index, family, asset));
-      nodesTrace.push({ end, scope: node.scope, nodeId: node.id, role: node.role ?? null, module: section?.id ?? null, domId: id,
-        asset: asset?.path ?? null, text: node.text?.characters ?? null, designBox: node.pageBox ?? null, ancestors: node.ancestorIds ?? [] });
-      const children = nodes.filter((item) => item.parentId === node.id && item.scope === node.scope);
+      const children = collectChildren(node);
+      const ownTab = tabBindings.find((item) => item.end === end && ref(item.tab) === ref(node));
+      const childTabCtx = ownTab ? { bindings: tabGroupMaps.get(ref(ownTab.switch)) ?? [] }
+        : (node.role === 'tab' || tabCtx) ? tabCtx : null;
+      const kvDecision = section && node.role === 'kv' ? heroKvCover(node, section, collectChildren(section).map((item) => ({ ...item, viewportRail: item.parentId === section.id ? viewportRail(item, section) : null })), sectionIndex, nodes.filter((item) => item.scope === node.scope && (item.ancestorIds ?? []).includes(node.id))) : false;
+      const cover = node.role === 'bg' || kvDecision?.mode === 'full' ? true : kvDecision?.mode === 'below-rail' ? 'below' : false;
+      if (cover && node.role === 'kv') traceHero = cover;
+      const hasInteractiveSubtree = (item) => Boolean(item.action || item.role === 'btn' || item.role === 'tab' || item.role === 'dropmenu' || item.role === 'scroll'
+        || item.bindings?.field?.target === 'link' || collectChildren(item).some(hasInteractiveSubtree));
+      const decorativeImg = node.role === 'img' && !node.action && !ownTab && !hasInteractiveSubtree(node);
+      const navOwner = parent?.action?.type === 'go-section' ? navArt(parent) : null;
+      if (navOwner?.authored && descendantId(parent,node) === navOwner.layer.id) {
+        layouts[end].push('[data-nav-control]:not([aria-current=true])>.' + id + '{visibility:hidden}\n');
+      }
+      const hostFix = !projection && parent?.role === 'sec' && end === 'pc' && (sideFix(node, section, children) || viewportRail(node, section) === 'top');
+      const fixUnit = Boolean(inheritedFix || hostFix);
+      layouts[end].push(rule(node, parent, id, index, family, asset, cover, children, (section ?? parent)?.box ?? {}, decorativeImg, fixUnit));
+      if (!projection && end === 'mobile' && parent?.role === 'sec' && node.parentBox && node.part !== 'foreground' && !['bg','kv','fix'].includes(node.role)) {
+        const railH = collectChildren(parent).find((item) => viewportRail(item, parent) === 'bottom')?.parentBox?.h ?? 0;
+        const decision = bottomAnchorCandidate(node.parentBox, parent.box, railH);
+        const siblings = collectChildren(parent).filter((item) => item !== node).map((item) => ({ ...item, rail: viewportRail(item, parent) }));
+        if (decision && !bottomAnchorHits(node.parentBox, siblings, parent.box, railH)) {
+          traceBottom = true;
+          layouts[end].push('.' + id + '{align-self:end;margin-top:0;margin-bottom:' + (decision.bottomOffset / 200) + 'rem}\n');
+        }
+      }
+      const railEdge = node.parentId===section?.id ? viewportRail(node,section) : null;
+      const parentRail = parent && parent.parentId===section?.id && viewportRail(parent,section);
+      let railBleed = false;
+      if (parentRail && node.pageBox && parent.pageBox) {
+        const {w:width}=parent.pageBox;
+        const {w,x:pageX}=node.pageBox;
+        const left=pageX-parent.pageBox.x;
+        const right=width-left-w;
+        const group = node.parentId !== parent.id ? tightHorizontalGroup(node, parent, nodes) : null;
+        const probe = group?.pageBox ?? node.pageBox;
+        const probeCenter = probe.x - parent.pageBox.x + (group ? probe.w : w) / 2;
+        const absolute = node.part === 'foreground' || node.layout?.layoutPositioning === 'ABSOLUTE';
+        const bleed = ['img','bg'].includes(node.role) && left <= width*.02 && right <= width*.02 && w>=width*.98;
+        const rem = value => value/200+'rem';
+        let anchor;
+        if (bleed) {
+          railBleed = true;
+          anchor='width:calc(100% + '+rem(w-width)+');';
+          const art = asset?.box, page = node.pageBox;
+          const offset = art && page ? art.x - page.x : 0;
+          const stretch = art && page?.w > 0 && (Math.abs(art.w - page.w) > 0.5 || Math.abs(offset) > 0.5)
+            ? 'width:calc(100% * ' + (art.w / page.w) + ');left:calc(100% * ' + (offset / page.w) + ');'
+            : 'width:100%;';
+          layouts[end].push('.' + id + '>.art{' + stretch + '}\n');
+        } else if (probeCenter > width*.7) anchor=absolute ? 'left:auto;right:'+rem(right)+';'
+          : 'justify-self:end;margin-left:0;margin-right:'+rem(right)+';';
+        else if (probeCenter >= width*.3) anchor=absolute ? 'left:calc(50% + '+rem(left-width/2)+');'
+          : 'justify-self:center;margin-left:'+rem(2*(left+w/2-width/2))+';';
+        if (anchor) layouts[end].push('.'+id+'{'+anchor+'}\n');
+      }
+      const trace = { end, scope: node.scope, nodeId: node.id, role: node.role ?? null, part: node.part ?? null, module: section?.id ?? null, domId: id,
+        heroCover: typeof traceHero === 'string' || traceHero === true ? traceHero : null, bottomAnchor: traceBottom,
+        asset: asset?.path ?? null, text: node.text?.characters ?? null, designBox: node.pageBox ?? null, ancestors: node.ancestorIds ?? [] };
+      if (railEdge) trace.viewportRail = railEdge;
+      if (placement && node.box?.w > 0 && node.box?.h > 0) {
+        trace.pageDesignBox = instancePageBox(node, placement.root, placement.owner, originOf);
+        if (placement.overlay) trace.hiddenOverlay = placement.overlay;
+      }
+      const rail = parent?.role === 'fix' && parent.layout?.constraints?.vertical === 'CENTER' && parent.layout?.layoutMode === 'VERTICAL'
+        ? parent : node.ancestorIds?.map((id) => byRef.get(ref({ scope:node.scope,id })))
+          .find((owner) => owner?.role === 'fix' && owner.layout?.constraints?.vertical === 'CENTER' && owner.layout?.layoutMode === 'VERTICAL');
+      if (asset && decorativeImg && rail && section && node.pageBox && rail.pageBox && Math.abs(rail.parentBox.y + rail.parentBox.h/2 - section.box.h/2) < 1) {
+        const y = '((100dvh - ' + rail.parentBox.h/200 + 'rem) / 2 + ' + (node.pageBox.y - rail.pageBox.y)/200 + 'rem)';
+        layouts[end].push('.' + id + '>.art{transform:translateY(calc(round(down,calc(' + y + '),1px) - ' + y + '))}\n');
+      }
       const overlay = node.role === 'modal';
+      const stageBox = section?.box ?? sections[0]?.box;
+      const fullOverlay = fullscreenModal(node, children, stageBox);
+      const cornerClose = fullOverlay ? soleCornerClose(children, node, collectChildren) : null;
+      const centeredDialog = Boolean(cornerClose && panelIsCentered(children.filter((child) => child !== cornerClose.child && child.role !== 'bg'), node));
+      if (cornerClose && cornerClose.child.parentId !== node.id) skipClose.add(cornerClose.child.id);
+      const scrim = fullOverlay && !visibleBackdrop(node, children, stageBox);
+      if (fullOverlay) trace.fullscreen = true;
+      if (centeredDialog) trace.centeredDialog = true;
+      if (scrim) trace.scrim = true;
+      nodesTrace.push(trace);
       let tag = node.role === 'sec' ? 'section' : node.role === 'nav' ? 'nav' : node.text ? 'p' : 'div';
       let attrs = attr('id', id) + attr('class', [node.role === 'sec' ? 'screen' : 'module', id,
-        node.text ? 'copy' : '', overlay ? 'overlay' : ''].filter(Boolean).join(' '));
-      if (node.action) {
-        const { type, value, key, url, targets, target, property } = node.action;
-        config.actions[id] = { type, value, property, targets: (targets ?? (target ? [target] : [])).map(targeted) };
+        node.text ? 'copy' : '', overlay ? 'overlay' : '', fullOverlay ? 'overlay-fullscreen' : '', fullOverlay && centeredDialog ? 'overlay-centered' : '',
+        parent?.role === 'modal' && node.role === 'bg' ? 'overlay-backdrop' : ''].filter(Boolean).join(' '));
+      if (railEdge) attrs += attr('data-viewport-rail',railEdge);
+      const side = parent?.role === 'sec' ? sideFix(node, section, children) : null;
+      if (side) { trace.side = side; attrs += attr('data-viewport-side', side); }
+      if (fixUnit && parent && (node.role === 'dropmenu' || node.pagination?.kind === 'panels') && (parent.role === 'fix' ? sideFix(parent, section, collectChildren(parent)) : false)) { trace.sidePopover = true; attrs += ' data-side-popover'; }
+      if (railBleed) attrs += attr('data-rail-bleed','1');
+      if (scrim) attrs += ' data-overlay-scrim';
+      attrs += attr('data-nav-copy',navCopies.get(ref(node)));
+      let tab = tabBindings.find((item) => item.end === end && ref(item.tab) === ref(node));
+      const variantOwner = placement?.owner ?? drawnVariant?.owner;
+      const variantRoot = placement?.root ?? drawnVariant?.root;
+      const variantAction = (obligations?.obligations ?? []).find((row) => row.end === end && row.kind === 'variant-action'
+        && row.status === 'determined' && ref(row.subject) === ref(node) && ref(row.evidence.owner) === ref(variantOwner)
+        && ref(row.evidence.panel) === ref(variantRoot))?.contract.action;
+      if (variantAction?.type === 'switch-tab') {
+        const {owner,panel} = variantAction;
+        const declared = tabGroupMaps.get(ref(owner))?.find(binding => ref(binding.panel) === ref(panel));
+        tab = { ...declared, switch:owner, panel, selection:'none' };
+        trace.variantTabTarget = renderRef(panel);
+      }
+      if (!tab && tabCtx && node.role === 'btn' && variantAction?.type !== 'decorative') {
+        const wanted = normalizeVariantName(node.label ?? node.name);
+        tab = tabCtx.bindings.find((item) => normalizeVariantName(byRef.get(ref(item.tab))?.label ?? byRef.get(ref(item.tab))?.name) === wanted)
+          ?? tabCtx.bindings.find((item) => ref(item.panel) && normalizeVariantName(
+            (inventory.attachments?.componentSets ?? []).find((set) => 'component-set:' + set.id === item.panel?.scope)?.variants?.find((variant) => variant.id === item.panel?.id)?.name
+          ) === wanted) ?? null;
+      }
+      const tabBound = Boolean(tab);
+      const visibleLabel = (item) => item.text?.characters?.trim() || collectChildren(item).map(visibleLabel).filter(Boolean).join(' ').trim();
+      const textLabel = visibleLabel(node);
+      const motionAttrs = ({rule,trigger,unit}) => attr('data-motion',rule) + attr('data-motion-trigger',trigger) + attr('data-motion-unit',unit);
+      const instanceSource = placement?.sources?.get(node.id);
+      if (instanceSource) {
+        trace.sourceNodeId = instanceSource.stateHostId || instanceSource.id;
+        trace.sourceScope = instanceSource.scope;
+      }
+      if (placement?.panel) trace.panelOwnerDomId = placement.panel.panelState.owner;
+      const actionNode = instanceSource?.action ? instanceSource : node;
+      const external = confirmed('language-action',actionNode) ?? confirmed('external-link',actionNode);
+      const cue = confirmed('next-section',node);
+      const scrollCue = cue?.action === 'decorative' && cue.motion === 'scroll-cue';
+      const action = scrollCue || variantAction?.type === 'decorative' ? null
+        : ['open-link','previous-page','next-page'].includes(variantAction?.type) ? variantAction
+        : actionNode.action ?? (cue?.action === 'next-section' ? {type:'next-section'} : null);
+      if (variantAction?.type === 'decorative') trace.variantDecorative = true;
+      if (scrollCue) {
+        trace.scrollCue = 'bounce';
+        attrs += ' data-scroll-cue="bounce" aria-hidden="true"';
+      }
+      let highlight;
+      let disabledArt;
+      if (action && !tabBound) {
+        const { type, value, key, url, targets, target, property } = action;
+        const sameLinkArtwork = overlay === false && String(node.scope).startsWith('modal:') && node.type === 'VECTOR'
+          && type === 'open-link' && parent?.action?.type === type && key === parent.action.key && url === parent.action.url;
+        const confirmedTarget = type === 'go-section' && confirmed('navigation-target',actionNode)?.target;
+        const rawTargets = confirmedTarget ? [confirmedTarget] : targets ?? (target ? [target] : []);
+        config.actions[id] = { type, value, property, targets: rawTargets.map(variantAction?.target ? renderRef : targeted) };
         if (type === 'open-link') {
           if (url != null) {
             let address;
             try { address = new URL(url); } catch { requireAssets(false, '外链格式无效'); }
             requireAssets(['http:','https:'].includes(address.protocol) && !address.username && !address.password, '外链必须是无凭据的 HTTP(S)');
           }
-          config.links[key ?? id] = url ?? null;
-          config.actions[id].key = key ?? id;
+          const testAddress = isTestUrl(url);
+          requireAssets(!testAddress || obligations?.source?.frozenPackSha256 || external, '生产外链含测试地址：' + actionNode.id);
+          const language = placement?.owner.role === 'dropmenu';
+          const sameSource = instanceSource && descendantId(placement.owner,instanceSource);
+          const linkKey = external?.key ?? (testAddress || language
+            ? (language ? 'language-' : 'pending-') + sha256Hex(sameSource ? ref(node) : ref(actionNode)).slice(0,16) : key ?? id);
+          const address = external ? external.url : testAddress ? null : url ?? null;
+          requireAssets(!isTestUrl(address) && (!Object.hasOwn(config.links,linkKey) || config.links[linkKey] === address),
+            '生产外链键或地址冲突：' + linkKey);
+          config.links[linkKey] = address;
+          config.actions[id].key = linkKey;
         }
-        tag = 'button';
-        attrs += ' type="button" data-action' + attr('aria-label', node.label || type) + (type === 'copy-text' ? ' data-copy' : '');
-        if (type === 'go-section') attrs += ' data-nav-control';
+        if (['next-page','previous-page'].includes(type)) {
+          attrs += ' data-page-arrow';
+          const disabledLayer = authoredDisabledArrow(inventory,node);
+          disabledArt = disabledLayer && assets.get(disabledLayer.id);
+          if (disabledArt) {
+            attrs += ' data-authored-disabled';
+            trace.disabledArrowNodeId = disabledLayer.id;
+          }
+        }
+        tag = sameLinkArtwork ? 'span' : 'button';
+        attrs += sameLinkArtwork ? ' data-action aria-hidden="true"'
+          : ' type="button" data-action' + attr('aria-label', (['previous-page','next-page'].includes(type) ? ({cn:['上一页','下一页'],tw:['上一頁','下一頁'],en:['Previous page','Next page'],jp:['前のページ','次のページ'],kr:['이전 페이지','다음 페이지']}[baseLanguage] ?? ['Previous page','Next page'])[Number(type === 'next-page')] : external?.identity || textLabel || node.label || type)) + (type === 'copy-text' ? ' data-copy' : '');
+        if (type === 'go-section') {
+          attrs += ' data-nav-control' + attr('data-nav-group',navGroups.get(ref(node)));
+          highlight = navArt(node);
+          if (highlight?.authored) attrs += ' aria-current="true"';
+        }
+        if (type === 'next-section') attrs += ' data-next-section';
       }
-      const tab = tabBindings.find((item) => item.end === end && ref(item.tab) === ref(node));
       let selectedArt;
       if (tab) {
-        tag = 'button';
-        attrs += ' type="button" role="tab" aria-selected="false"' + attr('data-tab-group', groupKey(byRef.get(ref(tab.switch))))
+        if (tabCtx?.embeddedMap && !children.some((child) => child.role === 'btn' || child.action)) {
+          tabCtx.embeddedMap.set(renderRef(tab.panel), id);
+        }
+        const hasChildButtons = children.some((child) => child.role === 'btn' || child.action);
+        if (!hasChildButtons && placement?.panel?.panelState && placement.panel.panelState.initial) {
+          placement.panel.panelState.tabOpeners[renderRef(tab.panel)] = id;
+        } else if (!hasChildButtons && !placement && String(tab.panel.scope).startsWith('component-set:')) {
+          const owner = renderRef(tab.switch);
+          if (!externalTabOpeners.has(owner)) externalTabOpeners.set(owner,{});
+          externalTabOpeners.get(owner)[renderRef(tab.panel)] = id;
+        }
+        if (!hasChildButtons) tag = 'button';
+        attrs += (hasChildButtons ? '' : ' type="button"') + ' role="tab" aria-selected="false"' + attr('data-tab-group', groupKey(byRef.get(ref(tab.switch))))
           + attr('data-tab-target', renderRef(tab.panel)) + attr('data-content-key', groupKey(byRef.get(ref(tab.panel)))) + attr('aria-controls', renderRef(tab.panel));
+        const panelVariant = (inventory.attachments?.componentSets ?? []).find((set) => set.id === String(tab.panel?.scope ?? '').replace(/^component-set:/, ''))
+          ?.variants?.find((variant) => variant.id === tab.panel?.id);
+        const tabVariant = panelVariant && normalizeVariantName(panelVariant.name);
+        if (tabVariant) attrs += attr('data-tab-variant', tabVariant);
+        const groupBindings = tabBindings.filter((item) => item.end === end && ref(item.switch) === ref(tab.switch));
+        if ((!placement?.panel || node.role !== 'btn') && groupBindings.length > 1 && String(tab.panel?.scope ?? '').startsWith('component-set:')) {
+          const regions = groupBindings.flatMap((item) => {
+            const regionNode = byRef.get(ref(item.tab));
+            const box = regionNode?.parentBox;
+            if (!box || item.tab === node) return [];
+            return [{ key: groupKey(byRef.get(ref(item.panel))), target: renderRef(item.panel),
+              x: box.x, y: box.y, w: box.w, h: box.h }];
+          });
+          if (regions.length) attrs += attr('data-tab-regions', JSON.stringify(regions))
+            + attr('data-design-w', node.parentBox?.w ?? node.pageBox?.w) + attr('data-design-h', node.parentBox?.h ?? node.pageBox?.h);
+        }
         if (tab.selectedArt) {
           const artwork = byRef.get(ref(tab.selectedArt));
           selectedArt = artwork && assets.get(artwork.id);
@@ -229,28 +873,140 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           attrs += attr('data-selected-image', selectedArt.sha256);
         } else if (tab.selection === 'sliding-indicator') attrs += attr('data-selected-image', 'sliding-indicator');
       }
-      if (tabBindings.some((item) => item.end === end && ref(item.panel) === ref(node))) attrs += ' role="tabpanel"';
+      const tabPanel = tabBindings.some((item) => item.end === end && ref(item.panel) === ref(node));
+      if (tabPanel) attrs += ' role="tabpanel"';
       if (node.pagination) {
         const { kind, panels, list, perPage } = node.pagination;
         attrs += attr('data-carousel', groupKey(node));
-        config.bindings[id] = { pagination: { kind, panels: panels?.filter((panel) => available(resolveNode(panel))).map(renderRef), list: list && renderRef(list),
+        config.bindings[id] = { pagination: { kind, panels: panels?.filter((panel) => {
+          const resolved = resolveNode(panel);
+          return available(resolved) || isVariantPanel(resolved);
+        }).map(renderRef), list: list && renderRef(list),
           perPage: typeof perPage === 'object' ? perPage[end] : perPage } };
       }
-      for (const relation of inventory.relations.filter((item) => ['pager','empty','ind'].includes(item.kind) && ref(item.from) === ref(node))) attrs += attr('data-' + relation.kind + '-for', renderRef(relation.to));
+      const indicator = confirmed('indicator',node);
+      for (const relation of inventory.relations.filter((item) => ['pager','empty','ind'].includes(item.kind) && ref(item.from) === ref(node))) {
+        if (relation.kind !== 'ind' || !indicator) attrs += attr('data-' + relation.kind + '-for', renderRef(relation.to));
+      }
+      const singleIndicator = node.role === 'ind' && indicator?.mode === 'interactive' && !placement?.panel
+        ? selectedIndicator(children) : null;
+      if (node.role === 'ind' && indicator) {
+        trace.indicator = { owner:renderRef(indicator.owner),mode:indicator.mode };
+        if (singleIndicator) {
+          trace.singleIndicator = { nodeId:singleIndicator.id, width:singleIndicator.parentBox.w, height:singleIndicator.parentBox.h };
+          attrs += ' data-single-indicator';
+          layouts[end].push('.'+id+'{--indicator-width:'+singleIndicator.parentBox.w/200+'rem;--indicator-height:'
+            +singleIndicator.parentBox.h/200+'rem}\n');
+        }
+        if (indicator.mode === 'static') attrs += ' data-ind-static';
+        else if (!placement?.panel) attrs += attr('data-ind-for',trace.indicator.owner);
+      }
+      if (node.role === 'ind' && indicator?.mode !== 'static' && placement?.panel && placement.owner.pagination?.kind === 'panels') {
+        const owner = placement.owner;
+        const peerPanels = owner.pagination.panels.map((entry) => byRef.get(ref(entry)));
+        const siblings = nodes.filter((item) => item.scope === node.scope && item.parentId === node.parentId
+          && item.role === 'ind' && item.parentBox?.w > 0 && item.parentBox?.h > 0).sort((a,b) => a.parentBox.x-b.parentBox.x);
+        const used = sourceVariant(owner);
+        const active = peerPanels.find((entry) => ref(entry) === ref(used));
+        const original = active && productNodes.filter((item) => item.role === 'ind' && item.ancestorIds?.includes(owner.id)
+          && inventory.relations.some((edge) => edge.kind === 'ind' && edge.status === 'determined'
+            && ref(edge.from) === ref(item) && ref(edge.to) === ref(owner)));
+        if (indicator?.mode === 'interactive') requireAssets(ref(indicator.owner) === ref(owner),'指示条宿主与变体实例不符：' + node.id);
+        const usable=peerPanels.filter(panel=>available(panel) || isVariantPanel(panel));
+        if (indicator?.mode === 'interactive' && usable.length===1 && siblings.length>0) {
+          const selected=siblings.length===1 ? siblings[0] : selectedIndicator(siblings);
+          requireAssets(selected,'单页变体指示条缺原稿激活段：'+owner.id);
+          tag='span';
+          attrs+=' data-carousel-segment data-carousel-segment-static'+attr('data-ind-for',slug(end,owner))+' aria-hidden="true"';
+          trace.indicator.segment=true;
+          if (selected.id!==node.id) attrs+=' hidden inert';
+          else {
+            attrs+=' data-carousel-segment-selected';
+            const left=Math.min(...siblings.map(item=>item.parentBox.x));
+            const right=Math.max(...siblings.map(item=>item.parentBox.x+item.parentBox.w));
+            layouts[end].push('.module.'+id+'{position:absolute;left:'+(left+(right-left-node.parentBox.w)/2)/200
+              +'rem;top:'+node.parentBox.y/200+'rem;margin:0}\n');
+          }
+        } else if (active && peerPanels.every((panel) => panel?.scope === active.scope) && siblings.length === peerPanels.length
+          && original.length === siblings.length && new Set(original.map((item) => item.parentId)).size === 1) {
+          if (trace.indicator) trace.indicator.segment=true;
+          tag = 'button';
+          attrs += ' type="button" data-carousel-segment' + attr('data-ind-for',slug(end,owner))
+            + attr('data-carousel-page',siblings.findIndex((item) => item.id === node.id)) + attr('data-carousel-target',slug(end,owner))
+            + attr('aria-label',String(siblings.findIndex((item) => item.id === node.id)+1) + '/' + siblings.length);
+        }
+      }
       if (['page-current','page-total'].includes(node.part)) attrs += attr('data-page-value', node.part);
-      if (Object.keys(node.bindings ?? {}).length || node.dataBinding) config.bindings[id] = { ...config.bindings[id], fields: node.bindings,
-        data: node.dataBinding?.slots ? { ...node.dataBinding, slots: node.dataBinding.slots.map(targeted) } : node.dataBinding };
+      if (parent?.role === 'switch' && parent.pagination?.list && node.part !== 'empty' && !node.__emptyFor) attrs += attr('data-nonempty-for', renderRef(parent.pagination.list));
+      if (node.__emptyFor) attrs += attr('data-empty-for', node.__emptyFor) + ' hidden';
+      const panelField = placement?.panel && panelData.find((row) => row.subject.id === placement.root.id
+        && row.subject.scope === placement.root.scope && row.evidence.owner?.id === placement.owner.id)?.contract.fields
+        ?.find((field) => field.nodeId === node.id || ref(field.node) === ref(node));
+      const confirmedField = panelField?.field ?? (panelField?.path
+        ? { path:parseDataPath(panelField.path).tokens, target:node.text ? 'text' : node.role === 'img' ? 'image' : 'link' } : null);
+      const inherited = instanceSource?.bindings;
+      const stateField = declaredStateField(node,placement);
+      const declaration = confirmed('video-link',parent);
+      const template = Boolean(node.template || node.params?.template || instanceSource?.template || instanceSource?.params?.template);
+      const videoField = declaration?.path && node.role === 'item' && template
+        ? { path:[...(parent.dataBinding?.path ?? []),{itemOf:parent.id},...parseDataPath(declaration.path).tokens],
+          target:'link',missingMessage:declaration.missingMessage } : null;
+      const visibility = node.role === 'sec' && confirmed('section-visibility',node);
+      const provedHost = hostFor(node);
+      const fields = { ...node.bindings, ...inherited, ...(confirmedField || videoField || stateField ? { field:confirmedField ?? videoField ?? stateField } : {}),
+        ...(provedHost?.statePathTokens && !node.bindings?.state ? { state: { path: provedHost.statePathTokens, mapping: provedHost.mapping, raw: provedHost.leafField } } : {}),
+        ...(visibility ? { show:{path:parseDataPath(visibility.path).tokens} } : {}) };
+      if (fields.field?.raw) attrs += attr('data-field-key', fields.field.raw);
+      if (fields.field?.target === 'text' && node.text && node.parentBox?.w > 0 && node.parentBox?.h > 0) {
+        const text = node.text;
+        const lineHeight = text.lineHeightPercent > 0 ? text.fontSize * text.lineHeightPercent / 100
+          : text.lineHeight > 0 ? text.lineHeight : text.fontSize * 1.2;
+        const lines = Math.max(1, Math.floor((node.parentBox.h + 1e-6) / lineHeight) || 1);
+        const multi = text.truncation !== 'ENDING' && lines > 1;
+        attrs += attr('data-text-slot',multi ? 'multi' : 'single');
+        const align = { CENTER:'center',BOTTOM:'end' }[text.vAlign] ?? 'normal';
+        layouts[end].push('.' + id + '{--text-slot-align:' + align + ';--text-slot-lines:' + lines + '}\n');
+      }
+      if (fields.field?.target === 'link') {
+        tag = 'button';
+        if (!action) attrs += ' type="button"';
+        attrs += ' data-dynamic-link=""' + attr('data-missing-link',fields.field.missingMessage?.[baseLanguage]);
+      }
+      const provedList = listFor(node);
+      const data = panelField?.data ?? instanceSource?.dataBinding ?? node.dataBinding ?? (provedList ? { kind: 'list', path: provedList.listPathTokens, template: provedList.hostRef } : null);
+      const slotDomId = (target) => {
+        if (panelField?.data || !instanceSource?.dataBinding) return targeted(target);
+        const hits = [...placement.sources].filter(([, source]) => ref(source) === ref(target));
+        requireAssets(hits.length === 1, '已确认分区接收器在实例内缺失或不唯一：' + target.id);
+        return targeted({ id:hits[0][0],scope:node.scope });
+      };
+      if (Object.keys(fields).length || data) config.bindings[id] = { ...config.bindings[id], fields,
+        data: data?.slots ? { ...data, slots:data.slots.map(slotDomId) } : data };
       if (componentInput) {
         const { receiver, valueShape, valueTypes } = componentInput;
         config.bindings[id].fields = { ...node.bindings, field: { ...node.bindings.field, receiver, valueShape, valueTypes } };
       }
-      if (node.dataBinding) attrs += attr('data-node-key', node.id);
+      if (data) attrs += attr('data-node-key',instanceSource?.dataBinding && !panelField?.data ? instanceSource.id : node.id);
       if (node.role === 'item') attrs += ' data-carousel-item' + attr('data-item-key', groupKey(node));
-      if (overlay) attrs += ' data-overlay data-dismiss-backdrop hidden inert role="dialog" aria-modal="true" tabindex="-1"';
+      if (overlay) attrs += ' data-overlay data-dismiss-backdrop hidden inert role="dialog" aria-modal="true" tabindex="-1"'
+        + attr('aria-label',node.label || ({cn:'导航菜单',tw:'導覽選單'}[baseLanguage] ?? 'Navigation menu'));
       if (node.role === 'sec') attrs += ' tabindex="-1"' + attr('data-screen', sectionNumber(node));
       if (node.role === 'fix') attrs += ' data-fixed' + (!section ? attr('data-fixed-from', node.params?.from ?? 1) + (Number(node.params?.from) > 1 ? ' hidden inert' : '') : '');
-      if (node.part === 'foreground') attrs += ' data-foreground';
+      if (node.part === 'foreground') {
+        attrs += ' data-foreground' + ((node.layer ?? node.params?.layer) === 'top' ? ' data-fg-layer="top"' : '');
+        if (parent?.role === 'sec' && node.parentBox && section?.box) {
+          const railH = collectChildren(section).find((item) => viewportRail(item, section) === 'bottom')?.parentBox?.h ?? 0;
+          const art = assets.get(node.id);
+          const file = art?.path && assetsRoot ? join(assetsRoot, art.path) : '';
+          const image = file && existsSync(file) ? readRgba(file) : null;
+          const pixel = opaquePixelBox(image);
+          const painted = pixel && art?.box ? bitmapToDesign(node, art.box, pixel, image) : null;
+          const anchor = foregroundAnchor(node.parentBox, section.box, railH, painted);
+          attrs += attr('data-fg-anchor', anchor.hAnchor + '-' + anchor.vAnchor);
+        }
+      }
       if (node.role === 'scroll') attrs += ' data-scrollable';
+      if (tabPanel && !node.motion) attrs += motionAttrs(tabChangeMotion);
       if (node.motion) attrs += attr('data-motion', node.motion.rule) + attr('data-motion-trigger', node.motion.trigger) + attr('data-motion-unit', node.motion.unit)
         + attr('data-motion-direction', node.motion.direction);
       if (node.motion?.unit === 'batches') {
@@ -270,68 +1026,304 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       if (node.role === 'fix' && children.some((child)=>child.action?.type==='go-section')) attrs += ' data-intro-nav';
       if (node === heading && sectionIndex === 0) attrs += ' data-slogan';
       if (node === heading) {
-        if (sectionIndex === 0) { tag = 'h1'; titles.push(node.text.characters); }
+        if (sectionIndex === 0 && node.text) { tag = 'h1'; titles.push(node.text.characters); }
         else tag = 'h2';
       }
       if (node.pagination?.panels) for (const panel of node.pagination.panels) requireAssets(byRef.has(ref(panel)), '轮播面板不存在');
       if (parent?.pagination?.panels?.some((panel) => ref(panel) === ref(node))) attrs += attr('data-item-key', groupKey(node));
       const whole = ['bg','kv'].includes(node.role);
-      const cover = node.role === 'bg';
       if (cover && asset && sectionIndex === 0 && !preloads.some((item)=>item.end===end)) preloads.push({ end, path:asset.path });
       const img = asset ? '<img class="' + (cover ? 'cover' : 'art') + '" alt="" draggable="false"'
-        + attr('width', asset.width) + attr('height', asset.height) + (cover && sectionIndex === 0 ? ' data-hero-background' : '')
+        + attr('width', asset.width) + attr('height', asset.height) + ((cover || node.role === 'kv') && sectionIndex === 0 ? ' data-hero-background' : '')
         + ' data-src="' + escape(asset.path) + '"><noscript><img class="' + (cover ? 'cover' : 'art') + '" alt="" src="' + escape(asset.path) + '"></noscript>'
-        : node.bindings?.field?.target === 'image' ? '<img class="art" alt="" draggable="false" data-src="">' : '';
-      const renderChildren = (items) => items.map((child) => render(child, node, children.indexOf(child), section, projection)).join('');
-      const inside = whole || node.role === 'sec' ? '' : renderChildren(children.filter((child) => !tab?.selectedArt || ref(child) !== ref(tab.selectedArt)));
+        : node.bindings?.field?.target === 'image' ? '<img class="art" alt="" draggable="false" data-src="">'
+          : node.role === 'ind' || (node.role === 'btn' && String(node.scope).startsWith('modal:')) ? vectorArt(node) : '';
+      const renderChildren = (items) => items.map((child) => render(child, node, children.indexOf(child), section, projection, childTabCtx, placement, drawnVariant, fixUnit, chain)).join('');
+      const variantPanels = !projection && node.pagination?.kind === 'panels'
+        ? (node.pagination.panels ?? []).map((panel) => resolveNode(panel)).filter(isVariantPanel)
+        : [];
+      const variantTabPanels = !projection && tab && tab.panel && String(tab.panel.scope ?? '').startsWith('component-set:')
+        ? tabBindings.filter((item) => item.end === end && ref(item.switch) === ref(tab.switch) && String(item.panel?.scope ?? '').startsWith('component-set:'))
+          .map((item) => resolveNode(item.panel)).filter(Boolean)
+        : [];
+      const renderVariantPanels = () => {
+        const sets = inventory.attachments?.componentSets ?? [];
+        const embeddedTabDomByPanel = new Map();
+        const htmlPanels = variantPanels.map((variantRoot, vIndex) => {
+          const panelId = slug(end, variantRoot);
+          const cs = sets.find((item) => 'component-set:' + item.id === variantRoot.scope);
+          const variant = cs?.variants?.find((item) => item.id === variantRoot.id);
+          const panelBox = variantRoot.pageBox ?? node.pageBox;
+          const panelNode = { ...variantRoot, parentId: node.id, pageBox: node.pageBox, parentBox: { x: 0, y: 0, w: node.box?.w ?? variantRoot.box?.w, h: node.box?.h ?? variantRoot.box?.h } };
+          layouts[end].push(rule(panelNode, node, panelId, vIndex, null, assets.get(variantRoot.id), false, [], section?.box ?? {}));
+          const hostRef = inventory.relations.find((row) => row.kind === 'instance-uses-variant' && row.status === 'determined' && ref(row.from) === ref(node));
+          const sameSet = inventory.relations.some((row) => row.kind === 'component-set-has-variant' && row.status === 'determined'
+            && ref(row.to) === ref(variantRoot) && row.from.id === cs?.id);
+          const panelTrace = { end, scope: variantRoot.scope, nodeId: variantRoot.id, role: variantRoot.role ?? null, module: section?.id ?? null, domId: panelId,
+            asset: assets.get(variantRoot.id)?.path ?? null, text: null, designBox: variantRoot.pageBox ?? null, ancestors: variantRoot.ancestorIds ?? [] };
+          if (hostRef && sameSet && node.pageBox && section) {
+            panelTrace.pageDesignBox = instancePageBox(variantRoot, variantRoot, node, originOf);
+            panelTrace.panelState = { owner: id, group: groupKey(node), logicalKey: groupKey(variantRoot), index: vIndex,
+              initial: ref(hostRef.to) === ref(variantRoot), tabOpeners: {} };
+          }
+          nodesTrace.push(panelTrace);
+          const vChildren = variant ? collectChildren(variantRoot, variant.nodes) : [];
+          const suffix = '-' + panelId;
+          const panelBinding = tabBindings.find((item) => item.end === end && ref(item.panel) === ref(variantRoot));
+          const panelCtx = panelBinding ? tabGroupMaps.get(ref(panelBinding.switch)) ?? null : null;
+          const sources = variant ? instanceSources(node,variantRoot,variant.nodes) : new Map();
+          const vBody = vChildren.map((child, order) => render(child, variantRoot, order, section, suffix,
+            panelCtx ? { bindings: panelCtx, ...(vIndex === 0 ? { embeddedMap: embeddedTabDomByPanel } : {}) } : null,
+            panelTrace.panelState ? { root:variantRoot, owner:node, panel:panelTrace, sources } : null, null, fixUnit, chain)).join('');
+          const isTabPanel = tabBindings.some((item) => item.end === end && ref(item.panel) === ref(variantRoot));
+          return '<div' + attr('id', panelId) + attr('class', 'module ' + panelId) + (isTabPanel ? ' role="tabpanel"' + motionAttrs(tabChangeMotion) : '')
+            + ' data-carousel-item' + attr('data-item-key', groupKey(variantRoot)) + (vIndex > 0 ? ' hidden inert' : '') + '>' + vBody + '</div>';
+        }).join('');
+        if (embeddedTabDomByPanel.size) {
+          for (const binding of tabBindings.filter((item) => !item.inferred && item.end === end && ref(item.switch) === ref(node))) {
+            const exists = nodesTrace.some((row) => row.end === end && row.scope === binding.tab.scope && row.nodeId === binding.tab.id);
+            const liveDomId = embeddedTabDomByPanel.get(renderRef(binding.panel));
+            if (!exists && liveDomId) {
+              const tabNode = byRef.get(ref(binding.tab));
+              const existingIndex = nodesTrace.findIndex((row) => row.end === end && row.domId === liveDomId);
+              const aliased = { end, scope: binding.tab.scope, nodeId: binding.tab.id, role: tabNode?.role ?? 'tab', module: section?.id ?? null, domId: liveDomId,
+                asset: null, text: tabNode?.text?.characters ?? null, designBox: tabNode?.pageBox ?? null, ancestors: tabNode?.ancestorIds ?? [],
+                ...(existingIndex >= 0 ? {sourceNodeId:nodesTrace[existingIndex].nodeId,sourceScope:nodesTrace[existingIndex].scope,
+                  variantTabTarget:nodesTrace[existingIndex].variantTabTarget} : {}),
+                ...(nodesTrace[existingIndex]?.pageDesignBox ? { pageDesignBox:nodesTrace[existingIndex].pageDesignBox } : {}) };
+              if (existingIndex >= 0) nodesTrace[existingIndex] = aliased;
+              else nodesTrace.push(aliased);
+            }
+          }
+        }
+        return htmlPanels;
+      };
+      const panelsEmbedTabs = variantPanels.some((panelRoot) => {
+        const variant = (inventory.attachments?.componentSets ?? []).find((set) => 'component-set:' + set.id === panelRoot.scope)?.variants?.find((item) => item.id === panelRoot.id);
+        return variant && collectChildren(panelRoot, variant.nodes).some((child) => child.role === 'tab');
+      });
+      const variantRelation = (inventory.relations ?? []).find((relation) => relation.status === 'determined' && relation.kind === 'instance-uses-variant' && ref(relation.from) === ref(node));
+      const variantSet = requests.has(ref(node)) ? variantRelation?.to?.componentSetId ?? null : null;
+      rejectVariantCycle(chain, variantSet, end + ' / ' + (section ? sectionNumber(section) : '') + ' / ' + node.id);
+      const isVariantSwapped = (node.role === 'dropmenu' && !projection) || Boolean(variantSet);
+      const navClose=fullOverlay && children.find(child=>child.action?.type==='close-modal');
+      const dialogNavGroup=navClose && children.find(child=>child.layout?.layoutMode==='VERTICAL'
+        && child.layout.itemSpacing>=0 && collectChildren(child).filter(item=>item.action?.type==='go-section').length>=2);
+      const splitDialog=Boolean(navClose?.parentBox && dialogNavGroup?.parentBox);
+      const inside = whole || node.role === 'sec' || isVariantSwapped || splitDialog ? ''
+        : variantPanels.length
+          ? (panelsEmbedTabs ? '' : renderChildren(children.filter((child) => child.role === 'tab'))) + renderVariantPanels()
+          : variantTabPanels.length && node.type === 'INSTANCE' ? ''
+          : renderChildren(children.filter((child) => child !== cornerClose?.child && !(fullOverlay && child.role === 'bg') && (!tab?.selectedArt || ref(child) !== ref(tab.selectedArt))));
       const selection = selectedArt ? '<img class="art" data-selected-art alt="" data-src="' + escape(selectedArt.path) + '">'
         : tab?.selection === 'sliding-indicator' ? '<span class="tab-indicator" data-selected-art aria-hidden="true"></span>' : '';
-      let copy = escape(node.text?.characters ?? (tag === 'button' && !inside && !asset ? node.label : '') ?? '');
+      let copy = escape(node.text?.characters ?? (tag === 'button' && !inside && !img && !['next-page','previous-page'].includes(action?.type) ? node.label : '') ?? '');
       if (node === heading && sectionIndex === 0) copy = '<span data-slogan-ink>' + copy + '</span>';
-      let inner = img + selection + copy + inside;
+      let navigationSelection = '';
+      if (highlight && !highlight.authored) {
+        const { layer } = highlight;
+        const box = layer.parentBox;
+        const artwork = assets.get(layer.id);
+        if (box) navigationSelection = '<img class="art nav-selection" alt="" draggable="false" data-src="' + escape(artwork.path)
+          + '">';
+        if (box) layouts[end].push('.' + id + '>.nav-selection{left:' + box.x/200 + 'rem;top:' + box.y/200
+          + 'rem;width:' + box.w/200 + 'rem;height:' + box.h/200 + 'rem}\n');
+      }
+      const disabledDrawing = disabledArt ? '<img class="art disabled-arrow-art" alt="" draggable="false" data-src="' + escape(disabledArt.path) + '">' : '';
+      let inner = img + navigationSelection + selection + copy + inside + disabledDrawing + (node.role === 'switch' ? designedEmpty(node, section, chain, fixUnit) : '');
       if (node.role === 'sec') {
-        inner = renderChildren(children.filter((child) => child.role === 'bg'))
+        const hasBg = children.some((child) => child.role === 'bg');
+        const described = children.map((item) => ({ ...item, viewportRail: viewportRail(item, node) }));
+        const isCoverChild = (child) => {
+          if (child.role === 'bg') return true;
+          const mode = heroKvCover(child, node, described, sectionIndex, nodes.filter((item) => item.scope === child.scope && (item.ancestorIds ?? []).includes(child.id)))?.mode;
+          return mode === 'full' || mode === 'below-rail';
+        };
+        const isForeground = (child) => child.part === 'foreground';
+        const bottomRail = children.find((child) => viewportRail(child, node) === 'bottom');
+        const foregroundPieces = (child, ownerZ) => {
+          const asset = assets.get(child.id);
+          if (!assetsRoot || !asset?.path || !asset.box || !canSplitForeground(child)) return null;
+          const file = join(assetsRoot, asset.path);
+          if (!existsSync(file)) return null;
+          const image = readRgba(file);
+          if (!image || !pieceGridStable(child, asset.box, image)) return null;
+          const scale = designScale(asset.box, image);
+          const islands = splitTransparentIslands(image, { ...scale, stageW: node.box?.w, stageH: node.box?.h });
+          if (islands.length < 2) return null;
+          const owner = slug(end, child);
+          const railH = bottomRail?.parentBox?.h ?? 0;
+          const planned = islands.map((island) => {
+            const design = bitmapToDesign(child, asset.box, island, image);
+            return { island, design, anchor: foregroundAnchor(design, node.box, railH) };
+          });
+          if (sameAnchor(planned.map((item) => item.anchor))) return null;
+          const parts = planned.map((item, pieceIndex) => {
+            const { island, design, anchor } = item;
+            const pieceId = owner + '--p' + pieceIndex;
+            layouts[end].push('.' + pieceId + '{position:absolute;overflow:hidden;z-index:' + ownerZ + ';width:' + (design.w / 200) + 'rem;height:' + (design.h / 200) + 'rem;' + anchor.css + '}\n');
+            const art = pieceArtOffset(child, asset.box, design);
+            const artLeft = art.left;
+            const artTop = art.top;
+            layouts[end].push('.' + pieceId + '>.art{position:absolute;inset:auto;left:' + artLeft + 'rem;top:' + artTop + 'rem;width:' + (asset.box.w / 200) + 'rem;height:' + (asset.box.h / 200) + 'rem;max-width:none}\n');
+            return '<div id="' + pieceId + '" class="module fg-piece ' + pieceId + '" data-foreground data-foreground-piece="' + pieceIndex + '" data-foreground-owner="' + owner + '"' + ((child.layer ?? child.params?.layer) === 'top' ? ' data-fg-layer="top"' : '') + ' data-fg-anchor="' + anchor.hAnchor + '-' + anchor.vAnchor + '"><img class="art" alt="" draggable="false" width="' + asset.width + '" height="' + asset.height + '" data-src="' + escape(asset.path) + '"></div>';
+          });
+          layouts[end].push('.' + owner + '{display:contents}\n');
+          nodesTrace.push({ end, scope: child.scope, nodeId: child.id, role: child.role ?? null, part: child.part ?? null, module: node.id,
+            domId: owner, asset: asset.path, text: child.text?.characters ?? null, designBox: child.pageBox ?? null, ancestors: child.ancestorIds ?? [],
+            pieces: planned.map((item, pieceIndex) => ({ pieceId: owner + '--p' + pieceIndex, anchor: item.anchor.hAnchor + '-' + item.anchor.vAnchor,
+              rect: item.design, artRect: { x: item.island.x, y: item.island.y, w: item.island.w, h: item.island.h } })) });
+          return '<div id="' + owner + '" class="module ' + owner + '" data-foreground-group>' + parts.join('') + '</div>';
+        };
+        for (const child of children) {
+          const rail = viewportRail(child, node);
+          if (end === 'pc' && rail === 'top' && child.parentBox) layouts[end].push('.' + slug(end, child) + '{--fix-h:' + (child.parentBox.h / 200) + ';height:calc(var(--fix-h) * var(--fix-unit))}\n');
+          const side = sideFix(child, node, collectChildren(child));
+          if (side) layouts[end].push('.' + slug(end, child) + '{--fix-unit:min(var(--social-unit),calc((100dvh - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px)) / ' + Math.max(child.parentBox.h / 200, 0.01) + '))}\n');
+        }
+        const layerPlan = planScreenLayers(children.map((child) => ({ role: child.role, part: child.part, layer: child.layer ?? child.params?.layer ?? null })));
+        if (layerPlan.conflicts.length) trace.layerConflicts = layerPlan.conflicts;
+        const plannedZ = (child) => layerPlan.layers.find((item) => item.index === children.indexOf(child))?.z ?? children.indexOf(child) + 1;
+        const foreground = children.filter(isForeground);
+        const foregroundHtml = foreground.map((child) => {
+          const pieces = foregroundPieces(child, plannedZ(child));
+          if (pieces) return pieces;
+          const html = render(child, node, plannedZ(child), section, '', null, null, null, false, chain);
+          if (child.parentBox) {
+            const asset = assets.get(child.id);
+            const file = asset?.path && assetsRoot ? join(assetsRoot, asset.path) : '';
+            const image = file && existsSync(file) ? readRgba(file) : null;
+            const pixel = opaquePixelBox(image);
+            const painted = pixel && asset?.box ? bitmapToDesign(child, asset.box, pixel, image) : null;
+            const anchor = foregroundAnchor(child.parentBox, node.box, bottomRail?.parentBox?.h ?? 0, painted);
+            layouts[end].push('.' + slug(end, child) + '{z-index:' + plannedZ(child) + ';' + anchor.css + '}\n');
+          }
+          return html;
+        }).join('');
+        const screenChild = (child) => layerPlan.passthrough ? children.indexOf(child) : plannedZ(child);
+        const renderScreenChild = (child) => render(child, node, screenChild(child), section, '', null, null, null, false, chain);
+        inner = children.filter(isCoverChild).map(renderScreenChild).join('')
           + (sectionIndex === 0 ? '<div class="hero-video" data-hero-video data-src="" aria-hidden="true" hidden></div>' : '')
-          + '<div class="screen-content">' + renderChildren(children.filter((child) => child.role !== 'bg')) + '</div>';
-      } else if (!projection && (node.role === 'dropmenu' || requests.has(ref(node)))) {
+          + foregroundHtml
+          + '<div class="screen-content">' + children.filter((child) => !isCoverChild(child) && !isForeground(child)).map(renderScreenChild).join('') + '</div>';
+      } else if (isVariantSwapped) {
         const menu = node.role === 'dropmenu';
-        requireAssets(!node.instanceOverrides?.length, '组件实例覆盖无法对应替换变体：' + end + ' / ' + node.id);
+        const overrideFields = (node.instanceOverrides?.overrides ?? []).flatMap((row) => row.overriddenFields ?? []);
+        const overrideNames = Object.keys(node.instanceOverrides?.componentProperties ?? {});
+        const allowedNames = new Set(Object.keys((inventory.attachments?.componentSets ?? []).find((set) => set.id === variantSet)?.componentPropertyDefinitions ?? {}));
+        rejectStructuralOverride(overrideFields, overrideNames, allowedNames, end + ' / ' + (section ? sectionNumber(section) : '') + ' / ' + node.id + ' / ' + (variantSet ?? ''));
         requireAssets(!node.bindings?.field, '缺状态变体上字段对应关系：' + end + ' / ' + node.id);
         const request = menu ? { wanted:['off','on'] } : requests.get(ref(node));
         const plan = variantPlan(inventory, node, request.property, request.wanted, end);
-        const draw = (variant) => {
+        const draw = (variant, overlay) => {
           const root = variant.nodes.find((item) => item.id === variant.id);
           const suffix = '-' + id;
           const art = assets.get(variant.id);
-          const children = variant.nodes.filter((item) => item.parentId === root?.id);
-          const body = children.map((item, order) => render(item, root, order, section, suffix)).join('');
+          const vChildren = root ? collectChildren(root, variant.nodes) : [];
+          const sources = root ? instanceSources(node,root,variant.nodes) : new Map();
+          const nextChain = new Set(chain);
+          if (variantSet) nextChain.add(variantSet);
+          const body = vChildren.map((item, order) => render(item, root, order, section, suffix, null,
+            root && node.pageBox && section ? { root, owner:node, overlay, sources, panel: placement?.panel } : null, {root,owner:node}, fixUnit, nextChain)).join('');
           requireAssets(body || art, '组件变体缺可发布素材或内容：' + end + ' / ' + node.id + ' / ' + variant.id);
           return (art ? '<img class="art" alt="" data-src="' + escape(art.path) + '">' : '') + body;
         };
         if (menu) {
           const panel = id + '-expanded';
+          const on = plan.variants.get('on');
+          const expanded = inventory.relations.some((relation) => relation.status === 'determined' && relation.kind === 'instance-uses-variant'
+            && ref(relation.from) === ref(node) && relation.to.id === on.id);
+          const overlay = { opener:id + '-toggle', container:panel, variantNodeId:on.id, ownerNodeId:node.id };
+          if (expanded && section) trace.capturePrecondition = overlay;
           const closed = draw(plan.variants.get('off'));
           requireAssets(!/<(?:button|a|input|select|textarea)\b/i.test(closed), '菜单关闭态含独立交互，缺触发器对应关系：' + end + ' / ' + node.id);
+          const onRoot = on.nodes.find((entry) => entry.id === on.id);
+          requireAssets(onRoot?.box?.w > 0 && onRoot.box.h > 0, '菜单展开态缺自然尺寸：' + node.id);
+          const menuLength = (value) => fixUnit ? 'calc(' + (value / 200) + ' * var(--fix-unit))' : (value / 200) + 'rem';
+          layouts[end].push('.' + id + '{--menu-width:' + menuLength(onRoot.box.w) + ';--menu-height:' + menuLength(onRoot.box.h) + '}\n');
           config.actions[id + '-toggle'] = { type:'toggle-menu', targets:[panel] };
           inner = '<button class="menu-toggle" type="button" data-action id="' + id + '-toggle" aria-expanded="false" aria-controls="' + panel + '"' + attr('aria-label', node.label) + '>' + closed + '</button>'
-            + '<div class="menu-panel" data-overlay data-menu data-dismiss-outside hidden inert tabindex="-1" id="' + panel + '">' + draw(plan.variants.get('on')) + '</div>';
+            + '<div class="menu-panel" data-overlay data-menu data-dismiss-outside hidden inert tabindex="-1" id="' + panel + '">' + draw(on, overlay) + '</div>';
         } else {
-          attrs += attr('data-state', plan.initial);
+          const declaredHost = stateHosts.find((item) => item.end === end && item.declared && (item.hostRef.id === node.id || item.hostRef.id === (instanceSource?.id) || item.hostRef.id.endsWith(';' + String(node.id).replace(/^I/, ''))));
+          attrs += attr('data-state', plan.initial) + attr('data-state-host', declaredHost?.hostRef.id || (instanceSource?.bindings?.state ? instanceSource.id : node.id));
           inner = [...plan.variants].map(([value,variant]) => '<div class="variant-face"' + attr('data-variant-value', value)
             + (value !== plan.initial ? ' hidden inert' : '') + '>' + draw(variant) + '</div>').join('');
         }
-      } else if (overlay) inner = '<div class="overlay-content" data-overlay-content>' + inner + '</div>';
-      else if (node.template || node.params?.template) return '<template data-item-template>' + '<' + tag + attrs + '>' + inner + '</' + tag + '></template>';
+      } else if (overlay) {
+        if (fullOverlay) {
+          layouts[end].push('.' + id + '{--overlay-width:' + node.box.w/200 + 'rem;--overlay-height:' + node.box.h/200 + 'rem;}\n');
+          const nav = dialogNavGroup;
+          const close = navClose;
+          const count = nav && collectChildren(nav).length;
+          const geometry = child=>child.parentBox;
+          const rem = value=>value/200+'rem';
+          const classify = (markup,child,attribute)=>markup.replace('id="'+slug(end,child)+projection+'"','id="'+slug(end,child)+projection+'" '+attribute);
+          if (nav?.parentBox && close?.parentBox && count>1 && nav.layout.itemSpacing>=0) {
+            attrs += ' data-nav-dialog';
+            trace.navDialog = true;
+            const navBox=geometry(nav), closeBox=geometry(close);
+            const normal=children.filter(child=>child!==close && child.role!=='bg');
+            const bottom=Math.max(...normal.map(child=>(geometry(child)?.y??0)+(geometry(child)?.h??0)));
+            const settings={
+              'nav-content-bottom':rem(bottom),'nav-top-room':rem(Math.max(0,navBox.y-closeBox.y-closeBox.h-nav.layout.itemSpacing*.25)),
+              'nav-original-gap':rem(nav.layout.itemSpacing),'nav-gaps':count-1,
+              'dialog-close-top':rem(closeBox.y),'dialog-close-left':rem(closeBox.x),'dialog-close-right':rem(Math.max(0,node.box.w-closeBox.x-closeBox.w)),
+            };
+            layouts[end].push('.'+id+'{'+Object.entries(settings).map(([key,value])=>'--'+key+':'+value).join(';')+'}\n');
+            const withLift=normal.filter(child=>child===nav || geometry(child)?.y>=navBox.y+navBox.h);
+            const content=normal.map(child=>{
+              if (!withLift.includes(child)) return renderChildren([child]);
+              layouts[end].push('.'+slug(end,child)+projection+'{--nav-layout-y:'+rem(geometry(child).y)+'}\n');
+              return classify(renderChildren([child]),child,child===nav?'data-dialog-nav':'data-dialog-follow');
+            }).join('');
+            inner=renderChildren(children.filter(child=>child.role==='bg'))
+              +classify(renderChildren([close]),close,'data-dialog-close')
+              +'<div class="overlay-content" data-overlay-content><div class="overlay-layout">'+content+'</div></div>';
+          } else {
+            const rem = value => value/200+'rem';
+            const close = cornerClose?.child;
+            if (close?.parentBox && close.parentId !== node.id) skipClose.add(close.id);
+            let fixed = '';
+            if (close?.parentBox) {
+              const box = cornerClose.box;
+              layouts[end].push('.' + id + '{--dialog-close-top:' + rem(box.y) + ';--dialog-close-right:' + rem(Math.max(0, node.box.w - box.x - box.w)) + '}\n');
+              skipClose.delete(close.id);
+              fixed = classify(render(close, node, children.indexOf(close), section, projection, null, null, null, fixUnit, chain), close, 'data-dialog-close');
+              skipClose.add(close.id);
+            }
+            inner = fixed + renderChildren(children.filter((child) => child.role === 'bg'))
+              + '<div class="overlay-content" data-overlay-content><div class="overlay-layout">' + inner + '</div></div>';
+            if (close) skipClose.delete(close.id);
+          }
+        } else inner = '<div class="overlay-content" data-overlay-content>' + inner + '</div>';
+      } else if (node.role === 'ind' && children.some((child) => !available(child))) {
+        inner = '<span class="carousel-design" data-carousel-design aria-hidden="true">' + inner + '</span>';
+        if (singleIndicator) {
+          const art=vectorArt(singleIndicator);
+          requireAssets(art,'指示条激活段缺原稿矢量：'+singleIndicator.id);
+          inner += '<template data-ind-art><span data-ind-active aria-hidden="true">'+art+'</span></template>';
+        }
+      }
+      if (template) {
+        const rendered = '<' + tag + attrs + '>' + inner + '</' + tag + '>';
+        return '<template data-item-template>' + rendered + '</template>' + rendered;
+      }
       return '<' + tag + attrs + '>' + inner + '</' + tag + '>';
     }
     const screens = sections.map((section, index) => {
       const text = nodes.filter((node) => available(node) && node.text?.characters?.trim() && node.ancestorIds?.includes(section.id));
       heading = text.find((node) => node.role === 'title' || node.ancestorIds.some((id) => nodes.some((owner) => owner.id === id && owner.role === 'title')))
-        ?? (index === 0 ? text.filter((node) => node.parentId === section.id).find((node, _, list) => list.length === 1) : null);
+        ?? (index === 0 ? text.filter((node) => node.parentId === section.id).find((node, _, list) => list.length === 1) : null)
+        ?? (index === 0 ? nodes.find((node) => available(node) && node.ancestorIds?.includes(section.id) && node.role === 'img' && /slogan/i.test(node.label || node.name || '')) : null);
       return render(section, null, index, section);
     }).join('');
-    const fixed = productNodes.filter((node) => node.role !== 'sec' && available(node) && !node.ancestorIds?.some((parent) => sections.some(({ id }) => id === parent))
-      && !available(byRef.get(ref({ id: node.parentId, scope: node.scope })))).map((node, index) => render(node, null, index, null)).join('');
+    for (const row of nodesTrace.filter((trace) => trace.end === end && trace.panelState?.initial)) {
+      Object.assign(row.panelState.tabOpeners,externalTabOpeners.get(row.panelState.owner));
+    }
+    const fixed = productNodes.filter((node) => node.role !== 'sec' && available(node)
+      && !(node.ancestorIds ?? []).some((aid) => available(byRef.get(ref({ id: aid, scope: node.scope }))))
+    ).map((node, index) => render(node, null, index, null)).join('');
     return '<div class="device" data-device="' + end + '">' + fixed + screens + '</div>';
   }).join('\n');
   const fontVariables = [...new Set(faces.values())].map((alias) => '--' + alias + ':' + alias + ',sans-serif;').join('');
@@ -346,7 +1338,9 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     + '<script src="js/config.js" defer></script><script src="js/main.js" defer></script></head><body><main class="stage" data-stage>'
     + markup + '<div id="page-footer" class="page-footer-mount" tabindex="-1" inert aria-hidden="true" aria-label="' + escape(footer) + '" hidden></div></main>'
     + '<output class="status" id="site-status" role="status" aria-live="polite"></output></body></html>\n';
-  const styles = common + '\n' + fontCss.join('\n') + ':root{' + fontVariables + '}\n'
+  const pcBasis = stageMetrics(inventories.pc?.nodes?.find((node) => node.role === 'sec')?.box);
+  const basisCss = common.replaceAll('100vw / 19.2', '100vw / ' + pcBasis.unitW).replaceAll('100vh / 10.8', '100vh / ' + pcBasis.unitH).replaceAll('100dvh / 10.8', '100dvh / ' + pcBasis.unitH).replaceAll('min-aspect-ratio:16/9', 'min-aspect-ratio:' + pcBasis.ratio);
+  const styles = basisCss + '\n' + [...fontCss].join('\n') + ':root{' + fontVariables + '}\n'
     + '.no-js img:not([src]){visibility:hidden}\n'
     + (dual ? '[data-device="mobile"]{display:none}\n' : '') + layouts.pc.join('');
   const mobile = 'html[data-page-platform="mobile"]{font-size:calc(100vw / 3.75)}@media (min-aspect-ratio:750/1430){html[data-page-platform="mobile"]{font-size:calc(100vh / 7.15);font-size:calc(100dvh / 7.15)}}\n'
@@ -356,5 +1350,5 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
   return { files: { [base[0]]: html, [base[1]]: styles, [base[2]]: mobile, [base[3]]: '/* Base-language overrides */\n',
     [base[4]]: 'window.OnePageConfig = JSON.parse(' + JSON.stringify(JSON.stringify(config)) + ');\n',
     [base[5]]: '(' + runtime.toString() + ')();\n', [base[6]]: '# One-page\n\nServe this directory as static files. Configure developer integrations in js/config.js.\n' },
-  trace: { nodes: nodesTrace, tabBindings, componentInputs } };
+  trace: { nodes: nodesTrace, tabBindings: tabBindings.filter((item) => !item.inferred), componentInputs } };
 }

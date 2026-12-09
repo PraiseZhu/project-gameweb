@@ -4,6 +4,7 @@ import { auditCopy, checkedLocale, translationIndex } from './locale-copy-audit.
 import { missingGlyphs } from '../cmap.mjs';
 import { localeSelector, readLocaleLocks } from './locale-css-fit.mjs';
 import { need } from './e-check.mjs';
+import { fontWeightDescriptor } from '../c-page-render.mjs';
 
 export const payloadJson = (b3, name) => JSON.parse(b3.payloads.get(name));
 const keyOf = (end, id) => JSON.stringify([end, id]);
@@ -27,7 +28,7 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss }) {
     const family = 'locale-' + lang + '-' + resource.sha256;
     files.set('css/' + file, b3.payloads.get(resource.path));
     files.set('css/' + file + '.license.txt', resource.license);
-    rules.add('@font-face{font-family:' + family + ';src:url("' + file + '") format("' + formatName(resource.format) + '");font-weight:' + weight + ';font-display:swap}');
+    rules.add('@font-face{font-family:' + family + ';src:url("' + file + '") format("' + formatName(resource.format) + '");font-weight:' + fontWeightDescriptor(weight, resource.axes?.wght) + ';font-display:swap}');
     return family;
   };
   const lists = { missingTranslations:[], missingImages:[], translationWarnings:[], adjustments:[] };

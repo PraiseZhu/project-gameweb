@@ -1,5 +1,7 @@
 import { createQaComments, framePoint, locateComment } from './qa-comments.mjs';
-import { currentScreen, restoreScreen } from './locale-switcher.mjs';
+import { createQaDebug, visualAddress } from './qa-debug.mjs';
+import { attachImageEditor, mountCanvasEdit } from './qa-visual.mjs';
+import { currentScreen, frameState, restoreFrame, restoreScreen } from './locale-switcher.mjs';
 import { showGuide } from './multilang-guide.mjs';
 
 export function qaFitScale(availW, availH, viewW, viewH, fit = true) {
@@ -9,75 +11,452 @@ export function qaFitScale(availW, availH, viewW, viewH, fit = true) {
   return Number.isFinite(scale) && scale > 0 ? scale : null;
 }
 
+export function viewportWidthLimits(ends) {
+  const hasPc = ends?.has?.('pc') || ends?.includes?.('pc');
+  const hasMobile = ends?.has?.('mobile') || ends?.includes?.('mobile');
+  if (hasPc && hasMobile) return [320, 4096];
+  if (hasPc) return [1025, 4096];
+  return [320, 1024];
+}
+
+export function shareState(fragment, limits) {
+  const parsed = new URLSearchParams(fragment.replace(/^#/, ''));
+  const result = {};
+  for (const [key,value] of parsed) {
+    if (!Object.hasOwn(limits,key) || Object.hasOwn(result,key) || !limits[key](value)) return null;
+    result[key] = value;
+  }
+  return result;
+}
+
+function scenario(id, caption) {
+  if (typeof caption === 'string' && caption.trim()) return caption;
+  const captions = {'real':'真实设计态','success-full':'满数据（全量字段与多页列表）',
+    'request-failure':'接口异常','request-missing':'接口未配置','request-404':'接口未发布',
+    'partial-missing':'部分字段缺失','partial-empty':'部分字段为空','missing-current-language':'缺当前语言数据',
+    'valid-zero':'合法零值','empty-list':'空列表','list-one':'单页列表','bad-state':'异常状态值','bad-type':'异常字段类型'};
+  const prefixes = {'list-many':'多页列表','last-page-short':'末页不足一页','empty-list':'空列表','list-one':'单页列表'};
+  const [kind,subject] = id.split('@');
+  return captions[id] ?? (subject && prefixes[kind] ? prefixes[kind]+' · '+subject : id);
+}
+
 function escapeProduct(frame, key) {
   const body = frame.contentDocument?.body;
   if (body) body.dispatchEvent(new frame.contentWindow.KeyboardEvent('keydown', { key, bubbles:true, cancelable:true }));
 }
 
 export function bootQaChrome(config, presets) {
-  const ids = ['devices','states','previous','next','return','simulation','status','review','stage','canvas','product','picker',
-    'comment','comments','location','locate','clear','notes','export'];
+  const ids = ['data-menu','dimensions','share','tile','devices','states','previous','next','return','simulation','status','review','stage','canvas','product','picker',
+    'comment','comments','location','locate','clear','notes','export','comment-panel','close-comments','toggle-comments','comment-count',
+    'locale-guide-button','device-groups','viewport-width','viewport-height','viewport-range','portrait','landscape','fit','scale-readout','screens',
+    'debug-data','debug-panel','debug-body','close-debug','reset-debug','apply-debug'];
   const fields = Object.fromEntries(ids.map((id) => [id, document.getElementById(id)]));
   const { stage, canvas, product:frame, picker } = fields;
+  const mainCard = canvas.closest('.card');
+  const widthInput = fields['viewport-width'], heightInput = fields['viewport-height'], range = fields['viewport-range'];
   const allowedEnds = new Set(config.nodes.filter((node) => node.role === 'sec').map((node) => node.end));
-  const devices = presets.deviceGroups.flatMap(({ devices }) => devices.filter(({ width }) => allowedEnds.has(width > 1024 ? 'pc' : 'mobile')));
+  const devices = presets.deviceGroups.flatMap(({key,devices}) => devices.filter(({width}) => allowedEnds.has(width > 1024 ? 'pc' : 'mobile'))
+    .map((device) => ({...device,group:key})));
+  if (!devices.length) throw new Error('当前产品缺可用视口');
   config.nodes = new Map(config.nodes.map((node) => [node.domId, node]));
   function option(select, value, text) { select.add(new Option(text, value)); }
-  devices.forEach(({ name, width, height }, index) => option(fields.devices, index, name + ' · ' + width + '×' + height));
-  config.states.forEach(({ id, label }) => option(fields.states, id, label));
+  const groupButtons = new Map();
+  for (const group of new Set(devices.map((device) => device.group))) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = group;
+    button.dataset.deviceGroup = group;
+    button.addEventListener('click', () => {
+      if (group === selectedDevice().group) return;
+      const previous = lastDeviceByGroup.get(group);
+      fields.devices.value = String(previous ?? devices.findIndex((device) => device.group === group));
+      changeDevice();
+    });
+    fields['device-groups'].append(button);
+    groupButtons.set(group,button);
+    const options = document.createElement('optgroup');
+    options.label = group;
+    devices.forEach(({ name, width, height, group:kind }, index) => {
+      if (kind === group) options.append(new Option(name+' · '+width+'×'+height,String(index)));
+    });
+    fields.devices.append(options);
+  }
+  config.states.forEach(({ id, label, caption }) => {
+    option(fields.states,id,scenario(id === 'real' ? id : label,caption));
+    fields.states.options[fields.states.options.length-1].dataset.scenario = label;
+  });
+  fields['data-menu'].hidden = config.states.length < 2;
+  const names = new Set(config.cases.map((row) => row.caseId));
+  const validId = (value) => /^[\w-]{1,85}$/.test(value);
+  const widthLimits = viewportWidthLimits(allowedEnds);
+  for (const input of [widthInput, range]) { input.min = widthLimits[0]; input.max = widthLimits[1]; }
+  const dimension = (minimum,maximum) => (value) => /^[1-9][0-9]{2,3}$/.test(value) && Number(value) >= minimum && Number(value) <= maximum;
+  const validators = {
+    device:(value)=>/^(0|[1-9][0-9]*)$/.test(value) && Number(value) < devices.length,
+    state:(value)=>config.states.some((row)=>row.id===value),
+    screen:(value)=>config.nodes.get(value)?.role === 'sec',
+    w:dimension(...widthLimits),h:dimension(320,2400),tile:(value)=>/^[01]$/.test(value),
+    fit:(value)=>/^[01]$/.test(value),orientation:(value)=>['portrait','landscape'].includes(value),
+    tab:(value)=>validId(value) && config.nodes.has(value),
+    tabs:(value)=>value.length<=512 && value.split(',').every((entry)=>/^[\w-]{1,85}:[\w-]{1,85}$/.test(entry)),
+    case:(value)=>validId(value) && names.has(value),
+    lang:(value)=>(config.languages ?? [config.language]).includes(value),
+    pages:(value)=>value.length < 400 && value.split(',').every((entry)=>/^[\w-]{1,85}:[0-9]{1,3}$/.test(entry)),
+  };
+  for (const name of ['device','screen','tab','tabs','pages','case']) validators['peer'+name[0].toUpperCase()+name.slice(1)] = validators[name];
+  const seed = shareState(location.hash,validators) ?? {};
+  fields.devices.value = seed.device ?? '0';
+  fields.states.value = seed.state ?? 'real';
+  let custom = seed.w && seed.h ? {width:Number(seed.w),height:Number(seed.h)} : null;
+  let orientation = seed.orientation ?? 'portrait';
+  fields.fit.checked = seed.fit !== '0';
+  let comparison;
+  let activeFrame = frame;
+  const selectedDevice = () => devices[Number(fields.devices.value)];
+  const lastDeviceByGroup = new Map([[selectedDevice().group,Number(fields.devices.value)]]);
+  function deviceSize(device) {
+    return device.group !== 'PC' && orientation === 'landscape'
+      ? {width:device.height,height:device.width} : device;
+  }
+  const sizeOf = () => custom ?? deviceSize(selectedDevice());
+  const observers = new WeakMap();
+  let screenFrame, screenKeys;
+  function watchScreens(view) {
+    observers.get(view)?.disconnect();
+    const doc = view.contentDocument;
+    if (!doc?.body) return;
+    let shown = '';
+    const observer = new MutationObserver(records => {
+      if (activeFrame === view && records.some(({target}) => target.hasAttribute('data-screen'))) {
+        syncScreens();
+        syncPeerScreen(view);
+      }
+      const doc = view.contentDocument;
+      const device = doc?.querySelector('[data-device]:not([hidden])') ?? doc?.body;
+      const part = (selector) => [...(device?.querySelectorAll(selector) ?? [])].filter((node) => !node.closest('[hidden]')).map((node) => node.id || node.getAttribute('aria-labelledby') || node.dataset.panel || node.dataset.carouselPage || '').join(',');
+      const next = [
+        device?.querySelector('[data-screen].is-current')?.id || '',
+        part('[aria-selected="true"]'),
+        part('[role="tabpanel"]:not([hidden]), [data-panel]:not([hidden])'),
+        part('[data-carousel-page][aria-pressed="true"]'),
+      ].join('|');
+      if (next !== shown) {
+        shown = next;
+        visual?.refresh?.({ close: true });
+      }
+    });
+    observer.observe(doc.body,{attributes:true,subtree:true,attributeFilter:['class','hidden','inert','aria-selected','aria-hidden','aria-pressed']});
+    observers.set(view,observer);
+    if (activeFrame === view) syncScreens();
+  }
+  function activate(view) {
+    activeFrame = view;
+    syncScreens();
+  }
+  function syncScreens() {
+    const doc = activeFrame.contentDocument;
+    const current = currentScreen(activeFrame);
+    const section = current ? doc.getElementById(current) : null;
+    const host = section?.closest('[data-device]') ?? doc;
+    const screens = [...(host?.querySelectorAll('[data-screen]') ?? [])].filter(node=>!node.hidden && config.nodes.has(node.id));
+    const keys = screens.map(node=>node.id).join(' ');
+    if (screenFrame !== activeFrame || screenKeys !== keys) {
+      const source = activeFrame;
+      fields.screens.replaceChildren(...screens.map((node,index)=>{
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.dataset.screenTarget = node.id;
+        button.textContent = '第 ' + (node.dataset.screen || index+1) + ' 屏';
+        button.addEventListener('click',async()=>{
+          const before = currentScreen(source);
+          if (before === node.id) return;
+          const doc = source.contentDocument;
+          if (doc?.querySelector('[data-overlay]:not([hidden]):not([inert]),html.is-footer-open')) escapeProduct(source,'Escape');
+          fields.screens.setAttribute('aria-busy','true');
+          try { await restoreScreen(source,node.id,key=>escapeProduct(source,key)); syncPeerScreen(source); }
+          catch (error) { fields.status.textContent = error.message; }
+          finally { fields.screens.removeAttribute('aria-busy'); syncScreens(); }
+        });
+        return button;
+      }));
+      screenFrame = source;
+      screenKeys = keys;
+    }
+    for (const button of fields.screens.children) {
+      button.setAttribute('aria-pressed',String(button.dataset.screenTarget === current));
+      button.disabled = frame.dataset.localeState !== 'ready' || !current;
+    }
+    debug.followScreen?.(current);
+  }
+  let peerSyncToken = 0;
+  let peerSyncBusy = false;
+  let peerSyncNext = null;
+  function syncPeerScreen(source) {
+    if (!comparison || comparison.pending || comparison.restoring) return;
+    if (peerSyncBusy) { peerSyncNext = source; return; }
+    const other = source === frame ? comparison.peer : frame;
+    const srcDoc = source.contentDocument;
+    const dstDoc = other?.contentDocument;
+    const srcCur = currentScreen(source);
+    if (!srcDoc || !dstDoc || !srcCur || dstDoc.documentElement?.dataset?.dataState === 'loading') return;
+    const srcNode = srcDoc.getElementById(srcCur);
+    if (!srcNode) return;
+    const srcHost = srcNode.closest('[data-device]') ?? srcDoc;
+    const srcScreens = [...srcHost.querySelectorAll('[data-screen]')].filter((item) => !item.hidden);
+    const screenNumber = srcNode.dataset.screen;
+    const srcIndex = srcScreens.indexOf(srcNode);
+    const dstHost = dstDoc.querySelector('[data-device]:not([hidden])') ?? dstDoc;
+    const dstScreens = [...dstHost.querySelectorAll('[data-screen]')].filter((item) => !item.hidden);
+    const dstCur = dstHost.querySelector('[data-screen].is-current');
+    const dstTarget = (screenNumber ? dstScreens.find((item) => item.dataset.screen === screenNumber) : null)
+      ?? dstScreens.find((item) => item.id === srcCur)
+      ?? (srcIndex >= 0 ? dstScreens[srcIndex] : null);
+    if (!dstTarget || dstCur?.id === dstTarget.id) return;
+    const token = ++peerSyncToken;
+    peerSyncBusy = true;
+    if (dstDoc.querySelector('[data-overlay]:not([hidden]):not([inert]),html.is-footer-open')) escapeProduct(other, 'Escape');
+    restoreScreen(other, dstTarget.id, (key) => escapeProduct(other, key))
+      .catch(() => { if (token === peerSyncToken) fields.status.textContent += ' · 对比画布切屏同步失败'; })
+      .finally(() => {
+        peerSyncBusy = false;
+        const next = peerSyncNext;
+        peerSyncNext = null;
+        if (next) syncPeerScreen(next);
+      });
+  }
+  let debugRoute = false;
+  function productUrl() {
+    const entry = config.languages ? languages.value + '.html' : config.entry;
+    const state = debugRoute || fields.states.value === 'debug' ? 'debug' : fields.states.value;
+    return '/product/' + state + '/' + entry;
+  }
+  function useDebugRoute(active) { debugRoute = active; }
+  function installView(view, overlay) {
+    view.addEventListener('load',() => {
+      const doc = view.contentDocument;
+      doc?.addEventListener('pointerdown',() => activate(view));
+      doc?.addEventListener('error', (event) => {
+        if (event.target?.dataset?.imageFailed === '1') fields.status.textContent = '上传图片已失效';
+      }, true);
+      view.contentWindow?.addEventListener('resize', () => syncDeviceControls());
+      watchScreens(view);
+      syncDeviceControls();
+    });
+    overlay.addEventListener('click',(event) => {
+      activate(view);
+      const point = event.detail ? framePoint(view,event.clientX,event.clientY) : null;
+      comments.setLocation(locateComment(view,point,config));
+      setPicking(false);
+      comments.open();
+      fields.comment.focus();
+    });
+  }
+  let visual = null;
+  function makeComparison(active,snapshot = authoritativeSnapshot(),preferred) {
+    fields.tile.setAttribute('aria-pressed',String(active));
+    stage.classList.toggle('is-tiled',active);
+    if (!active) {
+      if (comparison) {
+        visual?.unwatch(comparison.peer);
+        observers.get(comparison.peer)?.disconnect();
+        comparison.element.remove();
+        comparison = undefined;
+      }
+      activate(frame);
+    } else if (!comparison) {
+      const element = document.getElementById('compare-template').content.firstElementChild.cloneNode(true);
+      const peer = element.querySelector('iframe');
+      const overlay = element.querySelector('button');
+      const mainWidth = sizeOf().width;
+      const main = devices[Number(fields.devices.value)];
+      const opposite = (row) => Boolean(row) && (row.width > 1024) !== (mainWidth > 1024);
+      const device = (opposite(preferred) ? preferred : devices.find(opposite)) ?? devices.find((row)=>row!==main) ?? main;
+      element.querySelector('h2').textContent = device.name;
+      comparison = {element,peer,overlay,device,canvas:element.querySelector('.qa-canvas'),pending:snapshot};
+      stage.append(element);
+      installView(peer,overlay);
+      peer.addEventListener('load',async () => {
+        const deadline = performance.now()+5000;
+        while ((!currentScreen(peer) || peer.contentDocument?.documentElement.dataset.dataState === 'loading') && performance.now()<deadline) {
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+        }
+        if (comparison?.peer !== peer) return;
+        const snapshot = comparison.pending;
+        if (!snapshot) return;
+        comparison.pending = null;
+        comparison.restoring = true;
+        try {
+          const fallback = await restoreFrame(peer,snapshot,(key) => escapeProduct(peer,key));
+          syncDeviceControls();
+          if (fallback) fields.status.textContent += ' · 对比画布回落至第 '+fallback+' 屏';
+          if (activeFrame === peer) syncScreens();
+        } catch { fields.status.textContent += ' · 对比画布无法恢复目标状态'; }
+        finally { if (comparison?.peer === peer) comparison.restoring = false; }
+      });
+      size();
+      peer.name = 'peer';
+      visual?.watch(peer, 'peer');
+      debug.syncCommitted?.();
+      peer.src = productUrl();
+    }
+    size();
+  }
   let productFocus;
   function focusProduct() {
-    frame.contentWindow?.focus();
-    if (productFocus?.isConnected && !productFocus.closest('[hidden],[inert]')) productFocus.focus({ preventScroll:true });
+    activeFrame.contentWindow?.focus();
+    if (activeFrame !== frame) activeFrame.contentDocument?.querySelector('.is-current')?.focus({preventScroll:true});
+    else if (productFocus?.isConnected && !productFocus.closest('[hidden],[inert]')) productFocus.focus({ preventScroll:true });
     else if (frame.contentDocument?.body) {
       frame.contentDocument.body.tabIndex = -1;
       frame.contentDocument.body.focus({ preventScroll:true });
     }
   }
-  const comments = createQaComments({ fields, config, focus:focusProduct });
+  const comments = createQaComments({ fields, config, focus:focusProduct, getFrame:() => activeFrame });
+  const debug = createQaDebug({ fields, config, comments, reload:() => load(), useDebugRoute, attachImageEditor });
+  window.addEventListener('message', (event) => {
+    if (event.origin !== location.origin || event.data?.type !== 'onepage-debug-image' || event.data.ok !== false) return;
+    fields.status.textContent = event.data.reason || '上传图片已失效';
+  });
+  const visualButton = document.getElementById('visual-edit');
+  if (visualButton) {
+    visual = mountCanvasEdit({
+      button: visualButton,
+      status: fields.status,
+      upload: config.capabilities?.imageUpload !== false,
+      onText: async (address, value, opts = {}) => { if (await debug.setLeaf?.(address, value) && opts.apply !== false) await debug.applyDraft?.(); },
+      onEmpty: (address) => debug.addRow?.(address) ?? null,
+    });
+    visual.watch(frame, 'main');
+    debug.setPlaceImage?.(async (blob, control) => Boolean(await visual.cropFromControl?.(blob, control)));
+    debug.setRevertLive?.(() => visual.revertPreviews?.());
+    debug.setOnCommit?.(() => visual.commitPreviews?.());
+    debug.setConfirmCrop?.(() => visual.confirmCrop?.());
+    const debugPanel = fields['debug-panel'];
+    debugPanel?.addEventListener('focusin', (event) => visual.locateControl?.(event.target));
+    debugPanel?.addEventListener('input', (event) => visual.previewControl?.(event.target));
+    debugPanel?.addEventListener('focusout', () => {
+      setTimeout(() => { if (!debugPanel.contains(document.activeElement)) visual.hideLocator?.(); }, 0);
+    });
+  }
   const languages = document.getElementById('languages');
   const guide = document.getElementById('locale-guide');
   let pending;
-  let lastScreen;
+  let lastSnapshot;
   function setLocaleState(state) {
     frame.dataset.localeState = state;
     fields.states.disabled = languages.disabled = state === 'loading';
     for (const control of [fields.devices,fields.next,fields.previous,fields.return,fields.locate]) control.disabled = state !== 'ready';
     guide.inert = state !== 'ready';
+    fields['locale-guide-button'].disabled = state !== 'ready';
+    syncScreens();
+    size();
   }
-  function setPicking(active) { picker.hidden = !active; fields.locate.setAttribute('aria-pressed', String(active)); }
+  function setPicking(active) {
+    if (active && fields['debug-panel']?.getAttribute('aria-hidden') === 'false') debug.close?.();
+    picker.hidden = !active;
+    if (comparison) comparison.overlay.hidden = !active;
+    fields.locate.setAttribute('aria-pressed',String(active));
+  }
+  function syncDeviceControls() {
+    const device = selectedDevice();
+    const ready = frame.dataset.localeState === 'ready';
+    for (const [group,button] of groupButtons) {
+      button.setAttribute('aria-pressed',String(group === device.group));
+      button.disabled = !ready;
+    }
+    for (const input of [widthInput,heightInput,range]) input.disabled = !ready;
+    const frameEnd = (view) => {
+      const width = view?.contentWindow?.innerWidth;
+      if (!width) return null;
+      return view.contentWindow.matchMedia('(max-width: 1024px)').matches ? 'mobile' : 'pc';
+    };
+    const liveEnd = frameEnd(frame) || (sizeOf().width <= 1024 ? 'mobile' : 'pc');
+    fields.dimensions.dataset.end = liveEnd;
+    const paintEnd = (card, view) => {
+      const badge = card?.querySelector('.end-badge');
+      const end = frameEnd(view);
+      if (badge) badge.textContent = end === 'mobile' ? 'Mobile' : end === 'pc' ? 'PC' : '';
+    };
+    paintEnd(mainCard, frame);
+    if (comparison) paintEnd(comparison.element, comparison.peer);
+    for (const name of ['portrait','landscape']) {
+      fields[name].setAttribute('aria-pressed',String(liveEnd === 'mobile' && orientation === name));
+      fields[name].disabled = liveEnd !== 'mobile' || !ready;
+    }
+    canvas.classList.toggle('is-resizable', ready);
+    const mark = document.getElementById('range-mark');
+    if (mark) mark.style.left = ((1024 - widthLimits[0]) / Math.max(1, widthLimits[1] - widthLimits[0]) * 100) + '%';
+    const {width,height} = sizeOf();
+    if (document.activeElement !== widthInput || Number(widthInput.value) === width) widthInput.value = width;
+    if (document.activeElement !== heightInput || Number(heightInput.value) === height) heightInput.value = height;
+    range.value = width;
+    fields.dimensions.value = (custom ? '自定义 · ' : '') + width + '×' + height;
+  }
   function size() {
-    const { width, height } = devices[Number(fields.devices.value)];
-    const scale = qaFitScale(stage.clientWidth, stage.clientHeight, width, height);
-    if (!scale) return;
-    Object.assign(canvas.style, { width:width * scale + 'px', height:height * scale + 'px' });
-    Object.assign(frame.style, { width:width + 'px', height:height + 'px', transform:'scale(' + scale + ')' });
+    const fit = (card,canvas,view,{width,height},name) => {
+      Object.assign(view.style,{width:width+'px',height:height+'px'});
+      const body = card.querySelector('.card-body');
+      const padding = getComputedStyle(body);
+      const framePadding = parseFloat(getComputedStyle(canvas.parentElement).paddingLeft) * 2 + 2;
+      const scale = qaFitScale(
+        body.clientWidth - parseFloat(padding.paddingLeft) - parseFloat(padding.paddingRight) - framePadding,
+        body.clientHeight - parseFloat(padding.paddingTop) - parseFloat(padding.paddingBottom) - framePadding,
+        width,height,fields.fit.checked,
+      );
+      if (!scale) return null;
+      Object.assign(canvas.style,{width:width*scale+'px',height:height*scale+'px'});
+      view.style.transform = 'scale('+scale+')';
+      const label = name+' · '+width+'×'+height+' · '+Math.round(scale*100)+'%';
+      card.querySelector('.chip').textContent = label;
+      card.querySelector('.card-h').textContent = name;
+      return scale;
+    };
+    const scale = fit(mainCard,canvas,frame,sizeOf(),custom ? '自定义' : selectedDevice().name);
+    fields['scale-readout'].textContent = scale ? '· '+Math.round(scale*100)+'%' : '';
+    if (comparison) fit(comparison.element,comparison.canvas,comparison.peer,deviceSize(comparison.device),comparison.device.name);
+    syncDeviceControls();
+    visual?.refresh?.();
+  }
+  function authoritativeSnapshot(preferred) {
+    if (preferred) return preferred;
+    if (frame.dataset.localeState === 'ready') return frameState(frame) ?? pending?.snapshot ?? lastSnapshot;
+    return pending?.snapshot ?? lastSnapshot;
   }
   function load(destination = {}) {
+    debug.replayLanguage?.(config.languages ? languages.value : config.language);
+    if (debug.active()) fields.states.value = 'debug';
     const state = fields.states.value;
     const mocked = state !== 'real';
-    fields.simulation.hidden = !mocked;
-    fields.simulation.textContent = mocked ? '模拟数据 · ' + fields.states.selectedOptions[0].textContent + '（不是正式数据）' : '';
+    fields.simulation.hidden = !mocked && !debug.active();
+    fields.simulation.textContent = debug.applied?.() ? '自定义调试数据（已应用，非正式数据）'
+      : mocked ? '模拟数据 · ' + fields.states.selectedOptions[0].textContent + '（不是正式数据）' : '';
     comments.setLocation(null);
     setPicking(false);
-    if (config.languages) {
-      if (frame.dataset.localeState === 'ready') lastScreen = currentScreen(frame) ?? lastScreen;
-      pending = { screen:lastScreen, ...destination, language:languages.value };
-      setLocaleState('loading');
-      frame.style.visibility = 'hidden';
+    const snapshot = authoritativeSnapshot(destination.snapshot);
+    pending = { ...destination, snapshot, language:config.languages ? languages.value : config.language };
+    setLocaleState('loading');
+    frame.style.visibility = 'hidden';
+    size();
+    activate(frame);
+    frame.src = productUrl();
+    if (comparison) {
+      comparison.pending = snapshot;
+      comparison.peer.src = productUrl();
     }
-    frame.src = '/product/' + state + '/' + (config.languages ? languages.value + '.html' : config.entry);
   }
   function changeScreen(key) {
-    const doc = frame.contentDocument;
-    if (doc?.querySelector('[data-overlay]:not([hidden]):not([inert]),html.is-footer-open')) escapeProduct(frame, 'Escape');
-    escapeProduct(frame, key);
+    const doc = activeFrame.contentDocument;
+    if (doc?.querySelector('[data-overlay]:not([hidden]):not([inert]),html.is-footer-open')) escapeProduct(activeFrame, 'Escape');
+    escapeProduct(activeFrame, key);
     focusProduct();
   }
   function handleEscape(event, fromProduct) {
     if (event.key !== 'Escape') return;
+    fields['data-menu'].open = false;
     if (!picker.hidden) setPicking(false);
-    if (!fromProduct) escapeProduct(frame, 'Escape');
+    if (comments.isOpen()) comments.close();
+    if (fields['debug-panel']?.getAttribute('aria-hidden') === 'false') debug.close?.();
+    if (!fromProduct) escapeProduct(activeFrame, 'Escape');
     focusProduct();
   }
   frame.addEventListener('load', async () => {
@@ -87,11 +466,17 @@ export function bootQaChrome(config, presets) {
       if (event.isTrusted) handleEscape(event, true);
     });
     if (!pending) return;
-    const { screen, id, restoreFocus, language } = pending;
+    const { screen, snapshot, id, restoreFocus, language } = pending;
     pending = undefined;
+    if (snapshot) lastSnapshot = snapshot;
     try {
+      const deadline = performance.now()+5000;
+      while ((!currentScreen(frame) || frame.contentDocument.documentElement.dataset.dataState === 'loading') && performance.now()<deadline) {
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      }
       if (!currentScreen(frame)) throw new Error('无法加载语言页：' + language);
-      if (screen) await restoreScreen(frame,screen,(key) => escapeProduct(frame,key));
+      const fallback = screen ? await restoreScreen(frame,screen,(key) => escapeProduct(frame,key))
+        : await restoreFrame(frame,snapshot,(key) => escapeProduct(frame,key));
       let item;
       if (id) {
         const doc = frame.contentDocument;
@@ -114,7 +499,8 @@ export function bootQaChrome(config, presets) {
         item.focus({ preventScroll:true });
       } else if (restoreFocus) focusProduct();
       fields.status.textContent = '语言 ' + language + ' · 验收指纹 ' + config.fingerprint;
-      lastScreen = currentScreen(frame) ?? lastScreen;
+      if (fallback) fields.status.textContent += ' · 目标屏不可见，已回落至第 ' + fallback + ' 屏';
+      lastSnapshot = frameState(frame) ?? lastSnapshot;
       setLocaleState('ready');
     } catch (error) {
       frame.style.visibility = 'hidden';
@@ -123,15 +509,136 @@ export function bootQaChrome(config, presets) {
     }
   });
   document.addEventListener('keydown', (event) => handleEscape(event, false));
-  fields.locate.addEventListener('click', () => { setPicking(picker.hidden); if (!picker.hidden) picker.focus(); });
-  picker.addEventListener('click', (event) => {
-    const point = event.detail ? framePoint(frame, event.clientX, event.clientY) : null;
-    comments.setLocation(locateComment(frame, point, config));
-    setPicking(false);
-    fields.comment.focus();
+  fields.locate.addEventListener('click', () => {
+    const entering = picker.hidden;
+    if (entering) comments.close();
+    setPicking(entering);
+    if (entering) (activeFrame === comparison?.peer ? comparison.overlay : picker).focus();
   });
-  fields.devices.addEventListener('change', () => { comments.setLocation(null); size(); });
-  fields.states.addEventListener('change', () => load());
+  installView(frame,picker);
+  function changeDevice() {
+    const snapshot = frameState(frame);
+    custom = null;
+    lastDeviceByGroup.set(selectedDevice().group,Number(fields.devices.value));
+    comments.setLocation(null);
+    setPicking(false);
+    size();
+    if (comparison) { makeComparison(false); makeComparison(true,snapshot); }
+    syncScreens();
+  }
+  fields.devices.addEventListener('change',changeDevice);
+  const constrain = (value,min,max)=>Math.max(min,Math.min(max,Math.round(value)));
+  function alignPeer() {
+    if (!comparison) return;
+    const mainWidth = frame.contentWindow?.innerWidth || sizeOf().width;
+    const wantMobile = mainWidth > 1024;
+    const next = devices.find((device) => (device.width <= 1024) === wantMobile);
+    if (!next || comparison.device === next) return;
+    comparison.device = next;
+    size();
+  }
+  function resize(width,height) {
+    custom = {width:constrain(width,...widthLimits),height:constrain(height,320,2400)};
+    size();
+    alignPeer();
+  }
+  for (const [input,key] of [[widthInput,'width'],[heightInput,'height']]) {
+    const apply = finalize=>{
+      const limits = [Number(input.min),Number(input.max)];
+      const value = input.valueAsNumber;
+      if (!Number.isFinite(value) || !finalize && (value < limits[0] || value > limits[1])) {
+        if (finalize) input.value = sizeOf()[key];
+        return;
+      }
+      const dimensions = {...sizeOf(),[key]:constrain(value,...limits)};
+      if (finalize) input.value = dimensions[key];
+      resize(dimensions.width,dimensions.height);
+    };
+    input.addEventListener('input',()=>apply(false));
+    input.addEventListener('change',()=>apply(true));
+  }
+  range.addEventListener('input',()=>resize(range.valueAsNumber,sizeOf().height));
+  for (const name of ['portrait','landscape']) fields[name].addEventListener('click',()=>{
+    orientation = name;
+    comments.setLocation(null);
+    size();
+  });
+  fields.fit.addEventListener('change',size);
+  fields.tile.addEventListener('click',() => makeComparison(!comparison));
+  fields.share.addEventListener('click',async () => {
+    const url = new URL(location.href);
+    if (!config.siteRound) url.search = '';
+    else {
+      const v = url.searchParams.get('v');
+      url.search = '';
+      if (/^[a-f0-9]{12}$/.test(v ?? '')) url.searchParams.set('v',v);
+    }
+    const sharedState = fields.states.value === 'debug' ? (debug.base?.() || 'real') : fields.states.value;
+    const params = new URLSearchParams({device:fields.devices.value,state:sharedState,tile:Number(Boolean(comparison))});
+    if (custom) { params.set('w',custom.width); params.set('h',custom.height); }
+    if (!fields.fit.checked) params.set('fit','0');
+    if (orientation !== 'portrait') params.set('orientation',orientation);
+    if (config.languages) params.set('lang',languages.value);
+    function encode(view,prefix='') {
+      const state = frameState(view);
+      if (!state) return;
+      const key = (name) => prefix ? prefix+name[0].toUpperCase()+name.slice(1) : name;
+      params.set(key('screen'),state.screen);
+      if (state.tabs.length) {
+        params.set(key('tabs'),state.tabs.map(({group,key}) => group+':'+key).join(','));
+        if (config.nodes.has(state.tabs[0].id)) params.set(key('tab'),state.tabs[0].id);
+      }
+      const active = config.cases.filter((entry)=>entry.screen===state.screen
+        && entry.evidenceType==='variant-panel' && state.panels.includes(entry.panelDomId));
+      if (active.length===1) params.set(key('case'),active[0].caseId);
+      if (state.pages.length) params.set(key('pages'),state.pages.map(({group,index}) => group+':'+index).join(','));
+    }
+    encode(frame);
+    if (comparison) {
+      params.set('peerDevice',String(devices.indexOf(comparison.device)));
+      encode(comparison.peer,'peer');
+    }
+    url.hash = params.toString();
+    history.replaceState(null,'',url);
+    try { await navigator.clipboard.writeText(url.href); fields.status.textContent = '已复制当前预览链接'; }
+    catch { fields.status.textContent = url.href; }
+  });
+  for (const edge of ['e','s','se']) {
+    const handle = document.createElement('div');
+    handle.className = 'qa-resize qa-resize-'+edge;
+    canvas.append(handle);
+    handle.addEventListener('pointerdown',(event) => {
+      if (!canvas.classList.contains('is-resizable')) return;
+      event.preventDefault();
+      handle.setPointerCapture(event.pointerId);
+      handle.classList.add('dragging');
+      const start = sizeOf();
+      const scale = canvas.getBoundingClientRect().width/start.width;
+      const move = (next) => {
+        const width = Math.round(start.width+(edge.includes('e') ? (next.clientX-event.clientX)/scale : 0));
+        const height = Math.round(start.height+(edge.includes('s') ? (next.clientY-event.clientY)/scale : 0));
+        resize(width,height);
+      };
+      handle.addEventListener('pointermove',move);
+      handle.addEventListener('lostpointercapture',() => {
+        handle.removeEventListener('pointermove',move);
+        handle.classList.remove('dragging');
+      },{once:true});
+    });
+  }
+  fields.states.addEventListener('change',() => { fields['data-menu'].open = false; load(); });
+  function placeDataMenu() {
+    const menu = fields['data-menu'];
+    if (!menu.open) return;
+    const left = menu.getBoundingClientRect().left;
+    const width = menu.querySelector('.pop-body').offsetWidth;
+    menu.style.setProperty('--pop-offset',Math.min(0,innerWidth-left-width-10)+'px');
+  }
+  fields['data-menu'].addEventListener('toggle',placeDataMenu);
+  window.addEventListener('resize',placeDataMenu);
+  document.addEventListener('pointerdown',(event) => {
+    if (!fields['data-menu'].contains(event.target)) fields['data-menu'].open = false;
+  });
   fields.previous.addEventListener('click', () => changeScreen('PageUp'));
   fields.next.addEventListener('click', () => changeScreen('PageDown'));
   fields.return.addEventListener('click', focusProduct);
@@ -139,8 +646,14 @@ export function bootQaChrome(config, presets) {
   fields.status.textContent = '基础语言 ' + config.language + ' · 验收指纹 ' + config.fingerprint;
   if (config.languages) {
     for (const lang of config.languages) option(languages,lang,lang);
-    document.getElementById('language-field').hidden = guide.hidden = false;
+    languages.value = seed.lang ?? config.language;
+    document.getElementById('language-field').hidden = guide.hidden = fields['locale-guide-button'].hidden = false;
+    fields['locale-guide-button'].addEventListener('click',() => {
+      comments.open();
+      guide.querySelector('summary')?.focus();
+    });
     languages.addEventListener('change', () => {
+      debug.replayLanguage?.(languages.value);
       escapeProduct(frame,'Escape');
       load({ restoreFocus:true });
     });
@@ -151,14 +664,39 @@ export function bootQaChrome(config, presets) {
       const screen = [...config.nodes.values()].find((row) => row.end === node.end && row.role === 'sec' && row.nodeId === node.module);
       if ((devices[Number(fields.devices.value)].width > 1024) !== (node.end === 'pc')) {
         fields.devices.value = String(devices.findIndex(({ width }) => (width > 1024) === (node.end === 'pc')));
-        size();
+        changeDevice();
       }
       escapeProduct(frame,'Escape');
       languages.value = lang;
+      comments.close();
       load({ id,screen:screen?.domId });
     });
+    comments.refresh();
   }
   new ResizeObserver(size).observe(stage);
-  size();
-  load();
+  requestAnimationFrame(size);
+  function decode(prefix='') {
+    const read = (name) => seed[prefix ? prefix+name[0].toUpperCase()+name.slice(1) : name];
+    const screen = read('screen');
+    if (!screen) return null;
+    const stateCase = config.cases.find((row)=>row.caseId===read('case') && row.screen===screen);
+    const tabs = (read('tabs') ?? '').split(',').filter(Boolean).map((entry)=>{
+      const [group,key] = entry.split(':');
+      return {group,key};
+    });
+    const opener = stateCase?.activator?.kind==='tab' ? stateCase.activator.opener : read('tab');
+    if (opener) tabs.push({id:opener});
+    const pages = (read('pages') ?? '').split(',').filter(Boolean).map((row)=>{
+      const [group,index] = row.split(':');
+      return {group,index:Number(index)};
+    });
+    if (stateCase?.activator?.kind==='pagination' && !pages.some((row)=>row.group===stateCase.activator.group)) {
+      pages.push({owner:stateCase.activator.owner,index:stateCase.activator.index,anchor:stateCase.pageKey});
+    }
+    return {screen,tabs,pages};
+  }
+  const start = decode();
+  load({snapshot:start});
+  if (seed.tile === '1') makeComparison(true,decode('peer') ?? start,devices[Number(seed.peerDevice)]);
+
 }

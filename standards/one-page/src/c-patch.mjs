@@ -13,13 +13,16 @@ import { collectDeltaAssets, readDeltaInputs, readLeafChanges, requireSingleLang
 import { applyLeafLayout, applyLeafMarkup } from './c-patch-leaves.mjs';
 import { patchFonts } from './c-patch-fonts.mjs';
 import { designRule, planDesign } from './c-patch-design.mjs';
-import { planDeltaConflicts } from './c-patch-conflict.mjs';
+import { planDeltaConflicts, verifyObligationDelta } from './c-patch-conflict.mjs';
 import { planLinks } from './c-patch-links.mjs';
 import { sharedExpansion } from './c-patch-expansion.mjs';
+import { deriveObligations, diffObligations } from './obligations.mjs';
+import { recompile } from './b-collect.mjs';
+import { handoffObligations } from './c-check/source-audit.mjs';
 import { sha256Hex } from './canonical.mjs';
 import { checkDelta } from './delta-check.mjs';
 import { byteDigest, checkHandoff, isDigest, PACK_FILES } from './handoff-check.mjs';
-import { buildStageRecord, checkEntry } from './stage-record.mjs';
+import { buildStageRecord, checkEntry, loadCurrentB1, loadLatestSupplement } from './stage-record.mjs';
 
 const json = (value) => Buffer.from(JSON.stringify(value, null, 2) + '\n');
 const sameNode = (left, right) => left.end === right.end && left.nodeId === right.nodeId;
@@ -97,6 +100,37 @@ function updateManualRules(build, previous, current) {
   writeFileSync(path,css);
 }
 
+function currentObligationDelta(page, handoff, delta, runDir, fontDiscovery) {
+  if (!page.obligations) return;
+  const current = delta.currentInputs;
+  const b1 = loadCurrentB1(runDir);
+  const b2 = loadLatestSupplement(runDir);
+  requireAssets(b1.ok && b2.ok && b1.extract.recordDigest === current.b1RecordDigest
+    && b1.extract.version === current.b1Version && b1.extract.fileVersion === current.fileVersion
+    && b2.record.output.version === current.b2Version,'B4 义务缺当前 B1/B2 证据');
+  const checked = checkEntry(b2.stagePath,{expectedStage:'B', expectedOutputKind:'b-supplement',
+    expectedOutputVersion:current.b2Version,fontDiscovery});
+  requireAssets(checked.ok,'B4 当前义务的 B2 未通过');
+  const b2Output = JSON.parse(readFileSync(b2.record.output.path));
+  requireAssets(b2Output.recordDigest === current.b2RecordDigest,'B4 当前义务的 B2 摘要不符');
+  const configBytes = readFileSync(b2.record.inputs.find((row) => row.kind === 'config').path);
+  requireAssets(byteDigest(configBytes) === current.configDigest,'B4 当前义务的配置摘要不符');
+  const config = JSON.parse(configBytes);
+  const source = (kind) => {
+    const record = b1.extract.artifacts[kind];
+    const value = JSON.parse(readFileSync(record.path));
+    requireAssets(sha256Hex(value) === record.digest,'B4 当前义务源证据漂移');
+    return value;
+  };
+  const scope = source('scope');
+  const { inventories } = recompile(source('snapshot'),config,scope.platform);
+  const next = deriveObligations({ inventories,scope,config,upstream:{b1:b1.extract,b2:b2Output} });
+  const base = JSON.parse(handoffObligations(handoff));
+  const expected = diffObligations(base,next,delta.evidence.nodeChanges);
+  verifyObligationDelta(page,delta.obligationChanges,expected);
+  return expected;
+}
+
 export async function runCPatch(options = {}) {
   let scratch;
   let lock;
@@ -124,6 +158,7 @@ export async function runCPatch(options = {}) {
     let shared;
     let manual;
     let leafCandidates;
+    let obligationDelta;
     if (designPath) {
       const bytes = readRegular(dirname(designPath), basename(designPath));
       requireAssets(byteDigest(bytes) === designSha256, '设计指令 SHA-256 不符');
@@ -138,6 +173,7 @@ export async function runCPatch(options = {}) {
       const entry = checkEntry(join(deltaPack,'stage-record.json'), { expectedStage:'B', expectedOutputKind:'b-delta-handoff',
         expectedOutputVersion:deltaVersion, basePackVersion:page.b3.version, scopeVersion });
       requireAssets(delta.ok && entry.ok, delta.message ?? entry.reason);
+      obligationDelta = currentObligationDelta(page,handoff,delta.manifest,dirname(deltaPack),options.fontDiscovery);
       requireAssets(!page.c4?.deltaDigest || (previousPatch.delta.source.fileVersion !== delta.manifest.source.fileVersion
         && previousPatch.delta.version !== delta.manifest.version), 'B4 已执行或仍指向上一稿件版本');
       requireAssets(!page.c4?.deltaDigest || (previousPatch.delta.changeKind === 'asset-visual-only' && delta.manifest.changeKind === 'asset-visual-only'),
@@ -186,7 +222,7 @@ export async function runCPatch(options = {}) {
       updateManualRules(build,design.prior,design.plan.manualTweaks);
       const inherited = page.c4?.deltaDigest ? { deltaDigest:page.c4.deltaDigest,
         deltaMaterialDigest:page.c4.deltaMaterialDigest ?? page.c4.materialDigest } : {};
-      const carried = inherited.deltaDigest ? { material:previousPatch.material,delta:previousPatch.delta } : {};
+      const carried = inherited.deltaDigest ? { material:previousPatch.material,delta:previousPatch.delta,obligationDelta:previousPatch.obligationDelta } : {};
       finishBuild(build,page,manifest,{ designDigest:designSha256, materialDigest:sha256Hex(design),
         ...inherited, affectedDomIds:[...new Set([...design.plan.manualTweaks.map((row) => row.target.domId),
           ...(carried.delta ? affectedDomIds(page,carried.delta,carried.material) : [])])].sort() },round);
@@ -229,7 +265,7 @@ export async function runCPatch(options = {}) {
       if (manual?.plan.decision?.choice === 'overwrite') updateManualRules(build,manual.prior,manual.plan.manualTweaks);
       finishBuild(build,page,manifest,{ materialDigest:sha256Hex(material), deltaDigest:delta.manifestSha256,
         affectedDomIds:affectedDomIds(page,delta.manifest,material) },round);
-      patchMeta = { material, delta:delta.manifest, affected:delta.manifest.whiteboxScope, replacements, manualTweaks:manual?.plan.manualTweaks ?? [] };
+      patchMeta = { material, delta:delta.manifest, ...(obligationDelta ? {obligationDelta} : {}), affected:delta.manifest.whiteboxScope, replacements, manualTweaks:manual?.plan.manualTweaks ?? [] };
       if (links) patchMeta.expansion = { path:'js/config.js', reason:'共用外链配置变更，所有屏和 TAB 状态复验' };
       if (fonts) patchMeta.expansion = { paths:['css/font/','css/styles.css'], reason:'共用字体变更，所有屏和 TAB 状态复验' };
       if (leaves?.some((row) => row.changedBox)) patchMeta.expansion = { paths:[...new Set(leaves.filter((row) => row.changedBox)

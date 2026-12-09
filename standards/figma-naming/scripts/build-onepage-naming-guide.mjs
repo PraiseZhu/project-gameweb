@@ -218,6 +218,7 @@ const paramGroups = [
         ['page-current', '当前页数字（拆层才用）', '仅当“当前页”和“总页数”做成两个样式不同的文字层时标在当前页 TEXT 上'],
         ['page-total', '总页数数字（拆层才用）', '拆成两层时标在总页数 TEXT 上；合在同一层用 pager 就不用写'],
       ]],
+      [['layer'], '@layer=top', '前景装饰', '让这一层压住本屏正文', '只接受 top，并且只能挂在可以标前景的对象上。它只抬高本屏里的这一层，不能挡住菜单和弹窗。', 'img/装饰@part=foreground@layer=top', '新增'],
       [['for'], '@for=<目标对象>', 'pager / ind / empty / tab 等', '指明“我归哪个轮播/列表管”', '仅嵌套在目标 switch/（或 list/）内部时可省略；作为同屏兄弟摆放须显式写 @for=switch/名称，跨屏写 sec/2::switch/名称。只定目标，不产生点击动作。', 'dyn/页码@part=pager@for=switch/奖励轮播', '新增'],
     ],
   },
@@ -267,8 +268,8 @@ const glossaryTokens = param => (allParamRows.find(([names]) => names.includes(p
 checkNames('@part 枚举对照', glossaryTokens('part'), PARTS);
 checkNames('@data 枚举对照', glossaryTokens('data').map(token => token.replace(/:$/, '')), DATA_KINDS);
 checkNames('参数', allParamRows.flatMap(([names]) => names), PARAM_NAMES);
-if (!source.includes(CONTRACT_VERSION) || PREFIX_NAMES.length !== 19 || PARAM_NAMES.length !== 17 || NEW_PARAMS.length !== 9
-    || allParamRows.length !== 16 || LEGACY_ONLY.join(',') !== 'mix' || !PREFIX_NAMES.includes('title') || PREFIX_NAMES.includes('mix')) {
+if (!source.includes(CONTRACT_VERSION) || PREFIX_NAMES.length !== 19 || PARAM_NAMES.length !== 18 || NEW_PARAMS.length !== 10
+    || allParamRows.length !== 17 || LEGACY_ONLY.join(',') !== 'mix' || !PREFIX_NAMES.includes('title') || PREFIX_NAMES.includes('mix')) {
   throw new Error('one-page 速查的版本、计数或新旧链边界已变化');
 }
 
@@ -300,7 +301,7 @@ const scenes = [
     notes: [
       'title/ 标在每屏主标题外层 Frame，内部文字保持普通 TEXT，不再另加标题前缀。',
       'bg/ 与 kv/ 整图导出不拆字，不能往里面挂 @field；img/ 里的可编辑文字独立保留。',
-      '@part=foreground 只记录前景身份，不改变 Figma 遮挡层级，也不会自动添加动画。',
+      '@part=foreground 记录前景身份。默认放在背景之上、正文之下；需要压住本屏正文时再写 @layer=top。不会自动添加动画，也不能挡住菜单和弹窗。',
     ],
     ref: '前缀总表 / §一、§三',
   },

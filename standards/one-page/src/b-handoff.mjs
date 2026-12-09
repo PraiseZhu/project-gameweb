@@ -1,3 +1,4 @@
+import { deriveObligations } from './obligations.mjs';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -12,7 +13,7 @@ import { buildStageRecord, checkEntry, loadCurrentA, verifyStageRecord } from '.
 import { indexVisualFingerprints } from './visual-fingerprint.mjs';
 import {
   HANDOFF_SCHEMA, HANDOFF_CAPABILITIES, HANDOFF_CONSUMER, PACK_FILES, STAGE_FILE,
-  assetPlan, blackboxGuide, byteDigest, checkHandoff, endFile, isDigest, stageInputs,
+  assetPlan, blackboxGuide, byteDigest, checkHandoff, endFile, isDigest, stageInputs, verifyB2UserConfirmations,
 } from './handoff-check.mjs';
 
 const json = (value) => Buffer.from(JSON.stringify(value, null, 2) + '\n');
@@ -188,7 +189,7 @@ function createContents({ scope, snapshot, artifacts, collected, upstream, fontB
   const samples = rebind(artifacts.sampleIndex, { contractDigest: dataContract.digest });
   const dataCheck = rebind(artifacts.dataCheck, { contractDigest: dataContract.digest, sampleDigest: samples.digest });
   const contents = {
-    config, pairing: collected.pairing, translations: { matched, pending, targetLanguages, selectedBatchIds, source: sheetSource },
+    config, obligations:deriveObligations({ inventories, scope, config, upstream }), pairing: collected.pairing, translations: { matched, pending, targetLanguages, selectedBatchIds, source: sheetSource },
     dataContract, assets: assetPlan(inventories), guide: blackboxGuide(scope.scopeVersion, ends), fonts,
     samples, dataCheck, sources: upstream, todos: artifacts.todos,
   };
@@ -214,6 +215,8 @@ export function runBHandoff({ runDir, b2Version, fontDiscovery, beforePublish } 
     failAt('B3', lock, !existsSync(lock), 'B3 正在运行或上次中断留锁，不覆盖；核对后再恢复');
     mkdirSync(lock);
     locked = true;
+    const confirmationGate = verifyB2UserConfirmations(run);
+    failAt('B2', confirmationGate.location ?? run, confirmationGate.ok, confirmationGate.message ?? 'B2 用户确认回执校验失败');
     const input = loadInputs(run, b2Version, fontDiscovery);
     const { files, manifest } = createContents(input);
     const rounds = readdirSync(run).map((path) => /^b3\.r([1-9]\d*)$/.exec(path)).filter(Boolean).map((match) => Number(match[1]));

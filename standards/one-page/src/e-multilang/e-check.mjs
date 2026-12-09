@@ -200,12 +200,40 @@ export async function measureLocale(browser, root, locale, meta, capture) {
           if (capture && index === 0 && width === viewports[end][0][0] && height === viewports[end][0][1]) {
             await capture({ end, width, height, state:id }, await page.screenshot({ timeout:5000 }));
           }
-          const tabs = await screen.locator('[data-tab-group]').evaluateAll((nodes) => nodes.filter((node) => !node.closest('[hidden],[inert]')).map((node) => node.id));
+          const tabs = await screen.locator('[data-tab-group]').evaluateAll((nodes) => {
+            const seen = new Set();
+            const list = [];
+            for (const node of nodes) {
+              if (node.closest('[hidden],[inert]')) continue;
+              const group = node.dataset.tabGroup || '';
+              const target = node.dataset.tabTarget || '';
+              const key = group && target ? group + '|' + target : node.id;
+              if (seen.has(key)) continue;
+              seen.add(key);
+              list.push({ id:node.id, group, target });
+            }
+            return list;
+          });
           for (const tab of tabs) {
-            const control = page.locator('#' + tab);
-            await control.click();
-            need(await control.getAttribute('aria-selected') === 'true', 'TAB 未进入：' + tab);
-            await checkState(id + ':' + tab);
+            const liveTabId = () => screen.locator('[data-tab-group]').evaluateAll((nodes, item) => {
+              const hit = nodes.find((node) => !node.closest('[hidden],[inert]') && (item.group && item.target
+                ? node.dataset.tabGroup === item.group && node.dataset.tabTarget === item.target
+                : node.id === item.id));
+              return hit?.id ?? null;
+            }, tab);
+            const activeId = await liveTabId();
+            need(activeId, 'TAB 不可见：' + tab.id);
+            await page.locator('#' + activeId).click();
+            const entered = await screen.evaluate((el, item) => {
+              const panel = item.target ? el.ownerDocument.getElementById(item.target) : null;
+              const panelOk = !item.target || Boolean(panel && !panel.closest('[hidden],[inert]') && panel.getClientRects().length);
+              const selected = [...el.querySelectorAll('[data-tab-group]')].some((node) => !node.closest('[hidden],[inert]')
+                && node.getAttribute('aria-selected') === 'true'
+                && (item.group && item.target ? node.dataset.tabGroup === item.group && node.dataset.tabTarget === item.target : node.id === item.id));
+              return panelOk && selected;
+            }, tab);
+            need(entered, 'TAB 未进入：' + tab.id);
+            await checkState(id + ':' + tab.id);
           }
         }
       } finally { await context.close(); }

@@ -1,77 +1,30 @@
+import { allNodesOf } from '../../../figma-naming/tool/src/inventory.mjs';
+import { viewportRail } from '../viewport-layout.mjs';
+import { indicatorSources } from './indicator-reference.mjs';
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { compareOnePage } from '../../../stop1-figma-pixel/tool/src/one-page-pixel.mjs';
-import { byteDigest, checkHandoff, PACK_FILES } from '../handoff-check.mjs';
+import { endFile, byteDigest, checkHandoff, PACK_FILES } from '../handoff-check.mjs';
 import { sha256Hex } from '../canonical.mjs';
 import { checkPage } from '../c-page-check.mjs';
 import { buildStageRecord } from '../stage-record.mjs';
 import { auditStatic, finding, usesData } from './static-audit.mjs';
-import { auditSource } from './source-audit.mjs';
-import { auditBrowser } from './browser-audit.mjs';
+import { auditObligations, auditSource, handoffObligations } from './source-audit.mjs';
+import { auditBrowser, planFullscreenDialogs } from './browser-audit.mjs';
 import { assertSeparated, CHECKS, inputBinding, readRegular, REPORT, SINGLE_PAGE, summarizeChecks } from './evidence.mjs';
 import { runRepairLoop } from './repair-loop.mjs';
 import { criticalModules, pixelScope, targetRegion } from './pixel-scope.mjs';
-import { hasPagingResult, pagingKey, requiredPaging } from './pagination-audit.mjs';
+import { hasPagingResult, pagingKey, requiredPaging, requiredTouchPaging } from './pagination-audit.mjs';
 import { approvedDesignRegions, verifyDesign } from '../c-patch-design.mjs';
 import { verifyLinkProof } from '../c-patch-links.mjs';
 import { verifyDeltaConflicts } from '../c-patch-conflict.mjs';
 import { verifyLeaves } from '../c-patch-leaves.mjs';
 import { verifyFontProof } from '../c-patch-fonts.mjs';
+import { assertNavigationRegions } from './navigation-reference.mjs';
+import { checkedReferences } from './references.mjs';
+import { verifyInstanceReferences } from '../c-references.mjs';
 
 const json = (value) => Buffer.from(JSON.stringify(value, null, 2) + '\n');
-
-function checkedReferences(path, digest, meta, pack, findings, tweaks) {
-  if (!path) {
-    for (const { screen, caseId } of pixelScope(meta)) findings.push(finding('D04', screen.domId + ':' + caseId, 'not_run', '缺同版必验视觉状态参考图'));
-    return [];
-  }
-  const directory = dirname(resolve(path));
-  assertSeparated(directory, pack);
-  const bytes = readRegular(directory, basename(path));
-  if (byteDigest(bytes) !== digest) throw new Error('参考索引必须匹配外传 SHA-256');
-  const index = JSON.parse(bytes);
-  if (index.schema !== 'onepage-pixel-reference/v1' || index.baseLanguage !== meta.baseLanguage || index.scopeVersion !== meta.scopeVersion
-    || index.b3Digest !== meta.b3.digest || (meta.c4?.deltaDigest && index.b4Digest !== meta.c4.deltaDigest)
-    || (meta.c4?.designDigest && index.c4DesignDigest !== meta.c4.designDigest)
-    || !Array.isArray(index.screens) || !index.screens.length) throw new Error('参考索引缺同语言、范围或来源版本绑定');
-  const required = pixelScope(meta);
-  const cases = [];
-  for (const item of index.screens) {
-    const state = item.state ?? null;
-    const entry = required.find(({ screen, tab }) => screen.end === item.end && screen.nodeId === item.nodeId
-      && (state ? state.kind === 'tab' && tab?.nodeId === state.tabId : !tab));
-    const { screen, tab: trigger, panel, caseId } = entry ?? {};
-    if (!screen || cases.some((row) => row.domId === screen.domId && row.caseId === caseId) || !/^[\w-]+$/.test(screen.domId)
-      || ![item.viewport?.width, item.viewport?.height].every((value) => Number.isSafeInteger(value) && value > 0)
-      || (meta.ends.length === 2 && (item.viewport.width >= 1025) !== (item.end === 'pc'))) throw new Error('参考屏重复、越出范围或缺外传视口');
-    const reference = readRegular(directory, item.path);
-    if (byteDigest(reference) !== item.sha256) throw new Error('参考图 SHA-256 不符');
-    const local = item.local ?? [];
-    const textMasks = item.textMasks ?? [];
-    const keyModules = criticalModules(meta, screen, entry);
-    if (!Array.isArray(local) || new Set(local.map((row) => row.domId)).size !== local.length
-      || local.some((row) => !Array.isArray(row.region) || !meta.nodes.some((node) => node.end === item.end && node.module === item.nodeId && node.domId === row.domId))) throw new Error('关键模块复比范围不匹配');
-    if (!Array.isArray(textMasks) || new Set(textMasks.map((row) => row.domId)).size !== textMasks.length) throw new Error('遮罩范围非法或重复');
-    for (const target of local) {
-      const node = meta.nodes.find((row) => row.domId === target.domId);
-      const { region, edges } = targetRegion(meta, screen, node, item.viewport);
-      if (JSON.stringify(target.region) !== JSON.stringify(region)) throw new Error('局部框须覆盖完整权威设计框：' + target.domId);
-      target.edges = edges;
-    }
-    const approved = approvedDesignRegions(tweaks, screen, caseId, item.viewport).map((approval) => {
-      const node = meta.nodes.find((row) => row.domId === approval.domId);
-      if (!local.some((target) => target.domId === approval.domId)) throw new Error('精确确认仍须提供完整局部几何锚点');
-      return { ...approval, edges:targetRegion(meta,screen,node,item.viewport).edges };
-    });
-    cases.push({ ...item, reference, domId: screen.domId, local, textMasks, caseId, approved,
-      selectedTabs: entry.selectedTabs, requiredLocal: keyModules.map((node) => node.domId),
-      activation: trigger ? { trigger: trigger.domId, panel: panel.domId } : null });
-  }
-  for (const { screen, caseId } of required) if (!cases.some((item) => item.domId === screen.domId && item.caseId === caseId)) {
-    findings.push(finding('D04', screen.domId + ':' + caseId, 'not_run', '缺同版必验视觉状态参考图'));
-  }
-  return cases;
-}
 
 async function auditRound(options, round) {
   const { pack, scopeVersion, expectVersion, out } = options;
@@ -89,9 +42,23 @@ async function auditRound(options, round) {
   const { results: findings, config, manifest } = auditStatic(pack, meta);
   const tweaks = meta.c4?.designDigest ? verifyDesign(meta, options.patchSource?.design) : [];
   let samples;
+  let obligationBytes;
+  let obligations;
+  let motionSkipped = [];
+  let fileVersion;
+  let referenceInventories;
+  let referenceContract = null;
+  let referenceHandoff;
   if (options.handoffPack) {
     const checked = checkHandoff({ pack: options.handoffPack, expectVersion: meta.b3.version, scopeVersion, consumerContract: options.consumerContract }, { includePayloads: true });
     if (checked.ok && checked.manifestSha256 === meta.b3.digest) {
+      verifyInstanceReferences(meta,checked);
+      referenceHandoff=checked;
+      fileVersion = checked.manifest.scope.fileVersion;
+      referenceInventories = Object.fromEntries(checked.ends.map(end => [end,JSON.parse(checked.payloads.get(endFile(end))).inventory]));
+      referenceContract = JSON.parse(checked.payloads.get(PACK_FILES.dataContract));
+      if (meta.obligations || checked.payloads.has(PACK_FILES.obligations)) obligationBytes = handoffObligations(checked);
+      motionSkipped = JSON.parse(checked.payloads.get(PACK_FILES.todos)).filter((row) => row.kind === 'motion-skipped');
       samples = JSON.parse(checked.payloads.get(PACK_FILES.samples)).samples;
       findings.push(finding('D02', 'handoff-binding', 'pass', { version: checked.version, digest: checked.manifestSha256 }));
       let revised = [];
@@ -121,23 +88,105 @@ async function auditRound(options, round) {
     } else findings.push(finding('D02', 'handoff', 'not_run', checked.message ?? 'B3 不属于这份 C2'));
   } else findings.push(finding('D02', 'handoff', 'not_run', '需要同版 B3 清单独立对账，不能仅凭 C2 追溯自证'));
   let references = [];
-  try { references = checkedReferences(options.references, options.referencesSha256, meta, pack, findings, tweaks); }
+  try { references = checkedReferences(options.references, options.referencesSha256, meta, pack, findings, tweaks, fileVersion, config, referenceInventories, JSON.parse(obligationBytes ?? 'null')); }
   catch (error) { findings.push(finding('D04', 'references', 'not_run', error.message)); }
+  let navigationSelection;
+  const navigationCases=references.filter(item=>item.navigationSelection);
+  const captureNavigation=new Map();
+  if (navigationCases.length) {
+    const manifest=readRegular(options.handoffPack,'manifest.json');
+    if (byteDigest(manifest)!==meta.b3.digest) throw new Error('检查期间 B3 导航来源发生改变');
+    navigationSelection={
+      indexSha256:options.referencesSha256,
+      manifest:write('navigation/b3-manifest.json',manifest),
+      inventories:Object.fromEntries([...new Set(navigationCases.map(item=>item.end))].map(end=>[end,
+        write('navigation/inventory-'+end+'.json',referenceHandoff.payloads.get(endFile(end)))])),
+      cases:navigationCases.map(item=>{
+        const copied=new Map(),res=dirname(resolve(options.references));
+        const save=row=>{
+          if (!copied.has(row.path)) {
+            const bytes=readRegular(res,row.path);
+            if (byteDigest(bytes)!==row.sha256) throw new Error('检查期间导航源图发生改变');
+            copied.set(row.path,write('navigation/'+item.domId+'/'+item.caseId+'/'+copied.size+'.png',bytes));
+          }
+          return {...row,path:copied.get(row.path)};
+        };
+        const original=item.navigationSelection;
+        const proof={...original,source:save(original.source),
+          plans:original.plans.map(({before,after,...plan})=>({...plan,before:before.map(save),after:after.map(save)}))};
+        captureNavigation.set(item,{digest:sha256Hex(proof),plans:proof.plans});
+        return {screenId:item.domId,caseId:item.caseId,viewport:item.viewport,proof};
+      }),
+    };
+  }
+  let indicatorEvidence;
+  const indicatorCases=references.filter(item=>item.indicatorEvidence);
+  const captureIndicators=new Map();
+  if (indicatorCases.length) {
+    const manifest=readRegular(options.handoffPack,'manifest.json');
+    if (byteDigest(manifest)!==meta.b3.digest) throw new Error('检查期间 B3 指示条来源发生改变');
+    indicatorEvidence={
+      indexSha256:options.referencesSha256,manifest:write('indicator/b3-manifest.json',manifest),
+      inventories:Object.fromEntries([...new Set(indicatorCases.map(item=>item.end))].map(end=>[end,
+        write('indicator/inventory-'+end+'.json',referenceHandoff.payloads.get(endFile(end)))])),
+      cases:indicatorCases.map(item=>{
+        const proof=structuredClone(item.indicatorEvidence);
+        const copied=new Map(), directory=dirname(resolve(options.references));
+        for (const row of indicatorSources(proof)) {
+          if (!copied.has(row.path)) {
+            const bytes=readRegular(directory,row.path);
+            if (byteDigest(bytes)!==row.sha256) throw new Error('检查期间指示条源图发生改变');
+            copied.set(row.path,write('indicator/'+item.domId+'/'+item.caseId+'/'+copied.size+'.png',bytes));
+          }
+          row.path=copied.get(row.path);
+        }
+        captureIndicators.set(item,{digest:sha256Hex(proof),plans:proof.plans});
+        return {screenId:item.domId,caseId:item.caseId,viewport:item.viewport,proof};
+      }),
+    };
+  }
+  const sourceRails=referenceInventories ? Object.entries(referenceInventories).flatMap(([end,inventory])=>{
+    const nodes=allNodesOf(inventory).filter(node=>node.designVisible!==false && node.visible!==false);
+    return nodes.flatMap(node=>{
+      const host=nodes.find(row=>node.scope===row.scope && node.parentId===row.id && row.role==='sec');
+      const edge=viewportRail(node,host);
+      if (!edge) return [];
+      const screen=meta.nodes.find(row=>row.end===end && row.nodeId===host.id && row.role==='sec');
+      const rail=meta.nodes.find(row=>row.end===end && row.nodeId===node.id && row.module===host.id);
+      if (!screen || !rail || rail.viewportRail!==edge) {
+        findings.push(finding('D07',end+':rail:'+node.id,'fail','同版通栏缺定位投影'));
+        return [];
+      }
+      return [{end,screen:screen.domId,domId:rail.domId,edge}];
+    });
+  }) : [];
   let browser = { results: [], screenshots: [], environment: null };
   try {
-    browser = await auditBrowser({ root: join(pack, 'page'), meta, config, manifest, samples, referenceCases: references,
-      capture: (item, screenshot, ready) => Promise.all([{ domId: item.domId, region: null }, ...item.local.filter((target) =>
-        !item.approved.some((approval) => approval.domId === target.domId))].map(async (target) => {
+    browser = await auditBrowser({ root: join(pack, 'page'), meta, config, manifest, samples, referenceCases: references, sourceRails, sourceInventories: referenceInventories, dataContract: referenceContract, obligations: obligationBytes ? JSON.parse(obligationBytes) : null,
+      designDialogs: planFullscreenDialogs(referenceInventories ?? {}),
+      capture: async (item, screenshot, readiness, diagnostics) => (await Promise.all([{ domId: item.panelDomId ?? item.domId, region: null }, ...item.local.filter((target) =>
+        item.panelSize || !item.approved.some((approval) => approval.domId === target.domId))].map(async (target) => {
+        try {
+        const nav=captureNavigation.get(item);
+        const indicator=captureIndicators.get(item);
+        const ready={...readiness,...(nav ? {navigationSelection:nav.digest} : {}),...(indicator ? {indicatorEvidence:indicator.digest} : {})};
+        if (indicator) assertNavigationRegions(indicator.plans,[...ready.liveText.map(row=>row.rect),...item.approved.map(row=>row.rect)]);
+        if (nav) assertNavigationRegions(nav.plans,[...ready.liveText.map(row=>row.rect),...item.approved.map(row=>row.rect)]);
         const binding = sha256Hex({ page: meta.version, index: options.referencesSha256, scopeVersion, screen: item.domId, state: item.caseId, target: target.domId, ready });
-        const textMasks = target.region ? [] : ready.liveText.map((proof) => ({ rect: proof.rect,
+        const textMasks = target.region || item.panelSize ? [] : ready.liveText.map((proof) => ({ rect: proof.rect,
           evidence: { binding, kind: 'live-text', result: 'pass', domId: proof.domId, digest: sha256Hex(proof) } }));
-        const designMasks = target.region ? [] : item.approved.map(({ domId, rect, digest }) => ({ rect,
+        const designMasks = target.region || item.panelSize ? [] : item.approved.map(({ domId, rect, digest }) => ({ rect,
           evidence:{ binding, kind:'designer-confirmed', domId, digest } }));
         return { ...await compareOnePage({ reference: item.reference, screenshot, region: target.region,
-          referenceSha256: item.sha256, viewport: item.viewport, textMasks, designMasks, binding,
+          referenceSha256: item.sha256, viewport: item.viewport, imageSize:item.panelSize, textMasks, designMasks, binding,
           write: (name, bytes) => write('pixels/' + item.domId + '/' + item.caseId + '/' + target.domId + '/' + name, bytes) }),
-        domId: target.domId, caseId: item.caseId, screenId: item.domId, viewport: item.viewport, region: target.region, ready };
-      })) });
+        domId: target.domId, caseId: item.caseId, screenId: item.domId, viewport: item.viewport, region: target.region, ready,
+          ...(item.evidenceType ? { evidenceType:item.evidenceType } : {}) };
+        } catch (error) {
+          diagnostics.push(finding('D04',item.domId + ':' + item.caseId + ':' + target.domId + ':compare','not_run',error.message));
+          return null;
+        }
+      }))).filter(Boolean) });
     findings.push(...browser.results, ...browser.screenshots.map((item) => finding('D04', item.screenId + ':' + item.caseId + ':' + item.domId, item.status, item.artifacts)));
   } catch (error) {
     findings.push(finding('D01', 'chromium', 'not_run', error.message));
@@ -164,11 +213,13 @@ async function auditRound(options, round) {
       findings.push(finding('D08', id + ':action', 'not_run', '未能进入并实测已声明动作：' + action.type));
     }
   }
-  for (const [id, binding] of Object.entries(config?.bindings ?? {})) {
-    if (binding.pagination && findings.some((row) => row.target.endsWith(':' + id + ':drag'))
-      && !findings.some((row) => row.check === 'D08' && row.target.startsWith(id + ':touch:'))) {
-      findings.push(finding('D08', id + ':continuous', 'not_run', '有适用翻页，但缺真实触摸连续轨道证据'));
+  for (const { owner,sampleId } of requiredTouchPaging(meta,config,samples)) {
+    const target=owner + ':touch:' + sampleId;
+    if (!findings.some((row) => row.check === 'D08' && row.target === target)) {
+      findings.push(finding('D08', target + ':continuous', 'not_run', '有适用翻页，但缺真实触摸连续轨道证据'));
     }
+  }
+  for (const [id, binding] of Object.entries(config?.bindings ?? {})) {
     if (['list','slots'].includes(binding.data?.kind) && !findings.some((row) => row.check === 'D09' && row.target.startsWith(id + ':presentation:'))) {
       findings.push(finding('D09', id + ':presentation', 'not_run', '缺可运行的同版数据样例或产品节点'));
     }
@@ -177,6 +228,18 @@ async function auditRound(options, round) {
     }
   }
   if (config?.components?.backgroundVideo?.src) findings.push(finding('D11', 'video', 'not_run', '尚缺已配置视频的异常和再入场场景'));
+  if (obligationBytes) {
+    try {
+      const proof = auditObligations(obligationBytes,meta,config,browser.results);
+      obligations = {source:write('obligations.json',obligationBytes),proof};
+      for (const entry of proof) {
+        findings.push(finding('D13','obligation:'+entry.id,entry.status,
+          entry.status === 'n_a' ? 'B3 确认不适用' : entry));
+      }
+    } catch (error) { findings.push(finding('D13','obligations','fail',error.message)); }
+  } else {
+    findings.push(finding('D13','obligations','not_run','缺已核验 B3 的独立义务清单'));
+  }
   for (const check of CHECKS.slice(0, -1)) if (!findings.some((row) => row.check === check)) findings.push(finding(check, 'coverage', 'not_run', '缺适用场景或实跑证据'));
   const problems = findings.filter((row) => !['pass', 'n_a'].includes(row.status));
   findings.push(finding('D13', 'coverage', problems.length ? 'fail' : 'pass', { unresolved: problems.map((row) => row.id) }));
@@ -185,7 +248,7 @@ async function auditRound(options, round) {
   const current = checkPage({ pack, scopeVersion, expectVersion });
   if (!current.ok) throw new Error('检查期间成品改变：' + current.reason);
   const body = { schema: 'onepage-c-single-page/v1', status: problems.length ? 'fail' : 'pass', round,
-    pageVersion: meta.version, scopeVersion, files: meta.files, findings, pagingSamples, coverage: summarizeChecks(findings), evidence: { ...evidence }, pixels: browser.screenshots };
+    pageVersion: meta.version, scopeVersion, files: meta.files, findings, ...(obligations ? {obligations} : {}), ...(navigationSelection ? {navigationSelection} : {}), ...(indicatorEvidence ? {indicatorEvidence} : {}), pagingSamples, motionSkipped, coverage: summarizeChecks(findings), evidence: { ...evidence }, pixels: browser.screenshots };
   const version = sha256Hex(body);
   write(REPORT, json({ ...body, version }));
   const stage = json(buildStageRecord({ stage: 'C', round: round + 1, inputs: inputBinding(meta),
