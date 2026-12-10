@@ -108,7 +108,7 @@ export function runCGenerate(options = {}) {
     scratch = undefined;
     return { ok: true, result: 'pass', pack, stagePath: join(pack, PAGE_STAGE), version, scopeVersion: b3.scopeVersion, metaSha256: byteDigest(metaBytes) };
   } catch (error) {
-    return { ok: false, result: 'stopped', message: error instanceof AssetError ? error.message : 'C2 生成失败，未发布页面包。' };
+    return { ok: false, result: 'stopped', message: error instanceof AssetError ? error.message : 'C2 生成失败：' + String(error?.message ?? error).slice(0, 200) };
   } finally {
     if (scratch) rmSync(scratch, { recursive: true, force: true });
     if (lock) rmdirSync(lock);
