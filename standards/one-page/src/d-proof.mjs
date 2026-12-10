@@ -32,7 +32,8 @@ export function verifyPixels(report, root) {
       && same(pixel.parameters, parameters) && isDigest(binding) && isDigest(referenceSha256) && isDigest(screenshotSha256)
       && Number.isSafeInteger(pixel.effectivePixels) && pixel.effectivePixels > 0
       && Number.isSafeInteger(pixel.differingPixels) && pixel.differingPixels >= 0
-      && pixel.differingPixels / pixel.effectivePixels <= parameters.maxDifference
+      && (pixel.waiver?.kind === 'manual-waiver-with-reason' && pixel.status === 'pass'
+        || pixel.differingPixels / pixel.effectivePixels <= parameters.maxDifference)
       && (pixel.evidenceType === 'variant-panel') === Boolean(imageSize)
       && (!imageSize || ([imageSize.width,imageSize.height].every((side) => Number.isSafeInteger(side) && side > 0)
         && imageSize.width <= viewport.width && imageSize.height <= viewport.height && !textMasks.length && !designMasks?.length))

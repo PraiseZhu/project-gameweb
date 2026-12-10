@@ -83,7 +83,7 @@ function vectorGradientId(node) {
 // Figma 渐变填充 → SVG 渐变定义。只支持线性（GRADIENT_LINEAR）与径向（GRADIENT_RADIAL）
 // 纯色 stops；角度/菱形渐变、图片填充、混合模式等返回 null，由调用方按「不可渲染填充」
 // 显式失败，不静默丢弃（issue #231 决办 A）。
-function vectorGradientDef(node, fill) {
+function vectorGradientDef(node, fill, transform = null) {
   const handles = fill.gradientHandlePositions ?? [];
   const stops = fill.gradientStops ?? [];
   if (!['GRADIENT_LINEAR', 'GRADIENT_RADIAL'].includes(fill.type) || handles.length < 2 || stops.length < 2) return null;
@@ -96,11 +96,49 @@ function vectorGradientDef(node, fill) {
   });
   if (stopMarkup.some((stop) => !stop)) return null;
   const [start, end] = handles;
-  const attrs = fill.type === 'GRADIENT_LINEAR'
-    ? attr('x1', start.x) + attr('y1', start.y) + attr('x2', end.x) + attr('y2', end.y)
-    : attr('cx', start.x) + attr('cy', start.y) + attr('r', Math.hypot(end.x - start.x, end.y - start.y));
+  let attrs;
+  if (transform) {
+    // 变换矢量：objectBoundingBox 以变换后包围盒为准会失真，改用 userSpaceOnUse
+    // （本地单位 = 归一化手柄 × 本地尺寸）并施加同一变换矩阵，使渐变随路径同步变换。
+    const { w: lw = 1, h: lh = 1 } = node.localSize ?? {};
+    attrs = ' gradientUnits="userSpaceOnUse"' + attr('gradientTransform', transform)
+      + (fill.type === 'GRADIENT_LINEAR'
+        ? attr('x1', start.x * lw) + attr('y1', start.y * lh) + attr('x2', end.x * lw) + attr('y2', end.y * lh)
+        : attr('cx', start.x * lw) + attr('cy', start.y * lh) + attr('r', Math.hypot(end.x - start.x, end.y - start.y) * Math.max(lw, lh)));
+  } else {
+    attrs = fill.type === 'GRADIENT_LINEAR'
+      ? attr('x1', start.x) + attr('y1', start.y) + attr('x2', end.x) + attr('y2', end.y)
+      : attr('cx', start.x) + attr('cy', start.y) + attr('r', Math.hypot(end.x - start.x, end.y - start.y));
+  }
   return '<defs><' + (fill.type === 'GRADIENT_LINEAR' ? 'linearGradient' : 'radialGradient')
     + ' id="' + vectorGradientId(node) + '"' + attrs + '>' + stopMarkup.join('') + '</' + (fill.type === 'GRADIENT_LINEAR' ? 'linearGradient' : 'radialGradient') + '></defs>';
+}
+
+function vectorTransform(node) {
+  // Figma relativeTransform [[a,c,e],[b,d,f]]（父坐标系）→ SVG matrix(a,b,c,d,e,f)，
+  // 平移量减去 parentBox 原点，使路径落在以 parentBox 为原点的视口坐标里。
+  // 恒等变换返回 null；非有限数值返回 undefined（显式不可渲染）。
+  const rt = node.relativeTransform;
+  if (!Array.isArray(rt) || rt.length < 2) return null;
+  const box = node.parentBox;
+  const [r0, r1] = rt;
+  const a = r0?.[0], b = r1?.[0], c = r0?.[1], d = r1?.[1];
+  const e = (r0?.[2] ?? 0) - (box?.x ?? 0), f = (r1?.[2] ?? 0) - (box?.y ?? 0);
+  if (![a, b, c, d, e, f].every(Number.isFinite)) return undefined;
+  if (a === 1 && b === 0 && c === 0 && d === 1) return null;
+  return 'matrix(' + a + ' ' + b + ' ' + c + ' ' + d + ' ' + e + ' ' + f + ')';
+}
+
+function vectorShadow(effect) {
+  if (!effect || effect.type !== 'DROP_SHADOW') return null;
+  if (effect.blendMode && effect.blendMode !== 'NORMAL') return null;
+  const color = rgb(effect.color);
+  const dx = effect.offset?.x ?? 0;
+  const dy = effect.offset?.y ?? 0;
+  const radius = effect.radius ?? 0;
+  if (!color || ![dx, dy, radius].every(Number.isFinite)) return null;
+  // Figma 模糊半径对齐 SVG 高斯 stdDeviation 的常用折半。
+  return { dx, dy, std: radius / 2, color, opacity: paintAlpha(effect.color) };
 }
 
 function vectorArt(node) {
@@ -109,28 +147,42 @@ function vectorArt(node) {
   const style = node.style ?? {};
   const fills = (style.fills ?? []).filter((fill) => fill.visible !== false);
   const paths = node.fillGeometry ?? [];
-  const supportedFill = fills.length === 1 && (fills[0].type === 'SOLID' || vectorGradientDef(node, fills[0]));
-  if (node.type !== 'VECTOR' || !box || !(w > 0 && h > 0) || Math.abs(w - box.w) > 0.01 || Math.abs(h - box.h) > 0.01
-    || !(node.relativeTransform?.[0]?.[0] === 1 && node.relativeTransform[0][1] === 0
-      && node.relativeTransform[1]?.[0] === 0 && node.relativeTransform[1][1] === 1)
+  const transform = vectorTransform(node);
+  const effects = (style.effects ?? []).filter((effect) => effect.visible !== false);
+  const shadow = effects.length === 1 ? vectorShadow(effects[0]) : null;
+  const supportedFill = fills.length === 1 && (!fills[0].blendMode || fills[0].blendMode === 'NORMAL')
+    && (fills[0].type === 'SOLID' || vectorGradientDef(node, fills[0], transform));
+  // 变换存在时路径经 relativeTransform 落到父框坐标，视口按 parentBox 建立；
+  // 恒等变换仍要求 localSize 与框铺满一致。只支持单一 NORMAL 投影。
+  if (node.type !== 'VECTOR' || !box || !(w > 0 && h > 0) || transform === undefined
+    || (!transform && (Math.abs(w - box.w) > 0.01 || Math.abs(h - box.h) > 0.01))
     || !supportedFill || !paths.length
     || !paths.every(({ path, windingRule }) => typeof path === 'string' && /^[Mm][MmZzLlHhVvCcSsQqTtAaEe0-9.,+\-\s]*$/.test(path)
       && ['NONZERO','EVENODD'].includes(windingRule))
-    || style.effects?.some((effect) => effect.visible !== false)
-    || (style.strokeWeight > 0 && style.strokeAlign !== 'CENTER')) return '';
+    || (effects.length && !shadow)) return '';
   let defs = '';
   let fill;
   if (fills[0].type === 'SOLID') {
     fill = rgb(fills[0].color, fills[0].opacity);
   } else {
-    defs = vectorGradientDef(node, fills[0]);
+    defs = vectorGradientDef(node, fills[0], transform);
     fill = 'url(#' + vectorGradientId(node) + ')';
   }
   if (!fill) return '';
   const stroke = style.strokeWeight > 0 && rgb(style.strokeColor);
-  return '<svg class="art vector-art" aria-hidden="true" viewBox="0 0 ' + w + ' ' + h + '">' + defs + paths.map(({ path, windingRule }) =>
+  const vbW = transform ? box.w : w;
+  const vbH = transform ? box.h : h;
+  const shadowId = 'vs-' + vectorGradientId(node);
+  if (shadow) {
+    defs += '<defs><filter id="' + shadowId + '" x="-50%" y="-50%" width="200%" height="200%">'
+      + '<feDropShadow' + attr('dx', shadow.dx) + attr('dy', shadow.dy) + attr('stdDeviation', shadow.std)
+      + attr('flood-color', shadow.color) + attr('flood-opacity', shadow.opacity) + '/></filter></defs>';
+  }
+  return '<svg class="art vector-art" aria-hidden="true" viewBox="0 0 ' + vbW + ' ' + vbH + '">' + defs + paths.map(({ path, windingRule }) =>
     '<path' + attr('d', path) + attr('fill', fill) + attr('fill-rule', windingRule === 'EVENODD' ? 'evenodd' : 'nonzero')
-    + (stroke ? attr('stroke', stroke) + attr('stroke-width', style.strokeWeight) : '') + '></path>').join('') + '</svg>';
+    + (stroke ? attr('stroke', stroke) + attr('stroke-width', style.strokeWeight) : '')
+    + (transform ? attr('transform', transform) : '')
+    + (shadow ? ' filter="url(#' + shadowId + ')"' : '') + '></path>').join('') + '</svg>';
 }
 
 // 未命名矢量是否可以安全跳过：只有它根本没有可见填充内容时才允许（透明占位路径之类）。
@@ -140,13 +192,16 @@ export function vectorUnrenderable(node) {
   const style = node.style ?? {};
   const fills = (style.fills ?? []).filter((fill) => fill.visible !== false);
   if (!fills.length) return false; // 无可见填充内容，跳过不构成丢内容
+  const badFill = fills.find((fill) => !['SOLID', 'GRADIENT_LINEAR', 'GRADIENT_RADIAL'].includes(fill.type)
+    || (fill.blendMode && fill.blendMode !== 'NORMAL'));
+  // 填充类型本身不支持（图片/角度渐变/混合模式等）无论几何数据是否齐备都必须显式失败。
+  if (badFill) return badFill.blendMode && badFill.blendMode !== 'NORMAL' ? badFill.type + '/' + badFill.blendMode : badFill.type;
   if (vectorArt(node)) return false;
-  // 填充类型本身不支持（图片/角度渐变/混合模式等）无论几何数据是否齐备都必须显式失败；
-  // 几何数据缺失（fillGeometry 未抽取）是另一类问题，交给清点/资产核验，不在渲染层炸。
-  const type = fills[0]?.type ?? 'unknown';
-  if (!['SOLID', 'GRADIENT_LINEAR', 'GRADIENT_RADIAL'].includes(type)) return type;
+  // 几何数据缺失（fillGeometry 未抽取）交给清点/资产核验，不在渲染层炸。
   if (!(node.fillGeometry ?? []).length) return false;
-  return type;
+  const effects = (style.effects ?? []).filter((effect) => effect.visible !== false);
+  if (effects.length) return effects.map((effect) => effect.type).join('+');
+  return fills[0]?.type ?? 'unknown';
 }
 
 function linearGradient(paint, box) {
@@ -319,7 +374,7 @@ const common = [
     + 'button[data-authored-disabled]:disabled>.disabled-arrow-art{visibility:visible;inset:0;width:100%;height:100%}',
   '/* Skeleton */',
   '[data-text-slot][data-bound-text]{box-sizing:border-box;width:var(--width);max-width:100%;min-width:0;min-height:0;max-height:var(--height);overflow:hidden;text-overflow:ellipsis;overflow-wrap:anywhere;display:block;align-content:var(--text-slot-align,normal);white-space:nowrap}[data-text-slot="multi"][data-bound-text]{display:-webkit-box;white-space:pre-wrap;-webkit-box-orient:vertical;-webkit-line-clamp:var(--text-slot-lines)}',
-  '.stage{position:relative;min-height:100vh;min-height:100dvh}.screen{position:relative;display:grid;place-items:center;isolation:isolate;min-height:100dvh}.screen-content{position:relative;display:grid;width:var(--stage-width);height:var(--stage-height)}.module{position:relative;min-width:0}.art{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}.cover{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:-1}.copy{margin:0;white-space:pre-wrap;overflow-wrap:break-word}input.module[data-input-kind]{display:block;width:100%;height:100%;margin:0;padding:0;border:0;outline:none;background:transparent;font:inherit;color:inherit;caret-color:currentColor;user-select:text}input.module[data-input-kind]::placeholder{color:inherit;opacity:.55}input.module[data-input-kind].input-invalid{outline:.02rem solid #e5484d;outline-offset:.02rem}.is-enhanced img:not([src]){visibility:hidden}',
+  '.stage{position:relative;min-height:100vh;min-height:100dvh}.screen{position:relative;display:grid;place-items:center;isolation:isolate;min-height:100dvh}.screen-content{position:relative;display:grid;width:var(--stage-width);height:var(--stage-height)}.module{position:relative;min-width:0}.art{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}.cover{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:-1}.copy{margin:0;white-space:pre-wrap;overflow-wrap:break-word}input.module.copy[data-input-kind]{display:block;box-sizing:border-box;width:var(--width);min-width:0;max-width:var(--width);height:var(--height);margin:0;padding:0;border:0;outline:none;background:transparent;font:inherit;color:inherit;caret-color:currentColor;user-select:text;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}input.module.copy[data-input-kind]::placeholder{color:inherit;opacity:.55}input.module.copy[data-input-kind].input-invalid{outline:.02rem solid #e5484d;outline-offset:.02rem}.is-enhanced img:not([src]){visibility:hidden}',
   '/* Screens */',
   '.is-enhanced{overflow:hidden}.is-enhanced .screen{position:absolute;inset:0;opacity:0;transition:opacity var(--screen-duration) ease;pointer-events:none}.is-enhanced .screen.is-current{opacity:1;pointer-events:auto}.is-aligning .screen{transition:none}.is-locked{overflow:hidden}.hero-video{position:absolute;inset:0;z-index:-1}.hero-video video{width:100%;height:100%;object-fit:cover}',
   '/* Modules */',
@@ -336,7 +391,7 @@ const common = [
   '[data-single-indicator][data-ind-single]{display:grid;place-items:center}[data-ind-active]{position:relative;width:var(--indicator-width);height:var(--indicator-height);pointer-events:none;display:block}',
   ':root{--track-duration:420ms}.carousel-viewport{position:relative;overflow:clip;min-width:0;width:100%;grid-area:1/1}.carousel-track{display:flex;width:100%}.carousel-page{flex:0 0 100%;min-width:0;justify-content:center;box-sizing:border-box}',
   '.menu-panel,.overlay-content,.page-footer-mount{scrollbar-width:none;overflow-x:hidden}.menu-panel::-webkit-scrollbar,.overlay-content::-webkit-scrollbar,.page-footer-mount::-webkit-scrollbar{display:none;width:0;height:0}',
-  '.menu-toggle,.variant-face,.menu-panel{display:grid;position:relative;width:100%}.variant-face,.menu-panel{min-height:inherit}.menu-toggle{padding:0;border:0;background:none}.menu-panel{position:absolute;inset:var(--menu-offset,0px) auto auto 0;z-index:40;width:var(--menu-width,100%);height:var(--menu-height,auto);max-height:var(--menu-space,var(--viewport-height,100dvh));min-height:0;padding-block-end:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain}.menu-panel[inert]{pointer-events:none}:is([data-viewport-rail],[data-viewport-side],[data-fixed],.module):is(:has(.menu-panel:not([hidden])),:has([data-menu]:not([hidden])),.has-open-menu){z-index:45}[data-selected-art]{opacity:0}[aria-selected=true] [data-selected-art]{opacity:1}.tab-indicator{position:absolute;inset:auto 0 0;border-block-end:.03rem solid currentColor;pointer-events:none}',
+  '.menu-toggle,.variant-face,.menu-panel{display:grid;position:relative;width:100%}.variant-face,.menu-panel{min-height:inherit}.module:has(>.menu-toggle){pointer-events:none}.menu-toggle,.menu-panel{pointer-events:auto}.menu-toggle{align-self:start;height:auto;padding:0;border:0;background:none}.menu-panel{position:absolute;inset:var(--menu-offset,0px) auto auto 0;z-index:40;width:var(--menu-width,100%);height:var(--menu-height,auto);max-height:var(--menu-space,var(--viewport-height,100dvh));min-height:0;padding-block-end:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain}.menu-panel[inert]{pointer-events:none}:is([data-viewport-rail],[data-viewport-side],[data-fixed],.module):is(:has(.menu-panel:not([hidden])),:has([data-menu]:not([hidden])),.has-open-menu){z-index:45}[data-selected-art]{opacity:0}[aria-selected=true] [data-selected-art]{opacity:1}.tab-indicator{position:absolute;inset:auto 0 0;border-block-end:.03rem solid currentColor;pointer-events:none}',
   '[data-carousel]{touch-action:pan-y}.overlay{position:fixed;inset:0;margin:0;width:auto;min-height:0;display:grid;place-items:center;z-index:50;animation:overlay-in var(--panel-duration) ease}.overlay-content{position:relative;display:grid;max-height:var(--viewport-height,100dvh);overflow:auto}.status{pointer-events:none}.status:empty{display:none}.status:not(:empty){position:fixed;left:50%;transform:translateX(-50%);bottom:max(28px,calc(env(safe-area-inset-bottom,0px) + 20px));z-index:var(--status-layer);box-sizing:border-box;width:max-content;max-width:min(90vw,420px);padding:8px 18px;border-radius:999px;background:rgba(18,20,32,.92);color:var(--status-color);border:1px solid rgba(255,255,255,.24);box-shadow:0 6px 20px rgba(0,0,0,.45);font-size:clamp(14px,.16rem,20px);line-height:1.4;text-align:center;white-space:normal;overflow-wrap:anywhere}.page-footer-mount{max-height:var(--viewport-height,100dvh);overflow:auto;position:absolute;inset:auto 0 0;z-index:2}.is-footer-open [data-fixed],.is-footer-open [data-foreground]{visibility:hidden}@keyframes overlay-in{from{opacity:0}}',
   '@media (prefers-reduced-motion:reduce){:root{--screen-duration:0ms;--panel-duration:0ms;--hover-duration:0ms}}',
   ':root{--intro-nav-delay:320ms;--intro-crystal-delay:440ms;--intro-social-delay:480ms;--intro-slogan-delay:600ms;--intro-flash-delay:700ms;--return-slogan-delay:80ms;--return-flash-delay:180ms;--intro-chrome-duration:500ms;--intro-slogan-duration:650ms;--intro-flash-duration:200ms;--intro-crystal-duration:600ms;--intro-shift:.18rem;--intro-flash-floor:.5}',
@@ -589,7 +644,9 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     const isVariantPanel = (target) => Boolean(target && String(target.scope || '').startsWith('component-set:'));
     const visualOnly = (item, owner, pool) => {
       if (item.role || assets.has(owner.id) || !vectorArt(item)) return false;
-      if (owner.role === 'ind' || (owner.role === 'btn' && owner.type === 'INSTANCE' && owner.action?.type === 'open-link')) return true;
+      // 未命名矢量跟着所在按钮走（不限实例、不限 open-link）。渐变矢量即使宿主是
+      // 被跳过的菜单，也必须内联，不能整段丢掉（issue #231 决办 A）。
+      if (owner.role === 'ind' || owner.role === 'btn') return true;
       const box = item.parentBox;
       return pool.some((copy) => copy.parentId === owner.id && copy.scope === owner.scope && available(copy)
         && /^\d[\d,.]*$/.test(copy.text?.characters ?? '') && copy.parentBox
@@ -973,6 +1030,9 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           const langMap = {};
           for (const [lang, target] of Object.entries(action.langTargets)) langMap[lang] = targeted(target);
           config.actions[id].langTargets = langMap;
+        }
+        if (action.validateInputs || (type === 'open-modal' && /预约确认|預約確認/.test(String(actionNode.name || actionNode.label || node.name || '')))) {
+          config.actions[id].validateInputs = true;
         }
         if (type === 'open-link') {
           if (url != null) {
@@ -1554,7 +1614,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       // 输入模拟（issue #231 决办 B）：答卡绑定 input 的 copy 节点整节点渲染为 <input> 控件，
       // 稿上原文作 placeholder，节点排版样式（字体/字号/颜色/位置）沿容器类选择器不变。
       if (node.input?.kind && tag === 'p') {
-        return '<input' + attrs + ' class="sim-input ' + id + '" data-input-kind="' + escape(node.input.kind) + '" type="text"'
+        return '<input' + attrs + attr('data-input-kind', node.input.kind) + ' type="text"'
           + attr('inputmode', node.input.kind === 'phone' ? 'tel' : 'email') + attr('placeholder', node.text?.characters ?? '')
           + attr('aria-label', node.text?.characters ?? '') + ' autocomplete="off" spellcheck="false">';
       }

@@ -809,7 +809,7 @@ export function runtime() {
         // 输入模拟提交门控（issue #231 决办 B）：从含模拟输入的弹层里点 open-modal
         // 视为提交动作，先校验该弹层内全部模拟输入（phone 为 5-15 位数字，
         // email 含 @ 与域内点），校验失败标红并阻止提交；输入过程自动清除标红。
-        if (destination && overlay) {
+        if (destination && overlay && action.validateInputs) {
           const inputs = [...overlay.querySelectorAll('input[data-input-kind]')];
           if (inputs.length) {
             let valid = true;

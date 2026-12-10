@@ -177,7 +177,8 @@ async function liveTextProof(page, context, screen, meta) {
           const [min, max = min] = face.weight.split(' ').map(Number);
           return face.family === copy && face.status === 'loaded' && Number(style.fontWeight) >= min && Number(style.fontWeight) <= max;
         });
-        return { text: node.textContent.trim(), visible: node.checkVisibility(), overflow: node.scrollWidth > node.clientWidth + 1,
+        const shown = node.matches?.('input,textarea') ? (node.getAttribute('placeholder') ?? '') : node.textContent;
+        return { text: shown.trim(), visible: node.checkVisibility(), overflow: node.scrollWidth > node.clientWidth + 1,
           font: copy, weight: style.fontWeight, loaded,
           ink: [ink.x, ink.y, ink.right, ink.bottom], box: [box.x, box.y, box.right, box.bottom] };
       });
@@ -289,7 +290,8 @@ export async function contentChecks(page, meta, end, bindings = {}) {
     const normNl = (value) => String(value ?? '').replace(/\r\n/g, '\n');
     const copies = (row, node) => {
       const leaf = node?.querySelector('.copy-text,[data-slogan-ink]') ?? node;
-      return row.text == null || normNl(leaf?.textContent).trim() === normNl(row.text).trim()
+      const shown = leaf?.matches?.('input,textarea') ? (leaf.getAttribute('placeholder') ?? '') : leaf?.textContent;
+      return row.text == null || normNl(shown).trim() === normNl(row.text).trim()
         || [...(leaf?.childNodes ?? [])].some((child) => child.nodeType === Node.TEXT_NODE && normNl(child.textContent).trim() === normNl(row.text).trim());
     };
     const art = (row, node) => {
@@ -723,6 +725,16 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
               if (!nestedId) continue;
               const nested = page.locator(idSelector(nestedId));
               const clickableNested = await active(child);
+              // 预约确认带输入门控：实测嵌套「预约完成」前先填入合法值，
+              // 空值拦截由 input-simulation 单独覆盖（issue #231 决办 B）。
+              if (internal.validateInputs) {
+                await scopedTarget.locator('input[data-input-kind]').evaluateAll((nodes) => {
+                  for (const input of nodes) {
+                    input.value = input.dataset.inputKind === 'email' ? 'qa@example.com' : '912345678';
+                    input.dispatchEvent(new Event('input', { bubbles: true }));
+                  }
+                });
+              }
               const activated = clickableNested && await click(child);
               const hostClosed = activated && !await active(targetDomId);
               const nestedOpened = activated && await active(nestedId);
@@ -2732,14 +2744,11 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         const facts = { kind: plan.kind, placeholder: plan.placeholder };
         facts.placeholderRendered = (await input.count()) === 1 && (await input.getAttribute('placeholder')) === plan.placeholder;
         // 弹层内 open-modal 触发器（提交键）
-        const submitId = await modal.evaluate((host) => {
-          const btn = host.querySelector('[data-action]');
-          return btn?.id ?? null;
-        });
-        // 提交键必须是 open-modal 动作（门控挂钩在 open-modal 上）；
-        // 直接读审计上下文里的 config，不在页内二次解析脚本。
-        facts.submitFound = Boolean(submitId) && config?.actions?.[submitId]?.type === 'open-modal';
-        if (!facts.submitFound && submitId) facts.submitActionType = config?.actions?.[submitId]?.type ?? null;
+        const actionIds = await modal.evaluate((host) => [...host.querySelectorAll('[data-action]')].map((btn) => btn.id));
+        // 只认带 validateInputs 的预约确认键，不把同层勾选/详细规则的 open-link 当成提交。
+        const submitId = actionIds.find((id) => config?.actions?.[id]?.validateInputs) ?? null;
+        facts.submitFound = Boolean(submitId);
+        if (!facts.submitFound) facts.actionIds = actionIds.slice(0, 8);
         if (facts.submitFound) {
           // 空值提交：必须被阻止（宿主仍在），输入标红
           await input.fill('');
@@ -2765,7 +2774,7 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         results.push(finding('D08', plan.inputId + ':input-simulation', 'not_run', error.message));
       } finally { await context.close(); }
     }
-    for (const [width, height] of [[1920, 1080], [2560, 720]]) {
+    for (const [width, height] of [[1920, 1080], [2560, 720], [390, 844]]) {
       const { page, context } = await setup({ width, height });
       try {
         const plan = menuPlan(meta, width >= 1024 ? 'pc' : 'mobile', config?.actions);

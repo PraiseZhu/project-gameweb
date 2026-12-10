@@ -534,6 +534,8 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
           || Object.keys(a.langTargets).some((lang) => !LANG_CODE_SET.has(lang)))) fail('ACTION_LANG_TARGETS',n,'langTargets 必须是非空语言映射且语言码合法');
       for (const k of Object.keys(a)) if (!allowed.includes(k)) fail('ACTION_PARAMETER',n,`动作不支持参数 ${k}`);
       const out = { ...a, source: p.link ? 'figma:name:@link' : p.action ? `config.actions:${p.action}` : p.go ? 'figma:name:@go' : c.action ? 'config.bindings:action' : 'figma:name' };
+      // 预约确认才门控模拟输入。同层「详细规则」也是 open-modal，不能被空输入拦住（issue #231 决办 B）。
+      if (a.type === 'open-modal' && /预约确认|預約確認/.test(String(n.name || n.label || ''))) out.validateInputs = true;
       if (a.type === 'go-section') {
         const targets = sectionNodes.filter(x => sectionNumber(x) === a.section);
         if (targets.length !== 1) fail('SECTION_TARGET',n,'分屏目标不存在/不唯一');
