@@ -42,7 +42,10 @@ function variantPlan(inventory, node, property, wanted, end) {
   const mapped = new Map();
   const rawOf = (value) => axisDefinition.variantOptions?.includes(value) ? value
     : axisDefinition.variantOptions?.find((option) => normalizeVariantName(option) === value);
-  const pairs = [...wanted.map((value) => [value, rawOf(value)]), [values.get(propertyName), values.get(propertyName)]];
+  // issue #236 决办：set-state 是来回切换，同一轴上的所有状态都要画出来才能循环。
+  // 不能只画初始态与点亮态——勾选框点回 normal 需要那一面也存在。
+  const faceValues = [...new Set([...wanted, values.get(propertyName), ...(axisDefinition.variantOptions ?? [])])];
+  const pairs = faceValues.map((value) => [value, rawOf(value)]);
   const seen = new Set();
   for (const [face, value] of pairs) {
     if (seen.has(face)) continue;
@@ -76,14 +79,14 @@ export function fontWeightDescriptor(weight, axis) {
     && weight >= axis.min && weight <= axis.max ? axis.min + ' ' + axis.max : String(weight);
 }
 
-function vectorGradientId(node) {
-  return 'vg-' + String(node.id).replace(/[^A-Za-z0-9_-]/g, '_');
+function vectorGradientId(node, suffix = '') {
+  return 'vg-' + String(node.id).replace(/[^A-Za-z0-9_-]/g, '_') + (suffix ? '-' + suffix : '');
 }
 
 // Figma 渐变填充 → SVG 渐变定义。只支持线性（GRADIENT_LINEAR）与径向（GRADIENT_RADIAL）
 // 纯色 stops；角度/菱形渐变、图片填充、混合模式等返回 null，由调用方按「不可渲染填充」
 // 显式失败，不静默丢弃（issue #231 决办 A）。
-function vectorGradientDef(node, fill, transform = null) {
+function vectorGradientDef(node, fill, transform = null, suffix = '') {
   const handles = fill.gradientHandlePositions ?? [];
   const stops = fill.gradientStops ?? [];
   if (!['GRADIENT_LINEAR', 'GRADIENT_RADIAL'].includes(fill.type) || handles.length < 2 || stops.length < 2) return null;
@@ -111,7 +114,7 @@ function vectorGradientDef(node, fill, transform = null) {
       : attr('cx', start.x) + attr('cy', start.y) + attr('r', Math.hypot(end.x - start.x, end.y - start.y));
   }
   return '<defs><' + (fill.type === 'GRADIENT_LINEAR' ? 'linearGradient' : 'radialGradient')
-    + ' id="' + vectorGradientId(node) + '"' + attrs + '>' + stopMarkup.join('') + '</' + (fill.type === 'GRADIENT_LINEAR' ? 'linearGradient' : 'radialGradient') + '></defs>';
+    + ' id="' + vectorGradientId(node, suffix) + '"' + attrs + '>' + stopMarkup.join('') + '</' + (fill.type === 'GRADIENT_LINEAR' ? 'linearGradient' : 'radialGradient') + '></defs>';
 }
 
 function vectorTransform(node) {
@@ -141,7 +144,7 @@ function vectorShadow(effect) {
   return { dx, dy, std: radius / 2, color, opacity: paintAlpha(effect.color) };
 }
 
-function vectorArt(node) {
+function vectorArt(node, suffix = '') {
   const { w, h } = node.localSize ?? {};
   const box = node.parentBox;
   const style = node.style ?? {};
@@ -154,7 +157,7 @@ function vectorArt(node) {
     && (fills[0].type === 'SOLID' || vectorGradientDef(node, fills[0], transform));
   // 变换存在时路径经 relativeTransform 落到父框坐标，视口按 parentBox 建立；
   // 恒等变换仍要求 localSize 与框铺满一致。只支持单一 NORMAL 投影。
-  if (node.type !== 'VECTOR' || !box || !(w > 0 && h > 0) || transform === undefined
+  if (!['VECTOR','BOOLEAN_OPERATION'].includes(node.type) || !box || !(w > 0 && h > 0) || transform === undefined
     || (!transform && (Math.abs(w - box.w) > 0.01 || Math.abs(h - box.h) > 0.01))
     || !supportedFill || !paths.length
     || !paths.every(({ path, windingRule }) => typeof path === 'string' && /^[Mm][MmZzLlHhVvCcSsQqTtAaEe0-9.,+\-\s]*$/.test(path)
@@ -165,14 +168,14 @@ function vectorArt(node) {
   if (fills[0].type === 'SOLID') {
     fill = rgb(fills[0].color, fills[0].opacity);
   } else {
-    defs = vectorGradientDef(node, fills[0], transform);
-    fill = 'url(#' + vectorGradientId(node) + ')';
+    defs = vectorGradientDef(node, fills[0], transform, suffix);
+    fill = 'url(#' + vectorGradientId(node, suffix) + ')';
   }
   if (!fill) return '';
   const stroke = style.strokeWeight > 0 && rgb(style.strokeColor);
   const vbW = transform ? box.w : w;
   const vbH = transform ? box.h : h;
-  const shadowId = 'vs-' + vectorGradientId(node);
+  const shadowId = 'vs-' + vectorGradientId(node, suffix);
   if (shadow) {
     defs += '<defs><filter id="' + shadowId + '" x="-50%" y="-50%" width="200%" height="200%">'
       + '<feDropShadow' + attr('dx', shadow.dx) + attr('dy', shadow.dy) + attr('stdDeviation', shadow.std)
@@ -185,23 +188,78 @@ function vectorArt(node) {
     + (shadow ? ' filter="url(#' + shadowId + ')"' : '') + '></path>').join('') + '</svg>';
 }
 
-// 未命名矢量是否可以安全跳过：只有它根本没有可见填充内容时才允许（透明占位路径之类）。
-// 有内容却渲不出来（不支持的填充类型/变换/效果）必须显式失败，不静默丢弃（issue #231 决办 A）。
-export function vectorUnrenderable(node) {
-  if (node?.type !== 'VECTOR') return false;
+// 矩形原语的内联画法：无需几何数据，实心填充 + 内描边 + 圆角用 CSS 盒子表达。
+// 只支持单一 SOLID 填充（含透明填充，例如勾选框的白描边矩形）、无渐变叠加、
+// 无多填充、无效果；不满足的交 shapeUnrenderable 显式失败，不静默丢。
+function rectArt(node, suffix = '') {
+  if (node?.type !== 'RECTANGLE') return '';
+  const box = node.parentBox;
   const style = node.style ?? {};
   const fills = (style.fills ?? []).filter((fill) => fill.visible !== false);
-  if (!fills.length) return false; // 无可见填充内容，跳过不构成丢内容
+  const effects = (style.effects ?? []).filter((effect) => effect.visible !== false);
+  if (!box || !(box.w > 0 && box.h > 0)) return '';
+  if (fills.length > 1 || effects.length) return '';
+  const fill = fills[0];
+  if (fill && !['SOLID','GRADIENT_LINEAR','GRADIENT_RADIAL'].includes(fill.type)) return '';
+  if (fill?.blendMode && fill.blendMode !== 'NORMAL') return '';
+  // 用 SVG <rect> 表达（不用 inline style——D03 禁止逐节点静态样式）：实心/渐变填充、
+  // 圆角、INSIDE 描边用 stroke + 裁切到自身体内（INSIDE 对齐即不越出边界）。
+  let defs = '';
+  let paint = null;
+  if (fill?.type === 'SOLID') paint = rgb(fill.color, fill.opacity);
+  else if (fill) {
+    defs = vectorGradientDef(node, fill, null, suffix) ?? '';
+    if (!defs) return '';
+    paint = 'url(#' + vectorGradientId(node, suffix) + ')';
+  }
+  if (fill && !paint) return '';
+  const rx = Number.isFinite(style.radius) && style.radius > 0 ? style.radius : null;
+  if (Array.isArray(style.rectangleCornerRadii) && style.rectangleCornerRadii.some((value) => value > 0)) return ''; // 异圆角 SVG rect 表达不了，交显式失败
+  const strokeW = style.strokeWeight > 0 && rgb(style.strokeColor) ? style.strokeWeight : 0;
+  if (style.strokeWeight > 0 && !strokeW) return '';
+  if (strokeW && style.strokeAlign && style.strokeAlign !== 'INSIDE') return '';
+  // 内描边：描边向内收缩一半宽度，clipPath 裁掉外半，效果等同 INSIDE 对齐
+  const inset = strokeW / 2;
+  const w = box.w, h = box.h;
+  let clip = '';
+  let clipAttr = '';
+  if (strokeW) {
+    const clipId = 'rc-' + vectorGradientId(node, suffix);
+    clip = '<clipPath id="' + clipId + '"><rect width="' + w + '" height="' + h + '"' + (rx ? ' rx="' + rx + '"' : '') + '/></clipPath>';
+    clipAttr = ' clip-path="url(#' + clipId + ')"';
+  }
+  return '<svg class="art rect-art" aria-hidden="true" viewBox="0 0 ' + w + ' ' + h + '">' + defs + clip
+    + '<rect width="' + w + '" height="' + h + '"' + (rx ? attr('rx', rx) : '')
+    + (paint ? attr('fill', paint) : ' fill="none"')
+    + (strokeW ? attr('stroke', rgb(style.strokeColor)) + attr('stroke-width', strokeW * 2) + clipAttr : '')
+    + '/></svg>';
+}
+
+// 未命名形状原语的内联画法：矢量/布尔运算走 SVG 路径，矩形走 CSS 盒子。
+// rectArt 依赖 linearGradient，但它在下方定义——函数声明提升，运行时可用。
+function shapeArt(node, suffix = '') {
+  return vectorArt(node, suffix) || rectArt(node, suffix);
+}
+
+// 未命名矢量是否可以安全跳过：只有它根本没有可见填充内容时才允许（透明占位路径之类）。
+// 有内容却渲不出来（不支持的填充类型/变换/效果）必须显式失败，不静默丢弃（issue #231 决办 A）。
+// issue #236 决办沿用同一口径到 btn/ 变体里的矩形与布尔运算（勾选按钮两态）。
+export function vectorUnrenderable(node) {
+  if (!['VECTOR','BOOLEAN_OPERATION','RECTANGLE'].includes(node?.type)) return false;
+  const style = node.style ?? {};
+  const fills = (style.fills ?? []).filter((fill) => fill.visible !== false);
+  const hasVisibleStroke = node.type === 'RECTANGLE' && style.strokeWeight > 0 && rgb(style.strokeColor);
+  if (!fills.length && !hasVisibleStroke) return false; // 无可见填充/描边内容，跳过不构成丢内容
   const badFill = fills.find((fill) => !['SOLID', 'GRADIENT_LINEAR', 'GRADIENT_RADIAL'].includes(fill.type)
     || (fill.blendMode && fill.blendMode !== 'NORMAL'));
   // 填充类型本身不支持（图片/角度渐变/混合模式等）无论几何数据是否齐备都必须显式失败。
   if (badFill) return badFill.blendMode && badFill.blendMode !== 'NORMAL' ? badFill.type + '/' + badFill.blendMode : badFill.type;
-  if (vectorArt(node)) return false;
-  // 几何数据缺失（fillGeometry 未抽取）交给清点/资产核验，不在渲染层炸。
-  if (!(node.fillGeometry ?? []).length) return false;
+  if (shapeArt(node)) return false;
+  // 几何数据缺失（fillGeometry 未抽取）交给清点/资产核验，不在渲染层炸。矩形不需要几何数据。
+  if (node.type !== 'RECTANGLE' && !(node.fillGeometry ?? []).length) return false;
   const effects = (style.effects ?? []).filter((effect) => effect.visible !== false);
   if (effects.length) return effects.map((effect) => effect.type).join('+');
-  return fills[0]?.type ?? 'unknown';
+  return fills[0]?.type ?? (hasVisibleStroke ? 'stroke' : 'unknown');
 }
 
 function linearGradient(paint, box) {
@@ -643,10 +701,17 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     const originOf = (node) => byRef.get(ref({ id: node.parentId, scope: node.scope }));
     const isVariantPanel = (target) => Boolean(target && String(target.scope || '').startsWith('component-set:'));
     const visualOnly = (item, owner, pool) => {
-      if (item.role || assets.has(owner.id) || !vectorArt(item)) return false;
-      // 未命名矢量跟着所在按钮走（不限实例、不限 open-link）。渐变矢量即使宿主是
+      // 宿主按钮本身已被 button-artwork 整颗栅格化导出（社媒按钮、年龄按钮这类位图
+      // 内容按钮）时，外观已由那颗 PNG 承载，内部原语不内联也不算丢内容（issue #240）。
+      if (item.role || assets.has(owner.id)) return false;
+      if (!shapeArt(item)) return false;
+      // 未命名形状原语跟着所在按钮走（不限实例、不限 open-link）。渐变矢量即使宿主是
       // 被跳过的菜单，也必须内联，不能整段丢掉（issue #231 决办 A）。
+      // issue #236 决办沿用：btn/ 组件集的变体内部（勾选按钮两态），owner 是变体根
+      // （COMPONENT、无 role），但祖先链上的组件集是 btn/，同样按所在按钮走。
       if (owner.role === 'ind' || owner.role === 'btn') return true;
+      if ((item.ancestorIds ?? []).some((aid) => nodes.find((entry) => entry.id === aid && entry.scope === item.scope)?.role === 'btn'
+        || /^btn\//.test(item.ancestorNames?.[item.ancestorIds?.indexOf(aid)] ?? ''))) return true;
       const box = item.parentBox;
       return pool.some((copy) => copy.parentId === owner.id && copy.scope === owner.scope && available(copy)
         && /^\d[\d,.]*$/.test(copy.text?.characters ?? '') && copy.parentBox
@@ -659,8 +724,19 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         if (item.parentId !== owner.id || item.scope !== owner.scope) continue;
         if (available(item)) out.push(item);
         else if ((item.status === 'skipped' || item.status === 'unknown') && item.visible !== false && (!item.langs?.length || item.langs.includes(baseLanguage))) {
-          if (visualOnly(item, owner, pool)) out.push(item);
-          else {
+          // 宿主按钮/容器整颗栅格化（button-artwork 已在素材包里），内部原语不再内联
+          if (item.role || assets.has(owner.id)) { /* 外观由宿主 PNG 承载 */ }
+          // 切图零件（fixed-asset-child / slice-child 等已决意随父图栅格化的子层）不参与
+          // 原语渲染也不走失败判定——它们随父节点整框切图，不是丢内容（issue #240 边界）。
+          else if (visualOnly(item, owner, pool)) {
+            out.push(item);
+            // visualOnly 节点自身画出来了，但它的子层（例如布尔运算里的描边矩形）
+            // 仍是独立原语，继续递归收录（issue #236：勾选框白描边在 Union 内部）。
+            out.push(...collectChildren(item, pool));
+          }
+          else if (item.why === 'fixed-asset-child' || item.why === 'slice-child' || item.why === 'ref' || item.why === 'invisible') {
+            // 跳过即可，不递归内联（它们的可见内容已由父切图承载）
+          } else {
             // 有可见填充的未命名矢量若渲染不出来（不支持的填充/变换/效果），
             // 显式失败不静默丢弃（issue #231 决办 A 附则）。
             const unrenderable = vectorUnrenderable(item);
@@ -851,12 +927,18 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const emptyParent = { ...variantRoot, layout: node.layout, dataBinding: node.dataBinding };
       return render(root, emptyParent, 0, section, '-empty', null, null, null, fixUnit, chain);
     }
+    const artUseCount = new Map();
+    const artIndex = (node) => {
+      const count = artUseCount.get(node.id) ?? 0;
+      artUseCount.set(node.id, count + 1);
+      return count ? 'x' + count : '';
+    };
     function render(node, parent, index, section, projection = '', tabCtx = null, placement = null, drawnVariant = null, inheritedFix = false, chain = new Set()) {
       let traceHero = null;
       let traceBottom = false;
       if (skipClose.has(node.id)) return '';
       if (!available(node)) {
-        const painting = vectorArt(node);
+        const painting = shapeArt(node, end + artIndex(node));
         if (!painting) return '';
         const visualId = slug(end, node) + projection + '-art';
         layouts[end].push(rule(node, parent, visualId, index, null, null));

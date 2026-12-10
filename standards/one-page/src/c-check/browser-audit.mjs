@@ -302,7 +302,14 @@ export async function contentChecks(page, meta, end, bindings = {}) {
       if (!row.asset) return true;
       const owns = (child) => child.matches?.('img') && (child.getAttribute('data-src') === row.asset || child.getAttribute('src') === row.asset);
       if ([...(node?.children ?? [])].some(owns)) return true;
-      return Boolean(node?.hasAttribute('data-foreground-group') && [...node.querySelectorAll('[data-foreground] > img')].some(owns));
+      if (node?.hasAttribute('data-foreground-group') && [...node.querySelectorAll('[data-foreground] > img')].some(owns)) return true;
+      // issue #240：btn/ 组件集变体宿主不柛格化底图，外观由变体面 SVG 原语画出。
+      // 宿主有 data-state 且至少一个可见变体面含 SVG 画出内容，即视为「有图」。
+      if (node?.hasAttribute?.('data-state')) {
+        const faces = [...node.querySelectorAll('[data-variant-value]')];
+        if (faces.some((face) => face.querySelector('svg.vector-art,svg.rect-art'))) return true;
+      }
+      return false;
     };
     return nodes.filter((row) => row.end === end).map((row) => {
       const found = index.get(row.domId) ?? [];
@@ -706,6 +713,11 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
         if (directOpened) {
           const modalChildren = Object.entries(config.actions).filter(([child]) =>
             child !== id && !child.includes('-toggle') && !child.startsWith('dropmenu-'));
+          // close-modal 会把宿主关掉，必须先测其他子动作、最后才测关闭按钮，
+          // 否则排在 close 后面的按钮永远在 inert 弹窗里（同语言分流各弹窗的
+          // close 按钮插队会让嵌套提交按钮全部误报不可点）。
+          modalChildren.sort((a, b) =>
+            (a[1].type === 'close-modal' ? 1 : 0) - (b[1].type === 'close-modal' ? 1 : 0));
           for (const [child, internal] of modalChildren) {
             if (await scopedTarget.locator(idSelector(child)).count() !== 1) continue;
             if (internal.type === 'open-link') {

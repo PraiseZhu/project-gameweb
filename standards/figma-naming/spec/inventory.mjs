@@ -109,7 +109,13 @@ export function sliceExportPaintBox(node) {
   return page ? { ...page } : null;
 }
 
-/** BOOLEAN btn/ 与 ind/ 变体根也要带切图，但不改 click / indicator 行为。 */
+/** BOOLEAN btn/ 与 ind/ 变体根也要带切图，但不改 click / indicator 行为。
+ * 注意边界：btn/ 组件集变体内部的无名可画形状原语（矢量/布尔运算/矩形）不走切图——
+ * 它们的填充与几何可由流程内联产出变体面（SVG 路径 / CSS 盒子），零件保持
+ * skipped/art-fragment 且不需要 sliceExport，设计不要求补 img/ 命名或导出切片（#240）。
+ * 不可渲染内容（图片填充、角度渐变、混合模式、多填充、不支持的效果）仍显式失败，
+ * 不静默丢。本条只管「btn/ 组件集变体内部」；整框 img/bg/kv、BOOLEAN btn/ 节点本体、
+ * ind/ 变体根的切图规则不变。 */
 export function needsSliceExport(node) {
   if (isWholeFrameSliceNode(node)) return true;
   if (node?.role === "btn" && node.type === "BOOLEAN_OPERATION") return true;

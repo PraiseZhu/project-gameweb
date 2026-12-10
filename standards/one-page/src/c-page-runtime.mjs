@@ -859,7 +859,15 @@ export function runtime() {
         break;
       }
       case 'show-target': case 'hide-target': targets.forEach((target) => hide(target, action.type === 'hide-target')); images(device); break;
-      case 'set-state': targets.forEach((target) => setVariant(target, action.value)); break;
+      case 'set-state': targets.forEach((target) => {
+        // issue #236 决办：勾选框上的 set-state 是来回切换——点一次进下一态，再点回上一态，
+        // 不是只能点亮一次。循环顺序取宿主上画出的变体面顺序（design 变体轴的声明顺序经
+        // variantPlan 映射，同一轴上的两态/多态都按此循环）。
+        const faces = [...target.children].filter((child) => child.hasAttribute('data-variant-value'));
+        if (!faces.length) return;
+        const index = faces.findIndex((child) => child.dataset.variantValue === target.dataset.state);
+        setVariant(target, faces[(index + 1) % faces.length].dataset.variantValue);
+      }); break;
     }
   }, true);
   document.addEventListener('input', (event) => {
