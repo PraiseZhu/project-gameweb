@@ -3,6 +3,7 @@ import { buildInventory, allNodesOf, rebuildInventoryIndexes } from '../inventor
 import { parseOnePageName } from './names.mjs';
 import { parseDataPath, joinDataPath, valuesAtPath } from './paths.mjs';
 import { localeOfSelfName } from './language-selfnames.mjs';
+import { nameListHit, CLOSE_TERMS, SOCIAL_TERMS } from './name-list.mjs';
 import { CONTRACT_VERSION, INVENTORY_SCHEMA, CAPABILITIES, ACTION_TYPES, ROLE_BEHAVIOR, diagnostic, nodeSectionNumber, CONFIG_KEYS, FONT_RESOURCE_REQUIRED, LANG_CODES, PAGINATION_ENDS } from '../../../spec/onepage.mjs';
 import { foregroundWarnings } from '../foreground-diagnostic.mjs';
 import { variantPropertyPairs, variantPropertyRaw } from '../lang-axis.mjs';
@@ -618,8 +619,11 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
   // 已标行不再需要 ACTION_MISSING：语义已由标记或动作表达，双重计数没意义。
   // 下游 B2 按钮卡与统计都只读这个标记，不得在别处重复发明判定规则。
   // 必须在主循环之后跑：tab/ → switch/ 的关系在各节点迭代的动作判定之后才闭合。
+  const openedModal = (modal) => nodes.some((opener) => runtimeProduct(opener) && ['btn', 'hot'].includes(opener.role)
+    && opener.action?.type === 'open-modal' && (opener.action.targets || []).some((target) => target.id === modal.id));
   for (const n of implicitClickCandidates) {
     const chain = [...ancestors(n)].reverse(); // 由近到远
+    if (chain.some((item) => product(item) && ['btn', 'hot'].includes(item.role))) continue;
     // Figma 上的显式动作（@link / @go / @action 名字标记）是设计师已经给出的答案，
     // 不需要隐式推断，不再打标——否则打标投影会生成 url:null 的语言合同把显式地址盖掉。
     // Figma 上的显式动作是设计师已经给出的答案，不需要隐式推断，不再打标——否则打标投影
@@ -634,15 +638,33 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
     if (tabLink && !hasFigmaExplicitAction) n.implicitClick = { kind: 'tab-item', tab: refOf(tabAncestor), switch: tabLink.to };
     else if (!hasFigmaExplicitAction) {
       const dropmenuAncestor = chain.find((a) => a?.role === 'dropmenu' && product(a));
-      if (dropmenuAncestor) {
+      const modalAncestor = chain.find((a) => a?.role === 'modal' && product(a) && openedModal(a));
+      const host = dropmenuAncestor || modalAncestor;
+      if (host) {
         const candidates = [n.label];
         if (n.text?.characters) candidates.push(n.text.characters);
         for (const child of descendants(n)) if (child.type === 'TEXT' && child.text?.characters) candidates.push(child.text.characters);
         const locales = [...new Set(candidates.map((text) => localeOfSelfName(text)).filter(Boolean))];
-        if (locales.length === 1) n.implicitClick = { kind: 'lang-option', dropmenu: refOf(dropmenuAncestor), locale: locales[0] };
+        if (locales.length === 1) n.implicitClick = dropmenuAncestor
+          ? { kind: 'lang-option', dropmenu: refOf(dropmenuAncestor), locale: locales[0] }
+          : { kind: 'lang-option', modal: refOf(modalAncestor), locale: locales[0] };
       }
     }
-    if (!n.implicitClick && !n.action) fail('ACTION_MISSING',n,'点击入口缺明确动作');
+    if (!n.implicitClick && !n.action) {
+      const modalAncestor = chain.find((a) => a?.role === 'modal' && product(a));
+      const ownName = `${n.name ?? ''} ${n.label ?? ''}`;
+      if (modalAncestor && nameListHit(ownName, CLOSE_TERMS)) {
+        n.action = { type: 'close-modal', targets: [refOf(modalAncestor)], source: 'inferred:name-list' };
+        add(n, modalAncestor, 'action-target', n.action.source);
+      } else {
+        const blob = [ownName, ...chain.filter((item) => ['list', 'grp'].includes(item.role)).map((item) => `${item.name ?? ''} ${item.label ?? ''}`)].join('\n');
+        if (nameListHit(blob, SOCIAL_TERMS)) {
+          const key = 's' + String(n.componentId || n.id).replace(/[^a-zA-Z0-9]+/g, '');
+          n.action = { type: 'open-link', key, url: null, source: 'inferred:name-list' };
+          devTodo.push({ kind: 'link-url-pending', node: refOf(n), key, section: null, source: 'inferred:name-list' });
+        } else fail('ACTION_MISSING', n, '点击入口缺明确动作');
+      }
+    }
   }
   // switch 状态变体里画的空态：组件集内含 @part=empty 的变体就是空态变体，
   // 与画在列表旁同等，关联到使用该组件集的页面 switch 实例（变体名不作认定依据）。

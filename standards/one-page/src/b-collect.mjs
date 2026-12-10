@@ -35,6 +35,7 @@ import {
 } from './translations.mjs';
 import {
   productNodes,
+  clickNodes,
   nodeById,
   sectionNumberOf,
   insideRole,
@@ -599,7 +600,7 @@ export function collectB2({
   }
   const pageClickIds = new Set();
   for (const end of ['pc', 'mobile']) {
-    for (const node of productNodes(compiled.inventories[end])) {
+    for (const node of clickNodes(compiled.inventories[end])) {
       const scope = node.scope || 'page';
       if (scope === 'page' || String(scope).startsWith('modal')) pageClickIds.add(node.id);
     }
@@ -659,9 +660,10 @@ export function collectB2({
     const isManual = row.kind === 'variant-action' && row.status === 'determined'
       && row.contract?.action?.type === 'open-link' && row.contract.action.language;
     const isLifted = row.kind === 'language-action' && row.status === 'determined' && row.evidence?.manualLocale;
+    for (const extra of row.evidence?.extraNodes || []) manualLocaleNodeIds.add(extra.id);
     if (isManual || isLifted) {
       for (const inv of Object.values(compiled.inventories)) {
-        for (const node of productNodes(inv)) {
+        for (const node of clickNodes(inv)) {
           if (flattenedRef(row.evidence?.owner?.id ?? '', row.subject?.id ?? '').id === node.id) manualLocaleNodeIds.add(node.id);
           if (row.subject?.id === node.id) manualLocaleNodeIds.add(node.id);
         }

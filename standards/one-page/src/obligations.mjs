@@ -94,6 +94,15 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
   const obligations = [];
   // 跨端共享：目的地事实快照（见 link 处理处注释）。
   const destinationFacts = new Map();
+  const localeKey = new Map();
+  for (const inventory of Object.values(inventories || {})) {
+    for (const node of allNodesOf(inventory)) {
+      const click = node.implicitClick;
+      if (click?.kind === 'lang-option' && click.dropmenu && click.locale && !localeKey.has(click.locale)) {
+        localeKey.set(click.locale, languageLinkKey(node));
+      }
+    }
+  }
   for (const [end, inventory] of Object.entries(inventories).sort(([a],[b]) => a.localeCompare(b))) {
     const nodes = allNodesOf(inventory);
     const byId = new Map(nodes.map((node) => [node.id,node]));
@@ -177,7 +186,7 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
     const hasFigmaExplicitAction = (node) => typeof node.action?.source === 'string'
       && (node.action.source.startsWith('figma:') || node.action.source.startsWith('config.actions:'));
     const isLanguageRow = (node) => (node.implicitClick?.kind === 'lang-option'
-      || (node.componentId && langOptionComponentIds.has(node.componentId) && ancestorsOf(node,byId).some((parent) => parent.role === 'dropmenu')))
+      || (node.componentId && langOptionComponentIds.has(node.componentId) && ancestorsOf(node,byId).some((parent) => parent.role === 'dropmenu' || parent.role === 'modal')))
       // Figma 上的显式动作（@link/@action 等命名来源）是设计师给定的答案：
       // 行走通用外链投影，不进 implicitClick/manual-locale 的语言义务通道。
       && !hasFigmaExplicitAction(node);
@@ -185,7 +194,8 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
     const classify = (node) => {
       const parents = ancestorsOf(node,byId);
       const language = parents.some((parent) => parent.role === 'dropmenu') || /语言|language|locale/i.test(node.label ?? node.name ?? '');
-      const social = /社媒|社交|social/i.test([node,...parents.slice(0,2)].map((item) => item.label ?? item.name).join(' '));
+      const social = node.action?.source === 'inferred:name-list'
+        || /社媒|社交|social/i.test([node,...parents.slice(0,2)].map((item) => item.label ?? item.name).join(' '));
       return { language, social };
     };
     // 分组键 [end, key, source 变体, langs] 只决定两件事：同一组件多实例归并成一条义务行、
@@ -266,18 +276,21 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
     // implicitClick lang-option 标记的展平页实例行，语言义务直接 determined，不再逐条确认。
     // url 为 null：正式地址开发上线前在集中配置填写；该行随后经 aggregateLinkTodos 进
     // link-url-pending 待办，B3/H 链路可见。key 与 renderer 同口径（languageLinkKey）。
-    for (const node of nodes.filter((item) => visible(item) && item.scope === 'page'
-      && item.implicitClick?.kind === 'lang-option')) {
+    for (const node of nodes.filter((item) => visible(item) && item.implicitClick?.kind === 'lang-option'
+      && (item.scope === 'page' || String(item.scope || '').startsWith('modal:')))) {
       const language = langCodeOf(node.implicitClick.locale);
-      // 打标的 dropmenu 宿主必须是页实例：组件集定义内部的展平副本（宿主是变体）
-      // 不是页面语言入口，不产生义务——这是 compile 打标口径的投影，不是第二套判定。
-      const ownerRef = node.implicitClick.dropmenu;
-      if (!language || ownerRef?.scope !== 'page' || !byId.get(ownerRef?.id)) continue;
-      const key = languageLinkKey({ id: node.id, scope: node.scope });
+      // 打标宿主必须在本清单里：dropmenu 是页实例；按钮打开的弹窗是 modal 作用域。
+      // 组件集定义内部的展平副本（宿主是变体）不是页面语言入口。
+      const ownerRef = node.implicitClick.dropmenu || node.implicitClick.modal;
+      const hostScope = ownerRef?.scope || '';
+      if (!language || !ownerRef?.id || !byId.get(ownerRef.id)) continue;
+      if (hostScope !== 'page' && !hostScope.startsWith('modal:')) continue;
+      const key = localeKey.get(node.implicitClick.locale) || languageLinkKey({ id: node.id, scope: node.scope });
       add('language-action', node, 'determined',
         { key, source: ref(node), identity: language, social: false, ambiguous: false, testUrl: false,
           urlDigest: sha256Hex(null), validLanguages: LANG_CODES,
-          via: 'self-name', locale: node.implicitClick.locale, dropmenu: node.implicitClick.dropmenu },
+          via: 'self-name', locale: node.implicitClick.locale, dropmenu: node.implicitClick.dropmenu,
+          ...(node.implicitClick.modal ? { modal: node.implicitClick.modal } : {}) },
         { key, url: null, language });
     }
 
@@ -573,6 +586,49 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
       }
     }
   }
+  const buttonText = (node, nodes) => {
+    const parts = [];
+    if (node.text?.characters) parts.push(node.text.characters);
+    for (const child of nodes) if (child.ancestorIds?.includes(node.id) && child.text?.characters) parts.push(child.text.characters);
+    return parts.join('').replace(/\s+/g, '');
+  };
+  const openedModals = new Set();
+  for (const inventory of Object.values(inventories || {})) {
+    for (const node of allNodesOf(inventory)) {
+      if (!['btn', 'hot'].includes(node.role) || node.action?.type !== 'open-modal') continue;
+      for (const target of node.action.targets || []) if (target?.id) openedModals.add(target.id);
+    }
+  }
+  const manualRows = [];
+  for (const row of obligations) {
+    if (row.kind !== 'variant-action' || row.evidence?.activator?.kind !== 'toggle' || row.evidence?.logicalKey !== 'on') continue;
+    let text = '';
+    for (const inventory of Object.values(inventories || {})) {
+      const nodes = allNodesOf(inventory);
+      for (const node of nodes) {
+        if (node.id !== row.subject?.id && !String(node.id).endsWith(';' + row.subject?.id)) continue;
+        text = buttonText(node, nodes) || text;
+      }
+    }
+    if (text && !localeOfSelfName(text)) manualRows.push({ row, text });
+  }
+  for (const [end, inventory] of Object.entries(inventories || {})) {
+    const nodes = allNodesOf(inventory);
+    const byId = new Map(nodes.map((node) => [node.id, node]));
+    for (const node of nodes) {
+      if (!['btn', 'hot'].includes(node.role) || node.action || node.implicitClick) continue;
+      if (!String(node.scope || '').startsWith('modal:')) continue;
+      const modal = ancestorsOf(node, byId).find((parent) => parent.role === 'modal');
+      if (!modal || !openedModals.has(modal.id)) continue;
+      const text = buttonText(node, nodes);
+      const hit = manualRows.find((item) => item.text === text);
+      if (!hit) continue;
+      hit.row.evidence.extraNodes ??= [];
+      if (!hit.row.evidence.extraNodes.some((item) => item.id === node.id)) {
+        hit.row.evidence.extraNodes.push({ id: node.id, scope: node.scope ?? 'page', end });
+      }
+    }
+  }
   obligations.sort((a,b) => a.id.localeCompare(b.id));
   if (new Set(obligations.map(({id}) => id)).size !== obligations.length) throw new Error('义务身份重复');
   const body = { schema:OBLIGATIONS_SCHEMA, ruleVersion:OBLIGATIONS_RULE, source:{
@@ -768,7 +824,8 @@ export function obligationCards({ obligations }) {
     return {
     id:item.id, type:'obligation', componentKey:'obligation:' + item.id, object:item.kind, obligationId:item.id, options, suggested:null,
     prompt:prompts[item.kind], evidence:item.evidence, basis:item.basis,
-    locations:[{end:item.end,nodeId:item.subject?.id ?? null,scope:item.subject?.scope ?? null,screen:item.screen}],
+    locations:[{end:item.end,nodeId:item.subject?.id ?? null,scope:item.subject?.scope ?? null,screen:item.screen},
+      ...(item.evidence?.extraNodes || []).map((node) => ({ end:node.end, nodeId:node.id, scope:node.scope, screen:item.screen }))],
     fingerprint:sha256Hex(item),
   };
   });

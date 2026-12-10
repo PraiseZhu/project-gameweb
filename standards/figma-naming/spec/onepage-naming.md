@@ -1,6 +1,6 @@
 # one-page 命名与绑定规范
 
-契约：`onepage-naming/v1.2`；日期：2026-12-09。用户已确认完整方案 ee6d5d260f3b；v1.1 增补 tab/switch 变体对应规则（tab/ 行），v1.2 增补空态变体规则（@part=empty 与 EMPTY_VARIANT_* 报错）。
+契约：`onepage-naming/v1.3`；日期：2026-12-10。用户已确认完整方案 ee6d5d260f3b；v1.1 增补 tab/switch 变体对应规则（tab/ 行），v1.2 增补空态变体规则（@part=empty 与 EMPTY_VARIANT_* 报错），v1.3 增补弹窗内关闭、语言行与社媒名单。
 
 本规范用于显式新 one-page 入口；旧 naming-spec.md / spec.mjs、旧游戏入口及 mix 保持兼容。确认稿保留原字节作授权凭据，不作为现役说明。
 
@@ -154,7 +154,7 @@ grp/没有奖励@part=empty@for=switch/奖励轮播
 
 | 字段 | 内容与责任 |
 |---|---|
-| schema / contract | 清单 inventory/onepage-v1；包 handoff/onepage-v1；契约 onepage-naming/v1.2 |
+| schema / contract | 清单 inventory/onepage-v1；包 handoff/onepage-v1；契约 onepage-naming/v1.3 |
 | declaration | 原始名称、解析参数及 figma:name 来源；自然 TEXT 名等于 characters 时一律按正文保留 |
 | dataBinding / bindings | 数据类型、原声明、解析 token 路径、模板/槽位引用、字段去向和状态映射 |
 | relations / action | 节点 ID、scope、明确目标、动作及名称/结构/配置来源；一对多显式列出 |
@@ -195,7 +195,7 @@ grp/没有奖励@part=empty@for=switch/奖励轮播
       }
     }
 
-外链入口只有两种：图层 `@link=键` 且 `links` 项自有 `url` 属性（`null` 或合法 http(s)），或 `bindings` 给该按钮写 `open-link` 动作。`links` 项缺 `url` 只报错，不建动作、不进待办。经 `@action` / `@go` 引用 `config.actions` 产生 `open-link` 报 ACTION_LINK_SOURCE。已声明且 url 为 null 不阻断编译，写入 `devTodo`（来源 `figma:name:@link` 或 `config.bindings:action`）供 H 汇总；不按「社媒/官网/下载」等名字猜测入口。@go=modal/名称 直接指现有弹窗，其它非外链 `@go` / `@action` 值为 actions 配置键。@for 只给目标，不代替动作。
+外链入口只有两种：图层 `@link=键` 且 `links` 项自有 `url` 属性（`null` 或合法 http(s)），或 `bindings` 给该按钮写 `open-link` 动作。`links` 项缺 `url` 只报错，不建动作、不进待办。经 `@action` / `@go` 引用 `config.actions` 产生 `open-link` 报 ACTION_LINK_SOURCE。已声明且 url 为 null 不阻断编译，写入 `devTodo`（来源 `figma:name:@link` 或 `config.bindings:action`）供 H 汇总。社媒名单命中按钮自身或所在列表/容器（中文包含，英文不分大小写整词；社媒、社交、关注我们、Social、SNS、Discord、Twitter、YouTube、Facebook、Instagram、TikTok、抖音、微博、微信、B站、bilibili、小红书、QQ、Reddit、Telegram、LINE、KakaoTalk、Twitch；单字母 X 不算）时自动 `open-link`、url 为 null、每个组件一个键、不写平台身份；稿上或配置里已有动作或链接的不覆盖。官网、下载等仍不按名字猜。弹窗内按钮名含「关闭」或整词 close（不分大小写）自动关闭该弹窗，「×」不算，页面按钮不适用。按钮里的按钮算外层，不单独要动作。按钮打开的弹窗里的语言行与 dropmenu 行共用自称表和语言键。@go=modal/名称 直接指现有弹窗，其它非外链 `@go` / `@action` 值为 actions 配置键。@for 只给目标，不代替动作。
 
 - slotMapping.kind=key 时还须 field（键字段路径）、keys（按设计槽位顺序逐槽唯一键）；missing 为 design-default 或已约定的 pending，超量/重复/未知键都拒绝。
 - pagination.kind=panels 时列 panels 对象引用数组；cards 须有内部 list 和设计明确的 perPage。perPage 为正整数，或只含 pc/mobile 的对象且各端为正整数；旧的单值写法继续有效。页数由消费端据实际数据计算。
