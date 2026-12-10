@@ -112,6 +112,16 @@ export function c1AssetPlan(inventories, fonts, baseLanguage) {
     const current = exportedTexts.get(ref) ?? { node, end: target.end, faces: new Set() };
     current.faces.add(face.key);
     exportedTexts.set(ref, current);
+    // 页实例展平目标（I<inst>;<leaf>）：面板按组件集内原节点（leaf）渲染，同一份文字
+    // 在组件集里也要有自己的导出计划，渲染时才能按节点找到切图（手机端赛程第 2 页标题）。
+    const leaf = String(target.nodeId).includes(';') ? String(target.nodeId).split(';').at(-1) : null;
+    const component = leaf && leaf !== target.nodeId ? view.byId.get(leaf) : null;
+    if (component && String(component.scope ?? '').startsWith('component-set:')
+      && component.text?.characters === node.text?.characters && view.visible(component)) {
+      const cref = target.end + ':' + component.scope + ':' + component.id;
+      if (!exportedTexts.has(cref)) exportedTexts.set(cref, { node: component, end: target.end, faces: new Set(), componentNode: true });
+      exportedTexts.get(cref).faces.add(face.key);
+    }
   }
   for (const { node, end, faces } of exportedTexts.values()) {
     const view = views[end];
