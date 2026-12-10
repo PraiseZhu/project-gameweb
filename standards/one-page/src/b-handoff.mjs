@@ -232,7 +232,7 @@ export function runBHandoff({ runDir, b2Version, fontDiscovery, beforePublish } 
     const stage = buildStageRecord({ stage: 'B', round: 1, inputs: stageInputs(input.upstream),
       output: { kind: 'b-handoff', version: manifest.version, path: 'manifest.json', digest: checked.manifestSha256 },
       result: 'pass', tools: [{ name: 'handoff:check', version: HANDOFF_SCHEMA, result: 'pass' }],
-      devTodo: input.artifacts.todos.filter((item) => item.kind === 'link-url-pending' || item.kind === 'pending-translation'),
+      devTodo: input.artifacts.todos.filter((item) => ['link-url-pending','social-identity-pending','pending-translation'].includes(item.kind)),
     });
     const after = loadInputs(run, b2Version, fontDiscovery);
     failAt('B3', run, input.inputFingerprint === after.inputFingerprint, '构建期间上游输入发生漂移，未发布');

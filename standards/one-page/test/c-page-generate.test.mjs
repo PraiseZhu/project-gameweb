@@ -1754,7 +1754,7 @@ test('G5 C3 到 D/C4 的双端实例面板贯通，含 W2 单页禁用与变体�
   const configSource = readFileSync(join(product.pack,'page/js/config.js'),'utf8');
   const productConfig = JSON.parse(JSON.parse(configSource.match(/JSON\.parse\((.*)\);/)[1]));
   const projected = accepted.page.nodes.find((row) => row.nodeId==='70:8');
-  assert.deepEqual(productConfig.bindings[projected.domId].fields.field,{path:['badge'],target:'text'});
+  assert.deepEqual(productConfig.bindings[projected.domId].fields.field,{path:['badge'],target:'text',raw:'badge',source:'b2-answer'});
   const index = json(references.references);
   const derived = index.screens.find((screen) => screen.disabledArrows);
   assert.ok(derived && derived.disabledArrows.layers.length === 1);

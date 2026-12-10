@@ -9,7 +9,8 @@ import { parseDataPath } from '../../figma-naming/tool/src/onepage/paths.mjs';
 import { requireAssets } from './assets-manifest.mjs';
 import { sha256Hex } from './canonical.mjs';
 import { pageFiles } from './c-page-check.mjs';
-import { isTestUrl } from './obligations.mjs';
+import { isTestUrl, socialGroupKeyOf, obligationMemberRefs } from './obligations.mjs';
+import { normalizePanelBinding } from './data-contract.mjs';
 import { tabChangeMotion } from './motion-auto.mjs';
 import { runtime } from './c-page-runtime.mjs';
 import { authoredDisabledArrow, c2NodeView } from './c2-contract.mjs';
@@ -600,30 +601,69 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       if (!tabGroupMaps.has(key)) tabGroupMaps.set(key, []);
       tabGroupMaps.get(key).push(binding);
     }
-    const confirmed = (kind, node) => (obligations?.obligations ?? []).find((row) =>
-      row.end === end && row.kind === kind && row.status === 'determined' && ref(row.subject) === ref(node))?.contract;
+    const confirmed = (kind, node) => {
+      const rows = obligations?.obligations ?? [];
+      const direct = rows.find((row) =>
+        row.end === end && row.kind === kind && row.status === 'determined' && ref(row.subject) === ref(node))?.contract;
+      if (direct) return direct;
+      // 社媒义务行按组件归并后主体只是一个代表实例：实例兑底必须与义务行同一分组
+      // [end, key, source 变体, langs]（与 obligations 归并同一把 socialGroupKeyOf）。
+      // 同键不同 source/语言分组不互相兑底；匹配不到唯一分组就不兑底，避免拿别组合同绕过 B2。
+      if (kind === 'external-link' && node?.action?.type === 'open-link' && node.action.key) {
+        // 成员节点解析覆盖页节点 + modal/attachment 节点，按 (scope, id) 键控避免跨 scope 重复 id 误取。
+        const allNodes = [...(inventory.nodes ?? []),
+          ...(inventory.attachments?.modals ?? []).flatMap((modal) => modal.nodes ?? []),
+          ...(inventory.attachments?.componentSets ?? []).flatMap((set) => set.nodes ?? [])];
+        const byNodeKey = new Map(allNodes.map((item) => [(item.scope ?? 'page') + '\0' + item.id,item]));
+        const resolveMember = (entry) => byNodeKey.get((entry?.scope ?? 'page') + '\0' + entry?.id)
+          ?? byNodeKey.get('page\0' + entry?.id);
+        const variantOf = (item) => inventory.relations.find((row) => row.kind === 'instance-uses-variant'
+          && ref(row.from) === ref(item))?.to ?? { id:item.id, scope:item.scope ?? 'page' };
+        const groupKey = socialGroupKeyOf(end,node,variantOf(node));
+        const candidates = rows.filter((row) => row.end === end && row.kind === kind && row.status === 'determined'
+          && row.evidence.social === true && row.contract?.key === node.action.key);
+        // 行侧分组键从义务行的归并成员（obligationMemberRefs 统一取法）重建：langs 取成员节点上的语言声明，
+        // source 变体取证据里的 source。成员集本身就是 obligations 用同一把 socialGroupKeyOf 归并出来的。
+        const matched = candidates.filter((row) => {
+          const member = obligationMemberRefs(row).map(resolveMember).find(Boolean);
+          const rowKey = socialGroupKeyOf(end,{ action:{ key:node.action.key }, langs:member?.langs ?? [] },row.evidence.source ?? null);
+          return rowKey === groupKey;
+        });
+        if (matched.length === 1) return matched[0].contract;
+        return null;
+      }
+      return undefined;
+    };
     const sourceVariant = (owner) => inventory.relations.find((row) => row.kind === 'instance-uses-variant'
       && row.status === 'determined' && ref(row.from) === ref(owner))?.to;
     const descendantId = (owner, source) => {
       const prefix = (owner.id.startsWith('I') ? owner.id : 'I' + owner.id) + ';';
       return source.id.startsWith(prefix) ? source.id.slice(prefix.length) : null;
     };
-    const obligationField = (source) => {
+    // 统一走 data-contract 的 normalizePanelBinding：旧 {nodeId,path} 按 evidence.projection 恢复 data/field，
+    // data 槽位保留 kind/slots/template/mapping/missing 并覆盖回答的路径与来源；target 按节点角色映射，其余留空。
+    const obligationBinding = (source) => {
       for (const row of obligations?.obligations ?? []) {
         if (row.end !== end || row.kind !== 'panel-data' || row.status !== 'determined') continue;
-        const field = (row.contract?.fields ?? []).find((item) => item.node?.id === source.id && item.field?.path);
-        if (field) return field.field;
+        const item = (row.contract?.fields ?? []).find((entry) => (entry.node?.id ?? entry.nodeId) === source.id
+          && (entry.field?.path || entry.data || typeof entry.path === 'string'));
+        if (item) return normalizePanelBinding(item, row.evidence?.projection,
+          { roleHint: source.role === 'copy' ? 'text' : source.role === 'img' ? 'image' : null });
       }
       return null;
     };
+    const obligationField = (source) => obligationBinding(source)?.field ?? null;
     const instanceSources = (owner, root, pool) => {
       const result = new Map();
       const candidates = (String(owner.scope || '').startsWith('component-set:') ? nodes.filter((item) => item.scope === owner.scope) : productNodes)
         .filter((source) => available(source) && source.scope === owner.scope && source.ancestorIds?.includes(owner.id));
       const wrap = (source) => {
         const pageAlias = productNodes.find((item) => item.scope === 'page' && item.id.endsWith(';' + String(source.id).replace(/^I/, '')));
-        const declared = obligationField(pageAlias || source) || obligationField(source);
-        return { ...source, ...(pageAlias ? { stateHostId: pageAlias.id } : {}), ...(declared ? { bindings: { ...source.bindings, field: { path: declared.path, target: declared.target, raw: declared.raw, source: declared.source } } } : {}) };
+        const normalized = obligationBinding(pageAlias || source) || obligationBinding(source);
+        const declared = normalized?.field;
+        return { ...source, ...(pageAlias ? { stateHostId: pageAlias.id } : {}),
+          ...(normalized?.data ? { dataBinding: normalized.data } : {}),
+          ...(declared ? { bindings: { ...source.bindings, field: { path: declared.path, target: declared.target, raw: declared.raw, source: declared.source } } } : {}) };
       };
       const remember = (target, source) => {
         if (result.has(target.id)) return;
@@ -1022,11 +1062,15 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       if (['page-current','page-total'].includes(node.part)) attrs += attr('data-page-value', node.part);
       if (parent?.role === 'switch' && parent.pagination?.list && node.part !== 'empty' && !node.__emptyFor) attrs += attr('data-nonempty-for', renderRef(parent.pagination.list));
       if (node.__emptyFor) attrs += attr('data-empty-for', node.__emptyFor) + ' hidden';
-      const panelField = placement?.panel && panelData.find((row) => row.subject.id === placement.root.id
-        && row.subject.scope === placement.root.scope && row.evidence.owner?.id === placement.owner.id)?.contract.fields
+      const panelRow = placement?.panel && panelData.find((row) => row.subject.id === placement.root.id
+        && row.subject.scope === placement.root.scope && row.evidence.owner?.id === placement.owner.id);
+      const panelField = panelRow?.contract.fields
         ?.find((field) => field.nodeId === node.id || ref(field.node) === ref(node));
-      const confirmedField = panelField?.field ?? (panelField?.path
-        ? { path:parseDataPath(panelField.path).tokens, target:node.text ? 'text' : node.role === 'img' ? 'image' : 'link' } : null);
+      // 统一归一化：旧 {nodeId,path} 也恢复 data/field；角色按 copy→text、img→image 映射，其余留空。
+      const panelBinding = panelField ? normalizePanelBinding(panelField, panelRow?.evidence?.projection,
+        { roleHint: node.role === 'copy' ? 'text' : node.role === 'img' ? 'image' : null }) : null;
+      const confirmedField = panelBinding?.field ?? null;
+      const confirmedData = panelBinding?.data ?? null;
       const inherited = instanceSource?.bindings;
       const stateField = declaredStateField(node,placement);
       const declaration = confirmed('video-link',parent);
@@ -1056,9 +1100,9 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         attrs += ' data-dynamic-link=""' + attr('data-missing-link',fields.field.missingMessage?.[baseLanguage]);
       }
       const provedList = listFor(node);
-      const data = panelField?.data ?? instanceSource?.dataBinding ?? node.dataBinding ?? (provedList ? { kind: 'list', path: provedList.listPathTokens, template: provedList.hostRef } : null);
+      const data = confirmedData ?? instanceSource?.dataBinding ?? node.dataBinding ?? (provedList ? { kind: 'list', path: provedList.listPathTokens, template: provedList.hostRef } : null);
       const slotDomId = (target) => {
-        if (panelField?.data || !instanceSource?.dataBinding) return targeted(target);
+        if (confirmedData || !instanceSource?.dataBinding) return targeted(target);
         const hits = [...placement.sources].filter(([, source]) => ref(source) === ref(target));
         requireAssets(hits.length === 1, '已确认分区接收器在实例内缺失或不唯一：' + target.id);
         return targeted({ id:hits[0][0],scope:node.scope });
@@ -1069,7 +1113,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         const { receiver, valueShape, valueTypes } = componentInput;
         config.bindings[id].fields = { ...node.bindings, field: { ...node.bindings.field, receiver, valueShape, valueTypes } };
       }
-      if (data) attrs += attr('data-node-key',instanceSource?.dataBinding && !panelField?.data ? instanceSource.id : node.id);
+      if (data) attrs += attr('data-node-key',instanceSource?.dataBinding && !confirmedData ? instanceSource.id : node.id);
       if (node.role === 'item') attrs += ' data-carousel-item' + attr('data-item-key', groupKey(node));
       if (overlay) attrs += ' data-overlay data-dismiss-backdrop hidden inert role="dialog" aria-modal="true" tabindex="-1"'
         + attr('aria-label',node.label || ({cn:'导航菜单',tw:'導覽選單'}[baseLanguage] ?? 'Navigation menu'));

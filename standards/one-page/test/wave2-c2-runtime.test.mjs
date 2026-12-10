@@ -155,9 +155,16 @@ test('白色箭头的禁用态在浅底、深底均产生可见像素差，分�
     node('pages','switch','screen',{pagination:{kind:'cards',list:{id:'list',scope:'page'},perPage:1}}),
     node('list','list','pages',{dataBinding:{kind:'list',path:['rows']}}),
     node('row','item','list',{template:true,ancestorIds:['screen','pages','list']}),
-    node('arrow','btn','screen',{action:{type:'next-page',target}})],relations:[]};
+    // 空态按稿上真实尺寸画（与视口同尺度的设计稿坐标），否则缩放后字号达不到可见阈值
+    node('emptyface','grp','screen',{part:'empty',box:{x:0,y:0,w:1920,h:1080},parentBox:{x:0,y:0,w:3840,h:2160},pageBox:{x:0,y:0,w:3840,h:2160}}),
+    // 设计坐标 100px = .5rem；1920 视口 1rem=100px → fontSize 28 → .14rem = 14px
+    node('emptytext','copy','emptyface',{text:{characters:'COMING SOON',fontFamily:'FakeSans',fontWeight:400,fontSize:28},ancestorIds:['screen','emptyface'],
+      box:{x:0,y:0,w:400,h:40},parentBox:{x:0,y:0,w:1920,h:1080},pageBox:{x:0,y:0,w:3840,h:2160}}),
+    node('arrow','btn','screen',{action:{type:'next-page',target}})],relations:[
+    {kind:'empty',status:'determined',from:{id:'emptyface',scope:'page'},to:{id:'list',scope:'page'},source:'figma:ancestor'}]};
   const built=buildPage({baseLanguage:'cn',ends:['pc'],inventories:{pc:inventory},
-    manifest:{assets:[{end:'pc',nodeId:'arrow',path:'arrow.svg',width:100,height:60}],fonts:[]},pairing:{}});
+    manifest:{assets:[{end:'pc',nodeId:'arrow',path:'arrow.svg',width:100,height:60}],
+      fonts:[{sha256:'b'.repeat(64),faces:['FakeSans/400'],path:'css/font/'+'b'.repeat(64)+'.woff2'}]},pairing:{}});
   const id=(nodeId)=>built.trace.nodes.find((row)=>row.nodeId===nodeId).domId;
   let payload;
   let background;
@@ -197,9 +204,12 @@ test('白色箭头的禁用态在浅底、深底均产生可见像素差，分�
       assert.equal(await page.locator('[data-row-index="1"]:visible:not([data-row-key])').count(),1);
       await load([]);
       assert.equal(await control.isHidden(),true);
-      const empty=page.locator('.carousel-empty span');
+      const empty=page.locator('#'+id('emptyface'));
       assert.equal(await empty.isVisible(),true);
-      assert.ok(await empty.evaluate((node)=>Number.parseFloat(getComputedStyle(node).fontSize)>=14));
+      const copy=empty.locator('#'+id('emptytext'));
+      assert.ok(await copy.evaluate((node)=>Number.parseFloat(getComputedStyle(node).fontSize)>=14));
+      // #222：空态画在列表旁/空态变体时才显示；运行时不得凭空创建「暂无内容」兜底节点
+      assert.equal(await page.locator('.list-empty-fallback').count(),0);
     }
   } finally {await browser.close();}
 });

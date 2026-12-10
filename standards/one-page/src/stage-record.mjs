@@ -427,7 +427,7 @@ function verifyInventoryContract(inv, label, { scope, snapshot, set }) {
     return { ok: false, reason: `${label} schema 不是 inventory/onepage-v1` };
   }
   if (inv.contract !== ONEPAGE_CONTRACT_VERSION || inv.specVersion !== ONEPAGE_CONTRACT_VERSION) {
-    return { ok: false, reason: `${label} contract/specVersion 不是 onepage-naming/v1` };
+    return { ok: false, reason: `${label} contract/specVersion 不是 ${ONEPAGE_CONTRACT_VERSION}` };
   }
   if (typeof inv.ok !== 'boolean') {
     return { ok: false, reason: `${label} 缺 ok` };

@@ -40,8 +40,29 @@ const dataPath = (value) => {
 const nested = (nodes, owner) => nodes.filter((node) => node.scope === owner.scope
   && (node.parentId === owner.id || node.ancestorIds?.includes(owner.id)));
 
+/** 社媒归并分组键 [end, key, source 变体, langs]。obligations 归并、c-page-render 兑底、
+ *  冲突判定共用同一把：不同 source/语言的同键实例互不构成歧义，兑底也不会跨组拿合同。
+ *  sourceVariant 由调用方按清单关系解析（obligations 内是 sourceOf(node)，渲染侧是 instance-uses-variant 的 to）。 */
+export function socialGroupKeyOf(end, node, sourceVariant) {
+  // langs 规范化：去重 + 按规范 LANG_CODES 顺序（cn/tw/en/jp/kr）排序，未知值稳定排在后。
+  // ['cn','en'] 与 ['en','cn'] 语义相同不得拆成两组；undefined 与 [] 同为「无语言声明」。
+  const order = new Map(LANG_CODES.map((code, index) => [code, index]));
+  const rank = (value) => order.get(value) ?? LANG_CODES.length;
+  const langs = [...new Set(node?.langs ?? [])]
+    .sort((a, b) => (rank(a) - rank(b)) || String(a).localeCompare(String(b)));
+  return canonicalJson([end,node?.action?.key ?? null,sourceVariant ?? null,langs]);
+}
+
+/** 义务行的全体成员引用：归并行的 evidence.instances，未归并回退主体。
+ *  obligations / c-page-render / source-audit 三处共用同一份，不各写一套。 */
+export function obligationMemberRefs(row) {
+  return row?.evidence?.instances?.length ? row.evidence.instances : [row?.subject].filter(Boolean);
+}
+
 export function deriveObligations({ inventories, scope, config = {}, upstream = {}, frozenPackSha256 = null }) {
   const obligations = [];
+  // 跨端共享：目的地事实快照（见 link 处理处注释）。
+  const destinationFacts = new Map();
   for (const [end, inventory] of Object.entries(inventories).sort(([a],[b]) => a.localeCompare(b))) {
     const nodes = allNodesOf(inventory);
     const byId = new Map(nodes.map((node) => [node.id,node]));
@@ -117,23 +138,84 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
     }
 
     const linkNodes = nodes.filter((node) => visible(node) && node.action?.type === 'open-link');
-    const byKey = Map.groupBy(linkNodes,(node) => node.action.key);
-    for (const node of linkNodes) {
+    const classify = (node) => {
       const parents = ancestorsOf(node,byId);
       const language = parents.some((parent) => parent.role === 'dropmenu') || /语言|language|locale/i.test(node.label ?? node.name ?? '');
       const social = /社媒|社交|social/i.test([node,...parents.slice(0,2)].map((item) => item.label ?? item.name).join(' '));
+      return { language, social };
+    };
+    // 分组键 [end, key, source 变体, langs] 只决定两件事：同一组件多实例归并成一条义务行、
+    // c-page-render 兑底时实例与义务行的匹配。组内校验 ambiguous / 测试域名 / 组内 URL、identity 混合。
+    // 组间不是隔离的命名空间：同 key 的目的地事实（规范化 URL、非空 identity）在全局按 key 跨组、
+    // 跨类别核对——规范要求每种语言和每个社媒目的地独立键，同 key 就是同一个目的地。
+    const groupKey = (node) => socialGroupKeyOf(end,node,sourceOf(node));
+    const groups = new Map();
+    for (const node of linkNodes) {
+      const kind = classify(node);
+      if (!kind.social || kind.language) continue;
+      const gk = groupKey(node);
+      if (!groups.has(gk)) groups.set(gk, []);
+      groups.get(gk).push(node);
+    }
+    const mergedSocial = new Set();
+    // 目的地事实快照：跨键全局核对以这份结构化事实为源，不依最终 determined 状态或合同
+    //（组内 URL 混合先 needs_b2、合同被清空的行，事实仍然参与跨类别比较）。
+    const normalizeIdentity = (value) => typeof value === 'string' ? value.trim() || null : value ?? null;
+    const normalizeUrl = (url) => typeof url === 'string' ? url.trim() || null : url ?? null;
+    for (const node of linkNodes) {
+      const { language, social } = classify(node);
       const key = node.action.key ?? null;
       const semantic = node.langs?.length === 1 ? node.langs[0] : null;
       const source = sourceOf(node);
+      // 同一组件多个实例共用一个答案：社媒按 [end, key, source 变体, langs] 收集整组后统一校验，
+      // 不再逐实例成卡。组内任一实例是测试域名或地址不一致 → needs_b2；
+      // 非空 identity 不一致 → needs_b2（空字符串按缺失处理）；全组一致才 determined 一行。
+      if (social && !language) {
+        const gk = groupKey(node);
+        if (mergedSocial.has(gk)) continue;
+        mergedSocial.add(gk);
+        const members = groups.get(gk);
+        const urls = members.map((item) => item.action.url ?? null);
+        // 平台 identity 只认 action.identity / config.links[key].identity；
+        // 空白字符串（含空串）先规范为 null 再回退 config；语言声明 semantic 只是语言，不参与 identity。
+        const configIdentity = normalizeIdentity(config.links?.[key]?.identity);
+        const identities = members.map((item) => normalizeIdentity(item.action.identity) ?? configIdentity);
+        const mixedUrl = new Set(urls.map((url) => url ?? 'null')).size > 1;
+        const anyTestUrl = urls.some((url) => isTestUrl(url));
+        const nonNullIdentities = new Set(identities.filter((value) => value != null));
+        const mixedIdentity = nonNullIdentities.size > 1;
+        // ambiguous 只在组内：同组同 source/langs/key，组间差异不构成歧义
+        const groupAmbiguous = mixedUrl;
+        const groupTestUrl = anyTestUrl;
+        const ok = Boolean(key && !groupAmbiguous && !groupTestUrl && !mixedIdentity);
+        // 非空集合唯一时取该值（不受成员顺序影响）；混合非空集合时本行已 needs_b2，取 null。
+        const identity = nonNullIdentities.size === 1 ? [...nonNullIdentities][0] : null;
+        const instances = members.map((item) => ref(item));
+        add('external-link',node,ok ? 'determined' : 'needs_b2',
+          {key,source,identity:semantic,social,ambiguous:groupAmbiguous,testUrl:groupTestUrl,
+            urlDigest:sha256Hex(node.action.url ?? null),validLanguages:scope.languages ?? [],
+            ...(mixedIdentity ? {conflictingIdentities:[...nonNullIdentities].sort()} : {}),
+            ...(instances.length > 1 ? {instances} : {})},
+          ok ? {key,url:urls[0],language:semantic,identity} : null);
+        destinationFacts.set(obligations[obligations.length-1], {
+          key, social:true, urls:[...new Set(urls.map(normalizeUrl))],
+          identities:[...new Set(identities.filter((value) => value != null))],
+        });
+        continue;
+      }
       const equals = (other) => canonicalJson(sourceOf(other)) === canonicalJson(source)
         && canonicalJson(other.langs ?? []) === canonicalJson(node.langs ?? []);
-      const ambiguous = (language || social) && (byKey.get(key) ?? []).some((other) => !equals(other));
+      const ambiguous = (language || social) && linkNodes.filter((other) => (other.action.key ?? null) === key).some((other) => !equals(other));
       const testUrl = isTestUrl(node.action.url);
-      const directIdentity = !social || Boolean(node.action.identity || config.links?.[key]?.identity);
-      const ok = Boolean(key && !ambiguous && !testUrl && directIdentity && (!language || semantic));
+      const ok = Boolean(key && !ambiguous && !testUrl && (!language || semantic));
+      const identity = node.action.identity ?? config.links?.[key]?.identity ?? semantic ?? null;
       add(language ? 'language-action' : 'external-link',node,ok ? 'determined' : 'needs_b2',
         {key,source,identity:semantic,social,ambiguous,testUrl,urlDigest:sha256Hex(node.action.url ?? null),validLanguages:language ? LANG_CODES : scope.languages ?? []},
-        ok ? {key,url:node.action.url,language:semantic,identity:config.links?.[key]?.identity ?? semantic} : null);
+        ok ? {key,url:node.action.url,language:semantic,identity} : null);
+      destinationFacts.set(obligations[obligations.length-1], {
+        key, social:false, urls:[normalizeUrl(node.action.url)],
+        identities:[normalizeIdentity(node.action.identity) ?? normalizeIdentity(config.links?.[key]?.identity) ?? semantic].filter(Boolean),
+      });
     }
 
     const tabAnalyses = new Map();
@@ -248,9 +330,24 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
     for (const list of page.filter((node) => node.dataBinding?.kind === 'list')) {
       const descendants = nested(page,list);
       const owner = page.find((node) => node.pagination?.list?.id === list.id);
-      const empty = relations.filter((row) => row.kind === 'empty' && [list.id,owner?.id].includes(row.to.id)).map((row) => row.from);
-      if (empty.length || owner) add('list-empty',list,empty.length === 1 ? 'determined' : 'needs_b2',
-        {owner:ref(owner),empty,successOnly:true},empty.length === 1 ? {node:empty[0],successOnly:true} : null);
+      // evidence 里记录每个空态节点的宿主变体（变体画法时），校验时按 facts 成对校验 node 与 variant。
+      const empty = relations.filter((row) => row.kind === 'empty' && [list.id,owner?.id].includes(row.to.id)).map((row) => {
+        const emptyNode = byId.get(row.from.id);
+        const variantId = row.evidence?.variantId ?? emptyNode?.ancestorIds?.find((id) => byId.get(id)?.type === 'COMPONENT') ?? null;
+        return { ...row.from, ...(variantId ? { variant:{ id:variantId, scope:emptyNode?.scope ?? row.from.scope } } : {}) };
+      });
+      // 找到唯一空态（祖先链上的 @part=empty，或 switch 组件集的空态变体，由 compile 建 empty 关系）
+      // 直接 determined，合同带空态节点与变体 id；稿上什么都没画时不显示空态（9.4d），同样不出卡。
+      if (empty.length === 1) {
+        add('list-empty',list,'determined',
+          {owner:ref(owner),empty,successOnly:true},
+          {node:{ id:empty[0].id, scope:empty[0].scope },variant:empty[0].variant ?? null,successOnly:true});
+      } else if (empty.length === 0) {
+        if (owner) add('list-empty',list,'determined',
+          {owner:ref(owner),empty,successOnly:true},{empty:'none',successOnly:true});
+      } else {
+        add('list-empty',list,'needs_b2',{owner:ref(owner),empty,successOnly:true},null);
+      }
       if (!/视频|影片|\bvideos?\b/i.test([list.name,owner?.name,sourceSection(list)?.name].join(' '))) continue;
       const receivers = descendants.filter((node) => node.bindings?.field?.target === 'link');
       const localized = receivers.length && receivers.every((node) => node.bindings.field.missingMessage
@@ -279,15 +376,37 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
     row.status = 'needs_b2';
     row.contract = null;
   }
-  const destinations = Map.groupBy(obligations.filter((row) => ['external-link','language-action'].includes(row.kind)
-    && row.status === 'determined'), (row) => row.contract.key);
-  for (const rows of destinations.values()) {
-    const names = new Set(rows.map((row) => row.contract.identity ?? row.contract.language).filter(Boolean));
-    if (names.size <= 1) continue;
-    for (const row of rows) {
+  // 全局同键冲突核对：以行创建时落盘的 destinationFacts 为事实来源，不依最终 determined 状态或合同——
+  // 组内冲突先 needs_b2、合同被清空的行事实仍在，跨类别冲突能传播到同 key 全部相关行。
+  // 冲突项：①规范化 URL 不一致或 null 与真实地址混合（同键只能一个落地地址）；null 之间不算冲突；
+  // ②非空身份不一致——规范要求每个社媒目的地独立 key，source 只是归并维度不是命名空间；null 按待填不参与。
+  const normalizeUrlGlobal = (url) => typeof url === 'string' ? url.trim() || null : url ?? null;
+  const factsRows = [...destinationFacts.entries()].filter(([, facts]) => facts.key != null);
+  const destinations = Map.groupBy(factsRows, ([, facts]) => facts.key);
+  for (const entries of destinations.values()) {
+    if (entries.length <= 1) continue;
+    const urlUnion = new Set(entries.flatMap(([, facts]) => facts.urls));
+    const realUrls = new Set([...urlUnion].filter(Boolean));
+    const urlConflict = realUrls.size > 1 || realUrls.size === 1 && urlUnion.has(null);
+    let identityConflict = false;
+    const conflicting = new Set();
+    const identitySets = entries.map(([, facts]) => facts.identities);
+    for (let i = 0; i < entries.length; i++) {
+      for (let j = i + 1; j < entries.length; j++) {
+        for (const a of identitySets[i]) {
+          for (const b of identitySets[j]) {
+            if (a && b && a !== b) { identityConflict = true; conflicting.add(a); conflicting.add(b); }
+          }
+        }
+      }
+    }
+    if (!urlConflict && !identityConflict) continue;
+    for (const [row, facts] of entries) {
       row.status = 'needs_b2';
       row.contract = null;
-      row.evidence = { ...row.evidence, conflictingIdentities:[...names].sort() };
+      row.evidence = { ...row.evidence,
+        ...(identityConflict ? { conflictingIdentities:[...conflicting].sort() } : {}),
+        ...(urlConflict ? { conflictingUrls:[...new Set([...urlUnion].map((url) => url ?? 'null'))].sort() } : {}) };
     }
   }
   obligations.sort((a,b) => a.id.localeCompare(b.id));
@@ -301,7 +420,7 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
 
 const matches = (items, id) => items?.find((item) => item.id === id);
 const word = (value) => typeof value === 'string' && value.trim().length > 0;
-function validatedDecision(kind, value, facts, languages) {
+export function validatedDecision(kind, value, facts, languages) {
   if (!value || typeof value !== 'object') return null;
   let contract;
   switch (kind) {
@@ -325,13 +444,16 @@ function validatedDecision(kind, value, facts, languages) {
       if (value.applicable === true && dataPath(value.path)) contract = {path:value.path,hideNavigation:true};
       break;
     case 'external-link': case 'language-action': {
-      if (!word(value.key) || !word(value.identity) || (kind === 'language-action' && !LANG_CODES.includes(value.identity))) break;
+      // 社媒键的 identity 允许留空（null）：具体平台身份属于开发待办，不由 B2 强制填写；
+      // 语言入口与非社媒外链仍必须给出身份。
+      const identityOk = word(value.identity) || (kind === 'external-link' && facts.social === true && (value.identity == null));
+      if (!word(value.key) || !identityOk || (kind === 'language-action' && !LANG_CODES.includes(value.identity))) break;
       try {
         if (value.url !== null) {
           const url = new URL(value.url);
           if (!['http:','https:'].includes(url.protocol) || url.username || url.password || isTestUrl(value.url)) break;
         }
-        contract = {key:value.key,identity:value.identity,url:value.url};
+        contract = {key:value.key,identity:value.identity ?? null,url:value.url};
       } catch {}
       break;
     }
@@ -347,10 +469,52 @@ function validatedDecision(kind, value, facts, languages) {
       if (value.static === true && word(value.reason)) return {status:'not_applicable',contract:{reason:value.reason}};
       if (value.bindings === 'same-structure' && facts.projection?.fields?.length) contract = facts.projection;
       if (!contract && Array.isArray(value.fields) && value.fields.length && value.fields.every((row) => matches(facts.candidates,row.nodeId) && dataPath(row.path))
-        && new Set(value.fields.map((row) => row.nodeId)).size === value.fields.length) contract = {fields:value.fields};
+        && new Set(value.fields.map((row) => row.nodeId)).size === value.fields.length) {
+        // 手答 {nodeId,path} 在接受前统一规范化为投影形状 {node:{id,scope}, field|data, declaration}：
+        // data-contract 推断、c-page-render 字段绑定与 source-audit 的完备消费形状都是投影形状，
+        // 原样存入手答形状会让带 projection 的面板在推断时读 binding.node 直接崩溃。
+        contract = { fields:value.fields.map((row) => {
+          const candidate = matches(facts.candidates,row.nodeId);
+          const parsed = parseDataPath(row.path);
+          const declared = (facts.fields ?? []).find((field) => field.node?.id === row.nodeId);
+          const scope = candidate?.scope ?? declared?.node?.scope ?? 'page';
+          const projected = (facts.projection?.fields ?? []).find((item) => item.node?.id === row.nodeId);
+          const dataTemplate = (!declared?.field && declared?.data) || projected?.data;
+          if (dataTemplate) {
+            // 节点是 list/slots 槽位（无 field 而有 data）：保留 data 声明形状，
+            // 只用回答的路径更新 data.path/来源，不造 field，避免接收器被当成普通字段。
+            return {
+              node:{ id:row.nodeId, scope },
+              data:{ ...dataTemplate, path:parsed.tokens, source:'b2-answer' },
+              ...(declared?.declaration != null ? { declaration:declared.declaration } : {}),
+            };
+          }
+          // target 恢复顺序：既有绑定 → 投影元数据；其余缺失由消费侧 normalizePanelBinding
+          // 按渲染节点角色统一补（copy→text/img→image），证据不携带 role，已答卡的指纹不受影响。
+          const target = declared?.field?.target ?? projected?.field?.target ?? null;
+          return {
+            node:{ id:row.nodeId, scope },
+            field:{ path:parsed.tokens, target, raw:row.path, source:'b2-answer' },
+            ...(declared?.declaration != null ? { declaration:declared.declaration } : {}),
+          };
+        }) };
+      }
       break;
     case 'list-empty':
+      // 兼容旧配置 {text}；新增 {empty:'none'}（稿上没画，9.4d 不显示任何空态）与变体/节点形态。
       if (word(value.text) && value.successOnly === true) contract = {text:value.text,successOnly:true};
+      else if (value.empty === 'none' && value.successOnly === true) contract = {empty:'none',successOnly:true};
+      else if (value.successOnly === true && value.node?.id
+        && (facts.empty ?? []).some((row) => row.id === value.node.id
+          && (row.scope ?? 'page') === (value.node.scope ?? 'page')
+          && (!value.variant?.id || (row.variant?.id === value.variant.id
+            && (row.variant?.scope ?? 'page') === (value.variant?.scope ?? 'page'))))) {
+        // 校验 node 与 variant 成对一致，且按完整 (id, scope) 匹配（scope 缺省按 page 兼容）；
+        // value 未带 variant 时从 facts 反推。
+        const known = facts.empty.find((row) => row.id === value.node.id
+          && (row.scope ?? 'page') === (value.node.scope ?? 'page'));
+        contract = {node:value.node,variant:value.variant?.id ? value.variant : known.variant ?? null,successOnly:true};
+      }
       break;
     case 'logical-state':
       if (word(value.logicalKey) && facts.activator) contract = {logicalKey:value.logicalKey,activator:facts.activator,panel:facts.panel};
@@ -368,6 +532,34 @@ function validatedDecision(kind, value, facts, languages) {
       break;
   }
   return contract ? {status:'determined',contract} : null;
+}
+
+/** 社媒外链义务落定但身份未决时的开发待办（非阻塞，按 key 一条而非按实例）。 */
+export function socialIdentityTodos(derived) {
+  const rows = (derived?.obligations ?? []).filter((row) => row.kind === 'external-link'
+    && row.status === 'determined' && row.evidence.social === true && (row.contract?.identity ?? null) === null);
+  const groups = new Map();
+  for (const row of rows) {
+    const key = row.contract.key;
+    if (!groups.has(key)) {
+      groups.set(key, {
+        kind:'social-identity-pending',
+        blocking:false,
+        key,
+        missing:'社媒具体平台 identity 待开发确认',
+        instances:[],
+        locations:[],
+      });
+    }
+    const group = groups.get(key);
+    const instances = row.evidence.instances?.length ? row.evidence.instances : [row.subject];
+    for (const instance of instances) {
+      if (!instance || group.instances.some((item) => item.id === instance.id && item.scope === instance.scope)) continue;
+      group.instances.push(instance);
+      group.locations.push({ end:row.end, nodeId:instance.id, scope:instance.scope, screen:row.screen ?? null });
+    }
+  }
+  return [...groups.values()].sort((a,b) => String(a.key).localeCompare(String(b.key)));
 }
 
 export function nextSectionOptions() {

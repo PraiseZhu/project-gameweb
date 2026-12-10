@@ -5,6 +5,7 @@ import { parseDataPath, joinDataPath, valuesAtPath } from './paths.mjs';
 import { localeOfSelfName } from './language-selfnames.mjs';
 import { CONTRACT_VERSION, INVENTORY_SCHEMA, CAPABILITIES, ACTION_TYPES, ROLE_BEHAVIOR, diagnostic, nodeSectionNumber, CONFIG_KEYS, FONT_RESOURCE_REQUIRED, LANG_CODES, PAGINATION_ENDS } from '../../../spec/onepage.mjs';
 import { foregroundWarnings } from '../foreground-diagnostic.mjs';
+import { variantPropertyPairs, variantPropertyRaw } from '../lang-axis.mjs';
 
 const own = (obj, key) => obj != null && Object.hasOwn(obj, key) ? obj[key] : undefined;
 const object = x => x != null && typeof x === 'object' && !Array.isArray(x);
@@ -630,6 +631,62 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
       }
     }
     if (!n.implicitClick) fail('ACTION_MISSING',n,'点击入口缺明确动作');
+  }
+  // switch 状态变体里画的空态：组件集内含 @part=empty 的变体就是空态变体，
+  // 与画在列表旁同等，关联到使用该组件集的页面 switch 实例（变体名不作认定依据）。
+  // 这些空态节点 scope 是 component-set:*，不在页面上，主循环只看 runtimeProduct，
+  // 所以关系必须在主循环之后按组件集补建；不在这里建，下游永远看不到它。
+  const EMPTY_VARIANT_WORDS = new Set(['空状态','空态','empty']);
+  // 变体值逐轴匹配：多轴写法「Property 1=empty,Property 2=cn」按每个轴的值精确比对封闭词表，
+  // 不能只看最后一个「=」（那会把 empty 轴漏掉）；componentProperties 有值时同样按值检查。
+  const variantValue = (variant) => {
+    const values = variantPropertyPairs(variant?.name).map((pair) => pair.value.trim());
+    if (!values.length && variant?.name) values.push(String(variant.name).trim());
+    for (const [key, raw] of Object.entries(variant?.componentProperties ?? {})) {
+      const value = String(variantPropertyRaw(raw) ?? '').trim();
+      if (value && !values.includes(value)) values.push(value);
+    }
+    return values;
+  };
+  for (const set of inv.attachments?.componentSets ?? []) {
+    const usedBy = nodes.filter((node) => runtimeProduct(node) && node.role === 'switch'
+      && relations.some((row) => row.kind === 'instance-uses-variant' && row.from?.id === node.id
+        && row.to?.componentSetId === set.id));
+    // 只对真正被页面 switch 实例使用的组件集做空态校验与关系建立：
+    // 普通 img/btn 组件集有 empty 命名的变体是无关装饰，不得因此阻断页面。
+    if (!usedBy.length) continue;
+    const marked = (set.variants ?? []).map((variant) => ({
+      variant,
+      empties: (variant.nodes ?? []).filter((node) => node.part === 'empty'),
+    })).filter((row) => row.empties.length);
+    // 歧义只禁止建立 empty 关系，不跳过后续 unmarked 点名：词表命中未标变体依然逐个报告。
+    if (marked.length > 1) {
+      fail('EMPTY_VARIANT_AMBIGUOUS', null,
+        `${set.id}（${set.name ?? ''}）有 ${marked.length} 个变体含 @part=empty（${marked.map((row) => row.variant.id).join('、')}），无法确定唯一空态变体`);
+    }
+    if (marked.length === 1) {
+      const [{ variant, empties }] = marked;
+      for (const emptyNode of empties) {
+        emptyNode.emptyPolicy = { visibleOn:'successful-zero-items',failureIsEmpty:false };
+        for (const instance of usedBy) {
+          relations.push({
+            from: { id: emptyNode.id, scope: emptyNode.scope },
+            to: { id: instance.id, scope: instance.scope },
+            kind: 'empty',
+            source: 'component-set:variant',
+            evidence: { componentSetId: set.id, variantId: variant.id },
+            status: 'determined',
+          });
+        }
+      }
+    }
+    // 封闭词表只用于防漏报错：变体值精确等于 空状态/空态/empty 却没有标 @part=empty 时点名，不猜。
+    // 即使已有唯一正确空态变体，其余词表命中却未标记的变体仍要报（开发者漏标的信号），歧义分支同理。
+    for (const unmarked of (set.variants ?? []).filter((row) => variantValue(row).some((value) => EMPTY_VARIANT_WORDS.has(value))
+      && !marked.some((entry) => entry.variant.id === row.id))) {
+      fail('EMPTY_VARIANT_UNMARKED', null,
+        `${set.id}（${set.name ?? ''}）的变体 ${unmarked.id}（${unmarked.name ?? ''}）名称落在空态词表但内部没有 @part=empty，请在变体内标记或改名`);
+    }
   }
   inv.relations = relations;
   inv.devTodo = devTodo;

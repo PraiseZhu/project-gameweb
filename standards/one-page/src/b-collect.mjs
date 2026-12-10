@@ -1,4 +1,4 @@
-import { deriveObligations, obligationCards } from './obligations.mjs';
+import { deriveObligations, obligationCards, socialIdentityTodos } from './obligations.mjs';
 export { collectB2DynamicNaming } from './b-dynamic-naming.mjs';
 import { dynamicNamingRound } from './b-dynamic-naming.mjs';
 import { isDeepStrictEqual } from 'node:util';
@@ -731,6 +731,7 @@ export function collectB2({
 
   const todos = [];
   todos.push(...aggregateLinkTodos(compiled.inventories));
+  todos.push(...socialIdentityTodos(obligations));
   todos.push(...pendingTranslationTodos(l10n.translations.pending, l10n.translations.targetLanguages));
   const style = linkKeyStyle(linkKeysInInventories(compiled.inventories));
   if (style.mixed) {

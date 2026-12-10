@@ -2,7 +2,7 @@
 
 由 npm run onepage:rules 生成，不手改。正式来源：[命名与绑定规范](../../spec/onepage-naming.md)。
 
-契约：onepage-naming/v1.1。旧 RULES.md 和在线命名速查仍属于旧契约。
+契约：onepage-naming/v1.2。旧 RULES.md 和在线命名速查仍属于旧契约。
 
 | 前缀 | 职责 |
 |---|---|
