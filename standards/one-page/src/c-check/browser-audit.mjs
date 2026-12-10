@@ -43,7 +43,8 @@ export function planFullscreenDialogs(inventories) {
       const row = group.targets.get(targetKey) ?? {
         scope: target.scope ?? modal.scope, targetNodeId: target.id,
         needsClose: Boolean(soleCornerClose(children, modal, childrenOf)),
-        needsScrim: !visibleBackdrop(modal, children, stage), openers: [],
+        // issue #237 决办：所有弹窗统一 60% 黑色遮罩，不依赖设计稿，核验不再有「稿上自带遮罩」豁免
+        needsScrim: true, openers: [],
       };
       if (!row.openers.some((item) => (item.id ?? item) === opener.id)) row.openers.push({ id: opener.id, scope: opener.scope });
       group.targets.set(targetKey, row);
@@ -77,7 +78,10 @@ export function judgeFullscreenDialogs(groups, observed) {
       const fact = (observed ?? []).find((row) => row.end === group.end && row.scope === target.scope && row.targetNodeId === target.targetNodeId);
       if (!fact) { failures.push(target.targetNodeId + ':missing'); continue; }
       if (!fact.domFullscreen || !fact.metaFullscreen) failures.push(target.targetNodeId + ':fullscreen');
-      if (target.needsScrim && (!fact.scrim || !(fact.alpha >= 0.45 && fact.alpha <= 0.85))) failures.push(target.targetNodeId + ':scrim');
+      if (target.needsScrim && (!fact.scrim || !(fact.alpha >= 0.55 && fact.alpha <= 0.65))) failures.push(target.targetNodeId + ':scrim');
+      if (target.needsScrim && fact.scrimCovers === false) failures.push(target.targetNodeId + ':scrim-cover');
+      // issue #236 决办：弹窗内容必须按 modal 帧设计尺寸布局，核验相对视口的绝对位置，防止收缩后居中偏移
+      if (fact.contentPosition && !fact.contentPosition.ok) failures.push(target.targetNodeId + ':position');
       if (target.needsClose && (!fact.close || fact.anchored === false)) failures.push(target.targetNodeId + ':close');
       if (target.needsScrim && fact.contentStayed === false) failures.push(target.targetNodeId + ':content');
       for (const opener of target.openers ?? []) {
@@ -446,12 +450,31 @@ export async function auditOverlaySpace(target, opener) {
     scroll.scrollTop=before;
     const scrollable=natural>scroll.clientHeight+1;
     const noGutter=style.scrollbarWidth==='none' && gutter.every(value=>Math.abs(value)<=1) && scroll.scrollWidth<=scroll.clientWidth+1;
+    // issue #236 决办：弹窗内容必须按 modal 帧设计尺寸布局，核验相对视口的绝对位置。
+    // 宽度在 --overlay-width 设计换算值的容差内、水平居中（漂移 ≤2px）；
+    // 上下居中当帧不高出视口时核验，高出时核验顶边不被裁进负区。
+    const layoutNode=node.querySelector('.overlay-layout');
+    let geometry=null;
+    if (!menu && layoutNode) {
+      const lbox=layoutNode.getBoundingClientRect();
+      const widthToken=getComputedStyle(node).getPropertyValue('--overlay-width').trim();
+      const probe=document.createElement('span');
+      probe.style.cssText='position:absolute;visibility:hidden;width:'+(widthToken||'0px');
+      document.body.appendChild(probe);
+      const designWidth=widthToken ? probe.getBoundingClientRect().width : null;
+      probe.remove();
+      const horizontalCentered=Math.abs(lbox.left+lbox.width/2-right/2)<=2;
+      const widthMatches=!designWidth || Math.abs(lbox.width-Math.min(designWidth,right))<=2;
+      const verticalCentered=lbox.height>=bottom-2 ? lbox.top>=top-2 : Math.abs(lbox.top+lbox.height/2-(top+bottom)/2)<=Math.max(2,(bottom-top)*0.01);
+      geometry={width:Math.round(lbox.width*10)/10,designWidth,centerDrift:Math.round((lbox.left+lbox.width/2-right/2)*10)/10,
+        horizontalCentered,widthMatches,verticalCentered,ok:Boolean(horizontalCentered&&widthMatches&&verticalCentered)};
+    }
     return {menu,gutter,scrollbarWidth:style.scrollbarWidth,clipped,scrollable,natural,available,above,below,fits,
       first:first?.id ?? null,last:last?.id ?? null,initial,hit,end,
       // opener 只用于菜单贴触手测距；对话框全视口布局不依赖 opener，嵌套/分流审计开层
       // 时没有可见 opener 也属于正常形态（issue #231 决办覆盖），不要求 openerBox。
-      ok:Boolean(!clipped && noGutter && (fits ? !scrollable && (!menu && !last || initial.first && initial.last)
-        : scrollable && end>0 && hit))};
+      ok:Boolean(!clipped && noGutter && (!geometry || geometry.ok) && (fits ? !scrollable && (!menu && !last || initial.first && initial.last)
+        : scrollable && end>0 && hit)), geometry};
   },openerBox);
 }
 
@@ -1892,7 +1915,8 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
                 add('D08',id+':nav-dialog:'+width+'x'+height,Boolean(layout?.ok && scroll?.ok && focus),{layout,scroll,focus});
               }
             }
-            if ([[390,844],[375,812],[375,667],[320,568],[812,375]].some(([w,h]) => w === width && h === height)) {
+            // issue #236/237 决办：弹窗核验不再局限于手机视口，PC 常见尺寸同样核验
+            if ((end === 'mobile' ? [[390,844],[375,812],[375,667],[320,568],[812,375]] : [[1920,1080],[1440,900]]).some(([w,h]) => w === width && h === height)) {
               for (const group of screenDialogGroups(designDialogs, end, screen.nodeId)) {
                 const observed = [];
                 for (const target of group.targets) {
@@ -1916,15 +1940,33 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
                       const color = getComputedStyle(node).backgroundColor;
                       const parts = color.match(/rgba?\(([^)]+)\)/)?.[1].split(',').map((part) => part.trim()) ?? [];
                       const alpha = parts.length >= 4 ? Number(parts[3]) : (color === 'transparent' ? 0 : 1);
+                      const own = node.getBoundingClientRect();
+                      // 内容帧核验：overlay-layout 设计宽高换算应贴合视口比例，中心不得偏移
+                      const layout = node.querySelector(':scope > .overlay-content .overlay-layout, :scope > .overlay-content');
+                      const layoutBox = layout?.getBoundingClientRect();
+                      let contentPosition = null;
+                      if (layoutBox) {
+                        const widthVar = parseFloat(getComputedStyle(layout).width);
+                        contentPosition = {
+                          width: Math.round(layoutBox.width * 10) / 10,
+                          viewport: innerWidth,
+                          centerDrift: Math.round((layoutBox.left + layoutBox.width / 2 - innerWidth / 2) * 10) / 10,
+                          ok: Math.abs(layoutBox.left + layoutBox.width / 2 - innerWidth / 2) <= 2
+                            && Math.abs(widthVar - layoutBox.width) / Math.max(1, widthVar) < 0.05 || widthVar >= innerWidth - 2,
+                        };
+                      }
                       return { domFullscreen: node.classList.contains('overlay-fullscreen') && !node.hidden,
                         close: Boolean(box?.width), gap: box ? innerWidth - box.right : null, expected,
-                        scrim: node.hasAttribute('data-overlay-scrim'), alpha };
+                        scrim: alpha >= 0.55 && alpha <= 0.65, alpha, contentPosition,
+                        scrimCovers: own.width >= innerWidth - 1 && own.height >= innerHeight - 1 };
                     }) : null;
                     if (measured) {
                       fact.domFullscreen = measured.domFullscreen;
                       fact.scrim = measured.scrim;
                       fact.alpha = measured.alpha;
                       fact.close = measured.close;
+                      fact.contentPosition = measured.contentPosition;
+                      fact.scrimCovers = measured.scrimCovers;
                       fact.anchored = !target.needsClose || (measured.close && measured.expected != null && Math.abs((measured.gap ?? 99) - measured.expected) <= 1);
                     }
                     if (hit.ok && target.needsScrim && dialog) {

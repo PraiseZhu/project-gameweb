@@ -34,7 +34,7 @@ test('同屏两个全画布弹窗缺标记或暗幕时真实门禁拒签', () =>
     { scope: 'modal:a', targetNodeId: 'a', needsClose: true, needsScrim: true, openers: ['open-a'] },
     { scope: 'modal:b', targetNodeId: 'b', needsClose: true, needsScrim: true, openers: ['open-b'] },
   ] }];
-  const sound = { domFullscreen: true, metaFullscreen: true, scrim: true, alpha: 0.7, close: true, anchored: true, contentStayed: true };
+  const sound = { domFullscreen: true, metaFullscreen: true, scrim: true, alpha: 0.6, scrimCovers: true, contentPosition: { ok: true }, close: true, anchored: true, contentStayed: true };
   const observed = [
     { end: 'mobile', scope: 'modal:a', targetNodeId: 'a', ...sound, openerFocus: { 'open-a': true } },
     { end: 'mobile', scope: 'modal:b', targetNodeId: 'b', ...sound, domFullscreen: false, metaFullscreen: false, scrim: false, alpha: 1, openerFocus: { 'open-b': true } },
@@ -108,19 +108,21 @@ test('点击 LANGUAGE 标题栏不误关弹窗', { skip: skipWithoutPlaywright()
   } finally { await browser.close(); }
 });
 
-test('无底板的满画布弹窗是半透明暗幕，纯黑会被拒绝', { skip: skipWithoutPlaywright() }, async () => {
+test('所有弹窗统一 60% 黑色遮罩，缺遮罩或颜色不对会被拒绝（issue #237）', { skip: skipWithoutPlaywright() }, async () => {
   const { browser } = await launchChromium();
   try {
     const page = await browser.newPage();
-    await page.setContent('<style>.overlay.overlay-fullscreen{background:#0a0b10}.overlay.overlay-fullscreen[data-overlay-scrim]{background:rgba(0, 0, 0, .7)}</style><div id="good" class="overlay overlay-fullscreen" data-overlay-scrim></div><div id="bad" class="overlay overlay-fullscreen"></div>');
+    await page.setContent('<style>.overlay{background:rgba(0,0,0,.6)}</style><div id="good" class="overlay overlay-fullscreen"></div><div id="bad" class="overlay overlay-fullscreen" style="background:none"></div>');
     const alpha = await page.locator('#good, #bad').evaluateAll((nodes) => nodes.map((node) => {
       const color = getComputedStyle(node).backgroundColor;
       const parts = color.match(/rgba?\(([^)]+)\)/)?.[1].split(',').map((part) => part.trim()) ?? [];
       return parts.length >= 4 ? Number(parts[3]) : 1;
     }));
-    assert.ok(alpha[0] >= 0.45 && alpha[0] <= 0.85);
-    assert.equal(alpha[1] >= 0.45 && alpha[1] <= 0.85, false);
-    assert.match(readFileSync(new URL('../src/c-page-render.mjs', import.meta.url), 'utf8'), /data-overlay-scrim/);
+    assert.ok(alpha[0] >= 0.55 && alpha[0] <= 0.65);
+    assert.equal(alpha[1] >= 0.55 && alpha[1] <= 0.65, false);
+    const source = readFileSync(new URL('../src/c-page-render.mjs', import.meta.url), 'utf8');
+    assert.match(source, /rgba\(0,0,0,\.6\)/);
+    assert.doesNotMatch(source, /data-overlay-scrim/);
   } finally { await browser.close(); }
 });
 
