@@ -273,7 +273,9 @@ function registerManual(config, card, value, queue) {
     if (value.mappings && !Object.hasOwn(value.mappings, need.lang)) continue;
     const resource = config.fonts.resources[config.fonts.faces[need.key]?.[need.lang]];
     if (resource?.licenseReview?.status !== 'confirmed') throw fontError('新提供的字体须明确确认可商用与网页再分发，确认前保持待答');
-    const asset = verifyManualFont(resource, context.configDir, [need]);
+    const asset = verifyManualFont(resource, context.configDir, [need], {
+      substitutions: config.fontSubstitutions?.[need.key], resources: config.fonts.resources,
+    });
     approveFont(queue, context, asset, { ...resource, evidence: resource.licenseReview.evidence, needs: [need] });
   }
 }
