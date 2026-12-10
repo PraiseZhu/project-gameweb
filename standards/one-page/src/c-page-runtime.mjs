@@ -834,6 +834,30 @@ export function runtime() {
         openLink(actionAddress(action.key), true);
         break;
       case 'copy-text': navigator.clipboard?.writeText(action.value).then(() => announce(messages[1]), () => {}); break;
+      case 'play-video': {
+        // issue #236 决办：视频热区在弹窗内原位播放，地址走集中配置 config.videos；
+        // 缺值（null/未配）即占位提示，不跳外链、不静默无反应。
+        const entry = own(config.videos, action.key);
+        const url = entry && typeof entry.url === 'string' ? http(entry.url) : null;
+        const existing = button.querySelector(':scope > [data-video-inline]');
+        if (existing) {
+          const media = existing.querySelector('video');
+          if (media?.paused) media.play().catch(() => {}); else media?.pause();
+          break;
+        }
+        if (!url) { announce(button.dataset.missingVideo || true); break; }
+        const wrap = document.createElement('span');
+        wrap.setAttribute('data-video-inline', '');
+        const media = document.createElement('video');
+        media.controls = true;
+        media.playsInline = true;
+        media.preload = 'metadata';
+        media.src = url.href;
+        wrap.appendChild(media);
+        button.appendChild(wrap);
+        media.play().catch(() => {});
+        break;
+      }
       case 'show-target': case 'hide-target': targets.forEach((target) => hide(target, action.type === 'hide-target')); images(device); break;
       case 'set-state': targets.forEach((target) => setVariant(target, action.value)); break;
     }
