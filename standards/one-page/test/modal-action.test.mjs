@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { compileOnePage } from '../../figma-naming/tool/src/onepage/compile.mjs';
-import { nameListHit, CLOSE_TERMS, SOCIAL_TERMS } from '../../figma-naming/tool/src/onepage/name-list.mjs';
+import { nameListHit, socialLinkKey, CLOSE_TERMS, SOCIAL_TERMS } from '../../figma-naming/tool/src/onepage/name-list.mjs';
 import { deriveObligations, languageLinkKey } from '../src/obligations.mjs';
 import { buildButtonQuestions } from '../src/questions.mjs';
 import { applyAnswers } from '../src/apply-answers.mjs';
@@ -30,6 +30,8 @@ test('名单匹配：关闭、社媒逐词命中，反例不命中', () => {
     ['enclosure', CLOSE_TERMS, false],
   ];
   for (const [text, list, hit] of rows) assert.equal(nameListHit(text, list), hit, text);
+  assert.notEqual(socialLinkKey('1:23'), socialLinkKey('12:3'));
+  assert.equal(socialLinkKey('1:23'), socialLinkKey('1:23'));
 });
 
 const box = { x: 0, y: 0, width: 120, height: 40 };
@@ -46,7 +48,7 @@ test('弹窗按钮：关闭/语言/社媒自动定，普通按钮出关闭选项
   const other = frame('other', 'modal/其它', [
     frame('cross', 'btn/×'),
     frame('plain', 'btn/普通'),
-    frame('soc', 'btn/社媒按钮', [frame('inner', 'btn/社媒-机器人')], { type: 'INSTANCE', componentId: 'soc-a' }),
+    frame('soc', 'btn/社媒按钮', [frame('inner', 'btn/社媒-机器人'), frame('more', 'btn/More@link=inner')], { type: 'INSTANCE', componentId: 'soc-a' }),
     frame('soc2', 'btn/社媒按钮', [], { type: 'INSTANCE', componentId: 'soc-b' }),
   ]);
   const page = frame('page', 'cn_pc', [
@@ -63,9 +65,11 @@ test('弹窗按钮：关闭/语言/社媒自动定，普通按钮出关闭选项
       frame('box', 'grp/关注我们', [frame('icon', 'btn/图标')]),
       frame('menu', 'dropmenu/语言', [frame('pc-en', 'btn/English')]),
     ]),
+    frame('ma', 'modal/A', [frame('xa', 'btn/×', [], { type: 'INSTANCE', componentId: 'x' })]),
+    frame('mb', 'modal/B', [frame('xb', 'btn/×', [], { type: 'INSTANCE', componentId: 'x' })]),
     lang, other,
   ]);
-  const config = { links: { kept: { url: 'https://example.com/discord' } }, bindings: { 'component:old': { action: { type: 'open-link', key: 'social-1', url: 'https://example.com/twitter' } } } };
+  const config = { links: { kept: { url: 'https://example.com/discord' }, inner: { url: null } }, bindings: { 'component:old': { action: { type: 'open-link', key: 'social-1', url: 'https://example.com/twitter' } } } };
   const inv = compileOnePage(page, { requestedNodeId: 'page', config });
   const node = (id) => allOf(inv).find((item) => item.id === id);
   const missing = new Set(inv.issues.filter((issue) => issue.code === 'ACTION_MISSING').map((issue) => issue.nodeId));
@@ -83,6 +87,10 @@ test('弹窗按钮：关闭/语言/社媒自动定，普通按钮出关闭选项
   assert.equal(node('yt1').action.key, node('yt2').action.key);
   assert.notEqual(node('soc').action.key, node('soc2').action.key);
   assert.equal(node('inner').action, null);
+  assert.equal(node('more').action?.type, 'open-link');
+  assert.equal(node('more').action?.url, null);
+  assert.ok(!missing.has('more'));
+  assert.ok(!inv.devTodo.some((row) => row.node?.id === 'more' || row.node?.id === 'inner'));
   assert.equal(node('icon').action.type, 'open-link');
   assert.equal(node('kept').action.key, 'kept');
   assert.equal(node('old').action.key, 'social-1');
@@ -95,7 +103,8 @@ test('弹窗按钮：关闭/语言/社媒自动定，普通按钮出关闭选项
   const cards = buildButtonQuestions({ pc: inv }).questions;
   const ids = cards.flatMap((card) => card.locations.map((loc) => loc.nodeId));
   assert.ok(ids.includes('cross') && ids.includes('plain'));
-  assert.ok(!ids.includes('shut') && !ids.includes('soc') && !ids.includes('inner') && !ids.includes('en'));
+  assert.ok(!ids.includes('shut') && !ids.includes('soc') && !ids.includes('inner') && !ids.includes('more') && !ids.includes('en'));
+  assert.ok(!derived.obligations.some((row) => row.subject?.id === 'more' || row.subject?.id === 'inner'));
   assert.ok(cards.find((card) => card.locations.some((loc) => loc.nodeId === 'cross')).options.some((opt) => opt.id === 'close-modal'));
   const cross = cards.find((card) => card.locations.some((loc) => loc.nodeId === 'cross'));
   const answered = applyAnswers({ config: {}, questions: [{ ...cross, id: 'q-cross' }], inventories: { pc: inv }, answers: [{ id: 'q-cross', fingerprint: cross.fingerprint, value: { choice: 'close-modal' } }] });
@@ -104,4 +113,9 @@ test('弹窗按钮：关闭/语言/社媒自动定，普通按钮出关闭选项
   const again = compileOnePage(page, { requestedNodeId: 'page', config: { ...config, bindings: { ...config.bindings, ...answered.bindings } } });
   assert.equal(allOf(again).find((item) => item.id === 'cross').action.type, 'close-modal');
   assert.equal(allOf(again).find((item) => item.id === 'cross').action.targets[0].id, 'other');
+  const shared = cards.find((card) => card.locations.some((loc) => loc.nodeId === 'xa'));
+  const split = applyAnswers({ config: {}, questions: [{ ...shared, id: 'q-x' }], inventories: { pc: inv }, answers: [{ id: 'q-x', fingerprint: shared.fingerprint, value: { choice: 'close-modal' } }] });
+  assert.equal(split.bindings['node:xa'].action.target, 'modal/A');
+  assert.equal(split.bindings['node:xb'].action.target, 'modal/B');
+  assert.equal(split.bindings['component:x'], undefined);
 });

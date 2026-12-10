@@ -103,6 +103,11 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
       }
     }
   }
+  const answeredLanguageKeys = new Set();
+  for (const item of Object.values(config.dataContract?.obligations || {})) {
+    const value = item?.value;
+    if (value?.action === 'open-link' && value.key && (value.locale || value.language)) answeredLanguageKeys.add(value.key);
+  }
   for (const [end, inventory] of Object.entries(inventories).sort(([a],[b]) => a.localeCompare(b))) {
     const nodes = allNodesOf(inventory);
     const byId = new Map(nodes.map((node) => [node.id,node]));
@@ -190,7 +195,8 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
       // Figma 上的显式动作（@link/@action 等命名来源）是设计师给定的答案：
       // 行走通用外链投影，不进 implicitClick/manual-locale 的语言义务通道。
       && !hasFigmaExplicitAction(node);
-    const linkNodes = nodes.filter((node) => visible(node) && node.action?.type === 'open-link' && !isLanguageRow(node));
+    const insideButton = (node) => ancestorsOf(node, byId).some((parent) => ['btn', 'hot'].includes(parent.role));
+    const linkNodes = nodes.filter((node) => visible(node) && node.action?.type === 'open-link' && !isLanguageRow(node) && !insideButton(node));
     const classify = (node) => {
       const parents = ancestorsOf(node,byId);
       const language = parents.some((parent) => parent.role === 'dropmenu') || /语言|language|locale/i.test(node.label ?? node.name ?? '');
@@ -220,6 +226,8 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
       const { language, social } = classify(node);
       const key = node.action.key ?? null;
       const semantic = node.langs?.length === 1 ? node.langs[0] : null;
+      // 合并语言卡已答过的键：弹窗里的同一行只复用这把键，不再另出语言卡。
+      if (language && answeredLanguageKeys.has(key)) continue;
       const source = sourceOf(node);
       // 同一组件多个实例共用一个答案：社媒按 [end, key, source 变体, langs] 收集整组后统一校验，
       // 不再逐实例成卡。组内任一实例是测试域名或地址不一致 → needs_b2；
@@ -593,10 +601,17 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
     return parts.join('').replace(/\s+/g, '');
   };
   const openedModals = new Set();
+  const languageModalIds = new Set();
   for (const inventory of Object.values(inventories || {})) {
-    for (const node of allNodesOf(inventory)) {
-      if (!['btn', 'hot'].includes(node.role) || node.action?.type !== 'open-modal') continue;
-      for (const target of node.action.targets || []) if (target?.id) openedModals.add(target.id);
+    const nodes = allNodesOf(inventory);
+    const byId = new Map(nodes.map((node) => [node.id, node]));
+    for (const node of nodes) {
+      if (['btn', 'hot'].includes(node.role) && node.action?.type === 'open-modal') {
+        for (const target of node.action.targets || []) if (target?.id) openedModals.add(target.id);
+      }
+      if (node.implicitClick?.kind !== 'lang-option') continue;
+      const modal = ancestorsOf(node, byId).find((parent) => parent.role === 'modal');
+      if (modal?.id) languageModalIds.add(modal.id);
     }
   }
   const manualRows = [];
@@ -619,7 +634,7 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
       if (!['btn', 'hot'].includes(node.role) || node.action || node.implicitClick) continue;
       if (!String(node.scope || '').startsWith('modal:')) continue;
       const modal = ancestorsOf(node, byId).find((parent) => parent.role === 'modal');
-      if (!modal || !openedModals.has(modal.id)) continue;
+      if (!modal || !openedModals.has(modal.id) || !languageModalIds.has(modal.id)) continue;
       const text = buttonText(node, nodes);
       const hit = manualRows.find((item) => item.text === text);
       if (!hit) continue;

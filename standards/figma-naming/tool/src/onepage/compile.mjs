@@ -3,7 +3,7 @@ import { buildInventory, allNodesOf, rebuildInventoryIndexes } from '../inventor
 import { parseOnePageName } from './names.mjs';
 import { parseDataPath, joinDataPath, valuesAtPath } from './paths.mjs';
 import { localeOfSelfName } from './language-selfnames.mjs';
-import { nameListHit, CLOSE_TERMS, SOCIAL_TERMS } from './name-list.mjs';
+import { nameListHit, socialLinkKey, CLOSE_TERMS, SOCIAL_TERMS } from './name-list.mjs';
 import { CONTRACT_VERSION, INVENTORY_SCHEMA, CAPABILITIES, ACTION_TYPES, ROLE_BEHAVIOR, diagnostic, nodeSectionNumber, CONFIG_KEYS, FONT_RESOURCE_REQUIRED, LANG_CODES, PAGINATION_ENDS } from '../../../spec/onepage.mjs';
 import { foregroundWarnings } from '../foreground-diagnostic.mjs';
 import { variantPropertyPairs, variantPropertyRaw } from '../lang-axis.mjs';
@@ -552,7 +552,8 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
       }
       n.action = out;
     }
-    if (n.action?.type === 'open-link' && n.action.url === null) {
+    const nestedInButton = ancestors(n).some((item) => product(item) && ['btn', 'hot'].includes(item.role));
+    if (n.action?.type === 'open-link' && n.action.url === null && !nestedInButton) {
       const sec = [...ancestors(n), n].reverse().find((item) => item.role === 'sec');
       const number = sectionNumber(sec);
       devTodo.push({
@@ -659,7 +660,7 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
       } else {
         const blob = [ownName, ...chain.filter((item) => ['list', 'grp'].includes(item.role)).map((item) => `${item.name ?? ''} ${item.label ?? ''}`)].join('\n');
         if (nameListHit(blob, SOCIAL_TERMS)) {
-          const key = 's' + String(n.componentId || n.id).replace(/[^a-zA-Z0-9]+/g, '');
+          const key = socialLinkKey(n.componentId || n.id);
           n.action = { type: 'open-link', key, url: null, source: 'inferred:name-list' };
           devTodo.push({ kind: 'link-url-pending', node: refOf(n), key, section: null, source: 'inferred:name-list' });
         } else fail('ACTION_MISSING', n, '点击入口缺明确动作');

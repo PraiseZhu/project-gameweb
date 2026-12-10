@@ -7,6 +7,10 @@ export const SOCIAL_TERMS = Object.freeze([
   'Reddit', 'Telegram', 'LINE', 'KakaoTalk', 'Twitch',
 ]);
 
+export function socialLinkKey(id) {
+  return 's' + Buffer.from(String(id ?? ''), 'utf8').toString('hex');
+}
+
 export function nameListHit(text, terms) {
   const raw = String(text ?? '');
   for (const term of terms || []) {

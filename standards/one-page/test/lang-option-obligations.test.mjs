@@ -9,6 +9,7 @@ import {
 } from '../src/obligations.mjs';
 import { aggregateLinkTodos } from '../src/b-collect.mjs';
 import { applyAnswers } from '../src/apply-answers.mjs';
+import { buildButtonQuestions } from '../src/questions.mjs';
 import { LANG_CODES } from '../src/validate-inputs.mjs';
 import {
   langCodeOf,
@@ -498,19 +499,39 @@ test('评审二轮阻断 3 回归：同 key 多位置人工 locale——一致�
 test('按钮打开的弹窗里，不在自称表的行并入同文字的那张人工卡', () => {
   const { inventory } = dropmenuFixture();
   const scopeName = 'modal:m1';
-  inventory.attachments.modals = [{ id: 'm1', nodes: [
-    { id: 'm1', scope: scopeName, role: 'modal', label: '语言', name: 'modal/语言', status: 'determined', type: 'FRAME' },
-    { id: 'mb', scope: scopeName, role: 'btn', label: '切换语言', name: 'btn/切换语言', status: 'determined', type: 'INSTANCE', parentId: 'm1', ancestorIds: ['m1'], componentId: 'lang-row' },
-    { id: 'mt', scope: scopeName, role: 'copy', type: 'TEXT', status: 'determined', parentId: 'mb', ancestorIds: ['m1', 'mb'], text: { characters: '한국인' } },
-  ] }];
-  inventory.nodes.push({ id: 'opener', scope: 'page', role: 'btn', status: 'determined', action: { type: 'open-modal', targets: [{ id: 'm1' }] } });
+  inventory.attachments.modals = [
+    { id: 'm1', nodes: [
+      { id: 'm1', scope: scopeName, role: 'modal', label: '语言', name: 'modal/语言', status: 'determined', type: 'FRAME' },
+      { id: 'me', scope: scopeName, role: 'btn', label: 'English', name: 'btn/English', status: 'determined', type: 'INSTANCE', parentId: 'm1', ancestorIds: ['m1'], componentId: 'lang-row', implicitClick: { kind: 'lang-option', modal: { id: 'm1', scope: scopeName }, locale: 'en' } },
+      { id: 'mb', scope: scopeName, role: 'btn', label: '切换语言', name: 'btn/多语言切换', status: 'determined', type: 'INSTANCE', parentId: 'm1', ancestorIds: ['m1'], componentId: 'lang-row' },
+      { id: 'mt', scope: scopeName, role: 'copy', type: 'TEXT', status: 'determined', parentId: 'mb', ancestorIds: ['m1', 'mb'], text: { characters: '한국인' } },
+    ] },
+    { id: 'm2', nodes: [
+      { id: 'm2', scope: 'modal:m2', role: 'modal', label: '其它', name: 'modal/其它', status: 'determined', type: 'FRAME' },
+      { id: 'plain', scope: 'modal:m2', role: 'btn', label: '普通', name: 'btn/普通', status: 'determined', type: 'INSTANCE', parentId: 'm2', ancestorIds: ['m2'], componentId: 'plain' },
+      { id: 'pt', scope: 'modal:m2', role: 'copy', type: 'TEXT', status: 'determined', parentId: 'plain', ancestorIds: ['m2', 'plain'], text: { characters: '한국인' } },
+    ] },
+  ];
+  inventory.nodes.push(
+    { id: 'opener', scope: 'page', role: 'btn', status: 'determined', action: { type: 'open-modal', targets: [{ id: 'm1' }] } },
+    { id: 'opener2', scope: 'page', role: 'btn', status: 'determined', action: { type: 'open-modal', targets: [{ id: 'm2' }] } },
+  );
   const cards = obligationCards(derive(inventory)).filter((card) => card.object === 'variant-action');
   assert.equal(cards.length, 1);
   assert.ok(cards[0].locations.some((loc) => loc.nodeId === 'mb'));
+  assert.ok(!cards[0].locations.some((loc) => loc.nodeId === 'plain'));
+  const buttonIds = buildButtonQuestions({ pc: inventory }).questions.flatMap((card) => card.locations.map((loc) => loc.nodeId));
+  assert.ok(buttonIds.includes('plain') && !buttonIds.includes('mb'));
   const applied = applyAnswers({
     config: {}, questions: cards, inventories: { pc: inventory },
     answers: [{ id: cards[0].id, fingerprint: cards[0].fingerprint, value: { ...cards[0].options.find((opt) => opt.id === 'switch-language').value, locale: 'ko' } }],
   });
+  const key = cards[0].options.find((opt) => opt.id === 'switch-language').value.key;
   assert.equal(applied.bindings['node:mb'].action.url, null);
-  assert.equal(applied.bindings['node:mb'].action.key, cards[0].options.find((opt) => opt.id === 'switch-language').value.key);
+  assert.equal(applied.bindings['node:mb'].action.key, key);
+  inventory.attachments.modals[0].nodes.find((node) => node.id === 'mb').action = { ...applied.bindings['node:mb'].action, source: 'config.bindings:action' };
+  const again = obligationCards(derive(inventory, applied));
+  assert.ok(!again.some((card) => card.object === 'language-action' && card.locations.some((loc) => loc.nodeId === 'mb')));
+  const settled = derive(inventory, applied).obligations.find((row) => row.kind === 'language-action' && row.status === 'determined' && row.contract?.language === 'kr');
+  assert.equal(settled.contract.key, key);
 });

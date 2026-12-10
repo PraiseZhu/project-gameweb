@@ -45,13 +45,11 @@ function buttonBindKeys(card) {
   return [...new Set((card.locations || []).map((loc) => (loc.nodeId ? `node:${loc.nodeId}` : null)).filter(Boolean))];
 }
 
-function modalTargetOf(inventories, card) {
-  for (const loc of card.locations || []) {
-    for (const inv of Object.values(inventories || {})) {
-      const byId = nodeById(inv);
-      const host = ancestorsOf(byId.get(loc.nodeId), byId).find((parent) => parent.role === 'modal');
-      if (host?.label) return `modal/${host.label}`;
-    }
+function modalTargetOf(inventories, nodeId) {
+  for (const inv of Object.values(inventories || {})) {
+    const byId = nodeById(inv);
+    const host = ancestorsOf(byId.get(nodeId), byId).find((parent) => parent.role === 'modal');
+    if (host?.label) return `modal/${host.label}`;
   }
   return null;
 }
@@ -64,6 +62,17 @@ function applyButtonAction(config, card, value, style, inventories) {
     return;
   }
   if (!config.bindings) config.bindings = {};
+  if (choice === 'close-modal') {
+    const locs = (card.locations || []).filter((loc) => loc.nodeId);
+    if (!locs.length) throw new StoppedError('answer-invalid', `${card.id} 需要所在弹窗`);
+    for (const loc of locs) {
+      const modal = modalTargetOf(inventories, loc.nodeId);
+      if (!modal) throw new StoppedError('answer-invalid', `${card.id} 需要所在弹窗`);
+      const ref = `node:${loc.nodeId}`;
+      config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'close-modal', target: modal } };
+    }
+    return;
+  }
   for (const ref of buttonBindKeys(card)) {
     if (choice === 'open-link') {
       const key = value.linkKey || card.suggestedLinkKey || suggestLinkKey(card.object, style);
@@ -92,10 +101,6 @@ function applyButtonAction(config, card, value, style, inventories) {
     } else if (choice === 'copy-text') {
       if (typeof value.value !== 'string') throw new StoppedError('answer-invalid', `${card.id} 需要 value`);
       config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'copy-text', value: value.value } };
-    } else if (choice === 'close-modal') {
-      const modal = value.modal || modalTargetOf(inventories, card);
-      if (!modal) throw new StoppedError('answer-invalid', `${card.id} 需要所在弹窗`);
-      config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'close-modal', target: modal } };
     } else {
       throw new StoppedError('answer-invalid', `${card.id} 不支持的按钮选项 ${choice}`);
     }
