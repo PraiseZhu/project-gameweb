@@ -110,6 +110,8 @@ function verifyFontFiles(config, index, payloads, languages, nodesByEnd) {
   const referenced = new Set();
   requireAt(Array.isArray(index?.faces) && object(index?.resources), path, '字体索引缺失');
   const mappings = Object.create(null);
+  const substitutions = Object.create(null);
+  const fallbackRefs = new Set();
   for (const face of index.faces) {
     requireAt(typeof face.key === 'string' && !Object.hasOwn(mappings, face.key) && same(Object.keys(face.langs ?? {}).sort(), [...languages].sort()), path, '字重或语言映射重复/缺失');
     mappings[face.key] = Object.create(null);
@@ -120,7 +122,31 @@ function verifyFontFiles(config, index, payloads, languages, nodesByEnd) {
       mappings[face.key][lang] = info.resource;
       referenced.add(info.resource);
     }
+    if (face.substitution) {
+      requireAt(object(face.substitution) && typeof face.substitution.reason === 'string' && face.substitution.reason.trim()
+        && Array.isArray(face.substitution.fallbacks) && face.substitution.fallbacks.length > 0, path, '字体补位链形状无效');
+      substitutions[face.key] = { reason: face.substitution.reason, fallbacks: [] };
+      for (const fallback of face.substitution.fallbacks) {
+        const resource = index.resources[fallback.resource];
+        requireAt(resource && fallback.digest === resource.sha256, path, '补位链引用缺失或摘要不一致');
+        substitutions[face.key].fallbacks.push(fallback.resource);
+        fallbackRefs.add(fallback.resource);
+        referenced.add(fallback.resource);
+      }
+    }
   }
+  const exports = index.exports ?? [];
+  requireAt(Array.isArray(exports), path, '图片字体导出索引无效');
+  for (const item of exports) {
+    requireAt(typeof item.key === 'string' && !Object.hasOwn(mappings, item.key) && !Object.hasOwn(substitutions, item.key)
+      && typeof item.reason === 'string' && item.reason.trim() && Array.isArray(item.nodes) && item.nodes.length > 0, path, '图片字体导出声明无效');
+    substitutions[item.key] = { reason: item.reason, export: 'image' };
+    for (const target of item.nodes) {
+      const node = nodesByEnd[target.end]?.get(target.nodeId);
+      requireAt(node && node.scope === target.scope && node.text?.characters === target.alt, path, '图片字体导出文字位置或 alt 不一致');
+    }
+  }
+  requireAt(same(config.fontSubstitutions ?? {}, substitutions), path, '字体补位声明与 B2 字体审计不一致');
   requireAt(same([...referenced].sort(), Object.keys(index.resources).sort()), path, '存在未使用字体');
   const fontPaths = new Set();
   const resources = Object.create(null);
@@ -130,7 +156,9 @@ function verifyFontFiles(config, index, payloads, languages, nodesByEnd) {
       && payloads.has(file) && byteDigest(payloads.get(file)) === sha256
       && info.digest === 'sha256:' + sha256
       && typeof info.source === 'string' && info.source.trim() && typeof info.license === 'string' && info.license.trim()
-      && (!info.licenseReview || (info.licenseReview.status === 'confirmed' && info.licenseReview.evidence)), path, '字体路径、原文件摘要、来源或许可无效');
+      && (!info.licenseReview || (info.licenseReview.status === 'confirmed' && info.licenseReview.evidence))
+      && (!fallbackRefs.has(key) || (info.licenseReview?.status === 'confirmed' && typeof info.licenseReview.evidence === 'string' && info.licenseReview.evidence.trim())),
+    path, '字体路径、原文件摘要、来源或许可无效');
     fontPaths.add(file);
     resources[key] = { ...info, file };
   }
@@ -180,7 +208,7 @@ function checkContents(payloads, manifest, consumer, legacy) {
       }
     }
     inventories[end] = inventory;
-    nodesByEnd[end] = new Set(nodes.map((node) => node.id));
+    nodesByEnd[end] = new Map(nodes.map((node) => [node.id, node]));
     rejectTestData(inventory, path);
   }
   if (!legacy) requireAt(same(read(PACK_FILES.obligations), deriveObligations({ inventories, scope, config, upstream })),

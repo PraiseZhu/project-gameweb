@@ -35,24 +35,30 @@ function inLanguage(node, byId, baseLanguage) {
   return true;
 }
 
-function copyFonts(input, nodes, root) {
+export function copyFonts(input, nodes, root) {
   const { baseLanguage } = input.manifest.scope;
   const { faces, resources } = checkedRead(input, PACK_FILES.fonts);
   const selected = new Map();
+  const add = (key, face, order) => {
+    const stacks = selected.get(key) ?? new Map();
+    stacks.set(face, Math.min(order, stacks.get(face) ?? Number.POSITIVE_INFINITY));
+    selected.set(key, stacks);
+  };
   for (const face of faces) {
     if (!face.locations.some((loc) => loc.characters?.trim() && inLanguage(nodes[loc.end].get(loc.nodeId), nodes[loc.end], baseLanguage))) continue;
     const key = face.langs[baseLanguage].resource;
-    const keys = selected.get(key) ?? [];
-    keys.push(face.key);
-    selected.set(key, keys);
+    if (key) add(key, face.key, 0);
+    for (const [index, fallback] of (face.substitution?.fallbacks ?? []).entries()) add(fallback.resource, face.key, index + 1);
   }
-  return [...selected].sort(([left], [right]) => left.localeCompare(right)).map(([key, faces]) => {
+  const includeStackPositions = faces.some((face) => face.substitution?.fallbacks?.length);
+  return [...selected].sort(([left], [right]) => left.localeCompare(right)).map(([key, stacks]) => {
     const info = resources[key];
     const basename = info.sha256 + '.' + info.format;
     const file = write(root, 'css/font/' + basename, input.payloads.get(info.path));
     requireAssets(file.sha256 === info.sha256, '字体复制后 SHA-256 不符');
     const license = write(root, 'css/font/' + basename + '.license.txt', info.license);
-    return { ...file, faces: faces.sort(), source: info.source, language: baseLanguage, license };
+    return { ...file, faces: [...stacks.keys()].sort(), ...(includeStackPositions ? { faceStacks: [...stacks].map(([face, order]) => ({ face, order })) } : {}),
+      source: info.source, language: baseLanguage, license };
   });
 }
 
@@ -109,10 +115,33 @@ function matchesBox(image, box, format, sourceNode = null) {
   return false;
 }
 
-async function exportAssets(input, nodes, root, options) {
+export async function exportAssets(input, nodes, root, options) {
   const scope = input.manifest.scope;
   const inventories = Object.fromEntries(input.ends.map((end) => [end,checkedRead(input,endFile(end)).inventory]));
   const plans = assetPlan(inventories).filter((item) => inLanguage(nodes[item.end].get(item.nodeId), nodes[item.end], scope.baseLanguage));
+  const fonts = checkedRead(input, PACK_FILES.fonts);
+  const plansByNode = new Map(plans.map((item) => [item.end + ':' + item.nodeId, item]));
+  const exportTextNodes = new Map();
+  for (const face of fonts.exports ?? []) for (const target of face.nodes ?? []) {
+    const node = nodes[target.end]?.get(target.nodeId);
+    if (!node || !inLanguage(node, nodes[target.end], scope.baseLanguage)) continue;
+    requireAssets(node.text?.characters === target.alt, '按图片导出的字体节点文字与 B3 不一致：' + target.nodeId);
+    const byId = nodes[target.end];
+    const owner = [...(node.ancestorIds ?? [])].reverse().map((id) => byId.get(id))
+      .find((ancestor) => ancestor?.role === 'img' && plansByNode.has(target.end + ':' + ancestor.id));
+    requireAssets(owner, '按图片导出的字体节点缺少 img/ 素材宿主：' + target.nodeId);
+    const plan = plansByNode.get(target.end + ':' + owner.id);
+    const excluded = new Set(plan.exportPolicy?.excludeTextIds ?? []);
+    excluded.add(node.id);
+    plan.exportPolicy = { ...(plan.exportPolicy ?? {}), excludeTextIds: [...excluded].sort() };
+    const ref = target.end + ':' + target.scope + ':' + target.nodeId;
+    const current = exportTextNodes.get(ref) ?? { node, end: target.end, faces: new Set() };
+    current.faces.add(face.key);
+    exportTextNodes.set(ref, current);
+  }
+  for (const { node, end, faces: keys } of exportTextNodes.values()) plans.push({ end, scope: node.scope, nodeId: node.id,
+    fileKey: inventories[end]?.fileKey ?? scope.fileKey, visualFingerprint: node.visualFingerprint,
+    exportPolicy: { kind: 'font-text-image' }, fontExportText: { alt: node.text.characters, faces: [...keys].sort() } });
   return exportSelectedAssets({ scope, plans, nodes, root, options });
 }
 
@@ -244,6 +273,10 @@ export async function exportSelectedAssets({ scope, plans, nodes, root, options 
       continue;
     }
     if (useBatch) {
+      if (item.fontExportText) {
+        batchPngRel.push(item.nodeId);
+        continue;
+      }
       const abs = item.exportPolicy?.kind === 'button-artwork' || ['img', 'bg', 'kv'].includes(node.role);
       const isSvg = !svgFallbackReason(sourceNode);
       if (isSvg) (abs ? batchSvgAbs : batchSvgRel).push(item.nodeId);
@@ -272,6 +305,16 @@ export async function exportSelectedAssets({ scope, plans, nodes, root, options 
     };
     const facts = { end: item.end, module: moduleOf(node, byId), layer: node.name, nodeId: item.nodeId, box,
       visualFingerprint: item.visualFingerprint, source: { fileKey: scope.fileKey, fileVersion: scope.fileVersion } };
+
+    if (item.fontExportText) {
+      const path = 'assets/' + id + '.png';
+      const file = write(root, path, await getRender(item.nodeId, 'png', false));
+      const image = inspectImage('png', join(root, path), options);
+      requireAssets(matchesBox(image, box, 'png', sourceNode), '按字体面导出的 PNG 尺寸与原文字节点不符（' + item.nodeId + '）');
+      assets.push({ ...facts, ...file, ...image, format: 'png', fallbackReason: null,
+        fontExportText: { ...item.fontExportText, alt: item.fontExportText.alt } });
+      continue;
+    }
 
     if (subtreesByItem.has(item)) {
       const subtrees = subtreesByItem.get(item);

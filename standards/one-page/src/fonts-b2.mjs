@@ -213,15 +213,17 @@ export function uniqueMatchingResource(resources, face, configDir) {
 // 配置写入三态：缺失(absent)可自动补 / 已有合法值保留 /
 // 显式坏 shape(字符串、数组、非对象 faces/resources)原样保留交 compiler 出 FONT_CONFIG。
 // 只有资源恰好唯一有效命中才写；未命中/歧义不造空 face、不改配置形状。
-export function autoReuseFonts(fonts, inventories, configDir, languages, baseLanguage = 'cn') {
+export function autoReuseFonts(fonts, inventories, configDir, languages, baseLanguage = 'cn', substitutions = null) {
   if (!fonts || typeof fonts !== 'object' || Array.isArray(fonts)) return fonts;
   const next = structuredClone(fonts);
   if (next.faces == null) return next; // 无 faces 容器不造（absent 保持 absent）
   if (typeof next.faces !== 'object' || Array.isArray(next.faces)) return next; // 坏容器不覆盖
   if (next.resources == null || typeof next.resources !== 'object' || Array.isArray(next.resources)) return next;
   const collected = collectFaces(inventories);
+  const excluded = fontImageExportNodes(inventories, substitutions, collected.faces);
+  const faces = withoutExportedLocations(collected.faces, excluded);
   const langs = listTargetLangs(languages, baseLanguage);
-  for (const face of collected.faces) {
+  for (const face of faces) {
     const key = faceKey(face.family, face.weight);
     const hasFace = Object.hasOwn(next.faces, key);
     const existing = hasFace ? next.faces[key] : null;
@@ -241,13 +243,15 @@ export function buildFontQuestions(inventories, {
   languages,
   baseLanguage = 'cn',
   fonts = {},
+  substitutions = null,
   answeredFaces = new Set(),
   discovery,
 } = {}) {
   const langs = listTargetLangs(languages, baseLanguage);
   const foreign = langs.filter((lang) => lang !== (baseLanguage || 'cn'));
   const collected = collectFaces(inventories);
-  const faces = collected.faces;
+  const excluded = fontImageExportNodes(inventories, substitutions, collected.faces);
+  const faces = withoutExportedLocations(collected.faces, excluded);
   const questions = [];
   const blockers = [];
   const mapping = fonts.faces || {};
@@ -392,25 +396,116 @@ export function verifyCandidate(option) {
   return selected;
 }
 
-export function verifyManualFont(resource, configDir, needs) {
+export function verifyManualFont(resource, configDir, needs, { substitutions = null, resources = {} } = {}) {
   const resolved = resolveFontFile(resource, configDir);
   if (!resolved.ok) throw new Error(resolved.missing);
   const intended = pathResolve(realpathSync(configDir), resource.file);
   if (intended !== resolved.path) throw new Error('不得用软链提供字体');
   const asset = readFontAsset(resolved.path);
-  if (asset.identity.sha256 !== normalizeDigest(resource.digest) || asset.identity.container !== resource.format
-    || needs.some((need) => !identityMatches(asset.identity, need) || coverageGaps(asset, need).length)) throw new Error('手工字体的摘要、真实身份、字重、容器或字形覆盖不符');
+  const substitution = validFontSubstitution(substitutions);
+  if (asset.identity.sha256 !== normalizeDigest(resource.digest) || asset.identity.container !== resource.format || !asset.identity.ok
+    || needs.some((need) => !identityMatches(asset.identity, need) || !fileCoversWeight(asset.identity, need.weight))) {
+    throw new Error('手工字体的摘要、真实身份、字重或容器不符');
+  }
+  for (const need of needs) {
+    let missing = coverageGaps(asset, need);
+    for (const ref of substitution?.fallbacks ?? []) {
+      const fallback = resources[ref];
+      if (!sourceLicenseOk(fallback, ref, { requireConfirmedEvidence: true }).ok) throw new Error('补位资源许可未确认：' + ref);
+      const file = resolveFontFile(fallback, configDir);
+      if (!file.ok) throw new Error('补位资源文件无效：' + ref);
+      const bytes = readRegularFontFile(file.path);
+      const identity = inspectFontBytes(bytes);
+      if (sha256File(bytes) !== normalizeDigest(fallback.digest) || identity.container !== fallback.format
+        || !identity.ok || !fileCoversWeight(identity, need.weight)) throw new Error('补位资源摘要、身份、字重或容器不符：' + ref);
+      if (missing.length) missing = missingGlyphs(bytes, missing.join(''));
+    }
+    if (missing.length) throw new Error('手工字体与补位链仍缺字：' + missing.join(' '));
+  }
   return asset;
 }
 
+function validFontSubstitution(substitution) {
+  if (!object(substitution) || typeof substitution.reason !== 'string' || !substitution.reason.trim()) return null;
+  if (substitution.export === 'image' && !Object.hasOwn(substitution, 'fallbacks')) return { reason: substitution.reason, export: 'image' };
+  if (!Object.hasOwn(substitution, 'export') && Array.isArray(substitution.fallbacks)
+    && substitution.fallbacks.length > 0 && substitution.fallbacks.every((ref) => typeof ref === 'string' && ref.trim())
+    && new Set(substitution.fallbacks).size === substitution.fallbacks.length) {
+    return { reason: substitution.reason, fallbacks: [...substitution.fallbacks] };
+  }
+  return null;
+}
+
+function fontImageExportNodes(inventories, substitutions, faces = collectFaces(inventories).faces) {
+  const refs = new Set();
+  for (const face of faces) {
+    if (validFontSubstitution(substitutions?.[faceKey(face.family, face.weight)])?.export !== 'image') continue;
+    for (const location of face.locations) refs.add(location.end + ':' + location.nodeId);
+  }
+  return refs;
+}
+
+function withoutExportedLocations(faces, excluded) {
+  return faces.map((face) => ({ ...face, locations: face.locations.filter((location) => !excluded.has(location.end + ':' + location.nodeId)) }))
+    .filter((face) => face.locations.length > 0);
+}
+
+function validateFontSubstitutions(substitutions, faces, resources) {
+  const blockers = [];
+  const valid = new Map();
+  if (substitutions == null) return { blockers, valid };
+  if (!object(substitutions)) return { blockers: [{ code: 'FONT_CONFIG', object: 'fontSubstitutions', missing: 'fontSubstitutions 必须是对象' }], valid };
+  const known = new Set(faces.map((face) => faceKey(face.family, face.weight)));
+  for (const [key, declaration] of Object.entries(substitutions)) {
+    const locations = faces.find((face) => faceKey(face.family, face.weight) === key)?.locations ?? [];
+    const shape = object(declaration) && Object.keys(declaration).every((field) => ['reason', 'fallbacks', 'export'].includes(field))
+      ? validFontSubstitution(declaration) : null;
+    const problem = (missing) => blockers.push({ code: 'FONT_CONFIG', object: key, missing, locations });
+    if (!known.has(key)) problem('补位声明引用了稿中不存在的字体面');
+    if (!shape) {
+      problem('字体补位声明必须包含非空 reason，并且只选择 fallbacks 或 export:"image" 其中一种');
+      continue;
+    }
+    if (shape.fallbacks) {
+      const missing = shape.fallbacks.filter((ref) => !object(resources[ref]));
+      if (missing.length) {
+        problem('补位资源未登记：' + missing.join('、'));
+        continue;
+      }
+    }
+    if (known.has(key)) valid.set(key, shape);
+  }
+  return { blockers, valid };
+}
+
 export function discoverFonts({ inventories, languages, baseLanguage = 'cn', translations, configDir,
-  fonts, fontDiscovery, rejected = {} }) {
+  fonts, fontDiscovery, substitutions = null, rejected = {} }) {
   const result = { fonts, questions: [], blockers: [], missing: [] };
   if (!configDir || fontDiscovery === false || (fonts !== undefined && (!object(fonts) || !object(fonts.faces) || !object(fonts.resources)))) return result;
   const options = { libraryDir: pathResolve(configDir, '../../fonts-library'), ...fontDiscovery };
   const next = structuredClone(fonts ?? { faces: {}, resources: {} });
-  const needs = collectFaces(inventories).faces.flatMap((face) => listTargetLangs(languages, baseLanguage)
-    .map((lang) => makeNeed(face, lang, translations, baseLanguage)));
+  const collected = collectFaces(inventories);
+  const excluded = fontImageExportNodes(inventories, substitutions, collected.faces);
+  const needs = withoutExportedLocations(collected.faces, excluded)
+    .flatMap((face) => listTargetLangs(languages, baseLanguage).map((lang) => makeNeed(face, lang, translations, baseLanguage)))
+    .map((need) => {
+      const fallbackRefs = validFontSubstitution(substitutions?.[need.key])?.fallbacks ?? [];
+      let glyphs = need.glyphs;
+      for (const ref of fallbackRefs) {
+        try {
+          const resource = next.resources[ref];
+          if (!sourceLicenseOk(resource, ref, { requireConfirmedEvidence: true }).ok) continue;
+          const file = resolveFontFile(resource, configDir);
+          if (!file.ok) continue;
+          const bytes = readRegularFontFile(file.path);
+          const identity = inspectFontBytes(bytes);
+          if (sha256File(bytes) !== normalizeDigest(resource.digest) || resource.format !== identity.container
+            || !identity.ok || !fileCoversWeight(identity, need.weight)) continue;
+          glyphs = missingGlyphs(bytes, glyphs.join(''));
+        } catch { /* invalid fallbacks do not reduce candidate coverage requirements */ }
+      }
+      return glyphs === need.glyphs ? need : { ...need, glyphs };
+    });
   const relevant = needs.filter(({ key, lang }) => !Object.hasOwn(next.faces, key)
     || (object(next.faces[key]) && (!Object.hasOwn(next.faces[key], lang) || managedFont(next.faces[key][lang]))));
   if (!relevant.length) return result;
@@ -510,13 +605,19 @@ function licenseReviewNote(resource, ref) {
   return `许可再分发待确认（资源 ${ref}），需明确确认证据（licenseReview: status=pending${text ? ` ${text}` : ''}）`;
 }
 
-function sourceLicenseOk(resource, ref) {
+function sourceLicenseOk(resource, ref, { requireConfirmedEvidence = false } = {}) {
   const base = typeof resource?.source === 'string' && resource.source.trim()
     && typeof resource?.license === 'string' && resource.license.trim();
   if (!base) return { ok: false, note: `缺来源或许可说明（资源 ${ref}）` };
   if (licenseRisk(resource.license)) return { ok: false, note: '许可明确含非商用或需授权等限制（资源 ' + ref + '）' };
   const pending = licenseReviewNote(resource, ref);
   if (pending) return { ok: false, note: pending };
+  if (requireConfirmedEvidence) {
+    const review = licenseReviewSummary(resource);
+    if (review?.status !== 'confirmed' || !review.evidence) {
+      return { ok: false, note: '补位资源许可未确认（资源 ' + ref + '）：需 licenseReview.status=confirmed 且 evidence 非空' };
+    }
+  }
   // 裸 licenseConfirmed=true 而没有 licenseReview 的 confirmed+evidence：不得放行
   if (resource?.licenseConfirmed === true && !licenseReviewSummary(resource)) {
     return { ok: false, note: `许可确认缺少确认依据（资源 ${ref}）：裸 licenseConfirmed=true 不是证据，需 licenseReview.status=confirmed 且 evidence 非空` };
@@ -538,10 +639,16 @@ export function checkFontFiles({
   const seenFiles = new Set();
   const identities = new Map();
   const collected = collectFaces(inventories);
-  const faces = collected.faces;
+  const excluded = fontImageExportNodes(inventories, substitutions, collected.faces);
+  const activeFaces = withoutExportedLocations(collected.faces, excluded);
+  const exportFaceKeys = new Set(collected.faces.filter((face) => validFontSubstitution(substitutions?.[faceKey(face.family, face.weight)])?.export === 'image')
+    .map((face) => faceKey(face.family, face.weight)));
+  const faces = [...activeFaces, ...collected.faces.filter((face) => exportFaceKeys.has(faceKey(face.family, face.weight)))];
   const mapping = fonts.faces || {};
   const resources = fonts.resources || {};
   const langs = listTargetLangs(languages, baseLanguage);
+  const substitutionCheck = validateFontSubstitutions(substitutions, collected.faces, resources);
+  blockers.push(...substitutionCheck.blockers);
   for (const gap of collected.styleGaps) {
     blockers.push({
       code: 'FONT_STYLE_MISSING',
@@ -553,6 +660,8 @@ export function checkFontFiles({
   }
   for (const face of faces) {
     const key = faceKey(face.family, face.weight);
+    const substitution = substitutionCheck.valid.get(key);
+    if (substitution?.export === 'image') continue;
     const current = mapping[key] || {};
     for (const lang of langs) {
       const ref = current[lang];
@@ -658,8 +767,6 @@ export function checkFontFiles({
         });
         continue;
       }
-      const sub = substitutions && typeof substitutions === 'object' ? substitutions[key] : null;
-      const approvedSub = Boolean(sub && typeof sub.reason === 'string' && sub.reason.trim());
       if (!identity.ok) {
         blockers.push({
           code: 'FONT_IDENTITY',
@@ -668,7 +775,7 @@ export function checkFontFiles({
           missing: `无法读取字体身份（资源 ${ref}）`,
           locations: face.locations,
         });
-      } else if (!namesMatchFace(identity, face.family) && !approvedSub) {
+      } else if (!namesMatchFace(identity, face.family)) {
         blockers.push({
           code: 'FONT_IDENTITY',
           object: key,
@@ -712,20 +819,47 @@ export function checkFontFiles({
         });
         continue;
       }
-      if (!needed) continue;
-      if (missing.length && approvedSub && Array.isArray(sub.fallbackResources) && configDir) {
-        for (const fbRef of sub.fallbackResources) {
-          const fbRes = resources[fbRef];
-          if (!fbRes?.file || !missing.length) continue;
-          try {
-            const fbResolved = resolveFontFile(fbRes, configDir);
-            if (!fbResolved.ok) continue;
-            const fbBuf = readFileSync(fbResolved.path);
-            if (normalizeDigest(fbRes.digest) !== sha256File(fbBuf)) continue;
-            missing = missingGlyphs(fbBuf, missing.join(''));
-          } catch { /* keep missing */ }
+      const fallbackBuffers = [];
+      for (const fbRef of substitution?.fallbacks ?? []) {
+        const fbRes = resources[fbRef];
+        const source = sourceLicenseOk(fbRes, fbRef, { requireConfirmedEvidence: true });
+        if (!source.ok) blockers.push({ code: 'FONT_SOURCE', object: key, lang, missing: source.note, locations: face.locations });
+        const fbResolved = resolveFontFile(fbRes, configDir);
+        if (!fbResolved.ok) {
+          blockers.push({ code: 'FONT_FILE', object: key, lang, missing: '补位资源 ' + fbRef + '：' + fbResolved.missing, locations: face.locations });
+          continue;
         }
+        let fbBuf;
+        try { fbBuf = readRegularFontFile(fbResolved.path); }
+        catch (error) {
+          blockers.push({ code: 'FONT_FILE', object: key, lang, missing: '补位资源 ' + fbRef + ' 无法读取：' + error.message, locations: face.locations });
+          continue;
+        }
+        const fbDigest = sha256File(fbBuf);
+        if (!seenFiles.has(fbResolved.path)) {
+          seenFiles.add(fbResolved.path);
+          fontInputs.push({ kind: 'font-file', path: fbResolved.path, digest: fbDigest, version: fbDigest });
+        }
+        const fbIdentity = inspectFontBytes(fbBuf);
+        identities.set(fbRef, fbIdentity);
+        if (normalizeDigest(fbRes.digest) !== fbDigest) blockers.push({ code: 'FONT_DIGEST', object: key, lang,
+          missing: '补位字体 digest 不符（资源 ' + fbRef + '）', locations: face.locations });
+        if (typeof fbRes.format !== 'string' || !fbRes.format.trim() || !fbIdentity.container
+          || fbRes.format.trim().toLowerCase() !== fbIdentity.container) blockers.push({ code: 'FONT_FORMAT', object: key, lang,
+          missing: '补位字体 format=' + fbRes.format + ' 与文件真实容器格式 ' + fbIdentity.container + ' 不符（资源 ' + fbRef + '）', locations: face.locations });
+        if (!fbIdentity.ok || fbIdentity.packed || !fileCoversWeight(fbIdentity, face.weight)) {
+          blockers.push({ code: 'FONT_IDENTITY', object: key, lang, missing: '补位字体身份或字重不符（资源 ' + fbRef + '）', locations: face.locations });
+          continue;
+        }
+        if (needed) fallbackBuffers.push(fbBuf);
       }
+      if (needed) for (const fbBuf of fallbackBuffers) {
+        if (!missing.length) break;
+        try { missing = missingGlyphs(fbBuf, missing.join('')); }
+        catch (error) { blockers.push({ code: 'FONT_FILE', object: key, lang,
+          missing: '无法读取补位字体字符表：' + error.message, locations: face.locations }); }
+      }
+      if (!needed) continue;
       if (missing.length) {
         const hits = parts.filter((row) => missing.some((ch) => row.text.includes(ch))).map((row) => row.loc);
         blockers.push({
@@ -739,7 +873,7 @@ export function checkFontFiles({
       }
     }
   }
-  return { blockers, fontInputs, identities, faces, styleGaps: collected.styleGaps };
+  return { blockers, fontInputs, identities, faces, substitutions: substitutionCheck.valid, styleGaps: collected.styleGaps };
 }
 
 export function buildFontAudit({
@@ -747,11 +881,13 @@ export function buildFontAudit({
   b1Version,
   fonts,
   fontCheck,
+  inventories,
   languages,
   baseLanguage = 'cn',
 }) {
   const faces = (fontCheck.faces || []).map((face) => {
     const key = faceKey(face.family, face.weight);
+    const substitution = fontCheck.substitutions?.get(key);
     const mapping = fonts?.faces?.[key] || {};
     const langs = {};
     for (const lang of listTargetLangs(languages, baseLanguage)) {
@@ -771,13 +907,30 @@ export function buildFontAudit({
         } : null,
       };
     }
-    return {
+    const row = {
       key,
       family: face.family,
       weight: face.weight,
       locations: face.locations,
       langs,
     };
+    if (substitution?.fallbacks) row.substitution = {
+      reason: substitution.reason,
+      fallbacks: substitution.fallbacks.map((resource) => ({ resource, digest: fontCheck.identities?.get(resource)?.sha256 || null })),
+    };
+    if (substitution?.export === 'image') {
+      const nodes = [];
+      const seen = new Set();
+      for (const location of face.locations) {
+        const node = nodeById(inventories?.[location.end]).get(location.nodeId);
+        const ref = location.end + ':' + location.nodeId;
+        if (!node || seen.has(ref)) continue;
+        seen.add(ref);
+        nodes.push({ end: location.end, scope: node.scope, nodeId: node.id, alt: textCharacters(node) });
+      }
+      row.substitution = { reason: substitution.reason, export: 'image', nodes };
+    }
+    return row;
   });
   const problems = (fontCheck.blockers || []).map((item) => ({
     code: item.code,
