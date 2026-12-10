@@ -197,7 +197,7 @@ function checkContents(payloads, manifest, consumer, legacy) {
   const todos = read(PACK_FILES.todos);
   requireAt(Array.isArray(todos) && todos.every((row) => row.blocking === false), PACK_FILES.todos, '待办中存在阻断项');
   const linkTodos = todos.filter((row) => row.kind === 'link-url-pending');
-  requireAt(same(linkTodos, aggregateLinkTodos(inventories)), PACK_FILES.todos, '待填外链漏报或位置不符');
+  requireAt(same(linkTodos, aggregateLinkTodos(inventories, read(PACK_FILES.obligations))), PACK_FILES.todos, '待填外链漏报或位置不符');
   const translationsByKey = new Map();
   for (const row of [...translations.matched, ...translations.pending]) {
     requireAt(nodesByEnd[row.end]?.has(row.nodeId)

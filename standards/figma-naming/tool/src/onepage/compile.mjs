@@ -562,7 +562,7 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
         source: n.action.source === 'config.bindings:action' ? 'config.bindings:action' : 'figma:name:@link',
       });
     }
-    if (['btn','hot'].includes(n.role) && !n.action) implicitClickCandidates.push(n);
+    if (['btn','hot'].includes(n.role)) implicitClickCandidates.push(n);
     if (n.bindings?.field?.target === 'link' && n.action?.type !== 'open-link') fail('FIELD_ACTION',n,'链接字段须有明确 open-link 动作');
     const role = n.part === 'pager' ? 'pager' : n.part === 'empty' ? 'empty' : ['tab','ind'].includes(n.role) ? n.role : null;
     if (role) {
@@ -612,15 +612,27 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
       }
     }
   }
-  // 唯一来源判定：btn/hot 无显式动作时的隐含点击语义在此打标（n.implicitClick）。
-  // 下游 ACTION_MISSING、B2 按钮卡与统计都只读这个标记，不得在别处重复发明判定规则。
+  // 唯一来源判定：btn/hot 的隐含点击语义在此打标（n.implicitClick）。
+  // 打标由结构与文字判定（tab 项 / 语言行），不因行上后来绑定了动作而消失——
+  // 否则人在按钮卡上答 open-link 后，同组件各语言行的键会坍缩成一个共享 key。
+  // 已标行不再需要 ACTION_MISSING：语义已由标记或动作表达，双重计数没意义。
+  // 下游 B2 按钮卡与统计都只读这个标记，不得在别处重复发明判定规则。
   // 必须在主循环之后跑：tab/ → switch/ 的关系在各节点迭代的动作判定之后才闭合。
   for (const n of implicitClickCandidates) {
     const chain = [...ancestors(n)].reverse(); // 由近到远
+    // Figma 上的显式动作（@link / @go / @action 名字标记）是设计师已经给出的答案，
+    // 不需要隐式推断，不再打标——否则打标投影会生成 url:null 的语言合同把显式地址盖掉。
+    // Figma 上的显式动作是设计师已经给出的答案，不需要隐式推断，不再打标——否则打标投影
+    // 会生成 url:null 的语言合同把显式地址/动作盖掉。显式来源有两类：figma: 命名直译
+    //（@link/@go）与 config.actions:<name>（@action 引用用户自己写的动作配置）。
+    // 唯一例外：config.bindings:action 且恰好是 url 为 null 的 open-link——这是答卡回写
+    // 形状（人工指定 locale 的节点绑定），不是设计事实，仍要打标，否则答卡后标记消失、键坍缩。
+    const hasFigmaExplicitAction = typeof n.action?.source === 'string'
+      && (n.action.source.startsWith('figma:') || n.action.source.startsWith('config.actions:'));
     const tabAncestor = chain.find((a) => a?.role === 'tab' && product(a));
     const tabLink = tabAncestor && relations.find((r) => r.kind === 'tab' && r.status === 'determined' && r.from?.id === tabAncestor.id && r.from?.scope === tabAncestor.scope);
-    if (tabLink) n.implicitClick = { kind: 'tab-item', tab: refOf(tabAncestor), switch: tabLink.to };
-    else {
+    if (tabLink && !hasFigmaExplicitAction) n.implicitClick = { kind: 'tab-item', tab: refOf(tabAncestor), switch: tabLink.to };
+    else if (!hasFigmaExplicitAction) {
       const dropmenuAncestor = chain.find((a) => a?.role === 'dropmenu' && product(a));
       if (dropmenuAncestor) {
         const candidates = [n.label];
@@ -630,7 +642,7 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
         if (locales.length === 1) n.implicitClick = { kind: 'lang-option', dropmenu: refOf(dropmenuAncestor), locale: locales[0] };
       }
     }
-    if (!n.implicitClick) fail('ACTION_MISSING',n,'点击入口缺明确动作');
+    if (!n.implicitClick && !n.action) fail('ACTION_MISSING',n,'点击入口缺明确动作');
   }
   // switch 状态变体里画的空态：组件集内含 @part=empty 的变体就是空态变体，
   // 与画在列表旁同等，关联到使用该组件集的页面 switch 实例（变体名不作认定依据）。

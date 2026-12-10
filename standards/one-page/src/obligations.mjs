@@ -5,6 +5,37 @@ import { canonicalJson, sha256Hex } from './canonical.mjs';
 import { parseDataPath } from '../../figma-naming/tool/src/onepage/paths.mjs';
 import { ancestorsOf } from './inventory-walk.mjs';
 import { analyzeTabSwitch, resolveTabControl, TAB_VARIANT_MISMATCH } from './tab-switch-binding.mjs';
+import { langCodeOf, localeOfSelfName } from '../../figma-naming/tool/src/onepage/language-selfnames.mjs';
+
+// 语言行独立链接键：renderer（c-page-render.mjs）与义务派生共用这一份实现。
+// 口径：稳定的「定义空间源链」而非页实例展平位置——展平页实例后代 id 形如
+// I<最外层页实例>;<定义空间源链>，源链本身不含位置信息，同一组件在多个 dropmenu
+// 位置（导航条、页脚等）的同一行必须归并成同一个 key（Issue #221 (a)）。
+// 归一规则：页实例展平 id 剥掉 I<owner>; 首段；定义空间扁平 id 剥掉前导 I。
+// 两侧都对任何输入跑同一份归一，不需要调用方先判断传的是源节点还是展平节点。
+function languageSourceChain(id) {
+  let chain = String(id ?? '');
+  if (!chain) return chain;
+  if (chain.startsWith('I')) {
+    const firstSep = chain.indexOf(';');
+    if (firstSep < 0) return chain.replace(/^I/, '');
+    // 页实例展平后代：首段是最外层页实例 owner，剥掉后就是定义空间源链
+    //（源链里的嵌套副本段不带 I 前缀；若有则一并剥掉，与定义空间扁平 id 对齐）。
+    chain = chain.slice(firstSep + 1).replace(/^I/, '');
+  }
+  return chain;
+}
+export function languageLinkKey(nodeRef) {
+  if (!nodeRef) return null;
+  const id = Array.isArray(nodeRef) ? nodeRef[1] : nodeRef.id;
+  const chain = languageSourceChain(id);
+  if (!chain) return null;
+  return 'language-' + sha256Hex(chain).slice(0, 16);
+}
+// 展平页实例后代引用：I<owner>;<leaf>，与 inventory 展平规则、renderer 渲染对象同口径。
+export function flattenedRef(ownerId, leafId, scope = 'page') {
+  return { id: 'I' + ownerId + ';' + leafId, scope };
+}
 
 export const OBLIGATIONS_SCHEMA = 'onepage-obligations/v1';
 export const OBLIGATIONS_RULE = 'onepage.obligations.v1';
@@ -83,7 +114,8 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
         if (decision) {
           status = decision.status;
           contract = decision.contract;
-          evidence = { ...evidence, confirmation:{ basis, value:confirmation.value } };
+          evidence = { ...evidence, confirmation:{ basis, value:confirmation.value },
+            ...(decision.manualLocale ? { manualLocale:true } : {}) };
         }
       }
       obligations.push({ id, kind, end, screen:ref(screen), subject, status, basis, evidence, contract });
@@ -137,7 +169,19 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
         binding ? {binding,hideNavigation:true} : null);
     }
 
-    const linkNodes = nodes.filter((node) => visible(node) && node.action?.type === 'open-link');
+    // 语言行不进通用 open-link 义务投影：自称表认出的行走 implicitClick 投影（独立密钥），
+    // 自称表认不出的行走 manual-locale 抬升；这些行常共享同一组件引用，通用投影的共享
+    // key 会把不同文字的行判成 ambiguous 而永远出卡（真稿行结构如此）。
+    const langOptionComponentIds = new Set(nodes.filter((node) => node.implicitClick?.kind === 'lang-option' && node.componentId)
+      .map((node) => node.componentId));
+    const hasFigmaExplicitAction = (node) => typeof node.action?.source === 'string'
+      && (node.action.source.startsWith('figma:') || node.action.source.startsWith('config.actions:'));
+    const isLanguageRow = (node) => (node.implicitClick?.kind === 'lang-option'
+      || (node.componentId && langOptionComponentIds.has(node.componentId) && ancestorsOf(node,byId).some((parent) => parent.role === 'dropmenu')))
+      // Figma 上的显式动作（@link/@action 等命名来源）是设计师给定的答案：
+      // 行走通用外链投影，不进 implicitClick/manual-locale 的语言义务通道。
+      && !hasFigmaExplicitAction(node);
+    const linkNodes = nodes.filter((node) => visible(node) && node.action?.type === 'open-link' && !isLanguageRow(node));
     const classify = (node) => {
       const parents = ancestorsOf(node,byId);
       const language = parents.some((parent) => parent.role === 'dropmenu') || /语言|language|locale/i.test(node.label ?? node.name ?? '');
@@ -218,6 +262,25 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
       });
     }
 
+    // lang-option（已确认决定 1）：dropmenu 行内文字命中封闭自称表、compile 已打
+    // implicitClick lang-option 标记的展平页实例行，语言义务直接 determined，不再逐条确认。
+    // url 为 null：正式地址开发上线前在集中配置填写；该行随后经 aggregateLinkTodos 进
+    // link-url-pending 待办，B3/H 链路可见。key 与 renderer 同口径（languageLinkKey）。
+    for (const node of nodes.filter((item) => visible(item) && item.scope === 'page'
+      && item.implicitClick?.kind === 'lang-option')) {
+      const language = langCodeOf(node.implicitClick.locale);
+      // 打标的 dropmenu 宿主必须是页实例：组件集定义内部的展平副本（宿主是变体）
+      // 不是页面语言入口，不产生义务——这是 compile 打标口径的投影，不是第二套判定。
+      const ownerRef = node.implicitClick.dropmenu;
+      if (!language || ownerRef?.scope !== 'page' || !byId.get(ownerRef?.id)) continue;
+      const key = languageLinkKey({ id: node.id, scope: node.scope });
+      add('language-action', node, 'determined',
+        { key, source: ref(node), identity: language, social: false, ambiguous: false, testUrl: false,
+          urlDigest: sha256Hex(null), validLanguages: LANG_CODES,
+          via: 'self-name', locale: node.implicitClick.locale, dropmenu: node.implicitClick.dropmenu },
+        { key, url: null, language });
+    }
+
     const tabAnalyses = new Map();
     const tabAnalysisFor = (owner) => {
       if (!tabAnalyses.has(owner.id)) {
@@ -270,9 +333,13 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
         }
         for (const control of content.filter((node) => ['btn','hot'].includes(node.role))) {
           const from = control.action ? control : byId.get(variant(control)?.id);
+          // 语言行（lang-option 自称表认出的 / 人工指定 locale 的）：subject 是展平页实例，
+          // 而变体内控件是组件集叶子；先按展平引用反查，再按叶子 id 回退。
+          const flattenedSubject = owner.role === 'dropmenu' ? flattenedRef(owner.id, control.id) : null;
           const language = owner.role === 'dropmenu' && obligations.find(row => row.end === end
             && row.kind === 'language-action' && row.status === 'determined'
-            && row.subject.id === control.id && row.subject.scope === control.scope);
+            && ((flattenedSubject && row.subject.id === flattenedSubject.id && row.subject.scope === flattenedSubject.scope)
+              || (row.subject.id === control.id && row.subject.scope === control.scope)));
           const action = language ? {type:'open-link',key:language.contract.key,url:language.contract.url} : from?.action;
           const boundTab = relations.find((row) => row.kind === 'tab' && row.from.id === control.id);
           const safe = action && !(action.type === 'open-link' && (isTestUrl(action.url) || !action.key));
@@ -409,6 +476,103 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
         ...(urlConflict ? { conflictingUrls:[...new Set([...urlUnion].map((url) => url ?? 'null'))].sort() } : {}) };
     }
   }
+  // 人工指定 locale（已确认决定 4/11）：「한국인」这类自称表认不出的行，答卡走
+  // variant-action 的 switch-language 答法；确认回放后该行 variant-action determined 且
+  // open-link 合同带 language。此处把同 subject 行抬成 language-action 义务（url:null，
+  // identity 五码），与自称表认出的行走同一条 link-url-pending → dev-todos.md 路径。
+  // key 与 renderer 同口径：展平页实例 I<dropmenu宿主>;<行叶子>。
+  // 同一逻辑行会出现在多个 dropmenu 位置（导航/页脚），位置间 key 相同（源链归一）。
+  // 同 key 的答案按 key 汇总：locale 一致归并为一条 determined（各位置进 instances）；
+  // locale 不一致是冲突——不静默选边，改成一条 needs_b2 行带 conflictingLocales 诊断，
+  // 人可在 language-action 卡上重答统一 locale 后落定。
+  {
+    const byEndInventory = new Map(Object.entries(inventories).map(([inventoryEnd, inventory]) => [inventoryEnd, inventory]));
+    const candidates = [];
+    for (const row of obligations.filter((item) => item.kind === 'variant-action' && item.status === 'determined'
+      && item.contract?.action?.type === 'open-link' && LANG_CODES.includes(item.contract.action.language))) {
+      const leafId = row.subject?.id;
+      const owner = row.evidence?.owner;
+      const inventory = byEndInventory.get(row.end);
+      if (!leafId || !owner?.id || !inventory) continue;
+      const subjectRef = flattenedRef(owner.id, leafId);
+      const flatNode = allNodesOf(inventory).find((node) => node.id === subjectRef.id && (node.scope ?? 'page') === subjectRef.scope);
+      const subject = flatNode ? { id: flatNode.id, scope: flatNode.scope ?? 'page' } : subjectRef;
+      candidates.push({ row, subject, language: row.contract.action.language, key: languageLinkKey(subject), inventory });
+    }
+    const groups = Map.groupBy(candidates, (item) => item.row.end + '\0' + item.key);
+    for (const group of groups.values()) {
+      const { key } = group[0];
+      const row0 = group[0].row;
+      const inventory = group[0].inventory;
+      const inventoryNodes = allNodesOf(inventory);
+      const lookupId = new Map(inventoryNodes.map((node) => [node.id, node]));
+      // 主体取按 id 排序后的第一个展平引用，全体位置进 evidence.instances。
+      const subjects = [...new Map(group.map((item) => [item.subject.id, item.subject])).values()]
+        .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+      const subject = subjects[0];
+      const subjectNode = lookupId.get(subject.id) ?? null;
+      const screen = subjectNode?.role === 'sec' ? subjectNode
+        : subjectNode && ancestorsOf(subjectNode, lookupId).find((parent) => parent.role === 'sec');
+      // 按钮卡转出的 open-link 绑定会让同一展平行同时命中通用语言义务投影：
+      // 该行文字不在自称表（semantic 空）→ needs_b2。人工答案已经定了语言，
+      // 通用行被本行吸收（同一逻辑行只能有一条语言义务），不得重复出卡。
+      for (const item of group) {
+        const absorbedIndex = obligations.findIndex((row) => row.kind === 'language-action' && row.end === row0.end
+          && row.subject.id === item.subject.id && row.subject.scope === item.subject.scope);
+        if (absorbedIndex >= 0) obligations.splice(absorbedIndex, 1);
+      }
+      const languages = [...new Set(group.map((item) => item.language))].sort();
+      const variantRefs = group.map((item) => item.row.id).sort();
+      if (languages.length === 1) {
+        const language = languages[0];
+        obligations.push({
+          id: 'language-action' + ':' + sha256Hex([row0.end, subject, null]).slice(0, 24),
+          kind: 'language-action', end: row0.end,
+          screen: screen ? { id: screen.id, scope: screen.scope ?? 'page' } : row0.screen ?? null,
+          subject, status: 'determined',
+          basis: sha256Hex({ scopeVersion: scope.scopeVersion, kind: 'language-action', end: row0.end, subject,
+            evidence: { via: 'manual-locale', variantAction: variantRefs } }),
+          evidence: { key, source: row0.subject, identity: language, social: false, ambiguous: false, testUrl: false,
+            urlDigest: sha256Hex(null), validLanguages: LANG_CODES,
+            via: 'manual-locale', variantAction: variantRefs[0], variantActions: variantRefs, manualLocale: true,
+            instances: subjects },
+          contract: { key, url: null, language },
+        });
+      } else {
+        // 冲突：同 key 多位置答了不同 locale。不生成 determined 合同，不静默选边；
+        // 转 needs_b2 带诊断，人在 language-action 卡上重答统一 locale 后由通用校验落定。
+        // 确认回放与 add() 同构：id/basis/evidence 跨轮稳定，重答后同一配置下直接落定。
+        const evidence = { key, source: row0.subject, identity: null, social: false, ambiguous: false, testUrl: false,
+          urlDigest: sha256Hex(null), validLanguages: LANG_CODES,
+          via: 'manual-locale', variantActions: variantRefs, manualLocale: true,
+          conflictingLocales: languages, instances: subjects,
+          conflict: '同一语言行在不同位置被指定为不同 locale，请在语言卡上统一' };
+        const conflictRow = {
+          id: 'language-action' + ':' + sha256Hex([row0.end, subject, null]).slice(0, 24),
+          kind: 'language-action', end: row0.end,
+          screen: screen ? { id: screen.id, scope: screen.scope ?? 'page' } : row0.screen ?? null,
+          subject, status: 'needs_b2',
+          basis: sha256Hex({ scopeVersion: scope.scopeVersion, kind: 'language-action', end: row0.end, subject,
+            evidence }),
+          evidence,
+          contract: null,
+        };
+        const confirmation = config.dataContract?.obligations?.[conflictRow.id];
+        if (confirmation?.basis === conflictRow.basis) {
+          const decision = validatedDecision('language-action', confirmation.value, evidence, scope.languages ?? []);
+          if (decision) {
+            // language-action 合同统一为 {key,url:null,language} 形状（todos/H 链路消费 contract.language）；
+            // validatedDecision 通用分支的 identity 在这里就是人工选定的五码语言。
+            conflictRow.status = 'determined';
+            conflictRow.contract = { key, url: null, language: decision.contract.identity };
+            conflictRow.evidence = { ...evidence, identity: decision.contract.identity,
+              confirmation: { basis: conflictRow.basis, value: confirmation.value } };
+          }
+        }
+        obligations.push(conflictRow);
+      }
+    }
+  }
   obligations.sort((a,b) => a.id.localeCompare(b.id));
   if (new Set(obligations.map(({id}) => id)).size !== obligations.length) throw new Error('义务身份重复');
   const body = { schema:OBLIGATIONS_SCHEMA, ruleVersion:OBLIGATIONS_RULE, source:{
@@ -520,7 +684,24 @@ export function validatedDecision(kind, value, facts, languages) {
       if (word(value.logicalKey) && facts.activator) contract = {logicalKey:value.logicalKey,activator:facts.activator,panel:facts.panel};
       break;
     case 'variant-action':
-      if (value.action === 'open-link' && word(value.key) && value.url === null) contract = {action:{type:'open-link',key:value.key,url:null}};
+      if (value.action === 'open-link' && word(value.key) && value.url === null) {
+        contract = {action:{type:'open-link',key:value.key,url:null}};
+        // switch-language 答法（已确认决定 11）：卡面字段是页面语言 tag locale
+        //（zh-CN/zh-TW/en/ja/ko），经共享双向映射转五码进合同；缺失或非法即拒绝，
+        // 不得静默落成没有语言字段的普通 open-link（那会跳过节点绑定与义务抬升）。
+        // switch-language 答法识别：activator 为 dropmenu toggle 且面板是 on 态
+        //（与卡面选项同一份结构判定）；该形状下 locale 不可省略，否则静默落成
+        // 没有语言字段的普通 open-link，跳过节点绑定与义务抬升。
+        const isSwitchLanguageAnswer = facts?.activator?.kind === 'toggle' && facts?.logicalKey === 'on';
+        const language = value.locale != null ? langCodeOf(value.locale)
+          : value.language != null && LANG_CODES.includes(value.language) ? value.language : null;
+        if (value.locale != null || value.language != null) {
+          if (!language) return null;
+          contract.action.language = language;
+          return { status:'determined', contract, manualLocale:true };
+        }
+        if (isSwitchLanguageAnswer) return null;
+      }
       if (value.action === 'switch-tab') {
         const panel = matches(facts.choices?.tabs,value.panel);
         if (panel) contract = {action:{type:'switch-tab',panel,owner:facts.owner}};
@@ -570,12 +751,27 @@ export function nextSectionOptions() {
 }
 
 export function obligationCards({ obligations }) {
-  return obligations.filter(({status}) => status === 'needs_b2').map((item) => ({
-    id:item.id, type:'obligation', componentKey:'obligation:' + item.id, object:item.kind, obligationId:item.id, options:item.kind === 'next-section' ? nextSectionOptions() : [], suggested:null,
+  const inventoriesByEnd = obligations.inventories ?? null;
+  return obligations.filter(({status}) => status === 'needs_b2').map((item) => {
+    const options = item.kind === 'next-section' ? nextSectionOptions() : [];
+    // switch-language 答法只出现在：activator 是 dropmenu 开合、面板是 on 态、行内文字
+    // 不在封闭自称表（自称表认出的行早已 determined 不会出卡）。人答 locale 用页面语言 tag，
+    // 写入时经共享双向映射转五码；非法值被 validatedDecision 拒绝。
+    if (item.kind === 'variant-action' && item.evidence.activator?.kind === 'toggle'
+      && item.evidence.logicalKey === 'on') {
+      options.push({
+        id:'switch-language', label:'切到指定语言', extra:['locale'],
+        value:{ action:'open-link', key:languageLinkKey(flattenedRef(item.evidence.owner?.id, item.subject?.id)), url:null },
+        hint:'locale 取值：zh-CN / zh-TW / en / ja / ko（写入时转 cn/tw/en/jp/kr）',
+      });
+    }
+    return {
+    id:item.id, type:'obligation', componentKey:'obligation:' + item.id, object:item.kind, obligationId:item.id, options, suggested:null,
     prompt:prompts[item.kind], evidence:item.evidence, basis:item.basis,
     locations:[{end:item.end,nodeId:item.subject?.id ?? null,scope:item.subject?.scope ?? null,screen:item.screen}],
     fingerprint:sha256Hex(item),
-  }));
+  };
+  });
 }
 
 export function checkObligationAnswer(card, value, languages) {

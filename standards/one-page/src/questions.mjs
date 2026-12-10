@@ -98,6 +98,15 @@ function groupButtons(inventories) {
       if (declaredAction(node)) continue;
       // 隐含点击语义只读 compile 打上的唯一标记（tab 项 / 语言行），此处不重复发明规则。
       if (node.implicitClick) continue;
+      // 语言行组件家族也不出按钮卡：行没打 implicitClick 只说明文字不在自称表，
+      // 出卡入口是 variant-action 义务卡（人工指定 locale 答法在义务层）。
+      // 同组件打标行/未打标行混在面板里的，整组都归语言义务管，同组件绑定会互相覆盖。
+      const dropmenuHost = ancestorsOf(node, byId).find((parent) => parent.role === 'dropmenu');
+      if (dropmenuHost) {
+        const family = productNodes(inv).filter((other) => other.componentId && other.componentId === node.componentId);
+        if (family.some((other) => other.implicitClick?.kind === 'lang-option')
+          || family.some((other) => ancestorsOf(other, byId).some((parent) => parent.role === 'dropmenu'))) continue;
+      }
       const key = node.componentId ? `component:${node.componentId}` : `name:${node.role}/${node.label}`;
       if (!groups.has(key)) {
         groups.set(key, {

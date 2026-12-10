@@ -1,4 +1,4 @@
-import { deriveObligations, obligationCards, socialIdentityTodos } from './obligations.mjs';
+import { deriveObligations, obligationCards, flattenedRef, socialIdentityTodos } from './obligations.mjs';
 export { collectB2DynamicNaming } from './b-dynamic-naming.mjs';
 import { dynamicNamingRound } from './b-dynamic-naming.mjs';
 import { isDeepStrictEqual } from 'node:util';
@@ -99,7 +99,7 @@ function object(value) {
   return value != null && typeof value === 'object' && !Array.isArray(value);
 }
 
-export function aggregateLinkTodos(inventories) {
+export function aggregateLinkTodos(inventories, obligationsPayload = null) {
   const groups = new Map();
   for (const end of ['pc', 'mobile']) {
     const inv = inventories?.[end];
@@ -130,6 +130,48 @@ export function aggregateLinkTodos(inventories) {
         end,
         section,
         nodeId: row.node?.id ?? null,
+        name,
+      });
+    }
+  }
+  // 语言行：language-action 义务直接 determined 且 url 为 null（自称表认出的行与
+  // 人工指定 locale 的行同一形状），进同一份 link-url-pending 待办（已确认决定 1）。
+  // 必须复用 link-url-pending kind：stage-record 与 H 留档的过滤只认这两个 kind。
+  // 人工 locale 行答卡时写了节点级 url:null 绑定，compile 已为同一节点生成过 devTodo；
+  // 义务行再补一遍会把同一位置计成两条，按 (end,nodeId) 去重。
+  const languageRows = (obligationsPayload?.obligations ?? []).filter((row) => row.kind === 'language-action'
+    && row.status === 'determined' && row.contract?.url === null && typeof row.contract?.key === 'string');
+  for (const row of languageRows) {
+    const inv = inventories?.[row.end];
+    if (!inv) continue;
+    const byId = nodeById(inv);
+    const key = row.contract.key;
+    if (!groups.has(key)) {
+      groups.set(key, {
+        kind: 'link-url-pending',
+        blocking: false,
+        key,
+        count: 0,
+        buttons: [],
+        locations: [],
+      });
+    }
+    const group = groups.get(key);
+    if (row.contract.language && group.language == null) group.language = row.contract.language;
+    // 多位置归并行的全体位置进 locations；未归并的行只有主体一处。
+    const members = row.evidence?.instances?.length ? row.evidence.instances : [row.subject];
+    for (const member of members.filter(Boolean)) {
+      const node = member.id ? byId.get(member.id) : null;
+      const rawName = node?.name || node?.label || member.id || '语言行';
+      const name = String(rawName).split('@')[0];
+      const section = sectionNumberOf(node, byId);
+      if (group.locations.some((loc) => loc.end === row.end && loc.nodeId === member.id)) continue;
+      group.count += 1;
+      if (!group.buttons.includes(name)) group.buttons.push(name);
+      group.locations.push({
+        end: row.end,
+        section,
+        nodeId: member.id ?? null,
         name,
       });
     }
@@ -610,6 +652,23 @@ export function collectB2({
     c2 = compiledC2Declarations(compiled.inventories, working, scope);
   }
   const obligations = deriveObligations({ inventories:compiled.inventories, scope, config:working });
+  // 人工指定 locale 的语言行：义务层已把动作确认为 open-link（url:null），
+  // compile 由于文字不在自称表不给 implicitClick，ACTION_MISSING 是假阳性，必须豁免。
+  const manualLocaleNodeIds = new Set();
+  for (const row of obligations.obligations ?? []) {
+    const isManual = row.kind === 'variant-action' && row.status === 'determined'
+      && row.contract?.action?.type === 'open-link' && row.contract.action.language;
+    const isLifted = row.kind === 'language-action' && row.status === 'determined' && row.evidence?.manualLocale;
+    if (isManual || isLifted) {
+      for (const inv of Object.values(compiled.inventories)) {
+        for (const node of productNodes(inv)) {
+          if (flattenedRef(row.evidence?.owner?.id ?? '', row.subject?.id ?? '').id === node.id) manualLocaleNodeIds.add(node.id);
+          if (row.subject?.id === node.id) manualLocaleNodeIds.add(node.id);
+        }
+      }
+    }
+  }
+
   const dataContract = buildDataContractResult({
     inventories: compiled.inventories,
     config: working,
@@ -730,7 +789,7 @@ export function collectB2({
   ];
 
   const todos = [];
-  todos.push(...aggregateLinkTodos(compiled.inventories));
+  todos.push(...aggregateLinkTodos(compiled.inventories, obligations));
   todos.push(...socialIdentityTodos(obligations));
   todos.push(...pendingTranslationTodos(l10n.translations.pending, l10n.translations.targetLanguages));
   const style = linkKeyStyle(linkKeysInInventories(compiled.inventories));
@@ -764,6 +823,7 @@ export function collectB2({
       if (item.code === 'RELATION_MISSING' && (structureIds.has(item.nodeId) || (item.nodeId && !pageClickIds.has(item.nodeId)))) return false;
       if (item.code === 'ACTION_MISSING' && item.nodeId && !pageClickIds.has(item.nodeId)) return false;
       if (item.code === 'ACTION_MISSING' && item.nodeId && clickCardIds.has(item.nodeId)) return false;
+      if (item.code === 'ACTION_MISSING' && item.nodeId && manualLocaleNodeIds.has(item.nodeId)) return false;
       return true;
     }),
     ...fontBlocking,
