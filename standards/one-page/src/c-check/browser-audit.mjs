@@ -17,6 +17,8 @@ import { foregroundPieceBoxes, hasHiddenPaginationEvidence, pixelScope } from '.
 import { auditPaging, observeIndicatorCount } from './pagination-audit.mjs';
 import { fullscreenModal, soleCornerClose, visibleBackdrop } from '../c-page-render.mjs';
 
+export const ASSET_MEDIA_TYPES = Object.freeze({ svg: 'image/svg+xml', webp: 'image/webp', png: 'image/png' });
+
 export function planFullscreenDialogs(inventories) {
   const groups = new Map();
   for (const [end, inventory] of Object.entries(inventories ?? {})) {
@@ -2053,11 +2055,11 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         }
         auditLog('asset-decode-enter:' + end);
         const assetEntries = manifest.assets.filter((row) => row.end === end);
-        const decodes = await page.evaluate(async (entries) => Promise.all(entries.map(async ({ path, format, width, height, original, hasAlpha, lossless }) => {
+        const decodes = await page.evaluate(async ({ entries, types }) => Promise.all(entries.map(async ({ path, format, width, height, original, hasAlpha, lossless }) => {
           try {
             const response = await fetch(path);
             const asset = await response.blob();
-            const correctFormat = ({ svg: 'image/svg+xml', webp: 'image/webp' })[format] === asset.type.split(';')[0];
+            const correctFormat = types[format] === asset.type.split(';')[0];
             const url = URL.createObjectURL(asset);
             try {
               const image = new Image();
@@ -2103,7 +2105,7 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
                 && (height === undefined || height === image.naturalHeight) && originalOk, width: image.naturalWidth, height: image.naturalHeight, pixels };
             } finally { URL.revokeObjectURL(url); }
           } catch (error) { return { path,ok:false,engine:original ? 'ImageDecoder' : 'HTMLImageElement',error:String(error) }; }
-        })), assetEntries);
+        })), { entries: assetEntries, types: ASSET_MEDIA_TYPES });
         for (const row of decodes) add('D06', end + ':' + row.path, row.ok, row);
         auditLog('asset-decode-done:' + end);
       } finally { await context.close(); }

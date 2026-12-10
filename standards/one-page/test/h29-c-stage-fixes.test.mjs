@@ -6,13 +6,13 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { deriveObligations } from '../src/obligations.mjs';
-import { analyzeTabSwitch, resolveTabControl } from '../src/tab-switch-binding.mjs';
+import { resolveTabBindings } from '../src/c-page-render.mjs';
 import { proveStateHosts } from '../src/state-hosts.mjs';
 import { c1AssetPlan, endFile, PACK_FILES } from '../src/handoff-check.mjs';
 import { runCGenerate } from '../src/c-page-generate.mjs';
 import { buildPage } from '../src/c-page-render.mjs';
 import { auditStatic } from '../src/c-check/static-audit.mjs';
-import { contentChecks, interactionChecks, stateAuditRounds } from '../src/c-check/browser-audit.mjs';
+import { ASSET_MEDIA_TYPES, contentChecks, interactionChecks, stateAuditRounds } from '../src/c-check/browser-audit.mjs';
 import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
 import { skipWithoutPlaywright } from './helpers/env.mjs';
 import { auditSource } from '../src/c-check/source-audit.mjs';
@@ -62,6 +62,9 @@ function h29Fixture() {
     relations: [
       { kind: 'tab', from: ref('Ihost;tabinst0'), to: ref('host'), status: 'determined' },
       { kind: 'instance-uses-variant', from: ref('host'), to: { id: 'pv0', scope: pScope, componentSetId: PANEL_SET }, status: 'determined' },
+      ...values.map((_, pi) => ({ kind: 'component-set-has-variant', status: 'determined',
+        from: { id: PANEL_SET, scope: pScope }, to: { id: 'pv' + pi, scope: pScope } })),
+
       ...values.map((_, pi) => ({ kind: 'instance-uses-variant', from: { id: 'tabinst' + pi, scope: pScope },
         to: { id: 'tv' + pi, scope: tScope, componentSetId: TAB_SET }, status: 'determined' })),
     ],
@@ -89,13 +92,17 @@ test('① H29：义务合同的面板带 component-set scope，且面板确实�
     assert.equal(panel.scope, pScope, '面板 scope 是 component-set:<setId>，不是 page');
     assert.ok(variantIds.has(panel.id), '合同面板是该组件集的真实变体');
   }
-  const host = inventory.nodes.find((node) => node.id === 'host');
-  const analysis = analyzeTabSwitch(inventory, host, ref('Ihost;tabinst0'));
-  assert.ok(analysis.panels.every((panel) => panel.scope === pScope), 'analyzeTabSwitch 的面板同样带组件集 scope');
-  const panelBtn = inventory.attachments.componentSets[0].variants[1].nodes.find((node) => node.role === 'btn' && node.label === '国际服');
-  const target = resolveTabControl(inventory, host, panelBtn, analysis);
-  assert.equal(target?.resolvable, true, '面板内展平按钮可推出目标');
-  assert.equal(target?.target?.scope, pScope, 'resolveTabControl 的目标面板 scope 同口径');
+  const bindings = resolveTabBindings({ pc: inventory }, [], 'cn', result);
+  assert.ok(bindings.length > 0, '义务要进入做页绑定');
+  for (const row of rows) {
+    const panel = row.contract.action.panel;
+    const bound = bindings.find((item) => item.panel.id === panel.id && item.panel.scope === panel.scope);
+    assert.ok(bound, '最终绑定用合同里的面板');
+    assert.equal(bound.panel.scope, pScope);
+  }
+  const broken = structuredClone(result);
+  broken.obligations.find((row) => row.kind === 'variant-action').contract.action.panel.id = 'outside';
+  assert.throws(() => resolveTabBindings({ pc: inventory }, [], 'cn', broken), /H29/);
 });
 
 // ── ② array-order 槽位：按序号定位槽位；错误透出具体原因 ──
@@ -252,6 +259,10 @@ test('④ D06：按字图导出政策的 PNG（fontExportText 带 alt）不因�
   rmSync(join(pack, 'page', 'assets', 'img-x.png'));
   result = auditStatic(pack, meta);
   assert.equal(result.results.find((item) => item.target === 'assets/img-x.png').status, 'fail', '缺切图文件仍报 D06');
+  const typeOf = (format, mime) => ASSET_MEDIA_TYPES[format] === String(mime).split(';')[0];
+  assert.equal(typeOf('png', 'image/png'), true, '存在的字图 PNG 按 image/png 通过 D06 格式');
+  assert.equal(typeOf('png', 'image/webp'), false, '格式不符仍失败');
+  assert.equal(typeOf('webp', 'image/webp'), true);
 });
 
 test('④ 缺切图的文字节点：页面里没有对应 img 时 D02 不通过', { skip: skipWithoutPlaywright() }, async () => {
