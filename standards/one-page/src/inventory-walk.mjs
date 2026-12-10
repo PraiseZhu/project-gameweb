@@ -1,9 +1,28 @@
+function scopeNodes(inv) {
+  return [
+    ...(inv?.nodes || []),
+    ...(inv?.attachments?.modals || []).flatMap((item) => item.nodes || []),
+  ];
+}
+
 export function productNodes(inv) {
   return (inv?.nodes || []).filter((node) => node?.status === 'determined' && node.role && node.role !== 'ref');
 }
 
+// 出卡、问题列表、答卡写回共用：页面节点加上弹窗节点。页面层逻辑仍走 productNodes。
+export function clickNodes(inv) {
+  const seen = new Set();
+  const out = [];
+  for (const node of scopeNodes(inv)) {
+    if (!node?.id || seen.has(node.id)) continue;
+    seen.add(node.id);
+    if (node.status === 'determined' && node.role && node.role !== 'ref') out.push(node);
+  }
+  return out;
+}
+
 export function nodeById(inv) {
-  return new Map((inv?.nodes || []).map((node) => [node.id, node]));
+  return new Map(scopeNodes(inv).map((node) => [node.id, node]));
 }
 
 export function sectionNumberOf(node, byId) {

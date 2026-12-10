@@ -3,6 +3,7 @@ import { buildInventory, allNodesOf, rebuildInventoryIndexes } from '../inventor
 import { parseOnePageName } from './names.mjs';
 import { parseDataPath, joinDataPath, valuesAtPath } from './paths.mjs';
 import { localeOfSelfName } from './language-selfnames.mjs';
+import { nameListHit, socialLinkKey, CLOSE_TERMS, SOCIAL_TERMS } from './name-list.mjs';
 import { CONTRACT_VERSION, INVENTORY_SCHEMA, CAPABILITIES, ACTION_TYPES, ROLE_BEHAVIOR, diagnostic, nodeSectionNumber, CONFIG_KEYS, FONT_RESOURCE_REQUIRED, LANG_CODES, PAGINATION_ENDS } from '../../../spec/onepage.mjs';
 import { foregroundWarnings } from '../foreground-diagnostic.mjs';
 import { variantPropertyPairs, variantPropertyRaw } from '../lang-axis.mjs';
@@ -290,14 +291,31 @@ export function compileOnePage(document, options = {}) {
     return one ? [one] : [];
   };
   const settings = new Map();
+  const bindingKind = new Map();
   for (const [ref, value] of Object.entries(config.bindings || {})) {
     const targets = resolveBindingTargets(ref);
     if (!targets.length) continue;
     if (!object(value)) { fail('BINDING_CONFIG', targets[0], '对象配置必须是对象'); continue; }
     for (const k of Object.keys(value)) if (!BINDING_KEYS.includes(k)) fail('BINDING_KEY', targets[0], `未知对象配置 ${k}`);
+    const kind = ref.startsWith('node:') ? 'node' : ref.startsWith('component:') ? 'component' : 'other';
     for (const target of targets) {
-      if (settings.has(target.id)) fail('BINDING_DUPLICATE', target, '多个配置引用同一对象');
-      settings.set(target.id, value);
+      const prev = bindingKind.get(target.id);
+      if (!prev) {
+        settings.set(target.id, value);
+        bindingKind.set(target.id, kind);
+        continue;
+      }
+      // 组件级和节点级按字段合并：互不重叠就合上；同名字段值不同则阻断，相同则不算冲突。
+      if ((prev === 'component' && kind === 'node') || (prev === 'node' && kind === 'component')) {
+        const merged = mergeBindingFields(settings.get(target.id), value);
+        if (!merged) fail('BINDING_DUPLICATE', target, '多个配置引用同一对象');
+        else {
+          settings.set(target.id, merged);
+          bindingKind.set(target.id, 'both');
+        }
+        continue;
+      }
+      fail('BINDING_DUPLICATE', target, '多个配置引用同一对象');
     }
   }
   const cfg = (n) => settings.get(n.id) || {};
@@ -477,6 +495,22 @@ export function validateOnePageData(inv, data, { state = 'success' } = {}) {
   return { ok: !issues.length, issues, useDesignDefaults: false };
 }
 
+
+function mergeBindingFields(left, right) {
+  const out = { ...left };
+  for (const key of Object.keys(right)) {
+    if (!Object.hasOwn(out, key)) { out[key] = right[key]; continue; }
+    if (object(out[key]) && object(right[key])) {
+      const nested = mergeBindingFields(out[key], right[key]);
+      if (!nested) return null;
+      out[key] = nested;
+      continue;
+    }
+    if (!isDeepStrictEqual(out[key], right[key])) return null;
+  }
+  return out;
+}
+
 function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,sectionNumber,resolve,cfg,merge,fail,stateOptions }, config) {
   const relations = inv.relations.filter(r => ['instance-uses-variant','component-set-has-variant'].includes(r.kind));
   const add = (n,t,kind,source) => { if(t) relations.push({ from:refOf(n),to:refOf(t),kind,source,status:'determined' }); };
@@ -551,7 +585,8 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
       }
       n.action = out;
     }
-    if (n.action?.type === 'open-link' && n.action.url === null) {
+    const nestedInButton = ancestors(n).some((item) => product(item) && ['btn', 'hot'].includes(item.role));
+    if (n.action?.type === 'open-link' && n.action.url === null && !nestedInButton) {
       const sec = [...ancestors(n), n].reverse().find((item) => item.role === 'sec');
       const number = sectionNumber(sec);
       devTodo.push({
@@ -618,8 +653,11 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
   // 已标行不再需要 ACTION_MISSING：语义已由标记或动作表达，双重计数没意义。
   // 下游 B2 按钮卡与统计都只读这个标记，不得在别处重复发明判定规则。
   // 必须在主循环之后跑：tab/ → switch/ 的关系在各节点迭代的动作判定之后才闭合。
+  const openedModal = (modal) => nodes.some((opener) => runtimeProduct(opener) && ['btn', 'hot'].includes(opener.role)
+    && opener.action?.type === 'open-modal' && (opener.action.targets || []).some((target) => target.id === modal.id));
   for (const n of implicitClickCandidates) {
     const chain = [...ancestors(n)].reverse(); // 由近到远
+    if (chain.some((item) => product(item) && ['btn', 'hot'].includes(item.role))) continue;
     // Figma 上的显式动作（@link / @go / @action 名字标记）是设计师已经给出的答案，
     // 不需要隐式推断，不再打标——否则打标投影会生成 url:null 的语言合同把显式地址盖掉。
     // Figma 上的显式动作是设计师已经给出的答案，不需要隐式推断，不再打标——否则打标投影
@@ -634,15 +672,33 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
     if (tabLink && !hasFigmaExplicitAction) n.implicitClick = { kind: 'tab-item', tab: refOf(tabAncestor), switch: tabLink.to };
     else if (!hasFigmaExplicitAction) {
       const dropmenuAncestor = chain.find((a) => a?.role === 'dropmenu' && product(a));
-      if (dropmenuAncestor) {
+      const modalAncestor = chain.find((a) => a?.role === 'modal' && product(a) && openedModal(a));
+      const host = dropmenuAncestor || modalAncestor;
+      if (host) {
         const candidates = [n.label];
         if (n.text?.characters) candidates.push(n.text.characters);
         for (const child of descendants(n)) if (child.type === 'TEXT' && child.text?.characters) candidates.push(child.text.characters);
         const locales = [...new Set(candidates.map((text) => localeOfSelfName(text)).filter(Boolean))];
-        if (locales.length === 1) n.implicitClick = { kind: 'lang-option', dropmenu: refOf(dropmenuAncestor), locale: locales[0] };
+        if (locales.length === 1) n.implicitClick = dropmenuAncestor
+          ? { kind: 'lang-option', dropmenu: refOf(dropmenuAncestor), locale: locales[0] }
+          : { kind: 'lang-option', modal: refOf(modalAncestor), locale: locales[0] };
       }
     }
-    if (!n.implicitClick && !n.action) fail('ACTION_MISSING',n,'点击入口缺明确动作');
+    if (!n.implicitClick && !n.action) {
+      const modalAncestor = chain.find((a) => a?.role === 'modal' && product(a));
+      const ownName = `${n.name ?? ''} ${n.label ?? ''}`;
+      if (modalAncestor && nameListHit(ownName, CLOSE_TERMS)) {
+        n.action = { type: 'close-modal', targets: [refOf(modalAncestor)], source: 'inferred:name-list' };
+        add(n, modalAncestor, 'action-target', n.action.source);
+      } else {
+        const blob = [ownName, ...chain.filter((item) => ['list', 'grp'].includes(item.role)).map((item) => `${item.name ?? ''} ${item.label ?? ''}`)].join('\n');
+        if (nameListHit(blob, SOCIAL_TERMS)) {
+          const key = socialLinkKey(n.componentId || n.id);
+          n.action = { type: 'open-link', key, url: null, source: 'inferred:name-list' };
+          devTodo.push({ kind: 'link-url-pending', node: refOf(n), key, section: null, source: 'inferred:name-list' });
+        } else fail('ACTION_MISSING', n, '点击入口缺明确动作');
+      }
+    }
   }
   // switch 状态变体里画的空态：组件集内含 @part=empty 的变体就是空态变体，
   // 与画在列表旁同等，关联到使用该组件集的页面 switch 实例（变体名不作认定依据）。

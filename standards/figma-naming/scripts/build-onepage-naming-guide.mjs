@@ -350,7 +350,7 @@ const scenes = [
       '   └─ btn/English@link=en-page',
     ],
     notes: [
-      'modal/ 独立放在正常页面稿之外，入口 @go 完整抄弹窗图层名；窗内关闭按钮留给 B2 点选或用 @action 引用 close-modal。',
+      'modal/ 独立放在正常页面稿之外，入口 @go 完整抄弹窗图层名；窗内名字含「关闭」或 close 的按钮自动关闭该窗，「×」仍可在 B2 选关闭。',
       'dropmenu/ 变体值必须精确小写 on / off，不写 @on / @off；每个菜单项动作明确。',
       '@show 只是可用/可见门，绝不会主动打开 modal/ 或 dropmenu/。',
     ],

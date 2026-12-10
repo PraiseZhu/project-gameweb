@@ -2,7 +2,7 @@ import { checkObligationAnswer, flattenedRef, isTestUrl } from './obligations.mj
 import { langCodeOf } from '../../figma-naming/tool/src/onepage/language-selfnames.mjs';
 import { StoppedError } from './stopped.mjs';
 import { componentInputValid, sameC2Scope, tabSelectionValid } from './c2-contract.mjs';
-import { suggestLinkKey, linkKeyStyle, linkKeysInInventories } from './inventory-walk.mjs';
+import { suggestLinkKey, linkKeyStyle, linkKeysInInventories, nodeById, ancestorsOf } from './inventory-walk.mjs';
 import { basename } from 'node:path';
 import { assignLibraryFont, faceKey, FONT_CONTEXT, rejectionKey, verifyCandidate, verifyManualFont } from './fonts-b2.mjs';
 import { confirmedLicenseText, copyProjectFont, registerFonts } from './font-library.mjs';
@@ -45,7 +45,16 @@ function buttonBindKeys(card) {
   return [...new Set((card.locations || []).map((loc) => (loc.nodeId ? `node:${loc.nodeId}` : null)).filter(Boolean))];
 }
 
-function applyButtonAction(config, card, value, style) {
+function modalTargetOf(inventories, nodeId) {
+  for (const inv of Object.values(inventories || {})) {
+    const byId = nodeById(inv);
+    const host = ancestorsOf(byId.get(nodeId), byId).find((parent) => parent.role === 'modal');
+    if (host?.label) return `modal/${host.label}`;
+  }
+  return null;
+}
+
+function applyButtonAction(config, card, value, style, inventories) {
   const choice = value.choice;
   if (choice === 'split') {
     if (!Array.isArray(config.meta.splitKeys)) config.meta.splitKeys = [];
@@ -53,6 +62,17 @@ function applyButtonAction(config, card, value, style) {
     return;
   }
   if (!config.bindings) config.bindings = {};
+  if (choice === 'close-modal') {
+    const locs = (card.locations || []).filter((loc) => loc.nodeId);
+    if (!locs.length) throw new StoppedError('answer-invalid', `${card.id} 需要所在弹窗`);
+    for (const loc of locs) {
+      const modal = modalTargetOf(inventories, loc.nodeId);
+      if (!modal) throw new StoppedError('answer-invalid', `${card.id} 需要所在弹窗`);
+      const ref = `node:${loc.nodeId}`;
+      config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'close-modal', target: modal } };
+    }
+    return;
+  }
   for (const ref of buttonBindKeys(card)) {
     if (choice === 'open-link') {
       const key = value.linkKey || card.suggestedLinkKey || suggestLinkKey(card.object, style);
@@ -340,9 +360,13 @@ export function applyAnswers({ config, questions, answers, inventories, now }) {
           throw new StoppedError('answer-invalid', `${card.id} 链接键已被占用`);
         }
         next.links[decision.key] = { url: null };
+        for (const extra of card.evidence?.extraNodes || []) {
+          next.bindings['node:' + extra.id] = { ...(next.bindings['node:' + extra.id] || {}),
+            action: { type: 'open-link', key: decision.key, url: null } };
+        }
       }
     } else if (card.type === 'button-action') {
-      applyButtonAction(next, card, value, style);
+      applyButtonAction(next, card, value, style, inventories);
       remember(next.meta, card, value, at);
     } else if (card.type === 'carousel') {
       applyCarousel(next, card, value);

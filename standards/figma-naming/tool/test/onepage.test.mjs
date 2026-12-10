@@ -437,5 +437,10 @@ test('title 允许组件实例/母版；组件母版定义不误报页面落位�
   ]);
   const badInv = compileOnePage(badPage, { requestedNodeId: 'page' });
   assert(has(badInv, 'ITEM_OWNER'));
-  assert(has(badInv, 'ACTION_MISSING'));
+  // 社媒名单命中且没有明确动作：自动留空外链，不再报 ACTION_MISSING。
+  const social = badInv.nodes.find((item) => item.id === 'orphan-btn');
+  assert.equal(social.action?.type, 'open-link');
+  assert.equal(social.action.url, null);
+  assert.equal(social.action.identity, undefined);
+  assert.equal(has(badInv, 'ACTION_MISSING'), false);
 });
