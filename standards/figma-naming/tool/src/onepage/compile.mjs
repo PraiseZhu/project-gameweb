@@ -291,14 +291,29 @@ export function compileOnePage(document, options = {}) {
     return one ? [one] : [];
   };
   const settings = new Map();
+  const bindingKind = new Map();
   for (const [ref, value] of Object.entries(config.bindings || {})) {
     const targets = resolveBindingTargets(ref);
     if (!targets.length) continue;
     if (!object(value)) { fail('BINDING_CONFIG', targets[0], '对象配置必须是对象'); continue; }
     for (const k of Object.keys(value)) if (!BINDING_KEYS.includes(k)) fail('BINDING_KEY', targets[0], `未知对象配置 ${k}`);
+    const kind = ref.startsWith('node:') ? 'node' : ref.startsWith('component:') ? 'component' : 'other';
     for (const target of targets) {
-      if (settings.has(target.id)) fail('BINDING_DUPLICATE', target, '多个配置引用同一对象');
-      settings.set(target.id, value);
+      const prev = bindingKind.get(target.id);
+      if (!prev) {
+        settings.set(target.id, value);
+        bindingKind.set(target.id, kind);
+        continue;
+      }
+      // 节点绑定只覆盖动作；组件上的 state 等映射留下来，不报重复引用。
+      if ((prev === 'component' && kind === 'node') || (prev === 'node' && kind === 'component')) {
+        const componentValue = prev === 'component' ? settings.get(target.id) : value;
+        const nodeValue = kind === 'node' ? value : settings.get(target.id);
+        settings.set(target.id, { ...componentValue, ...nodeValue });
+        bindingKind.set(target.id, 'node');
+        continue;
+      }
+      fail('BINDING_DUPLICATE', target, '多个配置引用同一对象');
     }
   }
   const cfg = (n) => settings.get(n.id) || {};

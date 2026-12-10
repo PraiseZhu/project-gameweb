@@ -118,4 +118,26 @@ test('弹窗按钮：关闭/语言/社媒自动定，普通按钮出关闭选项
   assert.equal(split.bindings['node:xa'].action.target, 'modal/A');
   assert.equal(split.bindings['node:xb'].action.target, 'modal/B');
   assert.equal(split.bindings['component:x'], undefined);
+  const statePage = frame('page2', 'cn_pc', [
+    frame('s1b', 'sec/1-首页'),
+    frame('s2b', 'sec/2-奖励', [
+      frame('oa', 'btn/开A@go=modal/A'),
+      frame('ob', 'btn/开B@go=modal/B'),
+    ]),
+    frame('ma2', 'modal/A', [frame('ca', 'btn/×@state=status', [], { type: 'INSTANCE', componentId: 'xcomp' })]),
+    frame('mb2', 'modal/B', [frame('cb', 'btn/×@state=status', [], { type: 'INSTANCE', componentId: 'xcomp' })]),
+  ]);
+  const stateDoc = frame('root', '货架', [statePage, frame('xset', 'btn/关闭', [
+    frame('xcomp', 'value=on', [], { type: 'COMPONENT' }),
+  ], { type: 'COMPONENT_SET', componentPropertyDefinitions: { value: { type: 'VARIANT', variantOptions: ['on', 'off'] } } })]);
+  const stateConfig = { bindings: { 'component:xcomp': { state: { property: 'value', values: { yes: 'on', no: 'off' } } } } };
+  const before = compileOnePage(stateDoc, { requestedNodeId: 'page2', config: stateConfig });
+  const stateCard = buildButtonQuestions({ pc: before }).questions.find((card) => card.locations.some((loc) => loc.nodeId === 'ca'));
+  const stateAnswer = applyAnswers({ config: stateConfig, questions: [{ ...stateCard, id: 'q-state' }], inventories: { pc: before }, answers: [{ id: 'q-state', fingerprint: stateCard.fingerprint, value: { choice: 'close-modal' } }] });
+  const after = compileOnePage(stateDoc, { requestedNodeId: 'page2', config: stateAnswer });
+  const codes = new Set(after.issues.map((issue) => issue.code));
+  assert.equal(codes.has('BINDING_DUPLICATE') || codes.has('STATE_MAPPING'), false);
+  assert.equal(allOf(after).find((item) => item.id === 'ca').action.targets[0].id, 'ma2');
+  assert.equal(allOf(after).find((item) => item.id === 'cb').action.targets[0].id, 'mb2');
+  assert.equal(allOf(after).find((item) => item.id === 'ca').bindings.state.mapping.property, 'value');
 });
