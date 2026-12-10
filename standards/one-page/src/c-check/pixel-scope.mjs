@@ -61,7 +61,7 @@ export function panelGeometry(state, viewport) {
   panelSize:{ width:Math.round(box.w * scale), height:Math.round(box.h * scale) } };
 }
 
-export const viewportScale = (screen,{ width,height }) => screen.end === 'pc' ? Math.min(width / 3840, height / 2160) : Math.min(width / 750, height / 1430);
+export const viewportScale = (screen,{ width,height }) => { const box = screen?.designBox ?? screen?.box; return (box?.w > 0 && box?.h > 0) ? Math.min(width / box.w, height / box.h) : (screen.end === 'pc' ? Math.min(width / 3840, height / 2160) : Math.min(width / 750, height / 1430)); };
 
 export function caseTargetRegion(meta, state, target, viewport) {
   if (state.evidenceType !== 'variant-panel') return visibleTargetRegion(meta, state.screen, target, viewport);
@@ -86,7 +86,7 @@ export function targetRegion(meta, screen, target, viewport) {
   const screenBox = screen.designBox;
   const box = target.pageDesignBox ?? target.designBox;
   if (![width, height].every((size) => Number.isSafeInteger(size) && size > 0) || !screenBox || !box) throw new Error('缺绑定的局部设计框');
-  const scale = screen.end === 'pc' ? Math.min(width / 3840, height / 2160) : Math.min(width / 750, height / 1430);
+  const scale = viewportScale(screen, { width, height });
   const x = (width - screenBox.w * scale) / 2 + (box.x - screenBox.x) * scale;
   const y = (height - screenBox.h * scale) / 2 + (box.y - screenBox.y) * scale;
   const edges = [x, y, x + box.w * scale, y + box.h * scale];
@@ -112,7 +112,7 @@ export function visibleTargetRegion(meta, screen, target, viewport) {
   const screenBox = screen.designBox;
   const box = target.pageDesignBox ?? target.designBox;
   if (![width, height].every((size) => Number.isSafeInteger(size) && size > 0) || !screenBox || !box) throw new Error('缺绑定的局部设计框');
-  const scale = screen.end === 'pc' ? Math.min(width / 3840, height / 2160) : Math.min(width / 750, height / 1430);
+  const scale = viewportScale(screen, { width, height });
   const x = (width - screenBox.w * scale) / 2 + (box.x - screenBox.x) * scale;
   const y = (height - screenBox.h * scale) / 2 + (box.y - screenBox.y) * scale;
   const rawEdges = [x, y, x + box.w * scale, y + box.h * scale];

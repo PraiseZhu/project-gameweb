@@ -497,6 +497,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
   }
   const slug = (end, node) => (node.role ?? 'panel') + '-' + sha256Hex([end, node.scope, node.id]).slice(0, 16);
   const faces = new Map();
+  const varFaces = [];
   const fontCss = new Set();
   for (const font of manifest.fonts) {
     const alias = 'type-' + font.sha256.slice(0, 16);
@@ -507,6 +508,9 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const weight = Number(face.split('/').at(-1));
       requireAssets(Number.isInteger(weight) && weight >= 1 && weight <= 1000 && /^css\/font\/[a-f0-9]{64}\.(otf|ttf|woff2?)$/.test(font.path), '字体字重或路径无效');
       faces.set(face, alias);
+      if (axis && Number.isFinite(axis.min) && Number.isFinite(axis.max)) {
+        varFaces.push({ family: face.slice(0, face.lastIndexOf('/')), min: axis.min, max: axis.max, alias });
+      }
       fontCss.add('@font-face{font-family:' + alias + ';src:url("' + font.path.slice(4) + '") format("'
         + ({ otf:'opentype', ttf:'truetype' }[extension] ?? extension) + '");font-weight:' + fontWeightDescriptor(weight, axis) + ';font-display:swap}');
     }
@@ -734,7 +738,9 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const id = slug(end, node) + projection;
       const targeted = (target) => renderRef(target) + (projection && target.scope === node.scope ? projection : '');
       const sectionIndex = sections.indexOf(section);
-      const family = node.text && faces.get(node.text.fontFamily + '/' + (node.text.fontWeight ?? 400));
+      const w = node.text?.fontWeight ?? 400;
+      const family = node.text && (faces.get(node.text.fontFamily + '/' + w)
+        ?? varFaces.find((vf) => vf.family === node.text.fontFamily && w >= vf.min && w <= vf.max)?.alias);
       if (node.text?.characters?.trim()) requireAssets(family, 'C1 缺本语正文核验字体：' + node.text.fontFamily);
       const children = collectChildren(node);
       const ownTab = tabBindings.find((item) => item.end === end && ref(item.tab) === ref(node));
@@ -1426,10 +1432,11 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
   const styles = basisCss + '\n' + [...fontCss].join('\n') + ':root{' + fontVariables + '}\n'
     + '.no-js img:not([src]){visibility:hidden}\n'
     + (dual ? '[data-device="mobile"]{display:none}\n' : '') + layouts.pc.join('');
-  const mobile = 'html[data-page-platform="mobile"]{font-size:calc(100vw / 3.75)}@media (min-aspect-ratio:750/1430){html[data-page-platform="mobile"]{font-size:calc(100vh / 7.15);font-size:calc(100dvh / 7.15)}}\n'
-    + '@media (max-width:1024px){:root:not([data-page-platform="pc"]){font-size:calc(100vw / 3.75)}'
+  const mobileBasis = stageMetrics(inventories.mobile?.nodes?.find((node) => node.role === 'sec')?.box);
+  const mobile = 'html[data-page-platform="mobile"]{font-size:calc(100vw / ' + mobileBasis.unitW + ')}@media (min-aspect-ratio:' + mobileBasis.ratio + '){html[data-page-platform="mobile"]{font-size:calc(100vh / ' + mobileBasis.unitH + ');font-size:calc(100dvh / ' + mobileBasis.unitH + ')}}\n'
+    + '@media (max-width:1024px){:root:not([data-page-platform="pc"]){font-size:calc(100vw / ' + mobileBasis.unitW + ')}'
     + (dual ? '[data-device="pc"]{display:none}[data-device="mobile"]{display:block}' : '') + '}\n'
-    + '@media (max-width:1024px) and (min-aspect-ratio:750/1430){:root:not([data-page-platform="pc"]){font-size:calc(100vh / 7.15);font-size:calc(100dvh / 7.15)}}\n' + layouts.mobile.join('');
+    + '@media (max-width:1024px) and (min-aspect-ratio:' + mobileBasis.ratio + '){:root:not([data-page-platform="pc"]){font-size:calc(100vh / ' + mobileBasis.unitH + ');font-size:calc(100dvh / ' + mobileBasis.unitH + ')}}\n' + layouts.mobile.join('');
   return { files: { [base[0]]: html, [base[1]]: styles, [base[2]]: mobile, [base[3]]: '/* Base-language overrides */\n',
     [base[4]]: 'window.OnePageConfig = JSON.parse(' + JSON.stringify(JSON.stringify(config)) + ');\n',
     [base[5]]: '(' + runtime.toString() + ')();\n', [base[6]]: '# One-page\n\nServe this directory as static files. Configure developer integrations in js/config.js.\n' },

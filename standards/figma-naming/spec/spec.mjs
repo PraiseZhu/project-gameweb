@@ -34,7 +34,7 @@ export const PREFIXES = {
     group: "结构", desc: "视口固定悬浮层", params: ["from"], structural: true,
   },
   grp: {
-    group: "结构", desc: "有独立语义的通用模块容器", params: [], structural: true,
+    group: "结构", desc: "有独立语义的通用模块容器", params: ["lang"], structural: true,
   },
   list: {
     group: "复合", desc: "同类条目集合（需要 item/ 子项和排布声明）", params: [], structural: true,

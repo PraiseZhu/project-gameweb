@@ -61,9 +61,13 @@ function assertManifestBinding(meta, handoff) {
   return handoff;
 }
 
-function viewportFor(end) {
+function viewportFor(end, designBox = null) {
   const viewport = REFERENCE_VIEWPORTS[end];
   if (!viewport) fail('未知端别：' + end);
+  if (designBox?.w > 0 && designBox?.h > 0) {
+    const scale = viewport.width / designBox.w;
+    return { width: viewport.width, height: Math.round(designBox.h * scale), scale: viewport.scale };
+  }
   return viewport;
 }
 
@@ -83,7 +87,7 @@ function referenceCases(meta, config = null) {
   const seen = new Set();
   return pixelScope(meta).map((entry) => {
     const { screen, caseId } = entry;
-    const viewport = viewportFor(screen.end);
+    const viewport = viewportFor(screen.end, screen.designBox ?? screen.box);
     if (seen.has(screen.domId + ':' + caseId)) fail('必验视觉状态重复：' + screen.domId + ':' + caseId);
     seen.add(screen.domId + ':' + caseId);
     const key = screen.end + '-' + screen.domId + '-' + caseId;
