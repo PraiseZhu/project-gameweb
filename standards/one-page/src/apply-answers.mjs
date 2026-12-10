@@ -69,8 +69,22 @@ function applyButtonAction(config, card, value, style) {
     } else if (choice === 'next-section') {
       config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'next-section' } };
     } else if (choice === 'open-modal') {
-      if (!value.modal) throw new StoppedError('answer-invalid', `${card.id} 需要 modal`);
-      config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'open-modal', target: value.modal } };
+      // 语言分流弹层：value.modal 可传对象 {target, langTargets}
+      // （同一按钮按页面语言打开不同弹层；语言未命中即该语言无动作，issue #231 决办）。
+      const modal = typeof value.modal === 'object' && value.modal ? value.modal.target : value.modal;
+      if (!modal) throw new StoppedError('answer-invalid', `${card.id} 需要 modal`);
+      const action = { type: 'open-modal', target: modal };
+      if (typeof value.modal === 'object' && value.modal?.langTargets) {
+        const langTargets = value.modal.langTargets;
+        if (Object.prototype.hasOwnProperty.call(langTargets, modal)) {
+          throw new StoppedError('answer-invalid', `${card.id} modal 需要引用键，不是语言码`);
+        }
+        const targets = [...new Set([modal, ...Object.values(langTargets)])];
+        action.targets = targets;
+        delete action.target;
+        action.langTargets = { ...langTargets };
+      }
+      config.bindings[ref] = { ...(config.bindings[ref] || {}), action };
     } else if (choice === 'next-page' || choice === 'previous-page') {
       if (!value.switch) throw new StoppedError('answer-invalid', `${card.id} 需要 switch`);
       config.bindings[ref] = {

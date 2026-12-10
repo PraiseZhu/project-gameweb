@@ -515,7 +515,11 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
         'open-link':['key','url'], 'go-section':['section'], 'next-section':[],
         'copy-text':['value'], 'set-state':['target','targets','property','value'],
       };
-      const allowed = ['type',...(actionKeys[a.type] || ['target','targets'])];
+      const allowed = ['type',...(actionKeys[a.type] || ['target','targets',...(a.type === 'open-modal' ? ['langTargets'] : [])])];
+      if (a.langTargets != null && a.type !== 'open-modal') fail('ACTION_LANG_TARGETS',n,'langTargets 只允许 open-modal');
+      if (a.type === 'open-modal' && a.langTargets != null
+        && (!object(a.langTargets) || !Object.keys(a.langTargets).length
+          || Object.keys(a.langTargets).some((lang) => !LANG_CODE_SET.has(lang)))) fail('ACTION_LANG_TARGETS',n,'langTargets 必须是非空语言映射且语言码合法');
       for (const k of Object.keys(a)) if (!allowed.includes(k)) fail('ACTION_PARAMETER',n,`动作不支持参数 ${k}`);
       const out = { ...a, source: p.link ? 'figma:name:@link' : p.action ? `config.actions:${p.action}` : p.go ? 'figma:name:@go' : c.action ? 'config.bindings:action' : 'figma:name' };
       if (a.type === 'go-section') {
@@ -541,6 +545,25 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
             add(n,t,'action-target',out.source); return refOf(t);
           });
           delete out.target;
+          // open-modal 允许附 langTargets：按页面语言分流到 targets 里的不同弹层
+          // （一个按钮打开「当前语言的预约弹窗」）。语言键未命中即该语言无动作
+          // （用户决定 cn 不弹预约）。langTargets 的值必须解析为 targets 之一。
+          if (a.type === 'open-modal' && a.langTargets != null) {
+            const resolved = {};
+            for (const [lang, reference] of Object.entries(a.langTargets)) {
+              if (!nonempty(reference)) { fail('ACTION_LANG_TARGETS', n, 'langTargets 目标引用必须是非空字符串'); continue; }
+              const target = resolve(reference, n, ['modal']);
+              if (!target) continue; // resolve 已诊断 TARGET
+              if (!out.targets.some((item) => item.id === target.id && item.scope === target.scope)) {
+                fail('ACTION_LANG_TARGETS', n, 'langTargets 必须引用 targets 内的弹层：' + reference);
+                continue;
+              }
+              // 注：TARGET 与 ACTION_LANG_TARGETS 都属动作阻断，语言分流缺目标的语义错误用后者
+              resolved[lang] = refOf(target);
+            }
+            if (!Object.keys(resolved).length) fail('ACTION_LANG_TARGETS', n, 'langTargets 没有可用目标');
+            else out.langTargets = resolved;
+          }
         }
       }
       if (p.for || c.for) {

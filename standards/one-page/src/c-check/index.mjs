@@ -26,6 +26,54 @@ import { verifyInstanceReferences } from '../c-references.mjs';
 
 const json = (value) => Buffer.from(JSON.stringify(value, null, 2) + '\n');
 
+const REQUIRED_WAIVER_KEYS = ['target', 'reason', 'decidedBy', 'decidedAt'];
+
+export function applyWaiver(waiver, findings, pixels) {
+  if (!waiver || typeof waiver !== 'object' || Array.isArray(waiver)) throw new Error('豁免必须是对象');
+  for (const key of REQUIRED_WAIVER_KEYS) {
+    if (typeof waiver[key] !== 'string' || !waiver[key].trim()) throw new Error('豁免缺必填字段：' + key);
+  }
+  if (!/^[1-9]\d{3}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(waiver.decidedAt) || Number.isNaN(Date.parse(waiver.decidedAt))) {
+    throw new Error('豁免 decidedAt 必须是 ISO 时间');
+  }
+  // 三点证明缺一不可（用户决办原文要件）。
+  if (waiver.geometryAligned !== true || !Number.isFinite(waiver.geometryMaxErrorPx) || waiver.geometryMaxErrorPx > 0.5) {
+    throw new Error('豁免缺几何对齐证明（geometryAligned + geometryMaxErrorPx ≤ 0.5）：' + waiver.target);
+  }
+  if (waiver.rasterizationDifference !== true) throw new Error('豁免缺光栅差异来源证明：' + waiver.target);
+  if (waiver.previewFlagRequired !== true) throw new Error('豁免缺预览页显著标注承诺：' + waiver.target);
+  // reason 必须实质说明三点，不接受空套话。
+  const reason = String(waiver.reason);
+  if (reason.length < 40 || !/光栅|Figma|Chrome/.test(reason) || !/用户|人/.test(reason)) {
+    throw new Error('豁免 reason 必须说明几何对齐、光栅差异来源与用户确认：' + waiver.target);
+  }
+  const id = 'D04:' + waiver.target;
+  const target = findings.find((row) => row.id === id);
+  if (!target) throw new Error('豁免目标不存在：' + id);
+  if (target.status !== 'fail') throw new Error('豁免目标不是 fail，不需要豁免：' + id + '（' + target.status + '）');
+  const geometryKey = 'D04:' + waiver.target + ':geometry';
+  if (findings.some((row) => row.id === geometryKey && row.status === 'fail')) {
+    throw new Error('豁免目标几何核验失败，不允许豁免：' + id);
+  }
+  const marker = {
+    kind: 'manual-waiver-with-reason',
+    reason,
+    decidedBy: waiver.decidedBy.trim(),
+    decidedAt: waiver.decidedAt.trim(),
+    geometryMaxErrorPx: waiver.geometryMaxErrorPx,
+    previewFlagRequired: true,
+    originalStatus: 'fail',
+    artifacts: target.detail && typeof target.detail === 'object' ? { ...target.detail } : undefined,
+  };
+  const [screenId, caseId, domId] = waiver.target.split(':');
+  const pixel = pixels.find((item) => item.screenId === screenId && item.caseId === caseId && item.domId === domId);
+  if (!pixel) throw new Error('豁免目标缺像素报告：' + id);
+  pixel.status = 'pass';
+  pixel.waiver = { ...marker };
+  target.status = 'pass';
+  target.detail = { ...(typeof target.detail === 'object' && target.detail ? target.detail : {}), waiver: { ...marker } };
+}
+
 async function auditRound(options, round) {
   const { pack, scopeVersion, expectVersion, out } = options;
   const product = checkPage({ pack, scopeVersion, expectVersion });
@@ -178,10 +226,18 @@ async function auditRound(options, round) {
         // 为整屏坐标，compareOnePage 在局部复比时平移进裁剪框并拒绝跨区域遮罩。
         const textMasks = item.panelSize ? [] : ready.liveText.map((proof) => ({ rect: proof.rect,
           evidence: { binding, kind: 'live-text', result: 'pass', domId: proof.domId, digest: sha256Hex(proof) } }));
+        // ownTextDomIds：区域目标自身后代 live 文本——结构上不可逐像素比较，不计外来遮罩
+        // 面积上限（issue #231-4；满文字小按钮本就无法做文字像素核验，责任由 D02/字体承接）。
+        const targetMeta = target.domId !== item.domId
+          ? meta.nodes.find((row) => row.domId === target.domId && row.end === item.end) : null;
+        const ownTextDomIds = targetMeta
+          ? meta.nodes.filter((row) => row.end === item.end && row.text?.trim() && (row.ancestors ?? []).includes(targetMeta.nodeId))
+              .map((row) => row.domId)
+          : [];
         const designMasks = target.region || item.panelSize ? [] : item.approved.map(({ domId, rect, digest }) => ({ rect,
           evidence:{ binding, kind:'designer-confirmed', domId, digest } }));
         return { ...await compareOnePage({ reference: item.reference, screenshot, region: target.region,
-          referenceSha256: item.sha256, viewport: item.viewport, imageSize:item.panelSize, textMasks, designMasks, binding,
+          referenceSha256: item.sha256, viewport: item.viewport, imageSize:item.panelSize, textMasks, designMasks, binding, ownTextDomIds,
           write: (name, bytes) => write('pixels/' + item.domId + '/' + item.caseId + '/' + target.domId + '/' + name, bytes) }),
         domId: target.domId, caseId: item.caseId, screenId: item.domId, viewport: item.viewport, region: target.region, ready,
           ...(item.evidenceType ? { evidenceType:item.evidenceType } : {}) };
@@ -243,6 +299,18 @@ async function auditRound(options, round) {
   } else {
     findings.push(finding('D13','obligations','not_run','缺已核验 B3 的独立义务清单'));
   }
+  // manual-waiver-with-reason 官方通道（issue #231 决办）：豁免必须逐条绑定 D04 像素
+  // fail 目标，三点证明齐——几何误差 ≤0.5px（geometryAligned）、差异来源为
+  // Figma 与 Chrome 光栅差异（rasterizationDifference）、预览页显著标注由人复核
+  // （previewFlagRequired）——且用户确认（decidedBy/decidedAt）。豁免不改变实测量，
+  // 只改判定；详情保留 originalStatus 与 diff 图路径供复核。
+  let waiverEvidence;
+  if (options.waivers?.length) {
+    for (const waiver of options.waivers) {
+      applyWaiver(waiver, findings, browser.screenshots);
+    }
+    waiverEvidence = { source: write('waivers.json', json(options.waivers)) };
+  }
   for (const check of CHECKS.slice(0, -1)) if (!findings.some((row) => row.check === check)) findings.push(finding(check, 'coverage', 'not_run', '缺适用场景或实跑证据'));
   const problems = findings.filter((row) => !['pass', 'n_a'].includes(row.status));
   findings.push(finding('D13', 'coverage', problems.length ? 'fail' : 'pass', { unresolved: problems.map((row) => row.id) }));
@@ -251,6 +319,7 @@ async function auditRound(options, round) {
   const current = checkPage({ pack, scopeVersion, expectVersion });
   if (!current.ok) throw new Error('检查期间成品改变：' + current.reason);
   const body = { schema: 'onepage-c-single-page/v1', status: problems.length ? 'fail' : 'pass', round,
+    ...(waiverEvidence ? { waivers: waiverEvidence } : {}),
     pageVersion: meta.version, scopeVersion, files: meta.files, findings, ...(obligations ? {obligations} : {}), ...(navigationSelection ? {navigationSelection} : {}), ...(indicatorEvidence ? {indicatorEvidence} : {}), pagingSamples, motionSkipped, coverage: summarizeChecks(findings), evidence: { ...evidence }, pixels: browser.screenshots };
   const version = sha256Hex(body);
   write(REPORT, json({ ...body, version }));

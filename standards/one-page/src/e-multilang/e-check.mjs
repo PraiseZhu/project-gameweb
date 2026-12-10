@@ -184,10 +184,20 @@ export async function measureLocale(browser, root, locale, meta, capture) {
             await measure(state);
             const actions = await device.locator('[data-action]').evaluateAll((nodes) => nodes.flatMap((node) => {
               const action = window.OnePageConfig.actions[node.dataset.originalAction ?? node.id];
+              // 语言分流弹层按 config.language 解析目标；未命中即该语言无动作（issue #231）。
+              const target = action?.langTargets ? action.langTargets[window.OnePageConfig.language] ?? null : action?.targets?.[0];
               return !node.closest('[hidden],[inert]') && node.getClientRects().length && ['open-modal','open-menu','toggle-menu'].includes(action?.type)
-                ? [{ id:node.id, target:action.targets[0] }] : [];
+                ? [{ id:node.id, target }] : [];
             }));
             for (const action of actions) {
+              if (!action.target) {
+                // 语言未命中：点击必须不开任何弹层（用户决定，如 cn 不弹预约）
+                await page.locator('#' + action.id).click();
+                await page.waitForTimeout(150);
+                const opened = await device.locator('.overlay:not([hidden])').count();
+                need(opened === 0, '语言未命中弹层却打开：' + action.id);
+                continue;
+              }
               await page.locator('#' + action.id).click();
               const target = page.locator('#' + action.target);
               await target.waitFor({ state:'visible' });

@@ -421,3 +421,48 @@ test('title 允许组件实例/母版；组件母版定义不误报页面落位�
   assert(has(badInv, 'ITEM_OWNER'));
   assert(has(badInv, 'ACTION_MISSING'));
 });
+test('open-modal 语言分流：langTargets 解析为 targets 内弹层，非法键/非弹层/未声明被拒（issue #231 决办）', () => {
+  const tw = node('modal-tw', 'modal/tw弹窗');
+  const kr = node('modal-kr', 'modal/kr弹窗');
+  const en = node('modal-en', 'modal/en弹窗');
+  const button = node('btn-book', 'btn/预约');
+  const pack = [tw, kr, en, button];
+  const config = { bindings: { 'node:btn-book': { action: {
+    type: 'open-modal',
+    targets: ['modal/tw弹窗', 'modal/kr弹窗', 'modal/en弹窗'],
+    langTargets: { tw: 'modal/tw弹窗', kr: 'modal/kr弹窗', en: 'modal/en弹窗' },
+  } } } };
+  const inv = compile(pack, config);
+  good(inv);
+  const action = get(inv, 'btn-book').action;
+  assert.equal(action.type, 'open-modal');
+  assert.equal(action.targets.length, 3);
+  assert.equal(action.langTargets.tw.id, 'modal-tw');
+  assert.equal(action.langTargets.kr.id, 'modal-kr');
+  assert.equal(action.langTargets.en.id, 'modal-en');
+  // cn 未命中即用户决定该语言无动作，langTargets 不含 cn 是合法形态
+  assert.equal(action.langTargets.cn, undefined);
+
+  // 非 open-modal 带 langTargets 被拒
+  assert(has(compile([node('b2', 'btn/其它@action=x')], { actions: { x: { type: 'next-section', langTargets: { tw: 'modal/tw弹窗' } } } }), 'ACTION_LANG_TARGETS'));
+  // langTargets 必须引用 targets 内的弹层：kr 弹层存在但未列入 targets → ACTION_LANG_TARGETS
+  const badTarget = compile([tw, kr, button], { bindings: { 'node:btn-book': { action: {
+    type: 'open-modal', targets: ['modal/tw弹窗'], langTargets: { tw: 'modal/tw弹窗', kr: 'modal/kr弹窗' },
+  } } } });
+  assert(has(badTarget, 'ACTION_LANG_TARGETS'));
+  // 引用的弹层在稿上不存在 → TARGET
+  const missingTarget = compile([tw, button], { bindings: { 'node:btn-book': { action: {
+    type: 'open-modal', targets: ['modal/tw弹窗'], langTargets: { kr: 'modal/kr弹窗' },
+  } } } });
+  assert(has(missingTarget, 'TARGET'));
+  // 语言码非法被拒
+  const badLang = compile([tw, button], { bindings: { 'node:btn-book': { action: {
+    type: 'open-modal', targets: ['modal/tw弹窗'], langTargets: { xx: 'modal/tw弹窗' },
+  } } } });
+  assert(has(badLang, 'ACTION_LANG_TARGETS'));
+  // langTargets 指向非 modal 被拒（resolve roles 限定 modal）
+  const notModal = compile([node('grp1', 'grp/面板'), button], { bindings: { 'node:btn-book': { action: {
+    type: 'open-modal', targets: ['grp/面板'], langTargets: { tw: 'grp/面板' },
+  } } } });
+  assert(has(notModal, 'TARGET'));
+});

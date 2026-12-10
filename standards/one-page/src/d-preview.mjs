@@ -127,11 +127,22 @@ export async function servePreview(options, accepted) {
   const port = options.port === undefined ? 0 : Number(options.port);
   requireD(Number.isInteger(port) && port >= 0 && port <= 65535, '预览端口无效');
   const bases = ['pageVersion', 'checkVersion', 'checkDigest', 'scopeVersion'];
+  // manual-waiver-with-reason：被豁免的像素项必须随预览下发，QA 壳显著标注由人重点复核（issue #231 决办）。
+  const waivers = (accepted.report?.pixels ?? []).filter((pixel) => pixel.waiver?.kind === 'manual-waiver-with-reason')
+    .map((pixel) => ({
+      target: [pixel.screenId, pixel.caseId, pixel.domId].join(':'),
+      reason: pixel.waiver.reason,
+      geometryMaxErrorPx: pixel.waiver.geometryMaxErrorPx,
+      originalStatus: pixel.waiver.originalStatus,
+      decidedBy: pixel.waiver.decidedBy,
+      decidedAt: pixel.waiver.decidedAt,
+    }));
   const info = { entry, language: binding.language, fingerprint, base: Object.fromEntries(bases.map((key) => [key, binding[key]])),
     ...accepted.localeReview,
     capabilities: { imageUpload: true },
     nodes: page.nodes.map(({ end, module, nodeId, domId, role }) => ({ end, module, nodeId, domId, role })),
     cases: previewCases(page),
+    ...(waivers.length ? { waivers } : {}),
     states: [{ id:'real', label:'真实配置' }, ...[...byState].map(([id, sample]) => ({ id, label:sample.id, caption:sample.label ?? sample.coverage?.label ?? sample.scenario }))],
     dataContract: debugContract(options, page), debugUi: debugPresentation(options, page) };
   const productRoot = join(options.pagePack, 'page');

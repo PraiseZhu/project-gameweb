@@ -132,8 +132,40 @@ export function checkSinglePageEntry(path, options) {
       }
       }
     }
+    // manual-waiver-with-reason 正式验收：豁免清单必须逐字绑定报告 waivers.json，
+    // 每条豁免三点证明齐、目标确为被豁免的 D04 fail 项，几何无 fail 证据（issue #231 决办）。
+    const waiverRows = report.waivers ? JSON.parse(readRegular(root, report.waivers.source)) : [];
+    if (report.waivers) files.push(report.waivers.source);
+    const waivedTargets = new Set();
+    for (const row of waiverRows) {
+      if (!row || typeof row.target !== 'string' || typeof row.reason !== 'string' || row.reason.length < 40
+        || !/光栅|Figma|Chrome/.test(row.reason) || !/用户|人/.test(row.reason)
+        || row.geometryAligned !== true || !Number.isFinite(row.geometryMaxErrorPx) || row.geometryMaxErrorPx > 0.5
+        || row.rasterizationDifference !== true || row.previewFlagRequired !== true
+        || typeof row.decidedBy !== 'string' || !row.decidedBy.trim()
+        || typeof row.decidedAt !== 'string' || Number.isNaN(Date.parse(row.decidedAt))) {
+        throw new Error('豁免记录缺三点证明或用户确认：' + (row?.target ?? 'unknown'));
+      }
+      waivedTargets.add(row.target);
+    }
+    for (const target of waivedTargets) {
+      const id = 'D04:' + target;
+      const row = report.findings.find((item) => item.id === id);
+      if (!row || row.status !== 'pass' || row.detail?.waiver?.kind !== 'manual-waiver-with-reason'
+        || row.detail.waiver.originalStatus !== 'fail' || row.detail.waiver.previewFlagRequired !== true) {
+        throw new Error('豁免目标缺报告内豁免证据：' + target);
+      }
+      if (report.findings.some((item) => item.id === id + ':geometry' && item.status === 'fail')) {
+        throw new Error('豁免目标存在几何失败证据，正式验收不接受：' + target);
+      }
+    }
     for (const pixel of report.pixels) {
       if (pixel.status !== 'pass' || !isDigest(pixel.fingerprint)) throw new Error('D04 未通过');
+      const key = [pixel.screenId, pixel.caseId, pixel.domId].join(':');
+      if (pixel.waiver && !waivedTargets.has(key)) throw new Error('豁免未登记在豁免清单：' + key);
+      if (!pixel.waiver && waivedTargets.has(key)) throw new Error('豁免清单目标缺像素豁免标记：' + key);
+      if (pixel.waiver && (pixel.waiver.kind !== 'manual-waiver-with-reason' || pixel.waiver.originalStatus !== 'fail'
+        || !pixel.artifacts?.diff)) throw new Error('像素豁免缺原始失败与差异图证据：' + key);
       files.push(...['reference', 'actual', 'diff'].map((role) => pixel.artifacts[role]));
     }
     if (!report.pixels.length || new Set(files).size !== files.length || files.length !== Object.keys(report.evidence).length) throw new Error('缺有效三图或存在重复证据');

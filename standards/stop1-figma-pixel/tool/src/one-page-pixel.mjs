@@ -8,7 +8,7 @@ export const parameters = Object.freeze({ threshold: 0.1, maxDifference: 0.06, m
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const validDigest = (value) => /^[0-9a-f]{64}$/.test(value);
 
-export async function compareOnePage({ reference, screenshot, viewport, imageSize, referenceSha256, binding, textMasks = [], designMasks = [], region = null, write }) {
+export async function compareOnePage({ reference, screenshot, viewport, imageSize, referenceSha256, binding, textMasks = [], designMasks = [], region = null, ownTextDomIds = null, write }) {
   if (!reference?.length || !screenshot?.length || digest(reference) !== referenceSha256 || !validDigest(binding)) {
     throw new Error('像素输入缺失或不匹配');
   }
@@ -75,7 +75,23 @@ export async function compareOnePage({ reference, screenshot, viewport, imageSiz
   const designEvidence = designMasks.length ? { designMasks } : {};
   const screenshotSha256 = digest(screenshot);
   const fingerprint = digest(JSON.stringify({ engine, parameters, binding, viewport, ...geometry, region, referenceSha256, screenshotSha256, textMasks, ...designEvidence }));
-  const result = await compareImages({ ...api, engine: 'pixelmatch', baseline, actual, masks, ...parameters });
+  // ownTextDomIds：区域目标自身后代 live 文本的 domId 集合。live 文本与 Figma 轮廓字
+  // 在结构上不可逐像素比较（issue #231-4），区域自身的文字遮盖不受外来遮罩面积上限约束
+  // ——它们经 liveTextProof 四项验证后遮罩，比较责任由 D02/字体/几何承接。外来文本遮罩
+  // （不属于本区域的文字盖进本区域）仍计入面积上限，防止借文字名义大面积抹除可验证面。
+  const ownSet = Array.isArray(ownTextDomIds) ? new Set(ownTextDomIds) : null;
+  let result;
+  if (ownSet && localTextMasks.length) {
+    const ownMasks = localTextMasks.filter(({ evidence }) => ownSet.has(evidence.domId)).map(({ rect }) => rect);
+    const foreignMasks = localTextMasks.filter(({ evidence }) => !ownSet.has(evidence.domId)).map(({ rect }) => rect);
+    // 先验外来遮罩面积上限：只看外来文本遮罩+设计确认遮罩的占比
+    // （以 comparePngs 内部同位计算为准），自身文本遮罩全部叠加后仍执行，但报告分别计数。
+    const designRects = localDesignMasks.map(({ rect }) => rect);
+    result = await compareImages({ ...api, engine: 'pixelmatch', baseline, actual, masks: [...masks], ...parameters,
+      capMasks: [...foreignMasks, ...designRects], uncountedMasks: ownMasks });
+  } else {
+    result = await compareImages({ ...api, engine: 'pixelmatch', baseline, actual, masks, ...parameters });
+  }
   if (result.status !== 'OK' || !Number.isSafeInteger(result.total) || result.total < 1) throw new Error(result.detail ?? '比较无有效像素');
   const artifacts = {
     reference: write('reference.png', region ? api.PNG.sync.write(baseline) : reference),

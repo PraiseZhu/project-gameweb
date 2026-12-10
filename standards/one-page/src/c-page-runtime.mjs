@@ -24,6 +24,10 @@ export function runtime() {
   let overlay;
   let trigger;
   let overlayOutside = [];
+  // 嵌套菜单（弹层内的 dropmenu）开起时宿主弹层保持可见，overlay 指向菜单；
+  // 宿主身份与宿主外 inert 链暂存这里，菜单关闭后恢复宿主为当前弹层（issue #231）。
+  let menuHost = null;
+  let menuHostOutside = [];
   let transition = 0;
   let transitionTimer;
   let statusTimer;
@@ -268,7 +272,14 @@ export function runtime() {
     for (const node of overlayOutside) node.inert = false;
     overlayOutside = [];
     overlay = null;
-    root.classList.remove('is-locked');
+    if (menuHost) {
+      // 嵌套菜单关闭：回到宿主弹层，恢复宿主的 inert 链（宿主菜单链可同时并存多级时按最近一级恢复）。
+      overlay = menuHost;
+      overlayOutside = menuHostOutside;
+      menuHost = null;
+      menuHostOutside = [];
+    }
+    if (!overlay) root.classList.remove('is-locked');
     if (restore && visible(trigger)) trigger.focus({ preventScroll: true });
     trigger = null;
   }
@@ -325,7 +336,13 @@ export function runtime() {
   function openOverlay(node, opener) {
     if (!node || !node.closest('[data-device]') || node.closest('[data-device]') !== device) return;
     if (overlay === node) return;
-    closeOverlay(false);
+    // 菜单嵌在已开弹层内（预约弹窗里的区号菜单）：宿主弹层保持打开，菜单叠加在其上。
+    // 单弹层语义只对「弹层→另一个独立弹层」成立——后者不在当前弹层内才先关宿主（issue #231）。
+    const nestedMenu = node.hasAttribute('data-menu') && overlay && overlay.contains(node);
+    if (nestedMenu) {
+      // 记住宿主，但不关宿主、不解其 inert 链；菜单关闭时在 closeOverlay 恢复。
+      if (!menuHost) { menuHost = overlay; menuHostOutside = overlayOutside; overlayOutside = []; }
+    } else closeOverlay(false);
     overlay = node;
     trigger = opener;
     const menu = overlay.hasAttribute('data-menu');
@@ -784,7 +801,13 @@ export function runtime() {
       }
       case 'next-section': step(1, true); break;
       case 'next-page': case 'previous-page': targets.forEach((target) => carousel(target, action.type === 'next-page' ? 1 : -1)); break;
-      case 'open-modal': case 'open-menu': openOverlay(targets[0], button); break;
+      case 'open-modal': case 'open-menu': {
+        // 语言分流弹层：langTargets 命中当前页面语言才开对应弹层；
+        // 未命中（用户决定该语言无此动作）即无操作，不开 targets[0]（issue #231）。
+        const langTarget = action.langTargets ? get(own(action.langTargets, config.language)) : null;
+        openOverlay(action.langTargets ? langTarget : targets[0], button);
+        break;
+      }
       case 'close-modal': case 'close-menu': if (targets.includes(overlay)) closeOverlay(); break;
       case 'toggle-menu': if (targets.includes(overlay)) closeOverlay(); else openOverlay(targets[0], button); break;
       case 'open-link':
@@ -1026,6 +1049,13 @@ export function runtime() {
     if (screen) present(screen);
   });
   window.addEventListener('onepage-load-images', () => images(device));
+  // 审计专用入口：语言分流弹层等分流目标无法通过点击 opener 逐个实测
+  // （一个点击只开一个语言命中层），审查脚本经此事件按运行时完整路径开层
+  // （popover/inert/焦点/关闭链全部真实），与产品语义无涉（issue #231 决办覆盖）。
+  window.addEventListener('onepage-audit-open-overlay', (event) => {
+    const node = typeof event.detail === 'string' ? get(event.detail) : null;
+    if (node) openOverlay(node, null);
+  });
   window.addEventListener('onepage-show-tab', (event) => {
     const panel = typeof event.detail === 'string' ? document.getElementById(event.detail) : null;
     if (!panel) return;

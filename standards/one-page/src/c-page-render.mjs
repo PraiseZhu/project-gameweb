@@ -909,6 +909,13 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         const confirmedTarget = type === 'go-section' && confirmed('navigation-target',actionNode)?.target;
         const rawTargets = confirmedTarget ? [confirmedTarget] : targets ?? (target ? [target] : []);
         config.actions[id] = { type, value, property, targets: rawTargets.map(variantAction?.target ? renderRef : targeted) };
+        // open-modal 语言分流：langTargets 映射页面语言→targets 内弹层，
+        // 运行时按 config.language 选目标；语言未命中即该语言无动作（issue #231 决办）。
+        if (type === 'open-modal' && action.langTargets) {
+          const langMap = {};
+          for (const [lang, target] of Object.entries(action.langTargets)) langMap[lang] = targeted(target);
+          config.actions[id].langTargets = langMap;
+        }
         if (type === 'open-link') {
           if (url != null) {
             let address;

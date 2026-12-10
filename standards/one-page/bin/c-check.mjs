@@ -5,12 +5,18 @@ import { runCCheck } from '../src/c-check/index.mjs';
 try {
   const { values } = parseArgs({ options: { pack: { type: 'string' }, out: { type: 'string' }, 'expect-version': { type: 'string' },
     'scope-version': { type: 'string' }, references: { type: 'string' }, 'references-sha256': { type: 'string' },
-    'handoff-pack': { type: 'string' }, 'consumer-contract': { type: 'string' }, help: { type: 'boolean' } } });
-  if (values.help) console.log('c:check --pack <C2> --expect-version <SHA> --scope-version <SHA> --out <证据目录> [--references <索引> --references-sha256 <SHA>]');
+    'handoff-pack': { type: 'string' }, 'consumer-contract': { type: 'string' }, waivers: { type: 'string' }, help: { type: 'boolean' } } });
+  if (values.help) console.log('c:check --pack <C2> --expect-version <SHA> --scope-version <SHA> --out <证据目录> [--references <索引> --references-sha256 <SHA>] [--waivers <豁免JSON>]');
   else {
+    let waivers;
+    if (values.waivers) {
+      const { readFileSync } = await import('node:fs');
+      waivers = JSON.parse(readFileSync(values.waivers, 'utf8'));
+      if (!Array.isArray(waivers) || !waivers.length) throw new Error('豁免文件必须是非空 JSON 数组');
+    }
     const result = await runCCheck({ pack: values.pack, out: values.out, expectVersion: values['expect-version'], scopeVersion: values['scope-version'],
       references: values.references, referencesSha256: values['references-sha256'],
-      handoffPack: values['handoff-pack'], consumerContract: values['consumer-contract'] });
+      handoffPack: values['handoff-pack'], consumerContract: values['consumer-contract'], waivers });
     console.log(JSON.stringify(result));
     if (result.status !== 'pass') process.exitCode = 1;
   }

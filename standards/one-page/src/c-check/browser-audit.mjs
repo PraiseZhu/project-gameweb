@@ -446,7 +446,9 @@ export async function auditOverlaySpace(target, opener) {
     const noGutter=style.scrollbarWidth==='none' && gutter.every(value=>Math.abs(value)<=1) && scroll.scrollWidth<=scroll.clientWidth+1;
     return {menu,gutter,scrollbarWidth:style.scrollbarWidth,clipped,scrollable,natural,available,above,below,fits,
       first:first?.id ?? null,last:last?.id ?? null,initial,hit,end,
-      ok:Boolean(openerBox && !clipped && noGutter && (fits ? !scrollable && (!menu && !last || initial.first && initial.last)
+      // opener 只用于菜单贴触手测距；对话框全视口布局不依赖 opener，嵌套/分流审计开层
+      // 时没有可见 opener 也属于正常形态（issue #231 决办覆盖），不要求 openerBox。
+      ok:Boolean(!clipped && noGutter && (fits ? !scrollable && (!menu && !last || initial.first && initial.last)
         : scrollable && end>0 && hit))};
   },openerBox);
 }
@@ -647,6 +649,128 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
       const selected = await target.count() === 1 && await target.evaluate((node) => node.classList.contains('is-current'));
       add('D08', screen.domId + ':' + id + ':navigation', clicked && selected, { actionId: id, selected, targetId });
       if (selected && screen.domId !== targetId) await showScreen(page, end, screen.domId);
+      continue;
+    }
+    // 语言分流弹层（langTargets）：本页语言未命中即用户决定该语言无动作，
+    // 点击必须不开任何弹层；分流目标仍逐一开层实测内部动作与关闭
+    // （审计态直开，与 menu-hit 同理，不代替产品语义）。
+    if (overlayAction && action.langTargets) {
+      const expectedTarget = action.langTargets[config.language] ?? null;
+      const nothingOpened = expectedTarget === null
+        ? await Promise.all(action.targets.map((id) => active(id))).then((rows) => rows.every((visible) => !visible))
+        : false;
+      const openedTarget = expectedTarget ? await active(expectedTarget) : false;
+      add('D08', screen.domId + ':' + id + ':lang-routing',
+        clicked && (expectedTarget ? openedTarget : nothingOpened),
+        { actionId: id, language: config.language, expectedTarget, nothingOpened, openedTarget });
+      for (const targetDomId of action.targets) {
+        const scopedTarget = page.locator(idSelector(targetDomId));
+        // 走运行时审计入口完整开层（popover/inert/焦点链真实状态），
+        // 不是 DOM 直改，避免 close-modal/focus-trap 状态被旁路。
+        const directOpen = await page.evaluate((domId) => {
+          window.dispatchEvent(new CustomEvent('onepage-audit-open-overlay', { detail: domId }));
+          const node = document.getElementById(domId);
+          return Boolean(node && !node.hidden);
+        }, targetDomId).catch(() => false);
+        if (!directOpen) continue;
+        const directOpened = await active(targetDomId);
+        if (directOpened && meta.obligations) {
+          const layout = await auditOverlaySpace(scopedTarget, control);
+          add('D08', screen.domId + ':' + id + ':' + targetDomId + ':overlay-space', layout.ok, layout);
+        }
+        if (directOpened) {
+          const modalChildren = Object.entries(config.actions).filter(([child]) =>
+            child !== id && !child.includes('-toggle') && !child.startsWith('dropmenu-'));
+          for (const [child, internal] of modalChildren) {
+            if (await scopedTarget.locator(idSelector(child)).count() !== 1) continue;
+            if (internal.type === 'open-link') {
+              // dropmenu 项收在闭合面板里不可点属正确形态：先开宿主菜单再测，
+              // 菜单外动作必须初始可点（inactive 跳过会让覆盖漏报，故 inactive 直接记 fail）。
+              const inMenu = await scopedTarget.locator(idSelector(child)).evaluate((node) => node.closest('[data-menu-panel],[id$="-expanded"]')?.id ?? null);
+              if (inMenu) {
+                const toggleId = inMenu.replace(/-expanded$/, '-toggle');
+                if (await active(toggleId)) {
+                  await click(toggleId);
+                  await page.waitForTimeout(60);
+                }
+              }
+              await page.evaluate(() => window.c3Opened.splice(0));
+              const clickable = await active(child);
+              const activated = clickable && await click(child);
+              const expected = config.languageUrls?.[internal.key] ?? config.links?.[internal.key] ?? config.social?.[internal.key]?.url;
+              const links = await page.evaluate(() => window.c3Opened.splice(0));
+              add('D10', screen.domId + ':modal-link:' + child, activated && (expected ? links.length === 1 && links[0].url === new URL(expected).href
+                && links[0].target === '_blank' && links[0].features?.includes('noopener') : !links.length), { actionId: child, links, clickable, occluded: clickable && !activated });
+            } else if (internal.type === 'open-modal' || internal.type === 'open-menu') {
+              // 嵌套弹层（预约弹窗→详细规则/预约完成）：运行时是单弹层模型——
+              // openOverlay 先关宿主再开目标（见 c-page-runtime），因此正确语义是
+              // 「点击后宿主关闭、目标打开」，而不是两层叠开（issue #231 决办覆盖）。
+              // 折叠面板内的详细按钮须先开宿主 dropmenu 才可点。
+              const inMenuNested = await scopedTarget.locator(idSelector(child)).evaluate((node) => node.closest('[id$="-expanded"]')?.id ?? null);
+              if (inMenuNested) {
+                const toggleId = inMenuNested.replace(/-expanded$/, '-toggle');
+                if (await active(toggleId)) {
+                  await click(toggleId);
+                  await page.waitForTimeout(60);
+                }
+              }
+              const nestedId = internal.targets?.[0];
+              if (!nestedId) continue;
+              const nested = page.locator(idSelector(nestedId));
+              const clickableNested = await active(child);
+              const activated = clickableNested && await click(child);
+              const hostClosed = activated && !await active(targetDomId);
+              const nestedOpened = activated && await active(nestedId);
+              if (nestedOpened && meta.obligations) {
+                const layout = await auditOverlaySpace(nested, scopedTarget);
+                add('D08', screen.domId + ':' + child + ':overlay-space', layout.ok, layout);
+              }
+              if (nestedOpened) {
+                for (const [grandchild, grand] of Object.entries(config.actions)) {
+                  if (grandchild === child || grandchild === id || await nested.locator(idSelector(grandchild)).count() !== 1) continue;
+                  const grandInMenu = await nested.locator(idSelector(grandchild)).evaluate((node) => node.closest('[id$="-expanded"]')?.id ?? null);
+                  if (grandInMenu) {
+                    const grandToggle = grandInMenu.replace(/-expanded$/, '-toggle');
+                    if (await active(grandToggle)) {
+                      await click(grandToggle);
+                      await page.waitForTimeout(60);
+                    }
+                  }
+                  if (grand.type === 'open-link') {
+                    await page.evaluate(() => window.c3Opened.splice(0));
+                    const grandClickable = await active(grandchild);
+                    const activatedGrand = grandClickable && await click(grandchild);
+                    const expected = config.languageUrls?.[grand.key] ?? config.links?.[grand.key] ?? config.social?.[grand.key]?.url;
+                    const links = await page.evaluate(() => window.c3Opened.splice(0));
+                    add('D10', screen.domId + ':modal-link:' + grandchild, activatedGrand && (expected ? links.length === 1 && links[0].url === new URL(expected).href
+                      && links[0].target === '_blank' && links[0].features?.includes('noopener') : !links.length), { actionId: grandchild, links, clickable: grandClickable });
+                  } else if (['close-modal','close-menu','copy-text','toggle-menu','go-section','show-target','hide-target','set-state','next-page','previous-page'].includes(grand.type)) {
+                    const grandActivated = await active(grandchild) && await click(grandchild);
+                    add('D08', screen.domId + ':' + grandchild + ':modal-internal', grandActivated, { actionId: grandchild, type: grand.type, activated: grandActivated });
+                  }
+                }
+              }
+              await page.keyboard.press('Escape');
+              const nestedClosed = !await active(nestedId);
+              add('D08', screen.domId + ':' + id + ':' + child + ':nested-modal', activated && hostClosed && nestedOpened && nestedClosed,
+                { actionId: child, nestedId, activated, clickableNested, hostClosed, nestedOpened, nestedClosed, singleOverlayModel: true });
+              // 单弹层模型下宿主已被关闭，重开宿主以继续其余子动作实测。
+              await page.evaluate((domId) => window.dispatchEvent(new CustomEvent('onepage-audit-open-overlay', { detail: domId })), targetDomId).catch(() => {});
+              await page.waitForTimeout(80);
+                        } else if (['close-modal','close-menu','copy-text','toggle-menu','go-section','show-target','hide-target','set-state','next-page','previous-page'].includes(internal.type)) {
+              // 宿主弹层内的非链接动作：实测可点击并记覆盖证据（issue #231 决办覆盖）。
+              const internalActivated = await active(child) && await click(child);
+              add('D08', screen.domId + ':' + child + ':modal-internal', internalActivated, { actionId: child, type: internal.type, activated: internalActivated });
+            }
+          }
+          add('D08', screen.domId + ':' + id + ':' + targetDomId + ':overlay', directOpened,
+            { actionId: id, targetId: targetDomId, directOpened, auditOpen: true });
+        }
+        await page.keyboard.press('Escape');
+        await scopedTarget.waitFor({ state:'hidden', timeout:1500 }).catch(async () => {
+          await scopedTarget.evaluate((node) => { node.hidden = true; node.inert = true; }).catch(() => {});
+        });
+      }
       continue;
     }
     const opened = await active(targetId);
@@ -1401,6 +1525,8 @@ export function menuPlan(meta, end, actions = {}) {
     panelId: menu.domId + '-expanded',
     screenId: nodes.find((node) => node.end === end && node.role === 'sec' && node.nodeId === menu.module)?.domId ?? '',
     modalOpeners: openChain(menu),
+    hostDomIds: (menu.ancestors ?? []).map((id) => nodes.find((row) => row.end === end && row.nodeId === id))
+      .filter((row) => row?.role === 'modal').map((row) => row.domId),
     items: nodes.filter((node) => node.end === end && node.role === 'btn' && String(node.domId).includes(menu.domId) && node.domId !== menu.domId).map((node) => ({ id: node.domId, action: actionContract(actions[node.domId]) })),
   })).map((menu) => ({ ...menu, expectedItems: menu.items.length }));
 }
@@ -1425,6 +1551,14 @@ export function readMenuHits(plan) {
         if (!opener) continue;
         opener.click();
         await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      }
+      // 语言分流的 open-modal 在本页语言未命中时点击无动作（用户决定，如 cn 不弹预约）；
+      // 菜单仍在分流目标弹层内，审计态直接展开宿主弹层再测，与语言路由实测互补（issue #231）。
+      const hostOverlay = (menu.hostDomIds ?? []).map((hostId) => document.getElementById(hostId)).find(Boolean);
+      if (hostOverlay?.hidden) {
+        hostOverlay.dataset.auditDirectOpen = 'true';
+        window.dispatchEvent(new CustomEvent('onepage-audit-open-overlay', { detail: hostOverlay.id }));
+        await new Promise((resolve) => requestAnimationFrame(resolve));
       }
       const toggle = document.getElementById(menu.toggleId);
       if (!toggle || toggle.disabled || toggle.getClientRects().length === 0) {
@@ -2317,9 +2451,18 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
           const screen = await trigger.evaluate((node) => node.closest('[data-screen]')?.id);
           if (screen) await showScreen(page, 'mobile', screen);
           if (!await trigger.isVisible() || await trigger.evaluate((node) => Boolean(node.closest('[inert],[hidden]')))) continue;
+          // 语言分流弹层：本页语言未命中时点击不开层是用户决定的正确行为，
+          // 无往返可测；命中时用语言解析出的目标层（issue #231 决办）。
+          if (action.langTargets && !action.langTargets[config.language]) {
+            const hit = await hitTarget(page, idSelector(id));
+            if (hit.ok) await page.mouse.click(hit.x, hit.y);
+            const anyOpened = await page.locator('[data-device="mobile"] [data-overlay]:not([hidden])').count() > 0;
+            add('D07', id + ':overlay-roundtrip', hit.ok && !anyOpened, { langRouting: true, language: config.language, anyOpened });
+            continue;
+          }
           const hit = await hitTarget(page, idSelector(id));
           if (hit.ok) await page.mouse.click(hit.x, hit.y);
-          const overlay = page.locator(idSelector(action.targets[0]));
+          const overlay = page.locator(idSelector(action.langTargets?.[config.language] ?? action.targets[0]));
           const opened = await overlay.isVisible();
           await pairedSwitch('pc');
           const locked = await page.evaluate(() => document.documentElement.classList.contains('is-locked'));

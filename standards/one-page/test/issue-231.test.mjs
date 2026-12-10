@@ -189,3 +189,108 @@ test('#231-3 visibleTargetRegion 对 fix 后代同样按视口锚点裁剪', () 
   assert.ok(Math.abs(region.edges[0] - 100 * 0.54) < 0.5, 'LEFT 锚定 x 按 nav-unit');
   assert.ok(Math.abs(region.edges[1] - 20 * 0.54) < 0.5, 'TOP 锚定 y 按 nav-unit');
 });
+
+test('manual-waiver-with-reason：三点证明齐才豁免，缺证/几何失败/非fail目标全部拒绝（issue #231 决办2）', async () => {
+  const { applyWaiver } = await import('../src/c-check/index.mjs');
+  const screenId = 'sec-x', caseId = 'default', domId = 'btn-a';
+  const target = screenId + ':' + caseId + ':' + domId;
+  const mkFindings = (extra = []) => [
+    { id: 'D04:' + target, check: 'D04', target, status: 'fail', detail: { diff: 'diff.png' } },
+    ...extra,
+  ];
+  const mkPixels = () => [{ screenId, caseId, domId, status: 'fail', fingerprint: 'f'.repeat(64), artifacts: { diff: 'diff.png' } }];
+  const base = {
+    target,
+    geometryAligned: true,
+    geometryMaxErrorPx: 0.5,
+    rasterizationDifference: true,
+    previewFlagRequired: true,
+    reason: '几何对齐误差 ≤0.5px，差异来自 Figma 与 Chrome 光栅差异，用户确认人工豁免，预览页显著标注由人复核。',
+    decidedBy: 'user-via-orca-lead',
+    decidedAt: '2026-12-10T09:00:00.000Z',
+  };
+  // 合法豁免：fail 转 pass，waiver 标记完整，originalStatus 保留，像素报告同步
+  {
+    const findings = mkFindings();
+    const pixels = mkPixels();
+    applyWaiver({ ...base }, findings, pixels);
+    assert.equal(findings[0].status, 'pass');
+    assert.equal(findings[0].detail.waiver.kind, 'manual-waiver-with-reason');
+    assert.equal(findings[0].detail.waiver.originalStatus, 'fail');
+    assert.equal(pixels[0].status, 'pass');
+    assert.equal(pixels[0].waiver.originalStatus, 'fail');
+    assert.ok(pixels[0].waiver.previewFlagRequired, '预览页显著标注标记必须随像素报告传递');
+  }
+  // 缺几何证明/光栅来源/预览承诺 → 拒绝
+  for (const bad of [
+    { ...base, geometryAligned: false },
+    { ...base, geometryMaxErrorPx: 1.5 },
+    { ...base, rasterizationDifference: false },
+    { ...base, previewFlagRequired: false },
+    { ...base, reason: '豁免' },
+    { ...base, decidedAt: 'not-a-date' },
+    { ...base, decidedBy: '' },
+  ]) {
+    assert.throws(() => applyWaiver(bad, mkFindings(), mkPixels()), JSON.stringify(Object.keys(bad)));
+  }
+  // 目标不是 fail 时拒绝（防止用豁免掩盖绿项、篡改语义）
+  {
+    const findings = [{ id: 'D04:' + target, check: 'D04', target, status: 'pass', detail: {} }];
+    assert.throws(() => applyWaiver({ ...base }, findings, mkPixels()));
+  }
+  // 几何核验失败时拒绝
+  {
+    const findings = mkFindings([{ id: 'D04:' + target + ':geometry', check: 'D04', target, status: 'fail', detail: {} }]);
+    assert.throws(() => applyWaiver({ ...base }, findings, mkPixels()));
+  }
+  // 不存在的目标拒绝
+  assert.throws(() => applyWaiver({ ...base, target: 'sec-x:default:btn-gone' }, mkFindings(), mkPixels()));
+});
+
+test('applyAnswers：open-modal 语言分流对象写入 targets + langTargets（issue #231 决办1）', async () => {
+  const { applyAnswers } = await import('../src/apply-answers.mjs');
+  const questions = [{
+    type: 'button-action', id: 'q-1', fingerprint: 'fp-1', object: 'btn/预约',
+    componentKey: 'component:comp-1#node-a', locations: [{ nodeId: 'node-a', componentId: 'comp-1', end: 'pc', name: 'btn/预约按钮' }],
+    options: [{ id: 'open-modal' }],
+  }];
+  const answers = { answers: [{
+    id: 'q-1', fingerprint: 'fp-1',
+    value: {
+      choice: 'open-modal',
+      modal: {
+        target: 'modal/pc_tw预约弹窗',
+        langTargets: { tw: 'modal/pc_tw预约弹窗', kr: 'modal/pc_kr预约弹窗', en: 'modal/pc_en预约弹窗' },
+      },
+    },
+  }] };
+  const out = applyAnswers({ config: {}, questions, answers });
+  const action = out.bindings['node:node-a']?.action;
+  assert.ok(action, '拆开后按 node 键写绑定');
+  assert.equal(action.type, 'open-modal');
+  assert.equal(action.target, undefined, '多目标不写单 target');
+  assert.deepEqual(action.targets, ['modal/pc_tw预约弹窗', 'modal/pc_kr预约弹窗', 'modal/pc_en预约弹窗']);
+  assert.deepEqual(action.langTargets, { tw: 'modal/pc_tw预约弹窗', kr: 'modal/pc_kr预约弹窗', en: 'modal/pc_en预约弹窗' });
+  // cn 不在 langTargets：用户决定 cn 不弹预约，动作在该语言无操作
+  assert.equal(action.langTargets.cn, undefined);
+  // 普通字符串 modal 保持旧行为
+  const plain = applyAnswers({ config: {}, questions, answers: { answers: [{ id: 'q-1', fingerprint: 'fp-1', value: { choice: 'open-modal', modal: 'modal/x' } }] } });
+  assert.deepEqual(plain.bindings['node:node-a'].action, { type: 'open-modal', target: 'modal/x' });
+});
+
+test('c-page-render：open-modal langTargets 随 config.actions 输出 domId 映射（issue #231 决办1）', () => {
+  const modal = { id: 'modal-1', scope, role: 'modal', status: 'determined', parentId: null, ancestorIds: [],
+    label: '弹窗', box: box(0, 0, 400, 300), parentBox: box(10, 10, 400, 300), pageBox: box(10, 10, 400, 300) };
+  const trigger = { id: 'btn-1', scope, role: 'btn', status: 'determined', parentId: 'screen',
+    ancestorIds: ['screen'], label: '预约',
+    box: box(0, 0, 100, 40), parentBox: box(0, 0, 100, 40), pageBox: box(0, 0, 100, 40),
+    action: { type: 'open-modal', targets: [{ id: 'modal-1', scope }], langTargets: { tw: { id: 'modal-1', scope } } } };
+  const page = build(baseInventory([trigger, modal]));
+  const config = JSON.parse(JSON.parse(page.files['js/config.js'].toString().match(/JSON\.parse\(("(?:[^"\\]|\\.)*")\)/)[1]));
+  const triggerTrace = page.trace.nodes.find((node) => node.nodeId === 'btn-1');
+  const modalTrace = page.trace.nodes.find((node) => node.nodeId === 'modal-1');
+  const action = config.actions[triggerTrace.domId];
+  assert.ok(action, '动作必须进 config');
+  assert.equal(action.langTargets.tw, modalTrace.domId, 'langTargets 语言映射必须解析为 domId');
+  assert.equal(action.langTargets.cn, undefined, 'cn 未命中即该语言无动作（用户决定）');
+});
