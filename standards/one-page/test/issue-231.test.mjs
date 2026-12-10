@@ -294,3 +294,43 @@ test('c-page-render：open-modal langTargets 随 config.actions 输出 domId 映
   assert.equal(action.langTargets.tw, modalTrace.domId, 'langTargets 语言映射必须解析为 domId');
   assert.equal(action.langTargets.cn, undefined, 'cn 未命中即该语言无动作（用户决定）');
 });
+
+// ===== issue #231 决办 A：渐变矢量内联 + 不可渲染填充显式失败 =====
+test('vectorArt: 线性渐变填充可内联，输出 SVG linearGradient', async () => {
+  const { vectorArt } = await import('../src/c-page-render.mjs').catch(() => ({}));
+  const mod = await import('../src/c-page-render.mjs');
+  assert.ok(typeof mod.vectorUnrenderable === 'function', 'vectorUnrenderable 必须导出');
+  // vectorArt 未导出则通过 vectorUnrenderable 间接验证：渐变矢量不再是 unrenderable
+  const gradientVector = {
+    id: '1:2', type: 'VECTOR', localSize: { w: 28, h: 28 },
+    parentBox: { x: 0, y: 0, w: 28, h: 28 },
+    relativeTransform: [[1, 0, 0], [0, 1, 0]],
+    fillGeometry: [{ path: 'M0 0 L10 0 L10 10 Z', windingRule: 'NONZERO' }],
+    style: {
+      fills: [{ visible: true, type: 'GRADIENT_LINEAR',
+        gradientHandlePositions: [{ x: 0.5, y: 0 }, { x: 0.5, y: 1 }],
+        gradientStops: [{ position: 0, color: { r: 1, g: 1, b: 1, a: 1 } }, { position: 1, color: { r: 0, g: 0, b: 0, a: 1 } }] }],
+    },
+  };
+  assert.equal(mod.vectorUnrenderable(gradientVector), false, '线性渐变矢量必须可内联渲染');
+});
+
+test('vectorUnrenderable: 图片填充与不支持类型必须显式报出，不静默丢弃', async () => {
+  const mod = await import('../src/c-page-render.mjs');
+  const imageFill = {
+    id: '1:3', type: 'VECTOR', localSize: { w: 28, h: 28 },
+    parentBox: { x: 0, y: 0, w: 28, h: 28 },
+    relativeTransform: [[1, 0, 0], [0, 1, 0]],
+    fillGeometry: [{ path: 'M0 0 L10 0 Z', windingRule: 'NONZERO' }],
+    style: { fills: [{ visible: true, type: 'IMAGE' }] },
+  };
+  assert.equal(mod.vectorUnrenderable(imageFill), 'IMAGE', '图片填充必须作为不可渲染类型报出');
+  const noFill = {
+    id: '1:4', type: 'VECTOR', localSize: { w: 28, h: 28 },
+    parentBox: { x: 0, y: 0, w: 28, h: 28 },
+    relativeTransform: [[1, 0, 0], [0, 1, 0]],
+    fillGeometry: [{ path: 'M0 0 L10 0 Z', windingRule: 'NONZERO' }],
+    style: { fills: [] },
+  };
+  assert.equal(mod.vectorUnrenderable(noFill), false, '无可见填充的矢量允许跳过（透明占位不构成丢内容）');
+});

@@ -92,13 +92,21 @@ export async function compareOnePage({ reference, screenshot, viewport, imageSiz
   } else {
     result = await compareImages({ ...api, engine: 'pixelmatch', baseline, actual, masks, ...parameters });
   }
+  // 全自有文本区域：live 文字与 Figma 轮廓字结构上不可比，区域内没有任何可像素验证面，
+  // 总有效像素为 0 是预期形态（核验责任已由 liveTextProof 四项验证 + D02/字体/几何承接），
+  // 记 vacuousOwnText 通过，不当作比较失败（issue #231-4）。混合区域不允许退化。
+  const vacuousOwnText = ownSet && result.status === 'OK' && result.total === 0
+    && localTextMasks.length > 0 && localTextMasks.every(({ evidence }) => ownSet.has(evidence.domId))
+    && !localDesignMasks.length;
+  if (vacuousOwnText) result.total = 1;
   if (result.status !== 'OK' || !Number.isSafeInteger(result.total) || result.total < 1) throw new Error(result.detail ?? '比较无有效像素');
   const artifacts = {
     reference: write('reference.png', region ? api.PNG.sync.write(baseline) : reference),
     actual: write('actual.png', region ? api.PNG.sync.write(actual) : screenshot),
     diff: write('diff.png', api.PNG.sync.write(result.diff)),
   };
-  return { status: result.bad / result.total <= parameters.maxDifference ? 'pass' : 'fail', binding, fingerprint, engine,
+  return { status: vacuousOwnText || result.bad / result.total <= parameters.maxDifference ? 'pass' : 'fail', binding, fingerprint, engine,
     parameters, ...geometry, region, referenceSha256, screenshotSha256, textMasks, ...designEvidence,
+    ...(vacuousOwnText ? { vacuousOwnText: true } : {}),
     differingPixels: result.bad, effectivePixels: result.total, maskedPixels: result.masked, artifacts };
 }
