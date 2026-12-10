@@ -571,7 +571,7 @@ export function collectB2({
     };
   }
 
-  const reusedFonts = autoReuseFonts(working.fonts, compiled.inventories, configDir, scope.languages, scope.baseLanguage);
+  const reusedFonts = autoReuseFonts(working.fonts, compiled.inventories, configDir, scope.languages, scope.baseLanguage, working.fontSubstitutions);
   if (!isDeepStrictEqual(reusedFonts, working.fonts)) {
     working.fonts = reusedFonts;
     compiled = recompile(snapshot, working, scope.platform);
@@ -624,7 +624,7 @@ export function collectB2({
     baseLanguage: scope.baseLanguage,
   });
   const discovery = discoverFonts({ inventories: compiled.inventories, languages: scope.languages, baseLanguage: scope.baseLanguage, configDir, fontDiscovery,
-    fonts: working.fonts, translations: l10n.translations, rejected: liveMeta.fontRejections });
+    fonts: working.fonts, substitutions: working.fontSubstitutions, translations: l10n.translations, rejected: liveMeta.fontRejections });
   if (!isDeepStrictEqual(discovery.fonts, working.fonts)) {
     working.fonts = discovery.fonts;
     compiled = recompile(snapshot, working, scope.platform);
@@ -633,6 +633,7 @@ export function collectB2({
     languages: scope.languages,
     baseLanguage: scope.baseLanguage,
     fonts: working.fonts,
+    substitutions: working.fontSubstitutions,
     answeredFaces: answeredKeysFromMeta(liveMeta, 'font-map'),
     discovery,
   });
@@ -860,6 +861,7 @@ export function collectB2({
       scope,
       fonts: working.fonts,
       fontCheck,
+      inventories: compiled.inventories,
       languages: scope.languages,
       baseLanguage: scope.baseLanguage,
     }),

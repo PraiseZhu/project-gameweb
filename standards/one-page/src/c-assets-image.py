@@ -63,9 +63,21 @@ def webp(source, target, force_lossless):
                 quality=90, method=6, meanAbsoluteError=error)
 
 
+def png(source):
+    from PIL import Image
+
+    with Image.open(source) as image:
+        if image.format != 'PNG' or getattr(image, 'n_frames', 1) != 1:
+            raise ValueError()
+        rgba = image.convert('RGBA')
+        if rgba.getchannel('A').getextrema()[0] == 255:
+            raise ValueError()
+        return dict(width=rgba.width, height=rgba.height, hasAlpha=True, lossless=True)
+
+
 try:
     operation, source, *args = sys.argv[1:]
-    print(json.dumps(svg(source) if operation == 'svg' else webp(source, args[0], args[1] == 'true')))
+    print(json.dumps(svg(source) if operation == 'svg' else png(source) if operation == 'png' else webp(source, args[0], args[1] == 'true')))
 except ImportError:
     sys.exit(3)
 except Exception:

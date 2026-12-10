@@ -137,8 +137,13 @@ function finishFonts(config, fontAudit, fontBytes, configRoot, files) {
   const faces = Object.create(null);
   const resources = Object.create(null);
   const entries = Object.create(null);
+  const fallbackRefs = new Set();
   const used = new Set();
-  for (const face of fontAudit.faces) {
+  const exportFaces = fontAudit.faces.filter((face) => face.substitution?.export === 'image').map((face) => ({
+    key: face.key, reason: face.substitution.reason, nodes: face.substitution.nodes,
+  }));
+  const fontFaces = fontAudit.faces.filter((face) => face.substitution?.export !== 'image');
+  for (const face of fontFaces) {
     faces[face.key] = Object.create(null);
     for (const [lang, info] of Object.entries(face.langs)) {
       const { resource: key, digest } = info;
@@ -156,11 +161,27 @@ function finishFonts(config, fontAudit, fontBytes, configRoot, files) {
       files.set(path, bytes);
       used.add(input.path);
     }
+    for (const fallback of face.substitution?.fallbacks ?? []) fallbackRefs.add(fallback.resource);
+  }
+  for (const key of fallbackRefs) {
+    const resource = config.fonts?.resources?.[key];
+    const input = resolveFontFile(resource, configRoot);
+    const bytes = input.ok && fontBytes.get(input.path);
+    const digest = resource?.digest?.replace?.(/^sha256:/, '');
+    failAt('B2 字体', key, bytes && digest === byteDigest(bytes), '补位字体没有匹配当轮实际原件');
+    failAt('B2 字体', key, ['ttf', 'otf', 'woff', 'woff2'].includes(resource.format), '不支持的补位字体格式');
+    const path = 'resources/fonts/' + digest + '.' + resource.format;
+    const source = { source: resource.source, license: resource.license, format: resource.format, weights: resource.weights, digest: 'sha256:' + digest };
+    for (const name of ['axes', 'licenseReview']) if (resource[name] !== undefined) source[name] = resource[name];
+    resources[key] = { ...source, file: path };
+    entries[key] = { ...source, path, sha256: digest };
+    files.set(path, bytes);
+    used.add(input.path);
   }
   failAt('B2 字体', 'font-audit', used.size === fontBytes.size, '字体输入与实际使用范围不一致');
-  if (fontAudit.faces.length) config.fonts = { faces, resources };
+  if (fontFaces.length) config.fonts = { faces, resources };
   else delete config.fonts;
-  return { faces: fontAudit.faces, resources: entries };
+  return { faces: fontFaces, ...(exportFaces.length ? { exports: exportFaces } : {}), resources: entries };
 }
 
 function createContents({ scope, snapshot, artifacts, collected, upstream, fontBytes, configRoot }) {

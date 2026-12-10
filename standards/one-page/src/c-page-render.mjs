@@ -501,6 +501,8 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
   const slug = (end, node) => (node.role ?? 'panel') + '-' + sha256Hex([end, node.scope, node.id]).slice(0, 16);
   const faces = new Map();
   const fontCss = new Set();
+  const aliasesByFace = new Map();
+  const fontVariableValues = new Map();
   for (const font of manifest.fonts) {
     const alias = 'type-' + font.sha256.slice(0, 16);
     const extension = font.path.split('.').at(-1);
@@ -509,10 +511,21 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     for (const face of font.faces) {
       const weight = Number(face.split('/').at(-1));
       requireAssets(Number.isInteger(weight) && weight >= 1 && weight <= 1000 && /^css\/font\/[a-f0-9]{64}\.(otf|ttf|woff2?)$/.test(font.path), '字体字重或路径无效');
-      faces.set(face, alias);
       fontCss.add('@font-face{font-family:' + alias + ';src:url("' + font.path.slice(4) + '") format("'
         + ({ otf:'opentype', ttf:'truetype' }[extension] ?? extension) + '");font-weight:' + fontWeightDescriptor(weight, axis) + ';font-display:swap}');
     }
+    for (const entry of font.faceStacks ?? font.faces.map((face) => ({ face, order: 0 }))) {
+      const stack = aliasesByFace.get(entry.face) ?? new Map();
+      stack.set(entry.order, alias);
+      aliasesByFace.set(entry.face, stack);
+    }
+  }
+  for (const [face, ordered] of aliasesByFace) {
+    const stack = [...ordered].sort(([left], [right]) => left - right).map(([, alias]) => alias)
+      .filter((alias, index, all) => all.indexOf(alias) === index);
+    const variable = stack.length > 1 ? 'font-stack-' + sha256Hex(face).slice(0, 16) : stack[0];
+    faces.set(face, variable);
+    fontVariableValues.set(variable, stack.join(',') + ',sans-serif');
   }
   const config = { language: langTag(baseLanguage), links: Object.create(null), dataUrl: null, languageUrls: {}, social: {},
     components: { footer: {}, backgroundVideo: { src: null, options: {} }, tracking: {} }, bindings: {}, actions: {} };
@@ -777,7 +790,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const targeted = (target) => renderRef(target) + (projection && target.scope === node.scope ? projection : '');
       const sectionIndex = sections.indexOf(section);
       const family = node.text && faces.get(node.text.fontFamily + '/' + (node.text.fontWeight ?? 400));
-      if (node.text?.characters?.trim()) requireAssets(family, 'C1 缺本语正文核验字体：' + node.text.fontFamily);
+      if (node.text?.characters?.trim() && !asset?.fontExportText) requireAssets(family, 'C1 缺本语正文核验字体：' + node.text.fontFamily);
       const children = collectChildren(node);
       const ownTab = tabBindings.find((item) => item.end === end && ref(item.tab) === ref(node));
       const childTabCtx = ownTab ? { bindings: tabGroupMaps.get(ref(ownTab.switch)) ?? [] }
@@ -1178,9 +1191,10 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       if (parent?.pagination?.panels?.some((panel) => ref(panel) === ref(node))) attrs += attr('data-item-key', groupKey(node));
       const whole = ['bg','kv'].includes(node.role);
       if (cover && asset && sectionIndex === 0 && !preloads.some((item)=>item.end===end)) preloads.push({ end, path:asset.path });
-      const img = asset ? '<img class="' + (cover ? 'cover' : 'art') + '" alt="" draggable="false"'
+      const imageAlt = asset?.fontExportText ? attr('alt', asset.fontExportText.alt) : ' alt=""';
+      const img = asset ? '<img class="' + (cover ? 'cover' : 'art') + '"' + imageAlt + ' draggable="false"'
         + attr('width', asset.width) + attr('height', asset.height) + ((cover || node.role === 'kv') && sectionIndex === 0 ? ' data-hero-background' : '')
-        + ' data-src="' + escape(asset.path) + '"><noscript><img class="' + (cover ? 'cover' : 'art') + '" alt="" src="' + escape(asset.path) + '"></noscript>'
+        + ' data-src="' + escape(asset.path) + '"><noscript><img class="' + (cover ? 'cover' : 'art') + '"' + imageAlt + ' src="' + escape(asset.path) + '"></noscript>'
         : node.bindings?.field?.target === 'image' ? '<img class="art" alt="" draggable="false" data-src="">'
           : node.role === 'ind' || (node.role === 'btn' && String(node.scope).startsWith('modal:')) ? vectorArt(node) : '';
       const renderChildren = (items) => items.map((child) => render(child, node, children.indexOf(child), section, projection, childTabCtx, placement, drawnVariant, fixUnit, chain)).join('');
@@ -1263,7 +1277,8 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const selection = selectedArt ? '<img class="art" data-selected-art alt="" data-src="' + escape(selectedArt.path) + '">'
         : tab?.selection === 'sliding-indicator' ? '<span class="tab-indicator" data-selected-art aria-hidden="true"></span>' : '';
       let copy = escape(node.text?.characters ?? (tag === 'button' && !inside && !img && !['next-page','previous-page'].includes(action?.type) ? node.label : '') ?? '');
-      if (node === heading && sectionIndex === 0) copy = '<span data-slogan-ink>' + copy + '</span>';
+      if (asset?.fontExportText) copy = '';
+      else if (node === heading && sectionIndex === 0) copy = '<span data-slogan-ink>' + copy + '</span>';
       let navigationSelection = '';
       if (highlight && !highlight.authored) {
         const { layer } = highlight;
@@ -1471,7 +1486,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     ).map((node, index) => render(node, null, index, null)).join('');
     return '<div class="device" data-device="' + end + '">' + fixed + screens + '</div>';
   }).join('\n');
-  const fontVariables = [...new Set(faces.values())].map((alias) => '--' + alias + ':' + alias + ',sans-serif;').join('');
+  const fontVariables = [...fontVariableValues].map(([alias, value]) => '--' + alias + ':' + value + ';').join('');
   const dual = ends.length === 2;
   const base = pageFiles(baseLanguage);
   const footer = { cn:'版权与法律信息', tw:'版權與法律資訊' }[baseLanguage] ?? 'Copyright and legal information';
