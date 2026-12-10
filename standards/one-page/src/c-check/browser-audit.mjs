@@ -544,6 +544,68 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
     if (hit.ok) await page.mouse.click(hit.x, hit.y);
     return hit.ok;
   };
+  // issue #236：play-video 热区的原位播放实测——有地址点击后插入 controls+playsInline
+  // 播放器（src 与 config.videos 一致），再点触发暂停/续播不重复插入；无地址出现
+  // 「待公布」提示、不跳外链、不插入空播放器。主屏循环与弹窗子动作循环共用。
+  const videoLocalized = { 'zh-CN': '待公布', 'zh-TW': '待公佈', en: 'To be announced', ja: '公開予定', ko: '공개 예정' };
+  const auditPlayVideo = async (screenDomId, id, action, hostPrefix = '') => {
+    const entry = action.key && config.videos ? config.videos[action.key] : null;
+    const url = entry && typeof entry.url === 'string' ? entry.url : null;
+    await page.evaluate(() => window.c3Opened.splice(0));
+    await page.evaluate(() => {
+      // 动作侦测挂原型：点击序列后读回 play/pause 调用数，避免 autoplay 被策略拦截
+      // 时 paused 永远为 true 造成的误判（审计关心的是「再点触发暂停/续播动作」）。
+      if (!window.c3VideoSpy) {
+        window.c3VideoSpy = { play: 0, pause: 0 };
+        const originalPlay = HTMLMediaElement.prototype.play;
+        const originalPause = HTMLMediaElement.prototype.pause;
+        HTMLMediaElement.prototype.play = function () { window.c3VideoSpy.play += 1; return originalPlay.call(this); };
+        HTMLMediaElement.prototype.pause = function () { window.c3VideoSpy.pause += 1; return originalPause.call(this); };
+      }
+    });
+    const before = await page.evaluate(() => ({ ...window.c3VideoSpy }));
+    const first = await click(id);
+    await page.waitForTimeout(150);
+    const state1 = await page.evaluate(({ domId }) => {
+      const button = document.getElementById(domId);
+      const wraps = button ? [...button.querySelectorAll(':scope > [data-video-inline]')] : [];
+      const media = wraps[0]?.querySelector('video') ?? null;
+      return {
+        wraps: wraps.length,
+        controls: media?.controls ?? null,
+        playsInline: media?.playsInline ?? null,
+        src: media?.src ?? null,
+        spy: { ...window.c3VideoSpy },
+        status: document.getElementById('site-status')?.textContent ?? '',
+      };
+    }, { domId: id });
+    const missingText = videoLocalized[config.language] ?? videoLocalized.en;
+    if (url) {
+      const second = first && await click(id);
+      await page.waitForTimeout(120);
+      const state2 = await page.evaluate((domId) => {
+        const button = document.getElementById(domId);
+        return {
+          wraps: button ? button.querySelectorAll(':scope > [data-video-inline]').length : 0,
+          spy: { ...window.c3VideoSpy },
+        };
+      }, id);
+      const srcMatches = typeof state1.src === 'string' && state1.src === new URL(url, page.url()).href;
+      const toggles = state2.spy.pause > state1.spy.pause || state2.spy.play > state1.spy.play;
+      add('D08', screenDomId + ':' + hostPrefix + id + ':video-inline',
+        first && second && state1.wraps === 1 && state1.controls === true && state1.playsInline === true
+          && srcMatches && state2.wraps === 1 && toggles,
+        { actionId: id, key: action.key, inserted: state1.wraps, controls: state1.controls,
+          playsInline: state1.playsInline, srcMatches, src: state1.src,
+          duplicateAfterSecond: state2.wraps, toggled: toggles });
+    } else {
+      const opened = await page.evaluate(() => window.c3Opened.splice(0));
+      add('D08', screenDomId + ':' + hostPrefix + id + ':video-pending',
+        first && state1.wraps === 0 && state1.status.includes(missingText) && opened.length === 0,
+        { actionId: id, key: action.key ?? null, inserted: state1.wraps, status: state1.status,
+          missingText, externalLinks: opened.length });
+    }
+  };
   for (const node of meta.nodes.filter((item) => item.end === end && item.module === screen.nodeId && item.scrollCue === 'bounce')) {
     const cue = page.locator(idSelector(node.domId));
     const fact = await cue.count() === 1 ? await cue.evaluate((element) => {
@@ -629,7 +691,7 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
     {actionId:id,expected,...fact});
   };
   for (const [id, action] of Object.entries(config?.actions ?? {})) {
-    if (!['open-modal', 'open-menu', 'toggle-menu', 'go-section', 'next-section', 'show-target', 'hide-target', 'set-state', 'copy-text', 'open-link'].includes(action.type)) continue;
+    if (!['open-modal', 'open-menu', 'toggle-menu', 'go-section', 'next-section', 'show-target', 'hide-target', 'set-state', 'copy-text', 'open-link', 'play-video'].includes(action.type)) continue;
     const control = page.locator(idSelector(id));
     if (!await control.count()) continue;
     const owner = await control.evaluate((node) => ({ end: node.closest('[data-device]')?.dataset.device,
@@ -664,6 +726,10 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
       const opened = await page.evaluate(() => window.c3Opened.splice(0));
       add('D10', screen.domId + ':link:' + id, clicked && (expected ? opened.length === 1 && opened[0].url === new URL(expected).href
         && opened[0].target === '_blank' && opened[0].features?.includes('noopener') : opened.length === 0), { actionId: id, count: opened.length });
+      continue;
+    }
+    if (action.type === 'play-video') {
+      await auditPlayVideo(screen.domId, id, action);
       continue;
     }
     if (['show-target', 'hide-target', 'set-state'].includes(action.type)) {
@@ -796,6 +862,10 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
                     const links = await page.evaluate(() => window.c3Opened.splice(0));
                     add('D10', screen.domId + ':modal-link:' + grandchild, activatedGrand && (expected ? links.length === 1 && links[0].url === new URL(expected).href
                       && links[0].target === '_blank' && links[0].features?.includes('noopener') : !links.length), { actionId: grandchild, links, clickable: grandClickable });
+                  } else if (grand.type === 'play-video') {
+                    if (await active(grandchild)) await auditPlayVideo(screen.domId, grandchild, grand);
+                    else add('D08', screen.domId + ':' + grandchild + ':video-inline', false,
+                      { actionId: grandchild, type: grand.type, activated: false });
                   } else if (['close-modal','close-menu','copy-text','toggle-menu','go-section','show-target','hide-target','set-state','next-page','previous-page'].includes(grand.type)) {
                     const grandActivated = await active(grandchild) && await click(grandchild);
                     add('D08', screen.domId + ':' + grandchild + ':modal-internal', grandActivated, { actionId: grandchild, type: grand.type, activated: grandActivated });
@@ -809,7 +879,12 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
               // 单弹层模型下宿主已被关闭，重开宿主以继续其余子动作实测。
               await page.evaluate((domId) => window.dispatchEvent(new CustomEvent('onepage-audit-open-overlay', { detail: domId })), targetDomId).catch(() => {});
               await page.waitForTimeout(80);
-                        } else if (['close-modal','close-menu','copy-text','toggle-menu','go-section','show-target','hide-target','set-state','next-page','previous-page'].includes(internal.type)) {
+                        } else if (internal.type === 'play-video') {
+              // 弹窗内的视频热区：同一套原位播放实测（issue #236）。
+              if (await active(child)) await auditPlayVideo(screen.domId, child, internal);
+              else add('D08', screen.domId + ':' + child + ':video-inline', false,
+                { actionId: child, type: internal.type, activated: false });
+            } else if (['close-modal','close-menu','copy-text','toggle-menu','go-section','show-target','hide-target','set-state','next-page','previous-page'].includes(internal.type)) {
               // 宿主弹层内的非链接动作：实测可点击并记覆盖证据（issue #231 决办覆盖）。
               const internalActivated = await active(child) && await click(child);
               add('D08', screen.domId + ':' + child + ':modal-internal', internalActivated, { actionId: child, type: internal.type, activated: internalActivated });
@@ -840,6 +915,13 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
       add('D08', screen.domId + ':' + id + ':modal-boundary', backgroundBlocked && reverseTrapped,
         { actionId:id, backgroundBlocked, reverseTrapped });
       for (const [child, internal] of Object.entries(config.actions)) {
+        if (internal.type === 'play-video' && await target.locator(idSelector(child)).count() === 1) {
+          // 非分流弹窗内的视频热区：同一套原位播放实测（issue #236）。
+          if (await active(child)) await auditPlayVideo(screen.domId, child, internal);
+          else add('D08', screen.domId + ':' + child + ':video-inline', false,
+            { actionId: child, type: internal.type, activated: false });
+          continue;
+        }
         if (!['open-link','go-section'].includes(internal.type) || await target.locator(idSelector(child)).count() !== 1) continue;
         if (await active(child)) {
           await target.locator(idSelector(child)).scrollIntoViewIfNeeded();

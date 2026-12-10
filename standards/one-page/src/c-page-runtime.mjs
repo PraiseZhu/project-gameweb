@@ -845,7 +845,7 @@ export function runtime() {
           if (media?.paused) media.play().catch(() => {}); else media?.pause();
           break;
         }
-        if (!url) { announce(button.dataset.missingVideo || true); break; }
+        if (!url) { announce(button.dataset.missingVideo || messages[0]); break; }
         const wrap = document.createElement('span');
         wrap.setAttribute('data-video-inline', '');
         const media = document.createElement('video');
