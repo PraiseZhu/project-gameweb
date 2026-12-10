@@ -318,11 +318,29 @@ test('隐含点击：tab 项、语言行打标不报 ACTION_MISSING；反例仍�
   for (const id of ['bt','bt2']) {
     assert.deepEqual(get(tabs,id).implicitClick, { kind:'tab-item', tab:{ id:'tab', scope:'page' }, switch:{ id:'sw', scope:'page' } });
   }
-  // 带显式动作的按钮仍走原 action，不产生标记
+  // Figma 显式动作（@link/@go/@action 名字标记）是设计师给定的答案，不需要隐式推断，
+  // 不再打标——否则打标投影会把显式地址盖掉。config 写入的绑定（答卡回写来源）不算
+  // 设计事实，仍按结构打标，否则答卡后标记消失、键坍缩。
   const explicit = compile([node('sw','switch/总决赛模块切换',[node('tab','tab/切换按钮',[node('bt','btn/下一屏@sec=next')])])]);
   good(explicit);
   assert.equal(get(explicit,'bt').action.type, 'next-section');
-  assert.equal(get(explicit,'bt').implicitClick, undefined);
+  assert.equal(get(explicit,'bt').implicitClick, undefined, 'figma 显式动作不打标');
+  // 显式 @link 语言行（评审阻断 1 回归）：设计师已给地址，不打 implicitClick，不报 ACTION_MISSING
+  const explicitLang = compile([node('dm','dropmenu/语言',[node('row','btn/English@link=english')])], { links: { english: { url: 'https://example.com/en' } } });
+  good(explicitLang);
+  assert.equal(get(explicitLang,'row').implicitClick, undefined, '显式 @link 语言行不打标');
+  assert.equal(get(explicitLang,'row').action.type, 'open-link');
+  assert.equal(get(explicitLang,'row').action.key, 'english');
+  assert.equal(get(explicitLang,'row').action.url, 'https://example.com/en', '显式地址必须保留不被覆盖');
+  // config.bindings 来源的动作不是 Figma 设计事实：行仍按结构打标（答卡回写场景）
+  const bound = compile([node('dm','dropmenu/语言',[node('row','btn/简体中文')])], { bindings: { 'node:row': { action: { type: 'open-link', key: 'language-x', url: null } } } });
+  assert.deepEqual(get(bound,'row').implicitClick, { kind:'lang-option', dropmenu:{ id:'dm', scope:'page' }, locale:'zh-CN' }, 'config 绑定不阻止打标');
+  // @action 引用的动作同样是 Figma 命名给出的显式动作（评审二轮阻断 1）：不打标，原动作保留
+  const viaAction = compile([node('dm','dropmenu/语言',[node('row','btn/English@action=copyit')])], { actions: { copyit: { type: 'copy-text', value: 'en' } } });
+  good(viaAction);
+  assert.equal(get(viaAction,'row').implicitClick, undefined, '@action 行不打 lang-option 标');
+  assert.equal(get(viaAction,'row').action.type, 'copy-text', '原动作类型保留');
+  assert.equal(get(viaAction,'row').action.value, 'en', '原动作参数保留');
   // dropmenu 行内文字命中封闭自称表 → 语言选项（空格与大小写归一）
   const lang = compile([node('dm','dropmenu/语言',[node('row','btn/简体中文'),node('row2','btn/行',[text('t','文字',' 한국어 ')])])]);
   good(lang);

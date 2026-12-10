@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { symlinkProbe } from './helpers/symlink.mjs';
@@ -183,7 +183,8 @@ async function golden(root, { platform = 'pc', languages = 'cn', dynamic = false
 }
 
 function temp(context) {
-  const root = mkdtempSync(join(tmpdir(), 'onepage-b3-'));
+  // freezeEvidence / plainPath 防符号链接校验要求真实路径一致：macOS 上 /tmp 是软链
+  const root = realpathSync(mkdtempSync(join(realpathSync(tmpdir()), 'onepage-b3-')));
   context.after(() => rmSync(root, { recursive: true, force: true }));
   return root;
 }
@@ -209,6 +210,179 @@ test('真实 A/B1/B2 产物经 B3 CLI 出包，断开源目录和字体后经独
   assert.equal(json(join(isolated, PACK_FILES.dataCheck)).status, 'n_a');
   assert.equal(checkEntry(join(isolated, STAGE_FILE), { expectedStage: 'B', expectedOutputKind: 'b-handoff',
     expectedOutputVersion: result.version, scopeVersion: result.scopeVersion, consumerContract: contract }).ok, true);
+});
+
+// ── PR-2 语言行链路（#221 验收 (a)：B3 包 todos.json + stage-record devTodo） ──
+// dropmenu 组件集（off/on 两变体，on 面板 list 内五行语言行）实例进 sec。
+function languageDesign(end, index) {
+  const box = { x: 0, y: 0, width: 210, height: 80 };
+  const texts = ['简体中文', '繁體中文', 'English', '日本語', '한국인'];
+  // 行叶子与行内文字是两层：行本体是组件实例（母版 btn/切换语言），
+  // 展平叶子 id = I<行>;<母版叶子>，与真稿结构一致。
+  const mkRow = (id, characters, leafId, family) => ({
+    id, name: 'btn/切换语言', type: 'INSTANCE', componentId: index + ':97', absoluteBoundingBox: box,
+    children: [{ id: leafId, name: '文字', type: 'TEXT', characters,
+      absoluteBoundingBox: { x: 0, y: 0, width: 100, height: 20 }, style: { fontFamily: family, fontWeight: 400 } }],
+  });
+  const rowLeaf = (rowId) => 'I' + rowId + ';' + index + ':98';
+  const fontOf = (text) => /[가-힯]/.test(text) ? 'Noto Sans KR' : 'Noto Sans SC';
+  const rowComp = {
+    id: index + ':97', name: 'btn/切换语言', type: 'COMPONENT', absoluteBoundingBox: box,
+    children: [{ id: index + ':98', name: '文字', type: 'TEXT', characters: '简体中文',
+      absoluteBoundingBox: { x: 0, y: 0, width: 100, height: 20 }, style: { fontFamily: 'Noto Sans SC', fontWeight: 400 } }],
+  };
+  // 第二张 sec 让 cn_pc 构成工作区页（工作区页直挂 COMPONENT_SET 视为货架定义，不进页面子层）
+  const secondSec = frame(index + ':4', 'sec/2-末屏', [
+    frame(index + ':5', 'img/背景', [], { fills: [{ type: 'IMAGE', imageRef: 'golden-image' }] }),
+  ], { absoluteBoundingBox: { x: 0, y: 200, width: 1440, height: 120 } });
+  const setNode = {
+    id: index + ':90', name: 'dropmenu/多语言', type: 'COMPONENT_SET', absoluteBoundingBox: { x: 0, y: 0, width: 210, height: 520 },
+    componentPropertyDefinitions: { 'Property 1': { type: 'VARIANT', defaultValue: 'off', variantOptions: ['off', 'on'] } },
+    children: [
+      { id: index + ':91', name: 'Property 1=off', type: 'COMPONENT', absoluteBoundingBox: box, children: [] },
+      { id: index + ':92', name: 'Property 1=on', type: 'COMPONENT', absoluteBoundingBox: box, children: [
+        frame(index + ':93', 'list/多语言按钮', texts.map((text, i) => mkRow(index + ':' + (100 + i), text, rowLeaf(index + ':' + (100 + i)), fontOf(text)))),
+      ] },
+    ],
+  };
+  const inst = {
+    id: index + ':80', name: 'dropmenu/多语言', type: 'INSTANCE', componentId: index + ':92',
+    componentProperties: { 'Property 1': { value: 'on', type: 'VARIANT' } },
+    absoluteBoundingBox: box,
+    children: [frame('I' + index + ':80;' + index + ':93', 'list/多语言按钮',
+      texts.map((text, i) => mkRow('I' + index + ':80;' + index + ':' + (100 + i), text, rowLeaf('I' + index + ':80;' + index + ':' + (100 + i)), fontOf(text))))],
+  };
+  return frame(index + ':1', 'cn_' + end, [
+    frame(index + ':2', 'sec/1-首页', [
+      frame(index + ':3', 'img/背景', [], { fills: [{ type: 'IMAGE', imageRef: 'golden-image' }] }),
+      inst,
+    ]),
+    secondSec,
+    setNode,
+    rowComp,
+  ]);
+}
+
+test('B3 语言待填链路：determined 语言义务进 evidence/todos.json 与 stage-record devTodo，人答 locale 后同样进包', async (context) => {
+  const root = temp(context);
+  const producer = join(root, 'producer');
+  mkdirSync(producer, { recursive: true });
+  const document = { id: nodeId, name: '规范页', type: 'CANVAS', children: [languageDesign('pc', 10)] };
+  const body = { version: '1234', nodes: { [nodeId]: { document } } };
+  const fetchImpl = async () => ({ ok: true, json: async () => body });
+  const options = { url: 'https://www.figma.com/design/TESTFILEKEY/name?node-id=1-2', languages: 'cn', baseLanguage: 'cn', platform: 'pc', runRoot: producer, tokenValue, fetchImpl };
+  const draft = await runAScope(options);
+  assert.equal(draft.ok, true, draft.message);
+  const { runDir } = draft;
+  const scoped = await runAScope({ ...options, runDir, shownFp: draft.fingerprintPrefix, confirmQuote: '确认，按这个范围做', confirmSource: 'cindy-card' });
+  assert.equal(scoped.ok, true, scoped.message);
+  const b1 = await runBExtract({ runRoot: producer, runDir, tokenValue, fetchImpl });
+  assert.equal(b1.ok, true, JSON.stringify(b1.problems));
+  // 字体最小配置：简中用 SC、韩文行用 KR（仓内没有单字体同时覆盖 简/한）
+  const scFont = readFileSync(new URL('../../../skills/torchlight-web/fonts/NotoSansSC-VF.ttf', import.meta.url));
+  const krFont = readFileSync(new URL('../../../skills/torchlight-web/fonts/NotoSansKR-VF.ttf', import.meta.url));
+  const configPath = projectConfigPath(producer, fileKey, nodeId);
+  const fontPath = join(configPath, '..', 'gold.ttf');
+  const krPath = join(configPath, '..', 'kr.ttf');
+  writeProjectConfigAtomic(configPath, {
+    fonts: {
+      faces: { 'Noto Sans SC/400': { cn: 'gold' }, 'Noto Sans KR/400': { cn: 'kr' } },
+      resources: {
+        gold: { file: 'gold.ttf', format: 'ttf', weights: [400], source: 'Noto Sans SC', license: 'SIL OFL 1.1', digest: 'sha256:' + byteDigest(scFont) },
+        kr: { file: 'kr.ttf', format: 'ttf', weights: [400], source: 'Noto Sans KR', license: 'SIL OFL 1.1', digest: 'sha256:' + byteDigest(krFont) },
+      },
+    },
+  });
+  writeFileSync(fontPath, scFont);
+  writeFileSync(krPath, krFont);
+  const b2 = await runBSupplement({ runRoot: producer, runDir, tokenValue });
+  assert.equal(b2.result, 'needs-input', '答卡前韩文行与按钮卡未完成 → B2 必须 needs-input');
+  const questions = json(b2.questionsPath);
+  const vaCards = questions.filter((card) => card.type === 'obligation' && card.object === 'variant-action');
+  assert.equal(vaCards.length, 1, '答卡前只有「한국인」行出卡');
+  assert.ok(vaCards[0].options.some((option) => option.id === 'switch-language'), '卡面带切语言答法');
+  // 答卡前 B2 todos：自称表认出的四行已进 link-url-pending
+  const beforeTodos = json(b2.todosPath).filter((todo) => todo.kind === 'link-url-pending' && todo.language);
+  assert.deepEqual(beforeTodos.map((todo) => todo.language).sort(), ['cn', 'en', 'jp', 'tw'].sort(), '答卡前四条自称表行进待办');
+  // 人答 locale=ko（五码 kr）→ 重答一轮 → 该行转 determined
+  const option = vaCards[0].options.find((item) => item.id === 'switch-language');
+  // 用非法 locale 作答必须被拒绝（answer-invalid），且不得写入配置
+  // 用非法 locale 作答必须被拒绝（answer-invalid），且不得写入配置
+  const bad = await runBAnswer({ runRoot: producer, runDir, tokenValue,
+    answersValue: [{ id: vaCards[0].id, fingerprint: vaCards[0].fingerprint, value: { ...option.value, locale: 'xx' } }] });
+  assert.equal(bad.ok, false, '非法 locale 不得写入');
+  assert.match(String(bad.message ?? bad.code ?? ''), /invalid|合法/);
+  assert.equal(json(projectConfigPath(producer, fileKey, nodeId)).dataContract?.obligations?.[vaCards[0].obligationId], undefined, '被拒的答案不得落盘');
+  // 语言行组件家族不出 button-action 卡（issue #221 已确认取舍：只在 variant-action 卡上加切语言答法、不动 button-action），
+  // 所以韩文行一张义务卡答完就该收齐，不必再替同组件绑定任何动作。
+  const answersValue = [{ id: vaCards[0].id, fingerprint: vaCards[0].fingerprint, value: { ...option.value, locale: 'ko' } }];
+  const answered = await runBAnswer({ runRoot: producer, runDir, tokenValue, answersValue });
+  assert.equal(answered.ok, true, '韩文行答完 locale 后 B2 必须 pass：' + JSON.stringify(answered).slice(0, 400)
+    + '||questions:' + json(answered.questionsPath).map((c) => c.type + ':' + c.object + '@' + (c.locations?.[0]?.nodeId ?? '?')).join('|')
+    + '||problems:' + JSON.stringify(json(answered.problemsPath)).slice(0, 300));
+  assert.deepEqual(json(answered.questionsPath), [], '全答完后不再剩任何卡');
+  // 复查一轮 collect：variant-action 归零、language-action 五行（含 kr）
+  const after = answered;
+  const afterQuestions = json(after.questionsPath).filter((card) => card.type === 'obligation' && card.object === 'variant-action');
+  assert.equal(afterQuestions.length, 0, '人答完后 variant-action 归零');
+  const b2Version = json(after.supplementPath).version;
+  // B3 出包 + 验包：todos.json 含五行语言待办（kind 复用 link-url-pending），stage-record devTodo 不被过滤
+  let result;
+  try {
+    result = cli('b-handoff', ['--run-dir', runDir, '--b2-version', b2Version]);
+  } catch (err) {
+    const stdout = err.stdout ? String(err.stdout).slice(0, 1500) : '';
+    throw new Error('b-handoff CLI failed: ' + String(err.stderr || '').slice(0, 800) + '||stdout:' + stdout);
+  }
+  const todos = json(join(result.pack, PACK_FILES.todos));
+  const langTodos = todos.filter((todo) => todo.kind === 'link-url-pending' && todo.language);
+  assert.deepEqual(langTodos.map((todo) => todo.language).sort(), ['cn', 'en', 'jp', 'kr', 'tw'].sort(), '五行（含人工 kr）全部进包');
+  for (const todo of langTodos) {
+    assert.match(todo.key, /^language-[a-f0-9]{16}$/);
+    assert.ok(todo.locations.some((loc) => loc.end === 'pc'));
+    assert.equal(todo.blocking, false);
+  }
+  const stage = json(join(result.pack, STAGE_FILE));
+  assert.deepEqual(stage.devTodo.filter((todo) => todo.kind === 'link-url-pending' && todo.language).map((todo) => todo.language).sort(),
+    ['cn', 'en', 'jp', 'kr', 'tw'].sort(), 'stage-record devTodo 含语言待办（不被 kind 过滤丢弃）');
+  assert.equal(verify(result).ok, true, 'handoff-check 独立验包必须通过（todos 重算口径一致）');
+
+  // H 链路验收 (a)：freezeEvidence 产出的 dev-todos.md 含语言键（todos 段 + links 段双路径）。
+  // freezeEvidence 是纯函数：B3 包用本测试刚出的真实包，其余环节用最小 stage-record 占位（只被原样转抄）。
+  const { freezeEvidence } = await import('../src/h-freeze/evidence-bundle.mjs');
+  const holder = join(root, 'h-input');
+  mkdirSync(holder, { recursive: true });
+  const distDir = join(holder, 'dist');
+  mkdirSync(join(distDir, 'js'), { recursive: true });
+  const langKeys = Object.fromEntries(langTodos.map((todo) => [todo.key, null]));
+  const configPayload = JSON.stringify({ links: langKeys, languageUrls: {}, social: {}, dataUrl: null, components: {} });
+  writeFileSync(join(distDir, 'js', 'config.js'), 'window.OnePageConfig = JSON.parse(' + JSON.stringify(configPayload) + ');\n');
+  const stageRecordStub = (dir) => {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, 'stage-record.json'), JSON.stringify({ schema: 'stub', version: 'x'.repeat(64) }));
+    return dir;
+  };
+  const packCopy = join(holder, 'handoff-pack');
+  cpSync(result.pack, packCopy, { recursive: true });
+  const files = freezeEvidence({
+    handoffPack: packCopy, handoffVersion: result.version, scopeVersion: result.scopeVersion,
+    consumerContract: HANDOFF_CONSUMER,
+    approval: join(stageRecordStub(join(holder, 'approval')), 'stage-record.json'),
+    assetsPack: stageRecordStub(join(holder, 'assets')),
+    pagePack: stageRecordStub(join(holder, 'page')),
+    check: join(stageRecordStub(join(holder, 'check')), 'stage-record.json'),
+    skipXdsite: true, slug: 'demo', version: 'v1', round: 1,
+  }, {
+    manifest: { source: { project: 'demo', languages: ['cn'] }, missing: [], files: {}, gate: 'off' },
+    record: { output: { kind: 'g-package', version: 'x'.repeat(64) } },
+    dist: distDir,
+  }, 1, undefined, 'z'.repeat(64));
+  const todosMd = files.get('dev-todos.md').toString('utf8');
+  for (const key of Object.keys(langKeys)) {
+    assert.ok(todosMd.includes(key), 'dev-todos.md 含语言键 ' + key);
+  }
+  assert.ok(todosMd.includes('"link-url-pending"'), 'dev-todos.md todos 段出现 link-url-pending');
+  assert.ok(todosMd.includes('"links"'), 'dev-todos.md links 段可见');
 });
 
 test('双端黄金：完整/部分/全缺译、字体、成对外链、分页和实际适用 QA 载荷', async (context) => {

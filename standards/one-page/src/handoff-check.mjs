@@ -10,7 +10,7 @@ import { requiredEndsOf } from './design-sets.mjs';
 import { computeScopeVersion } from './scope-record.mjs';
 import { pairEnds } from './same-modules.mjs';
 import { aggregateLinkTodos } from './b-collect.mjs';
-import { compiledC2Declarations } from './c2-contract.mjs';
+import { c2NodeView, compiledC2Declarations } from './c2-contract.mjs';
 
 import { deriveObligations, obligationCards, OBLIGATIONS_RULE, isTestUrl } from './obligations.mjs';
 
@@ -94,6 +94,40 @@ export function assetPlan(inventories, { legacy = false } = {}) {
         exportPolicy,sliceExport:node.sliceExport ?? null}];
     });
   });
+}
+
+// C1 exports both the regular B3 artwork and text nodes declared for image export.
+// Keep this derived plan shared with C2's completeness check so each stage uses
+// identical node identities, visual fingerprints, and text-exclusion policy.
+export function c1AssetPlan(inventories, fonts, baseLanguage) {
+  const views = Object.fromEntries(Object.entries(inventories).map(([end, inventory]) => [end, c2NodeView(inventory, baseLanguage)]));
+  const plans = assetPlan(inventories).filter(({ end, nodeId }) => views[end]?.visible(views[end].byId.get(nodeId)));
+  const plansByNode = new Map(plans.map((item) => [item.end + ':' + item.nodeId, item]));
+  const exportedTexts = new Map();
+  for (const face of fonts?.exports ?? []) for (const target of face.nodes ?? []) {
+    const view = views[target.end];
+    const node = view?.byId.get(target.nodeId);
+    if (!node || node.scope !== target.scope || !view.visible(node)) continue;
+    const ref = target.end + ':' + target.scope + ':' + target.nodeId;
+    const current = exportedTexts.get(ref) ?? { node, end: target.end, faces: new Set() };
+    current.faces.add(face.key);
+    exportedTexts.set(ref, current);
+  }
+  for (const { node, end, faces } of exportedTexts.values()) {
+    const view = views[end];
+    const owner = [...(node.ancestorIds ?? [])].reverse().map((id) => view.byId.get(id))
+      .find((ancestor) => ancestor?.role === 'img' && plansByNode.has(end + ':' + ancestor.id));
+    if (owner) {
+      const ownerPlan = plansByNode.get(end + ':' + owner.id);
+      const excluded = new Set(ownerPlan.exportPolicy?.excludeTextIds ?? []);
+      excluded.add(node.id);
+      ownerPlan.exportPolicy = { ...(ownerPlan.exportPolicy ?? {}), excludeTextIds: [...excluded].sort() };
+    }
+    plans.push({ end, scope: node.scope, nodeId: node.id, fileKey: inventories[end]?.fileKey,
+      visualFingerprint: node.visualFingerprint, exportPolicy: { kind: 'font-text-image' },
+      fontExportText: { alt: node.text?.characters ?? '', faces: [...faces].sort() } });
+  }
+  return plans;
 }
 
 export function blackboxGuide(version, ends, legacy = false) {
@@ -225,7 +259,7 @@ function checkContents(payloads, manifest, consumer, legacy) {
   const todos = read(PACK_FILES.todos);
   requireAt(Array.isArray(todos) && todos.every((row) => row.blocking === false), PACK_FILES.todos, '待办中存在阻断项');
   const linkTodos = todos.filter((row) => row.kind === 'link-url-pending');
-  requireAt(same(linkTodos, aggregateLinkTodos(inventories)), PACK_FILES.todos, '待填外链漏报或位置不符');
+  requireAt(same(linkTodos, aggregateLinkTodos(inventories, read(PACK_FILES.obligations))), PACK_FILES.todos, '待填外链漏报或位置不符');
   const translationsByKey = new Map();
   for (const row of [...translations.matched, ...translations.pending]) {
     requireAt(nodesByEnd[row.end]?.has(row.nodeId)

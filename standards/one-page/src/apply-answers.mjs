@@ -1,4 +1,5 @@
-import { checkObligationAnswer, isTestUrl } from './obligations.mjs';
+import { checkObligationAnswer, flattenedRef, isTestUrl } from './obligations.mjs';
+import { langCodeOf } from '../../figma-naming/tool/src/onepage/language-selfnames.mjs';
 import { StoppedError } from './stopped.mjs';
 import { componentInputValid, sameC2Scope, tabSelectionValid } from './c2-contract.mjs';
 import { suggestLinkKey, linkKeyStyle, linkKeysInInventories } from './inventory-walk.mjs';
@@ -321,6 +322,25 @@ export function applyAnswers({ config, questions, answers, inventories, now }) {
       next.dataContract.obligations ??= {};
       next.dataContract.obligations[card.obligationId] = {basis:card.basis,value:decision};
       remember(next.meta,card,decision,at);
+      // 人工指定 locale 的语言行：把该展平页实例行的 open-link(url:null) 写进 node 级绑定，
+      // 让 compile 动作与渲染取键路径与普通外链一致（否则 compile 报 ACTION_MISSING、
+      // renderer 拿不到动作）。卡面 value.key 已由义务层用 languageLinkKey 给定。
+      if (card.object === 'variant-action' && decision?.action === 'open-link' && (decision.language || langCodeOf(decision.locale))
+        && card.evidence?.owner?.id && card.locations?.[0]?.nodeId) {
+        const refId = flattenedRef(card.evidence.owner.id, card.locations[0].nodeId).id;
+        const bindingKey = 'node:' + refId;
+        if (next.bindings?.[bindingKey]?.action && next.bindings[bindingKey].action.key !== decision.key) {
+          throw new StoppedError('answer-invalid', `${card.id} 与已绑定动作冲突`);
+        }
+        next.bindings ??= {};
+        next.bindings[bindingKey] = { ...(next.bindings[bindingKey] || {}),
+          action: { type: 'open-link', key: decision.key, url: null } };
+        next.links ??= {};
+        if (Object.hasOwn(next.links, decision.key) && next.links[decision.key]?.url !== null) {
+          throw new StoppedError('answer-invalid', `${card.id} 链接键已被占用`);
+        }
+        next.links[decision.key] = { url: null };
+      }
     } else if (card.type === 'button-action') {
       applyButtonAction(next, card, value, style);
       remember(next.meta, card, value, at);

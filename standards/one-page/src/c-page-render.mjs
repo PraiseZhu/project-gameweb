@@ -9,8 +9,9 @@ import { parseDataPath } from '../../figma-naming/tool/src/onepage/paths.mjs';
 import { requireAssets } from './assets-manifest.mjs';
 import { sha256Hex } from './canonical.mjs';
 import { pageFiles } from './c-page-check.mjs';
-import { isTestUrl, socialGroupKeyOf, obligationMemberRefs } from './obligations.mjs';
+import { isTestUrl, languageLinkKey, socialGroupKeyOf, obligationMemberRefs } from './obligations.mjs';
 import { normalizePanelBinding } from './data-contract.mjs';
+import { langTagOf } from '../../figma-naming/tool/src/onepage/language-selfnames.mjs';
 import { tabChangeMotion } from './motion-auto.mjs';
 import { runtime } from './c-page-runtime.mjs';
 import { authoredDisabledArrow, c2NodeView } from './c2-contract.mjs';
@@ -19,7 +20,8 @@ import { variantPropertyName, variantPropertyPairs, variantPropertyRaw } from '.
 const escape = (value) => String(value).replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 const attr = (name, value) => value == null ? '' : ' ' + name + '="' + escape(value) + '"';
 const ref = (node) => JSON.stringify([node?.scope, node?.id]);
-const langTag = (lang) => ({ cn: 'zh-CN', tw: 'zh-TW', jp: 'ja', kr: 'ko' }[lang] ?? lang);
+// 五码 → 页面语言 tag 的唯一真源：language-selfnames.mjs 共享双向映射
+const langTag = langTagOf;
 
 function variantValues(variant) {
   return new Map([...variantPropertyPairs(variant.name).map(({key,value}) => [key,value]),
@@ -912,12 +914,20 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       }
       if (placement?.panel) trace.panelOwnerDomId = placement.panel.panelState.owner;
       const actionNode = instanceSource?.action ? instanceSource : node;
-      const external = confirmed('language-action',actionNode) ?? confirmed('external-link',actionNode);
+      const externalLang = confirmed('language-action',actionNode)
+        // implicitClick 语言行的义务主体是页实例展平节点；渲染对象是定义空间源节点，
+        // 两者经 instanceSources 对应。源节点侧再查一次，展平主体才能兑到合同。
+        ?? (instanceSource ? confirmed('language-action', instanceSource) : null);
+      const external = externalLang ?? confirmed('external-link',actionNode);
       const cue = confirmed('next-section',node);
       const scrollCue = cue?.action === 'decorative' && cue.motion === 'scroll-cue';
       const action = scrollCue || variantAction?.type === 'decorative' ? null
         : ['open-link','previous-page','next-page'].includes(variantAction?.type) ? variantAction
-        : actionNode.action ?? (cue?.action === 'next-section' ? {type:'next-section'} : null);
+        : actionNode.action ?? (cue?.action === 'next-section' ? {type:'next-section'} : null)
+        // implicitClick 语言行（含人工指定 locale 的行）：义务合同就是动作的唯一来源，
+        // 稿上没有节点级动作对象。不接入则合同/todos 键有、渲染 config.links/actions 无，
+        // 三处口径分岔（Issue #221 (a) key 一致性要求）。
+        ?? (externalLang ? { type:'open-link', key:externalLang.key, url:externalLang.url } : null);
       if (variantAction?.type === 'decorative') trace.variantDecorative = true;
       if (scrollCue) {
         trace.scrollCue = 'bounce';
@@ -943,7 +953,15 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           const language = placement?.owner.role === 'dropmenu';
           const sameSource = instanceSource && descendantId(placement.owner,instanceSource);
           const linkKey = external?.key ?? (testAddress || language
-            ? (language ? 'language-' : 'pending-') + sha256Hex(sameSource ? ref(node) : ref(actionNode)).slice(0,16) : key ?? id);
+            ? (language ? languageLinkKey(sameSource ? node : actionNode) : 'pending-' + sha256Hex(sameSource ? ref(node) : ref(actionNode)).slice(0,16)) : key ?? id);
+          // 键共享断言：只约束 language-action 义务合同键与渲染散列同口径
+          //（社媒 external-link 的合同键是业务键不是 languageLinkKey，不在本断言范围，
+          // 否则会误报组件内社媒链接，破坏社媒归并行为）。分岔时 fail-visible，不静默选边。
+          if (externalLang?.key && sameSource) {
+            const shared = languageLinkKey(node);
+            requireAssets(externalLang.key === shared || externalLang.key === languageLinkKey(actionNode),
+              '语言义务键与渲染散列不一致：' + externalLang.key + ' / ' + shared);
+          }
           const address = external ? external.url : testAddress ? null : url ?? null;
           requireAssets(!isTestUrl(address) && (!Object.hasOwn(config.links,linkKey) || config.links[linkKey] === address),
             '生产外链键或地址冲突：' + linkKey);

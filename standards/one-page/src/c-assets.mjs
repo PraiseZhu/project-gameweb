@@ -10,7 +10,7 @@ import { ASSET_MANIFEST, ASSET_SCHEMA, ASSET_STAGE, AssetError, RETENTION, asset
   describeFile, measureAssets, requireAssets, retainedFilesUnder } from './assets-manifest.mjs';
 import { sha256Hex } from './canonical.mjs';
 import { fetchFigmaRender, fetchFigmaRenderBatch, fetchFigmaSnapshot } from './figma-access.mjs';
-import { assetPlan, PACK_FILES, checkHandoff, endFile } from './handoff-check.mjs';
+import { c1AssetPlan, PACK_FILES, checkHandoff, endFile } from './handoff-check.mjs';
 import { buildStageRecord } from './stage-record.mjs';
 import { StoppedError } from './stopped.mjs';
 import { svgFallbackReason } from './svg-eligibility.mjs';
@@ -118,30 +118,20 @@ function matchesBox(image, box, format, sourceNode = null) {
 export async function exportAssets(input, nodes, root, options) {
   const scope = input.manifest.scope;
   const inventories = Object.fromEntries(input.ends.map((end) => [end,checkedRead(input,endFile(end)).inventory]));
-  const plans = assetPlan(inventories).filter((item) => inLanguage(nodes[item.end].get(item.nodeId), nodes[item.end], scope.baseLanguage));
   const fonts = checkedRead(input, PACK_FILES.fonts);
+  const plans = c1AssetPlan(inventories, fonts, scope.baseLanguage);
+  const plannedFontTexts = new Set(plans.filter((item) => item.fontExportText)
+    .map((item) => item.end + ':' + item.scope + ':' + item.nodeId));
   const plansByNode = new Map(plans.map((item) => [item.end + ':' + item.nodeId, item]));
-  const exportTextNodes = new Map();
   for (const face of fonts.exports ?? []) for (const target of face.nodes ?? []) {
+    if (!plannedFontTexts.has(target.end + ':' + target.scope + ':' + target.nodeId)) continue;
     const node = nodes[target.end]?.get(target.nodeId);
-    if (!node || !inLanguage(node, nodes[target.end], scope.baseLanguage)) continue;
-    requireAssets(node.text?.characters === target.alt, '按图片导出的字体节点文字与 B3 不一致：' + target.nodeId);
+    requireAssets(node?.text?.characters === target.alt, '按图片导出的字体节点文字与 B3 不一致：' + target.nodeId);
     const byId = nodes[target.end];
     const owner = [...(node.ancestorIds ?? [])].reverse().map((id) => byId.get(id))
       .find((ancestor) => ancestor?.role === 'img' && plansByNode.has(target.end + ':' + ancestor.id));
     requireAssets(owner, '按图片导出的字体节点缺少 img/ 素材宿主：' + target.nodeId);
-    const plan = plansByNode.get(target.end + ':' + owner.id);
-    const excluded = new Set(plan.exportPolicy?.excludeTextIds ?? []);
-    excluded.add(node.id);
-    plan.exportPolicy = { ...(plan.exportPolicy ?? {}), excludeTextIds: [...excluded].sort() };
-    const ref = target.end + ':' + target.scope + ':' + target.nodeId;
-    const current = exportTextNodes.get(ref) ?? { node, end: target.end, faces: new Set() };
-    current.faces.add(face.key);
-    exportTextNodes.set(ref, current);
   }
-  for (const { node, end, faces: keys } of exportTextNodes.values()) plans.push({ end, scope: node.scope, nodeId: node.id,
-    fileKey: inventories[end]?.fileKey ?? scope.fileKey, visualFingerprint: node.visualFingerprint,
-    exportPolicy: { kind: 'font-text-image' }, fontExportText: { alt: node.text.characters, faces: [...keys].sort() } });
   return exportSelectedAssets({ scope, plans, nodes, root, options });
 }
 
