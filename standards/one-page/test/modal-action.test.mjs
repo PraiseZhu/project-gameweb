@@ -134,10 +134,24 @@ test('弹窗按钮：关闭/语言/社媒自动定，普通按钮出关闭选项
   const before = compileOnePage(stateDoc, { requestedNodeId: 'page2', config: stateConfig });
   const stateCard = buildButtonQuestions({ pc: before }).questions.find((card) => card.locations.some((loc) => loc.nodeId === 'ca'));
   const stateAnswer = applyAnswers({ config: stateConfig, questions: [{ ...stateCard, id: 'q-state' }], inventories: { pc: before }, answers: [{ id: 'q-state', fingerprint: stateCard.fingerprint, value: { choice: 'close-modal' } }] });
-  const after = compileOnePage(stateDoc, { requestedNodeId: 'page2', config: stateAnswer });
-  const codes = new Set(after.issues.map((issue) => issue.code));
-  assert.equal(codes.has('BINDING_DUPLICATE') || codes.has('STATE_MAPPING'), false);
-  assert.equal(allOf(after).find((item) => item.id === 'ca').action.targets[0].id, 'ma2');
-  assert.equal(allOf(after).find((item) => item.id === 'cb').action.targets[0].id, 'mb2');
-  assert.equal(allOf(after).find((item) => item.id === 'ca').bindings.state.mapping.property, 'value');
+  const rows = [
+    ['组件 state + 节点 action', stateAnswer, false],
+    ['组件 open-link + 节点 close-modal', { bindings: {
+      'component:xcomp': { action: { type: 'open-link', key: 'kept', url: null } },
+      'node:ca': { action: { type: 'close-modal', target: 'modal/A' } },
+    } }, true],
+    ['同一 state 键不同值', { bindings: {
+      'component:xcomp': { state: { property: 'value', values: { yes: 'on', no: 'off' } } },
+      'node:ca': { state: { property: 'value', values: { yes: 'closed', no: 'off' } } },
+    } }, true],
+  ];
+  for (const [name, config, conflict] of rows) {
+    const compiled = compileOnePage(stateDoc, { requestedNodeId: 'page2', config });
+    assert.equal(compiled.issues.some((issue) => issue.code === 'BINDING_DUPLICATE'), conflict, name);
+    if (conflict) continue;
+    assert.equal(compiled.issues.some((issue) => issue.code === 'STATE_MAPPING'), false);
+    assert.equal(allOf(compiled).find((item) => item.id === 'ca').action.targets[0].id, 'ma2');
+    assert.equal(allOf(compiled).find((item) => item.id === 'cb').action.targets[0].id, 'mb2');
+    assert.equal(allOf(compiled).find((item) => item.id === 'ca').bindings.state.mapping.values.yes, 'on');
+  }
 });

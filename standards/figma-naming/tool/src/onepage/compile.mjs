@@ -305,12 +305,14 @@ export function compileOnePage(document, options = {}) {
         bindingKind.set(target.id, kind);
         continue;
       }
-      // 节点绑定只覆盖动作；组件上的 state 等映射留下来，不报重复引用。
+      // 组件级和节点级按字段合并：互不重叠就合上；同名字段值不同则阻断，相同则不算冲突。
       if ((prev === 'component' && kind === 'node') || (prev === 'node' && kind === 'component')) {
-        const componentValue = prev === 'component' ? settings.get(target.id) : value;
-        const nodeValue = kind === 'node' ? value : settings.get(target.id);
-        settings.set(target.id, { ...componentValue, ...nodeValue });
-        bindingKind.set(target.id, 'node');
+        const merged = mergeBindingFields(settings.get(target.id), value);
+        if (!merged) fail('BINDING_DUPLICATE', target, '多个配置引用同一对象');
+        else {
+          settings.set(target.id, merged);
+          bindingKind.set(target.id, 'both');
+        }
         continue;
       }
       fail('BINDING_DUPLICATE', target, '多个配置引用同一对象');
@@ -491,6 +493,22 @@ export function validateOnePageData(inv, data, { state = 'success' } = {}) {
     }
   }
   return { ok: !issues.length, issues, useDesignDefaults: false };
+}
+
+
+function mergeBindingFields(left, right) {
+  const out = { ...left };
+  for (const key of Object.keys(right)) {
+    if (!Object.hasOwn(out, key)) { out[key] = right[key]; continue; }
+    if (object(out[key]) && object(right[key])) {
+      const nested = mergeBindingFields(out[key], right[key]);
+      if (!nested) return null;
+      out[key] = nested;
+      continue;
+    }
+    if (!isDeepStrictEqual(out[key], right[key])) return null;
+  }
+  return out;
 }
 
 function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,sectionNumber,resolve,cfg,merge,fail,stateOptions }, config) {
