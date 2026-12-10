@@ -1,7 +1,7 @@
 import { parseDataPath } from '../../../figma-naming/tool/src/onepage/paths.mjs';
 import { deriveObligations, isTestUrl, OBLIGATIONS_RULE, obligationMemberRefs } from '../obligations.mjs';
 import { c2NodeView } from '../c2-contract.mjs';
-import { assetPlan, byteDigest, endFile, PACK_FILES } from '../handoff-check.mjs';
+import { byteDigest, c1AssetPlan, endFile, PACK_FILES } from '../handoff-check.mjs';
 import { canonicalJson, sha256Hex } from '../canonical.mjs';
 import { observed } from './static-audit.mjs';
 import { inspectC2Contract } from '../c2-contract.mjs';
@@ -86,7 +86,7 @@ export function auditSource(handoff, meta, manifest, revised = [], leaves = []) 
     panelId: row.panel.id, selection: { kind: row.selection, nodeId: row.selectedArt?.id } })).sort();
   results.push(observed('D04', 'bound-tab-scope', !contract.faults.length && !contract.questions.length
     && canonicalJson(declared) === canonicalJson(traced), { declared: declared.length, traced: traced.length }));
-  const planned = assetPlan(inventories).filter((row) => views[row.end].visible(views[row.end].byId.get(row.nodeId)));
+  const planned = c1AssetPlan(inventories, handoff.payloads.has(PACK_FILES.fonts) ? read(PACK_FILES.fonts) : null, meta.baseLanguage);
   const assetKey = ({ end, nodeId, visualFingerprint }) => JSON.stringify([end, nodeId, visualFingerprint]);
   const expected = planned.map((row) => revised.find((item) => item.end === row.end && item.nodeId === row.nodeId) ?? row);
   results.push(observed('D06', 'b3-export-plan', canonicalJson(expected.map(assetKey).sort()) === canonicalJson(manifest.assets.map(assetKey).sort()),

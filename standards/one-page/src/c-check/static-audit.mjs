@@ -48,7 +48,15 @@ export function auditStatic(pack, meta) {
   const manifest = JSON.parse(read(ASSET_MANIFEST));
   if (meta.c4) results.push(auditLocalReferences(html,styles,meta.baseLanguage,meta.files));
   const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
-  const actual = measureAssets(assetFiles(manifest).map(({ path }) => describeFile(join(pack, 'page'), path)));
+  const present = [];
+  for (const { path } of assetFiles(manifest)) {
+    try { present.push(describeFile(join(pack, 'page'), path)); }
+    catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+      results.push(observed('D06', path, false, '切图文件不存在'));
+    }
+  }
+  const actual = measureAssets(present);
   results.push(observed('D06', 'bytes', actual.totalBytes === manifest.measurement.totalBytes, actual));
   results.push(observed('D06', 'warnings', same(actual.warnings, manifest.measurement.warnings), actual.warnings));
   for (const item of manifest.retained) results.push(observed('D06', item.path,
@@ -57,7 +65,10 @@ export function auditStatic(pack, meta) {
     { kind: item.kind, bytes: item.bytes, source: item.source }));
   for (const item of manifest.assets) {
     const raw = item.original;
-    const valid = item.format === 'svg' ? !raw : item.format === 'webp' && raw?.format === 'png' && raw.lossless === true
+    // 按字体面 export:"image" 导出的文字本身就是 PNG 切图：按图片素材检查
+    // （文件存在且带原文 alt），不要求另有原图。
+    const valid = item.fontExportText ? item.format === 'png' && !raw && typeof item.fontExportText.alt === 'string' && item.fontExportText.alt.trim().length > 0
+      : item.format === 'svg' ? !raw : item.format === 'webp' && raw?.format === 'png' && raw.lossless === true
       && raw.path.startsWith('assets/retained/original/') && raw.width === item.width && raw.height === item.height
       && (item.hasAlpha ? item.lossless === true : item.lossless === false);
     results.push(observed('D06', item.path + ':original', Boolean(valid), { original: raw?.path ?? null, format: item.format }));

@@ -800,7 +800,12 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       if (cover && node.role === 'kv') traceHero = cover;
       const hasInteractiveSubtree = (item) => Boolean(item.action || item.role === 'btn' || item.role === 'tab' || item.role === 'dropmenu' || item.role === 'scroll'
         || item.bindings?.field?.target === 'link' || collectChildren(item).some(hasInteractiveSubtree));
-      const decorativeImg = node.role === 'img' && !node.action && !ownTab && !hasInteractiveSubtree(node);
+      // 装饰判定必须计入义务合同推出的交互：下滑箭头这类稿上 img/ 没有节点级动作，
+      // 它的 next-section 交互来自义务合同。漏算会给按钮刷 pointer-events:none，
+      // 点在固定条里却打不中（D07/D08 六屏全灭）。
+      const obligationInteractive = Boolean(confirmed('next-section', node)
+        || confirmed('external-link', node) || confirmed('language-action', node));
+      const decorativeImg = node.role === 'img' && !node.action && !ownTab && !obligationInteractive && !hasInteractiveSubtree(node);
       const navOwner = parent?.action?.type === 'go-section' ? navArt(parent) : null;
       if (navOwner?.authored && descendantId(parent,node) === navOwner.layer.id) {
         layouts[end].push('[data-nav-control]:not([aria-current=true])>.' + id + '{visibility:hidden}\n');

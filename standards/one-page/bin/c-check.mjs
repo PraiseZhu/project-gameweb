@@ -6,7 +6,8 @@ try {
   const { values } = parseArgs({ options: { pack: { type: 'string' }, out: { type: 'string' }, 'expect-version': { type: 'string' },
     'scope-version': { type: 'string' }, references: { type: 'string' }, 'references-sha256': { type: 'string' },
     'handoff-pack': { type: 'string' }, 'consumer-contract': { type: 'string' }, help: { type: 'boolean' } } });
-  if (values.help) console.log('c:check --pack <C2> --expect-version <SHA> --scope-version <SHA> --out <证据目录> [--references <索引> --references-sha256 <SHA>]');
+  if (values.help) console.log('c:check --pack <C2> --expect-version <SHA> --scope-version <SHA> --out <证据目录> [--references <索引> --references-sha256 <SHA>] [--handoff-pack <B3 包目录> --consumer-contract <JSON>]\n'
+    + '  不带 --handoff-pack/--consumer-contract 时 D02/D04/D09/D11/D13 无法独立对账，相应检查记为 not_run，总结论不算通过；结果开头的 notRun 会列出全部未跑的检查项。');
   else {
     const result = await runCCheck({ pack: values.pack, out: values.out, expectVersion: values['expect-version'], scopeVersion: values['scope-version'],
       references: values.references, referencesSha256: values['references-sha256'],

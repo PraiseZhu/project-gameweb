@@ -50,11 +50,13 @@ function listTokens(field, fields, end, listNodeId, leaf) {
     const slotsPath = parts.slice(0, index).join('.');
     const slots = fields.find((item) => item.bindingKind === 'slots' && item.path === slotsPath);
     const key = part.slice(5);
-    const keys = slots?.mapping?.keys ?? [];
-    const slotIndex = keys.indexOf(key);
+    // 槽位两种定位：mapping.kind 'key' 按键名、'array-order' 按序号（与 panel-bindings.mjs 同一口径）。
+    const arrayOrder = slots?.mapping?.kind === 'array-order';
+    const slotIndex = arrayOrder && /^[0-9]+$/.test(key) ? Number(key) : (slots?.mapping?.keys ?? []).indexOf(key);
     const slot = (slots?.slotsByEnd?.[end] ?? slots?.slots ?? [])[slotIndex];
-    if (!slots || slotIndex < 0 || !slot?.id) fail({ end, nodeId: field.templateByEnd?.[end]?.id ?? field.template?.id, panel: field.path }, '槽位键没有唯一来源');
-    tokens.push({ slotOf: slot.id, field: [slots.mapping?.field ?? 'groupId'], key });
+    if (!slots || slotIndex < 0 || !slot?.id) fail({ end, nodeId: field.templateByEnd?.[end]?.id ?? field.template?.id, panel: field.path },
+      '槽位没有唯一来源：槽位路径 ' + part + '（kind ' + (slots?.mapping?.kind ?? '缺失') + '，第 ' + slotIndex + ' 槽不存在）');
+    tokens.push(arrayOrder ? { slotOf: slot.id, index: slotIndex } : { slotOf: slot.id, field: [slots.mapping?.field ?? 'groupId'], key });
   });
   return { list: tokens, state: [...tokens, { itemOf: listNodeId }, leaf] };
 }
