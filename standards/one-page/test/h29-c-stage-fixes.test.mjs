@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { deriveObligations } from '../src/obligations.mjs';
@@ -12,6 +12,9 @@ import { c1AssetPlan, endFile, PACK_FILES } from '../src/handoff-check.mjs';
 import { runCGenerate } from '../src/c-page-generate.mjs';
 import { buildPage } from '../src/c-page-render.mjs';
 import { auditStatic } from '../src/c-check/static-audit.mjs';
+import { contentChecks, interactionChecks, stateAuditRounds } from '../src/c-check/browser-audit.mjs';
+import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
+import { skipWithoutPlaywright } from './helpers/env.mjs';
 import { auditSource } from '../src/c-check/source-audit.mjs';
 import { notRunOf } from '../src/c-check/index.mjs';
 import { summarizeChecks } from '../src/c-check/evidence.mjs';
@@ -144,6 +147,26 @@ test('② 键名槽位（非 array-order）仍按键名定位，互不串扰', (
   assert.deepEqual(host.listPathTokens, ['qualifiers', 'cn', 'groups', { slotOf: 'groupA', field: ['groupId'], key: 'group-a' }, 'players']);
 });
 
+test('② array-order 检查数据按序号注入，能看到第 2 名和 name-2', () => {
+  const rounds = stateAuditRounds({
+    dataContract: { fields: [
+      { bindingKind: 'slots', path: 'qualifiers.cn.groups', mapping: { kind: 'array-order' } },
+      { bindingKind: 'field', path: 'qualifiers.cn.groups.slot:0.players.*.name', target: 'text', valueTypes: ['string'] },
+    ] },
+    hosts: [{
+      end: 'pc', listPath: 'qualifiers.cn.groups.slot:0.players', leafField: 'rankTier',
+      hostRef: { id: 'host' }, mapping: { values: { 1: 'no.1', 2: 'no.2', 3: 'no.3' } },
+      faces: [{ key: '1', fields: ['name'] }, { key: '2', fields: ['name'] }, { key: '3', fields: ['name'] }],
+    }],
+    manifest: { assets: [] },
+  });
+  const players = rounds[0].payload.qualifiers.cn.groups[0].players;
+  assert.deepEqual(players.map((row) => row.rankTier), ['1', '2', '3']);
+  assert.equal(players[1].name, 'name-2');
+  assert.equal(rounds[0].expected[1].label, 'no.2');
+  assert.equal(rounds[0].expected[1].fields[0].value, 'name-2');
+});
+
 test('② 数组越界时报错文案写清槽位路径与序号', () => {
   const { inventory, fields } = arrayOrderContractFixture();
   const broken = structuredClone(fields);
@@ -226,6 +249,37 @@ test('④ D06：按字图导出政策的 PNG（fontExportText 带 alt）不因�
   writeManifest([asset('  ')]);
   result = auditStatic(pack, meta);
   assert.equal(result.results.find((item) => item.target === 'assets/img-x.png:original').status, 'fail', 'alt 为空仍按缺原图失败');
+  rmSync(join(pack, 'page', 'assets', 'img-x.png'));
+  result = auditStatic(pack, meta);
+  assert.equal(result.results.find((item) => item.target === 'assets/img-x.png').status, 'fail', '缺切图文件仍报 D06');
+});
+
+test('④ 缺切图的文字节点：页面里没有对应 img 时 D02 不通过', { skip: skipWithoutPlaywright() }, async () => {
+  const { browser } = await launchChromium();
+  try {
+    const page = await browser.newPage();
+    await page.setContent('<main data-device="pc"><section id="sec" data-screen="sec"><p id="copy">ETHRIA</p></section></main>');
+    const meta = { nodes: [{ end: 'pc', domId: 'copy', module: 'sec1', text: 'ETHRIA', asset: 'assets/img-x.png', role: 'copy', nodeId: 'n1' },
+      { end: 'pc', domId: 'sec', role: 'sec', nodeId: 'sec1' }] };
+    const [row] = await contentChecks(page, meta, 'pc');
+    assert.equal(row.image, false, '没有切图 img 时 D02 的 image 不通过');
+  } finally { await browser.close(); }
+});
+
+test('⑥ 被挡住的页签仍报 D08，不因复位放宽', { skip: skipWithoutPlaywright() }, async () => {
+  const { browser } = await launchChromium();
+  try {
+    const page = await browser.newPage({ viewport: { width: 400, height: 200 } });
+    await page.setContent('<main data-device="pc"><button id="tab1" data-tab-group="g" data-content-key="a" data-tab-target="panel1" aria-selected="true" style="position:absolute;left:10px;top:10px;width:80px;height:30px">A</button><div id="panel1"></div><div id="cover" style="position:fixed;inset:0"></div></main>');
+    const meta = { nodes: [
+      { end: 'pc', scope: 'page', nodeId: 't', domId: 'tab1', module: 'sec1' },
+      { end: 'pc', scope: 'page', nodeId: 'p', domId: 'panel1', module: 'sec1' },
+    ], tabBindings: [{ end: 'pc', tab: { id: 't', scope: 'page' }, panel: { id: 'p', scope: 'page' } }] };
+    const found = [];
+    await interactionChecks(page, meta, 'pc', { nodeId: 'sec1' }, {}, (check, target, ok) => found.push({ check, target, ok }));
+    const row = found.find((item) => item.target === 'tab1:activation');
+    assert.equal(row?.ok, false, '点不到的页签必须是 D08 fail');
+  } finally { await browser.close(); }
 });
 
 // ── ④b D05 字体检查跳过规则：noscript 文本不能弄脏判断 ──

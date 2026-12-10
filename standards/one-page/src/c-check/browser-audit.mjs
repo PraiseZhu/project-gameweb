@@ -1552,9 +1552,17 @@ function writeListRows(data, path, rows, keyName) {
     const part = parts[index];
     if (part.startsWith('slot:')) {
       const key = part.slice(5);
-      if (!keyName || !Array.isArray(cursor)) return;
-      let slot = cursor.find((item) => item?.[keyName] === key);
-      if (!slot) { slot = { [keyName]: key }; cursor.push(slot); }
+      if (!Array.isArray(cursor)) return;
+      const slotIndex = !keyName && /^\d+$/.test(key) ? Number(key) : -1;
+      let slot;
+      if (slotIndex >= 0) {
+        while (cursor.length <= slotIndex) cursor.push({});
+        slot = cursor[slotIndex];
+      } else {
+        if (!keyName) return;
+        slot = cursor.find((item) => item?.[keyName] === key);
+        if (!slot) { slot = { [keyName]: key }; cursor.push(slot); }
+      }
       const leaf = parts[index + 1];
       if (!leaf) return;
       if (index + 1 === parts.length - 1) slot[leaf] = rows;
