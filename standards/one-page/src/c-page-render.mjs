@@ -146,30 +146,113 @@ function inferVariantTabBindings(end, inventory, relation, panels, existing, bas
   return result;
 }
 
-export function resolveTabBindings(inventories, declarations = [], baseLanguage) {
+export function resolveTabBindings(inventories, declarations = [], baseLanguage, obligations = null) {
   const result = [];
   const consumed = new Set();
+  const diagnostics = [];
   for (const [end, inventory] of Object.entries(inventories)) {
     const { tabGroups } = c2NodeView(inventory, baseLanguage);
+    // 义务层 per-button switch-tab 合同（consumer-assumptions.md A4）：按钮对象名
+    // 等于 switch 变体属性值即目标面板。这组 panel 映射由此合同决定时，C2 不再发卡。
+    const rows = (obligations?.obligations ?? []).filter((row) => row.end === end
+      && row.kind === 'variant-action' && row.status === 'determined' && row.contract?.action?.type === 'switch-tab');
     for (const { relation, panels } of tabGroups()) {
       const matching = declarations.filter((item) => item.end === end && ref(item.tab) === ref(relation.from));
       const context = [end, relation.from.id, relation.to.id, panels.map(({ id }) => id).join(', ')].join(' / ');
-      requireAssets(matching.length === 1, 'H29 缺失或歧义，请向设计来源补齐 TAB → 面板：' + context);
-      const [binding] = matching;
-      requireAssets(typeof binding.source === 'string' && binding.source.trim()
-        && ref(binding.switch) === ref(relation.to)
-        && panels.some((panel) => ref(panel) === ref(binding.panel)),
-      'H29 跨组、跨端或缺来源：' + context);
-      requireAssets(!result.some((item) => item.end === end && ref(item.switch) === ref(binding.switch)
-        && ref(item.panel) === ref(binding.panel)), 'H29 同组面板绑定冲突：' + context);
-      result.push(binding);
-      consumed.add(binding);
+      const groupRows = rows.filter((row) => row.contract.action.owner?.id === relation.to.id);
+
+      const leafOf = (id) => String(id ?? '').split(';').at(-1);
+      const panelIdOf = (panel) => typeof panel === 'string' ? panel : panel?.id ?? null;
+      const contractByButton = new Map();
+      for (const row of groupRows) {
+        if (!row.evidence?.tabBinding?.leafId) continue;
+        contractByButton.set(row.evidence.tabBinding.leafId, row.contract.action.panel?.id ?? row.contract.action.panel);
+      }
+
+      // 合同与推断冲突：fail-visible，不静默选边（已确认决定 3/8）。
+      // 在同一个 switch 下按页签按钮比较：推断出的「按钮 → 面板」与义务合同
+      // 「按钮 → 面板」不一致即冲突；合同为准、页面照常产出，同时输出
+      // TAB_CONTRACT_CONFLICT 诊断（trace.diagnostics，下游可读）。
+      if (contractByButton.size) {
+        const checkConflict = (candidates) => {
+          for (const candidate of candidates) {
+            const leafId = candidate.tab?.id;
+            const contractPanel = leafId && (contractByButton.get(leafId) ?? contractByButton.get(leafOf(leafId)));
+            if (contractPanel && panelIdOf(candidate.panel) !== contractPanel) {
+              diagnostics.push({ code: 'TAB_CONTRACT_CONFLICT', end, switchId: relation.to.id, leafId,
+                inferredPanel: panelIdOf(candidate.panel), contractPanel,
+                message: 'TAB_CONTRACT_CONFLICT ' + [end, relation.to.id, leafId, panelIdOf(candidate.panel), contractPanel].join(' / ') });
+            }
+          }
+        };
+        // 以未消费任何绑定的口径求出结构推断结果，再与合同按按钮比较。
+        const inferredFresh = inferVariantTabBindings(end, inventory, relation, panels,
+          result.filter((item) => !(item.end === end && ref(item.switch) === ref(relation.to))), baseLanguage);
+        checkConflict(inferredFresh);
+      }
+
+      // 义务合同写入 per-button 绑定（source 固定值，不由人来答）。合同优先：
+      // 旧 C2 声明与合同并存时按合同合成绑定，声明标记已消费，不重复报 H29。
+      if (groupRows.length) {
+        if (matching.length) {
+          // 声明与合同并存：声明逐项校验并入 consumed，不重复进入 result。
+          // 声明与合同直接比较：声明面板不在合同面板集合内即不一致，合同优先、
+          // 输出诊断；声明不再决定绑定。
+          const contractPanels = new Set(groupRows.map((row) => row.contract.action.panel?.id ?? row.contract.action.panel));
+          for (const item of matching) {
+            requireAssets(typeof item.source === 'string' && item.source.trim()
+              && ref(item.switch) === ref(relation.to)
+              && panels.some((panel) => ref(panel) === ref(item.panel)),
+            'H29 跨组、跨端或缺来源：' + context);
+            if (!contractPanels.has(panelIdOf(item.panel))) {
+              diagnostics.push({ code: 'TAB_CONTRACT_CONFLICT', end, switchId: relation.to.id, leafId: null,
+                declaredPanel: panelIdOf(item.panel), contractPanel: [...contractPanels].join(','),
+                message: 'TAB_CONTRACT_CONFLICT 声明与合同不一致（合同优先）' + [end, relation.to.id, panelIdOf(item.panel), [...contractPanels].join(',')].join(' / ') });
+            }
+            consumed.add(item);
+          }
+          requireAssets(matching.length === 1, 'H29 缺失或歧义，请向设计来源补齐 TAB → 面板：' + context);
+        }
+        const seen = new Set();
+        for (const row of groupRows) {
+          // 渲染匹配按页实例展平 id；绑定优先用展平节点（initial 面板那条 tab 条的
+          // 按钮），组件集叶子只在没有展平节点时兜底。
+          const leafId = row.evidence?.tabBinding?.leafId ?? row.subject.id;
+          const leaf = inventory.nodes.find((node) => String(node.id).endsWith(';' + leafId))
+            ?? [...(inventory.attachments?.componentSets ?? []).flatMap((set) => set.nodes ?? [])].find((node) => node.id === leafId)
+            ?? inventory.nodes.find((node) => node.id === row.subject.id);
+          const panel = { id: row.contract.action.panel?.id ?? row.contract.action.panel, scope: row.contract.action.panel?.scope ?? 'page' };
+          const slot = [panel.id, leaf?.id ?? row.subject.id].join(':');
+          if (seen.has(slot) || !panel.id) continue;
+          seen.add(slot);
+          const binding = { end, tab: leaf ?? row.subject, switch: relation.to, panel, selection: 'none',
+            source: 'component-set:variant-state' };
+          requireAssets(panels.some((item) => ref(item) === ref(binding.panel)), 'H29 合同面板不在组内：' + context);
+          requireAssets(!result.some((item) => item.end === end && ref(item.switch) === ref(binding.switch)
+            && ref(item.panel) === ref(binding.panel) && ref(item.tab) === ref(binding.tab)), 'H29 同组面板绑定冲突：' + context);
+          if (!result.some((item) => item.end === end && ref(item.switch) === ref(binding.switch)
+            && ref(item.panel) === ref(binding.panel))) result.push(binding);
+        }
+      } else if (matching.length) {
+        requireAssets(matching.length === 1, 'H29 缺失或歧义，请向设计来源补齐 TAB → 面板：' + context);
+        const [binding] = matching;
+        requireAssets(typeof binding.source === 'string' && binding.source.trim()
+          && ref(binding.switch) === ref(relation.to)
+          && panels.some((panel) => ref(panel) === ref(binding.panel)),
+        'H29 跨组、跨端或缺来源：' + context);
+        requireAssets(!result.some((item) => item.end === end && ref(item.switch) === ref(binding.switch)
+          && ref(item.panel) === ref(binding.panel)), 'H29 同组面板绑定冲突：' + context);
+        result.push(binding);
+        consumed.add(binding);
+      } else {
+        requireAssets(false, 'H29 缺失或歧义，请向设计来源补齐 TAB → 面板：' + context);
+      }
       result.push(...inferVariantTabBindings(end, inventory, relation, panels, result, baseLanguage)
-        .filter((binding) => !result.some((item) => ref(item.switch) === ref(binding.switch) && ref(item.panel) === ref(binding.panel))));
+        .filter((item) => !result.some((existing) => ref(existing.switch) === ref(item.switch) && ref(existing.panel) === ref(item.panel))));
     }
   }
   requireAssets(consumed.size === declarations.length, 'H29 含未消费、跨端或冲突声明');
-  return result;
+  return Object.assign(result, { diagnostics });
 }
 
 const common = [
@@ -406,7 +489,7 @@ export function rejectStructuralOverride(fields, names, allowed, source) {
 }
 
 export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, tabDeclarations = [], componentInputs = [], obligations = null, assetsRoot = '', dataContract = null }) {
-  const tabBindings = resolveTabBindings(Object.fromEntries(ends.map((end) => [end, inventories[end]])), tabDeclarations, baseLanguage);
+  const tabBindings = resolveTabBindings(Object.fromEntries(ends.map((end) => [end, inventories[end]])), tabDeclarations, baseLanguage, obligations);
   const shared = new Map();
   for (const { pcId, mobileId, key } of pairing.paired ?? []) {
     shared.set('pc:' + pcId, 'paired-' + sha256Hex(key).slice(0, 16));
@@ -1350,5 +1433,9 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
   return { files: { [base[0]]: html, [base[1]]: styles, [base[2]]: mobile, [base[3]]: '/* Base-language overrides */\n',
     [base[4]]: 'window.OnePageConfig = JSON.parse(' + JSON.stringify(JSON.stringify(config)) + ');\n',
     [base[5]]: '(' + runtime.toString() + ')();\n', [base[6]]: '# One-page\n\nServe this directory as static files. Configure developer integrations in js/config.js.\n' },
-  trace: { nodes: nodesTrace, tabBindings: tabBindings.filter((item) => !item.inferred), componentInputs } };
+  // 义务合同合成的绑定不是「不确定的推断」：纳入 trace.tabBindings，
+  // 供 c-check 分页审计等下游按「有 tab 合同的 switch」判定；只有
+  // inferVariantTabBindings 按名字匹配出的行才标 inferred 留在渲染层内部。
+  trace: { nodes: nodesTrace, tabBindings: tabBindings.filter((item) => !item.inferred || item.source === 'component-set:variant-state'),
+    componentInputs, diagnostics: tabBindings.diagnostics ?? [] } };
 }

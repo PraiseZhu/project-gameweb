@@ -120,6 +120,12 @@ B3 从同一运行读取当前 A、B1 及 `kind=b-supplement`、`result=pass` �
 
 范围记录和 A～H 统一环节记录写在仓库根 `runs/`（不进 git）。项目配置在 `projects/`（不进 git）。token 不得出现在记录或日志里。B 起用 `checkEntry` 做开工前检查。
 
+## tab/switch 对应不问人
+
+**tab/switch 对应不问人**。`switch/` 组件集的变体属性值即每个面板的页签状态；`tab/` 页签按钮对象名等于哪个变体值就切哪个面板，内嵌页签条变体值与所在面板变体值必须同值。任何任务不得再就「哪个页签对哪个面板」向用户提问。只有在以下情形把具体事实报出来：按钮对象名对不上任何变体值、对出多个变体、或面板变体与内嵌页签条变体值不一致——报出具体节点与两边实际值（TAB_VARIANT_MISMATCH），不猜、不静默选边。
+
+这条规则只适用于组件集内嵌 tab/ 页签条的 switch/；没有 tab/ 页签条的 switch/（如只有有视频/空状态这类数据状态变体）不进入页签对应，也不报 TAB_VARIANT_MISMATCH。
+
 ## Fixed-chain boundary
 
 This Skill preserves the legacy Gameweb sequence. The scope card is the first gate inside A; it is not a new production stage outside the fixed chain. QA material, inventory, handoff records, screenshots, and diff artifacts remain outside the final product package.

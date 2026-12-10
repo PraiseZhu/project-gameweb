@@ -4,6 +4,7 @@ import { allNodesOf } from '../../figma-naming/tool/src/inventory.mjs';
 import { canonicalJson, sha256Hex } from './canonical.mjs';
 import { parseDataPath } from '../../figma-naming/tool/src/onepage/paths.mjs';
 import { ancestorsOf } from './inventory-walk.mjs';
+import { analyzeTabSwitch, resolveTabControl, TAB_VARIANT_MISMATCH } from './tab-switch-binding.mjs';
 
 export const OBLIGATIONS_SCHEMA = 'onepage-obligations/v1';
 export const OBLIGATIONS_RULE = 'onepage.obligations.v1';
@@ -135,6 +136,18 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
         ok ? {key,url:node.action.url,language:semantic,identity:config.links?.[key]?.identity ?? semantic} : null);
     }
 
+    const tabAnalyses = new Map();
+    const tabAnalysisFor = (owner) => {
+      if (!tabAnalyses.has(owner.id)) {
+        const link = relations.find((row) => row.kind === 'tab' && row.to?.id === owner.id);
+        const analysis = link && owner.pagination?.kind === 'panels'
+          ? analyzeTabSwitch(inventory, owner, link.from)
+          : null;
+        tabAnalyses.set(owner.id, { link, analysis });
+      }
+      return tabAnalyses.get(owner.id);
+    };
+
     for (const owner of page.filter((node) => node.pagination?.kind === 'panels' || node.role === 'dropmenu')) {
       const source = variant(owner);
       const set = variantSets.get(source?.componentSetId);
@@ -181,15 +194,38 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
           const action = language ? {type:'open-link',key:language.contract.key,url:language.contract.url} : from?.action;
           const boundTab = relations.find((row) => row.kind === 'tab' && row.from.id === control.id);
           const safe = action && !(action.type === 'open-link' && (isTestUrl(action.url) || !action.key));
-          const declared = safe ? {action} : boundTab ? {action:{type:'activate-tab',owner:boundTab.to}} : null;
+          // tab/ 页签项：按钮对象名等于 switch 组件集变体属性值，目标面板由此唯一确定
+          // （consumer-assumptions.md A4 / 已确认决定 6/7），不再问人；对不上、多重命中或
+          // 内嵌页签条变体一致性校验失败时照旧出卡并写明原因（TAB_VARIANT_MISMATCH）。
+          const tabInfo = owner.role !== 'dropmenu' ? tabAnalysisFor(owner) : null;
+          // 只有 switch 组件集内含 tab/ 页签条时才按页签处理；没有 tab/ 页签条的 switch
+          // （如有视频/空状态这类数据状态变体）不进入 tab 对应，也不报 TAB_VARIANT_MISMATCH。
+          const tabResolution = !language && !safe && !boundTab && tabInfo?.analysis?.hasEmbeddedTab
+            ? resolveTabControl(inventory, owner, control, tabInfo.analysis)
+            : null;
+          const switchTab = tabResolution?.resolvable
+            ? {action:{type:'switch-tab',panel:tabResolution.target,owner:ref(owner),source:'component-set:variant-state'}} : null;
+          const declared = safe ? {action} : switchTab ?? (boundTab ? {action:{type:'activate-tab',owner:boundTab.to}} : null);
           const label = control.label?.replace(/(?:切换)?按钮$/u,'').trim();
           const choices = !declared && owner.role !== 'dropmenu' ? {
             tabs:control.ancestorIds?.some(id => byId.get(id)?.role === 'tab') && label
               ? panelRefs.filter(ref => keyOfPanel(ref.id) === label && keys.get(label)?.length === 1) : [],
             pagination:owner.pagination?.kind === 'panels' && control.role === 'btn' ? ref(owner) : null,
           } : null;
+          const tabEvidence = tabResolution ? {
+            tabBinding: {
+              code: tabResolution.resolvable ? null : TAB_VARIANT_MISMATCH,
+              buttonName: tabResolution.name,
+              leafId: tabResolution.leafId,
+              tabInstance: tabResolution.tabInstanceId ? {id:tabResolution.tabInstanceId,scope:control.scope} : null,
+              target: tabResolution.target,
+              reason: tabResolution.reason,
+              markerOk: tabResolution.markerOk,
+              consistency: tabInfo.analysis.consistency,
+            },
+          } : {};
           add('variant-action',control,declared ? 'determined' : 'needs_b2',
-            {...state,identity:sourceOf(control),action:safe ? action : null,...(choices ? {choices} : {})},
+            {...state,identity:sourceOf(control),action:safe ? action : null,...(choices ? {choices} : {}),...tabEvidence},
             declared,sourceSection(owner),[owner.id,panel.id]);
         }
       }
