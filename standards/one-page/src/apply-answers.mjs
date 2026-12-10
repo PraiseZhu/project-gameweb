@@ -91,6 +91,25 @@ function applyButtonAction(config, card, value, style) {
         ...(config.bindings[ref] || {}),
         action: { type: choice, target: value.switch },
       };
+    } else if (choice === 'close-modal') {
+      // issue #236 决办：关闭按钮是标准弹窗交互，target 指向所在弹窗
+      if (!value.modal) throw new StoppedError('answer-invalid', `${card.id} 需要 modal（所在弹窗）`);
+      config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'close-modal', target: value.modal } };
+    } else if (choice === 'set-state') {
+      // issue #236 决办：勾选框切换选中状态，目标/属性/值必须显式回答
+      if (!value.target || typeof value.property !== 'string' || !value.property || typeof value.value !== 'string' || !value.value) {
+        throw new StoppedError('answer-invalid', `${card.id} 需要 target、property、value`);
+      }
+      config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'set-state', target: value.target, property: value.property, value: value.value } };
+    } else if (choice === 'play-video') {
+      // issue #236 决办：弹窗内播放视频，地址走集中配置 config.videos；null 为缺值占位
+      const key = value.videoKey;
+      if (typeof key !== 'string' || !key.trim()) throw new StoppedError('answer-invalid', `${card.id} 需要 videoKey`);
+      if (!config.videos) config.videos = {};
+      const url = Object.hasOwn(value, 'url') ? value.url : null;
+      if (isTestUrl(url)) throw new StoppedError('answer-invalid', '视频地址不能使用测试地址');
+      config.videos[key] = { url };
+      config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'play-video', key } };
     } else if (choice === 'copy-text') {
       if (typeof value.value !== 'string') throw new StoppedError('answer-invalid', `${card.id} 需要 value`);
       config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'copy-text', value: value.value } };

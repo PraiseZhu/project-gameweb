@@ -526,6 +526,7 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
       const actionKeys = {
         'open-link':['key','url'], 'go-section':['section'], 'next-section':[],
         'copy-text':['value'], 'set-state':['target','targets','property','value'],
+        'play-video':['key'],
       };
       const allowed = ['type',...(actionKeys[a.type] || ['target','targets',...(a.type === 'open-modal' ? ['langTargets'] : [])])];
       if (a.langTargets != null && a.type !== 'open-modal') fail('ACTION_LANG_TARGETS',n,'langTargets 只允许 open-modal');
@@ -546,6 +547,18 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
         try { if (!['http:','https:'].includes(new URL(a.url).protocol)) throw new Error(); } catch { fail('LINK_URL',n,'open-link 需要 http(s) URL 或显式 null'); }
       }
       if (a.type === 'copy-text' && typeof a.value !== 'string') fail('ACTION_VALUE',n,'copy-text 缺文字值');
+      // 弹窗内播放视频（issue #236 决办）：视频地址走集中配置 config.videos，
+      // 动作只引用键；缺配置或值非法即阻断，不允许渲染层兜底硬编地址。
+      if (a.type === 'play-video') {
+        if (!nonempty(a.key)) fail('ACTION_VALUE', n, 'play-video 缺视频配置键 key');
+        else {
+          const video = own(config.videos, a.key);
+          if (!object(video) || !Object.hasOwn(video, 'url')) fail('VIDEO_CONFIG', n, `缺视频配置 ${a.key}`);
+          else if (video.url !== null && !(typeof video.url === 'string' && httpUrl(video.url))) {
+            fail('VIDEO_URL', n, 'play-video 需要 http(s) URL 或显式 null（缺值占位）');
+          }
+        }
+      }
       if (['open-modal','close-modal','set-state','next-page','previous-page','show-target','hide-target'].includes(a.type)) {
         if (a.targets && a.target) fail('ACTION_TARGETS',n,'target 与 targets 不得同时声明');
         const refs = a.targets ?? [a.target ?? p.for ?? c.for];

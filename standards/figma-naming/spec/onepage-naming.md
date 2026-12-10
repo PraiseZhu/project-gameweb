@@ -20,8 +20,8 @@
 | bg/ | 固定背景素材，整图导出、内部文字不拆 |
 | kv/ | 主视觉独立固定素材层，整层导出；视差规则明确才接入 |
 | btn/ | 可点击部件；动作和目标必须明确 |
-| hot/ | 透明点击范围；动作、焦点与防误触遵守标准 |
-| modal/ | 独立弹窗；默认隐藏、单弹层、关闭/焦点按标准 |
+| hot/ | 透明点击范围；动作、焦点与防误触遵守标准；说明文字视觉隐藏、读屏可读 |
+| modal/ | 独立弹窗；默认隐藏、单弹层、关闭/焦点按标准；打开时统一 60% 黑色遮罩（流程标准，不靠设计稿），点遮罩按 data-dismiss-backdrop 关闭 |
 | dropmenu/ | on/off点开合菜单；选项动作明确，语言菜单链接独立语言页 |
 | dyn/ | 程序动态更新内容的功能对象；具体功能按项目需求，不设通用业务参数 |
 | scroll/ | 局部滚动区域；不混同整页切屏或轮播 |
@@ -231,7 +231,7 @@ grp/没有奖励@part=empty@for=switch/奖励轮播
 - state 的 property / values 必须能在快照组件变体中验证；缺组件定义拒绝。不能映射语言、弹层或轮播控制状态。
 - 显式配置支持 action 对象、for 引用、motion 配置键；同名参数与配置必须一致。motionRequired:true 表示该对象已确定应有动效，缺选择阻断。
 
-支持动作：open-link（url/key）、go-section（section）、next-section、open-modal、close-modal、set-state（property/value）、next-page、previous-page、copy-text（value）、show-target、hide-target。目标动作使用 target 或 targets；类型和目标职责必须匹配。数字 sec 与 next 的最终行为由消费端按已定标准实现。
+支持动作：open-link（url/key）、go-section（section）、next-section、open-modal、close-modal、set-state（property/value）、next-page、previous-page、copy-text（value）、show-target、hide-target、play-video（key）。目标动作使用 target 或 targets；类型和目标职责必须匹配。数字 sec 与 next 的最终行为由消费端按已定标准实现。play-video 不指目标：命中后在所在弹窗内原位播放视频，视频地址走集中配置 `videos.<key>.url`（合法 http(s) 或显式 null 占位，缺值时前端提示待公布，不跳外链）。
 
 ## 已定动效引用目录
 
