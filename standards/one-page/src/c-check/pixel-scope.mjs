@@ -63,6 +63,80 @@ export function panelGeometry(state, viewport) {
 
 export const viewportScale = (screen,{ width,height }) => { const box = screen?.designBox ?? screen?.box; return (box?.w > 0 && box?.h > 0) ? Math.min(width / box.w, height / box.h) : (screen.end === 'pc' ? Math.min(width / 3840, height / 2160) : Math.min(width / 750, height / 1430)); };
 
+/**
+ * #231-3 按节点所在 rail/fix 的真实 CSS 缩放推导期望几何：
+ * - 正文/屏内节点：整页 rem，均匀缩放 s = min(width/box.w, height/box.h)，且屏级元素
+ *   相对视口按宽高比居中信箱（letterbox）。
+ * - fix 顶/底条（nav-unit）：css 尺寸走 var(--fix-unit)。宽屏（aspect >= 设计宽高比
+ *   且 width >= 1025）下 fix-unit=nav-unit=min(100vw/unitW, 1.08rem)；否则退 1rem。
+ *   x 锚定按约束 LEFT/RIGHT/CENTER 分式，y 顶/底锚，不做居中信箱。
+ * - fix 侧栏（social-unit）：min(100vw/unitW, (100dvh - safe) / railDesignHeight) 的高度封顶缩放。
+ * 参考视口宽高比与设计一致时三者恰好重合，公式退化为原单一缩放；宽于设计时才分化。
+ */
+function scaleUnits(screen, viewport) {
+  const box = screen?.designBox ?? screen?.box;
+  const sRem = viewportScale(screen, viewport);
+  const unitW = box?.w > 0 ? box.w / 200 : 19.2;
+  const unitH = box?.h > 0 ? box.h / 200 : 10.8;
+  const remPx = box?.w > 0 && box?.h > 0 ? Math.min(200 * viewport.width / box.w, 200 * viewport.height / box.h) : 100;
+  const navCap = viewport.width >= 1025 && box?.w > 0 && box?.h > 0 && viewport.width * box.h >= viewport.height * box.w;
+  const navUnit = navCap ? Math.min(viewport.width / unitW, 1.08 * remPx) : remPx;
+  return { sRem, unitW, unitH, remPx, navUnit, designBox: box };
+}
+
+function fixScaleContext(meta, target, screen) {
+  const ids = target.ancestors ?? [];
+  let owner = null;
+  for (const id of ids) {
+    const row = meta.nodes.find((node) => node.end === target.end && node.nodeId === id && node.role === 'fix' && node.fixScale);
+    if (row) owner = row;
+  }
+  if (!owner) return null;
+  return { owner, kind: owner.fixScale, constraints: owner.fixConstraints ?? { horizontal: 'LEFT', vertical: 'TOP' }, railBox: owner.designBox };
+}
+
+function scaledRect(meta, screen, target, viewport) {
+  const { width, height } = viewport;
+  const screenBox = screen.designBox;
+  const box = target.pageDesignBox ?? target.designBox;
+  const units = scaleUnits(screen, viewport);
+  const rel = { x: box.x - screenBox.x, y: box.y - screenBox.y, w: box.w, h: box.h };
+  const context = fixScaleContext(meta, target, screen);
+  if (!context) {
+    const scale = units.sRem;
+    return {
+      x: (width - screenBox.w * scale) / 2 + rel.x * scale,
+      y: (height - screenBox.h * scale) / 2 + rel.y * scale,
+      w: rel.w * scale,
+      h: rel.h * scale,
+    };
+  }
+  const railRelX = context.railBox ? rel.x - (context.railBox.x - screenBox.x) : rel.x;
+  const railRelY = context.railBox ? rel.y - (context.railBox.y - screenBox.y) : rel.y;
+  const railW = context.railBox?.w ?? screenBox.w;
+  const railH = context.railBox?.h ?? 0;
+  let unit;
+  if (context.kind === 'social-unit') {
+    unit = Math.min(viewport.width / units.unitW, railH > 0 ? viewport.height / (railH / 200) : Infinity) / 200;
+  } else {
+    unit = units.navUnit / 200;
+  }
+  const designW = screenBox.w;
+  const horizontal = context.constraints.horizontal;
+  let x;
+  // fix rail 是 position:fixed 的视口锚点容器：LEFT/CENTER（居中容器 width:100vw，
+  // 子节点坐标仍相对容器左缘）按左缘、RIGHT 按视口右缘回溯设计边距。
+  if (horizontal === 'RIGHT') x = width - (designW - rel.x - rel.w) * unit - rel.w * unit;
+  else x = rel.x * unit;
+  const vertical = context.constraints.vertical;
+  const railTopRel = context.railBox ? context.railBox.y - screenBox.y : 0;
+  let y;
+  if (vertical === 'BOTTOM') y = height - railH * unit + (rel.y - railTopRel) * unit;
+  else if (vertical === 'CENTER') y = (height - railH * unit) / 2 + railRelY * unit;
+  else y = rel.y * unit;
+  return { x, y, w: rel.w * unit, h: rel.h * unit };
+}
+
 export function caseTargetRegion(meta, state, target, viewport) {
   if (state.evidenceType !== 'variant-panel') return visibleTargetRegion(meta, state.screen, target, viewport);
   const { panelSize, expectedScreenBox } = panelGeometry(state, viewport);
@@ -86,10 +160,10 @@ export function targetRegion(meta, screen, target, viewport) {
   const screenBox = screen.designBox;
   const box = target.pageDesignBox ?? target.designBox;
   if (![width, height].every((size) => Number.isSafeInteger(size) && size > 0) || !screenBox || !box) throw new Error('缺绑定的局部设计框');
-  const scale = viewportScale(screen, { width, height });
-  const x = (width - screenBox.w * scale) / 2 + (box.x - screenBox.x) * scale;
-  const y = (height - screenBox.h * scale) / 2 + (box.y - screenBox.y) * scale;
-  const edges = [x, y, x + box.w * scale, y + box.h * scale];
+  const rect = scaledRect(meta, screen, target, viewport);
+  const x = rect.x;
+  const y = rect.y;
+  const edges = [x, y, x + rect.w, y + rect.h];
   if (!edges.every(Number.isFinite) || box.w <= 0 || box.h <= 0 || edges[0] < -1e-6 || edges[1] < -1e-6
       || edges[2] > width + 1e-6 || edges[3] > height + 1e-6) throw new Error('局部设计框越出参考视口');
   const left = Math.floor(edges[0] + 1e-6);
@@ -112,23 +186,23 @@ export function visibleTargetRegion(meta, screen, target, viewport) {
   const screenBox = screen.designBox;
   const box = target.pageDesignBox ?? target.designBox;
   if (![width, height].every((size) => Number.isSafeInteger(size) && size > 0) || !screenBox || !box) throw new Error('缺绑定的局部设计框');
-  const scale = viewportScale(screen, { width, height });
-  const x = (width - screenBox.w * scale) / 2 + (box.x - screenBox.x) * scale;
-  const y = (height - screenBox.h * scale) / 2 + (box.y - screenBox.y) * scale;
-  const rawEdges = [x, y, x + box.w * scale, y + box.h * scale];
-  if (!rawEdges.every(Number.isFinite) || box.w <= 0 || box.h <= 0) throw new Error('缺绑定的局部设计框');
+  const rect = scaledRect(meta, screen, target, viewport);
+  const x = rect.x;
+  const y = rect.y;
+  const rawEdges = [x, y, x + rect.w, y + rect.h];
+  if (!rawEdges.every(Number.isFinite) || rect.w <= 0 || rect.h <= 0) throw new Error('缺绑定的局部设计框');
   const left = Math.max(0, Math.min(width, Math.floor(Math.max(x, 0) + 1e-6)));
   const top = Math.max(0, Math.min(height, Math.floor(Math.max(y, 0) + 1e-6)));
-  const right = Math.max(0, Math.min(width, Math.ceil(Math.min(x + box.w * scale, width) - 1e-6)));
-  const bottom = Math.max(0, Math.min(height, Math.ceil(Math.min(y + box.h * scale, height) - 1e-6)));
+  const right = Math.max(0, Math.min(width, Math.ceil(Math.min(x + rect.w, width) - 1e-6)));
+  const bottom = Math.max(0, Math.min(height, Math.ceil(Math.min(y + rect.h, height) - 1e-6)));
   if (right <= left || bottom <= top) return null;
   const edges = [
     Math.max(0, Math.min(width, x)),
     Math.max(0, Math.min(height, y)),
-    Math.max(0, Math.min(width, x + box.w * scale)),
-    Math.max(0, Math.min(height, y + box.h * scale)),
+    Math.max(0, Math.min(width, x + rect.w)),
+    Math.max(0, Math.min(height, y + rect.h)),
   ];
-  const clipped = x < -1e-6 || y < -1e-6 || x + box.w * scale > width + 1e-6 || y + box.h * scale > height + 1e-6;
+  const clipped = x < -1e-6 || y < -1e-6 || x + rect.w > width + 1e-6 || y + rect.h > height + 1e-6;
   return { edges, region: [left, top, right - left, bottom - top], clipped };
 }
 

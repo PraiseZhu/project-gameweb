@@ -391,7 +391,11 @@ function rule(node, parent, key, index, family, asset, cover = false, gridChildr
   }
   else if (box && (node.part === 'foreground' || layout.layoutPositioning === 'ABSOLUTE')) css += 'position:absolute;' + size('left', box.x) + size('top', box.y);
   else if (box && !['HORIZONTAL', 'VERTICAL','GRID'].includes(parent?.layout?.layoutMode) && !parent?.dataBinding?.layout) {
-    css += 'grid-area:1/1;align-self:start;justify-self:start;' + size('margin-left', box.x) + size('margin-top', box.y);
+    // 画布根孤儿（parent=null、非 modal/fix/nav）：parentBox 是相对画布根的全局坐标，
+    // 网格流内 margin 会把 sec 推走（issue #231-2）。脱离文档流绝对定位，坐标仍按
+    // 全局设计坐标还原（多落到屏外，与稿一致；D02 追溯不丢节点）。
+    if (!parent) css += 'position:absolute;' + size('left', box.x) + size('top', box.y);
+    else css += 'grid-area:1/1;align-self:start;justify-self:start;' + size('margin-left', box.x) + size('margin-top', box.y);
   }
   if (node.text) {
     css += size('font-size', node.text.fontSize) + size('line-height', node.text.lineHeight) + size('letter-spacing', node.text.letterSpacing);
@@ -633,10 +637,21 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         if (result.has(target.id)) return;
         result.set(target.id, wrap(source));
       };
-      if (ref(sourceVariant(owner)) === ref(root)) {
+      // 画的不一定是实例初始变体：dropmenu 初始 off、展开画 on。只要所画变体
+      // 与实例变体同属一个组件集，展平后代尾段就有同构对应（issue #231 D13）。
+      const usedVariant = sourceVariant(owner);
+      const sameSet = usedVariant && root && usedVariant.componentSetId && root.scope === 'component-set:' + usedVariant.componentSetId;
+      if (ref(usedVariant) === ref(root) || sameSet) {
+        // 展平实例后代 → 组件集节点：去掉 'I{owner};' 前缀后的尾段即组件树内部路径。
+        // 变体定义侧嵌套实例保留内层 'I' 前缀，两种写法都试；仅靠 roles/fieldKey
+        // 宽松兜底的旧规则在深包装链（skipped 分组 > Frame > btn）下对不上号，
+        // 会导致 trace 缺 sourceNodeId、D13 language-action 无法定位（issue #231）。
         const definitions = Map.groupBy(pool, (node) => node.id.replace(/^I/, ''));
+        const stem = 'I' + String(owner.id).replace(/^I/, '') + ';';
         for (const source of candidates) {
-          const matches = definitions.get(descendantId(owner, source));
+          const flattened = String(source.id).startsWith(stem) ? String(source.id).slice(stem.length) : descendantId(owner, source);
+          const matches = flattened == null ? undefined : (definitions.get(flattened)
+            ?? definitions.get(flattened.replace(/^I/, '')) ?? definitions.get('I' + flattened.replace(/^I/, '')));
           if (matches?.length !== 1) continue;
           requireAssets(!result.has(matches[0].id), '实例后代接收器不唯一：' + owner.id + ' / ' + source.id);
           remember(matches[0], source);
@@ -802,6 +817,15 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         heroCover: typeof traceHero === 'string' || traceHero === true ? traceHero : null, bottomAnchor: traceBottom,
         asset: asset?.path ?? null, text: node.text?.characters ?? null, designBox: node.pageBox ?? null, ancestors: node.ancestorIds ?? [] };
       if (railEdge) trace.viewportRail = railEdge;
+      // fix 缩放上下文：像素核验按节点所在 rail/fix 的真实 CSS 缩放（nav-unit 顶条 /
+      // social-unit 侧栏 / rem 正文）推导期望几何，不能用单一 min 缩放套全部（issue #231-3）。
+      if (node.role === 'fix' && fixUnit) {
+        trace.fixScale = sideFix(node, section, children) ? 'social-unit' : 'nav-unit';
+        trace.fixConstraints = {
+          horizontal: node.layout?.constraints?.horizontal ?? 'LEFT',
+          vertical: node.layout?.constraints?.vertical ?? 'TOP',
+        };
+      }
       if (placement && node.box?.w > 0 && node.box?.h > 0) {
         trace.pageDesignBox = instancePageBox(node, placement.root, placement.owner, originOf);
         if (placement.overlay) trace.hiddenOverlay = placement.overlay;
@@ -1127,7 +1151,64 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         + ' data-src="' + escape(asset.path) + '"><noscript><img class="' + (cover ? 'cover' : 'art') + '" alt="" src="' + escape(asset.path) + '"></noscript>'
         : node.bindings?.field?.target === 'image' ? '<img class="art" alt="" draggable="false" data-src="">'
           : node.role === 'ind' || (node.role === 'btn' && String(node.scope).startsWith('modal:')) ? vectorArt(node) : '';
-      const renderChildren = (items) => items.map((child) => render(child, node, children.indexOf(child), section, projection, childTabCtx, placement, drawnVariant, fixUnit, chain)).join('');
+      // #231-1 auto-layout 精确还原：实例被 resize 或子节点跳过层展平后，子节点
+      // 真实 parentBox 链位置与 flex 排布（自然宽 + itemSpacing + flex-shrink 压缩）
+      // 不一致。有效位置按 parentBox 沿跳过层累加还原；与朴素 flex 预测偏差
+      // 超过 0.5px 时，为该行输出逐项 margin/flex-shrink:0/align-items:flex-start
+      // 覆盖，主轴与交叉轴都按设计坐标落位，禁止压缩。
+      const autoLayoutMode = ['HORIZONTAL', 'VERTICAL'].includes(node.layout?.layoutMode) ? node.layout.layoutMode : null;
+      const exactRow = (items) => {
+        if (!autoLayoutMode || items.length < 1) return;
+        if (node.layout?.layoutWrap === 'WRAP') return;
+        const horizontal = autoLayoutMode === 'HORIZONTAL';
+        const box = node.parentBox ?? node.box;
+        if (!(box?.w > 0 && box?.h > 0)) return;
+        const padStart = (horizontal ? node.layout.paddingLeft : node.layout.paddingTop) ?? 0;
+        const spacing = node.layout.itemSpacing ?? 0;
+        const rows = [];
+        for (const child of items) {
+          if (!child.parentBox || child.part === 'foreground' || child.layout?.layoutPositioning === 'ABSOLUTE') return;
+          // 累加 parentBox 链直到容器本体（穿过被跳过的中间层）；这就是子节点相对
+          // 容器的设计坐标（Figma parentBox 语义），无论直子还是跨层展平。
+          let x = 0, y = 0, hit = false, hops = 0;
+          const seenChain = new Set();
+          for (let cur = child; cur && hops < 24; cur = byRef.get(ref({ id: cur.parentId, scope: child.scope })), hops++) {
+            if (!cur?.parentBox || seenChain.has(cur.id)) return;
+            seenChain.add(cur.id);
+            if (ref(cur) === ref(node)) { hit = true; break; }
+            x += cur.parentBox.x;
+            y += cur.parentBox.y;
+          }
+          if (!hit) return;
+          rows.push({ child, flat: child.parentId !== node.id,
+            main: horizontal ? x : y, cross: horizontal ? y : x, size: horizontal ? child.parentBox.w : child.parentBox.h });
+        }
+        if (!rows.length) return;
+        // 偏差判定：跨层展平的恒按精确还原；直子与朴素 flex（自然序 + itemSpacing）一致时不动。
+        let naive = padStart;
+        let deviated = rows.some((row) => row.flat);
+        if (!deviated) for (const row of rows) {
+          if (Math.abs(row.main - naive) > 0.5) { deviated = true; break; }
+          naive += row.size + spacing;
+        }
+        if (!deviated) return;
+        // 与朴素 flex 不符：整行改为按设计坐标绝对定位（脱离文档流，不受
+        // DOM 顺序 / flex-shrink / itemSpacing 影响）。容器本身有显式宽高。
+        const unit = (value) => fixUnit ? 'calc(' + value / 200 + ' * var(--fix-unit))' : value / 200 + 'rem';
+        const decls = [];
+        for (const row of rows) {
+          const childId = slug(end, row.child) + projection;
+          // 跨层展平的孩子 rule() 已按 pageBox 相对容器定位坐标系，两者一致时
+          // 直接用还原坐标；直子坐标本来就是容器坐标。
+          decls.push('.' + id + '>.' + childId + '{position:absolute;left:' + unit(horizontal ? row.main : row.cross)
+            + ';top:' + unit(horizontal ? row.cross : row.main) + ';margin:0;flex-shrink:0}');
+        }
+        layouts[end].push(decls.join('\n') + '\n');
+      };
+      const renderChildren = (items) => {
+        exactRow(items);
+        return items.map((child) => render(child, node, children.indexOf(child), section, projection, childTabCtx, placement, drawnVariant, fixUnit, chain)).join('');
+      };
       const variantPanels = !projection && node.pagination?.kind === 'panels'
         ? (node.pagination.panels ?? []).map((panel) => resolveNode(panel)).filter(isVariantPanel)
         : [];
@@ -1312,8 +1393,11 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           const sources = root ? instanceSources(node,root,variant.nodes) : new Map();
           const nextChain = new Set(chain);
           if (variantSet) nextChain.add(variantSet);
+          // 弹层里的 dropmenu（如预约弹窗的地区下拉）没有 section 上下文，但展平后代
+          // 映射与来源追溯不依赖 section；缺 placement 会让 trace 丢 sourceNodeId，
+          // D13 language-action/variant-action 无法定位（issue #231）。
           const body = vChildren.map((item, order) => render(item, root, order, section, suffix, null,
-            root && node.pageBox && section ? { root, owner:node, overlay, sources, panel: placement?.panel } : null, {root,owner:node}, fixUnit, nextChain)).join('');
+            root && node.pageBox ? { root, owner:node, overlay, sources, panel: placement?.panel } : null, {root,owner:node}, fixUnit, nextChain)).join('');
           requireAssets(body || art, '组件变体缺可发布素材或内容：' + end + ' / ' + node.id + ' / ' + variant.id);
           return (art ? '<img class="art" alt="" data-src="' + escape(art.path) + '">' : '') + body;
         };
@@ -1410,6 +1494,9 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     for (const row of nodesTrace.filter((trace) => trace.end === end && trace.panelState?.initial)) {
       Object.assign(row.panelState.tabOpeners,externalTabOpeners.get(row.panelState.owner));
     }
+    // 设备根直渲：modal/fix/nav 等独立浮层与固定件，以及画布根上的孤儿节点。
+    // 孤儿无定位上下文，rule() 对 parent=null 一律绝对定位脱离文档流
+    // （issue #231-2），不推挤 sec；D02 追溯仍按 inventory 全量核对。
     const fixed = productNodes.filter((node) => node.role !== 'sec' && available(node)
       && !(node.ancestorIds ?? []).some((aid) => available(byRef.get(ref({ id: aid, scope: node.scope }))))
     ).map((node, index) => render(node, null, index, null)).join('');

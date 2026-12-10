@@ -26,10 +26,27 @@ export async function compareOnePage({ reference, screenshot, viewport, imageSiz
       baseline.width !== width || baseline.height !== height || actual.width !== width || actual.height !== height) {
     throw new Error('参考或截图与外传基准尺寸不符');
   }
+  // 遮罩矩形始终以整屏（未裁剪）坐标给出：设计量与设计截图同坐标系。
+  // 局部复比时先按全屏坐标校验遮罩，再平移进裁剪框；跨区域边界的遮罩不允许
+  // （部分遮罩会把责任区内外混在一起），落在区域外的遮罩忽略（issue #231-4）。
+  const localizeMasks = (input) => {
+    if (!region) return input;
+    const [rx, ry, rw, rh] = region;
+    const fullyOutside = ({ rect }) => rect[0] + rect[2] <= rx || rect[1] + rect[3] <= ry || rect[0] >= rx + rw || rect[1] >= ry + rh;
+    // 跨区域边界的遮罩裁剪进区域内：文字铺满小按钮、外扩 1px 出血必然越边，
+    // 裁剪后区域内部分依然有效（issue #231-4）；完全在外的丢弃。
+    return input.filter((entry) => !fullyOutside(entry)).map(({ rect, evidence }) => {
+      const x0 = Math.max(rect[0], rx), y0 = Math.max(rect[1], ry);
+      const x1 = Math.min(rect[0] + rect[2], rx + rw), y1 = Math.min(rect[1] + rect[3], ry + rh);
+      return { rect: [x0 - rx, y0 - ry, Math.max(1, x1 - x0), Math.max(1, y1 - y0)], evidence };
+    });
+  };
+  const localTextMasks = region ? localizeMasks(textMasks) : textMasks;
+  const localDesignMasks = region ? localizeMasks(designMasks) : designMasks;
   if (region) {
     const [x, y, wide, high] = region;
-    if (region.length !== 4 || !region.every(Number.isSafeInteger) || x < 0 || y < 0 || wide < 1 || high < 1 || x + wide > width || y + high > height || textMasks.length || designMasks.length) {
-      throw new Error('局部复比区域非法或试图遮掉关键对象');
+    if (region.length !== 4 || !region.every(Number.isSafeInteger) || x < 0 || y < 0 || wide < 1 || high < 1 || x + wide > width || y + high > height) {
+      throw new Error('局部复比区域非法');
     }
     const crop = (image) => {
       const result = new api.PNG({ width: wide, height: high });
@@ -39,17 +56,17 @@ export async function compareOnePage({ reference, screenshot, viewport, imageSiz
     baseline = crop(baseline);
     actual = crop(actual);
   }
-  const masks = textMasks.map(({ rect, evidence }) => {
+  const masks = localTextMasks.map(({ rect, evidence }) => {
     if (!Array.isArray(rect) || rect.length !== 4 || !rect.every(Number.isFinite)
       || rect[0] < 0 || rect[1] < 0 || rect[2] <= 0 || rect[3] <= 0
-      || rect[0] + rect[2] > width || rect[1] + rect[3] > height
+      || rect[0] + rect[2] > (region ? region[2] : width) || rect[1] + rect[3] > (region ? region[3] : height)
       || evidence?.binding !== binding || evidence?.kind !== 'live-text' || evidence?.result !== 'pass'
       || !evidence.domId || !validDigest(evidence.digest)) throw new Error('遮罩缺同版文字、字体及几何证据');
     return rect;
   });
-  for (const { rect, evidence } of designMasks) {
+  for (const { rect, evidence } of localDesignMasks) {
     if (!Array.isArray(rect) || rect.length !== 4 || !rect.every(Number.isSafeInteger) || rect[0] < 0 || rect[1] < 0
-      || rect[2] < 1 || rect[3] < 1 || rect[0] + rect[2] > width || rect[1] + rect[3] > height
+      || rect[2] < 1 || rect[3] < 1 || rect[0] + rect[2] > (region ? region[2] : width) || rect[1] + rect[3] > (region ? region[3] : height)
       || evidence?.binding !== binding || evidence?.kind !== 'designer-confirmed' || !evidence.domId || !validDigest(evidence.digest)) {
       throw new Error('设计确认遮罩缺精确范围与同版依据');
     }

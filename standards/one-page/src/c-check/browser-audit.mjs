@@ -139,23 +139,38 @@ export async function readyForCapture(page, selector) {
 }
 
 async function liveTextProof(page, context, screen, meta) {
-  if (!screen.textMasks?.length) return [];
+  // 参考图由 Figma 渲染，文字全部栅格化为轮廓；浏览器里文字是 live 排版。
+  // 两者字形光栅不可逐像素一致，所以凡屏内 live 文本节点（不落关键局部区域的除外）
+  // 都要提供设计几何锚定的遮罩，否则文字区永远假红（issue #231-4）。
+  // 遮罩只在使用时被认可：文字内容与 trace 一致、字体已加载、无溢出、字形墨迹
+  // 不越出设计框派生的遮罩矩形；不满足即抛错不放行。
+  const traces = meta.nodes.filter((row) => row.end === screen.end && row.module === screen.nodeId
+    && row.domId?.startsWith('copy-') && !String(row.domId).includes('-dropmenu-') && row.text?.trim() && !row.asset && !['bg', 'kv'].includes(row.role));
+  if (!traces.length && !screen.textMasks?.length) return [];
+  const declared = new Map((screen.textMasks ?? []).map((row) => [row.domId, row]));
+  const targets = [...new Set([...traces.map((row) => row.domId), ...declared.keys()])];
+  if (!targets.length) return [];
   const session = await context.newCDPSession(page);
   try {
     await session.send('DOM.enable');
     await session.send('CSS.enable');
     const { root } = await session.send('DOM.getDocument');
     const result = [];
-    for (const mask of screen.textMasks) {
+    for (const target of targets) {
+      const declaredMask = declared.get(target);
+      const mask = declaredMask ?? { domId: target, rect: null };
+      if (!declaredMask && !traces.some((row) => row.domId === target)) continue;
       const trace = meta.nodes.find((row) => row.domId === mask.domId && row.end === screen.end && row.module === screen.nodeId);
       if (!trace?.text?.trim() || trace.asset || ['bg','kv'].includes(trace.role)) throw new Error('遮罩对象不是选定屏的 live 文本');
       const selector = idSelector(mask.domId);
       const { nodeId } = await session.send('DOM.querySelector', { nodeId: root.nodeId, selector });
+      if (!nodeId) continue; // 节点不在本屏 DOM（例如在弹层里），本屏截图不会出现，无需遮罩
       const { fonts } = await session.send('CSS.getPlatformFontsForNode', { nodeId });
       const measured = await page.locator(selector).evaluate((node) => {
         const range = document.createRange();
         range.selectNodeContents(node);
-        const box = range.getBoundingClientRect();
+        const ink = range.getBoundingClientRect();
+        const box = node.getBoundingClientRect();
         const style = getComputedStyle(node);
         const copy = style.fontFamily.split(',')[0].replace(/["']/g, '').trim();
         const loaded = [...document.fonts].some((face) => {
@@ -163,13 +178,28 @@ async function liveTextProof(page, context, screen, meta) {
           return face.family === copy && face.status === 'loaded' && Number(style.fontWeight) >= min && Number(style.fontWeight) <= max;
         });
         return { text: node.textContent.trim(), visible: node.checkVisibility(), overflow: node.scrollWidth > node.clientWidth + 1,
-          font: copy, weight: style.fontWeight, loaded, rect: [Math.floor(box.x), Math.floor(box.y), Math.ceil(box.right) - Math.floor(box.x), Math.ceil(box.bottom) - Math.floor(box.y)] };
+          font: copy, weight: style.fontWeight, loaded,
+          ink: [ink.x, ink.y, ink.right, ink.bottom], box: [box.x, box.y, box.right, box.bottom] };
       });
-      if (!measured.visible || measured.overflow || !measured.loaded || measured.text !== trace.text.trim()
-        || !fonts.length || fonts.some((font) => !font.isCustomFont) || JSON.stringify(measured.rect) !== JSON.stringify(mask.rect)) {
-        throw new Error('同版文字、真实字体或设计几何未通过，不遮罩：' + mask.domId + '，实测框 ' + JSON.stringify(measured.rect));
+      if (!measured.visible) continue; // 隐藏的 live 文本（折叠面板内）不出现在截图，无需遮罩
+      // 遮罩矩形取字形墨迹盒（range）向外扩 1px 光栅出血，而不是元素盒：居中文本的
+      // 元素盒常远宽于文字，按元素盒遮会把整片背景图艺术抹掉（例如满宽按钮标题），
+      // 既超过 mask 面积上限也丢失可验证面。墨迹盒由浏览器实测，但合法性由内容一致、
+      // 字体已加载、无溢出、且墨迹不越出元素盒 4px（防字号/折行错位退缩墨迹）共同锚定。
+      const ink = measured.ink;
+      const box = measured.box;
+      const rect = [Math.floor(ink[0]) - 1, Math.floor(ink[1]) - 1,
+        Math.ceil(ink[2]) + 1 - (Math.floor(ink[0]) - 1), Math.ceil(ink[3]) + 1 - (Math.floor(ink[1]) - 1)];
+      const inkArea = (ink[2] - ink[0]) * (ink[3] - ink[1]);
+      const inkOutside = ink[0] < box[0] - 4 || ink[1] < box[1] - 4 || ink[2] > box[2] + 4 || ink[3] > box[3] + 4;
+      if (measured.overflow || !measured.loaded || measured.text !== trace.text.trim()
+        || !fonts.length || fonts.some((font) => !font.isCustomFont) || inkOutside || !(inkArea > 0)) {
+        throw new Error('同版文字、真实字体或设计几何未通过，不遮罩：' + mask.domId + '，实测墨迹 ' + JSON.stringify(ink));
       }
-      result.push({ domId: mask.domId, rect: mask.rect, measured, fonts });
+      if (mask.rect && JSON.stringify(rect) !== JSON.stringify(mask.rect)) {
+        throw new Error('声明遮罩与实测元素盒不符，不遮罩：' + mask.domId + '，实测 ' + JSON.stringify(rect));
+      }
+      result.push({ domId: mask.domId, rect, measured: { ...measured, rect }, fonts });
     }
     return result;
   } finally { await session.detach(); }
@@ -254,10 +284,13 @@ export async function contentChecks(page, meta, end, bindings = {}) {
         containers.push({ root: template.content, anchor: anchor ?? template });
       }
     }
+    // HTML 解析会把源码里的 \r\n 归一化成 \n，而 trace 文本原样来自 Figma（\r\n 保留），
+    // 直接全等比较会对合法多行文本误报 text:false（issue #231 D02）。两侧都归一化再比。
+    const normNl = (value) => String(value ?? '').replace(/\r\n/g, '\n');
     const copies = (row, node) => {
       const leaf = node?.querySelector('.copy-text,[data-slogan-ink]') ?? node;
-      return row.text == null || leaf?.textContent?.trim() === row.text.trim()
-        || [...(leaf?.childNodes ?? [])].some((child) => child.nodeType === Node.TEXT_NODE && child.textContent.trim() === row.text.trim());
+      return row.text == null || normNl(leaf?.textContent).trim() === normNl(row.text).trim()
+        || [...(leaf?.childNodes ?? [])].some((child) => child.nodeType === Node.TEXT_NODE && normNl(child.textContent).trim() === normNl(row.text).trim());
     };
     const art = (row, node) => {
       if (!row.asset) return true;
@@ -1351,11 +1384,23 @@ function actionContract(action) {
 
 export function menuPlan(meta, end, actions = {}) {
   const nodes = meta?.nodes ?? [];
+  // 弹层里的菜单（预约弹窗的地区下拉等）默认不可见，直接点 toggle 永远
+  // menu-missing：先列出打开宿主弹层的动作链，审查时先展开宿主再测菜单（issue #231）。
+  const openChain = (menu) => {
+    const hosts = (menu.ancestors ?? []).map((id) => nodes.find((row) => row.end === end && row.nodeId === id))
+      .filter((row) => row?.role === 'modal');
+    if (!hosts.length) return [];
+    const host = hosts.at(-1);
+    return Object.entries(actions)
+      .filter(([, action]) => action?.type === 'open-modal' && (action.targets ?? []).includes(host.domId))
+      .map(([id]) => id);
+  };
   return nodes.filter((node) => node.end === end && node.role === 'dropmenu' && String(node.domId).startsWith('dropmenu-') && !String(node.domId).includes('-dropmenu-')).map((menu) => ({
     id: menu.domId,
     toggleId: menu.domId + '-toggle',
     panelId: menu.domId + '-expanded',
     screenId: nodes.find((node) => node.end === end && node.role === 'sec' && node.nodeId === menu.module)?.domId ?? '',
+    modalOpeners: openChain(menu),
     items: nodes.filter((node) => node.end === end && node.role === 'btn' && String(node.domId).includes(menu.domId) && node.domId !== menu.domId).map((node) => ({ id: node.domId, action: actionContract(actions[node.domId]) })),
   })).map((menu) => ({ ...menu, expectedItems: menu.items.length }));
 }
@@ -1374,6 +1419,12 @@ export function readMenuHits(plan) {
           window.dispatchEvent(new CustomEvent('onepage-show-screen', { detail: screen.id }));
           await new Promise((resolve) => requestAnimationFrame(resolve));
         }
+      }
+      for (const openerId of menu.modalOpeners ?? []) {
+        const opener = document.getElementById(openerId);
+        if (!opener) continue;
+        opener.click();
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
       }
       const toggle = document.getElementById(menu.toggleId);
       if (!toggle || toggle.disabled || toggle.getClientRects().length === 0) {

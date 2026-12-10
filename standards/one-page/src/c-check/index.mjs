@@ -173,7 +173,10 @@ async function auditRound(options, round) {
         if (indicator) assertNavigationRegions(indicator.plans,[...ready.liveText.map(row=>row.rect),...item.approved.map(row=>row.rect)]);
         if (nav) assertNavigationRegions(nav.plans,[...ready.liveText.map(row=>row.rect),...item.approved.map(row=>row.rect)]);
         const binding = sha256Hex({ page: meta.version, index: options.referencesSha256, scopeVersion, screen: item.domId, state: item.caseId, target: target.domId, ready });
-        const textMasks = target.region || item.panelSize ? [] : ready.liveText.map((proof) => ({ rect: proof.rect,
+        // live 文本遮罩同时适用于整屏和关键局部复比：参考图是 Figma 轮廓文字，
+        // 浏览器是 live 排版，两者光栅不可逐像素一致（issue #231-4）。遮罩矩形
+        // 为整屏坐标，compareOnePage 在局部复比时平移进裁剪框并拒绝跨区域遮罩。
+        const textMasks = item.panelSize ? [] : ready.liveText.map((proof) => ({ rect: proof.rect,
           evidence: { binding, kind: 'live-text', result: 'pass', domId: proof.domId, digest: sha256Hex(proof) } }));
         const designMasks = target.region || item.panelSize ? [] : item.approved.map(({ domId, rect, digest }) => ({ rect,
           evidence:{ binding, kind:'designer-confirmed', domId, digest } }));

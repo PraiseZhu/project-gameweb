@@ -1,0 +1,191 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { buildPage } from '../src/c-page-render.mjs';
+import { targetRegion, visibleTargetRegion } from '../src/c-check/pixel-scope.mjs';
+
+const box = (x, y, w, h) => ({ x, y, w, h });
+const scope = 'page';
+
+function baseInventory(extra = []) {
+  const root = { id: 'screen', scope, role: 'sec', label: '1', name: 'sec/1', status: 'determined',
+    box: box(0, 0, 3840, 2160), parentBox: box(0, 0, 3840, 2160), pageBox: box(0, 0, 3840, 2160),
+    ancestorIds: [] };
+  return { nodes: [root, ...extra], relations: [] };
+}
+
+function build(inventory, end = 'pc') {
+  return buildPage({ ends: [end], baseLanguage: 'cn', inventories: { [end]: inventory },
+    manifest: { assets: [], fonts: [] }, pairing: {} });
+}
+
+test('#231-2 画布根孤儿节点不进设备文档流，modal/fix 照常直渲', () => {
+  const orphan = { id: 'orphan-copy', scope, role: 'copy', status: 'determined', parentId: null,
+    ancestorIds: [], box: box(8578, 1216, 0, 35), parentBox: box(8578, 1216, 0, 35), pageBox: box(8578, 1216, 0, 35),
+    text: { characters: ' ' } };
+  const modal = { id: 'modal-1', scope, role: 'modal', status: 'determined', parentId: null, ancestorIds: [],
+    label: '弹窗', box: box(0, 0, 400, 300), parentBox: box(10, 10, 400, 300), pageBox: box(10, 10, 400, 300) };
+  const inventory = baseInventory([orphan, modal]);
+  const page = build({ ...inventory, fonts: { resources: {} } });
+  const html = page.files['cn.html'];
+  const css = page.files['css/styles.css'];
+  const orphanTrace = page.trace.nodes.find((node) => node.nodeId === 'orphan-copy');
+  assert.ok(orphanTrace, '孤儿节点必须有 trace（D02 追溯不变量）');
+  const orphanRule = css.split('.' + orphanTrace.domId + '{')[1]?.split('}')[0] ?? '';
+  assert.match(orphanRule, /position:absolute/, '孤儿必须脱离文档流，不得推挤 sec');
+  assert.match(orphanRule, /margin(?!-)/.test('margin') ? /^(?!.*grid-area)/ : /a/, '不用网格流内 margin');
+  assert.ok(!orphanRule.includes('grid-area'), '孤儿不走 grid-area 流内布局');
+  assert.ok(page.trace.nodes.some((node) => node.nodeId === 'modal-1'), 'modal 仍应直渲');
+});
+
+test('#231-1 auto-layout 子节点真实 parentBox 链位置与朴素 flex 不符时按设计坐标绝对定位', () => {
+  const list = { id: 'list-1', scope, role: 'list', type: 'FRAME', status: 'determined', parentId: 'fix-1',
+    ancestorIds: ['screen', 'fix-1'], box: box(100, 20, 568, 117), parentBox: box(100, 20, 568, 117), pageBox: box(100, 20, 568, 117),
+    layout: { constraints: { vertical: 'TOP', horizontal: 'RIGHT' }, layoutMode: 'HORIZONTAL', itemSpacing: 54,
+      layoutSizingHorizontal: 'HUG', layoutSizingVertical: 'HUG', primaryAxisAlignItems: 'MAX' } };
+  const fix = { id: 'fix-1', scope, role: 'fix', type: 'FRAME', status: 'determined', parentId: 'screen',
+    ancestorIds: ['screen'], box: box(0, 0, 3840, 229), parentBox: box(0, 0, 3840, 229), pageBox: box(0, 0, 3840, 229),
+    layout: { constraints: { vertical: 'TOP', horizontal: 'LEFT' } } };
+  // 跳过层包装：btn 实际位置 = wrapper(20,0) + btn(39,0) = 59；朴素 flex 预测为 10（itemSpacing 起点）。
+  const wrapper = { id: 'wrap-1', scope, role: null, type: 'FRAME', status: 'skipped', parentId: 'list-1',
+    ancestorIds: ['screen', 'fix-1', 'list-1'], parentBox: box(20, 0, 246, 117) };
+  const btn = { id: 'btn-1', scope, role: 'btn', type: 'FRAME', status: 'determined', parentId: 'wrap-1',
+    ancestorIds: ['screen', 'fix-1', 'list-1', 'wrap-1'], label: '充值',
+    box: box(0, 0, 168, 60), parentBox: box(39, 0, 168, 60), pageBox: box(120, 20, 168, 60) };
+  const btn2 = { id: 'btn-2', scope, role: 'btn', type: 'FRAME', status: 'determined', parentId: 'list-1',
+    ancestorIds: ['screen', 'fix-1', 'list-1'], label: '官网',
+    box: box(0, 0, 212, 60), parentBox: box(356, 0, 212, 60), pageBox: box(0, 0, 212, 60) };
+  const inventory = baseInventory([fix, list, wrapper, btn, btn2]);
+  const page = build(inventory);
+  const css = page.files['css/styles.css'];
+  const listTrace = page.trace.nodes.find((node) => node.nodeId === 'list-1');
+  assert.ok(listTrace, 'list trace 存在');
+  const btnDom = page.trace.nodes.find((node) => node.nodeId === 'btn-1').domId;
+  const btn2Dom = page.trace.nodes.find((node) => node.nodeId === 'btn-2').domId;
+  const exact = new RegExp('\\.' + listTrace.domId + '>\\.' + btnDom + '\\{position:absolute;left:calc\\(0\\.295 \\* var\\(--fix-unit\\)\\)');
+  assert.match(css, exact, 'btn-1 应按 wrapper+btn 链位置 (20+39)/200 绝对定位且用 fix-unit');
+  assert.match(css, new RegExp('\\.' + listTrace.domId + '>\\.' + btn2Dom + '\\{position:absolute;left:calc\\(1\\.78 \\* var\\(--fix-unit\\)\\)'), 'btn-2 应按 356/200 定位');
+  assert.match(css, /flex-shrink:0/, '禁止压缩');
+});
+
+test('#231-1 与朴素 flex 一致的行不做绝对定位改写', () => {
+  const list = { id: 'list-1', scope, role: 'list', type: 'FRAME', status: 'determined', parentId: 'fix-1',
+    ancestorIds: ['screen', 'fix-1'], box: box(100, 20, 568, 117), parentBox: box(100, 20, 568, 117), pageBox: box(100, 20, 568, 117),
+    layout: { constraints: { vertical: 'TOP', horizontal: 'RIGHT' }, layoutMode: 'HORIZONTAL', itemSpacing: 10 } };
+  const fix = { id: 'fix-1', scope, role: 'fix', type: 'FRAME', status: 'determined', parentId: 'screen',
+    ancestorIds: ['screen'], box: box(0, 0, 3840, 229), parentBox: box(0, 0, 3840, 229), pageBox: box(0, 0, 3840, 229),
+    layout: { constraints: { vertical: 'TOP', horizontal: 'LEFT' } } };
+  // 朴素 flex 排布：x=0、x=w+spacing，与 parentBox 一致 → 不应改写。
+  const a = { id: 'a-1', scope, role: 'btn', type: 'FRAME', status: 'determined', parentId: 'list-1',
+    ancestorIds: ['screen', 'fix-1', 'list-1'], label: '甲', parentBox: box(0, 0, 100, 60), box: box(0, 0, 100, 60) };
+  const b = { id: 'b-1', scope, role: 'btn', type: 'FRAME', status: 'determined', parentId: 'list-1',
+    ancestorIds: ['screen', 'fix-1', 'list-1'], label: '乙', parentBox: box(110, 0, 100, 60), box: box(0, 0, 100, 60) };
+  const inventory = baseInventory([fix, list, a, b]);
+  const page = build(inventory);
+  const css = page.files['css/styles.css'];
+  const listTrace = page.trace.nodes.find((node) => node.nodeId === 'list-1');
+  const aDom = page.trace.nodes.find((node) => node.nodeId === 'a-1').domId;
+  assert.ok(!css.includes('.' + listTrace.domId + '>.' + aDom + '{position:absolute'), '排布一致时不得改写');
+});
+
+test('#231 D13 深包装链实例后代按展平尾段映射回组件集节点，trace 带 sourceNodeId', () => {
+  // 页内 dropmenu 实例 owner，子孙被跳过层深包（Group > Frame > btn），
+  // 组件 on 变体定义有同构内容；渲染展开态时必须把展平实例节点映回组件节点。
+  const dropmenu = { id: 'dm-1', scope, role: 'dropmenu', type: 'INSTANCE', status: 'determined', parentId: 'screen',
+    ancestorIds: ['screen'], label: '切换地区', box: box(100, 100, 300, 60), parentBox: box(100, 100, 300, 60), pageBox: box(100, 100, 300, 60),
+    layout: { constraints: { vertical: 'TOP', horizontal: 'LEFT' } } };
+  // 实例展平后代：跳过层 Group > Frame 包着 btn（与火炬 pc_tw预约弹窗 同构）。
+  const flatGroup = { id: 'Idm-1;grp', scope, type: 'GROUP', status: 'skipped', parentId: 'dm-1',
+    ancestorIds: ['screen', 'dm-1'], parentBox: box(0, 60, 300, 200) };
+  const flatFrame = { id: 'Idm-1;frame', scope, type: 'FRAME', status: 'skipped', parentId: 'Idm-1;grp',
+    ancestorIds: ['screen', 'dm-1', 'Idm-1;grp'], parentBox: box(0, 0, 300, 200) };
+  const flatBtn = { id: 'Idm-1;cbtn', scope, role: 'btn', type: 'INSTANCE', status: 'determined', parentId: 'Idm-1;frame',
+    ancestorIds: ['screen', 'dm-1', 'Idm-1;grp', 'Idm-1;frame'], label: '台灣+886',
+    action: { key: 'link', type: 'open-link', url: null, source: 'config.bindings:action' },
+    parentBox: box(10, 20, 200, 40), box: box(110, 180, 200, 40) };
+  // 组件集：on/off 两个变体；on 态内容层结构与实例展平一致。
+  const setId = 'set-1';
+  const compOn = { id: 'comp-on', scope: 'component-set:' + setId, type: 'COMPONENT', status: 'determined', parentId: setId,
+    ancestorIds: [setId], parentBox: box(0, 0, 300, 260), box: box(0, 0, 300, 260) };
+  const compGroup = { id: 'grp', scope: 'component-set:' + setId, type: 'GROUP', status: 'skipped', parentId: 'comp-on',
+    ancestorIds: [setId, 'comp-on'], parentBox: box(0, 60, 300, 200) };
+  const compFrame = { id: 'frame', scope: 'component-set:' + setId, type: 'FRAME', status: 'skipped', parentId: 'grp',
+    ancestorIds: [setId, 'comp-on', 'grp'], parentBox: box(0, 0, 300, 200) };
+  const compBtn = { id: 'cbtn', scope: 'component-set:' + setId, role: 'btn', type: 'INSTANCE', status: 'determined', parentId: 'frame',
+    ancestorIds: [setId, 'comp-on', 'grp', 'frame'], label: '台灣+886',
+    action: { key: 'link', type: 'open-link', url: null, source: 'config.bindings:action' },
+    parentBox: box(10, 20, 200, 40), box: box(10, 80, 200, 40) };
+  const compOff = { id: 'comp-off', scope: 'component-set:' + setId, type: 'COMPONENT', status: 'determined', parentId: setId,
+    ancestorIds: [setId], parentBox: box(0, 0, 300, 60), box: box(0, 0, 300, 60) };
+  const offLeaf = { id: 'offleaf', scope: 'component-set:' + setId, role: 'img', type: 'RECTANGLE', status: 'determined', parentId: 'comp-off',
+    ancestorIds: [setId, 'comp-off'], parentBox: box(0, 0, 46, 46), box: box(0, 0, 46, 46) };
+  const inventory = {
+    nodes: [...baseInventory([dropmenu, flatGroup, flatFrame, flatBtn]).nodes],
+    relations: [
+      { status: 'determined', kind: 'instance-uses-variant', from: { id: 'dm-1', scope }, to: { id: 'comp-off', scope: 'component-set:' + setId, componentSetId: setId } },
+      { status: 'determined', kind: 'component-set-has-variant', from: { id: setId, scope: 'component-set:' + setId }, to: { id: 'comp-on', scope: 'component-set:' + setId } },
+      { status: 'determined', kind: 'component-set-has-variant', from: { id: setId, scope: 'component-set:' + setId }, to: { id: 'comp-off', scope: 'component-set:' + setId } },
+    ],
+    attachments: {
+      componentSets: [{
+        id: setId,
+        componentPropertyDefinitions: { 'Property 1': { type: 'VARIANT', variantOptions: ['on', 'off'] } },
+        nodes: [compOn, compGroup, compFrame, compBtn, compOff, offLeaf],
+        variants: [
+          { id: 'comp-on', name: 'Property 1=on', nodes: [compOn, compGroup, compFrame, compBtn] },
+          { id: 'comp-off', name: 'Property 1=off', nodes: [compOff, offLeaf] },
+        ],
+      }],
+    },
+  };
+  const page = build(inventory);
+  const btnTrace = page.trace.nodes.find((node) => node.nodeId === 'cbtn' && node.scope === 'component-set:' + setId);
+  assert.ok(btnTrace, 'on 态按钮有 trace');
+  assert.equal(btnTrace.sourceNodeId, 'Idm-1;cbtn', '展平实例后代应通过深包装链尾段映射，trace 记录 sourceNodeId');
+  assert.equal(btnTrace.sourceScope, scope);
+});
+
+test('#231-3 fix 顶条后代按 nav-unit 缩放、正文按 rem 均匀缩放，宽屏下分化', () => {
+  // 3840x2160 设计，宽于设计宽高比的视口（2560x1080）：正文 letterbox 居中，
+  // nav-unit 顶条按 min(100vw/unitW, 1.08rem) 封顶缩放且不做信箱居中。
+  const viewport = { width: 2560, height: 1080 };
+  const screen = { end: 'pc', role: 'sec', nodeId: 'screen', domId: 'screen', designBox: box(0, 0, 3840, 2160) };
+  const rail = { end: 'pc', role: 'fix', nodeId: 'rail', domId: 'rail', module: 'screen',
+    designBox: box(0, 0, 3840, 229), fixScale: 'nav-unit', viewportRail: 'top',
+    fixConstraints: { horizontal: 'RIGHT', vertical: 'TOP' } };
+  const child = { end: 'pc', role: 'btn', nodeId: 'nav-btn', domId: 'nav-btn', module: 'screen',
+    designBox: box(3165.61328125, 73, 568, 117), ancestors: ['screen', 'rail'] };
+  const body = { end: 'pc', role: 'btn', nodeId: 'body-btn', domId: 'body-btn', module: 'screen',
+    designBox: box(1000, 1000, 200, 100), ancestors: ['screen'] };
+  const meta = { ends: ['pc'], nodes: [screen, rail, child, body] };
+  // 正文：s = min(2560/3840, 1080/2160) = 0.5 → 居中
+  const bodyRegion = targetRegion(meta, screen, body, viewport);
+  assert.ok(Math.abs(bodyRegion.edges[0] - ((2560 - 1920) / 2 + 500)) < 0.5, '正文 x 按 rem+居中：' + bodyRegion.edges[0]);
+  assert.ok(Math.abs(bodyRegion.edges[2] - bodyRegion.edges[0] - 100) < 0.5, '正文宽按 rem');
+  // 顶条右锚：nav-unit = min(2560/19.2, 1.08 * min(2560/19.2,1080/10.8)*1... 即 min(133.3, 108) = 108 css px/unit
+  // unit = 108/200 = 0.54 css px / 设计像素；右边距 = (3840-3165.6-568)*0.54 ≈ 57.46
+  const navRegion = targetRegion(meta, screen, child, viewport);
+  const rightGap = 2560 - navRegion.edges[2];
+  assert.ok(Math.abs(rightGap - (3840 - 3165.61328125 - 568) * 0.54) < 0.5, '右锚右边距按 nav-unit：' + rightGap);
+  assert.ok(Math.abs(navRegion.edges[2] - navRegion.edges[0] - 568 * 0.54) < 0.5, '宽度按 nav-unit 缩放');
+  // 同宽高比视口（1920x1080）下两种缩放重合，与旧行为一致
+  const viewportFit = { width: 1920, height: 1080 };
+  const navFit = targetRegion(meta, screen, child, viewportFit);
+  const bodyFit = targetRegion(meta, screen, body, viewportFit);
+  assert.ok(Math.abs((navFit.edges[2] - navFit.edges[0]) - 284) < 0.5, '等比视口 nav 宽 568*0.5');
+  assert.ok(Math.abs((bodyFit.edges[0]) - 500) < 0.5, '等比视口正文 x=500');
+});
+
+test('#231-3 visibleTargetRegion 对 fix 后代同样按视口锚点裁剪', () => {
+  const viewport = { width: 2560, height: 1080 };
+  const screen = { end: 'pc', role: 'sec', nodeId: 'screen', domId: 'screen', designBox: box(0, 0, 3840, 2160) };
+  const rail = { end: 'pc', role: 'fix', nodeId: 'rail', domId: 'rail', module: 'screen',
+    designBox: box(0, 0, 3840, 229), fixScale: 'nav-unit', viewportRail: 'top',
+    fixConstraints: { horizontal: 'LEFT', vertical: 'TOP' } };
+  const child = { end: 'pc', role: 'btn', nodeId: 'nav-btn', domId: 'nav-btn', module: 'screen',
+    designBox: box(100, 20, 200, 60), ancestors: ['screen', 'rail'] };
+  const meta = { ends: ['pc'], nodes: [screen, rail, child] };
+  const region = visibleTargetRegion(meta, screen, child, viewport);
+  assert.ok(region, '视口内有交集');
+  assert.ok(Math.abs(region.edges[0] - 100 * 0.54) < 0.5, 'LEFT 锚定 x 按 nav-unit');
+  assert.ok(Math.abs(region.edges[1] - 20 * 0.54) < 0.5, 'TOP 锚定 y 按 nav-unit');
+});
