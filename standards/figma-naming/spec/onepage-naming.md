@@ -1,6 +1,6 @@
 # one-page 命名与绑定规范
 
-契约：`onepage-naming/v1`；日期：2026-12-09。用户已确认完整方案 ee6d5d260f3b。
+契约：`onepage-naming/v1.2`；日期：2026-12-09。用户已确认完整方案 ee6d5d260f3b；v1.1 增补 tab/switch 变体对应规则（tab/ 行），v1.2 增补空态变体规则（@part=empty 与 EMPTY_VARIANT_* 报错）。
 
 本规范用于显式新 one-page 入口；旧 naming-spec.md / spec.mjs、旧游戏入口及 mix 保持兼容。确认稿保留原字节作授权凭据，不作为现役说明。
 
@@ -26,7 +26,7 @@
 | dyn/ | 程序动态更新内容的功能对象；具体功能按项目需求，不设通用业务参数 |
 | scroll/ | 局部滚动区域；不混同整页切屏或轮播 |
 | switch/ | 切换内容容器；普通切换/轮播按实际功能与标准处理 |
-| tab/ | 整组页签条；内容对应与选中状态明确 |
+| tab/ | 整组页签条；内容对应与选中状态明确。含 tab/ 页签条的 switch/ 组件集：面板变体的页签状态即 switch 组件集变体属性值；每个面板变体内嵌页签条变体属性值须与所在面板变体值同值；页签按钮对象名去掉 btn/ 前缀后必须与变体属性值精确相等、一一对应，在哪个面板里点都切到按钮自己对应的面板；对不上、多重命中或不一致时工具报 TAB_VARIANT_MISMATCH，不猜。 |
 | ind/ | 轮播进度指示；数量与状态跟实际页数 |
 | title/ | 每屏标题模块外层；内部不增加标题标记 |
 
@@ -154,7 +154,7 @@ grp/没有奖励@part=empty@for=switch/奖励轮播
 
 | 字段 | 内容与责任 |
 |---|---|
-| schema / contract | 清单 inventory/onepage-v1；包 handoff/onepage-v1；契约 onepage-naming/v1 |
+| schema / contract | 清单 inventory/onepage-v1；包 handoff/onepage-v1；契约 onepage-naming/v1.2 |
 | declaration | 原始名称、解析参数及 figma:name 来源；自然 TEXT 名等于 characters 时一律按正文保留 |
 | dataBinding / bindings | 数据类型、原声明、解析 token 路径、模板/槽位引用、字段去向和状态映射 |
 | relations / action | 节点 ID、scope、明确目标、动作及名称/结构/配置来源；一对多显式列出 |

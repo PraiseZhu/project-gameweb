@@ -79,7 +79,7 @@ npm --prefix standards/one-page run b:extract -- --run-dir "<A 的运行目录>"
 2. 页面内设计集合按出清单同一规则识别（`pc` / `mobile` / `cn_pc` / `cn_mobile`）。非规范稿、设计集合不唯一、范围端别不在稿上 → 各自停止并说明。
 3. 读取仓库根 `projects/<fileKey前8位>-<nodeId>/config.json`（不存在当空配置），复制快照进运行目录，调用 `compileOnePage` 抽取事实。双端按 sec 范围与唯一名称配对：已配对 / 真单端 / 歧义分开记录；双端未匹配不自动当单端。
 4. 清单与问题清单写入运行目录的 `b1.rN/`（N 为 B 轮次，同一运行目录重跑不覆盖旧轮）。问题每条含端、屏号、节点 ID、对象、缺什么、影响、退回去向（A／设计稿／B2）。
-5. 写 B 环节记录：`stage=B`，正整数 `round`，`output.kind='b-extract'`，inputs 恰好一项范围与一项快照（path/version/digest，不得缺、重复或夹带未知 kind），`result` 为 pass／fail／stopped。抽取清单绑定范围、快照、配置、各端 inventory、problems、pairing 的内容摘要。`checkEntry` 重算摘要，核当前最新范围及其精确对应的 A 环节 pass，并按生产者合同校验材料：快照 `document.id` 等于范围 `nodeId` 且 `type=CANVAS`；清单 schema 仅 `inventory/onepage-v1`，`contract`/`specVersion` 为 `onepage-naming/v1`，允许 blocked；端别由范围 platform 与快照设计集重算，未选端不得有 inventory；pairing 与 `pairEnds` 一致，problems 与清单 issues／配对派生一致。拒绝被改、被换路径、成果文件自身是符号链接、解析后越出本 run／错轮、缺文件或内容形状错误。父目录别名若 realpath 仍在本轮且摘要有效，不单独当越界。范围输入的 digest 用范围记录 `recordDigest`；快照/清单等材料 digest 用整份 JSON 的 canonical sha256，二者不要混比。
+5. 写 B 环节记录：`stage=B`，正整数 `round`，`output.kind='b-extract'`，inputs 恰好一项范围与一项快照（path/version/digest，不得缺、重复或夹带未知 kind），`result` 为 pass／fail／stopped。抽取清单绑定范围、快照、配置、各端 inventory、problems、pairing 的内容摘要。`checkEntry` 重算摘要，核当前最新范围及其精确对应的 A 环节 pass，并按生产者合同校验材料：快照 `document.id` 等于范围 `nodeId` 且 `type=CANVAS`；清单 schema 仅 `inventory/onepage-v1`，`contract`/`specVersion` 为 `onepage-naming/v1.2`，允许 blocked；端别由范围 platform 与快照设计集重算，未选端不得有 inventory；pairing 与 `pairEnds` 一致，problems 与清单 issues／配对派生一致。拒绝被改、被换路径、成果文件自身是符号链接、解析后越出本 run／错轮、缺文件或内容形状错误。父目录别名若 realpath 仍在本轮且摘要有效，不单独当越界。范围输入的 digest 用范围记录 `recordDigest`；快照/清单等材料 digest 用整份 JSON 的 canonical sha256，二者不要混比。
 
 `b-extract` 只表示 B1 抽取子步骤完成，供 B2 读取；两端清单 blocked 时也可能完成抽取。只有经 B3 出包且独立收包检查通过的 `b-handoff` 才能作为 C 的开工依据。缺类型或未知 kind 一律失败。
 
@@ -121,6 +121,12 @@ B3 从同一运行读取当前 A、B1 及 `kind=b-supplement`、`result=pass` �
 ## Record keeping
 
 范围记录和 A～H 统一环节记录写在仓库根 `runs/`（不进 git）。项目配置在 `projects/`（不进 git）。token 不得出现在记录或日志里。B 起用 `checkEntry` 做开工前检查。
+
+## tab/switch 对应不问人
+
+**tab/switch 对应不问人**。`switch/` 组件集的变体属性值即每个面板的页签状态；`tab/` 页签按钮对象名等于哪个变体值就切哪个面板，内嵌页签条变体值与所在面板变体值必须同值。任何任务不得再就「哪个页签对哪个面板」向用户提问。只有在以下情形把具体事实报出来：按钮对象名对不上任何变体值、对出多个变体、或面板变体与内嵌页签条变体值不一致——报出具体节点与两边实际值（TAB_VARIANT_MISMATCH），不猜、不静默选边。
+
+这条规则只适用于组件集内嵌 tab/ 页签条的 switch/；没有 tab/ 页签条的 switch/（如只有有视频/空状态这类数据状态变体）不进入页签对应，也不报 TAB_VARIANT_MISMATCH。
 
 ## Fixed-chain boundary
 
