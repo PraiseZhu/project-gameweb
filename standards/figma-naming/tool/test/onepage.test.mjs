@@ -466,3 +466,21 @@ test('open-modal 语言分流：langTargets 解析为 targets 内弹层，非法
   } } } });
   assert(has(notModal, 'TARGET'));
 });
+
+test('input 输入模拟绑定：只允许 copy 节点 + phone/email 类型（issue #231 决办 B）', () => {
+  const copy = node('copy-input', '请输入手机号', [], { type: 'TEXT' });
+  copy.text = { characters: '请输入手机号' };
+  const inv = compile([copy], { bindings: { 'node:copy-input': { input: { kind: 'phone' } } } });
+  good(inv);
+  assert.equal(get(inv, 'copy-input').input?.kind, 'phone');
+  // email 合法
+  const copy2 = node('copy-input2', '请输入邮箱', [], { type: 'TEXT' });
+  copy2.text = { characters: '请输入邮箱' };
+  assert.equal(get(compile([copy2], { bindings: { 'node:copy-input2': { input: { kind: 'email' } } } }), 'copy-input2')?.input?.kind, 'email');
+  // 非 copy 节点拒绝
+  assert(has(compile([node('btn-x', 'btn/按钮')], { bindings: { 'node:btn-x': { input: { kind: 'phone' } } } }), 'INPUT_BINDING'));
+  // 非法类型拒绝
+  assert(has(compile([copy], { bindings: { 'node:copy-input': { input: { kind: 'text' } } } }), 'INPUT_BINDING'));
+  // 非对象形态拒绝
+  assert(has(compile([copy], { bindings: { 'node:copy-input': { input: 'phone' } } }), 'INPUT_BINDING'));
+});

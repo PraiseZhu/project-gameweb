@@ -805,7 +805,26 @@ export function runtime() {
         // 语言分流弹层：langTargets 命中当前页面语言才开对应弹层；
         // 未命中（用户决定该语言无此动作）即无操作，不开 targets[0]（issue #231）。
         const langTarget = action.langTargets ? get(own(action.langTargets, config.language)) : null;
-        openOverlay(action.langTargets ? langTarget : targets[0], button);
+        const destination = action.langTargets ? langTarget : targets[0];
+        // 输入模拟提交门控（issue #231 决办 B）：从含模拟输入的弹层里点 open-modal
+        // 视为提交动作，先校验该弹层内全部模拟输入（phone 为 5-15 位数字，
+        // email 含 @ 与域内点），校验失败标红并阻止提交；输入过程自动清除标红。
+        if (destination && overlay) {
+          const inputs = [...overlay.querySelectorAll('input[data-input-kind]')];
+          if (inputs.length) {
+            let valid = true;
+            for (const input of inputs) {
+              const value = input.value.trim();
+              const ok = input.dataset.inputKind === 'email'
+                ? /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(value)
+                : /^[0-9+][0-9]{4,14}$/.test(value);
+              input.classList.toggle('input-invalid', !ok);
+              if (!ok) valid = false;
+            }
+            if (!valid) break;
+          }
+        }
+        openOverlay(destination, button);
         break;
       }
       case 'close-modal': case 'close-menu': if (targets.includes(overlay)) closeOverlay(); break;
@@ -818,6 +837,9 @@ export function runtime() {
       case 'show-target': case 'hide-target': targets.forEach((target) => hide(target, action.type === 'hide-target')); images(device); break;
       case 'set-state': targets.forEach((target) => setVariant(target, action.value)); break;
     }
+  }, true);
+  document.addEventListener('input', (event) => {
+    if (event.target?.matches?.('input[data-input-kind].input-invalid')) event.target.classList.remove('input-invalid');
   }, true);
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') { if (overlay) closeOverlay(); else if (footerOpen) moveFooter(false); return; }

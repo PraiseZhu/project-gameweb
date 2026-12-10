@@ -701,6 +701,11 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
               const links = await page.evaluate(() => window.c3Opened.splice(0));
               add('D10', screen.domId + ':modal-link:' + child, activated && (expected ? links.length === 1 && links[0].url === new URL(expected).href
                 && links[0].target === '_blank' && links[0].features?.includes('noopener') : !links.length), { actionId: child, links, clickable, occluded: clickable && !activated });
+              // 菜单保持打开会遮挡同弹层其它控件，测完即关（菜单是当前 overlay 时 Escape 只关菜单回宿主）。
+              if (inMenu) {
+                await page.keyboard.press('Escape');
+                await page.waitForTimeout(60);
+              }
             } else if (internal.type === 'open-modal' || internal.type === 'open-menu') {
               // 嵌套弹层（预约弹窗→详细规则/预约完成）：运行时是单弹层模型——
               // openOverlay 先关宿主再开目标（见 c-page-runtime），因此正确语义是
@@ -2701,12 +2706,83 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         }
       }
     }
+    // 输入模拟提交门控（issue #231 决办 B）：对每一个含模拟输入的弹层实测——
+    // 空值提交必须被阻止且输入标红，合法值提交必须通过门控（宿主按单弹层模型关闭）。
+    const inputPlans = await (async () => {
+      const { page, context } = await setup({ width: 1280, height: 720 });
+      try {
+        return await page.evaluate(() => {
+          const out = [];
+          for (const input of document.querySelectorAll('input[data-input-kind]')) {
+            const modal = input.closest('[data-overlay]');
+            if (modal) out.push({ inputId: input.id, modalId: modal.id, kind: input.dataset.inputKind, placeholder: input.placeholder,
+              end: input.closest('[data-device]')?.dataset.device ?? 'pc' });
+          }
+          return out;
+        });
+      } finally { await context.close(); }
+    })();
+    for (const plan of inputPlans) {
+      const { page, context } = await setup(plan.end === 'mobile' ? { width: 375, height: 812 } : { width: 1280, height: 720 });
+      try {
+        await page.evaluate((modalId) => window.dispatchEvent(new CustomEvent('onepage-audit-open-overlay', { detail: modalId })), plan.modalId);
+        await page.waitForTimeout(200);
+        const input = page.locator('#' + plan.inputId);
+        const modal = page.locator('#' + plan.modalId);
+        const facts = { kind: plan.kind, placeholder: plan.placeholder };
+        facts.placeholderRendered = (await input.count()) === 1 && (await input.getAttribute('placeholder')) === plan.placeholder;
+        // 弹层内 open-modal 触发器（提交键）
+        const submitId = await modal.evaluate((host) => {
+          const btn = host.querySelector('[data-action]');
+          return btn?.id ?? null;
+        });
+        // 提交键必须是 open-modal 动作（门控挂钩在 open-modal 上）；
+        // 直接读审计上下文里的 config，不在页内二次解析脚本。
+        facts.submitFound = Boolean(submitId) && config?.actions?.[submitId]?.type === 'open-modal';
+        if (!facts.submitFound && submitId) facts.submitActionType = config?.actions?.[submitId]?.type ?? null;
+        if (facts.submitFound) {
+          // 空值提交：必须被阻止（宿主仍在），输入标红
+          await input.fill('');
+          await page.locator('#' + submitId).click();
+          await page.waitForTimeout(150);
+          facts.emptyBlocked = await modal.isVisible();
+          facts.invalidMarked = await input.evaluate((node) => node.classList.contains('input-invalid'));
+          // 非法格式（字母）也必须被阻止
+          await input.fill('abc-def');
+          await page.locator('#' + submitId).click();
+          await page.waitForTimeout(150);
+          facts.badFormatBlocked = await modal.isVisible();
+          // 合法值：门控通过，宿主按单弹层模型关闭
+          await input.fill(plan.kind === 'email' ? 'qa@example.com' : '912345678');
+          await page.locator('#' + submitId).click();
+          await page.waitForTimeout(200);
+          facts.validPassed = !await modal.isVisible();
+          facts.invalidCleared = !(await input.evaluate((node) => node.classList.contains('input-invalid')).catch(() => false));
+        }
+        const pass = facts.placeholderRendered && facts.submitFound && facts.emptyBlocked && facts.invalidMarked && facts.badFormatBlocked && facts.validPassed;
+        add('D08', plan.inputId + ':input-simulation', Boolean(pass), facts);
+      } catch (error) {
+        results.push(finding('D08', plan.inputId + ':input-simulation', 'not_run', error.message));
+      } finally { await context.close(); }
+    }
     for (const [width, height] of [[1920, 1080], [2560, 720]]) {
       const { page, context } = await setup({ width, height });
       try {
         const plan = menuPlan(meta, width >= 1024 ? 'pc' : 'mobile', config?.actions);
         const fact = await page.evaluate(readMenuHits, plan);
         add('D08', 'menu-hit:' + width + 'x' + height, fact.problems.length === 0 && fact.checkedMenus === fact.expectedMenus && fact.checkedItems >= fact.expectedItems, fact);
+        // 菜单开合动作覆盖证据：通过 menu-hit 实测过的 toggle/菜单项记入 actionId 覆盖，
+        // 否则落在弹层里的 toggle-menu/open-link 会被判 not_run（issue #231 决办覆盖）。
+        for (const menu of plan ?? []) {
+          const tested = !fact.problems.some((problem) => problem.includes(menu.id));
+          if (!tested) continue;
+          add('D08', width + 'x' + height + ':' + menu.toggleId + ':menu-toggle', true, { actionId: menu.toggleId, checked: true });
+          for (const spec of menu.items ?? []) {
+            if (!fact.problems.some((problem) => problem.endsWith(':' + spec.id))) {
+              add('D08', width + 'x' + height + ':' + spec.id + ':menu-item', true, { actionId: spec.id, checked: true });
+            }
+          }
+        }
       } finally { await context.close(); }
     }
     const missing = server.requestedPaths().filter(({ status }) => status >= 400);

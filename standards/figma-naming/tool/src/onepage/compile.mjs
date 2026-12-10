@@ -15,7 +15,7 @@ const runtimeProduct = n => product(n) && !isDefinitionScope(n);
 const TITLE_CONTAINER_TYPES = new Set(['FRAME', 'INSTANCE', 'COMPONENT', 'COMPONENT_SET']);
 const refOf = n => ({ id: n.id, scope: n.scope });
 const keyOf = n => `${n.role}/${n.label}`;
-const BINDING_KEYS = ['state', 'fieldTarget', 'slotMapping', 'missing', 'layout', 'pagination', 'motionRequired', 'motion', 'for', 'action', 'functionContract', 'indicator'];
+const BINDING_KEYS = ['state', 'fieldTarget', 'slotMapping', 'missing', 'layout', 'pagination', 'motionRequired', 'motion', 'for', 'action', 'functionContract', 'indicator', 'input'];
 const LANG_CODE_SET = new Set(LANG_CODES);
 const FONT_RESOURCE_KEYS = [...FONT_RESOURCE_REQUIRED, 'axes', 'licenseReview', 'licenseConfirmed'];
 const LICENSE_REVIEW_KEYS = ['status', 'evidence', 'note'];
@@ -327,6 +327,18 @@ export function compileOnePage(document, options = {}) {
     if (c.fieldTarget && !n.params?.field) fail('FIELD_DECLARATION',n,'字段必须在设计稿声明');
     if ((c.slotMapping || c.missing) && n.dataBinding?.kind !== 'slots') fail('SLOT_DECLARATION',n,'槽位配置缺稿上 slots 声明');
     if (c.layout && n.dataBinding?.kind !== 'list') fail('LAYOUT_DECLARATION',n,'等价排布配置缺可变列表声明');
+    // 输入模拟（issue #231 决办 B）：答卡声明 copy 节点渲染为可输入控件。
+    // 只允许稿上真实存在的 copy 节点（即渲染出来的占位文字），输入类型限 phone/email，
+    // 渲染层不得擅自把任何 copy 改成输入框——必须以本绑定为唯一合法通道。
+    if (c.input !== undefined) {
+      if (!object(c.input) || !['phone', 'email'].includes(c.input.kind)) {
+        fail('INPUT_BINDING', n, 'input 对象配置必须是 { kind: "phone" | "email" }');
+      } else if (n.role !== 'copy') {
+        fail('INPUT_BINDING', n, 'input 对象配置只能绑在 copy 节点上（稿上真实存在的占位文字）');
+      } else {
+        n.input = { kind: c.input.kind };
+      }
+    }
     if (!n.pageBox || ![n.pageBox.x,n.pageBox.y,n.pageBox.w,n.pageBox.h].every(Number.isFinite)) fail('GEOMETRY',n,'缺实际页面几何数据');
   }
   for (const r of inv.relations) if (r.status !== 'determined') fail('COMPONENT_DEFINITION',byId.get(r.from?.id),'组件关系未闭合，不能交接');
