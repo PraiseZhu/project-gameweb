@@ -115,7 +115,9 @@ export function sliceExportPaintBox(node) {
  * skipped/art-fragment 且不需要 sliceExport，设计不要求补 img/ 命名或导出切片（#240）。
  * 不可渲染内容（图片填充、角度渐变、混合模式、多填充、不支持的效果）仍显式失败，
  * 不静默丢。本条只管「btn/ 组件集变体内部」；整框 img/bg/kv、BOOLEAN btn/ 节点本体、
- * ind/ 变体根的切图规则不变。 */
+ * ind/ 变体根的切图规则不变。
+ * hot/ 同样不走切图：hot/ 节点自身画了可见实心/渐变填充或描边时由做页按设计
+ * 内联画出外观（点击语义不变），完全透明保持不可见（#243）。 */
 export function needsSliceExport(node) {
   if (isWholeFrameSliceNode(node)) return true;
   if (node?.role === "btn" && node.type === "BOOLEAN_OPERATION") return true;

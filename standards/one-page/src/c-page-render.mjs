@@ -221,6 +221,9 @@ function rectArt(node, suffix = '') {
   const strokeW = style.strokeWeight > 0 && rgb(style.strokeColor) ? style.strokeWeight : 0;
   if (style.strokeWeight > 0 && !strokeW) return '';
   if (strokeW && style.strokeAlign && style.strokeAlign !== 'INSIDE') return '';
+  // 完全没有可见填充和描边时什么都不画（透明占位矩形仍隐形——issue #243：
+  // 全透明 hot/ 保持不可见）；避免输出一颗只写 fill="none" 的空壳 SVG。
+  if (!paint && !strokeW) return '';
   // 内描边：描边向内收缩一半宽度，clipPath 裁掉外半，效果等同 INSIDE 对齐
   const inset = strokeW / 2;
   const w = box.w, h = box.h;
@@ -1010,6 +1013,16 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         ?? varFaces.find((vf) => vf.family === node.text.fontFamily && w >= vf.min && w <= vf.max)?.alias);
       if (node.text?.characters?.trim() && !asset?.fontExportText) requireAssets(family, 'C1 缺本语正文核验字体：' + node.text.fontFamily);
       const children = collectChildren(node);
+      // issue #243：hot/ 热区上画了可见实心/渐变填充或描边时，外观按设计画出来
+      // （点击语义不变——它是 svg.art 背景，播放器/内容照常盖在上面）；完全透明的
+      // hot/ 不画任何东西（仍是隐形点击区）；图片填充等渲不出来的显式失败，不静默丢。
+      let hotArt = '';
+      if (node.role === 'hot' && !asset) {
+        const unrenderable = vectorUnrenderable(node);
+        if (unrenderable) throw new Error('C2 hot/ 热区外观无法内联渲染，不允许静默丢弃：' + end + ' / ' + node.id
+          + '（填充类型 ' + unrenderable + '，仅支持 SOLID 与线性/径向渐变）');
+        hotArt = shapeArt(node, end + artIndex(node));
+      }
       const ownTab = tabBindings.find((item) => item.end === end && ref(item.tab) === ref(node));
       const childTabCtx = ownTab ? { bindings: tabGroupMaps.get(ref(ownTab.switch)) ?? [] }
         : (node.role === 'tab' || tabCtx) ? tabCtx : null;
@@ -1080,7 +1093,9 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       }
       const trace = { end, scope: node.scope, nodeId: node.id, role: node.role ?? null, part: node.part ?? null, module: section?.id ?? null, domId: id,
         heroCover: typeof traceHero === 'string' || traceHero === true ? traceHero : null, bottomAnchor: traceBottom,
-        asset: asset?.path ?? null, text: node.text?.characters ?? null, designBox: node.pageBox ?? null, ancestors: node.ancestorIds ?? [] };
+        asset: asset?.path ?? null, text: node.text?.characters ?? null, designBox: node.pageBox ?? null, ancestors: node.ancestorIds ?? [],
+        // issue #243：hot/ 设计外观事实——有可见填充/描边记 painted，供 C3 核验 DOM 里真有这颗 art
+        ...(node.role === 'hot' ? { hotPaint: hotArt ? 'painted' : 'transparent' } : {}) };
       if (railEdge) trace.viewportRail = railEdge;
       // fix 缩放上下文：像素核验按节点所在 rail/fix 的真实 CSS 缩放（nav-unit 顶条 /
       // social-unit 侧栏 / rem 正文）推导期望几何，不能用单一 min 缩放套全部（issue #231-3）。
@@ -1602,7 +1617,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           + 'rem;width:' + box.w/200 + 'rem;height:' + box.h/200 + 'rem}\n');
       }
       const disabledDrawing = disabledArt ? '<img class="art disabled-arrow-art" alt="" draggable="false" data-src="' + escape(disabledArt.path) + '">' : '';
-      let inner = img + navigationSelection + selection + copy + inside + disabledDrawing + (node.role === 'switch' ? designedEmpty(node, section, chain, fixUnit) : '');
+      let inner = img + hotArt + navigationSelection + selection + copy + inside + disabledDrawing + (node.role === 'switch' ? designedEmpty(node, section, chain, fixUnit) : '');
       if (node.role === 'sec') {
         const hasBg = children.some((child) => child.role === 'bg');
         const described = children.map((item) => ({ ...item, viewportRail: viewportRail(item, node) }));

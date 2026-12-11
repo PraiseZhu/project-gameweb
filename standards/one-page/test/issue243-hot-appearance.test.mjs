@@ -1,0 +1,68 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { buildPage, vectorUnrenderable } from '../src/c-page-render.mjs';
+
+// issue #243：hot/ 热区上画了可见实心/渐变填充或描边时，外观按设计画出来
+// （点击语义不变）；完全透明的 hot/ 保持不可见；图片填充等渲不出来的显式失败。
+
+const rect = (x, y, w, h) => ({ x, y, w, h });
+const font = { sha256: '9'.repeat(64), faces: ['Face/400'], path: 'css/font/' + '9'.repeat(64) + '.woff2' };
+const fonts = { resources: { face: { digest: 'sha256:' + font.sha256, axes: { wght: { min: 100, max: 900 } } } } };
+
+function hotNode(id, style, overrides = {}) {
+  return {
+    id, role: 'hot', type: 'RECTANGLE', name: 'hot/视频播放区域', status: 'determined', scope: 'page',
+    parentId: 's1', box: rect(100, 100, 640, 360), parentBox: rect(100, 100, 640, 360), pageBox: rect(100, 100, 640, 360),
+    action: { type: 'play-video', key: 'pv', targets: [] },
+    ancestorIds: ['s1'],
+    style,
+    ...overrides,
+  };
+}
+
+function inventory(style, overrides = {}) {
+  const screen = { id: 's1', role: 'sec', parentId: null, box: rect(0, 0, 1920, 1080), parentBox: rect(0, 0, 1920, 1080), pageBox: rect(0, 0, 1920, 1080), status: 'determined', scope: 'page', name: 'sec/1', label: '1', ancestorIds: [] };
+  return {
+    nodes: [screen, hotNode('hot1', style, overrides)],
+    attachments: {},
+    fonts,
+    relations: [],
+  };
+}
+
+function build(inv) {
+  return buildPage({ baseLanguage: 'cn', ends: ['pc'], manifest: { fonts: [font], assets: [] }, pairing: {}, inventories: { pc: inv } });
+}
+
+const GRAY_FILL = { fills: [{ type: 'SOLID', blendMode: 'NORMAL', color: { r: 0.18964092433452606, g: 0.18964092433452606, b: 0.18964092433452606, a: 1 } }], strokeWeight: 1, strokeColor: { r: 1, g: 1, b: 1, a: 1 }, strokeAlign: 'INSIDE' };
+
+test('issue #243：hot/ 带灰底白描边时内联 rect-art 画出框，填充/描边颜色照设计', () => {
+  const built = build(inventory(GRAY_FILL));
+  const html = built.files['cn.html'];
+  // hot 按钮里必须有 svg.rect-art，rect 填充是设计灰 #303030（rgba(48,48,48,1)），描边白 1px
+  assert.match(html, /<svg class="art rect-art"/);
+  const fill = html.match(/<rect[^>]*fill="([^"]+)"/)?.[1];
+  assert.equal(fill, 'rgba(48,48,48,1)');
+  const stroke = html.match(/stroke="([^"]+)"/)?.[1];
+  assert.equal(stroke, 'rgba(255,255,255,1)');
+  const strokeWidth = Number(html.match(/stroke-width="([^"]+)"/)?.[1]);
+  assert.ok(strokeWidth > 0);
+  // trace 记录 painted 事实，供 C3 核验
+  const hot = built.trace.nodes.find((row) => row.role === 'hot');
+  assert.equal(hot?.hotPaint, 'painted');
+});
+
+test('issue #243：完全透明的 hot/ 不画任何东西（仍是隐形点击区）', () => {
+  const transparent = { fills: [{ type: 'SOLID', opacity: 0, visible: false, color: { r: 0, g: 0, b: 0, a: 1 } }] };
+  const built = build(inventory(transparent));
+  const html = built.files['cn.html'];
+  assert.ok(!html.includes('rect-art'), '透明 hot 不能出现 rect-art');
+  const hot = built.trace.nodes.find((row) => row.role === 'hot');
+  assert.equal(hot?.hotPaint, 'transparent');
+});
+
+test('issue #243：图片填充的 hot/ 显式失败，不静默丢', () => {
+  const imageFill = { fills: [{ type: 'IMAGE', blendMode: 'NORMAL' }] };
+  assert.equal(vectorUnrenderable(hotNode('hot1', imageFill)), 'IMAGE');
+  assert.throws(() => build(inventory(imageFill)), /hot\/ 热区外观无法内联渲染/);
+});

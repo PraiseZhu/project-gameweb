@@ -2184,6 +2184,47 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         const checks = await contentChecks(staticPage, meta, end, config.bindings);
         for (const row of checks) add('D02', row.id, row.matches === 1 && row.text && row.location && row.image && row.device
           && row.blueprintScopes.every(({ valid }) => valid), row);
+        // issue #243：hot/ 热区设计外观核验——painted 的必须有可见 svg 原语且填充/描边
+        // 颜色与设计一致；transparent 的不能画任何东西（仍是隐形点击区）。
+        const hotRows = meta.nodes.filter((row) => row.end === end && row.role === 'hot' && row.hotPaint);
+        if (hotRows.length && sourceInventories) {
+          const inventoryNodes = sourceInventories[end] ? allNodesOf(sourceInventories[end]) : [];
+          const designByNode = new Map(inventoryNodes.map((node) => [node.id, node]));
+          const facts = await staticPage.evaluate((rows) => rows.map(({ domId, nodeId }) => {
+            const host = document.getElementById(domId);
+            const art = host?.querySelector(':scope > svg.rect-art,:scope > svg.vector-art') ?? null;
+            const shape = art?.querySelector('rect,path') ?? null;
+            const box = art?.getBoundingClientRect();
+            const hostBox = host?.getBoundingClientRect();
+            return { domId, nodeId, hasArt: Boolean(art), fill: shape?.getAttribute('fill') ?? null,
+              stroke: shape?.getAttribute('stroke') ?? null, strokeWidth: shape?.getAttribute('stroke-width') ?? null,
+              covers: Boolean(box && hostBox && box.width >= hostBox.width - 1 && box.height >= hostBox.height - 1),
+              artCount: host?.querySelectorAll(':scope > svg.rect-art,:scope > svg.vector-art').length ?? 0 };
+          }), hotRows.map((row) => ({ domId: row.domId, nodeId: row.nodeId, hotPaint: row.hotPaint })));
+          // 渲染层 rgb() 输出 rgba(r,g,b,a4) 无空格格式——按同一格式推导期望值
+          const rgbCss = (color, opacity) => {
+            if (![color?.r, color?.g, color?.b].every(Number.isFinite)) return null;
+            const a = (color.a ?? 1) * (opacity ?? 1);
+            return 'rgba(' + [color.r, color.g, color.b].map((value) => Math.round(Math.max(0, Math.min(1, value)) * 255)).join(',')
+              + ',' + Number(a.toFixed(4)) + ')';
+          };
+          for (const fact of facts) {
+            const row = hotRows.find((item) => item.domId === fact.domId);
+            const design = designByNode.get(fact.nodeId);
+            const style = design?.style ?? {};
+            const designFill = (style.fills ?? []).find((fill) => fill.visible !== false);
+            const wantFill = designFill?.type === 'SOLID' ? rgbCss(designFill.color, designFill.opacity) : null;
+            const wantStroke = style.strokeWeight > 0 ? rgbCss(style.strokeColor) : null;
+            if (row?.hotPaint === 'painted') {
+              const fillOk = wantFill ? fact.fill === wantFill : true;
+              const strokeOk = wantStroke ? fact.stroke === wantStroke && Number(fact.strokeWidth) > 0 : true;
+              add('D08', fact.domId + ':hot-appearance', fact.hasArt && fact.artCount === 1 && fact.covers && fillOk && strokeOk,
+                { hasArt: fact.hasArt, covers: fact.covers, fill: fact.fill, wantFill, fillOk, stroke: fact.stroke, wantStroke, strokeOk });
+            } else {
+              add('D08', fact.domId + ':hot-invisible', fact.artCount === 0, { artCount: fact.artCount });
+            }
+          }
+        }
         const ids = await staticPage.locator('[id]').evaluateAll((nodes) => nodes.map((node) => node.id));
         add('D03', end + ':unique-ids', new Set(ids).size === ids.length, { total: ids.length, unique: new Set(ids).size });
         const css = await staticPage.evaluate((end) => {
