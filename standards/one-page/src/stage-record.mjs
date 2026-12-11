@@ -25,10 +25,11 @@ import { checkXdsiteApproved } from './xdsite/xdsite-record.mjs';
 import { XDSITE_KIND } from './xdsite/kind.mjs';
 import { checkGPackage } from './g-package/g-package.mjs';
 import { checkHFreeze } from './h-freeze/h-freeze.mjs';
+import { checkPEntry, P_KIND as P_KIND_OUT } from './p-compress/p-compress.mjs';
 
-const STAGES = new Set(['A', 'B', 'C', 'D', 'E', 'F', 'xdsite', 'G', 'H']);
+const STAGES = new Set(['A', 'B', 'C', 'D', 'P', 'E', 'F', 'xdsite', 'G', 'H']);
 const RESULTS = new Set(['pass', 'fail', 'stopped', 'needs-input']);
-export const KNOWN_OUTPUT_KINDS = Object.freeze(['scope', 'b-extract', 'b-supplement', 'b-handoff', 'b-delta-handoff', 'c-assets', PAGE_KIND, SINGLE_PAGE, APPROVED, E_KIND, F_KIND, XDSITE_KIND, 'g-package', 'h-freeze']);
+export const KNOWN_OUTPUT_KINDS = Object.freeze(['scope', 'b-extract', 'b-supplement', 'b-handoff', 'b-delta-handoff', 'c-assets', PAGE_KIND, SINGLE_PAGE, APPROVED, P_KIND_OUT, E_KIND, F_KIND, XDSITE_KIND, 'g-package', 'h-freeze']);
 
 export function stageRecordBody(fields) {
   return {
@@ -983,6 +984,7 @@ export function checkEntry(recordPath, options = {}) {
   if (expectedOutputKind === PAGE_KIND) return checkPageEntry(recordPath, options);
   if (expectedOutputKind === SINGLE_PAGE) return checkSinglePageEntry(recordPath, options);
   if (expectedOutputKind === APPROVED) return checkDesignApproved(recordPath, options);
+  if (expectedOutputKind === P_KIND_OUT) return checkPEntry(recordPath, options);
   if (expectedOutputKind === E_KIND) return checkEEntry(recordPath, options);
   if (expectedOutputKind === F_KIND) return checkFApproved(recordPath, options);
   if (expectedOutputKind === XDSITE_KIND) return checkXdsiteApproved(recordPath, options);

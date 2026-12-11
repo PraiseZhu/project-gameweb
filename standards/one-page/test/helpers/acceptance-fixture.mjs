@@ -77,8 +77,8 @@ export function buildAcceptanceFixture(overrides = {}) {
     + '<script src="js/config.js"></script><script src="js/main.js"></script></body></html>';
   const css = 'body{margin:0}\n';
   const manifestBody = {
-    schema: ASSET_SCHEMA, baseLanguage: 'cn', assets: [], fonts: [], retained: [],
-    measurement: { totalBytes: 0, warnings: [] },
+    schema: ASSET_SCHEMA, baseLanguage: 'cn', assets: overrides.manifestAssets ?? [], fonts: overrides.manifestFonts ?? [], retained: [],
+    measurement: overrides.manifestMeasurement ?? { totalBytes: 0, warnings: [] },
     b3: { version: hex(1), scopeVersion: hex(2), manifestSha256: hex(3) },
   };
   const assetVersion = sha256Hex(manifestBody);
@@ -103,6 +103,7 @@ export function buildAcceptanceFixture(overrides = {}) {
     'cn.html': html,
     'css/styles.css': css, 'css/mobile.css': css, 'css/locales.css': css,
     'js/config.js': configJs, 'js/main.js': mainJs, 'README.md': 'fixture\n', [ASSET_MANIFEST]: manifestJson.toString(),
+    ...(overrides.extraPageFiles ?? {}),
   };
   const files = {};
   for (const [rel, content] of Object.entries(pageFiles)) {

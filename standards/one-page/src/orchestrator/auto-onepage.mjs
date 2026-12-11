@@ -12,6 +12,7 @@ import { runCGenerate } from '../c-page-generate.mjs';
 import { runCCheck } from '../c-check/index.mjs';
 import { runCPatch } from '../c-patch.mjs';
 import { approve } from '../d-accept.mjs';
+import { runPCompress } from '../p-compress/p-compress.mjs';
 import { runEBuild } from '../e-multilang/e-build.mjs';
 import { approveF } from '../f-accept.mjs';
 import { approveXdsite } from '../xdsite/xdsite-record.mjs';
@@ -28,10 +29,10 @@ import { acquireLocalLock, replaceCheckpoint } from '../h-freeze/recoverable-loc
 
 const kinds = { A:['A','scope'],B1:['B','b-extract'],B2:['B','b-supplement'],B3:['B','b-handoff'],
   B4:['B','b-delta-handoff'],C1:['C','c-assets'],C2:['C','c-page-generate'],C3:['C','c-single-page'],C4:['C','c-single-page'],
-  D:['D','d-design-approved'],E:['E','e-multilang'],F:['F','f-design-approved'],xdsite:['xdsite','xdsite-stakeholder-approved'],
+  D:['D','d-design-approved'],P:['P','p-preview-compress'],E:['E','e-multilang'],F:['F','f-design-approved'],xdsite:['xdsite','xdsite-stakeholder-approved'],
   G:['G','g-package'],H:['H','h-freeze'] };
-const steps = ['A','B1','B2','B3','C1','C2','C3','D','E','F','xdsite','G','H'];
-const retrySteps = ['B4','C4','D','E','F','xdsite','G','H'];
+const steps = ['A','B1','B2','B3','C1','C2','C3','D','P','E','F','xdsite','G','H'];
+const retrySteps = ['B4','C4','D','P','E','F','xdsite','G','H'];
 const pause = (group,step,details) => ({status:'waiting',group,step,details});
 const passed = (result) => result.ok !== false && (result.status ?? result.result ?? 'pass') === 'pass';
 const stageKey = (step) => step === 'A-preview' ? 'A' : step === 'xdsite-preview' ? 'xdsite' : step;
@@ -118,7 +119,7 @@ export async function runAutoOnePage(input,local = {},{reconcileOnly = false} = 
     for (const entry of state.receipts) {
       const next = queue.indexOf(entry.step);
       need(next > position,'阶段顺序漂移');
-      for (const omitted of queue.slice(position + 1,next)) need(['E','F','xdsite'].includes(omitted),'阶段记录缺件：' + omitted);
+      for (const omitted of queue.slice(position + 1,next)) need(['P','E','F','xdsite'].includes(omitted),'阶段记录缺件：' + omitted);
       restore(entry.step,entry);
       position = next;
     }
@@ -145,7 +146,7 @@ export async function runAutoOnePage(input,local = {},{reconcileOnly = false} = 
         need(intent(step) === interrupted.binding,'中断阶段输入或上游绑定已变');
         need(publication?.step === step,'没有已登记的发布见证；未重跑阶段');
         const next = active.indexOf(stageKey(step));
-        need(next > position && active.slice(position + 1,next).every(item => ['E','F','xdsite'].includes(item)),'中断阶段与最新断点不一致');
+        need(next > position && active.slice(position + 1,next).every(item => ['P','E','F','xdsite'].includes(item)),'中断阶段与最新断点不一致');
         if (step === 'xdsite-preview') {
           const preview = inspectRound(dirname(publication.path));
           need(preview.manifestSha256 === publication.sha256 && preview.manifest.fingerprint === inspectSiteSource(publication.context).fingerprint,'预览与发布见证或原验收不一致');
@@ -246,6 +247,13 @@ export async function runAutoOnePage(input,local = {},{reconcileOnly = false} = 
         if (!opts.confirmation || !opts.confirmationSha256) return pause(3,step,{ inputs:context });
         begin(step);
         result = step === 'D' ? approve({ ...opts,...context }) : approveF({ ...opts,...context });
+      } else if (step === 'P') {
+        context = { ...page(),approval:path('D'),approvalVersion:ver('D'),scopeVersion:ver('A') };
+        if (!opts.output) return pause(3,step,{ inputs:context });
+        if (!opts.translations) return {status:'stopped',step,reason:'缺 B3 翻译表路径（translations）'};
+        begin(step);
+        result = runPCompress({ ...opts,...context,translations:opts.translations });
+        if (result.status === 'fail') return settle({status:'stopped',step,result});
       } else if (step === 'E') {
         context = {scopeVersion:ver('A')};
         begin(step);
@@ -256,10 +264,10 @@ export async function runAutoOnePage(input,local = {},{reconcileOnly = false} = 
         if (plan.G?.skipXdsite === true) continue;
         if (!state.preview) {
           begin('xdsite-preview');
-          state.preview = buildPreviewSite({ ...context,output:opts.previewOutput,beforePublish });
+          state.preview = buildPreviewSite({ ...context,output:opts.previewOutput,beforePublish,...(verified.has('P') ? {pRecord:dirname(path('P')),pVersion:ver('P')} : {}) });
           settle();
         }
-        const deploy = { ...opts,...context,...state.preview };
+        const deploy = { ...opts,...context,...state.preview,...(verified.has('P') ? {pRecord:dirname(path('P')),pVersion:ver('P')} : {}) };
         if (!opts.deployConfirmation || !opts.deployConfirmationSha256) return pause(4,step,state.preview);
         const publishedPlan = deploymentPlan({ ...deploy,confirmation:opts.deployConfirmation,confirmationSha256:opts.deployConfirmationSha256 });
         if (!opts.receipt || !opts.receiptSha256) return pause(4,step,publishedPlan);

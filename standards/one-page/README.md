@@ -131,6 +131,19 @@ C1 先验证外传的 B3 版本、范围和消费契约，再按同一 Figma 版
 - 当前结构化局部改稿沿用 C4 支持的图片 `opacity`。按导出意见取精确 `target`，把 `target/property/value/fingerprint` 写入请求 JSON；设计师明确同意覆盖原稿局部基线时，另写对应的 `caseId` 和对话依据 `basis`。用 `d:accept --design <请求JSON> --design-sha256 <外传SHA-256>` 生成原生 C4 指令。坐标仅作定位用；可覆盖范围由已核验的源几何及参考视口计算，不能以点选坐标自报范围。新版 C4 必须重新验收。
 - 设计师在对话中确认**当前验收指纹**后，人工记录 `{"schema":"onepage-d-dialogue-confirmation/v1","designer":"…","basis":"对话依据…","fingerprint":"…"}`。用 `d:approve --confirmation <确认JSON> --confirmation-sha256 <外传SHA-256> --output <外置新目录>` 签发；页面没有签发入口，CLI 不代替设计师确认，也不认证对话身份。消费时 `checkEntry` 指定 D、`d-design-approved`、外传批准版本及上述 C 凭证参数；任一成品或证据漂移即拒绝。
 - D 浏览器定向：`ONEPAGE_D_BROWSER=1 node --test standards/one-page/test/d-accept.test.mjs`。浏览器全量同时开启 C2/C3/C4/D；不启用开关时只运行非浏览器覆盖。合成确认不代表真实设计师签发。
+
+## P 预览压缩（XD Site 旁路副本）
+
+D 签发之后、E 之前运行，只为 XD Site 预览产出旁路压缩副本，不写主链任何成品：
+
+    npm --prefix standards/one-page run p:compress -- --approval <D阶段记录> --approval-version <D版本> --check <C检查阶段记录> --check-version <C检查版本> --page-pack <单页包> --page-version <单页版本> --scope-version <A范围版本> --translations <B3翻译表路径> --output <副本目录> [--evidence <证据目录>] [--quality 70] [--budget-bytes 15000000]
+
+- 压缩只作用在副本：有损 WebP（默认 quality 70、保留 alpha）、字体子集为「全部目标语言文案（translations.json 全文字符）+ ASCII」并输出 woff2，引用原地改写。不得为预算丢任一语言字体或静默换字体族；子集缺字即停。
+- 简中阶段即按全语言预估体积：超出预算（默认 15,000,000 字节）返回 fail 停下等人处理（调 quality 或按语言拆目录），不会等到多语言之后才发现。
+- 阶段记录 kind 为 `p-preview-compress`；compression-report.json 与逐文件体积证据放在副本之外。副本消费时可用 checkEntry（stage P）回验。
+- G/H 交付包不消费 P 副本，仍是完整字库与切片期 q90/无损 WebP——H19/H22 约束只针对交付包；H22 的 quality=90/无损口径不适用于 P 预览副本（P 副本在交付-and-acceptance 中有专门说明）。
+- `xdsite:build` 接受 `--p-record <P证据目录> --p-version <P版本>`：按同一份参数与子集文字对多语言成品自动重压，无需再确认；只有实际字节超出 P 预估或预算时才停。不传则保持未压缩副本。
+
 ## E 多语言制作
 
 在同一范围取得 D 阶段批准、C3/C4 单页检查记录、B3 和 C1 后，使用：
