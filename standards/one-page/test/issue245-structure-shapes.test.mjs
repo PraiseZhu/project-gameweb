@@ -73,7 +73,8 @@ test('issue #245 附则：纯描边斜线矢量用 strokeGeometry 轮廓按描�
   // 描边轮廓路径——轮廓已含描边宽度，按 strokeColor 填充输出，不再叠加 stroke。
   const tick = node('tick1', 'VECTOR', null, 'list1', rect(10, 10, 24, 18), {
     localSize: { w: 24, h: 18 },
-    style: { strokeWeight: 3.6, strokeColor: { r: 0.9372549, g: 0.8784314, b: 0.8039216, a: 1 } },
+    // 颜色照真稿快照的实际值 #EFD8CD（rgba 239,216,205）——不是 #EFE0CD。
+    style: { strokeWeight: 3.6, strokeColor: { r: 0.9372549, g: 0.8470588, b: 0.8039216, a: 1 } },
     fillGeometry: [],
     strokeGeometry: [{ path: 'M8.96041 24.9333L2.13333 18.1062L0 20.2396L8.96041 29.2L24 14.1604L21.8667 12.0271Z', windingRule: 'NONZERO' }],
   });
@@ -81,7 +82,7 @@ test('issue #245 附则：纯描边斜线矢量用 strokeGeometry 轮廓按描�
   assert.match(html, /<svg class="art vector-art"/, '斜线内联成 vector-art');
   const path = html.match(/<path[^>]*d="(M8\.96041[^"]*)"([^>]*)>/);
   assert.ok(path, '轮廓路径如实输出');
-  assert.match(path[2], /fill="rgba\(239,224,205,1\)"/, '按描边色 #EFE0CD 填充');
+  assert.match(path[2], /fill="rgba\(239,216,205,1\)"/, '按描边色 #EFD8CD 填充');
   assert.ok(!/stroke=/.test(path[2]), '轮廓路径不再叠加 stroke');
   assert.equal(vectorUnrenderable(tick), false, '有 strokeGeometry 的纯描边矢量不算不可渲染');
 });

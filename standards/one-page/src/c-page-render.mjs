@@ -45,7 +45,7 @@ function variantPlan(inventory, node, property, wanted, end) {
   const mapped = new Map();
   const rawOf = (value) => axisDefinition.variantOptions?.includes(value) ? value
     : axisDefinition.variantOptions?.find((option) => normalizeVariantName(option) === value);
-  // issue #236 决办：set-state 是来回切换，同一轴上的所有状态都要画出来才能循环。
+  // issue #236 决办：toggle-state 是来回切换，同一轴上的所有状态都要画出来才能循环。
   // 不能只画初始态与点亮态——勾选框点回 normal 需要那一面也存在。
   const faceValues = [...new Set([...wanted, values.get(propertyName), ...(axisDefinition.variantOptions ?? [])])];
   const pairs = faceValues.map((value) => [value, rawOf(value)]);
@@ -96,7 +96,8 @@ function vectorGradientDef(node, fill, transform = null, suffix = '') {
   if (stops.some((stop) => !stop?.color || !Number.isFinite(stop.position))) return null;
   const opacity = Number.isFinite(fill.opacity) ? fill.opacity : 1;
   const stopMarkup = stops.map((stop) => {
-    const color = rgb(stop.color, (stop.color.a ?? 1) * opacity);
+    // alpha 只乘一次：stop.a × fill.opacity（rgb() 内部已乘 stop.a）。
+    const color = rgb(stop.color, opacity);
     if (!color) return null;
     return '<stop offset="' + Math.max(0, Math.min(1, stop.position)) + '" stop-color="' + color + '"/>';
   });

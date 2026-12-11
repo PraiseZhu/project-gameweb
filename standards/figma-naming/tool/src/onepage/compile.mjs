@@ -561,6 +561,7 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
       const actionKeys = {
         'open-link':['key','url'], 'go-section':['section'], 'next-section':[],
         'copy-text':['value'], 'set-state':['target','targets','property','value'],
+        'toggle-state':['target','targets','property'],
         'play-video':['key'],
       };
       const allowed = ['type',...(actionKeys[a.type] || ['target','targets',...(a.type === 'open-modal' ? ['langTargets'] : [])])];
@@ -594,7 +595,7 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
           }
         }
       }
-      if (['open-modal','close-modal','set-state','next-page','previous-page','show-target','hide-target'].includes(a.type)) {
+      if (['open-modal','close-modal','set-state','toggle-state','next-page','previous-page','show-target','hide-target'].includes(a.type)) {
         if (a.targets && a.target) fail('ACTION_TARGETS',n,'target 与 targets 不得同时声明');
         const refs = a.targets ?? [a.target ?? p.for ?? c.for];
         if (!Array.isArray(refs) || !refs.length || new Set(refs).size !== refs.length) fail('ACTION_TARGETS',n,'targets 必须是非空、无重复引用数组');
@@ -604,6 +605,8 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
             if (['show-target','hide-target'].includes(a.type) && ['modal','dropmenu','switch','sec'].includes(t.role)) fail('ACTION_CONTROL',n,'显隐动作不能绕过弹层、菜单、分页或切屏控制');
             if (['next-page','previous-page'].includes(a.type) && !cfg(t).pagination) fail('PAGINATION',n,'翻页目标未声明分页合同');
             if (a.type === 'set-state' && (!stateOptions(t,a.property).includes(a.value) || ['lang','language','open'].includes(a.property) || ['switch','modal','dropmenu'].includes(t.role))) fail('ACTION_STATE',n,'动作须引用已画出且不绕过语言/开合/分页控制的状态');
+            if (a.type === 'toggle-state' && (!stateOptions(t,a.property).length || ['lang','language','open'].includes(a.property) || ['switch','modal','dropmenu'].includes(t.role))) fail('ACTION_STATE',n,'动作须引用已画出且不绕过语言/开合/分页控制的状态');
+            if (a.type === 'toggle-state' && Object.hasOwn(a, 'value')) fail('ACTION_PARAMETER',n,'toggle-state 不带 value；要固定目标值请用 set-state');
             add(n,t,'action-target',out.source); return refOf(t);
           });
           delete out.target;

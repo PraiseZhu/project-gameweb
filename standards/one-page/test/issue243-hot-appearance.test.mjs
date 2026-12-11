@@ -108,3 +108,37 @@ test('issue #243 附则：渐变色标一致才通过，缺失或错误都失败
   const wrongType = { ...baseFact, fill: 'url(#vg-x)', gradientType: 'radialgradient', stops: gradStops };
   assert.equal(checkHotAppearance(wrongType, gradDesign).pass, false, '线性/径向不得互换');
 });
+
+test('issue #243 附则：半透明色标 alpha 只乘一次 stop.a × fill.opacity（渲染与 D08 同口径）', () => {
+  // stop.a=0.5、fill.opacity=0.4 → 期望 alpha 0.2；旧的 a²×opacity=0.1 不得再被当期望。
+  const design = { style: { fills: [{ type: 'GRADIENT_LINEAR', blendMode: 'NORMAL', opacity: 0.4,
+    gradientHandlePositions: [{ x: 0.5, y: 0 }, { x: 0.5, y: 1 }],
+    gradientStops: [{ color: { r: 1, g: 1, b: 1, a: 0.5 }, position: 0 }, { color: { r: 0, g: 0, b: 0, a: 1 }, position: 1 }] }] } };
+  const fact = { ...baseFact, fill: 'url(#vg-x)', gradientType: 'lineargradient',
+    stops: [{ offset: 0, color: 'rgba(255,255,255,0.2)' }, { offset: 1, color: 'rgba(0,0,0,0.4)' }] };
+  assert.equal(checkHotAppearance(fact, design).pass, true, JSON.stringify(checkHotAppearance(fact, design).detail));
+  const squared = { ...fact, stops: [{ offset: 0, color: 'rgba(255,255,255,0.1)' }, { offset: 1, color: 'rgba(0,0,0,0.4)' }] };
+  assert.equal(checkHotAppearance(squared, design).pass, false, 'a² 的错误颜色不得假绿');
+  // 渲染层同口径：alpha 不双乘
+  const built = build(inventory(design.style));
+  const html = built.files['cn.html'];
+  assert.ok(html.includes('stop-color="rgba(255,255,255,0.2)"'), '渲染输出 stop.a×opacity');
+  assert.ok(!html.includes('stop-color="rgba(255,255,255,0.1)"'), '不得输出 a²×opacity');
+});
+
+test('issue #243 附则：设计没有的 paint 在 DOM 里出现必须判失败（反向校验）', () => {
+  // 只有填充、没有描边的设计：DOM 多出描边不得过
+  const fillOnly = { style: { fills: [{ type: 'SOLID', color: { r: 0.19, g: 0.19, b: 0.19, a: 1 } }] } };
+  const extraStroke = { ...baseFact, fill: 'rgba(48,48,48,1)', stroke: 'rgba(255,255,255,1)', strokeWidth: '2' };
+  assert.equal(checkHotAppearance(extraStroke, fillOnly).pass, false, '多出描边不得假绿');
+  assert.equal(checkHotAppearance(extraStroke, fillOnly).detail.strokeOk, false);
+  const clean = { ...baseFact, fill: 'rgba(48,48,48,1)' };
+  assert.equal(checkHotAppearance(clean, fillOnly).pass, true, JSON.stringify(checkHotAppearance(clean, fillOnly).detail));
+  // 只有描边、没有填充的设计：DOM 多出填充不得过
+  const strokeOnlyDesign = { style: { strokeWeight: 1, strokeColor: { r: 1, g: 1, b: 1, a: 1 } } };
+  const extraFill = { ...baseFact, fill: 'rgba(48,48,48,1)', stroke: 'rgba(255,255,255,1)', strokeWidth: '2' };
+  assert.equal(checkHotAppearance(extraFill, strokeOnlyDesign).pass, false, '多出填充不得假绿');
+  assert.equal(checkHotAppearance(extraFill, strokeOnlyDesign).detail.fillOk, false);
+  const strokeOnlyFact = { ...baseFact, fill: 'none', stroke: 'rgba(255,255,255,1)', strokeWidth: '2' };
+  assert.equal(checkHotAppearance(strokeOnlyFact, strokeOnlyDesign).pass, true);
+});

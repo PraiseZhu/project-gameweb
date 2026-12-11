@@ -1989,7 +1989,7 @@ export function checkHotAppearance(fact, design) {
     const wantTag = designFill.type === 'GRADIENT_LINEAR' ? 'lineargradient' : 'radialgradient';
     const wantStops = (designFill.gradientStops ?? []).map((stop) => ({
       offset: Math.max(0, Math.min(1, stop.position)),
-      color: rgbCss(stop.color, (stop.color?.a ?? 1) * (designFill.opacity ?? 1)),
+      color: rgbCss(stop.color, designFill.opacity),
     }));
     fillOk = fact.gradientType === wantTag && Array.isArray(fact.stops)
       && fact.stops.length === wantStops.length
@@ -1997,13 +1997,16 @@ export function checkHotAppearance(fact, design) {
         && stop.color === wantStops[index].color);
     wantFillDesc = JSON.stringify(wantStops);
   } else {
-    fillOk = true;
+    // 设计没有可识别的可见填充：DOM 里不得多出任何填充（none 除外），否则是假绿。
+    fillOk = !fact.fill || fact.fill === 'none';
   }
   // 描边宽度按设计 strokeWeight 核验：rect 的 INSIDE 描边用加宽 stroke + clipPath 模拟（×2），
   // 矢量路径直接描边（×1）。颜色与宽度都必须与设计一致，不能只要求大于零。
   const wantWidth = style.strokeWeight > 0 ? style.strokeWeight * (fact.shapeTag === 'rect' ? 2 : 1) : null;
+  // 设计没有描边时，DOM 里不得多出任何描边（含非零宽度），否则是假绿。
   const strokeOk = wantStroke ? fact.stroke === wantStroke
-    && Math.abs(Number(fact.strokeWidth) - wantWidth) <= 0.01 : true;
+    && Math.abs(Number(fact.strokeWidth) - wantWidth) <= 0.01
+    : !fact.stroke && !(Number(fact.strokeWidth) > 0);
   return { pass: fact.hasArt && fact.artCount === 1 && fact.covers && fillOk && strokeOk,
     detail: { hasArt: fact.hasArt, covers: fact.covers, fill: fact.fill, wantFill: wantFillDesc, fillOk,
       stroke: fact.stroke, wantStroke, strokeWidth: fact.strokeWidth, wantStrokeWidth: wantWidth, strokeOk } };

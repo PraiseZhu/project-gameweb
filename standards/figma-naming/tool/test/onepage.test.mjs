@@ -100,6 +100,29 @@ test('next是可见屏相对动作，数字sec目标和冲突受校验',()=>{
   assert(has(compile([node('bad','btn/未知@action=missing')]),'ACTION_CONFIG'));
   assert(has(compile([node('bad','btn/脚本@action=x')],{actions:{x:{type:'eval',value:'evil'}}}),'ACTION_TYPE'));
 });
+test('toggle-state 编译链：目标解析、状态轴校验、禁带 value',()=>{
+  // 变体目标：组件集带 selected 轴（normal/highlight），实例勾选框为切换对象
+  const variantOn=node('v-on','selected=highlight',[],{type:'COMPONENT'});
+  const variantOff=node('v-off','selected=normal',[],{type:'COMPONENT'});
+  const set=node('set','btn/勾选按钮',[variantOn,variantOff],{type:'COMPONENT_SET',componentPropertyDefinitions:{selected:{type:'VARIANT',variantOptions:['highlight','normal']}}});
+  const check=node('chk','btn/勾选框',[],{type:'INSTANCE',componentId:'v-on'});
+  const mk=()=>node('shelf','货架',[page([check]),set]);
+  const configFor=(action)=>({bindings:{'node:chk':{action}}});
+  // 正例：合法目标+存在的状态轴，编译通过且规范化 targets
+  const inv=compileOnePage(mk(),{requestedNodeId:'page',config:configFor({type:'toggle-state',target:'btn/勾选框',property:'selected'})});
+  good(inv);
+  assert.equal(get(inv,'chk').action.type,'toggle-state');
+  assert.equal(get(inv,'chk').action.targets.length,1);
+  // 反例：带 value 必须拒（toggle 不带固定目标值）
+  const withValue=compileOnePage(mk(),{requestedNodeId:'page',config:configFor({type:'toggle-state',target:'btn/勾选框',property:'selected',value:'highlight'})});
+  assert(has(withValue,'ACTION_PARAMETER'));
+  // 反例：property 不存在于目标状态轴
+  const badProp=compileOnePage(mk(),{requestedNodeId:'page',config:configFor({type:'toggle-state',target:'btn/勾选框',property:'missing-axis'})});
+  assert(has(badProp,'ACTION_STATE'));
+  // 反例：语言/开合轴不得被 toggle 绕过
+  const badLang=compileOnePage(mk(),{requestedNodeId:'page',config:configFor({type:'toggle-state',target:'btn/勾选框',property:'lang'})});
+  assert(has(badLang,'ACTION_STATE'));
+});
 test('bindings 支持 component/node 身份键；找不到对象不报 TARGET',()=>{
   const claim=node('comp-claim','领取',[],{type:'COMPONENT'});
   const set=node('set','grp/领取组件',[claim],{type:'COMPONENT_SET'});

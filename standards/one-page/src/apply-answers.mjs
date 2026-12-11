@@ -129,7 +129,7 @@ function applyButtonAction(config, card, value, style, inventories) {
       if (!value.target || typeof value.property !== 'string' || !value.property) {
         throw new StoppedError('answer-invalid', `${card.id} 需要 target、property`);
       }
-      if (Object.hasOwn(value, 'value') && typeof value.value === 'string' && value.value) {
+      if (Object.hasOwn(value, 'value')) {
         throw new StoppedError('answer-invalid', `${card.id} toggle-state 不带 value；要固定目标值请用 set-state`);
       }
       config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'toggle-state', target: value.target, property: value.property } };

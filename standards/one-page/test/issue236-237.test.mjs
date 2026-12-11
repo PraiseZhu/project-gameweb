@@ -110,6 +110,59 @@ test('applyAnswers 把关闭弹窗/勾选/视频答案写进绑定与集中配�
   assert.deepEqual(next.videos, { pv: { url: 'https://cdn.xindong.com/pv.mp4' } });
 });
 
+test('applyAnswers 拒绝 toggle-state 携带任何形式的 value（含 null/空串/数字）', () => {
+  const inventory = compileDoc([btn('b2', 'btn/勾选框')]);
+  const questions = numberCards(buildButtonQuestions({ pc: inventory }).questions);
+  const checkCard = questions.find((item) => item.object === 'btn/勾选框');
+  for (const bad of [null, '', 0, 'normal']) {
+    assert.throws(() => applyAnswers({
+      config: {}, questions, inventories: { pc: inventory },
+      answers: [{ id: checkCard.id, fingerprint: checkCard.fingerprint,
+        value: { choice: 'toggle-state', target: 'btn/勾选框', property: 'selected', value: bad } }],
+    }), /toggle-state 不带 value/, `value=${JSON.stringify(bad)} 必须拒`);
+  }
+});
+
+test('端到端：applyAnswers 生成的 toggle-state 绑定直接喂给 compile 能通过', () => {
+  // 回归：compile 的 actionKeys/目标解析曾经不认识 toggle-state，
+  // 答案生成的绑定在真稿 B2 重编译时被 ACTION_PARAMETER 批量阻断。
+  // 这一例把 apply-answers 的输出原样喂回 compile，不再绕过编译层。
+  const variantOn = { id: 'v-on', name: 'selected=highlight', type: 'COMPONENT', absoluteBoundingBox: box, children: [] };
+  const variantOff = { id: 'v-off', name: 'selected=normal', type: 'COMPONENT', absoluteBoundingBox: box, children: [] };
+  const componentSet = {
+    id: 'set1', name: 'btn/勾选按钮', type: 'COMPONENT_SET', absoluteBoundingBox: box,
+    children: [variantOn, variantOff],
+    componentPropertyDefinitions: { selected: { type: 'VARIANT', variantOptions: ['highlight', 'normal'] } },
+  };
+  const checkBtn = { id: 'chk1', name: 'btn/勾选框', type: 'INSTANCE', absoluteBoundingBox: box, children: [], componentId: 'v-on' };
+  const mkDoc = () => ({
+    id: '1:2', name: '规范页', type: 'CANVAS',
+    children: [
+      frame('10:1', 'cn_pc', [frame('10:2', 'sec/1-首页', [checkBtn])]),
+      componentSet,
+    ],
+  });
+  // 未回答前的中间态：按钮还没绑动作，compile 报 ACTION_MISSING 是预期，
+  // 不影响提问卡生成（答案落地后重编必须转绿，见下方断言）。
+  const inventory = compileOnePage(mkDoc(), { config: {} });
+  assert.ok(inventory.issues.every((row) => row.code === 'ACTION_MISSING'), JSON.stringify(inventory.issues));
+  const questions = numberCards(buildButtonQuestions({ pc: inventory }).questions);
+  const checkCard = questions.find((item) => item.object === 'btn/勾选框');
+  assert.ok(checkCard, '需要按钮卡');
+  const answered = applyAnswers({
+    config: {}, questions, inventories: { pc: inventory },
+    answers: [{ id: checkCard.id, fingerprint: checkCard.fingerprint,
+      value: { choice: 'toggle-state', target: 'btn/勾选框', property: 'selected' } }],
+  });
+  // 关键：答案生成的 bindings 原样回炉 compile，必须编译通过且动作归一化
+  const recompiled = compileOnePage(mkDoc(), { config: answered });
+  assert.equal(recompiled.ok, true, JSON.stringify(recompiled.issues?.slice(0, 5)));
+  const node = recompiled.nodes.find((n) => n.id === 'chk1');
+  assert.equal(node.action.type, 'toggle-state');
+  assert.equal(node.action.targets.length, 1);
+  assert.equal(node.action.value, undefined);
+});
+
 test('applyAnswers 拒绝缺参的关闭弹窗/勾选/视频答案', () => {
   const inventory = compileDoc([btn('b3', 'hot/视频播放区域')], {}, [btn('b1', 'btn/返回')]);
   const { questions } = { questions: numberCards(buildButtonQuestions({ pc: inventory }).questions) };
