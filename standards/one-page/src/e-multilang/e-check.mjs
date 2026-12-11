@@ -7,7 +7,7 @@ import { readRegular } from '../c-check/evidence.mjs';
 import { canonicalJson, sha256Hex } from '../canonical.mjs';
 import { checkDesignApproved } from '../d-proof.mjs';
 import { byteDigest, checkHandoff, isDigest, safeRelative } from '../handoff-check.mjs';
-import { checkedLocale } from './locale-copy-audit.mjs';
+import { checkedLocale, localeTags } from './locale-copy-audit.mjs';
 
 export const E_KIND = 'e-multilang';
 export const E_SCHEMA = 'onepage-e-multilang/v1';
@@ -35,8 +35,8 @@ export function validateDeferredRow(row) {
     && [row.viewport?.width, row.viewport?.height].every((value) => Number.isSafeInteger(value) && value > 0)
     // verifyOn 存在时必须是非空合法语言码数组；旧版 C3 义务（无 verifyOn 字段）由
     // obligationTargets 兜底展开为全 targets，不判不合式。
-    && (row.verifyOn === undefined || (Array.isArray(row.verifyOn) && row.verifyOn.length
-      && row.verifyOn.every((lang) => typeof lang === 'string' && lang)));
+    && (row.verifyOn === undefined || (Array.isArray(row.verifyOn) && row.verifyOn.length > 0
+      && row.verifyOn.every((lang) => lang === 'direct' || typeof lang === 'string' && Object.hasOwn(localeTags, lang))));
 }
 
 // 义务的验证语言展开：优先 verifyOn（路由义务=分流语言；回落义务=全 scope 目标），
@@ -45,6 +45,15 @@ export function validateDeferredRow(row) {
 // 的语言码必须在 targets（本批要产出的语言）内才算数。
 export function obligationTargetLanguages(row, targets) {
   const hasDeclared = Array.isArray(row.verifyOn) && row.verifyOn.length > 0;
+  // 篡改/错配闸：C3 写入 verifyOn 的规则是——路由义务=languages 去掉 'direct'（分流语言），
+  // 回落义务=全 scope 目标。verifyOn 声明了语言、却与义务自身分流语言（languages 去掉 direct）
+  // 零交集，说明义务行被改写或来源错误：拒绝，绝不让它走「scope 外跳过」的静默通道。
+  if (hasDeclared) {
+    const routing = new Set((row.languages ?? []).filter((lang) => lang !== 'direct'));
+    if (routing.size && !row.verifyOn.some((lang) => lang !== 'direct' && routing.has(lang))) {
+      throw new Error('外语弹窗核验义务 verifyOn 与分流语言不符（数据矛盾）：' + row.overlayId);
+    }
+  }
   const declared = hasDeclared ? row.verifyOn : targets;
   const expanded = [...new Set(declared.filter((lang) => lang !== 'direct' && targets.includes(lang)))];
   // verifyOn 声明的语言一个都不在本批 targets：该义务验证所需语言未上架，本批无从验证，

@@ -531,3 +531,29 @@ test('alphaOver 与浏览器 canvas source-over 合成一致（≤1 色阶容差
       `channel ${channel}: 浏览器 ${browserPixel[channel]} vs alphaOver ${localPixel[channel]}`);
   }
 });
+
+// —— 收口复审闸：verifyOn 白名单与分流一致性 ——
+
+test('overlay-deferred validateDeferredRow：verifyOn 含非法语言码即不合式（防 xx 静默跳过）', () => {
+  const base = { overlayId: 'modal-en', end: 'pc', nodeId: '2:2', languages: ['en'],
+    figmaReferenceSha256: 'a'.repeat(64), referenceSha256: 'a'.repeat(64), viewport: { width: 1, height: 1 } };
+  assert.equal(validateDeferredRow({ ...base, verifyOn: ['en'] }), true);
+  assert.equal(validateDeferredRow({ ...base, verifyOn: ['tw', 'en', 'kr'] }), true);
+  assert.equal(validateDeferredRow({ ...base }), true, '旧版无 verifyOn 向后兼容');
+  // 根本不存在的语言码：不合式（否则整条义务走 scope 外静默跳过）。
+  assert.equal(validateDeferredRow({ ...base, verifyOn: ['xx'] }), false);
+  assert.equal(validateDeferredRow({ ...base, verifyOn: ['en', 'xx'] }), false);
+  assert.equal(validateDeferredRow({ ...base, verifyOn: ['cn'] }), true, 'cn 是合法语言码（虽然实践中不该出现）');
+  assert.equal(validateDeferredRow({ ...base, verifyOn: [] }), false, '空数组不合式（空=缺失语义，只能省略字段）');
+});
+
+test('overlay-deferred obligationTargetLanguages：verifyOn 与分流语言零交集必须抛（防改写子集绕过）', () => {
+  // 路由义务 languages=['direct','en']：verifyOn=['kr'] 与分流语言零交集——篡改/错配必须抛。
+  assert.throws(() => obligationTargetLanguages({ overlayId: 'modal-x', languages: ['direct', 'en'], verifyOn: ['kr'] }, ['kr']), /分流语言不符/);
+  // 分流一致：verifyOn=['en'] 放行。
+  assert.deepEqual(obligationTargetLanguages({ overlayId: 'modal-x', languages: ['direct', 'en'], verifyOn: ['en'] }, ['en', 'kr']), ['en']);
+  // 回落义务 languages=['direct']（无分流语言）：任意 verifyOn 都是合法白名单展开。
+  assert.deepEqual(obligationTargetLanguages({ overlayId: 'modal-x', languages: ['direct'], verifyOn: ['kr'] }, ['en', 'kr']), ['kr']);
+  // 分流子集收缩 scope 外的跳过不受影响：verifyOn 与分流一致但语言未上架——返回空。
+  assert.deepEqual(obligationTargetLanguages({ overlayId: 'modal-x', languages: ['direct', 'kr'], verifyOn: ['kr'] }, ['en']), []);
+});
