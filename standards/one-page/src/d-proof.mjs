@@ -1,6 +1,6 @@
 import { pixelScope } from './c-check/pixel-scope.mjs';
 import { basename, dirname } from 'node:path';
-import { parameters, pixelDifferenceLimit } from '../../stop1-figma-pixel/tool/src/one-page-pixel.mjs';
+import { loadPagePixelApi, pagePixelsPass, parameters, pixelDifferenceLimit } from '../../stop1-figma-pixel/tool/src/one-page-pixel.mjs';
 import { canonicalJson, sha256Hex } from './canonical.mjs';
 import { byteDigest, isDigest } from './handoff-check.mjs';
 import { assertSeparated, checkSinglePageEntry, readRegular } from './c-check/evidence.mjs';
@@ -15,6 +15,7 @@ export function requireD(condition, message) {
 
 export function verifyPixels(report, root) {
   const navigation = report.navigationSelection;
+  let pixelApi;
   for (const pixel of report.pixels) {
     const { engine, binding, viewport, imageSize, region, referenceSha256, screenshotSha256, textMasks, designMasks } = pixel;
     const confirmed = navigation?.cases.find(row=>row.screenId===pixel.screenId && row.caseId===pixel.caseId);
@@ -46,6 +47,12 @@ export function verifyPixels(report, root) {
         && bytes.toString('ascii', 12, 16) === 'IHDR' && same([bytes.readUInt32BE(16), bytes.readUInt32BE(20)], size)
         && byteDigest(bytes) === report.evidence[pixel.artifacts[role]].sha256, '缺当前版非空三图或截图尺寸不符');
       if (!region && role !== 'diff') requireD(byteDigest(bytes) === (role === 'reference' ? referenceSha256 : screenshotSha256), '整屏图与像素输入不符');
+    }
+    if (Math.max(...size) <= 64) {
+      pixelApi ??= loadPagePixelApi();
+      const masks = [...(textMasks ?? []), ...(designMasks ?? [])].flatMap((item) => Array.isArray(item?.rect) ? [item.rect] : []);
+      const read = (role) => pixelApi.PNG.sync.read(readRegular(root, pixel.artifacts[role]));
+      requireD(pagePixelsPass(pixelApi, read('reference'), read('actual'), masks), '小元素差异不在图形边缘，或是整数像素错位');
     }
   }
 }

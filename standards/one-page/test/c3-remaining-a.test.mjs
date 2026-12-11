@@ -118,13 +118,29 @@ test('小元素抗锯齿放行，整数错位、缺图、换图和大图差异�
     const on = X >= 4 && X < w - 4 && y >= 4 && y < w - 4 && !(X >= 10 && X < w - 10 && y >= 10 && y < w - 10);
     return on ? [20, 30, 160] : [240, 240, 245];
   });
-  const noise = (base) => paint(base.width, base.height, (x, y) => {
+  const copyOf = (base, edits) => paint(base.width, base.height, (x, y) => {
+    const edited = edits.find((spot) => spot.x === x && spot.y === y);
+    if (edited) return edited.color;
     const i = (y * base.width + x) * 4;
-    const edge = x < 2 || y < 2 || x > base.width - 3 || y > base.height - 3;
-    return edge && (x * 3 + y) % 4 === 0
-      ? [Math.min(255, base.data[i] + 50), Math.min(255, base.data[i + 1] + 40), base.data[i + 2]]
-      : [base.data[i], base.data[i + 1], base.data[i + 2]];
+    return [base.data[i], base.data[i + 1], base.data[i + 2]];
   });
+  const fringe = (base) => {
+    const edge = new Uint8Array(base.width * base.height);
+    for (let y = 0; y < base.height; y += 1) for (let x = 0; x < base.width; x += 1) {
+      const i = (y * base.width + x) * 4;
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= base.width || ny >= base.height) continue;
+        if (base.data[i] !== base.data[(ny * base.width + nx) * 4]) { edge[y * base.width + x] = 1; break; }
+      }
+    }
+    const ring = [];
+    for (let y = 1; y < base.height - 1; y += 1) for (let x = 1; x < base.width - 1; x += 1) {
+      if (edge[y * base.width + x]) continue;
+      if ([[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dy]) => edge[(y + dy) * base.width + x + dx])) ring.push({ x, y, color: [0, 255, 0] });
+    }
+    return copyOf(base, ring.slice(0, 55));
+  };
   const compare = async (baseline, actual) => {
     const reference = PNG.sync.write(baseline);
     const screenshot = PNG.sync.write(actual);
@@ -134,7 +150,8 @@ test('小元素抗锯齿放行，整数错位、缺图、换图和大图差异�
   const icon = glyph(27);
   const wide = paint(100, 100, (x, y) => (y * 100 + x < 700 ? [0, 0, 0] : [255, 255, 255]));
   const cases = [
-    [icon, noise(icon), 'pass'],
+    [icon, fringe(icon), 'pass'],
+    [icon, copyOf(icon, Array.from({ length: 50 }, (_, n) => ({ x: 5 + n % 5, y: 6 + (n / 5 | 0), color: [200, 20, 20] }))), 'fail'],
     [icon, glyph(27, 1), 'fail'],
     [icon, paint(27, 27, () => [255, 255, 255]), 'fail'],
     [icon, paint(27, 27, (x, y) => (Math.hypot(x - 13, y - 13) < 8 ? [200, 20, 20] : [240, 240, 245])), 'fail'],

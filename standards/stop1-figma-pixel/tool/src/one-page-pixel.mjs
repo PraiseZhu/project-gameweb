@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { compareImages, comparePngs, loadPngApi, readPng } from './png-compare.mjs';
 import { resolveModule } from './resolve-playwright.mjs';
@@ -30,11 +31,70 @@ function explainedByIntegerShift(api, baseline, actual) {
   return false;
 }
 
+function colorGap(data, i, j) {
+  let sum = 0;
+  for (let channel = 0; channel < 4; channel += 1) { const delta = data[i + channel] - data[j + channel]; sum += delta * delta; }
+  return Math.sqrt(sum) / 510;
+}
+
+function graphicEdge(image) {
+  const { width, height, data } = image;
+  const edge = new Uint8Array(width * height);
+  for (let y = 0; y < height; y += 1) for (let x = 0; x < width; x += 1) {
+    const index = (y * width + x) * 4;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nx = x + dx, ny = y + dy;
+      if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+      if (colorGap(data, index, (ny * width + nx) * 4) > parameters.threshold) { edge[y * width + x] = 1; break; }
+    }
+  }
+  return edge;
+}
+
+function onlyGraphicEdge(baseline, result) {
+  const edge = graphicEdge(baseline);
+  const { width, height } = baseline;
+  const near = (x, y) => {
+    for (let dy = -1; dy <= 1; dy += 1) for (let dx = -1; dx <= 1; dx += 1) {
+      const nx = x + dx, ny = y + dy;
+      if (nx >= 0 && ny >= 0 && nx < width && ny < height && edge[ny * width + nx]) return true;
+    }
+    return false;
+  };
+  let seen = 0;
+  for (let y = 0; y < height; y += 1) for (let x = 0; x < width; x += 1) {
+    const index = (y * width + x) * 4;
+    const pixel = result.diff.data;
+    if (pixel[index] !== 255 || pixel[index + 1] !== 0 || pixel[index + 2] !== 0 || pixel[index + 3] !== 255) continue;
+    seen += 1;
+    if (!near(x, y)) return false;
+  }
+  return seen === result.bad;
+}
+
 function pixelPasses(api, baseline, actual, result) {
   const ratio = result.bad / result.total;
   if (ratio <= parameters.maxDifference) return true;
   if (ratio > ELEMENT_DIFFERENCE || Math.max(baseline.width, baseline.height) > 64) return false;
-  return !explainedByIntegerShift(api, baseline, actual);
+  if (explainedByIntegerShift(api, baseline, actual)) return false;
+  return onlyGraphicEdge(baseline, result);
+}
+
+export function loadPagePixelApi() {
+  const pngPath = resolveModule('pngjs');
+  const { PNG } = createRequire(pngPath)(pngPath);
+  const pixelPath = resolveModule('pixelmatch');
+  const loaded = createRequire(pixelPath)(pixelPath);
+  const pixelmatch = loaded.default ?? loaded;
+  if (typeof pixelmatch !== 'function') throw new Error('one-page 模式需要可用的 pixelmatch，不回退比较引擎');
+  return { PNG, pixelmatch };
+}
+
+export function pagePixelsPass(api, baseline, actual, masks = []) {
+  const result = comparePngs({ PNG: api.PNG, pixelmatch: api.pixelmatch, baseline, actual, masks,
+    threshold: parameters.threshold, maxMaskRatio: parameters.maxMaskRatio });
+  if (result.status !== 'OK' || !Number.isSafeInteger(result.total) || result.total < 1) return false;
+  return pixelPasses(api, baseline, actual, result);
 }
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const validDigest = (value) => /^[0-9a-f]{64}$/.test(value);
