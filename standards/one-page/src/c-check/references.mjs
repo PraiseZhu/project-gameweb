@@ -7,7 +7,7 @@ import { sha256Hex } from '../canonical.mjs';
 import { dirname, basename, resolve } from 'node:path';
 import { byteDigest } from '../handoff-check.mjs';
 import { assertSeparated, readRegular } from './evidence.mjs';
-import { caseTargetRegion, criticalModules, initialPaginationPages, overlayExceptions, panelGeometry, pixelScope, targetRegion } from './pixel-scope.mjs';
+import { caseTargetRegion, criticalModules, initialPaginationPages, overlayCases, overlayExceptions, overlayViewport, panelGeometry, pixelScope, REFERENCE_VIEWPORTS, targetRegion } from './pixel-scope.mjs';
 import { canonicalJson } from '../canonical.mjs';
 import { approvedDesignRegions } from '../c-patch-design.mjs';
 import { finding } from './static-audit.mjs';
@@ -97,7 +97,40 @@ export function checkedReferences(path, digest, meta, pack, findings, tweaks = [
     throw new Error('参考索引缺当前 Figma fileVersion');
   }
   const cases = [];
+  // issue #251：弹窗参考条目独立校验。可打开弹窗清单由 C2 集中配置的 open-modal
+  // 动作权威推导，references.json 必须为每一个弹窗出图——缺条目不是「没有弹窗」
+  // 而是 not_run，绝不能静默当作通过。
+  const expectedOverlays = overlayCases(meta, config ?? {});
+  const overlayRefs = [];
+  const overlayItems = index.screens.filter((item) => typeof item?.overlayId === 'string');
+  const seenOverlays = new Set();
+  for (const item of overlayItems) {
+    const expected = expectedOverlays.find((row) => row.end === item.end && row.overlayId === item.overlayId);
+    if (!expected || seenOverlays.has(item.overlayId) || item.nodeId !== expected.nodeId
+      || !/^modal-/.test(item.overlayId) || item.caseId !== 'overlay') throw new Error('弹窗参考条目越出范围或重复');
+    seenOverlays.add(item.overlayId);
+    const viewport = overlayViewport(expected, REFERENCE_VIEWPORTS);
+    if (!same(item.viewport, viewport) || item.viewport.width !== viewport.width) throw new Error('弹窗参考视口与设计缩放不符');
+    if (!same(item.languages, expected.languages) || item.verifyIn !== expected.verifyIn
+      || !same(item.designBox, expected.designBox)) throw new Error('弹窗参考缺同版语言分流绑定');
+    const reference = readRegular(directory, item.path);
+    if (byteDigest(reference) !== item.sha256) throw new Error('弹窗参考图 SHA-256 不符');
+    if (reference.length < 33 || reference.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a'
+      || reference.toString('ascii', 12, 16) !== 'IHDR'
+      || reference.readUInt32BE(16) !== viewport.width || reference.readUInt32BE(20) !== viewport.height) {
+      throw new Error('弹窗参考图 PNG 尺寸与视口不符');
+    }
+    overlayRefs.push({ ...item, reference, domId: item.overlayId, screenId: item.overlayId, caseId: 'overlay',
+      viewport, frameWidth: viewport.width, frameHeight: viewport.height });
+  }
+  for (const row of expectedOverlays) {
+    if (!seenOverlays.has(row.overlayId)) {
+      findings.push(finding('D04', row.overlayId + ':overlay', 'not_run',
+        '缺同版弹窗参考图；请先运行 npm run c:references 生成 references.json 并传入 --references/--references-sha256'));
+    }
+  }
   for (const item of index.screens) {
+    if (typeof item?.overlayId === 'string') continue;
     const state = item.state ?? null;
     const entry = required.find(({ screen, tab, caseId, evidenceType }) => screen.end === item.end && screen.nodeId === item.nodeId
       && (evidenceType ? caseId === item.caseId && evidenceType === item.evidenceType : state ? state.kind === 'tab' && tab?.nodeId === state.tabId : !tab));
@@ -224,5 +257,6 @@ export function checkedReferences(path, digest, meta, pack, findings, tweaks = [
   for (const { screen, caseId } of required) if (!cases.some((item) => item.domId === screen.domId && item.caseId === caseId)) {
     findings.push(finding('D04', screen.domId + ':' + caseId, 'not_run', '缺同版必验视觉状态参考图；请先运行 npm run c:references 生成 references.json 并传入 --references/--references-sha256'));
   }
+  cases.overlayRefs = overlayRefs;
   return cases;
 }

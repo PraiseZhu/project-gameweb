@@ -1,5 +1,10 @@
 import { resolveNodeElements } from '../foreground-layout.mjs';
 
+export const REFERENCE_VIEWPORTS = Object.freeze({
+  pc: Object.freeze({ width: 1920, height: 1080, scale: '0.5' }),
+  mobile: Object.freeze({ width: 750, height: 1624, scale: '1' }),
+});
+
 export function pixelScope(meta) {
   if (meta.nodes.some((node) => node.panelState || node.capturePrecondition)) return instancePixelScope(meta);
   const screens = meta.nodes.filter((node) => node.role === 'sec');
@@ -225,6 +230,60 @@ export function affectedDomIds(page, delta, material) {
     for (const target of targets) if (target.role !== 'sec') ids.add(target.domId);
   }
   return [...ids].sort();
+}
+
+/**
+ * issue #251：可打开弹窗（modal）的像素必验清单。
+ * 来源是 C2 集中配置里真实声明的 open-modal/open-menu 动作 targets 与 langTargets，
+ * 只认 meta 里确实存在、role='modal' 的节点；菜单面板（data-menu）不是全屏弹窗，
+ * 由 D08 菜单实测覆盖，不在本清单。
+ * 返回 { end, overlayId(domId), nodeId, languages, verifyIn }：
+ * - languages：langTargets 里哪些语言命中该弹层（含通过 targets[0] 直连的 'direct'）；
+ * - verifyIn：当前页面语言 langTargets 命中时 'current-language'，
+ *   否则 'any-page'（弹层 DOM 与素材不随页面语言变化，基础语言页可实测全部分流目标，
+ *   E/F 多语言页复核交互入口；绝不允许「不在当前语言开放」就跳过不验）。
+ */
+export function overlayCases(meta, config) {
+  if (!Array.isArray(meta?.nodes) || !config?.actions) return [];
+  const modals = new Map(meta.nodes.filter((node) => node.role === 'modal').map((node) => [node.domId, node]));
+  const rows = new Map();
+  for (const action of Object.values(config.actions)) {
+    if (!['open-modal', 'open-menu'].includes(action?.type)) continue;
+    const targets = new Map();
+    for (const domId of action.targets ?? []) {
+      if (modals.has(domId)) targets.set(domId, (targets.get(domId) ?? new Set()).add('direct'));
+    }
+    for (const [lang, domId] of Object.entries(action.langTargets ?? {})) {
+      if (modals.has(domId)) targets.set(domId, (targets.get(domId) ?? new Set()).add(lang));
+    }
+    for (const [domId, languages] of targets) {
+      const existing = rows.get(domId) ?? { languages: new Set() };
+      for (const lang of languages) existing.languages.add(lang);
+      rows.set(domId, existing);
+    }
+  }
+  const cases = [];
+  for (const [domId, row] of rows) {
+    const node = modals.get(domId);
+    if (!(node.designBox?.w > 0) || !(node.designBox?.h > 0)) continue;
+    const languages = [...row.languages].sort();
+    cases.push({ end: node.end, overlayId: domId, nodeId: node.nodeId, designBox: node.designBox,
+      languages, direct: row.languages.has('direct'),
+      verifyIn: row.languages.has(config.language) || row.languages.has('direct') ? 'current-or-direct' : 'foreign-target' });
+  }
+  cases.sort((a, b) => a.end.localeCompare(b.end) || a.overlayId.localeCompare(b.overlayId));
+  return cases;
+}
+
+/**
+ * 弹窗参考视口：与屏参考同一套口径（viewportFor）——视口高度取设计高按宽缩放，
+ * 保证页面 rem 换算恰好落在参考像素尺寸上，合成对齐是整数像素。
+ */
+export function overlayViewport(caseRow, referenceViewports) {
+  const base = referenceViewports[caseRow.end];
+  if (!base) throw new Error('未知端别：' + caseRow.end);
+  const scale = base.width / caseRow.designBox.w;
+  return { width: base.width, height: Math.round(caseRow.designBox.h * scale) };
 }
 
 export const hasHiddenPaginationEvidence = (rows, { end, screen, caseId }, actionId, action) =>

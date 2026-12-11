@@ -12,14 +12,12 @@ import { parseArgs } from 'node:util';
 import { prepareEnv } from './a-scope.mjs';
 import { fetchFigmaRenderBatch } from './figma-access.mjs';
 import { byteDigest, checkHandoff, endFile, HANDOFF_CONSUMER, isDigest, PACK_FILES, safeRelative } from './handoff-check.mjs';
-import { caseTargetRegion, criticalModules, initialPaginationPages, overlayExceptions, panelGeometry, pixelScope } from './c-check/pixel-scope.mjs';
+import { caseTargetRegion, criticalModules, initialPaginationPages, overlayCases, overlayExceptions, overlayViewport, panelGeometry, pixelScope, REFERENCE_VIEWPORTS } from './c-check/pixel-scope.mjs';
 import { allNodesOf } from '../../figma-naming/tool/src/inventory.mjs';
 
+export { REFERENCE_VIEWPORTS };
+
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-export const REFERENCE_VIEWPORTS = Object.freeze({
-  pc: Object.freeze({ width: 1920, height: 1080, scale: '0.5' }),
-  mobile: Object.freeze({ width: 750, height: 1624, scale: '1' }),
-});
 
 // worktree 中 .env 不入库：优先本仓 standards/figma-naming/tool/.env，
 // 逐级向上回退到主仓同名文件；显式 --env-file / envDir 优先，行为不变。
@@ -298,6 +296,13 @@ export async function runCReferences(options = {}) {
   const config = readPageConfig(packDir);
   verifyInstanceReferences(meta, handoff);
   const cases = referenceCases(meta, config);
+  // issue #251：可打开弹窗（open-modal 动作 targets/langTargets 命中的 modal）逐一出
+  // Figma 参考图，PC/手机各按自己的节点出图；语言分流弹层每个语言目标各一张
+  // （它们本来就是不同的 modal 节点）。弹层帧在稿上就是屏尺寸/对话尺寸的一帧，
+  // C3 用运行时 openOverlay 真开弹层后与之逐像素复比。截屏合成（遮罩、底层页面）
+  // 由 C3 按锁定规则完成，不在导出期预合成。
+  const overlayRows = overlayCases(meta, config ?? {}).map((row) => ({
+    ...row, viewport: overlayViewport(row, REFERENCE_VIEWPORTS), key: row.end + '-' + row.overlayId + '-overlay' }));
   const inventories = Object.fromEntries(handoff.ends.map(end => [end,JSON.parse(handoff.payloads.get(endFile(end))).inventory]));
   const scaleGroups = new Map();
   const addRender = (scale,nodeId,bounds = 'layout') => {
@@ -306,6 +311,7 @@ export async function runCReferences(options = {}) {
     scaleGroups.get(key).add(nodeId);
   };
   const obligations = JSON.parse(handoff.payloads.get(PACK_FILES.obligations) ?? 'null');
+  for (const row of overlayRows) addRender(viewportFor(row.end).scale, row.nodeId);
   for (const row of cases) {
     const {entry,item,arrows}=row;
     row.indicators=indicatorPlans({meta,state:entry,viewport:item.viewport,config,inventories,obligations});
@@ -412,6 +418,21 @@ export async function runCReferences(options = {}) {
       if (!safeRelative(rel) || !rel.startsWith('refs/')) fail('非法参考图路径：' + rel);
       writeFileSync(join(scratch, rel), bytes, { flag: 'wx' });
       screens.push({ ...item, ...(disabledArrows ? {disabledArrows} : {}), ...(navigationSelection ? {navigationSelection} : {}), ...(indicatorEvidence ? {indicatorEvidence} : {}), sha256: byteDigest(bytes) });
+    }
+    for (const row of overlayRows) {
+      const rel = 'refs/' + row.key + '.png';
+      const bytes = rendered.get(viewportFor(row.end).scale + ':layout:' + row.nodeId);
+      if (!bytes?.length) fail('缺弹窗参考图：' + row.overlayId + '（' + row.nodeId + '）');
+      const size = pngSize(bytes);
+      if (!size || size.width !== row.viewport.width || size.height !== row.viewport.height) {
+        fail(`弹窗参考图尺寸不符：${row.nodeId} 期望 ${row.viewport.width}x${row.viewport.height}，实际 ${size ? size.width + 'x' + size.height : '非 PNG'}`);
+      }
+      if (!safeRelative(rel)) fail('非法参考图路径：' + rel);
+      writeFileSync(join(scratch, rel), bytes, { flag: 'wx' });
+      screens.push({ end: row.end, nodeId: row.nodeId, overlayId: row.overlayId, path: rel,
+        viewport: row.viewport, caseId: 'overlay',
+        languages: row.languages, verifyIn: row.verifyIn, designBox: row.designBox,
+        sha256: byteDigest(bytes) });
     }
     if (compositionErrors.length) fail(compositionErrors.join('；'),'reference-layer-unreproducible');
     const index = {

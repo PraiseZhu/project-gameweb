@@ -244,10 +244,19 @@ async function auditRound(options, round) {
         // 面积上限（issue #231-4；满文字小按钮本就无法做文字像素核验，责任由 D02/字体承接）。
         const targetMeta = target.domId !== item.domId
           ? meta.nodes.find((row) => row.domId === target.domId && row.end === item.end) : null;
+        // issue #251：弹窗整帧复比时，弹窗后代的 live 文本同为「区域自身文字」——
+        // 弹窗本来就以文字为主（预约条款/表单），按外来遮罩计 40% 上限会把合法
+        // 文字对话框整块打成 not_run。责任承接与区域复比相同：liveTextProof 验证
+        // + 元素盒几何核验 + D02/字体。
+        const overlayHost = item.overlayId
+          ? meta.nodes.find((row) => row.domId === item.overlayId && row.end === item.end) : null;
         const ownTextDomIds = targetMeta
           ? meta.nodes.filter((row) => row.end === item.end && row.text?.trim() && (row.ancestors ?? []).includes(targetMeta.nodeId))
               .map((row) => row.domId)
-          : [];
+          : overlayHost
+            ? meta.nodes.filter((row) => row.end === item.end && row.text?.trim() && (row.ancestors ?? []).includes(overlayHost.nodeId))
+                .map((row) => row.domId)
+            : [];
         const designMasks = target.region || item.panelSize ? [] : item.approved.map(({ domId, rect, digest }) => ({ rect,
           evidence:{ binding, kind:'designer-confirmed', domId, digest } }));
         return { ...await compareOnePage({ reference: item.reference, screenshot, region: target.region,

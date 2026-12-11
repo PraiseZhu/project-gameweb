@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import { foregroundPieceBoxes, hasHiddenPaginationEvidence, pixelScope } from './pixel-scope.mjs';
 import { auditPaging, observeIndicatorCount } from './pagination-audit.mjs';
 import { fullscreenModal, soleCornerClose, visibleBackdrop } from '../c-page-render.mjs';
+import { compositeOverlayReference, overlayPlacement } from './overlay-reference.mjs';
 
 export const ASSET_MEDIA_TYPES = Object.freeze({ svg: 'image/svg+xml', webp: 'image/webp', png: 'image/png' });
 
@@ -150,7 +151,12 @@ async function liveTextProof(page, context, screen, meta) {
   // 都要提供设计几何锚定的遮罩，否则文字区永远假红（issue #231-4）。
   // 遮罩只在使用时被认可：文字内容与 trace 一致、字体已加载、无溢出、字形墨迹
   // 不越出设计框派生的遮罩矩形；不满足即抛错不放行。
-  const traces = meta.nodes.filter((row) => row.end === screen.end && row.module === screen.nodeId
+  // screen.overlayNodeId 存在时按弹窗内部取 live 文本（issue #251：弹窗节点 module=null，
+  // 归属按祖先链而不是 module 判定）；否则按屏 module 归属，口径不变。
+  const inScope = screen.overlayNodeId
+    ? (row) => (row.ancestors ?? []).includes(screen.overlayNodeId)
+    : (row) => row.module === screen.nodeId;
+  const traces = meta.nodes.filter((row) => row.end === screen.end && inScope(row)
     && row.domId?.startsWith('copy-') && !String(row.domId).includes('-dropmenu-') && row.text?.trim() && !row.asset && !['bg', 'kv'].includes(row.role));
   if (!traces.length && !screen.textMasks?.length) return [];
   const declared = new Map((screen.textMasks ?? []).map((row) => [row.domId, row]));
@@ -161,12 +167,14 @@ async function liveTextProof(page, context, screen, meta) {
     await session.send('DOM.enable');
     await session.send('CSS.enable');
     const { root } = await session.send('DOM.getDocument');
-    const result = [];
+    // 第一遍：测量全部目标。字体回落按「同一段文字用了非自定义平台字体」判定。
+    const normNl = (value) => String(value ?? '').replace(/\r\n/g, '\n');
+    const entries = [];
     for (const target of targets) {
       const declaredMask = declared.get(target);
       const mask = declaredMask ?? { domId: target, rect: null };
       if (!declaredMask && !traces.some((row) => row.domId === target)) continue;
-      const trace = meta.nodes.find((row) => row.domId === mask.domId && row.end === screen.end && row.module === screen.nodeId);
+      const trace = meta.nodes.find((row) => row.domId === mask.domId && row.end === screen.end && inScope(row));
       if (!trace?.text?.trim() || trace.asset || ['bg','kv'].includes(trace.role)) throw new Error('遮罩对象不是选定屏的 live 文本');
       const selector = idSelector(mask.domId);
       const { nodeId } = await session.send('DOM.querySelector', { nodeId: root.nodeId, selector });
@@ -185,21 +193,49 @@ async function liveTextProof(page, context, screen, meta) {
         });
         const shown = node.matches?.('input,textarea') ? (node.getAttribute('placeholder') ?? '') : node.textContent;
         return { text: shown.trim(), visible: node.checkVisibility(), overflow: node.scrollWidth > node.clientWidth + 1,
-          font: copy, weight: style.fontWeight, loaded,
+          font: copy, weight: style.fontWeight, loaded, input: node.matches?.('input,textarea') === true,
           ink: [ink.x, ink.y, ink.right, ink.bottom], box: [box.x, box.y, box.right, box.bottom] };
       });
       if (!measured.visible) continue; // 隐藏的 live 文本（折叠面板内）不出现在截图，无需遮罩
+      const textOk = normNl(measured.text) === normNl(trace.text.trim());
+      const fontOk = measured.loaded && fonts.length > 0 && fonts.every((font) => font.isCustomFont);
+      entries.push({ mask, trace, measured, fonts, textOk, fontOk });
+    }
+    // issue #251：外语分流弹窗的文字在基础语言页必然回落系统字体（基础页按设计
+    // 只打包基础语言字体）。此时整层文字的墨迹测量都没有设计意义——一部分回落
+    // 一部分不回落的混合态更无法逐枚判定，所以同层统一按元素盒遮罩（元素盒是
+    // 设计锁定的 CSS 盒，不随排版漂移），非文字区照常逐像素复比，字形核验留待
+    // E/F 对应语言页补验。回落证据写进遮罩行（deferred:'font-deferred'）。
+    const overlayDeferred = Boolean(screen.overlayNodeId)
+      && entries.some((entry) => entry.textOk && !entry.measured.input && !entry.fontOk);
+    const result = [];
+    for (const { mask, measured, fonts, textOk, fontOk } of entries) {
+      const box = measured.box;
+      const boxRect = [Math.floor(box[0]) - 1, Math.floor(box[1]) - 1,
+        Math.ceil(box[2]) + 1 - (Math.floor(box[0]) - 1), Math.ceil(box[3]) + 1 - (Math.floor(box[1]) - 1)];
+      // 元素盒设计锁定遮罩适用两类（见上注释）：input 原生 placeholder，与弹窗
+      // 字体回落整体缓验。两者都要求同版文字正确、无溢出——溢出意味着排版已经
+      // 突破设计框，那是真错，不能遮。
+      const deferredInput = measured.input === true;
+      const deferredFont = !deferredInput && overlayDeferred;
+      if (deferredInput || deferredFont) {
+        if (!textOk || measured.overflow) {
+          throw new Error('同版文字或溢出未通过，不遮罩：' + mask.domId);
+        }
+        const kind = deferredInput ? 'input-placeholder' : 'font-deferred';
+        result.push({ domId: mask.domId, rect: boxRect, deferred: kind, measured: { ...measured, rect: boxRect }, fonts });
+        continue;
+      }
       // 遮罩矩形取字形墨迹盒（range）向外扩 1px 光栅出血，而不是元素盒：居中文本的
       // 元素盒常远宽于文字，按元素盒遮会把整片背景图艺术抹掉（例如满宽按钮标题），
       // 既超过 mask 面积上限也丢失可验证面。墨迹盒由浏览器实测，但合法性由内容一致、
       // 字体已加载、无溢出、且墨迹不越出元素盒 4px（防字号/折行错位退缩墨迹）共同锚定。
       const ink = measured.ink;
-      const box = measured.box;
       const rect = [Math.floor(ink[0]) - 1, Math.floor(ink[1]) - 1,
         Math.ceil(ink[2]) + 1 - (Math.floor(ink[0]) - 1), Math.ceil(ink[3]) + 1 - (Math.floor(ink[1]) - 1)];
       const inkArea = (ink[2] - ink[0]) * (ink[3] - ink[1]);
       const inkOutside = ink[0] < box[0] - 4 || ink[1] < box[1] - 4 || ink[2] > box[2] + 4 || ink[3] > box[3] + 4;
-      if (measured.overflow || !measured.loaded || measured.text !== trace.text.trim()
+      if (measured.overflow || !measured.loaded || !textOk
         || !fonts.length || fonts.some((font) => !font.isCustomFont) || inkOutside || !(inkArea > 0)) {
         throw new Error('同版文字、真实字体或设计几何未通过，不遮罩：' + mask.domId + '，实测墨迹 ' + JSON.stringify(ink));
       }
@@ -2038,6 +2074,100 @@ export function shapeRuntimeVerdict(facts) {
   return { pass: true, reason: null };
 }
 
+/**
+ * issue #251：单个弹窗的像素核验流程（供 auditBrowser 主循环与测试复用）。
+ * 经运行时 openOverlay 真实开层（懒加载先行完成），对开层后整视口截图与
+ * 「底层页面实测截图 + 遮罩/实底 + Figma 弹窗参考图 alpha 合成」的期望图逐像素
+ * 复比，文字遮罩/豁免/阈值与 sec default 同一套口径。打不开、懒加载未完成、
+ * 缺参考图一律 fail 或 not_run，绝不静默当作通过。
+ */
+export async function auditOverlayReference({ page, context, overlayRef, hostScreen, meta, chromium, capture, add, screenshots, results = [] }) {
+  const target = overlayRef.overlayId + ':overlay';
+  auditLog('overlay-enter:' + overlayRef.overlayId);
+  const ready = await enterScreenState(page, { end: overlayRef.end, domId: hostScreen.domId, selectedTabs: [] });
+  await page.mouse.move(-1, -1);
+  await waitForHoverFilter(page);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await readyForCapture(page, idSelector(hostScreen.domId));
+  // 底层页面截图：非全屏弹窗合成的唯一实测底（遮罩按锁定规则乘 0.4）。
+  const baseScreenshot = await page.screenshot({ animations: 'allow', scale: 'css' });
+  await page.evaluate((id) => window.dispatchEvent(new CustomEvent('onepage-audit-open-overlay', { detail: id })), overlayRef.overlayId);
+  const overlayLocator = page.locator(idSelector(overlayRef.overlayId));
+  await overlayLocator.waitFor({ state: 'visible', timeout: 3000 }).catch(() => {});
+  const opened = await overlayLocator.isVisible();
+  if (!opened) {
+    add('D04', target + ':open', false, { overlayId: overlayRef.overlayId, reason: 'openOverlay 后弹层仍不可见' });
+    return results;
+  }
+  await page.waitForTimeout(200);
+  // 懒加载等齐：弹层内所有可见 img 必须 complete 且解码成功；完不成即「懒加载
+  // 未完成」fail，绝不拿未就绪的截屏当通过。
+  const lazy = await page.evaluate(async (id) => {
+    const host = document.getElementById(id);
+    if (!host) return { missing: true };
+    const visible = (node) => node.checkVisibility({ visibilityProperty: true }) && node.getBoundingClientRect().width > 0;
+    const images = [...host.querySelectorAll('img')].filter(visible);
+    const pendingSrc = images.filter((image) => image.hasAttribute('data-src')).length;
+    await document.fonts.ready;
+    const unfinished = [];
+    await Promise.race([
+      Promise.all(images.map((image) => Promise.race([
+        (image.complete && image.naturalWidth > 0 ? Promise.resolve() : image.decode()).catch(() => 'decode-error')
+          .then((result) => { if (result === 'decode-error' || !image.complete || !image.naturalWidth) unfinished.push(image.getAttribute('src') ?? image.dataset.src ?? '(no-src)'); }),
+        new Promise((resolve) => setTimeout(resolve, 8000)).then(() => {
+          if (!image.complete || !image.naturalWidth) unfinished.push('timeout:' + (image.getAttribute('src') ?? image.dataset.src ?? '(no-src)'));
+        }),
+      ]))),
+      new Promise((resolve) => setTimeout(resolve, 10000)),
+    ]);
+    return { total: images.length, pendingSrc, unfinished };
+  }, overlayRef.overlayId);
+  if (lazy.missing) {
+    results.push(finding('D04', target, 'not_run', '弹层节点不在页面 DOM 中'));
+    return results;
+  }
+  if (lazy.pendingSrc || lazy.unfinished.length) {
+    add('D04', target + ':lazy', false, { reason: '弹窗图片懒加载未完成', ...lazy });
+    return results;
+  }
+  await page.waitForTimeout(150);
+  const geometry = await overlayLocator.evaluate((node) => {
+    const layout = node.querySelector('.overlay-layout');
+    const box = layout?.getBoundingClientRect();
+    return box ? { x: box.x, y: box.y, width: box.width, height: box.height,
+      fullscreen: node.classList.contains('overlay-fullscreen'), viewport: { width: innerWidth, height: innerHeight } } : null;
+  });
+  if (!geometry) {
+    results.push(finding('D04', target, 'not_run', '弹层缺 overlay-layout 尺寸容器'));
+    return results;
+  }
+  const expectedW = overlayRef.frameWidth;
+  const expectedH = overlayRef.frameHeight;
+  const geometryOk = Math.abs(geometry.width - expectedW) <= 1 && Math.abs(geometry.height - expectedH) <= 1
+    && Math.abs(geometry.x - Math.max(0, (overlayRef.viewport.width - expectedW) / 2)) <= 2
+    && (!geometry.fullscreen ? Math.abs(geometry.y - Math.max(0, (overlayRef.viewport.height - expectedH) / 2)) <= 2
+      : geometry.y >= -2 && geometry.y <= 2);
+  add('D04', target + ':geometry', geometryOk, {
+    expected: { width: expectedW, height: expectedH },
+    actual: { x: geometry.x, y: geometry.y, width: geometry.width, height: geometry.height },
+    fullscreen: geometry.fullscreen });
+  const overlayScreenshot = await page.screenshot({ animations: 'allow', scale: 'css' });
+  const placement = overlayPlacement({ frameWidth: expectedW, frameHeight: expectedH,
+    viewport: overlayRef.viewport, fullscreen: geometry.fullscreen });
+  const composite = compositeOverlayReference({ baseScreenshot: geometry.fullscreen ? null : baseScreenshot,
+    overlayPng: overlayRef.reference, placement, viewport: overlayRef.viewport, fullscreen: geometry.fullscreen });
+  const liveText = await liveTextProof(page, context, { ...overlayRef, overlayNodeId: overlayRef.nodeId, nodeId: null }, meta);
+  const compositeSha = createHash('sha256').update(composite).digest('hex');
+  const overlayProof = { overlayId: overlayRef.overlayId, languages: overlayRef.languages, verifyIn: overlayRef.verifyIn,
+    figmaReferenceSha256: overlayRef.sha256, baseScreenshotSha256: geometry.fullscreen ? null : createHash('sha256').update(baseScreenshot).digest('hex'),
+    placement, fullscreen: geometry.fullscreen, compositeSha256: compositeSha, lazy };
+  screenshots.push(...await capture({ ...overlayRef, reference: composite, sha256: compositeSha,
+    local: [], textMasks: [], approved: [], requiredLocal: [], hiddenOverlays: [], skippedLocal: [] },
+    overlayScreenshot, { ...ready, chromium, liveText, overlayProof }, results));
+  auditLog('overlay-done:' + overlayRef.overlayId);
+  return results;
+}
+
 export async function auditBrowser({ root, meta, config, manifest, samples, referenceCases, sourceRails, designDialogs, capture, sourceInventories = null, dataContract = null, obligations = null }) {
   const server = createSafeStaticServer(root);
   const watchdog = setInterval(() => {}, 60000);
@@ -2995,6 +3125,26 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         }
       } catch (error) {
         results.push(finding('D04', reference.domId + ':' + reference.caseId, 'not_run', error.message));
+      } finally { await context.close(); }
+    }
+    // issue #251：弹窗内部像素核验。references.json 的弹窗条目逐一经运行时
+    // openOverlay 真实开层（懒加载先行完成），对开层后整视口截图与「底层页面
+    // 实测截图 + 遮罩/实底 + Figma 弹窗参考图 alpha 合成」的期望图逐像素复比，
+    // 文字遮罩/豁免/阈值与 sec default 同一套口径。打不开、懒加载未完成、
+    // 缺参考图一律 fail 或 not_run，绝不静默当作通过。
+    for (const overlayRef of referenceCases.overlayRefs ?? []) {
+      const target = overlayRef.overlayId + ':overlay';
+      const screensOfEnd = meta.nodes.filter((row) => row.end === overlayRef.end && row.role === 'sec');
+      if (!screensOfEnd.length) {
+        results.push(finding('D04', target, 'not_run', '弹窗所在端没有任何屏，无法打底'));
+        continue;
+      }
+      const { page, context } = await setup(overlayRef.viewport);
+      try {
+        await auditOverlayReference({ page, context, overlayRef, hostScreen: screensOfEnd[0], meta,
+          chromium: browser.version(), capture, add, screenshots, results });
+      } catch (error) {
+        results.push(finding('D04', target, 'not_run', error.message));
       } finally { await context.close(); }
     }
     if (sourceInventories && dataContract) {
