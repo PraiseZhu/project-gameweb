@@ -84,6 +84,8 @@ export function collectDataFields(inventories, { languages = [] } = {}) {
       }
     }
     for (const node of productNodes(inv)) {
+      const underPager = node.part === 'pager' || (node.ancestorIds ?? []).some((id) => byId.get(id)?.part === 'pager');
+      if (underPager) continue;
       const d = node.dataBinding;
       if (d?.path) {
         upsert({
@@ -130,6 +132,25 @@ export function collectDataFields(inventories, { languages = [] } = {}) {
     slotsByEnd: row.slotsByEnd,
     locations: row.locations.sort((a, b) => String(a.end).localeCompare(String(b.end)) || String(a.nodeId).localeCompare(String(b.nodeId))),
   }));
+}
+
+export function designHints(inventories) {
+  const pager = [];
+  const nested = [];
+  for (const end of ['pc', 'mobile']) {
+    const inv = inventories?.[end];
+    if (!inv) continue;
+    const byId = nodeById(inv);
+    for (const node of productNodes(inv)) {
+      const underPager = node.part === 'pager' || (node.ancestorIds ?? []).some((id) => byId.get(id)?.part === 'pager');
+      if (underPager && (node.dataBinding?.path || node.bindings?.field?.path || node.params?.field)) pager.push({ end, nodeId: node.id, name: node.name || '' });
+      if (['btn', 'hot'].includes(node.role) && (node.ancestorIds ?? []).some((id) => ['btn', 'hot'].includes(byId.get(id)?.role))) nested.push({ end, nodeId: node.id, name: node.name || '' });
+    }
+  }
+  return [
+    pager.length ? { kind: 'pager-field', blocking: false, message: '页码由轮播自动计算，建议设计去掉这个 @field 标签', locations: pager } : null,
+    nested.length ? { kind: 'nested-button', blocking: false, message: '按钮里的图形已并进外层，点击沿用外层按钮', locations: nested } : null,
+  ].filter(Boolean);
 }
 
 function setPath(root, tokens, value) {

@@ -23,7 +23,7 @@ import {
   discoverFonts,
   formatFontGap,
 } from './fonts-b2.mjs';
-import { buildDataContractResult } from './data-contract.mjs';
+import { buildDataContractResult, designHints } from './data-contract.mjs';
 import { compiledC2Declarations } from './c2-contract.mjs';
 import {
   unwrapSnapshot,
@@ -810,6 +810,7 @@ export function collectB2({
   for (const row of motionPatch.skipped || []) {
     todos.push(row);
   }
+  todos.push(...designHints(compiled.inventories));
 
   const b2Problems = [
     ...Object.entries(wizard.outputs).flatMap(([end, output]) => {

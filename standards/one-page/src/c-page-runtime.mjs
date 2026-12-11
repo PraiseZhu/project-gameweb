@@ -621,6 +621,9 @@ export function runtime() {
       for (const child of [...indicator.children]) if (child !== design && child !== art) child.remove();
       if (single) indicator.append(art.content.cloneNode(true));
       if (count <= 1) continue;
+      const pieces = design ? [...design.children] : [];
+      const selectedArt = pieces.find((node) => node.hasAttribute('data-ind-selected')) || pieces[0];
+      const idleArt = pieces.find((node) => node !== selectedArt) || selectedArt;
       for (let target = 0; target < count; target++) {
         const dot = document.createElement('button');
         dot.type = 'button';
@@ -628,6 +631,13 @@ export function runtime() {
         dot.dataset.carouselTarget = container.id;
         dot.setAttribute('aria-label', String(target + 1) + '/' + count);
         dot.setAttribute('aria-pressed', String(target === index));
+        const source = target === index ? selectedArt : idleArt;
+        if (source) {
+          const art = source.cloneNode(true);
+          for (const node of [art, ...art.querySelectorAll('[id]')]) node.removeAttribute('id');
+          dot.dataset.indArtwork = source === selectedArt ? 'selected' : 'idle';
+          dot.append(art);
+        }
         indicator.append(dot);
       }
     }

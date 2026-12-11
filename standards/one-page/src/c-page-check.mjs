@@ -63,7 +63,7 @@ export function checkPage({ pack, expectVersion, scopeVersion, beforePublish = f
       && Array.isArray(body.c4.affectedDomIds) && body.c4.affectedDomIds.every((id) => body.nodes.some((node) => node.domId === id))
       && stageIsPatch(pack), 'C4 缺素材变更绑定');
     const assets = assetFiles(assetBody);
-    const expected = [...pageFiles(body.baseLanguage), ...assets.map((item) => item.path)].map((path) => 'page/' + path);
+    const expected = [...new Set([...pageFiles(body.baseLanguage), ...assets.map((item) => item.path)])].map((path) => 'page/' + path);
     requireAssets(expected.every(safeRelative) && new Set(expected).size === expected.length
       && same(paths.sort(), [...expected, PAGE_META, PAGE_STAGE].sort()) && same(Object.keys(body.files).sort(), expected.sort()), 'C2 成品结构与清单不一致');
     for (const item of assets) requireAssets(same(body.files['page/' + item.path], itemDigest(item)), 'C2 素材摘要不匹配');
