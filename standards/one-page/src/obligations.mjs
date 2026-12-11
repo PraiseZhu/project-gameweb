@@ -363,7 +363,7 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
           add('panel-data',panel, needs ? 'needs_b2' : fields.length ? 'determined' : 'not_applicable',
             {...state,candidates:candidates.map(ref),fields,...(projection ? {projection} : {})},!needs && fields.length ? {fields} : null,sourceSection(owner),owner.id);
         }
-        for (const control of content.filter((node) => ['btn','hot'].includes(node.role))) {
+        for (const control of content.filter((node) => ['btn','hot'].includes(node.role) && !insideButton(node))) {
           const from = control.action ? control : byId.get(variant(control)?.id);
           // 语言行（lang-option 自称表认出的 / 人工指定 locale 的）：subject 是展平页实例，
           // 而变体内控件是组件集叶子；先按展平引用反查，再按叶子 id 回退。

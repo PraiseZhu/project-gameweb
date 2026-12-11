@@ -27,6 +27,18 @@ function write(root, path, bytes) {
   return describeFile(root, path);
 }
 
+export function dedupeStored(root, assets) {
+  const cache = new Map();
+  const point = (entry) => {
+    if (!entry?.sha256 || !entry.path) return entry;
+    const prior = cache.get(entry.sha256);
+    if (!prior) { cache.set(entry.sha256, entry.path); return entry; }
+    if (prior !== entry.path) rmSync(join(root, entry.path), { force: true });
+    return { ...entry, path: prior };
+  };
+  return assets.map((asset) => asset.original ? { ...point(asset), original: point(asset.original) } : point(asset));
+}
+
 function inLanguage(node, byId, baseLanguage) {
   requireAssets(node, 'B3 资产或字体未定位到清单节点');
   for (let current = node; current; current = byId.get(current.parentId)) {
@@ -358,7 +370,7 @@ export async function exportSelectedAssets({ scope, plans, nodes, root, options 
     assets.push({ ...facts, ...describeFile(root, path), ...image, format: 'webp', fallbackReason,
       original: { ...original, format: 'png', lossless: true, width: image.width, height: image.height } });
   }
-  return assets;
+  return dedupeStored(root, assets);
 }
 
 export async function runCAssets(options = {}) {

@@ -2,11 +2,14 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { deflateSync, brotliCompressSync } from 'node:zlib';
 import test from 'node:test';
 import { assembleDist, deliveryReadme, publishRound, put } from '../src/g-package/assemble-dist.mjs';
 import { auditCleanliness, missingParts } from '../src/g-package/cleanliness-audit.mjs';
 import { confirmG, runGPackage } from '../src/g-package/g-package.mjs';
 import { fileHashes } from '../src/e-multilang/e-check.mjs';
+import { inspectFontBytes } from '../src/font-identity.mjs';
+import { WOFF2_TAGS } from '../src/font-unpack.mjs';
 import { symlinkProbe } from './helpers/symlink.mjs';
 
 function fixture(context) {
@@ -134,6 +137,280 @@ test('G：二进制字体表偶发 \\c\\e 与随机驱动器字节不误报，�
   for (const leaked of ['css/font/LeakUnc.ttf','css/font/LeakDrive.ttf','css/font/LeakShortDrive.ttf','css/font/LeakShortUnc.ttf']) {
     assert.equal(problems.some((row) => row.file === leaked && /本机绝对路径/.test(row.reason)), true, leaked + ': ' + JSON.stringify(problems));
   }
+});
+
+// 最小字体拼具：真实表目录（numTables、offset、length、4 字节对齐），字节内容自定。
+function buildSfnt(flavor,tableEntries) {
+  const entries = [...tableEntries].sort(([left],[right]) => left < right ? -1 : 1);
+  const numTables = entries.length;
+  const header = Buffer.alloc(12 + numTables * 16);
+  Buffer.from(flavor,'latin1').copy(header,0);
+  header.writeUInt16BE(numTables,4);
+  let cursor = header.length;
+  const parts = [header];
+  entries.forEach(([tag,data],index) => {
+    header.write(tag,12 + index * 16,'ascii');
+    header.writeUInt32BE(cursor,12 + index * 16 + 8);
+    header.writeUInt32BE(data.length,12 + index * 16 + 12);
+    parts.push(data);
+    cursor += data.length;
+    if (data.length % 4) {
+      const pad = 4 - (data.length % 4);
+      parts.push(Buffer.alloc(pad));
+      cursor += pad;
+    }
+  });
+  return Buffer.concat(parts);
+}
+
+const buildTtf = (tables) => buildSfnt('\x00\x01\x00\x00',tables);
+const buildOtf = (tables) => buildSfnt('OTTO',tables);
+
+function buildWoff(flavor,tableEntries) {
+  const entries = [...tableEntries].sort(([left],[right]) => left < right ? -1 : 1);
+  const numTables = entries.length;
+  const dirSize = 44 + numTables * 20;
+  let cursor = dirSize;
+  const rows = entries.map(([tag,data]) => {
+    const packed = deflateSync(data);
+    const compressed = packed.length < data.length;
+    const stored = compressed ? packed : Buffer.from(data);
+    const row = { tag,data,stored,compLength:compressed ? packed.length : data.length,offset:cursor };
+    cursor += row.compLength;
+    if (cursor % 4) cursor += 4 - (cursor % 4);
+    return row;
+  });
+  const header = Buffer.alloc(dirSize);
+  header.write('wOFF',0,'ascii');
+  Buffer.from(flavor,'latin1').copy(header,4);
+  header.writeUInt32BE(cursor,8);
+  header.writeUInt16BE(numTables,12);
+  rows.forEach((row,index) => {
+    const rec = 44 + index * 20;
+    header.write(row.tag,rec,'ascii');
+    header.writeUInt32BE(row.offset,rec + 4);
+    header.writeUInt32BE(row.compLength,rec + 8);
+    header.writeUInt32BE(row.data.length,rec + 12);
+  });
+  const parts = [header];
+  let position = dirSize;
+  for (const row of rows) {
+    if (position < row.offset) { parts.push(Buffer.alloc(row.offset - position)); position = row.offset; }
+    parts.push(row.stored);
+    position += row.stored.length;
+  }
+  const woff = Buffer.concat(parts);
+  if (woff.length < cursor) return Buffer.concat([woff,Buffer.alloc(cursor - woff.length)]);
+  return woff;
+}
+
+// WOFF2 打包器（测试用）：无变换、单块 brotli 压缩，tag 索引见 font-unpack 的 WOFF2_TAGS。
+function writeBase128(value) {
+  const bytes = [];
+  let n = value;
+  do { bytes.unshift(n & 0x7f); n = Math.floor(n / 128); } while (n > 0);
+  for (let i = 0; i < bytes.length - 1; i += 1) bytes[i] |= 0x80;
+  return Buffer.from(bytes);
+}
+
+function buildWoff2(tableEntries) {
+  const parts = [];
+  const datas = [];
+  for (const [tag,data] of tableEntries) {
+    const idx = WOFF2_TAGS.indexOf(tag);
+    const flags = idx < 0 ? 63 : tag === 'glyf' || tag === 'loca' ? (3 << 6) | idx : idx;
+    parts.push(Buffer.from([flags]));
+    if (idx < 0) parts.push(Buffer.from(tag,'ascii'));
+    parts.push(writeBase128(data.length));
+    datas.push(data);
+  }
+  const compressed = brotliCompressSync(Buffer.concat(datas));
+  const header = Buffer.alloc(48);
+  header.write('wOF2',0,'ascii');
+  header.writeUInt32BE(0x00010000,4);
+  header.writeUInt16BE(tableEntries.length,12);
+  header.writeUInt32BE(compressed.length,20);
+  const out = Buffer.concat([header,...parts,compressed]);
+  out.writeUInt32BE(out.length,8);
+  return out;
+}
+
+const utf16be = (text) => {
+  const buf = Buffer.alloc(text.length * 2);
+  for (let index = 0; index < text.length; index++) buf.writeUInt16BE(text.charCodeAt(index),index * 2);
+  return buf;
+};
+const macBytes = (text) => Buffer.from(text,'latin1');
+
+// name 表：count 条记录 + string storage。
+function buildNameTable(records) {
+  let storageLength = 0;
+  const rows = records.map(({ platform,bytes }) => {
+    const row = { platform,bytes,offset:storageLength };
+    storageLength += bytes.length;
+    return row;
+  });
+  const head = Buffer.alloc(6 + rows.length * 12);
+  head.writeUInt16BE(0,0);
+  head.writeUInt16BE(rows.length,2);
+  head.writeUInt16BE(6 + rows.length * 12,4);
+  rows.forEach((row,index) => {
+    const rec = 6 + index * 12;
+    head.writeUInt16BE(row.platform,rec);
+    head.writeUInt16BE(1,rec + 6);
+    head.writeUInt16BE(row.bytes.length,rec + 8);
+    head.writeUInt16BE(row.offset,rec + 10);
+  });
+  return Buffer.concat([head,...rows.map((row) => row.bytes)]);
+}
+
+function cffIndex(strings) {
+  if (!strings.length) return Buffer.from([0,0]);
+  const data = Buffer.concat(strings);
+  const count = strings.length;
+  const head = Buffer.alloc(3);
+  head.writeUInt16BE(count,0);
+  head[2] = 1;
+  const offsets = Buffer.alloc(count + 1);
+  let cursor = 1;
+  strings.forEach((item,index) => {
+    offsets[index] = cursor;
+    cursor += item.length;
+  });
+  offsets[count] = cursor;
+  return Buffer.concat([head,offsets,data]);
+}
+
+// CFF：header + Name INDEX + Top DICT INDEX + String INDEX，只够本扫描消费。
+function buildCffTable({ name = 'Fixture',strings = [] } = {}) {
+  const header = Buffer.from([1,0,4,4]);
+  return Buffer.concat([header,cffIndex([Buffer.from(name,'latin1')]),cffIndex([]),cffIndex(strings.map((item) => Buffer.from(item,'latin1')))]);
+}
+
+// name 表头损坏（count 虚增超出表尾）：表目录仍有效，但内部解析必须失败。
+// 存储区明文路径以 \0 起始：二进制整份扫描要求路径前是空字节边界才能命中。
+function corruptNameTable(pathText) {
+  const copy = Buffer.from(buildNameTable([{ platform:1,bytes:macBytes('\0' + pathText + '\0') }]));
+  copy.writeUInt16BE(50,2);
+  return copy;
+}
+
+// CFF String INDEX 损坏：count=2 时 3 个偏移读成 [1,2,0]（末偏移恰是明文路径的前导 \0），
+// 非递增校验必然失败且与路径内容无关；路径前仍是空字节边界，回退整份扫描能命中。
+function corruptCffTable(pathText) {
+  const header = Buffer.from([1,0,4,4]);
+  const names = cffIndex([Buffer.from('Fixture','latin1')]);
+  const emptyTop = cffIndex([]);
+  const badStrings = Buffer.concat([Buffer.from([0,2,1,1,2]),Buffer.from('\0' + pathText + '\0','latin1')]);
+  return Buffer.concat([header,names,emptyTop,badStrings]);
+}
+
+// 同一布局但 String INDEX 合法且不含路径：对照组，证明损坏用例命中的是回退扫描。
+function cleanCffTable() {
+  return buildCffTable({ name:'Fixture' });
+}
+
+// meta 表（OpenType 标准布局）：16 字节头（version=1、flags、dataOffset、numDataMaps 在 +12）
+// + DataMap 记录从 +16 起（tag + dataOffset 相对表头 + dataLength）。
+function buildMetaTable(dataMaps) {
+  const head = Buffer.alloc(16 + dataMaps.length * 12);
+  head.writeUInt32BE(1,0);
+  head.writeUInt32BE(16 + dataMaps.length * 12,8);
+  head.writeUInt32BE(dataMaps.length,12);
+  let cursor = 16 + dataMaps.length * 12;
+  const parts = [head];
+  dataMaps.forEach(({ tag,data },index) => {
+    const rec = 16 + index * 12;
+    head.write(tag,rec,'ascii');
+    head.writeUInt32BE(cursor,rec + 4);
+    head.writeUInt32BE(data.length,rec + 8);
+    parts.push(data);
+    cursor += data.length;
+  });
+  return Buffer.concat(parts);
+}
+
+// meta dataMap 越界：唯一映射指向表尾之后，结构不合法；值仍在表内，回退扫描能命中。
+function corruptMetaTable(pathText) {
+  const copy = Buffer.from(buildMetaTable([{ tag:'dlng',data:Buffer.from('\0' + pathText + '\0','latin1') }]));
+  copy.writeUInt32BE(copy.length + 64,20);
+  return copy;
+}
+
+// name 表尾截断：合法 family 记录（platform 3，UTF-16BE）在表内，第二条记录的
+// 字符串偏移指向物理表尾之后（真越界）。身份解析（宽松模式）应跳过越界记录仍识别出 family；
+// G 干净度（严格模式）必须整张表判解析失败并回退整份扫描，命中尾部的明文路径。
+function truncatedNameTable(family,pathText) {
+  const wide = utf16be(family);
+  const head = Buffer.alloc(6 + 24);
+  head.writeUInt16BE(2,2);
+  head.writeUInt16BE(6 + 24,4);
+  head.writeUInt16BE(3,6);
+  head.writeUInt16BE(1,12);
+  head.writeUInt16BE(wide.length,14);
+  head.writeUInt16BE(0,16);
+  head.writeUInt16BE(3,18);
+  head.writeUInt16BE(1,24);
+  head.writeUInt16BE(10,26);
+  head.writeUInt16BE(wide.length + 128,28);
+  return Buffer.concat([head,wide,Buffer.from('\0' + pathText + '\0','latin1')]);
+}
+
+test('G：字体只查文字信息（name/CFF/Debg/meta），字形与排版表不看，读不出表目录退回整份扫描', async (context) => {
+  const leakUtf16 = '/opt/font-build/private';
+  const leakMac = 'D:\\team\\build\\font';
+  const pathBytes = Buffer.from('\0/opt/font-build/private\0','latin1');
+  const cases = [
+    ['glyf 字形字节不报',false,() => buildTtf([['glyf',pathBytes],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['gvar 字形字节不报',false,() => buildTtf([['gvar',pathBytes],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['GPOS/GSUB 排版字节不报',false,() => buildTtf([['GPOS',pathBytes],['GSUB',pathBytes],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['name UTF-16BE 本机路径报',true,() => buildTtf([['name',buildNameTable([{ platform:3,bytes:utf16be(leakUtf16) }])]])],
+    ['name Mac 单字节本机路径报',true,() => buildTtf([['name',buildNameTable([{ platform:1,bytes:macBytes(leakMac) }])]])],
+    ['name 只有 http(s) 网址不报',false,() => buildTtf([['name',buildNameTable([{ platform:3,bytes:utf16be('https://fonts.example/license') },{ platform:1,bytes:macBytes('http://fonts.example/about') }])]])],
+    ['同内容打成 woff 结论相同',true,() => buildWoff('\x00\x01\x00\x00',[['glyf',pathBytes],['name',buildNameTable([{ platform:3,bytes:utf16be(leakUtf16) }])]])],
+    ['同内容打成 woff2 结论相同',true,() => buildWoff2([['glyf',pathBytes],['name',buildNameTable([{ platform:3,bytes:utf16be(leakUtf16) }])]])],
+    ['otf CFF String INDEX 本机路径报',true,() => buildOtf([['CFF ',buildCffTable({ strings:[leakMac] })],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['otf CFF Name INDEX 本机路径报',true,() => buildOtf([['CFF ',buildCffTable({ name:leakMac })],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['Debg 调试表本机路径报',true,() => buildTtf([['Debg',Buffer.from('{"built":"' + leakUtf16 + '"}','latin1')],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['meta 标准布局合法、dlng 值是本机路径报',true,() => buildTtf([['meta',buildMetaTable([{ tag:'dlng',data:macBytes('/opt/font-build/private') }])],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['meta 标准布局合法、dlng 值是 en-Latn 不报',false,() => buildTtf([['meta',buildMetaTable([{ tag:'dlng',data:macBytes('en-Latn') }])],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['meta numDataMaps=0 有效空表不报',false,() => buildTtf([['meta',buildMetaTable([])],['glyf',pathBytes],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['非首选 name 记录（platform 2 单字节）本机路径报',true,() => buildTtf([['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') },{ platform:2,bytes:macBytes(leakMac) }])]])],
+    ['有效空 name 表不报',false,() => buildTtf([['name',buildNameTable([])],['glyf',pathBytes]])],
+    ['目录有效但 name 内部损坏：回退整份扫描报出明文路径',true,() => buildTtf([['name',corruptNameTable('/opt/font-build/private')],['glyf',pathBytes]])],
+    ['对照组：合法且不含路径的 CFF 不报',false,() => buildOtf([['CFF ',cleanCffTable()],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['目录有效但 CFF 内部损坏（INDEX 非递增）：回退整份扫描报出明文路径',true,() => buildOtf([['CFF ',corruptCffTable('D:\\team\\build\\font')],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['空表目录（numTables=0）：回退整份扫描报出明文路径',true,() => Buffer.concat([Buffer.from('\x00\x01\x00\x00','latin1'),Buffer.from([0,0,0,16,0,0,0,0]),pathBytes])],
+    ['重复表目录：回退整份扫描报出明文路径',true,() => buildTtf([['name',corruptNameTable('/opt/font-build/private')],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['name 平台 3 奇数字节（严格模式判失败）：回退整份扫描报出明文路径',true,() => buildTtf([['name',buildNameTable([{ platform:3,bytes:macBytes('\0/opt/font-build/private\0') }])]])],
+    ['meta dataMap 越界：回退整份扫描报出明文路径',true,() => buildTtf([['meta',corruptMetaTable('/opt/font-build/private')],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['woff 损坏回退：路径只在解包后的 sfnt 里（压缩原件不含）仍报',true,() => buildWoff('\x00\x01\x00\x00',[['glyf',pathBytes],['name',corruptNameTable('/opt/font-build/private')]])],
+  ];
+  for (const [title,shouldReport,build] of cases) {
+    await context.test(title,(sub) => {
+      const root = fixture(sub);
+      put(root,'index.html','<!doctype html><link rel="stylesheet" href="css/main.css">');
+      put(root,'css/main.css','@font-face{font-family:f;src:url(font/Target.ttf)}body{font-family:f}');
+      put(root,'css/font/Target.ttf',build());
+      const files = fileHashes(root);
+      const problems = auditCleanliness(root,files).problems;
+      const hit = problems.some((row) => row.file === 'css/font/Target.ttf' && /本机绝对路径/.test(row.reason));
+      assert.equal(hit,shouldReport,JSON.stringify(problems));
+    });
+  }
+
+  await context.test('name 尾截断：身份解析宽松跳过越界记录仍识别 family，G 严格模式回退整份扫描报出路径',(sub) => {
+    const bytes = buildTtf([['name',truncatedNameTable('FamLeaked','/opt/font-build/private')]]);
+    const identity = inspectFontBytes(bytes);
+    assert.equal(identity.family,'FamLeaked',JSON.stringify({ family:identity.family,note:identity.note }));
+    const root = fixture(sub);
+    put(root,'index.html','<!doctype html><link rel="stylesheet" href="css/main.css">');
+    put(root,'css/main.css','@font-face{font-family:f;src:url(font/Target.ttf)}body{font-family:f}');
+    put(root,'css/font/Target.ttf',bytes);
+    const files = fileHashes(root);
+    const problems = auditCleanliness(root,files).problems;
+    assert.ok(problems.some((row) => row.file === 'css/font/Target.ttf' && /本机绝对路径/.test(row.reason)),JSON.stringify(problems));
+  });
 });
 
 test('G：按 JSON 和 JS 字符串语法识别转义，不放过字面 Windows 路径', (context) => {

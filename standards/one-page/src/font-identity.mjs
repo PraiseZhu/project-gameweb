@@ -14,7 +14,7 @@ function u32(buf, off) {
   return buf.readUInt32BE(off);
 }
 
-function decodeName(buf, platform) {
+export function decodeName(buf, platform) {
   if (platform === 3 || platform === 0) {
     if (buf.length % 2) return buf.toString('utf8');
     let out = '';
@@ -24,13 +24,24 @@ function decodeName(buf, platform) {
   return buf.toString('latin1').replace(/\u0000/g, '').trim();
 }
 
-function parseNameTable(buf, table) {
+// name 表逐条解码的全部记录：平台 0/3 按 UTF-16BE，其余按单字节（latin1）。
+// 身份解析只挑 pick(…) 那几条；G 干净度扫描消费全部记录的文字，同一份解码不另写。
+// 默认宽松模式与历史行为一致：单条记录越界跳过、保留其余有效记录；
+// strict 模式 fail-closed：format 非 0/1、stringOffset 出表、头损坏、任一记录越界、
+// format 1 的 langTag 记录越界、或平台 0/3 记录长度为奇数（UTF-16BE 不可能为奇数，
+// 严格模式不退回 UTF-8）都返回 null（不容忍部分读取），
+// 只有 G 干净度扫描用它区分「有效空表」与「解析失败」，据此回退整份字节扫描。
+export function nameTableRecords(buf, table, { strict = false } = {}) {
+  const invalid = strict ? null : [];
   const start = table.offset;
   const end = table.offset + table.length;
-  if (table.length < 6 || start + 6 > buf.length || end > buf.length) return {};
+  if (table.length < 6 || start + 6 > buf.length || end > buf.length) return invalid;
+  const format = u16(buf, start);
+  if (strict && format !== 0 && format !== 1) return null;
   const count = u16(buf, start + 2);
-  if (start + 6 + count * 12 > end) return {};
+  if (start + 6 + count * 12 > end) return invalid;
   const stringOffset = u16(buf, start + 4);
+  if (strict && start + stringOffset > end) return null;
   const records = [];
   for (let i = 0; i < count; i += 1) {
     const rec = start + 6 + i * 12;
@@ -41,10 +52,30 @@ function parseNameTable(buf, table) {
     const length = u16(buf, rec + 8);
     const offset = u16(buf, rec + 10);
     const from = start + stringOffset + offset;
-    if (from < start || from + length > end) continue;
+    if (from < start || from + length > end) {
+      if (strict) return null;
+      continue;
+    }
+    if (strict && (platformID === 0 || platformID === 3) && length % 2) return null;
     const value = decodeName(buf.subarray(from, from + length), platformID);
     if (value) records.push({ platformID, encodingID, languageID, nameID, value });
   }
+  if (strict && format === 1) {
+    const langCount = u16(buf, start + 6 + count * 12);
+    const langBase = start + 6 + count * 12 + 2;
+    if (langBase + langCount * 4 > end) return null;
+    for (let i = 0; i < langCount; i += 1) {
+      const length = u16(buf, langBase + i * 4);
+      const offset = u16(buf, langBase + i * 4 + 2);
+      const from = start + stringOffset + offset;
+      if (from < start || from + length > end) return null;
+    }
+  }
+  return records;
+}
+
+function parseNameTable(buf, table) {
+  const records = nameTableRecords(buf, table);
   const pick = (id) => {
     const windows = records.find((row) => row.nameID === id && row.platformID === 3 && (row.languageID === 0x0409 || row.languageID === 0x0804 || row.languageID === 0));
     const anyWin = records.find((row) => row.nameID === id && row.platformID === 3);

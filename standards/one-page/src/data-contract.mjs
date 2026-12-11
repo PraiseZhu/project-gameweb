@@ -1,9 +1,11 @@
 import { isDeepStrictEqual } from 'node:util';
 import { validateOnePageData } from '../../figma-naming/tool/src/onepage/compile.mjs';
+import { allNodesOf } from '../../figma-naming/tool/src/inventory.mjs';
 import { parseDataPath, valuesAtPath } from '../../figma-naming/tool/src/onepage/paths.mjs';
 import { sha256Hex } from './canonical.mjs';
 import { fingerprintOf } from './questions.mjs';
 import {
+  ancestorsOf,
   productNodes,
   nodeById,
   sectionNumberOf,
@@ -79,10 +81,13 @@ export function collectDataFields(inventories, { languages = [] } = {}) {
     const perPageByListId = new Map();
     for (const n of (inv.nodes || [])) {
       if (n.pagination?.kind === 'cards' && n.pagination.list?.id) {
-        perPageByListId.set(n.pagination.list.id, n.pagination.perPage);
+        const raw = n.pagination.perPage;
+        perPageByListId.set(n.pagination.list.id, raw && typeof raw === 'object' ? raw[end] : raw);
       }
     }
     for (const node of productNodes(inv)) {
+      const underPager = node.part === 'pager' || (node.ancestorIds ?? []).some((id) => byId.get(id)?.part === 'pager');
+      if (underPager) continue;
       const d = node.dataBinding;
       if (d?.path) {
         upsert({
@@ -129,6 +134,30 @@ export function collectDataFields(inventories, { languages = [] } = {}) {
     slotsByEnd: row.slotsByEnd,
     locations: row.locations.sort((a, b) => String(a.end).localeCompare(String(b.end)) || String(a.nodeId).localeCompare(String(b.nodeId))),
   }));
+}
+
+export function designHints(inventories) {
+  const pager = [];
+  const nested = [];
+  for (const end of ['pc', 'mobile']) {
+    const inv = inventories?.[end];
+    if (!inv) continue;
+    const byId = nodeById(inv);
+    for (const node of productNodes(inv)) {
+      const underPager = node.part === 'pager' || (node.ancestorIds ?? []).some((id) => byId.get(id)?.part === 'pager');
+      if (underPager && (node.dataBinding?.path || node.bindings?.field?.path || node.params?.field)) pager.push({ end, nodeId: node.id, name: node.name || '' });
+    }
+    const nodes = allNodesOf(inv);
+    const allById = new Map(nodes.map((node) => [node.id, node]));
+    const insideButton = (node) => ancestorsOf(node, allById).some((parent) => ['btn', 'hot'].includes(parent.role));
+    for (const node of nodes) {
+      if (['btn', 'hot'].includes(node.role) && insideButton(node)) nested.push({ end, nodeId: node.id, name: node.name || '' });
+    }
+  }
+  return [
+    pager.length ? { kind: 'pager-field', blocking: false, message: '页码由轮播自动计算，建议设计去掉这个 @field 标签', locations: pager } : null,
+    nested.length ? { kind: 'nested-button', blocking: false, message: '按钮里的图形已并进外层，点击沿用外层按钮', locations: nested } : null,
+  ].filter(Boolean);
 }
 
 function setPath(root, tokens, value) {

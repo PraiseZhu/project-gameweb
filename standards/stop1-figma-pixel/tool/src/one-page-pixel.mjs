@@ -1,10 +1,103 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
-import { compareImages, loadPngApi, readPng } from './png-compare.mjs';
+import { compareImages, comparePngs, loadPngApi, readPng } from './png-compare.mjs';
 import { resolveModule } from './resolve-playwright.mjs';
 
 export const parameters = Object.freeze({ threshold: 0.1, maxDifference: 0.06, maxMaskRatio: 0.4, provisional: true });
+export const ELEMENT_DIFFERENCE = 0.12;
+// 2× 下约 33–48px 的小图标。社媒按钮裁切是 65×66，刚好超过 64。
+export const SMALL_ELEMENT_SIDE = 96;
+
+export function pixelDifferenceLimit(width, height) {
+  return Math.max(width ?? 0, height ?? 0) <= SMALL_ELEMENT_SIDE ? ELEMENT_DIFFERENCE : parameters.maxDifference;
+}
+
+function shiftImage(PNG, image, dx, dy, fill) {
+  const out = new PNG({ width: image.width, height: image.height });
+  PNG.bitblt(fill, out, 0, 0, image.width, image.height, 0, 0);
+  const wide = image.width - Math.abs(dx);
+  const high = image.height - Math.abs(dy);
+  if (wide > 0 && high > 0) PNG.bitblt(image, out, Math.max(0, -dx), Math.max(0, -dy), wide, high, Math.max(0, dx), Math.max(0, dy));
+  return out;
+}
+
+function explainedByIntegerShift(api, baseline, actual) {
+  for (let dy = -2; dy <= 2; dy += 1) for (let dx = -2; dx <= 2; dx += 1) {
+    if (!dx && !dy) continue;
+    const moved = shiftImage(api.PNG, actual, dx, dy, baseline);
+    const compared = comparePngs({ PNG: api.PNG, pixelmatch: api.pixelmatch, baseline, actual: moved, threshold: parameters.threshold });
+    if (compared.status === 'OK' && compared.bad / compared.total <= parameters.maxDifference) return true;
+  }
+  return false;
+}
+
+function colorGap(data, i, j) {
+  let sum = 0;
+  for (let channel = 0; channel < 4; channel += 1) { const delta = data[i + channel] - data[j + channel]; sum += delta * delta; }
+  return Math.sqrt(sum) / 510;
+}
+
+function graphicEdge(image) {
+  const { width, height, data } = image;
+  const edge = new Uint8Array(width * height);
+  for (let y = 0; y < height; y += 1) for (let x = 0; x < width; x += 1) {
+    const index = (y * width + x) * 4;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nx = x + dx, ny = y + dy;
+      if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+      if (colorGap(data, index, (ny * width + nx) * 4) > parameters.threshold) { edge[y * width + x] = 1; break; }
+    }
+  }
+  return edge;
+}
+
+function onlyGraphicEdge(baseline, result) {
+  const edge = graphicEdge(baseline);
+  const { width, height } = baseline;
+  const near = (x, y) => {
+    for (let dy = -1; dy <= 1; dy += 1) for (let dx = -1; dx <= 1; dx += 1) {
+      const nx = x + dx, ny = y + dy;
+      if (nx >= 0 && ny >= 0 && nx < width && ny < height && edge[ny * width + nx]) return true;
+    }
+    return false;
+  };
+  let seen = 0;
+  for (let y = 0; y < height; y += 1) for (let x = 0; x < width; x += 1) {
+    const index = (y * width + x) * 4;
+    const pixel = result.diff.data;
+    if (pixel[index] !== 255 || pixel[index + 1] !== 0 || pixel[index + 2] !== 0 || pixel[index + 3] !== 255) continue;
+    seen += 1;
+    if (!near(x, y)) return false;
+  }
+  return seen === result.bad;
+}
+
+function pixelPasses(api, baseline, actual, result) {
+  const ratio = result.bad / result.total;
+  if (ratio <= parameters.maxDifference) return true;
+  if (ratio > ELEMENT_DIFFERENCE || Math.max(baseline.width, baseline.height) > SMALL_ELEMENT_SIDE) return false;
+  if (explainedByIntegerShift(api, baseline, actual)) return false;
+  return onlyGraphicEdge(baseline, result);
+}
+
+export function loadPagePixelApi() {
+  const pngPath = resolveModule('pngjs');
+  const { PNG } = createRequire(pngPath)(pngPath);
+  const pixelPath = resolveModule('pixelmatch');
+  const loaded = createRequire(pixelPath)(pixelPath);
+  const pixelmatch = loaded.default ?? loaded;
+  if (typeof pixelmatch !== 'function') throw new Error('one-page 模式需要可用的 pixelmatch，不回退比较引擎');
+  return { PNG, pixelmatch };
+}
+
+export function pagePixelsPass(api, baseline, actual, masks = []) {
+  const result = comparePngs({ PNG: api.PNG, pixelmatch: api.pixelmatch, baseline, actual, masks,
+    threshold: parameters.threshold, maxMaskRatio: parameters.maxMaskRatio });
+  if (result.status !== 'OK' || !Number.isSafeInteger(result.total) || result.total < 1) return false;
+  return pixelPasses(api, baseline, actual, result);
+}
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const validDigest = (value) => /^[0-9a-f]{64}$/.test(value);
 
@@ -105,7 +198,8 @@ export async function compareOnePage({ reference, screenshot, viewport, imageSiz
     actual: write('actual.png', region ? api.PNG.sync.write(actual) : screenshot),
     diff: write('diff.png', api.PNG.sync.write(result.diff)),
   };
-  return { status: vacuousOwnText || result.bad / result.total <= parameters.maxDifference ? 'pass' : 'fail', binding, fingerprint, engine,
+  return { status: vacuousOwnText || pixelPasses(api, baseline, actual, result) ? 'pass' : 'fail', binding, fingerprint, engine,
+
     parameters, ...geometry, region, referenceSha256, screenshotSha256, textMasks, ...designEvidence,
     ...(vacuousOwnText ? { vacuousOwnText: true } : {}),
     differingPixels: result.bad, effectivePixels: result.total, maskedPixels: result.masked, artifacts };

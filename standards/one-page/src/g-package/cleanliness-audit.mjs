@@ -6,6 +6,7 @@ import { equal, need } from '../e-multilang/e-check.mjs';
 import { ASSET_MANIFEST, measureAssets } from '../assets-manifest.mjs';
 import { safeRelative } from '../handoff-check.mjs';
 import { exactFile, localTarget, referencesIn } from './case-sensitive-refs.mjs';
+import { scanFont } from './font-scan.mjs';
 
 const textFiles = /\.(?:html?|css|m?js|svg|json|md|txt)$/i;
 const font = /\.(?:otf|ttf|woff2?)$/i;
@@ -217,20 +218,35 @@ function scanFiles(root,expected) {
       let bytes = 0;
       let machinePath = false;
       let tail = '';
+      const fontBytes = font.test(path) ? [] : null;
       const fd = openSync(target,'r');
       try {
         for (let length; (length = readSync(fd,buffer,0,buffer.length,null)) > 0;) {
           const chunk = buffer.subarray(0,length);
           bytes += length;
           hash.update(chunk);
-          if (!textFiles.test(path) && !machinePath) {
+          if (fontBytes) fontBytes.push(Buffer.from(chunk));
+          else if (!textFiles.test(path) && !machinePath) {
             const window = tail + chunk.toString('latin1');
             machinePath = includesMachinePath(window + '\xff',expected,true,bytes === length);
             tail = window.slice(-overlapBytes);
           }
         }
       } finally { closeSync(fd); }
-      if (!textFiles.test(path) && !machinePath) machinePath = includesMachinePath(tail,expected,true,bytes === tail.length);
+      if (fontBytes) {
+        // 字体只看文字信息（name/CFF/Debg/meta），按文本文件同一条规则判断；
+        // 解析失败（含解包失败与任何结构异常）时回退整份字节扫描——压缩原件与
+        // 已解包的整份 sfnt 都扫（路径可能只在解包后可见），不因解析失败放过。
+        const fontBuffer = Buffer.concat(fontBytes);
+        const result = scanFont(fontBuffer);
+        if (!result.failed) machinePath = includesMachinePath(result.segments.join('\0'),expected);
+        else {
+          machinePath = includesMachinePath(fontBuffer.toString('latin1'),expected,true,true);
+          if (!machinePath && result.sfnt) {
+            machinePath = includesMachinePath(result.sfnt.toString('latin1'),expected,true,true);
+          }
+        }
+      } else if (!textFiles.test(path) && !machinePath) machinePath = includesMachinePath(tail,expected,true,bytes === tail.length);
       need(bytes > 0,'交付文件为空：' + path);
       files.push({ path,hash:{ bytes,sha256:hash.digest('hex') },machinePath });
     }

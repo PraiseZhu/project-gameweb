@@ -74,6 +74,10 @@ export function runCGenerate(options = {}) {
     };
     const writePage = (path, bytes) => {
       const relative = 'page/' + path;
+      if (Object.hasOwn(files, relative)) {
+        requireAssets(files[relative].sha256 === byteDigest(bytes) && files[relative].bytes === bytes.length, '共享素材不一致');
+        return;
+      }
       write(relative, bytes);
       files[relative] = itemDigest(describeFile(scratch, relative));
     };

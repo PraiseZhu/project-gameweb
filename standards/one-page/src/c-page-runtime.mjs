@@ -638,6 +638,9 @@ export function runtime() {
       for (const child of [...indicator.children]) if (child !== design && child !== art) child.remove();
       if (single) indicator.append(art.content.cloneNode(true));
       if (count <= 1) continue;
+      const pieces = design ? [...design.children] : [];
+      const selectedArt = pieces.find((node) => node.hasAttribute('data-ind-selected')) || pieces[0];
+      const idleArt = pieces.find((node) => node !== selectedArt) || selectedArt;
       for (let target = 0; target < count; target++) {
         const dot = document.createElement('button');
         dot.type = 'button';
@@ -645,6 +648,13 @@ export function runtime() {
         dot.dataset.carouselTarget = container.id;
         dot.setAttribute('aria-label', String(target + 1) + '/' + count);
         dot.setAttribute('aria-pressed', String(target === index));
+        const source = target === index ? selectedArt : idleArt;
+        if (source) {
+          const art = source.cloneNode(true);
+          for (const node of [art, ...art.querySelectorAll('[id]')]) node.removeAttribute('id');
+          dot.dataset.indArtwork = source === selectedArt ? 'selected' : 'idle';
+          dot.append(art);
+        }
         indicator.append(dot);
       }
     }
@@ -1132,6 +1142,11 @@ export function runtime() {
     const { hostId, value } = typeof event.detail === 'object' && event.detail ? event.detail : {};
     const node = typeof hostId === 'string' ? document.getElementById(hostId) : null;
     if (node && typeof value === 'string') setVariant(node, value);
+  });
+  if (qaDrive) window.addEventListener('onepage-show-carousel', (event) => {
+    const owner = document.getElementById(event.detail?.owner ?? '');
+    const page = event.detail?.page;
+    if (owner && Number.isInteger(page)) carousel(owner, 0, page);
   });
   if (qaDrive) window.addEventListener('onepage-show-tab', (event) => {
     const panel = typeof event.detail === 'string' ? document.getElementById(event.detail) : null;

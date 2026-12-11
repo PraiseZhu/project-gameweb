@@ -6,6 +6,7 @@ import { canonicalJson, sha256Hex } from '../canonical.mjs';
 import { observed } from './static-audit.mjs';
 import { inspectC2Contract } from '../c2-contract.mjs';
 import { normalizePanelBinding } from '../data-contract.mjs';
+import { resolveTabBindings } from '../c-page-render.mjs';
 
 const identity = ({ end, scope, nodeId }) => JSON.stringify([end, scope, nodeId]);
 const sameRef = (left, right) => left?.id === right.id && left?.scope === right.scope;
@@ -129,12 +130,25 @@ export function auditSource(handoff, meta, manifest, revised = [], leaves = []) 
       && canonicalJson(row.ancestors) === canonicalJson(original.ancestorIds ?? [])), { nodeId: row.nodeId, end: row.end }));
   }
   const contract = inspectC2Contract(inventories, read(PACK_FILES.dataContract).c2, handoff.manifest.scope);
-  const tabKey = (row) => JSON.stringify([row.end, row.tabId, row.switchId, row.panelId, row.selection.kind, row.selection.nodeId ?? null]);
-  const declared = contract.tabs.map(tabKey).sort();
-  const traced = meta.tabBindings.map((row) => tabKey({ end: row.end, tabId: row.tab.id, switchId: row.switch.id,
-    panelId: row.panel.id, selection: { kind: row.selection, nodeId: row.selectedArt?.id } })).sort();
+  const tabKey = (end, tabId, switchId, panelId, kind, nodeId) => JSON.stringify([end, tabId, switchId, panelId, kind, nodeId ?? null]);
+  const declared = contract.tabs.map((row) => tabKey(row.end, row.tabId, row.switchId, row.panelId, row.selection.kind, row.selection.nodeId));
+  let resolved = [];
+  try {
+    const scope = handoff.manifest?.scope ?? {};
+    const obligations = handoff.payloads.has(PACK_FILES.obligations) ? JSON.parse(handoff.payloads.get(PACK_FILES.obligations)) : null;
+    const declarations = contract.tabs.map((row) => {
+      const scopeOf = (id) => views[row.end]?.byId.get(id)?.scope ?? 'page';
+      return { end: row.end, tab: { id: row.tabId, scope: scopeOf(row.tabId) }, switch: { id: row.switchId, scope: scopeOf(row.switchId) },
+        panel: { id: row.panelId, scope: scopeOf(row.panelId) }, source: row.source, selection: row.selection.kind,
+        ...(row.selection.kind === 'asset' ? { selectedArt: { id: row.selection.nodeId, scope: scopeOf(row.selection.nodeId) } } : {}) };
+    });
+    resolved = resolveTabBindings(inventories, declarations, scope.baseLanguage ?? meta.baseLanguage, obligations)
+      .map((row) => tabKey(row.end, row.tab.id, row.switch.id, row.panel.id, row.selection, row.selectedArt?.id));
+  } catch { resolved = []; }
+  const tabExpected = [...new Set([...declared, ...resolved])].sort();
+  const traced = meta.tabBindings.map((row) => tabKey(row.end, row.tab.id, row.switch.id, row.panel.id, row.selection, row.selectedArt?.id)).sort();
   results.push(observed('D04', 'bound-tab-scope', !contract.faults.length && !contract.questions.length
-    && canonicalJson(declared) === canonicalJson(traced), { declared: declared.length, traced: traced.length }));
+    && canonicalJson(tabExpected) === canonicalJson(traced), { declared: declared.length, resolved: resolved.length, traced: traced.length }));
   const planned = c1AssetPlan(inventories, handoff.payloads.has(PACK_FILES.fonts) ? read(PACK_FILES.fonts) : null, meta.baseLanguage);
   const assetKey = ({ end, nodeId, visualFingerprint }) => JSON.stringify([end, nodeId, visualFingerprint]);
   const expected = planned.map((row) => revised.find((item) => item.end === row.end && item.nodeId === row.nodeId) ?? row);

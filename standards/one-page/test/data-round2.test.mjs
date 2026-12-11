@@ -156,6 +156,18 @@ test('perPage=1 无法构造短末页则不出该场景，多页仍生成', () =
   assert.equal(built.dataCheck.status, 'pass', JSON.stringify(built.dataCheck.issues));
 });
 
+test('perPage 按端取值后能生成 PC 多页和短末页样例', () => {
+  const { inventories } = buildBothEnds({ pc: 4, mobile: 1 }, { pc: 4, mobile: 1 });
+  const built = buildDataContractResult({ inventories, config: {}, languages: ['cn'], baseLanguage: 'cn' });
+  const many = listSample(built, 'list-many');
+  const short = listSample(built, 'last-page-short');
+  assert.ok(many && short, '两端对象形式的 perPage 必须拆开，不能再套一层');
+  assert.deepEqual(many.coverage.ends, { pc: 4, mobile: 1 });
+  assert.equal(many.data.rewards.length, 5);
+  assert.deepEqual(short.coverage.ends, { pc: 4 });
+  assert.equal(built.dataCheck.status, 'pass', JSON.stringify(built.dataCheck.issues));
+});
+
 test('generateSamples 单元级：perPage 标量视为双端同源', () => {
   const inv = paginatedListFixture(2);
   const fields = collectDataFields({ pc: inv }, { languages: ['cn'] });

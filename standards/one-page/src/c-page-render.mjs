@@ -467,7 +467,7 @@ const common = [
   '@media (min-width:1025px) and (min-aspect-ratio:16/9){:root{--fix-unit:var(--nav-unit)}}@media (min-width:1025px) and (min-aspect-ratio:8/3){[data-viewport-side="right"] :is(.menu-panel,[data-side-popover],[data-overlay-inline]){left:auto;right:100%}[data-viewport-side="left"] :is(.menu-panel,[data-side-popover],[data-overlay-inline]){right:auto;left:100%}}',
   '@media (max-width:1024px) and (min-aspect-ratio:750/1600){html[data-page-platform="mobile"] .screen-content,html[data-page-platform="dual"] [data-device="mobile"] .screen-content{height:min(var(--stage-height),100vh);height:min(var(--stage-height),100dvh)}}',
   '*,*::before,*::after{box-sizing:border-box}[data-action],[data-tab-group],[data-carousel-page],[data-dynamic-link],input[data-input-kind]{pointer-events:auto}body{margin:0;font-size:.16rem;user-select:none;background:#0a0b10;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}input,textarea,[contenteditable],[data-copy]{user-select:text}button{margin:0;padding:0;border:0;background:none;color:inherit;font:inherit;cursor:pointer;-webkit-font-smoothing:auto;-moz-osx-font-smoothing:auto}img{display:block;max-width:100%;-webkit-user-drag:none}button:focus-visible,a:focus-visible{outline:.03rem solid var(--focus-color);outline-offset:.05rem}[hidden]{display:none!important}',
-  ':root{font-synthesis:none}.vector-art{overflow:visible}.overlay.overlay-fullscreen:popover-open,.overlay.overlay-fullscreen{background:#0a0b10;isolation:isolate;display:grid;grid-template-rows:minmax(0,1fr);place-items:stretch;overflow:hidden}.overlay-fullscreen>.overlay-backdrop{pointer-events:none}.overlay-fullscreen>.overlay-content{display:block;min-height:0;width:100%;max-height:100%;overflow:auto;overscroll-behavior:contain;touch-action:pan-y}.overlay-fullscreen .overlay-layout{display:grid;position:relative;isolation:isolate;margin-inline:auto;width:var(--overlay-width);height:var(--overlay-height);max-width:100%}.overlay-fullscreen .overlay-layout>.module{grid-area:1/1}.overlay-fullscreen .overlay-layout button{flex-shrink:0}.carousel-design{display:contents}[data-carousel-page]{flex:1 1 0;min-width:0;height:100%;background:#dce5f5;box-shadow:0 0 0 1px #25233b;border-radius:1em;opacity:.65}[data-carousel-page][aria-pressed=true]{opacity:1;background:#fff}',
+  ':root{font-synthesis:none}.vector-art{overflow:visible}.overlay.overlay-fullscreen:popover-open,.overlay.overlay-fullscreen{background:#0a0b10;isolation:isolate;display:grid;grid-template-rows:minmax(0,1fr);place-items:stretch;overflow:hidden}.overlay-fullscreen>.overlay-backdrop{pointer-events:none}.overlay-fullscreen>.overlay-content{display:block;min-height:0;width:100%;max-height:100%;overflow:auto;overscroll-behavior:contain;touch-action:pan-y}.overlay-fullscreen .overlay-layout{display:grid;position:relative;isolation:isolate;margin-inline:auto;width:var(--overlay-width);height:var(--overlay-height);max-width:100%}.overlay-fullscreen .overlay-layout>.module{grid-area:1/1}.overlay-fullscreen .overlay-layout button{flex-shrink:0}.carousel-design{display:contents}[data-carousel-page]{flex:1 1 0;min-width:0;height:100%;background:#dce5f5;box-shadow:0 0 0 1px #25233b;border-radius:1em;opacity:.65}[data-carousel-page][aria-pressed=true]{opacity:1;background:#fff}[data-carousel-page][data-ind-artwork]{background:none;box-shadow:none;opacity:1}',
   'button[data-page-arrow]:disabled{cursor:not-allowed}button[data-page-arrow]:disabled:not([data-authored-disabled]){filter:grayscale(1) brightness(.7);opacity:.55}'
     + 'button[data-authored-disabled]>.disabled-arrow-art,button[data-authored-disabled]:disabled>:not(.disabled-arrow-art){visibility:hidden}'
     + 'button[data-authored-disabled]:disabled>.disabled-arrow-art{visibility:visible;inset:0;width:100%;height:100%}',
@@ -1245,6 +1245,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         trace.sourceScope = instanceSource.scope;
       }
       if (placement?.panel) trace.panelOwnerDomId = placement.panel.panelState.owner;
+      const nestedButton = (node.ancestorIds ?? []).some((id) => ['btn', 'hot'].includes(byRef.get(ref({ scope: node.scope, id }))?.role));
       const actionNode = instanceSource?.action ? instanceSource : node;
       const externalLang = confirmed('language-action',actionNode)
         // implicitClick 语言行的义务主体是页实例展平节点；渲染对象是定义空间源节点，
@@ -1267,7 +1268,8 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       }
       let highlight;
       let disabledArt;
-      if (action && !tabBound) {
+      if (nestedButton && action && !tabBound) tag = 'span';
+      else if (action && !tabBound) {
         const { type, value, key, url, targets, target, property } = action;
         const sameLinkArtwork = overlay === false && String(node.scope).startsWith('modal:') && node.type === 'VECTOR'
           && type === 'open-link' && parent?.action?.type === type && key === parent.action.key && url === parent.action.url;
@@ -1876,6 +1878,11 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           inner = '<div class="overlay-content" data-overlay-content><div class="overlay-layout">' + inner + '</div></div>';
         }
       } else if (node.role === 'ind' && children.some((child) => !available(child))) {
+        const picked = selectedIndicator(children);
+        if (picked) {
+          const marker = 'class="module ' + slug(end, picked) + '-art"';
+          if (inner.includes(marker)) inner = inner.replace(marker, marker.slice(0, -1) + ' data-ind-selected"');
+        }
         inner = '<span class="carousel-design" data-carousel-design aria-hidden="true">' + inner + '</span>';
         if (singleIndicator) {
           const art=vectorArt(singleIndicator);
