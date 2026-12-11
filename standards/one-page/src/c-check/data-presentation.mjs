@@ -8,7 +8,7 @@ export function dataValue(value, path, rowIndex, owner) {
   }, value);
 }
 
-export async function auditDataPresentation({ page, context, end, config, sample, meta, add, enter }) {
+export async function auditDataPresentation({ page, context, end, config, sample, meta, add, enter, emptyNone }) {
   const expected = Object.entries(config.bindings).flatMap(([id, row]) => {
     if (!row.data || !['slots', 'list'].includes(row.data.kind)) return [];
     const rows = dataValue(sample.data, row.data.path);
@@ -26,7 +26,7 @@ export async function auditDataPresentation({ page, context, end, config, sample
         return ['string','number'].includes(typeof value) ? [[index,String(value)]] : [];
       }))}];
     });
-    return [{ id, kind: row.data.kind, slots: row.data.slots ?? [], count: rows.length,textReceivers,
+    return [{ id, kind: row.data.kind, slots: row.data.slots ?? [], count: rows.length,textReceivers, emptyNone: Boolean(emptyNone?.[id]),
       owner: pager?.[0], perPage: pager?.[1].pagination.perPage,
       indicators:(meta?.nodes??[]).filter(node=>node.end===end && node.singleIndicator && node.indicator?.owner===pager?.[0])
         .map(node=>node.domId) }];
@@ -67,7 +67,7 @@ export async function auditDataPresentation({ page, context, end, config, sample
     const pagination = !owner || (visibleItems.length === Math.min(expect.count, expect.perPage)
       && (expect.count > 0
         ? empty.every((node) => node.hidden)
-        : empty.some((node) => !node.hidden && !node.inert && node.textContent.trim()
+        : expect.emptyNone || empty.some((node) => !node.hidden && !node.inert && node.textContent.trim()
           && node.getBoundingClientRect().width > 0 && node.getBoundingClientRect().height > 0))
       && expect.indicators.every(id=>indicators.filter(node=>node.id===id).length===1)
       && indicators.every((node) => {

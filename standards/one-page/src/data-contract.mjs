@@ -79,7 +79,8 @@ export function collectDataFields(inventories, { languages = [] } = {}) {
     const perPageByListId = new Map();
     for (const n of (inv.nodes || [])) {
       if (n.pagination?.kind === 'cards' && n.pagination.list?.id) {
-        perPageByListId.set(n.pagination.list.id, n.pagination.perPage);
+        const raw = n.pagination.perPage;
+        perPageByListId.set(n.pagination.list.id, raw && typeof raw === 'object' ? raw[end] : raw);
       }
     }
     for (const node of productNodes(inv)) {
