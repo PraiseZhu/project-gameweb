@@ -74,7 +74,10 @@ test('分页藏起的状态行先翻页再读，缺的状态面仍报出', { ski
 test('离线兜底只算探针开始后的增量，真失败仍报出', () => {
   const cases = [
     [{ rendered: [{ fallback: true }], attempts: 1 }, true],
+    [{ rendered: [{ fallback: true }], attempts: 0, prior: 1 }, true],
+    [{ rendered: [{ fallback: true }, { fallback: true }], attempts: 0, prior: 1 }, true],
     [{ rendered: [{ fallback: true }], attempts: 0 }, false],
+    [{ rendered: [{ fallback: true }], attempts: 1, prior: 1 }, false],
     [{ rendered: [{ fallback: true }], attempts: 2 }, false],
     [{ rendered: [{ fallback: false }], attempts: 1 }, false],
     [{ rendered: [], attempts: 1 }, false],
@@ -124,7 +127,7 @@ test('小元素抗锯齿放行，整数错位、缺图、换图和大图差异�
     const i = (y * base.width + x) * 4;
     return [base.data[i], base.data[i + 1], base.data[i + 2]];
   });
-  const fringe = (base) => {
+  const fringe = (base, count = 55) => {
     const edge = new Uint8Array(base.width * base.height);
     for (let y = 0; y < base.height; y += 1) for (let x = 0; x < base.width; x += 1) {
       const i = (y * base.width + x) * 4;
@@ -139,7 +142,7 @@ test('小元素抗锯齿放行，整数错位、缺图、换图和大图差异�
       if (edge[y * base.width + x]) continue;
       if ([[1, 0], [-1, 0], [0, 1], [0, -1]].some(([dx, dy]) => edge[(y + dy) * base.width + x + dx])) ring.push({ x, y, color: [0, 255, 0] });
     }
-    return copyOf(base, ring.slice(0, 55));
+    return copyOf(base, ring.slice(0, count));
   };
   const compare = async (baseline, actual) => {
     const reference = PNG.sync.write(baseline);
@@ -151,6 +154,8 @@ test('小元素抗锯齿放行，整数错位、缺图、换图和大图差异�
   const wide = paint(100, 100, (x, y) => (y * 100 + x < 700 ? [0, 0, 0] : [255, 255, 255]));
   const cases = [
     [icon, fringe(icon), 'pass'],
+    [glyph(66), fringe(glyph(66), 320), 'pass'],
+    [glyph(66), copyOf(glyph(66), Array.from({ length: 320 }, (_, n) => ({ x: 24 + n % 8, y: 22 + (n / 8 | 0), color: [200, 20, 20] }))), 'fail'],
     [icon, copyOf(icon, Array.from({ length: 50 }, (_, n) => ({ x: 5 + n % 5, y: 6 + (n / 5 | 0), color: [200, 20, 20] }))), 'fail'],
     [icon, glyph(27, 1), 'fail'],
     [icon, paint(27, 27, () => [255, 255, 255]), 'fail'],

@@ -53,10 +53,28 @@ export function describeFile(root, path) {
 }
 
 export function measureAssets(entries) {
-  const totalBytes = entries.reduce((sum, item) => sum + item.bytes, 0);
-  const warnings = entries.filter((item) => VIDEO.test(item.path) && item.bytes > 15_000_000)
-    .map(({ path, bytes }) => ({ code: 'VIDEO_SIZE', path, bytes, limit: 15_000_000 }));
-  if (totalBytes > 120_000_000) warnings.push({ code: 'DIRECTORY_SIZE', bytes: totalBytes, limit: 120_000_000 });
+  const seen = new Set();
+  let totalBytes = 0;
+  let beforeBytes = 0;
+  let originalBytes = 0;
+  let originalEntries = 0;
+  for (const item of entries) {
+    beforeBytes += item.bytes;
+    const original = String(item.path).includes('/retained/original/');
+    if (original) originalEntries += 1;
+    if (seen.has(item.path)) continue;
+    seen.add(item.path);
+    totalBytes += item.bytes;
+    if (original) originalBytes += item.bytes;
+  }
+  const warnings = [];
+  const videoSeen = new Set();
+  for (const item of entries) {
+    if (!VIDEO.test(item.path) || item.bytes <= 15_000_000 || videoSeen.has(item.path)) continue;
+    videoSeen.add(item.path);
+    warnings.push({ code: 'VIDEO_SIZE', path: item.path, bytes: item.bytes, limit: 15_000_000 });
+  }
+  if (totalBytes > 120_000_000) warnings.push({ code: 'DIRECTORY_SIZE', bytes: totalBytes, limit: 120_000_000, beforeBytes, originalBytes, originalEntries });
   return { totalBytes, warnings };
 }
 
@@ -81,7 +99,11 @@ export function checkAssets({ pack, expectVersion, scopeVersion, beforePublish =
       ...body.fonts.flatMap((font) => [font, font.license]), ...body.retained];
     const listed = new Set([ASSET_MANIFEST, ASSET_STAGE]);
     for (const file of files) {
-      requireAssets(safeRelative(file.path) && !listed.has(file.path) && paths.includes(file.path), '素材文件路径缺失、重复或非法');
+      requireAssets(safeRelative(file.path) && paths.includes(file.path), '素材文件路径缺失或非法');
+      if (listed.has(file.path)) {
+        requireAssets(same(describeFile(pack, file.path), { path: file.path, bytes: file.bytes, sha256: file.sha256 }), '共享素材摘要不一致');
+        continue;
+      }
       listed.add(file.path);
       requireAssets(same(describeFile(pack, file.path), { path: file.path, bytes: file.bytes, sha256: file.sha256 }), '素材大小或 SHA-256 不符');
     }
