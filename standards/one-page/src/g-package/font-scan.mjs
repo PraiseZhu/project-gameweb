@@ -16,8 +16,8 @@ function tableBytes(sfnt, table) {
 }
 
 // CFF INDEX：count u16 + offSize + count+1 个偏移 + 数据。
-// 偏移数组按 (count+1)*offSize 完整校验，越界/截断/非法 offSize 返回 null（解析失败）；
-// count 为 0 是有效空 INDEX。
+// 偏移数组按 (count+1)*offSize 完整校验；首偏移必须恰为 1（否则数据区开头被跳过）、
+// 非递减且不超出表尾，否则整个 INDEX 解析失败返回 null；count 为 0 是有效空 INDEX。
 function parseCffIndex(buf, at) {
   if (at + 2 > buf.length) return null;
   const count = buf.readUInt16BE(at);
@@ -33,12 +33,16 @@ function parseCffIndex(buf, at) {
     for (let j = 0; j < offSize; j += 1) value = value * 256 + buf[base + i * offSize + j];
     offsets.push(value);
   }
+  if (offsets[0] !== 1) return null;
+  for (let i = 1; i <= count; i += 1) {
+    if (offsets[i] < offsets[i - 1]) return null;
+  }
   const dataStart = base + (count + 1) * offSize;
+  if (dataStart + offsets[count] - 1 > buf.length) return null;
   const strings = [];
   for (let i = 0; i < count; i += 1) {
     const from = dataStart + offsets[i] - 1;
     const to = dataStart + offsets[i + 1] - 1;
-    if (offsets[i] < 1 || from < dataStart || to > buf.length || to < from) return null;
     strings.push(buf.subarray(from, to));
   }
   return { strings, next: dataStart + offsets[count] - 1 };
@@ -76,7 +80,7 @@ export function fontTextSegments(bytes) {
   const segments = [];
   if (tables.name) {
     const raw = tableBytes(sfnt, tables.name);
-    const records = raw && nameTableRecords(sfnt, tables.name);
+    const records = raw && nameTableRecords(sfnt, tables.name, { strict: true });
     if (!records) return null;
     for (const record of records) segments.push(record.value);
   }

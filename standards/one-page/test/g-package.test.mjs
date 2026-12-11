@@ -8,6 +8,7 @@ import { assembleDist, deliveryReadme, publishRound, put } from '../src/g-packag
 import { auditCleanliness, missingParts } from '../src/g-package/cleanliness-audit.mjs';
 import { confirmG, runGPackage } from '../src/g-package/g-package.mjs';
 import { fileHashes } from '../src/e-multilang/e-check.mjs';
+import { inspectFontBytes } from '../src/font-identity.mjs';
 import { symlinkProbe } from './helpers/symlink.mjs';
 
 function fixture(context) {
@@ -262,14 +263,58 @@ function corruptNameTable(pathText) {
   return copy;
 }
 
-// CFF String INDEX 损坏：首偏移后的次偏移恰是明文路径的前导 \0（0 < 1 非法），
-// 解析必须失败；路径前仍是空字节边界，回退整份扫描能命中。
+// CFF String INDEX 损坏：count=2 时 3 个偏移读成 [1,2,0]（末偏移恰是明文路径的前导 \0），
+// 非递增校验必然失败且与路径内容无关；路径前仍是空字节边界，回退整份扫描能命中。
 function corruptCffTable(pathText) {
   const header = Buffer.from([1,0,4,4]);
   const names = cffIndex([Buffer.from('Fixture','latin1')]);
   const emptyTop = cffIndex([]);
-  const badStrings = Buffer.concat([Buffer.from([0,1,1,1]),Buffer.from('\0' + pathText + '\0','latin1')]);
+  const badStrings = Buffer.concat([Buffer.from([0,2,1,1,2]),Buffer.from('\0' + pathText + '\0','latin1')]);
   return Buffer.concat([header,names,emptyTop,badStrings]);
+}
+
+// 同一布局但 String INDEX 合法且不含路径：对照组，证明损坏用例命中的是回退扫描。
+function cleanCffTable() {
+  return buildCffTable({ name:'Fixture' });
+}
+
+// CFF String INDEX count 虚增：偏移数组 (count+1)*offSize 超出表尾，解析失败。
+function inflatedCountCffTable(pathText) {
+  const header = Buffer.from([1,0,4,4]);
+  const names = cffIndex([Buffer.from('Fixture','latin1')]);
+  const emptyTop = cffIndex([]);
+  const badStrings = Buffer.concat([Buffer.from([0,200,1]),Buffer.from('\0' + pathText + '\0','latin1')]);
+  return Buffer.concat([header,names,emptyTop,badStrings]);
+}
+
+// CFF String INDEX 首偏移 2（合法形状但跳过了数据区开头）：首偏移必须恰为 1，
+// 解析失败回退后数据区开头的路径被整份扫描命中。
+function skippedStartCffTable(pathText) {
+  const header = Buffer.from([1,0,4,4]);
+  const names = cffIndex([Buffer.from('Fixture','latin1')]);
+  const emptyTop = cffIndex([]);
+  const data = '\0' + pathText + '\0';
+  const badStrings = Buffer.concat([Buffer.from([0,1,1,2,data.length + 1]),Buffer.from(data,'latin1')]);
+  return Buffer.concat([header,names,emptyTop,badStrings]);
+}
+
+// name 表尾截断：合法 family 记录（platform 3，UTF-16BE）在表内，第二条记录的
+// 字符串偏移指向物理表尾之后（真越界）。身份解析（宽松模式）应跳过越界记录仍识别出 family；
+// G 干净度（严格模式）必须整张表判解析失败并回退整份扫描，命中尾部的明文路径。
+function truncatedNameTable(family,pathText) {
+  const wide = utf16be(family);
+  const head = Buffer.alloc(6 + 24);
+  head.writeUInt16BE(2,2);
+  head.writeUInt16BE(6 + 24,4);
+  head.writeUInt16BE(3,6);
+  head.writeUInt16BE(1,12);
+  head.writeUInt16BE(wide.length,14);
+  head.writeUInt16BE(0,16);
+  head.writeUInt16BE(3,18);
+  head.writeUInt16BE(1,24);
+  head.writeUInt16BE(10,26);
+  head.writeUInt16BE(wide.length + 128,28);
+  return Buffer.concat([head,wide,Buffer.from('\0' + pathText + '\0','latin1')]);
 }
 
 test('G：字体只查文字信息（name/CFF/Debg/meta），字形与排版表不看，读不出表目录退回整份扫描', async (context) => {
@@ -291,7 +336,10 @@ test('G：字体只查文字信息（name/CFF/Debg/meta），字形与排版表�
     ['非首选 name 记录（platform 2 单字节）本机路径报',true,() => buildTtf([['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') },{ platform:2,bytes:macBytes(leakMac) }])]])],
     ['有效空 name 表不报',false,() => buildTtf([['name',buildNameTable([])],['glyf',pathBytes]])],
     ['目录有效但 name 内部损坏：回退整份扫描报出明文路径',true,() => buildTtf([['name',corruptNameTable('/opt/font-build/private')],['glyf',pathBytes]])],
-    ['目录有效但 CFF 内部损坏：回退整份扫描报出明文路径',true,() => buildOtf([['CFF ',corruptCffTable('D:\\team\\build\\font')],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['对照组：合法且不含路径的 CFF 不报',false,() => buildOtf([['CFF ',cleanCffTable()],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['目录有效但 CFF 内部损坏（INDEX 非递增）：回退整份扫描报出明文路径',true,() => buildOtf([['CFF ',corruptCffTable('D:\\team\\build\\font')],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['目录有效但 CFF count 虚增越界：回退整份扫描报出明文路径',true,() => buildOtf([['CFF ',inflatedCountCffTable('D:\\team\\build\\font')],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['CFF 首偏移跳过数据区开头：回退整份扫描报出明文路径',true,() => buildOtf([['CFF ',skippedStartCffTable('/opt/font-build/private')],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
   ];
   for (const [title,shouldReport,build] of cases) {
     await context.test(title,(sub) => {
@@ -305,6 +353,19 @@ test('G：字体只查文字信息（name/CFF/Debg/meta），字形与排版表�
       assert.equal(hit,shouldReport,JSON.stringify(problems));
     });
   }
+
+  await context.test('name 尾截断：身份解析宽松跳过越界记录仍识别 family，G 严格模式回退整份扫描报出路径',(sub) => {
+    const bytes = buildTtf([['name',truncatedNameTable('FamLeaked','/opt/font-build/private')]]);
+    const identity = inspectFontBytes(bytes);
+    assert.equal(identity.family,'FamLeaked',JSON.stringify({ family:identity.family,note:identity.note }));
+    const root = fixture(sub);
+    put(root,'index.html','<!doctype html><link rel="stylesheet" href="css/main.css">');
+    put(root,'css/main.css','@font-face{font-family:f;src:url(font/Target.ttf)}body{font-family:f}');
+    put(root,'css/font/Target.ttf',bytes);
+    const files = fileHashes(root);
+    const problems = auditCleanliness(root,files).problems;
+    assert.ok(problems.some((row) => row.file === 'css/font/Target.ttf' && /本机绝对路径/.test(row.reason)),JSON.stringify(problems));
+  });
 });
 
 test('G：按 JSON 和 JS 字符串语法识别转义，不放过字面 Windows 路径', (context) => {
