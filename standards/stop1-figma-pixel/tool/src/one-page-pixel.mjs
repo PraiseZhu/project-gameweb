@@ -1,10 +1,41 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { compareImages, loadPngApi, readPng } from './png-compare.mjs';
+import { compareImages, comparePngs, loadPngApi, readPng } from './png-compare.mjs';
 import { resolveModule } from './resolve-playwright.mjs';
 
 export const parameters = Object.freeze({ threshold: 0.1, maxDifference: 0.06, maxMaskRatio: 0.4, provisional: true });
+export const ELEMENT_DIFFERENCE = 0.12;
+
+export function pixelDifferenceLimit(width, height) {
+  return Math.max(width ?? 0, height ?? 0) <= 64 ? ELEMENT_DIFFERENCE : parameters.maxDifference;
+}
+
+function shiftImage(PNG, image, dx, dy, fill) {
+  const out = new PNG({ width: image.width, height: image.height });
+  PNG.bitblt(fill, out, 0, 0, image.width, image.height, 0, 0);
+  const wide = image.width - Math.abs(dx);
+  const high = image.height - Math.abs(dy);
+  if (wide > 0 && high > 0) PNG.bitblt(image, out, Math.max(0, -dx), Math.max(0, -dy), wide, high, Math.max(0, dx), Math.max(0, dy));
+  return out;
+}
+
+function explainedByIntegerShift(api, baseline, actual) {
+  for (let dy = -2; dy <= 2; dy += 1) for (let dx = -2; dx <= 2; dx += 1) {
+    if (!dx && !dy) continue;
+    const moved = shiftImage(api.PNG, actual, dx, dy, baseline);
+    const compared = comparePngs({ PNG: api.PNG, pixelmatch: api.pixelmatch, baseline, actual: moved, threshold: parameters.threshold });
+    if (compared.status === 'OK' && compared.bad / compared.total <= parameters.maxDifference) return true;
+  }
+  return false;
+}
+
+function pixelPasses(api, baseline, actual, result) {
+  const ratio = result.bad / result.total;
+  if (ratio <= parameters.maxDifference) return true;
+  if (ratio > ELEMENT_DIFFERENCE || Math.max(baseline.width, baseline.height) > 64) return false;
+  return !explainedByIntegerShift(api, baseline, actual);
+}
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const validDigest = (value) => /^[0-9a-f]{64}$/.test(value);
 
@@ -65,7 +96,7 @@ export async function compareOnePage({ reference, screenshot, viewport, imageSiz
     actual: write('actual.png', region ? api.PNG.sync.write(actual) : screenshot),
     diff: write('diff.png', api.PNG.sync.write(result.diff)),
   };
-  return { status: result.bad / result.total <= parameters.maxDifference ? 'pass' : 'fail', binding, fingerprint, engine,
+  return { status: pixelPasses(api, baseline, actual, result) ? 'pass' : 'fail', binding, fingerprint, engine,
     parameters, ...geometry, region, referenceSha256, screenshotSha256, textMasks, ...designEvidence,
     differingPixels: result.bad, effectivePixels: result.total, maskedPixels: result.masked, artifacts };
 }

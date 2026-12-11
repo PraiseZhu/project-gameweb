@@ -105,6 +105,25 @@ test('① H29：义务合同的面板带 component-set scope，且面板确实�
   assert.throws(() => resolveTabBindings({ pc: inventory }, [], 'cn', broken), /H29/);
 });
 
+test('A4 免卡页签的推出绑定计入 bound-tab-scope，多或少都报出', () => {
+  const { inventory } = h29Fixture();
+  const obligations = deriveObligations({ scope, inventories: { pc: inventory }, config: {} });
+  const bindings = resolveTabBindings({ pc: inventory }, [], 'cn', obligations);
+  const traced = bindings.map((row) => ({ end: row.end, tab: row.tab, switch: row.switch, panel: row.panel, selection: row.selection }));
+  const handoff = { ends: ['pc'], manifest: { scope: { baseLanguage: 'cn' } }, payloads: new Map([
+    [endFile('pc'), JSON.stringify({ inventory })],
+    [PACK_FILES.dataContract, '{}'],
+    [PACK_FILES.obligations, JSON.stringify(obligations)],
+  ]) };
+  const meta = { baseLanguage: 'cn', nodes: [], tabBindings: traced };
+  const status = () => auditSource(handoff, meta, { assets: [] }).find((item) => item.target === 'bound-tab-scope').status;
+  assert.equal(status(), 'pass');
+  meta.tabBindings = traced.slice(1);
+  assert.equal(status(), 'fail');
+  meta.tabBindings = [...traced, { ...traced[0], panel: { ...traced[0].panel, id: 'extra' } }];
+  assert.equal(status(), 'fail');
+});
+
 // ── ② array-order 槽位：按序号定位槽位；错误透出具体原因 ──
 function arrayOrderContractFixture() {
   const tScope = 'component-set:cset1';

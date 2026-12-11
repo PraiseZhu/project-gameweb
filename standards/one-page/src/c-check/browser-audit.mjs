@@ -1202,6 +1202,21 @@ export function readStateFaces(plan) {
           ? [...document.querySelectorAll('[data-row-index]')].filter((row) => row.dataset.motionRef === host.domId || row.id === host.domId || row.id.startsWith(host.domId + '-'))
           : [...(list?.querySelectorAll(':scope > [data-row-index]') ?? [])]);
       for (const row of rows) {
+        const item = row.matches('[data-carousel-item]') ? row : row.closest('[data-carousel-item]');
+        if (item?.hidden || item?.inert) {
+          const list = item.parentElement;
+          const items = [...list.children].filter((node) => node.hasAttribute('data-carousel-item'));
+          const index = items.indexOf(item);
+          const bindings = window.OnePageConfig?.bindings ?? {};
+          const ownerId = Object.keys(bindings).find((id) => bindings[id]?.pagination?.list === list.id) || item.closest('[data-carousel]')?.id;
+          const perPage = bindings[ownerId]?.pagination?.perPage;
+          const size = Number.isInteger(perPage) && perPage >= 1 ? perPage : 1;
+          if (ownerId && index >= 0) {
+            window.dispatchEvent(new CustomEvent('onepage-show-carousel', { detail: { owner: ownerId, page: Math.floor(index / size) } }));
+            const started = performance.now();
+            while ((item.hidden || item.inert) && performance.now() - started < 800) await new Promise((resolve) => requestAnimationFrame(resolve));
+          }
+        }
         const faces = [...row.querySelectorAll('[data-variant-value]')].filter((face) => (face.closest('[data-row-index]') || row) === row);
         if (!faces.length) continue;
         const drawn = (node) => {
@@ -1621,6 +1636,27 @@ export function stateAuditRounds({ dataContract, hosts, manifest }) {
   return rounds;
 }
 
+export function pageAssetPaths(page, origin) {
+  const paths = [];
+  page.on('request', (request) => {
+    try {
+      const url = new URL(request.url());
+      if (origin && url.origin !== origin) return;
+      const path = decodeURIComponent(url.pathname).replace(/^\/+/, '');
+      if (path) paths.push(path);
+    } catch { /* 非法 URL 不计入当前页 */ }
+  });
+  return paths;
+}
+
+export function prematureAssets(paths, later) {
+  return paths.filter((path) => later.includes(path));
+}
+
+export function offlineImageProbeOk({ rendered, attempts }) {
+  return rendered.length > 0 && rendered.every((row) => row.fallback) && attempts === 1;
+}
+
 export async function auditBrowser({ root, meta, config, manifest, samples, referenceCases, sourceRails, designDialogs, capture, sourceInventories = null, dataContract = null, obligations = null }) {
   const server = createSafeStaticServer(root);
   const watchdog = setInterval(() => {}, 60000);
@@ -1679,6 +1715,7 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         return route.continue();
       });
       const page = await context.newPage();
+      const pagePaths = pageAssetPaths(page, origin);
       page.on('crash', () => auditLog('PAGE-CRASH'));
       page.on('close', () => auditLog('page-close'));
       page.on('pageerror', (error) => errors.push({ kind: 'pageerror', message: error.message }));
@@ -1688,7 +1725,7 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
       });
       const response = await page.goto(origin + '/' + meta.baseLanguage + '.html', { waitUntil: 'load' });
       if (!response?.ok()) throw new Error('基础语言 HTML 未正常返回');
-      return { page, context, requests, failedImages, releaseResponse: responseGate.resolve };
+      return { page, context, requests, failedImages, pagePaths, releaseResponse: responseGate.resolve };
     };
     for (const end of meta.ends) {
       auditLog('end-start:' + end);
@@ -1885,8 +1922,7 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         }
       }
       auditLog('reduced-assets:' + end);
-      const initialRequests = server.requestedPaths().length;
-      const { page, context } = await setup({ width, height }, { reducedMotion: 'reduce' }, undefined, true);
+      const { page, context, pagePaths } = await setup({ width, height }, { reducedMotion: 'reduce' }, undefined, true);
       try {
         const screens = meta.nodes.filter((row) => row.end === end && row.role === 'sec');
         const session = await context.newCDPSession(page);
@@ -1900,7 +1936,7 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
           if (screen === screens[0]) {
             const first = meta.nodes.filter((row) => row.end === end && (!row.module || row.module === screen.nodeId)).map((row) => row.asset);
             const later = meta.nodes.filter((row) => row.asset && (row.end !== end || (row.module && row.module !== screen.nodeId)) && !first.includes(row.asset)).map((row) => row.asset);
-            const premature = server.requestedPaths().slice(initialRequests).filter(({ path }) => later.includes(path));
+            const premature = prematureAssets(pagePaths, later);
             const hero = await page.locator('[data-device="' + end + '"] .is-current img[data-hero-background]').evaluateAll((images) => images.map((image) => ({
               url: image.currentSrc ? new URL(image.currentSrc).pathname : null, priority: image.fetchPriority, loading: image.loading, loaded: image.complete && image.naturalWidth > 0 })));
             add('D11', end + ':initial-network', premature.length === 0 && hero.every((image) => image.url && image.priority === 'high' && image.loading === 'eager' && image.loaded),
@@ -2214,7 +2250,12 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
             await auditPaging(dataPage, { meta, config, end, sampleId: sample.id, enter: (state) => enterPagingState(dataPage,state), hitTarget, add });
             await showScreen(dataPage, end, meta.nodes.find((row) => row.end === end && row.role === 'sec').domId);
             if (expected === 'ready' && fact.state === 'ready') {
-              await auditDataPresentation({ page: dataPage, context: dataContext, end, config, sample, meta, add,
+              const emptyNone = Object.fromEntries((obligations?.obligations ?? []).flatMap((row) => {
+                if (row.end !== end || row.kind !== 'list-empty' || row.contract?.empty !== 'none') return [];
+                const node = meta.nodes.find((item) => item.end === end && item.nodeId === row.subject?.id && item.scope === (row.subject.scope ?? item.scope));
+                return node ? [[node.domId, true]] : [];
+              }));
+              await auditDataPresentation({ page: dataPage, context: dataContext, end, config, sample, meta, add, emptyNone,
                 enter: async (owner) => {
                   const trace = meta.nodes.find((node) => node.domId === owner && node.end === end);
                   const screen = meta.nodes.find((node) => node.nodeId === trace?.module && node.role === 'sec' && node.end === end);
@@ -2226,6 +2267,7 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
                 } });
               if (sample.imageProbe) {
                 const { nodes, owner, address } = sample.imageProbe;
+                const attemptsBefore = failedImages.get(address) ?? 0;
                 const screen = meta.nodes.find((row) => row.end === end && row.role === 'sec' && row.nodeId === nodes[0].module);
                 if (screen) await showScreen(dataPage,end,screen.domId);
                 const rendered = [];
@@ -2242,9 +2284,9 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
                   },{id,asset:target.asset,expectedOrigin:origin},{timeout:3000}).then(() => true,() => false);
                   rendered.push({ id,fallback,asset:target.asset });
                 }
-                const attempts = failedImages.get(address) ?? 0;
+                const attempts = (failedImages.get(address) ?? 0) - attemptsBefore;
                 for (const target of nodes) {
-                  add('D11',target.domId + ':fallback:' + sample.id,rendered.length > 0 && rendered.every((row) => row.fallback) && attempts === 1,
+                  add('D11',target.domId + ':fallback:' + sample.id,offlineImageProbeOk({ rendered, attempts }),
                     { attempts,rendered,owner,rowIndex:0 });
                 }
               }

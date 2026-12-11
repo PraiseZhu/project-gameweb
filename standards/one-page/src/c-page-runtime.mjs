@@ -1017,6 +1017,11 @@ export function runtime() {
     if (screen) present(screen);
   });
   window.addEventListener('onepage-load-images', () => images(device));
+  window.addEventListener('onepage-show-carousel', (event) => {
+    const owner = document.getElementById(event.detail?.owner ?? '');
+    const page = event.detail?.page;
+    if (owner && Number.isInteger(page)) carousel(owner, 0, page);
+  });
   window.addEventListener('onepage-show-tab', (event) => {
     const panel = typeof event.detail === 'string' ? document.getElementById(event.detail) : null;
     if (!panel) return;

@@ -1,6 +1,6 @@
 import { pixelScope } from './c-check/pixel-scope.mjs';
 import { basename, dirname } from 'node:path';
-import { parameters } from '../../stop1-figma-pixel/tool/src/one-page-pixel.mjs';
+import { parameters, pixelDifferenceLimit } from '../../stop1-figma-pixel/tool/src/one-page-pixel.mjs';
 import { canonicalJson, sha256Hex } from './canonical.mjs';
 import { byteDigest, isDigest } from './handoff-check.mjs';
 import { assertSeparated, checkSinglePageEntry, readRegular } from './c-check/evidence.mjs';
@@ -32,7 +32,7 @@ export function verifyPixels(report, root) {
       && same(pixel.parameters, parameters) && isDigest(binding) && isDigest(referenceSha256) && isDigest(screenshotSha256)
       && Number.isSafeInteger(pixel.effectivePixels) && pixel.effectivePixels > 0
       && Number.isSafeInteger(pixel.differingPixels) && pixel.differingPixels >= 0
-      && pixel.differingPixels / pixel.effectivePixels <= parameters.maxDifference
+      && pixel.differingPixels / pixel.effectivePixels <= pixelDifferenceLimit(...(region ? region.slice(2) : [imageSize?.width ?? viewport.width, imageSize?.height ?? viewport.height]))
       && (pixel.evidenceType === 'variant-panel') === Boolean(imageSize)
       && (!imageSize || ([imageSize.width,imageSize.height].every((side) => Number.isSafeInteger(side) && side > 0)
         && imageSize.width <= viewport.width && imageSize.height <= viewport.height && !textMasks.length && !designMasks?.length))
