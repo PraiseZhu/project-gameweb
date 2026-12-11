@@ -145,7 +145,7 @@ const skipBrowser = combineSkip(skipWithoutPlaywright(), skipWithoutPngjs());
 
 // —— 纯逻辑：覆盖闭环判定 ——
 
-test('overlay-deferred judgeOverlayCoverage：像素比对行或 deferred 义务覆盖其一即闭环', () => {
+test('overlay-deferred judgeOverlayCoverage：像素比对行或 deferred 义务覆盖其一即闭环', { skip: skipWithoutPngjs() }, () => {
   const refs = [{ overlayId: 'modal-a' }, { overlayId: 'modal-b' }, { overlayId: 'modal-c' }];
   assert.deepEqual(judgeOverlayCoverage(refs, [], []), ['modal-a', 'modal-b', 'modal-c']);
   assert.deepEqual(judgeOverlayCoverage(refs, [{ domId: 'modal-a', caseId: 'overlay' }], [{ overlayId: 'modal-b' }]), ['modal-c']);
@@ -154,7 +154,7 @@ test('overlay-deferred judgeOverlayCoverage：像素比对行或 deferred 义务
   assert.deepEqual(judgeOverlayCoverage(refs, [{ domId: 'modal-a', caseId: 'default' }], []), ['modal-a', 'modal-b', 'modal-c']);
 });
 
-test('overlay-deferred validateDeferredRow：义务行字段不合式即拒绝', () => {
+test('overlay-deferred validateDeferredRow：义务行字段不合式即拒绝', { skip: skipWithoutPngjs() }, () => {
   const reference = referencePng();
   const row = { overlayId: 'modal-en', end: 'pc', nodeId: '2:2', languages: ['en'],
     figmaReferenceSha256: byteDigest(reference), referenceSha256: byteDigest(reference),
@@ -169,7 +169,7 @@ test('overlay-deferred validateDeferredRow：义务行字段不合式即拒绝',
   ]) assert.equal(validateDeferredRow(broken), false);
 });
 
-test('overlay-deferred assertOverlayProofCoverage：缺义务覆盖或 fail 结论必须拒', () => {
+test('overlay-deferred assertOverlayProofCoverage：缺义务覆盖或 fail 结论必须拒', { skip: skipWithoutPngjs() }, () => {
   const obligations = [
     { overlayId: 'modal-en', end: 'pc', nodeId: '2:2', languages: ['en'], verifyOn: ['en'], figmaReferenceSha256: 'a'.repeat(64), referenceSha256: 'a'.repeat(64), viewport: { width: 1, height: 1 } },
     { overlayId: 'modal-tw', end: 'pc', nodeId: '2:3', languages: ['tw'], verifyOn: ['tw'], figmaReferenceSha256: 'b'.repeat(64), referenceSha256: 'b'.repeat(64), viewport: { width: 1, height: 1 } },
@@ -197,7 +197,7 @@ test('overlay-deferred assertOverlayProofCoverage：缺义务覆盖或 fail 结�
   assertOverlayProofCoverage({ obligations, targets: ['en'], overlayProofs: [{ overlayId: 'modal-en', lang: 'en', status: 'pass' }] });
 });
 
-test('overlay-deferred loadOverlayReferences：有义务缺参数/索引缺条目/绑定不符全部 throw', () => {
+test('overlay-deferred loadOverlayReferences：有义务缺参数/索引缺条目/绑定不符全部 throw', { skip: skipWithoutPngjs() }, () => {
   const dir = mkdtempSync(join(tmpdir(), 'onepage-overlay-refs-'));
   const reference = referencePng();
   const sha = byteDigest(reference);
@@ -356,7 +356,7 @@ test('overlay-deferred E：弹层打不开必须 fail（结构问题在外语页
 
 // —— verifyOn 展开：direct-only 回落义务必须在指定语言页被排期/闭环 ——
 
-test('overlay-deferred obligationTargetLanguages：verifyOn 优先、缺失兑底全 targets、超范围数据矛盾', () => {
+test('overlay-deferred obligationTargetLanguages：verifyOn 优先、缺失兑底全 targets、超范围数据矛盾', { skip: skipWithoutPngjs() }, () => {
   const row = { overlayId: 'modal-x', languages: ['direct'], verifyOn: ['kr'] };
   assert.deepEqual(obligationTargetLanguages(row, ['en', 'kr']), ['kr']);
   // 无 verifyOn：兑底全 targets。
@@ -367,7 +367,7 @@ test('overlay-deferred obligationTargetLanguages：verifyOn 优先、缺失兑�
   assert.deepEqual(obligationTargetLanguages({ overlayId: 'modal-x', verifyOn: ['kr'] }, ['en']), []);
 });
 
-test('overlay-deferred assertOverlayProofCoverage：languages=[direct]+verifyOn=[kr] 的义务在 kr 闭环闭环', () => {
+test('overlay-deferred assertOverlayProofCoverage：languages=[direct]+verifyOn=[kr] 的义务在 kr 闭环闭环', { skip: skipWithoutPngjs() }, () => {
   const obligation = { overlayId: 'modal-en', end: 'pc', nodeId: '2:2', languages: ['direct'], verifyOn: ['kr'],
     figmaReferenceSha256: 'a'.repeat(64), referenceSha256: 'a'.repeat(64), viewport: { width: 1, height: 1 } };
   // kr 的 pass 证明存在：放行。
@@ -379,7 +379,7 @@ test('overlay-deferred assertOverlayProofCoverage：languages=[direct]+verifyOn=
     overlayProofs: [{ overlayId: 'modal-en', lang: 'en', status: 'pass' }] }), /义务未覆盖.*modal-en/);
 });
 
-test('overlay-deferred checkEEntry：direct-only + verifyOn=[kr] 的义务拿掉 kr 证明必须拒验', () => {
+test('overlay-deferred checkEEntry：direct-only + verifyOn=[kr] 的义务拿掉 kr 证明必须拒验', { skip: skipWithoutPngjs() }, () => {
   const scopeVersion = 'd'.repeat(64);
   const root = mkdtempSync(join(tmpdir(), 'onepage-overlay-entry-verifyon-'));
   const obligation = { overlayId: 'modal-en', end: 'pc', nodeId: '2:2', languages: ['direct'], verifyOn: ['kr'],
@@ -428,7 +428,7 @@ function writeC3Report(root, { deferredOverlayProofs }) {
   return join(root, 'stage-record.json');
 }
 
-test('overlay-deferred checkEEntry：义务缺失结论或 fail 拒验；覆盖齐 pass 放行；无字段向后兼容', () => {
+test('overlay-deferred checkEEntry：义务缺失结论或 fail 拒验；覆盖齐 pass 放行；无字段向后兼容', { skip: skipWithoutPngjs() }, () => {
   const scopeVersion = 'd'.repeat(64);
   const root = mkdtempSync(join(tmpdir(), 'onepage-overlay-entry-'));
   const obligation = { overlayId: 'modal-en', end: 'pc', nodeId: '2:2', languages: ['en'], verifyOn: ['en'],
@@ -462,7 +462,7 @@ test('overlay-deferred checkEEntry：义务缺失结论或 fail 拒验；覆盖�
 
 // —— alphaOver：标准非预乘 source-over 数值验证与浏览器 canvas 对照 ——
 
-test('alphaOver 半透明叠加：数值与标准 source-over 公式逐通道一致', async () => {
+test('alphaOver 半透明叠加：数值与标准 source-over 公式逐通道一致', { skip: skipWithoutPngjs() }, async () => {
   const { alphaOver } = await import('../src/c-references.mjs');
   const PNGCtor = loadPngClass();
   // 底层：蓝、alpha 0.5（128/255）；上层：红、alpha 0.6（153/255）。
@@ -534,7 +534,7 @@ test('alphaOver 与浏览器 canvas source-over 合成一致（≤1 色阶容差
 
 // —— 收口复审闸：verifyOn 白名单与分流一致性 ——
 
-test('overlay-deferred validateDeferredRow：verifyOn 含非法语言码即不合式（防 xx 静默跳过）', () => {
+test('overlay-deferred validateDeferredRow：verifyOn 含非法语言码即不合式（防 xx 静默跳过）', { skip: skipWithoutPngjs() }, () => {
   const base = { overlayId: 'modal-en', end: 'pc', nodeId: '2:2', languages: ['en'],
     figmaReferenceSha256: 'a'.repeat(64), referenceSha256: 'a'.repeat(64), viewport: { width: 1, height: 1 } };
   assert.equal(validateDeferredRow({ ...base, verifyOn: ['en'] }), true);
@@ -547,7 +547,7 @@ test('overlay-deferred validateDeferredRow：verifyOn 含非法语言码即不�
   assert.equal(validateDeferredRow({ ...base, verifyOn: [] }), false, '空数组不合式（空=缺失语义，只能省略字段）');
 });
 
-test('overlay-deferred obligationTargetLanguages：verifyOn 与分流语言零交集必须抛（防改写子集绕过）', () => {
+test('overlay-deferred obligationTargetLanguages：verifyOn 与分流语言零交集必须抛（防改写子集绕过）', { skip: skipWithoutPngjs() }, () => {
   // 路由义务 languages=['direct','en']：verifyOn=['kr'] 与分流语言零交集——篡改/错配必须抛。
   assert.throws(() => obligationTargetLanguages({ overlayId: 'modal-x', languages: ['direct', 'en'], verifyOn: ['kr'] }, ['kr']), /分流语言不符/);
   // 分流一致：verifyOn=['en'] 放行。
