@@ -117,11 +117,22 @@ function applyButtonAction(config, card, value, style, inventories) {
       if (!value.modal) throw new StoppedError('answer-invalid', `${card.id} 需要 modal（所在弹窗）`);
       config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'close-modal', target: value.modal } };
     } else if (choice === 'set-state') {
-      // issue #236 决办：勾选框切换选中状态，目标/属性/值必须显式回答
+      // issue #236 决办：把目标设为固定状态值，目标/属性/值必须显式回答。
+      // 来回切换（勾选框）不走 set-state，用 toggle-state。
       if (!value.target || typeof value.property !== 'string' || !value.property || typeof value.value !== 'string' || !value.value) {
         throw new StoppedError('answer-invalid', `${card.id} 需要 target、property、value`);
       }
       config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'set-state', target: value.target, property: value.property, value: value.value } };
+    } else if (choice === 'toggle-state') {
+      // issue #236 决办：勾选框来回切换——显式 toggle 语义，不带固定 value；
+      // 每次点击按变体轴顺序进到下一态，最后一态回到第一态。
+      if (!value.target || typeof value.property !== 'string' || !value.property) {
+        throw new StoppedError('answer-invalid', `${card.id} 需要 target、property`);
+      }
+      if (Object.hasOwn(value, 'value') && typeof value.value === 'string' && value.value) {
+        throw new StoppedError('answer-invalid', `${card.id} toggle-state 不带 value；要固定目标值请用 set-state`);
+      }
+      config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'toggle-state', target: value.target, property: value.property } };
     } else if (choice === 'play-video') {
       // issue #236 决办：弹窗内播放视频，地址走集中配置 config.videos；null 为缺值占位
       const key = value.videoKey;

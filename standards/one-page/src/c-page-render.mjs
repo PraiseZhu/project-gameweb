@@ -161,7 +161,12 @@ function vectorArt(node, suffix = '') {
   const strokeOnly = !fills.length && style.strokeWeight > 0 && Boolean(rgb(style.strokeColor));
   const supportedFill = strokeOnly || (fills.length === 1 && (!fills[0].blendMode || fills[0].blendMode === 'NORMAL')
     && (fills[0].type === 'SOLID' || vectorGradientDef(node, fills[0], transform)));
-  // 退化线（Figma Line/高度≈0 的矢量）没有 fillGeometry：stroke-only 且横平竖直时
+  // 纯描边矢量优先用 strokeGeometry——Figma 把描边轮廓以填充路径导出（勾选框
+  // 对勾这类斜线，issue #245 附则）：轮廓本身已含描边宽度与端帽/拐角，按描边色
+  // 填充画出，不再叠加 stroke 描边。
+  const strokeOutline = !paths.length && strokeOnly && (node.strokeGeometry ?? []).length;
+  if (strokeOutline) paths.push(...node.strokeGeometry);
+  // 退化线（Figma Line/高度≈0 的矢量）没有 fillGeometry/strokeGeometry：stroke-only 且横平竖直时
   // 合成一条铺满包围盒的矩形路径，描边照常画出（条款弹窗装饰线，issue #245）。
   // 斜线/旋转的退化线不支持，仍走显式失败。
   if (!paths.length && strokeOnly && !transform && box) {
@@ -181,7 +186,9 @@ function vectorArt(node, suffix = '') {
     || (effects.length && !shadow)) return '';
   let defs = '';
   let fill;
-  if (!fills.length) {
+  if (strokeOutline) {
+    fill = rgb(style.strokeColor); // 描边轮廓路径：按描边色填充（斜线对勾等，issue #245 附则）
+  } else if (!fills.length) {
     fill = 'none'; // stroke-only 装饰线（issue #245）
   } else if (fills[0].type === 'SOLID') {
     fill = rgb(fills[0].color, fills[0].opacity);
@@ -201,7 +208,7 @@ function vectorArt(node, suffix = '') {
   }
   return '<svg class="art vector-art" aria-hidden="true" viewBox="0 0 ' + vbW + ' ' + vbH + '">' + defs + paths.map(({ path, windingRule }) =>
     '<path' + attr('d', path) + attr('fill', fill) + attr('fill-rule', windingRule === 'EVENODD' ? 'evenodd' : 'nonzero')
-    + (stroke ? attr('stroke', stroke) + attr('stroke-width', style.strokeWeight) : '')
+    + (stroke && !strokeOutline ? attr('stroke', stroke) + attr('stroke-width', style.strokeWeight) : '')
     + (transform ? attr('transform', transform) : '')
     + (shadow ? ' filter="url(#' + shadowId + ')"' : '') + '></path>').join('') + '</svg>';
 }
@@ -209,8 +216,13 @@ function vectorArt(node, suffix = '') {
 // 矩形原语的内联画法：无需几何数据，实心填充 + 内描边 + 圆角用 CSS 盒子表达。
 // 只支持单一 SOLID 填充（含透明填充，例如勾选框的白描边矩形）、无渐变叠加、
 // 无多填充、无效果；不满足的交 shapeUnrenderable 显式失败，不静默丢。
+// issue #243 附则：未旋转的 FRAME/GROUP/INSTANCE 容器自身画了简单实心/渐变填充
+// 或描边时同样内联——hot/ 视频播放框在稿上可能是容器而非 RECTANGLE，规范不按
+// 类型限死。旋转容器不支持（rect 画法不处理旋转），仍走显式失败。
 function rectArt(node, suffix = '') {
-  if (node?.type !== 'RECTANGLE') return '';
+  const isContainer = ['FRAME','GROUP','INSTANCE'].includes(node?.type);
+  if (node?.type !== 'RECTANGLE' && !isContainer) return '';
+  if (isContainer && (node.rotation ?? 0) % 360) return '';
   const box = node.parentBox;
   const style = node.style ?? {};
   const fills = (style.fills ?? []).filter((fill) => fill.visible !== false);
@@ -810,6 +822,8 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     for (const node of productNodes.filter(available)) {
       if (node.bindings?.state) need(node, node.bindings.state.mapping.property, Object.values(node.bindings.state.mapping.values));
       if (node.action?.type === 'set-state') for (const target of node.action.targets ?? [node.action.target]) need(byRef.get(ref(target)), node.action.property, [node.action.value]);
+      // toggle-state 不带固定 value：同一轴上的所有状态都要画出来才能循环轮转。
+      if (node.action?.type === 'toggle-state') for (const target of node.action.targets ?? [node.action.target]) need(byRef.get(ref(target)), node.action.property, []);
     }
     for (const host of stateHosts.filter((item) => item.end === end)) {
       const node = byRef.get(ref(host.hostRef));

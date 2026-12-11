@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { buildPage, vectorUnrenderable } from '../src/c-page-render.mjs';
+import { checkHotAppearance } from '../src/c-check/browser-audit.mjs';
 
 // issue #243：hot/ 热区上画了可见实心/渐变填充或描边时，外观按设计画出来
 // （点击语义不变）；完全透明的 hot/ 保持不可见；图片填充等渲不出来的显式失败。
@@ -65,4 +66,45 @@ test('issue #243：图片填充的 hot/ 显式失败，不静默丢', () => {
   const imageFill = { fills: [{ type: 'IMAGE', blendMode: 'NORMAL' }] };
   assert.equal(vectorUnrenderable(hotNode('hot1', imageFill)), 'IMAGE');
   assert.throws(() => build(inventory(imageFill)), /hot\/ 热区外观无法内联渲染/);
+});
+
+// issue #243 附则：D08 外观比对必须真核验渐变色标与描边宽度，不能只要求有画。
+const baseFact = { hasArt: true, artCount: 1, covers: true, shapeTag: 'rect', fill: null, stroke: null, strokeWidth: null, gradientType: null, stops: null };
+const grayDesign = { style: { fills: [{ type: 'SOLID', color: { r: 0.19, g: 0.19, b: 0.19, a: 1 } }], strokeWeight: 1, strokeColor: { r: 1, g: 1, b: 1, a: 1 } } };
+
+test('issue #243 附则：纯色填充与 INSIDE 描边宽度换算通过', () => {
+  const fact = { ...baseFact, fill: 'rgba(48,48,48,1)', stroke: 'rgba(255,255,255,1)', strokeWidth: '2' };
+  assert.equal(checkHotAppearance(fact, grayDesign).pass, true);
+});
+
+test('issue #243 附则：描边宽度偏离设计即失败，不能只要求大于零', () => {
+  const fact = { ...baseFact, fill: 'rgba(48,48,48,1)', stroke: 'rgba(255,255,255,1)', strokeWidth: '5' };
+  const verdict = checkHotAppearance(fact, grayDesign);
+  assert.equal(verdict.pass, false);
+  assert.equal(verdict.detail.strokeOk, false);
+  assert.equal(verdict.detail.wantStrokeWidth, 2, 'INSIDE 描边渲染为加宽 stroke ×2');
+});
+
+test('issue #243 附则：矢量路径描边宽度不乘 2', () => {
+  const fact = { ...baseFact, shapeTag: 'path', fill: 'rgba(48,48,48,1)', stroke: 'rgba(255,255,255,1)', strokeWidth: '1' };
+  assert.equal(checkHotAppearance(fact, grayDesign).pass, true);
+});
+
+const gradDesign = { style: { fills: [{ type: 'GRADIENT_LINEAR', blendMode: 'NORMAL',
+  gradientHandlePositions: [{ x: 0.5, y: 0 }, { x: 0.5, y: 1 }],
+  gradientStops: [{ color: { r: 1, g: 1, b: 1, a: 1 }, position: 0 }, { color: { r: 0.79, g: 0.76, b: 0.72, a: 1 }, position: 1 }] }] } };
+const gradStops = [{ offset: 0, color: 'rgba(255,255,255,1)' }, { offset: 1, color: 'rgba(201,194,184,1)' }];
+
+test('issue #243 附则：渐变色标一致才通过，缺失或错误都失败', () => {
+  const good = { ...baseFact, fill: 'url(#vg-x)', gradientType: 'lineargradient', stops: gradStops };
+  assert.equal(checkHotAppearance(good, gradDesign).pass, true, JSON.stringify(checkHotAppearance(good, gradDesign).detail));
+  const noStops = { ...baseFact, fill: 'url(#vg-x)', gradientType: null, stops: null };
+  assert.equal(checkHotAppearance(noStops, gradDesign).pass, false, '渐变缺失不得假绿');
+  const wrongColor = { ...baseFact, fill: 'url(#vg-x)', gradientType: 'lineargradient',
+    stops: [{ offset: 0, color: 'rgba(255,0,0,1)' }, { offset: 1, color: 'rgba(201,194,184,1)' }] };
+  assert.equal(checkHotAppearance(wrongColor, gradDesign).pass, false, '色标颜色错不得假绿');
+  const wrongCount = { ...baseFact, fill: 'url(#vg-x)', gradientType: 'lineargradient', stops: gradStops.slice(0, 1) };
+  assert.equal(checkHotAppearance(wrongCount, gradDesign).pass, false, '色标数量错不得假绿');
+  const wrongType = { ...baseFact, fill: 'url(#vg-x)', gradientType: 'radialgradient', stops: gradStops };
+  assert.equal(checkHotAppearance(wrongType, gradDesign).pass, false, '线性/径向不得互换');
 });

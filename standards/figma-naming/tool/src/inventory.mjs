@@ -575,6 +575,14 @@ function sourceContourOf(node) {
     if (path) paths.push({ path, windingRule: geom.windingRule || "NONZERO" });
   }
   if (paths.length) out.fillGeometry = paths;
+  // issue #245 附则：纯描边矢量（勾选框对勾这类）fillGeometry 为空，但 Figma 把
+  // 描边轮廓以填充路径形式给在 strokeGeometry——保留给做页内联，否则只能显式失败。
+  const strokePaths = [];
+  for (const geom of Array.isArray(node.strokeGeometry) ? node.strokeGeometry : []) {
+    const path = typeof geom?.path === "string" ? geom.path.trim() : "";
+    if (path) strokePaths.push({ path, windingRule: geom.windingRule || "NONZERO" });
+  }
+  if (strokePaths.length) out.strokeGeometry = strokePaths;
   const rt = node.relativeTransform;
   if (Array.isArray(rt) && rt.length === 2
     && Array.isArray(rt[0]) && rt[0].length === 3

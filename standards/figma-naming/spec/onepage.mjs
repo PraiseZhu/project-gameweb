@@ -37,7 +37,7 @@ export const CAPABILITIES = Object.freeze({
 
 export const ACTION_TYPES = Object.freeze([
   'open-link', 'go-section', 'next-section', 'open-modal', 'close-modal',
-  'set-state', 'next-page', 'previous-page', 'copy-text', 'show-target', 'hide-target', 'play-video',
+  'set-state', 'toggle-state', 'next-page', 'previous-page', 'copy-text', 'show-target', 'hide-target', 'play-video',
 ]);
 export const MOTION_STANDARDS = Object.freeze([
   '8.1', '8.2', '9.1', '9.2', '9.3',

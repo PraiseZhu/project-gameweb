@@ -68,6 +68,33 @@ test('issue #245：stroke-only 退化装饰线（无 fillGeometry）合成路径
   assert.match(html, /stroke-width="0.93"/, '描边宽度照设计');
 });
 
+test('issue #245 附则：纯描边斜线矢量用 strokeGeometry 轮廓按描边色填充画出', () => {
+  // 勾选框对勾（真稿 1944:12034）：fillGeometry 为空、strokeGeometry 有展开后的
+  // 描边轮廓路径——轮廓已含描边宽度，按 strokeColor 填充输出，不再叠加 stroke。
+  const tick = node('tick1', 'VECTOR', null, 'list1', rect(10, 10, 24, 18), {
+    localSize: { w: 24, h: 18 },
+    style: { strokeWeight: 3.6, strokeColor: { r: 0.9372549, g: 0.8784314, b: 0.8039216, a: 1 } },
+    fillGeometry: [],
+    strokeGeometry: [{ path: 'M8.96041 24.9333L2.13333 18.1062L0 20.2396L8.96041 29.2L24 14.1604L21.8667 12.0271Z', windingRule: 'NONZERO' }],
+  });
+  const html = build(fixture([tick])).files['cn.html'];
+  assert.match(html, /<svg class="art vector-art"/, '斜线内联成 vector-art');
+  const path = html.match(/<path[^>]*d="(M8\.96041[^"]*)"([^>]*)>/);
+  assert.ok(path, '轮廓路径如实输出');
+  assert.match(path[2], /fill="rgba\(239,224,205,1\)"/, '按描边色 #EFE0CD 填充');
+  assert.ok(!/stroke=/.test(path[2]), '轮廓路径不再叠加 stroke');
+  assert.equal(vectorUnrenderable(tick), false, '有 strokeGeometry 的纯描边矢量不算不可渲染');
+});
+
+test('issue #245 附则：纯描边矢量连 strokeGeometry 也没有时显式失败（非退化线）', () => {
+  const bare = node('bare1', 'VECTOR', null, 'list1', rect(10, 10, 24, 18), {
+    localSize: { w: 24, h: 18 },
+    style: { strokeWeight: 3.6, strokeColor: { r: 1, g: 1, b: 1, a: 1 } },
+    fillGeometry: [], strokeGeometry: [],
+  });
+  assert.throws(() => build(fixture([bare])), /无法内联渲染/);
+});
+
 test('issue #245：旋转的退化线不支持，显式失败不静默丢', () => {
   const line = node('line1', 'VECTOR', null, 'list1', rect(0, 60, 100, 0.0001), {
     localSize: { w: 100, h: 0.0001 },
@@ -86,15 +113,24 @@ test('issue #245：IMAGE 填充的无名形状在非栅格化容器里显式失�
   assert.throws(() => build(fixture([bad])), /无法内联渲染|覆盖核验失败/);
 });
 
-test('issue #245：覆盖核验——绕过渲染的可见绘制节点被炸出来', () => {
-  // 构造：可见形状塞在 unknown 状态的 GROUP 子树深处，但 GROUP 自身也 unknown——
-  // unknown 容器会被 collectChildren 递归，所以走覆盖核验的路径是：
-  // 形状在已确定容器里、可渲染但被漏画。直接验证核验逻辑对「压根没进渲染树」的节点开火：
-  // FRAME 容器带可见填充（渲不出也没原语画法）必须显式失败。
+test('issue #245/#243 附则：未旋转的 FRAME 容器带简单实心填充按设计内联画出', () => {
+  // hot/ 视频播放框在稿上可能是 FRAME 而非 RECTANGLE：简单实心/渐变填充或描边
+  // 的未旋转容器与矩形同一口径内联，不再误报无法渲染。
   const paintedFrame = node('pf1', 'FRAME', null, 'list1', rect(0, 0, 50, 50), {
+    style: { fills: [{ type: 'SOLID', color: { r: 1, g: 0, b: 0, a: 1 } }], strokeWeight: 2, strokeColor: { r: 1, g: 1, b: 1, a: 1 }, strokeAlign: 'INSIDE' },
+  });
+  const html = build(fixture([paintedFrame])).files['cn.html'];
+  assert.match(html, /fill="rgba\(255,0,0,1\)"/, 'FRAME 填充内联');
+  assert.match(html, /stroke-width="4"/, 'INSIDE 描边加宽裁切');
+});
+
+test('issue #245：覆盖核验——绕过渲染的可见绘制节点被炸出来', () => {
+  // 旋转容器带可见填充：rect 画法不支持旋转，必须显式失败不静默丢。
+  const rotatedFrame = node('pf1', 'FRAME', null, 'list1', rect(0, 0, 50, 50), {
+    rotation: 30,
     style: { fills: [{ type: 'SOLID', color: { r: 1, g: 0, b: 0, a: 1 } }] },
   });
-  assert.throws(() => build(fixture([paintedFrame])), /无法内联渲染/);
+  assert.throws(() => build(fixture([rotatedFrame])), /无法内联渲染/);
 });
 
 test('issue #245：零面积节点（Figma null bounds）不算丢内容', () => {

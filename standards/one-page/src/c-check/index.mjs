@@ -267,7 +267,7 @@ async function auditRound(options, round) {
   }
   for (const [id, action] of Object.entries(config?.actions ?? {})) {
     const supported = ['go-section', 'next-section', 'open-modal', 'open-menu', 'toggle-menu', 'close-modal', 'close-menu',
-      'next-page', 'previous-page', 'open-link', 'show-target', 'hide-target', 'set-state', 'copy-text', 'play-video'];
+      'next-page', 'previous-page', 'open-link', 'show-target', 'hide-target', 'set-state', 'toggle-state', 'copy-text', 'play-video'];
     const covered = ['next-page','previous-page'].includes(action.type) ? expectedPaging.some((row) => row.actionId === id)
       : findings.some((row) => row.detail?.actionId === id);
     if (!supported.includes(action.type) || !covered) {

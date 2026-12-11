@@ -722,7 +722,7 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
     {actionId:id,expected,...fact});
   };
   for (const [id, action] of Object.entries(config?.actions ?? {})) {
-    if (!['open-modal', 'open-menu', 'toggle-menu', 'go-section', 'next-section', 'show-target', 'hide-target', 'set-state', 'copy-text', 'open-link', 'play-video'].includes(action.type)) continue;
+    if (!['open-modal', 'open-menu', 'toggle-menu', 'go-section', 'next-section', 'show-target', 'hide-target', 'set-state', 'toggle-state', 'copy-text', 'open-link', 'play-video'].includes(action.type)) continue;
     const control = page.locator(idSelector(id));
     if (!await control.count()) continue;
     const owner = await control.evaluate((node) => ({ end: node.closest('[data-device]')?.dataset.device,
@@ -742,6 +742,12 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
     }
     if (action.type === 'open-link') await page.evaluate(() => window.c3Opened.splice(0));
     if (action.type === 'go-section' && meta.obligations) await selectedNav(id,screen.domId === action.targets[0]);
+    // toggle-state 需要点击前的初始状态作为轮转参照（issue #236 决办：点击进下一态、再点回原态）。
+    const initialStates = action.type === 'toggle-state' ? await page.evaluate((targets) => targets.map((target) => {
+      const node = document.getElementById(target);
+      const faces = node ? [...node.children].filter((child) => child.hasAttribute('data-variant-value')) : [];
+      return { state: node?.dataset.state ?? null, faces: faces.map((child) => child.dataset.variantValue) };
+    }), action.targets ?? [action.target]) : null;
     const clicked = await click(id);
     if (action.type === 'copy-text') {
       const copied = clicked && await page.waitForFunction(async (value) => await navigator.clipboard.readText() === String(value), action.value,
@@ -770,6 +776,21 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
       }), action);
       const expected = action.type === 'set-state' ? String(action.value) : action.type === 'hide-target';
       add('D08', screen.domId + ':' + id + ':state', clicked && actual.length > 0 && actual.every((value) => value === expected), { actionId: id, actual, expected });
+      continue;
+    }
+    if (action.type === 'toggle-state') {
+      // 来回切换核验：第一次点击必须按变体面顺序进到下一态，再点一次回到初始态（issue #236 决办）。
+      const first = await page.evaluate((targets) => targets.map((target) => document.getElementById(target)?.dataset.state ?? null), action.targets ?? [action.target]);
+      const click2 = await click(id);
+      const second = await page.evaluate((targets) => targets.map((target) => document.getElementById(target)?.dataset.state ?? null), action.targets ?? [action.target]);
+      const nextOf = (faces, value) => {
+        const index = faces.indexOf(value);
+        return index >= 0 && faces.length > 1 ? faces[(index + 1) % faces.length] : null;
+      };
+      const stepOk = initialStates.every((row, index) => row.faces.length > 1 && first[index] === nextOf(row.faces, row.state));
+      const backOk = initialStates.every((row, index) => second[index] === row.state);
+      add('D08', screen.domId + ':' + id + ':toggle-state', clicked && click2 && stepOk && backOk,
+        { actionId: id, initial: initialStates.map((row) => row.state), first, second, stepOk, backOk });
       continue;
     }
     const targetId = action.type === 'next-section' ? order[(order.indexOf(screen.domId) + 1) % order.length] : action.targets[0];
@@ -897,7 +918,7 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
                     if (await active(grandchild)) await auditPlayVideo(screen.domId, grandchild, grand);
                     else add('D08', screen.domId + ':' + grandchild + ':video-inline', false,
                       { actionId: grandchild, type: grand.type, activated: false });
-                  } else if (['close-modal','close-menu','copy-text','toggle-menu','go-section','show-target','hide-target','set-state','next-page','previous-page'].includes(grand.type)) {
+                  } else if (['close-modal','close-menu','copy-text','toggle-menu','go-section','show-target','hide-target','set-state','toggle-state','next-page','previous-page'].includes(grand.type)) {
                     const grandActivated = await active(grandchild) && await click(grandchild);
                     add('D08', screen.domId + ':' + grandchild + ':modal-internal', grandActivated, { actionId: grandchild, type: grand.type, activated: grandActivated });
                   }
@@ -915,7 +936,7 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
               if (await active(child)) await auditPlayVideo(screen.domId, child, internal);
               else add('D08', screen.domId + ':' + child + ':video-inline', false,
                 { actionId: child, type: internal.type, activated: false });
-            } else if (['close-modal','close-menu','copy-text','toggle-menu','go-section','show-target','hide-target','set-state','next-page','previous-page'].includes(internal.type)) {
+            } else if (['close-modal','close-menu','copy-text','toggle-menu','go-section','show-target','hide-target','set-state','toggle-state','next-page','previous-page'].includes(internal.type)) {
               // 宿主弹层内的非链接动作：实测可点击并记覆盖证据（issue #231 决办覆盖）。
               const internalActivated = await active(child) && await click(child);
               add('D08', screen.domId + ':' + child + ':modal-internal', internalActivated, { actionId: child, type: internal.type, activated: internalActivated });
@@ -1943,6 +1964,51 @@ export function stateAuditRounds({ dataContract, hosts, manifest }) {
   return rounds;
 }
 
+
+// issue #243 附则：hot/ 设计外观比对（纯色填充、渐变色标、描边颜色与宽度）。
+// 纯函数便于单测；rgbCss 与渲染层 rgb() 输出同一格式 rgba(r,g,b,a4) 无空格。
+export function hotAppearanceCss(color, opacity) {
+  if (![color?.r, color?.g, color?.b].every(Number.isFinite)) return null;
+  const a = (color.a ?? 1) * (opacity ?? 1);
+  return 'rgba(' + [color.r, color.g, color.b].map((value) => Math.round(Math.max(0, Math.min(1, value)) * 255)).join(',')
+    + ',' + Number(a.toFixed(4)) + ')';
+}
+
+export function checkHotAppearance(fact, design) {
+  const rgbCss = hotAppearanceCss;
+  const style = design?.style ?? {};
+  const designFill = (style.fills ?? []).find((fill) => fill.visible !== false);
+  const wantFill = designFill?.type === 'SOLID' ? rgbCss(designFill.color, designFill.opacity) : null;
+  const wantStroke = style.strokeWeight > 0 ? rgbCss(style.strokeColor) : null;
+  let fillOk;
+  let wantFillDesc = wantFill;
+  if (wantFill) {
+    fillOk = fact.fill === wantFill;
+  } else if (designFill && ['GRADIENT_LINEAR', 'GRADIENT_RADIAL'].includes(designFill.type)) {
+    // 渐变填充：比对 SVG 色标数量/位置/颜色（色标颜色含整体 opacity 的乘算，与渲染层一致）。
+    const wantTag = designFill.type === 'GRADIENT_LINEAR' ? 'lineargradient' : 'radialgradient';
+    const wantStops = (designFill.gradientStops ?? []).map((stop) => ({
+      offset: Math.max(0, Math.min(1, stop.position)),
+      color: rgbCss(stop.color, (stop.color?.a ?? 1) * (designFill.opacity ?? 1)),
+    }));
+    fillOk = fact.gradientType === wantTag && Array.isArray(fact.stops)
+      && fact.stops.length === wantStops.length
+      && fact.stops.every((stop, index) => Math.abs(stop.offset - wantStops[index].offset) <= 0.001
+        && stop.color === wantStops[index].color);
+    wantFillDesc = JSON.stringify(wantStops);
+  } else {
+    fillOk = true;
+  }
+  // 描边宽度按设计 strokeWeight 核验：rect 的 INSIDE 描边用加宽 stroke + clipPath 模拟（×2），
+  // 矢量路径直接描边（×1）。颜色与宽度都必须与设计一致，不能只要求大于零。
+  const wantWidth = style.strokeWeight > 0 ? style.strokeWeight * (fact.shapeTag === 'rect' ? 2 : 1) : null;
+  const strokeOk = wantStroke ? fact.stroke === wantStroke
+    && Math.abs(Number(fact.strokeWidth) - wantWidth) <= 0.01 : true;
+  return { pass: fact.hasArt && fact.artCount === 1 && fact.covers && fillOk && strokeOk,
+    detail: { hasArt: fact.hasArt, covers: fact.covers, fill: fact.fill, wantFill: wantFillDesc, fillOk,
+      stroke: fact.stroke, wantStroke, strokeWidth: fact.strokeWidth, wantStrokeWidth: wantWidth, strokeOk } };
+}
+
 export async function auditBrowser({ root, meta, config, manifest, samples, referenceCases, sourceRails, designDialogs, capture, sourceInventories = null, dataContract = null, obligations = null }) {
   const server = createSafeStaticServer(root);
   const watchdog = setInterval(() => {}, 60000);
@@ -2210,30 +2276,25 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
             const shape = art?.querySelector('rect,path') ?? null;
             const box = art?.getBoundingClientRect();
             const hostBox = host?.getBoundingClientRect();
-            return { domId, nodeId, hasArt: Boolean(art), fill: shape?.getAttribute('fill') ?? null,
+            const fill = shape?.getAttribute('fill') ?? null;
+            // 渐变填充：解析 url(#id) 指向的色标，与设计的 gradientStops 比对（issue #243 附则）。
+            const gradientRef = /^url\(#(.+)\)$/.exec(fill ?? '')?.[1];
+            const gradientEl = gradientRef ? art?.querySelector('#' + CSS.escape(gradientRef)) : null;
+            const stops = gradientEl ? [...gradientEl.querySelectorAll('stop')].map((stop) => ({
+              offset: Number(stop.getAttribute('offset')), color: stop.getAttribute('stop-color') })) : null;
+            return { domId, nodeId, hasArt: Boolean(art), fill,
+              shapeTag: shape?.tagName?.toLowerCase() ?? null,
               stroke: shape?.getAttribute('stroke') ?? null, strokeWidth: shape?.getAttribute('stroke-width') ?? null,
+              gradientType: gradientEl?.tagName?.toLowerCase() ?? null, stops,
               covers: Boolean(box && hostBox && box.width >= hostBox.width - 1 && box.height >= hostBox.height - 1),
               artCount: host?.querySelectorAll(':scope > svg.rect-art,:scope > svg.vector-art').length ?? 0 };
           }), hotRows.map((row) => ({ domId: row.domId, nodeId: row.nodeId, hotPaint: row.hotPaint })));
-          // 渲染层 rgb() 输出 rgba(r,g,b,a4) 无空格格式——按同一格式推导期望值
-          const rgbCss = (color, opacity) => {
-            if (![color?.r, color?.g, color?.b].every(Number.isFinite)) return null;
-            const a = (color.a ?? 1) * (opacity ?? 1);
-            return 'rgba(' + [color.r, color.g, color.b].map((value) => Math.round(Math.max(0, Math.min(1, value)) * 255)).join(',')
-              + ',' + Number(a.toFixed(4)) + ')';
-          };
           for (const fact of facts) {
             const row = hotRows.find((item) => item.domId === fact.domId);
             const design = designByNode.get(fact.nodeId);
-            const style = design?.style ?? {};
-            const designFill = (style.fills ?? []).find((fill) => fill.visible !== false);
-            const wantFill = designFill?.type === 'SOLID' ? rgbCss(designFill.color, designFill.opacity) : null;
-            const wantStroke = style.strokeWeight > 0 ? rgbCss(style.strokeColor) : null;
             if (row?.hotPaint === 'painted') {
-              const fillOk = wantFill ? fact.fill === wantFill : true;
-              const strokeOk = wantStroke ? fact.stroke === wantStroke && Number(fact.strokeWidth) > 0 : true;
-              add('D08', fact.domId + ':hot-appearance', fact.hasArt && fact.artCount === 1 && fact.covers && fillOk && strokeOk,
-                { hasArt: fact.hasArt, covers: fact.covers, fill: fact.fill, wantFill, fillOk, stroke: fact.stroke, wantStroke, strokeOk });
+              const verdict = checkHotAppearance(fact, design);
+              add('D08', fact.domId + ':hot-appearance', verdict.pass, verdict.detail);
             } else {
               add('D08', fact.domId + ':hot-invisible', fact.artCount === 0, { artCount: fact.artCount });
             }

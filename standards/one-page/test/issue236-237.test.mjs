@@ -75,7 +75,7 @@ test('B2 按钮卡提供关闭弹窗、切换选中、弹窗内播放视频选�
   const card = questions.find((item) => item.type === 'button-action');
   assert.ok(card, '需要按钮卡');
   const ids = card.options.map((opt) => opt.id);
-  for (const wanted of ['close-modal', 'set-state', 'play-video']) {
+  for (const wanted of ['close-modal', 'set-state', 'toggle-state', 'play-video']) {
     assert.ok(ids.includes(wanted), `缺选项 ${wanted}`);
   }
 });
@@ -94,7 +94,7 @@ test('applyAnswers 把关闭弹窗/勾选/视频答案写进绑定与集中配�
     inventories: { pc: inventory },
     answers: [
       { id: closeCard.id, fingerprint: closeCard.fingerprint, value: { choice: 'close-modal', modal: 'modal/预约弹窗' } },
-      { id: checkCard.id, fingerprint: checkCard.fingerprint, value: { choice: 'set-state', target: 'btn/勾选框', property: 'selected', value: 'on' } },
+      { id: checkCard.id, fingerprint: checkCard.fingerprint, value: { choice: 'toggle-state', target: 'btn/勾选框', property: 'selected' } },
       { id: videoCard.id, fingerprint: videoCard.fingerprint, value: { choice: 'play-video', videoKey: 'pv', url: 'https://cdn.xindong.com/pv.mp4' } },
     ],
   });
@@ -102,8 +102,9 @@ test('applyAnswers 把关闭弹窗/勾选/视频答案写进绑定与集中配�
   assert.equal(next.bindings[closeKey].action.type, 'close-modal');
   assert.equal(next.bindings[closeKey].action.target, 'modal/预约弹窗');
   const checkKey = 'node:' + checkCard.locations[0].nodeId;
-  assert.equal(next.bindings[checkKey].action.type, 'set-state');
+  assert.equal(next.bindings[checkKey].action.type, 'toggle-state');
   assert.equal(next.bindings[checkKey].action.property, 'selected');
+  assert.equal(next.bindings[checkKey].action.value, undefined);
   const videoKey = 'node:' + videoCard.locations[0].nodeId;
   assert.equal(next.bindings[videoKey].action.type, 'play-video');
   assert.deepEqual(next.videos, { pv: { url: 'https://cdn.xindong.com/pv.mp4' } });

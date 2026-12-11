@@ -52,7 +52,7 @@ function checkboxInventory(extra = {}) {
     id: 'inst1', role: 'btn', type: 'INSTANCE', name: 'btn/勾选按钮', status: 'determined', scope: 'page',
     parentId: 's1', box: rect(100, 100, 46.4, 38.7), parentBox: rect(100, 100, 46.4, 38.7), pageBox: rect(100, 100, 46.4, 38.7),
     componentId: 'v31',
-    action: { type: 'set-state', target: { id: 'inst1', scope: 'page' }, property: 'Property 1', value: 'highlight' },
+    action: { type: 'toggle-state', target: { id: 'inst1', scope: 'page' }, property: 'Property 1' },
     bindings: { state: { mapping: { property: 'Property 1', values: { highlight: 'highlight', normal: 'normal' } } } },
     ancestorIds: ['s1'],
     ...extra,
@@ -105,7 +105,44 @@ test('issue #236：空填充矢量仍可跳过，图片填充的原语显式失�
   assert.equal(vectorUnrenderable(okRect), false);
 });
 
-test('issue #236：set-state 在勾选框上来回切换（highlight → normal → highlight）', { skip: skipWithoutPlaywright() }, async () => {
+// 固定语义的回归：set-state 只把目标设为配置 value，不轮转（State=win 这类固定目标）。
+function fixedInventory() {
+  const inv = checkboxInventory();
+  const inst = inv.nodes.find((node) => node.id === 'inst1');
+  inst.action = { type: 'set-state', target: { id: 'inst1', scope: 'page' }, property: 'Property 1', value: 'normal' };
+  return inv;
+}
+
+test('issue #236：set-state 保持固定 value 语义——设成 normal 后连点不再变化', { skip: skipWithoutPlaywright() }, async () => {
+  const built = build(fixedInventory());
+  const domId = built.trace.nodes.find((row) => row.nodeId === 'inst1')?.domId;
+  assert.ok(domId);
+  const server = createServer((req, res) => {
+    const path = decodeURIComponent(req.url.split('?')[0]).replace(/^\/+/, '');
+    const body = built.files[path] ?? (path === '' || path.endsWith('/') ? built.files['cn.html'] : null);
+    if (body == null) { res.writeHead(404); res.end(); return; }
+    res.writeHead(200, { 'Content-Type': path.endsWith('.js') ? 'application/javascript' : path.endsWith('.css') ? 'text/css' : 'text/html' });
+    res.end(body);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { browser } = await launchChromium();
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    await page.goto('http://127.0.0.1:' + server.address().port + '/cn.html');
+    await page.waitForTimeout(300);
+    const seq = await page.evaluate((id) => {
+      const el = document.getElementById(id);
+      const states = [el.dataset.state];
+      el.click(); states.push(el.dataset.state);
+      el.click(); states.push(el.dataset.state);
+      return states;
+    }, domId);
+    // 初始 highlight，点击设为 normal，再点仍是 normal——不轮转回 highlight
+    assert.deepEqual(seq, ['highlight', 'normal', 'normal']);
+  } finally { await browser.close(); server.close(); }
+});
+
+test('issue #236：toggle-state 在勾选框上来回切换（highlight → normal → highlight）', { skip: skipWithoutPlaywright() }, async () => {
   const built = build(checkboxInventory());
   const domId = built.trace.nodes.find((row) => row.nodeId === 'inst1')?.domId;
   assert.ok(domId);
@@ -153,4 +190,49 @@ test('issue #236：勾选按钮两态外观——布尔填充色与矩形描边�
   assert.match(html, /fill="rgba\(255,245,237,1\)"/);
   // 白色内描边 3.1px → SVG 加宽描边（2×）+ clipPath 裁出 INSIDE 对齐
   assert.match(html, /stroke="rgba\(255,255,255,1\)" stroke-width=/);
+});
+
+// D08 审计侧：toggle-state 断言切到下一态、再点回到原态；set-state 断言固定 value（issue #236 决办）。
+test('D08 toggle-state 审计：下一态通过、回到原态通过；set-state 固定值语义不破', { skip: skipWithoutPlaywright() }, async () => {
+  const { interactionChecks } = await import('../src/c-check/browser-audit.mjs');
+  const built = build(checkboxInventory());
+  const domId = built.trace.nodes.find((row) => row.nodeId === 'inst1')?.domId;
+  assert.ok(domId);
+  const server = createServer((req, res) => {
+    const path = decodeURIComponent(req.url.split('?')[0]).replace(/^\/+/, '');
+    const body = built.files[path] ?? (path === '' || path.endsWith('/') ? built.files['cn.html'] : null);
+    if (body == null) { res.writeHead(404); res.end(); return; }
+    res.writeHead(200, { 'Content-Type': path.endsWith('.js') ? 'application/javascript' : path.endsWith('.css') ? 'text/css' : 'text/html' });
+    res.end(body);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { browser } = await launchChromium();
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    await page.goto('http://127.0.0.1:' + server.address().port + '/cn.html');
+    await page.waitForTimeout(300);
+    const findings = [];
+    const add = (check, id, ok, detail) => findings.push({ check, id, ok, detail });
+    const screenRow = built.trace.nodes.find((row) => row.role === 'sec');
+    const meta = {
+      nodes: [
+        { domId: screenRow.domId, nodeId: 's1', end: 'mobile', role: 'sec' },
+        { domId, nodeId: 'inst1', end: 'mobile', module: 's1' },
+      ],
+      tabBindings: [],
+      obligations: null,
+    };
+    const config = {
+      language: 'cn',
+      actions: { [domId]: { type: 'toggle-state', property: 'Property 1', targets: [domId] } },
+      bindings: {},
+    };
+    await interactionChecks(page, meta, 'mobile', meta.nodes[0], config, add);
+    const hit = findings.find((row) => row.id.includes(':toggle-state'));
+    assert.ok(hit, '应有 toggle-state 审计记录：' + JSON.stringify(findings.map((f) => f.id)));
+    assert.equal(hit.ok, true, JSON.stringify(hit.detail));
+    assert.deepEqual(hit.detail.initial, ['highlight']);
+    assert.deepEqual(hit.detail.first, ['normal']);
+    assert.deepEqual(hit.detail.second, ['highlight']);
+  } finally { await browser.close(); server.close(); }
 });

@@ -233,7 +233,7 @@ grp/没有奖励@part=empty@for=switch/奖励轮播
 - state 的 property / values 必须能在快照组件变体中验证；缺组件定义拒绝。不能映射语言、弹层或轮播控制状态。
 - 显式配置支持 action 对象、for 引用、motion 配置键；同名参数与配置必须一致。motionRequired:true 表示该对象已确定应有动效，缺选择阻断。
 
-支持动作：open-link（url/key）、go-section（section）、next-section、open-modal、close-modal、set-state（property/value）、next-page、previous-page、copy-text（value）、show-target、hide-target、play-video（key）。目标动作使用 target 或 targets；类型和目标职责必须匹配。数字 sec 与 next 的最终行为由消费端按已定标准实现。play-video 不指目标：命中后在所在弹窗内原位播放视频，视频地址走集中配置 `videos.<key>.url`（合法 http(s) 或显式 null 占位，缺值时前端提示待公布，不跳外链）。
+支持动作：open-link（url/key）、go-section（section）、next-section、open-modal、close-modal、set-state（property/value）、toggle-state（property）、next-page、previous-page、copy-text（value）、show-target、hide-target、play-video（key）。目标动作使用 target 或 targets；类型和目标职责必须匹配。set-state 只负责把目标设为配置的固定 value（State=win 这类）；勾选框这类来回切换必须用 toggle-state——不带 value，每次点击按变体轴顺序进到下一态、最后一态回到第一态，再点回到原态。两者不可混用：要固定目标值用 set-state，要循环切换用 toggle-state。数字 sec 与 next 的最终行为由消费端按已定标准实现。play-video 不指目标：命中后在所在弹窗内原位播放视频，视频地址走集中配置 `videos.<key>.url`（合法 http(s) 或显式 null 占位，缺值时前端提示待公布，不跳外链）。
 
 ## 已定动效引用目录
 

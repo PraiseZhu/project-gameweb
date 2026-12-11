@@ -850,10 +850,12 @@ export function runtime() {
         break;
       }
       case 'show-target': case 'hide-target': targets.forEach((target) => hide(target, action.type === 'hide-target')); images(device); break;
-      case 'set-state': targets.forEach((target) => {
-        // issue #236 决办：勾选框上的 set-state 是来回切换——点一次进下一态，再点回上一态，
-        // 不是只能点亮一次。循环顺序取宿主上画出的变体面顺序（design 变体轴的声明顺序经
-        // variantPlan 映射，同一轴上的两态/多态都按此循环）。
+      case 'set-state': targets.forEach((target) => setVariant(target, action.value)); break;
+      case 'toggle-state': targets.forEach((target) => {
+        // issue #236 决办：勾选框的来回切换是显式的 toggle-state——点一次进下一态，再点回上一态。
+        // 循环顺序取宿主上画出的变体面顺序（design 变体轴的声明顺序经
+        // variantPlan 映射，同一轴上的两态/多态都按此循环）。与 set-state 严格区分：
+        // set-state 只负责把状态设为配置 value（State=win 这类固定目标），不轮转。
         const faces = [...target.children].filter((child) => child.hasAttribute('data-variant-value'));
         if (!faces.length) return;
         const index = faces.findIndex((child) => child.dataset.variantValue === target.dataset.state);
