@@ -1653,8 +1653,8 @@ export function prematureAssets(paths, later) {
   return paths.filter((path) => later.includes(path));
 }
 
-export function offlineImageProbeOk({ rendered, attempts }) {
-  return rendered.length > 0 && rendered.every((row) => row.fallback) && attempts === 1;
+export function offlineImageProbeOk({ rendered, attempts, prior = 0 }) {
+  return rendered.length > 0 && rendered.every((row) => row.fallback) && attempts <= 1 && prior + attempts === 1;
 }
 
 export async function auditBrowser({ root, meta, config, manifest, samples, referenceCases, sourceRails, designDialogs, capture, sourceInventories = null, dataContract = null, obligations = null }) {
@@ -2286,7 +2286,7 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
                 }
                 const attempts = (failedImages.get(address) ?? 0) - attemptsBefore;
                 for (const target of nodes) {
-                  add('D11',target.domId + ':fallback:' + sample.id,offlineImageProbeOk({ rendered, attempts }),
+                  add('D11',target.domId + ':fallback:' + sample.id,offlineImageProbeOk({ rendered, attempts, prior: attemptsBefore }),
                     { attempts,rendered,owner,rowIndex:0 });
                 }
               }

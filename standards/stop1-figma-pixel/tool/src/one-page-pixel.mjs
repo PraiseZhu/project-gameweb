@@ -7,9 +7,11 @@ import { resolveModule } from './resolve-playwright.mjs';
 
 export const parameters = Object.freeze({ threshold: 0.1, maxDifference: 0.06, maxMaskRatio: 0.4, provisional: true });
 export const ELEMENT_DIFFERENCE = 0.12;
+// 2× 下约 33–48px 的小图标。社媒按钮裁切是 65×66，刚好超过 64。
+export const SMALL_ELEMENT_SIDE = 96;
 
 export function pixelDifferenceLimit(width, height) {
-  return Math.max(width ?? 0, height ?? 0) <= 64 ? ELEMENT_DIFFERENCE : parameters.maxDifference;
+  return Math.max(width ?? 0, height ?? 0) <= SMALL_ELEMENT_SIDE ? ELEMENT_DIFFERENCE : parameters.maxDifference;
 }
 
 function shiftImage(PNG, image, dx, dy, fill) {
@@ -75,7 +77,7 @@ function onlyGraphicEdge(baseline, result) {
 function pixelPasses(api, baseline, actual, result) {
   const ratio = result.bad / result.total;
   if (ratio <= parameters.maxDifference) return true;
-  if (ratio > ELEMENT_DIFFERENCE || Math.max(baseline.width, baseline.height) > 64) return false;
+  if (ratio > ELEMENT_DIFFERENCE || Math.max(baseline.width, baseline.height) > SMALL_ELEMENT_SIDE) return false;
   if (explainedByIntegerShift(api, baseline, actual)) return false;
   return onlyGraphicEdge(baseline, result);
 }

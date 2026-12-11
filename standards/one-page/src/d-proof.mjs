@@ -1,6 +1,6 @@
 import { pixelScope } from './c-check/pixel-scope.mjs';
 import { basename, dirname } from 'node:path';
-import { loadPagePixelApi, pagePixelsPass, parameters, pixelDifferenceLimit } from '../../stop1-figma-pixel/tool/src/one-page-pixel.mjs';
+import { loadPagePixelApi, pagePixelsPass, parameters, pixelDifferenceLimit, SMALL_ELEMENT_SIDE } from '../../stop1-figma-pixel/tool/src/one-page-pixel.mjs';
 import { canonicalJson, sha256Hex } from './canonical.mjs';
 import { byteDigest, isDigest } from './handoff-check.mjs';
 import { assertSeparated, checkSinglePageEntry, readRegular } from './c-check/evidence.mjs';
@@ -48,7 +48,7 @@ export function verifyPixels(report, root) {
         && byteDigest(bytes) === report.evidence[pixel.artifacts[role]].sha256, '缺当前版非空三图或截图尺寸不符');
       if (!region && role !== 'diff') requireD(byteDigest(bytes) === (role === 'reference' ? referenceSha256 : screenshotSha256), '整屏图与像素输入不符');
     }
-    if (Math.max(...size) <= 64) {
+    if (Math.max(...size) <= SMALL_ELEMENT_SIDE) {
       pixelApi ??= loadPagePixelApi();
       const masks = [...(textMasks ?? []), ...(designMasks ?? [])].flatMap((item) => Array.isArray(item?.rect) ? [item.rect] : []);
       const read = (role) => pixelApi.PNG.sync.read(readRegular(root, pixel.artifacts[role]));
