@@ -32,7 +32,26 @@ export function validateDeferredRow(row) {
     && typeof row.end === 'string' && typeof row.nodeId === 'string'
     && Array.isArray(row.languages) && row.languages.every((lang) => typeof lang === 'string' && lang)
     && isDigest(row.figmaReferenceSha256) && isDigest(row.referenceSha256)
-    && [row.viewport?.width, row.viewport?.height].every((value) => Number.isSafeInteger(value) && value > 0);
+    && [row.viewport?.width, row.viewport?.height].every((value) => Number.isSafeInteger(value) && value > 0)
+    // verifyOn 存在时必须是非空合法语言码数组；旧版 C3 义务（无 verifyOn 字段）由
+    // obligationTargets 兜底展开为全 targets，不判不合式。
+    && (row.verifyOn === undefined || (Array.isArray(row.verifyOn) && row.verifyOn.length
+      && row.verifyOn.every((lang) => typeof lang === 'string' && lang)));
+}
+
+// 义务的验证语言展开：优先 verifyOn（路由义务=分流语言；回落义务=全 scope 目标），
+// verifyOn 缺失或为空时兜底全 targets。任何情况下绝不允许零次迭代——一条义务必须
+// 至少在某个外语页被核验，否则闭环闸变真空通过。languages 仅作窄化：verifyOn 里
+// 的语言码必须在 targets（本批要产出的语言）内才算数。
+export function obligationTargetLanguages(row, targets) {
+  const hasDeclared = Array.isArray(row.verifyOn) && row.verifyOn.length > 0;
+  const declared = hasDeclared ? row.verifyOn : targets;
+  const expanded = [...new Set(declared.filter((lang) => lang !== 'direct' && targets.includes(lang)))];
+  // verifyOn 声明的语言一个都不在本批 targets：该义务验证所需语言未上架，本批无从验证，
+  // 不属于本批闭环范围（数据矛盾闸在 D 级：有义务而没有任何外语目标才拒绝）。
+  if (hasDeclared && !expanded.length) return [];
+  // 兜底：verifyOn 缺失/为空（旧版 C3）时绝不允许零迭代——按全 targets 展开。
+  return expanded.length ? expanded : [...targets];
 }
 
 export function deferredOverlayObligations(check) {
@@ -50,7 +69,7 @@ export function deferredOverlayObligations(check) {
 export function assertOverlayProofCoverage({ obligations, targets, overlayProofs }) {
   const proofs = overlayProofs ?? [];
   for (const row of obligations) {
-    for (const lang of (row.languages ?? []).filter((item) => item !== 'direct' && targets.includes(item))) {
+    for (const lang of obligationTargetLanguages(row, targets)) {
       const proof = proofs.find((item) => item.overlayId === row.overlayId && item.lang === lang);
       need(proof, '外语弹窗核验义务未覆盖：' + row.overlayId + ' / ' + lang);
       need(proof.status === 'pass', '外语弹窗像素核验未通过：' + row.overlayId + ' / ' + lang

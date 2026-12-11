@@ -10,7 +10,7 @@ import { readRegular } from '../c-check/evidence.mjs';
 import { sha256Hex } from '../canonical.mjs';
 import { byteDigest, PACK_FILES } from '../handoff-check.mjs';
 import { buildStageRecord } from '../stage-record.mjs';
-import { assertOverlayProofCoverage, checkEEntry, checkInputs, E_BROWSER_RULE, E_KIND, E_MANIFEST, E_SCHEMA, E_STAGE, equal, fileHashes, languageFilterCases, measureLocale, need } from './e-check.mjs';
+import { assertOverlayProofCoverage, checkEEntry, checkInputs, E_BROWSER_RULE, E_KIND, E_MANIFEST, E_SCHEMA, E_STAGE, equal, fileHashes, languageFilterCases, measureLocale, need, obligationTargetLanguages } from './e-check.mjs';
 import { measureOverlayProofs } from './overlay-proof.mjs';
 import { previousLocaleLocks } from '../f-locale-locks.mjs';
 import { fitGroup, fitGroups, localeSelector } from './locale-css-fit.mjs';
@@ -122,8 +122,12 @@ export async function runEBuild(options = {}) {
     if (!targets.length) return { ok:true, result:'skipped', reason:'D 已确认的范围没有目标外语' };
     // 外语弹窗核验义务（C3 deferred）：按语言分组并校验参考图——后续测量与闭环闸共用。
     const overlayRefs = loadOverlayReferences({ options, meta, obligations: overlayObligations });
+    // 排期按 verifyOn 展开（与闭环闸 obligationTargetLanguages 同一口径）：路由义务在分流
+    // 语言页验，direct-only 回落义务在 verifyOn 列出的目标语言页验；verifyOn 缺失/为空
+    // 兜底全 targets，绝不允许义务无语言页可验后静默通过。
     const overlayJobs = new Map(targets.map((lang) => [lang, overlayObligations
-      .filter((row) => row.languages.includes(lang)).map((row) => overlayRefs.get(row.overlayId))]));
+      .filter((row) => obligationTargetLanguages(row, targets).includes(lang))
+      .map((row) => overlayRefs.get(row.overlayId))]));
     const locks = previousLocaleLocks(options, { meta, targets, inputs });
     need(typeof options.runDir === 'string' && options.runDir, '必须指定独立 E 运行目录');
     const root = isolatedOutputRoot(options.runDir,

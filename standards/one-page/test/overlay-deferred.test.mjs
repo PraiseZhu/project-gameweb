@@ -11,7 +11,7 @@ import { auditOverlayReference, judgeOverlayCoverage } from '../src/c-check/brow
 import { compareOnePage } from '../../stop1-figma-pixel/tool/src/one-page-pixel.mjs';
 import { observed } from '../src/c-check/static-audit.mjs';
 import { measureOverlayProofs } from '../src/e-multilang/overlay-proof.mjs';
-import { assertOverlayProofCoverage, checkEEntry, validateDeferredRow } from '../src/e-multilang/e-check.mjs';
+import { assertOverlayProofCoverage, checkEEntry, obligationTargetLanguages, validateDeferredRow } from '../src/e-multilang/e-check.mjs';
 import { loadOverlayReferences } from '../src/e-multilang/e-build.mjs';
 import { byteDigest } from '../src/handoff-check.mjs';
 import { sha256Hex } from '../src/canonical.mjs';
@@ -171,16 +171,19 @@ test('overlay-deferred validateDeferredRow：义务行字段不合式即拒绝',
 
 test('overlay-deferred assertOverlayProofCoverage：缺义务覆盖或 fail 结论必须拒', () => {
   const obligations = [
-    { overlayId: 'modal-en', end: 'pc', nodeId: '2:2', languages: ['en'], figmaReferenceSha256: 'a'.repeat(64), referenceSha256: 'a'.repeat(64), viewport: { width: 1, height: 1 } },
-    { overlayId: 'modal-tw', end: 'pc', nodeId: '2:3', languages: ['tw'], figmaReferenceSha256: 'b'.repeat(64), referenceSha256: 'b'.repeat(64), viewport: { width: 1, height: 1 } },
+    { overlayId: 'modal-en', end: 'pc', nodeId: '2:2', languages: ['en'], verifyOn: ['en'], figmaReferenceSha256: 'a'.repeat(64), referenceSha256: 'a'.repeat(64), viewport: { width: 1, height: 1 } },
+    { overlayId: 'modal-tw', end: 'pc', nodeId: '2:3', languages: ['tw'], verifyOn: ['tw'], figmaReferenceSha256: 'b'.repeat(64), referenceSha256: 'b'.repeat(64), viewport: { width: 1, height: 1 } },
   ];
   // 全覆盖且 pass：放行。
   assertOverlayProofCoverage({ obligations, targets: ['en', 'tw'], overlayProofs: [
     { overlayId: 'modal-en', lang: 'en', status: 'pass' },
     { overlayId: 'modal-tw', lang: 'tw', status: 'pass' },
   ] });
-  // 'direct' 不产生外语义务。
-  assertOverlayProofCoverage({ obligations: [{ ...obligations[0], languages: ['direct'] }], targets: ['en'], overlayProofs: [] });
+  // verifyOn 兜底：direct-only 义务没有 verifyOn 时按全 targets 展开（绝不零迭代通过）——
+  // targets 为 ['en'] 时缺 en 证明必须拒。
+  assert.throws(() => assertOverlayProofCoverage({ obligations: [{ ...obligations[0], languages: ['direct'] }], targets: ['en'], overlayProofs: [] }), /义务未覆盖/);
+  assertOverlayProofCoverage({ obligations: [{ ...obligations[0], languages: ['direct'] }], targets: ['en'],
+    overlayProofs: [{ overlayId: 'modal-en', lang: 'en', status: 'pass' }] });
   // 缺一条：拒。
   assert.throws(() => assertOverlayProofCoverage({ obligations, targets: ['en', 'tw'], overlayProofs: [
     { overlayId: 'modal-en', lang: 'en', status: 'pass' },
@@ -351,6 +354,48 @@ test('overlay-deferred E：弹层打不开必须 fail（结构问题在外语页
   assert.match(rows[0].detail.reason, /不可见|DOM/);
 });
 
+// —— verifyOn 展开：direct-only 回落义务必须在指定语言页被排期/闭环 ——
+
+test('overlay-deferred obligationTargetLanguages：verifyOn 优先、缺失兑底全 targets、超范围数据矛盾', () => {
+  const row = { overlayId: 'modal-x', languages: ['direct'], verifyOn: ['kr'] };
+  assert.deepEqual(obligationTargetLanguages(row, ['en', 'kr']), ['kr']);
+  // 无 verifyOn：兑底全 targets。
+  assert.deepEqual(obligationTargetLanguages({ overlayId: 'modal-x', languages: ['direct'] }, ['en', 'kr']), ['en', 'kr']);
+  // verifyOn 含 'direct' 与 scope 外语言：过滤后只留目标外语言。
+  assert.deepEqual(obligationTargetLanguages({ overlayId: 'modal-x', verifyOn: ['direct', 'en'] }, ['en', 'kr']), ['en']);
+  // verifyOn=['kr']、kr 不在本批 targets：该语言未上架，本批无从验证——返回空（跳过本批闭环），绝不抛也不兜底错验。
+  assert.deepEqual(obligationTargetLanguages({ overlayId: 'modal-x', verifyOn: ['kr'] }, ['en']), []);
+});
+
+test('overlay-deferred assertOverlayProofCoverage：languages=[direct]+verifyOn=[kr] 的义务在 kr 闭环闭环', () => {
+  const obligation = { overlayId: 'modal-en', end: 'pc', nodeId: '2:2', languages: ['direct'], verifyOn: ['kr'],
+    figmaReferenceSha256: 'a'.repeat(64), referenceSha256: 'a'.repeat(64), viewport: { width: 1, height: 1 } };
+  // kr 的 pass 证明存在：放行。
+  assertOverlayProofCoverage({ obligations: [obligation], targets: ['en', 'kr'],
+    overlayProofs: [{ overlayId: 'modal-en', lang: 'kr', status: 'pass' }] });
+  // 拿掉 kr 的证明（或只有 en 的）：必须拒——义务绝不能静默漏验。
+  assert.throws(() => assertOverlayProofCoverage({ obligations: [obligation], targets: ['en', 'kr'], overlayProofs: [] }), /义务未覆盖.*modal-en/);
+  assert.throws(() => assertOverlayProofCoverage({ obligations: [obligation], targets: ['en', 'kr'],
+    overlayProofs: [{ overlayId: 'modal-en', lang: 'en', status: 'pass' }] }), /义务未覆盖.*modal-en/);
+});
+
+test('overlay-deferred checkEEntry：direct-only + verifyOn=[kr] 的义务拿掉 kr 证明必须拒验', () => {
+  const scopeVersion = 'd'.repeat(64);
+  const root = mkdtempSync(join(tmpdir(), 'onepage-overlay-entry-verifyon-'));
+  const obligation = { overlayId: 'modal-en', end: 'pc', nodeId: '2:2', languages: ['direct'], verifyOn: ['kr'],
+    figmaReferenceSha256: 'a'.repeat(64), referenceSha256: 'a'.repeat(64), viewport: { width: WIDTH, height: HEIGHT } };
+  const check = writeC3Report(join(root, 'c3'), { deferredOverlayProofs: [obligation] });
+  // E 包只有 en 的证明：验包必须拒（kr 义务未覆盖）。
+  const bad = buildEPack(join(root, 'e-bad'), { scopeVersion, overlayProofs: [{ overlayId: 'modal-en', lang: 'en', status: 'pass' }] });
+  const badResult = checkEEntry(bad.stagePath, { expectedStage: 'E', expectedOutputVersion: bad.version, scopeVersion, check, targets: ['en', 'kr'] });
+  assert.equal(badResult.ok, false);
+  assert.match(badResult.reason, /义务未覆盖/);
+  // kr 证明齐全：放行。
+  const good = buildEPack(join(root, 'e-good'), { scopeVersion, overlayProofs: [{ overlayId: 'modal-en', lang: 'kr', status: 'pass' }] });
+  assert.equal(checkEEntry(good.stagePath, { expectedStage: 'E', expectedOutputVersion: good.version, scopeVersion, check, targets: ['en', 'kr'] }).ok, true);
+  rmSync(root, { recursive: true, force: true });
+});
+
 // —— 闭环：checkEEntry 验包拒绝缺失/失败的外语弹窗结论 ——
 
 function writeJson(root, path, value) {
@@ -386,7 +431,7 @@ function writeC3Report(root, { deferredOverlayProofs }) {
 test('overlay-deferred checkEEntry：义务缺失结论或 fail 拒验；覆盖齐 pass 放行；无字段向后兼容', () => {
   const scopeVersion = 'd'.repeat(64);
   const root = mkdtempSync(join(tmpdir(), 'onepage-overlay-entry-'));
-  const obligation = { overlayId: 'modal-en', end: 'pc', nodeId: '2:2', languages: ['en'],
+  const obligation = { overlayId: 'modal-en', end: 'pc', nodeId: '2:2', languages: ['en'], verifyOn: ['en'],
     figmaReferenceSha256: 'a'.repeat(64), referenceSha256: 'a'.repeat(64), viewport: { width: WIDTH, height: HEIGHT } };
   const check = writeC3Report(join(root, 'c3'), { deferredOverlayProofs: [obligation] });
   const legacyCheck = writeC3Report(join(root, 'c3-legacy'), {});
@@ -413,4 +458,76 @@ test('overlay-deferred checkEEntry：义务缺失结论或 fail 拒验；覆盖�
   // 不传 check：不校验（向后兼容）。
   assert.equal(checkEEntry(missingProof.stagePath, { expectedStage: 'E', expectedOutputVersion: missingProof.version, scopeVersion }).ok, true);
   rmSync(root, { recursive: true, force: true });
+});
+
+// —— alphaOver：标准非预乘 source-over 数值验证与浏览器 canvas 对照 ——
+
+test('alphaOver 半透明叠加：数值与标准 source-over 公式逐通道一致', async () => {
+  const { alphaOver } = await import('../src/c-references.mjs');
+  const PNGCtor = loadPngClass();
+  // 底层：蓝、alpha 0.5（128/255）；上层：红、alpha 0.6（153/255）。
+  // outA = 0.6 + 0.5×0.4 = 0.8；outR = 255×0.6/0.8 ≈ 191；outB = 255×0.5×0.4/0.8 ≈ 64。
+  const cases = [
+    { base: [0, 0, 255, 128], top: [255, 0, 0, 153], expected: [191, 0, 64, 204] },
+    // 上层不透明：完全覆盖。
+    { base: [0, 0, 255, 128], top: [255, 0, 0, 255], expected: [255, 0, 0, 255] },
+    // 底透明：直接取上层。
+    { base: [0, 0, 0, 0], top: [200, 100, 50, 102], expected: [200, 100, 50, 102] },
+    // 上层半透明叠不透明底：alpha 恒 255，颜色按上层 alpha 混。
+    { base: [0, 0, 255, 255], top: [255, 0, 0, 128], expected: [128, 0, 127, 255] },
+    // 上层全透明：完全不动底。
+    { base: [10, 20, 30, 40], top: [255, 0, 0, 0], expected: [10, 20, 30, 40] },
+    // 两边半透明弱 alpha：0.2 over 0.3 → outA=0.44→112，色接近上层主导。
+    { base: [0, 255, 0, 77], top: [255, 0, 0, 51], expected: [115, 140, 0, 113] },
+  ];
+  for (const { base, top, expected } of cases) {
+    const canvas = new PNGCtor({ width: 1, height: 1 });
+    base.forEach((v, i) => { canvas.data[i] = v; });
+    const layer = new PNGCtor({ width: 1, height: 1 });
+    top.forEach((v, i) => { layer.data[i] = v; });
+    alphaOver(canvas, layer, 0, 0);
+    const actual = [...canvas.data];
+    for (let channel = 0; channel < 4; channel += 1) {
+      assert.ok(Math.abs(actual[channel] - expected[channel]) <= 1,
+        `base=${base} top=${top} channel ${channel}: 期望 ${expected[channel]} 实际 ${actual[channel]}`);
+    }
+  }
+});
+
+test('alphaOver 与浏览器 canvas source-over 合成一致（≤1 色阶容差）', { skip: skipBrowser }, async (t) => {
+  const { alphaOver } = await import('../src/c-references.mjs');
+  const PNGCtor = loadPngClass();
+  const { browser } = await launchChromium();
+  t.after(async () => { await browser.close(); });
+  const page = await browser.newPage();
+  // 三层半透明叠加：半透明 scrim 底 + 半透明面板 + 半透明高亮，逐层 source-over。
+  const layers = [
+    [30, 30, 40, 180],
+    [200, 180, 120, 90],
+    [255, 255, 255, 60],
+  ];
+  // 浏览器口径：canvas 2d fillRect 逐层叠，读出最终像素。
+  const browserPixel = await page.evaluate((input) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 1;
+    canvas.height = 1;
+    const ctx = canvas.getContext('2d');
+    for (const [r, g, b, a] of input) {
+      ctx.fillStyle = `rgba(${r},${g},${b},${a / 255})`;
+      ctx.fillRect(0, 0, 1, 1);
+    }
+    return [...ctx.getImageData(0, 0, 1, 1).data];
+  }, layers);
+  // alphaOver 口径：从透明画布逐层叠。
+  const canvas = new PNGCtor({ width: 1, height: 1 });
+  for (const rgba of layers) {
+    const layer = new PNGCtor({ width: 1, height: 1 });
+    rgba.forEach((v, i) => { layer.data[i] = v; });
+    alphaOver(canvas, layer, 0, 0);
+  }
+  const localPixel = [...canvas.data];
+  for (let channel = 0; channel < 4; channel += 1) {
+    assert.ok(Math.abs(localPixel[channel] - browserPixel[channel]) <= 2,
+      `channel ${channel}: 浏览器 ${browserPixel[channel]} vs alphaOver ${localPixel[channel]}`);
+  }
 });

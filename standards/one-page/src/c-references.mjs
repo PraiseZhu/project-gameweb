@@ -45,26 +45,30 @@ function loadPngCtor() {
   return createRequire(path)(path).PNG;
 }
 
-function alphaOver(canvas, layer, ox, oy) {
+// 标准非预乘 source-over：outA = sA + dA(1-sA)，
+// outRGB = (sRGB·sA + dRGB·dA(1-sA)) / outA。两层半透明重叠处逐通道四舍五入，
+// 与浏览器 canvas 合成口径一致（差异 ≤1 色阶，源于浏览器内部的预乘取整路径）。
+export function alphaOver(canvas, layer, ox, oy) {
   for (let row = 0; row < layer.height; row += 1) {
     for (let column = 0; column < layer.width; column += 1) {
       const source = (row * layer.width + column) * 4;
-      const alpha = layer.data[source + 3] / 255;
-      if (alpha === 0) continue;
+      const sA = layer.data[source + 3] / 255;
+      if (sA === 0) continue;
       const target = ((oy + row) * canvas.width + ox + column) * 4;
-      if (alpha === 1 || canvas.data[target + 3] === 0) {
+      const dA = canvas.data[target + 3] / 255;
+      if (dA === 0 || sA === 1) {
         canvas.data[target] = layer.data[source];
         canvas.data[target + 1] = layer.data[source + 1];
         canvas.data[target + 2] = layer.data[source + 2];
-        canvas.data[target + 3] = Math.max(canvas.data[target + 3], layer.data[source + 3]);
-        if (alpha === 1) canvas.data[target + 3] = 255;
-      } else {
-        const inverse = 1 - alpha;
-        for (let channel = 0; channel < 3; channel += 1) {
-          canvas.data[target + channel] = Math.round(layer.data[source + channel] * alpha + canvas.data[target + channel] * inverse);
-        }
-        canvas.data[target + 3] = Math.min(255, Math.round(layer.data[source + 3] + canvas.data[target + 3] * inverse));
+        canvas.data[target + 3] = sA === 1 ? 255 : Math.max(canvas.data[target + 3], layer.data[source + 3]);
+        continue;
       }
+      const outA = sA + dA * (1 - sA);
+      for (let channel = 0; channel < 3; channel += 1) {
+        canvas.data[target + channel] = Math.round(
+          (layer.data[source + channel] * sA + canvas.data[target + channel] * dA * (1 - sA)) / outA);
+      }
+      canvas.data[target + 3] = Math.min(255, Math.round(outA * 255));
     }
   }
 }

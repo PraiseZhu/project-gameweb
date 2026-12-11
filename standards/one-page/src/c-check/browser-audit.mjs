@@ -445,25 +445,39 @@ export async function auditHover(page, selector) {
   const unrestoredSamples=[];
   const cornerSamples=[];
   let cornerChanges=0;
+  // 单遍扫描合并三类统计（改动/角落/复原），判定口径不变：
+  // · 角落变化的判定样本 cornerVerdictSamples 取全量——角落一共就 16 像素（4 角×2×2），
+  //   截断意味着审判漏掉部分角落像素；pixels.cornerVerdict.samples 展示用仍只截前几个。
+  // · 复原判定：单像素差 ≤2 色阶一律视为滤镜层光栅相位噪声（与时间无关、等多久都不消失、
+  //   但视觉上不可辨），数量不设上限；任何像素差 >2 色阶是真未复原（中间态卡住/漏重画）。
+  //   hover 滤镜亮度提升约 ±30 色阶，真实卡住远超 2，不会被放过。
+  let rawUnrestored=0, hardUnrestored=0;
+  const cornerVerdictSamples=[];
   for (let index=0; index<still.length; index+=4) {
     const beforePx=[still[index],still[index+1],still[index+2]];
     const afterPx=[after[index],after[index+1],after[index+2]];
     const maxDrift=Math.max(Math.abs(beforePx[0]-afterPx[0]),Math.abs(beforePx[1]-afterPx[1]),Math.abs(beforePx[2]-afterPx[2]));
-    // 滤镜层提升/解除的两次光栅化存在亚像素相位抖动（±1~2 色阶、与时间无关），
-    // 逐字节硬判会把真实复原错判成未复原。容差：单像素 ≤2 色阶且总量 ≤64 或 0.1%（取小）。
-    if (!still.subarray(index,index+4).equals(after.subarray(index,index+4)) && unrestoredSamples.length<8) {
-      unrestoredSamples.push({offset:index/4,drift:maxDrift,before:beforePx,after:afterPx});
-    }
-    if (maxDrift > 0 && maxDrift <= 2) {
-      // 相位抖动量级，不算未复原但仍计入统计（走像素计数判断占比）。
+    const restoredBytesEqual = still[index]===after[index] && still[index+1]===after[index+1]
+      && still[index+2]===after[index+2] && still[index+3]===after[index+3];
+    if (!restoredBytesEqual) {
+      rawUnrestored++;
+      if (maxDrift>2) hardUnrestored++;
+      if (unrestoredSamples.length<8) {
+        unrestoredSamples.push({offset:index/4,drift:maxDrift,before:beforePx,after:afterPx});
+      }
     }
     const {x,y,width}=geometry.clip, pixel=index/4;
     const px=x+pixel%width, py=y+Math.floor(pixel/width);
     const isCorner=geometry.corners.some(([left,top])=>px>=left && px<left+2 && py>=top && py<top+2);
-    if (!still.subarray(index,index+4).equals(active.subarray(index,index+4))) {
+    if (still[index]!==active[index] || still[index+1]!==active[index+1]
+      || still[index+2]!==active[index+2] || still[index+3]!==active[index+3]) {
       changed++;
       if (isCorner) {
         cornerChanges++;
+        cornerVerdictSamples.push({
+          before:[still[index],still[index+1],still[index+2]],
+          hovered:[active[index],active[index+1],active[index+2]],
+        });
         if (cornerSamples.length<12) cornerSamples.push({
           before:[still[index],still[index+1],still[index+2]],
           hovered:[active[index],active[index+1],active[index+2]],
@@ -471,20 +485,12 @@ export async function auditHover(page, selector) {
       }
     }
   }
-  // 抖动像素计数：所有 before!=after 的像素（含 ≤2 色阶抖动）
-  let rawUnrestored=0, hardUnrestored=0;
-  for (let index=0; index<still.length; index+=4) {
-    if (still.subarray(index,index+4).equals(after.subarray(index,index+4))) continue;
-    rawUnrestored++;
-    const drift=Math.max(Math.abs(still[index]-after[index]),Math.abs(still[index+1]-after[index+1]),Math.abs(still[index+2]-after[index+2]));
-    if (drift>2) hardUnrestored++;
-  }
   // 复原判据：单像素差 ≤2 色阶一律视为滤镜层光栅相位噪声（与时间无关、等多久都不消失、
   // 但视觉上不可辨），数量不设上限；任何像素差 >2 色阶是真未复原（中间态卡住/漏重画）。
   // hover 滤镜亮度提升约 ±30 色阶，真实卡住远超 2，不会被放过。
   const unrestoredCap=Math.min(64,Math.ceil(totalPixels*0.001));
   const unrestoredOk = hardUnrestored===0;
-  const cornerVerdict = cornerGlowVerdict(cornerSamples, hovered.filter);
+  const cornerVerdict = cornerGlowVerdict(cornerVerdictSamples, hovered.filter);
   if (!before.disabled) {
     await page.keyboard.press('Tab');
     await control.focus();
