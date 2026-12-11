@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { deflateSync } from 'node:zlib';
 import test from 'node:test';
 import { assembleDist, deliveryReadme, publishRound, put } from '../src/g-package/assemble-dist.mjs';
 import { auditCleanliness, missingParts } from '../src/g-package/cleanliness-audit.mjs';
@@ -133,6 +134,152 @@ test('G：二进制字体表偶发 \\c\\e 与随机驱动器字节不误报，�
   assert.equal(problems.some((row) => row.file === 'css/font/Glyph.ttf'), false, JSON.stringify(problems));
   for (const leaked of ['css/font/LeakUnc.ttf','css/font/LeakDrive.ttf','css/font/LeakShortDrive.ttf','css/font/LeakShortUnc.ttf']) {
     assert.equal(problems.some((row) => row.file === leaked && /本机绝对路径/.test(row.reason)), true, leaked + ': ' + JSON.stringify(problems));
+  }
+});
+
+// 最小字体拼具：真实表目录（numTables、offset、length、4 字节对齐），字节内容自定。
+function buildSfnt(flavor,tableEntries) {
+  const entries = [...tableEntries].sort(([left],[right]) => left < right ? -1 : 1);
+  const numTables = entries.length;
+  const header = Buffer.alloc(12 + numTables * 16);
+  Buffer.from(flavor,'latin1').copy(header,0);
+  header.writeUInt16BE(numTables,4);
+  let cursor = header.length;
+  const parts = [header];
+  entries.forEach(([tag,data],index) => {
+    header.write(tag,12 + index * 16,'ascii');
+    header.writeUInt32BE(cursor,12 + index * 16 + 8);
+    header.writeUInt32BE(data.length,12 + index * 16 + 12);
+    parts.push(data);
+    cursor += data.length;
+    if (data.length % 4) {
+      const pad = 4 - (data.length % 4);
+      parts.push(Buffer.alloc(pad));
+      cursor += pad;
+    }
+  });
+  return Buffer.concat(parts);
+}
+
+const buildTtf = (tables) => buildSfnt('\x00\x01\x00\x00',tables);
+const buildOtf = (tables) => buildSfnt('OTTO',tables);
+
+function buildWoff(flavor,tableEntries) {
+  const entries = [...tableEntries].sort(([left],[right]) => left < right ? -1 : 1);
+  const numTables = entries.length;
+  const dirSize = 44 + numTables * 20;
+  let cursor = dirSize;
+  const rows = entries.map(([tag,data]) => {
+    const packed = deflateSync(data);
+    const compressed = packed.length < data.length;
+    const stored = compressed ? packed : Buffer.from(data);
+    const row = { tag,data,stored,compLength:compressed ? packed.length : data.length,offset:cursor };
+    cursor += row.compLength;
+    if (cursor % 4) cursor += 4 - (cursor % 4);
+    return row;
+  });
+  const header = Buffer.alloc(dirSize);
+  header.write('wOFF',0,'ascii');
+  Buffer.from(flavor,'latin1').copy(header,4);
+  header.writeUInt32BE(cursor,8);
+  header.writeUInt16BE(numTables,12);
+  rows.forEach((row,index) => {
+    const rec = 44 + index * 20;
+    header.write(row.tag,rec,'ascii');
+    header.writeUInt32BE(row.offset,rec + 4);
+    header.writeUInt32BE(row.compLength,rec + 8);
+    header.writeUInt32BE(row.data.length,rec + 12);
+  });
+  const parts = [header];
+  let position = dirSize;
+  for (const row of rows) {
+    if (position < row.offset) { parts.push(Buffer.alloc(row.offset - position)); position = row.offset; }
+    parts.push(row.stored);
+    position += row.stored.length;
+  }
+  const woff = Buffer.concat(parts);
+  if (woff.length < cursor) return Buffer.concat([woff,Buffer.alloc(cursor - woff.length)]);
+  return woff;
+}
+
+const utf16be = (text) => {
+  const buf = Buffer.alloc(text.length * 2);
+  for (let index = 0; index < text.length; index++) buf.writeUInt16BE(text.charCodeAt(index),index * 2);
+  return buf;
+};
+const macBytes = (text) => Buffer.from(text,'latin1');
+
+// name 表：count 条记录 + string storage。
+function buildNameTable(records) {
+  let storageLength = 0;
+  const rows = records.map(({ platform,bytes }) => {
+    const row = { platform,bytes,offset:storageLength };
+    storageLength += bytes.length;
+    return row;
+  });
+  const head = Buffer.alloc(6 + rows.length * 12);
+  head.writeUInt16BE(0,0);
+  head.writeUInt16BE(rows.length,2);
+  head.writeUInt16BE(6 + rows.length * 12,4);
+  rows.forEach((row,index) => {
+    const rec = 6 + index * 12;
+    head.writeUInt16BE(row.platform,rec);
+    head.writeUInt16BE(1,rec + 6);
+    head.writeUInt16BE(row.bytes.length,rec + 8);
+    head.writeUInt16BE(row.offset,rec + 10);
+  });
+  return Buffer.concat([head,...rows.map((row) => row.bytes)]);
+}
+
+function cffIndex(strings) {
+  if (!strings.length) return Buffer.from([0,0]);
+  const data = Buffer.concat(strings);
+  const count = strings.length;
+  const head = Buffer.alloc(3);
+  head.writeUInt16BE(count,0);
+  head[2] = 1;
+  const offsets = Buffer.alloc(count + 1);
+  let cursor = 1;
+  strings.forEach((item,index) => {
+    offsets[index] = cursor;
+    cursor += item.length;
+  });
+  offsets[count] = cursor;
+  return Buffer.concat([head,offsets,data]);
+}
+
+// CFF：header + Name INDEX + Top DICT INDEX + String INDEX，只够本扫描消费。
+function buildCffTable({ name = 'Fixture',strings = [] } = {}) {
+  const header = Buffer.from([1,0,4,4]);
+  return Buffer.concat([header,cffIndex([Buffer.from(name,'latin1')]),cffIndex([]),cffIndex(strings.map((item) => Buffer.from(item,'latin1')))]);
+}
+
+test('G：字体只查文字信息（name/CFF/Debg/meta），字形与排版表不看，读不出表目录退回整份扫描', async (context) => {
+  const leakUtf16 = '/opt/font-build/private';
+  const leakMac = 'D:\\team\\build\\font';
+  const pathBytes = Buffer.from('\0/opt/font-build/private\0','latin1');
+  const cases = [
+    ['glyf 字形字节不报',false,() => buildTtf([['glyf',pathBytes],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['gvar 字形字节不报',false,() => buildTtf([['gvar',pathBytes],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['GPOS/GSUB 排版字节不报',false,() => buildTtf([['GPOS',pathBytes],['GSUB',pathBytes],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['name UTF-16BE 本机路径报',true,() => buildTtf([['name',buildNameTable([{ platform:3,bytes:utf16be(leakUtf16) }])]])],
+    ['name Mac 单字节本机路径报',true,() => buildTtf([['name',buildNameTable([{ platform:1,bytes:macBytes(leakMac) }])]])],
+    ['name 只有 http(s) 网址不报',false,() => buildTtf([['name',buildNameTable([{ platform:3,bytes:utf16be('https://fonts.example/license') },{ platform:1,bytes:macBytes('http://fonts.example/about') }])]])],
+    ['同内容打成 woff 结论相同',true,() => buildWoff('\x00\x01\x00\x00',[['glyf',pathBytes],['name',buildNameTable([{ platform:3,bytes:utf16be(leakUtf16) }])]])],
+    ['otf CFF String INDEX 本机路径报',true,() => buildOtf([['CFF ',buildCffTable({ strings:[leakMac] })],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['Debg 调试表本机路径报',true,() => buildTtf([['Debg',Buffer.from('{"built":"' + leakUtf16 + '"}','latin1')],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+  ];
+  for (const [title,shouldReport,build] of cases) {
+    await context.test(title,(sub) => {
+      const root = fixture(sub);
+      put(root,'index.html','<!doctype html><link rel="stylesheet" href="css/main.css">');
+      put(root,'css/main.css','@font-face{font-family:f;src:url(font/Target.ttf)}body{font-family:f}');
+      put(root,'css/font/Target.ttf',build());
+      const files = fileHashes(root);
+      const problems = auditCleanliness(root,files).problems;
+      const hit = problems.some((row) => row.file === 'css/font/Target.ttf' && /本机绝对路径/.test(row.reason));
+      assert.equal(hit,shouldReport,JSON.stringify(problems));
+    });
   }
 });
 
