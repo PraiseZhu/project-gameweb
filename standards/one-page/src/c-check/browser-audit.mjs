@@ -2017,6 +2017,8 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
   const watchdog = setInterval(() => {}, 60000);
   const results = [];
   const screenshots = [];
+  // shape-coverage 需要进入弹层/变体状态才能量的行（静态层收集），运行时核验后合并出账。
+  const shapeRuntimeRows = [];
   let browser;
   const add = (check, target, ok, detail) => results.push(observed(check, target, ok, detail));
   try {
@@ -2258,14 +2260,43 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         // issue #245：内联形状原语覆盖核验——凡 trace 记了 shapeArt 的节点，DOM 里必须有
         // 这颗 span 且内部有可见 svg（rect-art/vector-art）。生成期 C2 已硬性拦住未渲染
         // 节点，本查为运行时双保险（防运行时隐藏/移除）。
-        for (const row of meta.nodes.filter((item) => item.end === end && item.shapeArt)) {
-          const fact = await staticPage.evaluate(({ domId }) => {
-            const host = document.getElementById(domId);
-            const svg = host?.querySelector('svg.rect-art,svg.vector-art');
-            const box = svg?.getBoundingClientRect();
-            return { present: Boolean(host), hasSvg: Boolean(svg), visible: Boolean(svg && box.width > 0 && box.height > 0) };
-          }, { domId: row.domId });
-          add('D08', row.domId + ':shape-coverage', fact.present && fact.hasSvg && fact.visible, fact);
+        // 真实稿 C3 修复：可见性按状态语义判定，不是无差别量尺寸——
+        // 初始静态页里弹层没打开、非初始变体面按设计隐藏，这两类「隐藏」是正确的；
+        // 它们的「在对应状态下可见」由后面的 shape-runtime 轮换实测补齐。静态层负责：
+        //   · 存在性与 svg 产出（所有行）；
+        //   · 初始态一致性——宿主初始可见时原语必须可见，宿主初始隐藏时绝不能显示；
+        //   · 把需要状态进入的行记入 shapeRuntimeRows，交给运行时核验（不能漏）。
+        const shapeStatic = await staticPage.evaluate((domIds) => domIds.map((domId) => {
+          const host = document.getElementById(domId);
+          const svg = host?.querySelector('svg.rect-art,svg.vector-art');
+          const box = svg?.getBoundingClientRect();
+          // 退化线（宽或高近零的水平/垂直线）有一侧非零即有可见像素，不要求两侧都非零。
+          const visible = Boolean(svg && box.width > 0 && box.height > 0) || Boolean(svg && (box.width > 0 || box.height > 0) && svg.checkVisibility());
+          const face = host?.closest('[data-variant-value]') ?? null;
+          const stateHost = face?.closest('[data-state]') ?? null;
+          const overlay = host?.closest('[data-overlay][hidden], [data-menu][hidden]') ?? null;
+          const activeFace = !face || !stateHost || face.dataset.variantValue === stateHost.dataset.state;
+          // 需要运行时进入状态的行：在非初始变体面里，或在初始隐藏的弹层/菜单里。
+          // 两者都走时运行时核验"对应状态下可见、其它状态隐藏"。
+          const needsRuntime = Boolean(face && (!activeFace || overlay)) || Boolean(overlay);
+          // 初始态一致性：宿主初始可见（无隐藏弹层、且是激活面或不在变体结构里）时原语必须可见；
+          // 宿主初始隐藏（非激活面/隐藏弹层）时原语必须不可见。
+          const initiallyShown = activeFace && !overlay;
+          const stateConsistent = initiallyShown ? visible : !visible;
+          return { domId, present: Boolean(host), hasSvg: Boolean(svg), visible, activeFace,
+            inHiddenOverlay: Boolean(overlay), needsRuntime, initiallyShown, stateConsistent };
+        }), meta.nodes.filter((item) => item.end === end && item.shapeArt).map((item) => item.domId));
+        for (const fact of shapeStatic) {
+          if (fact.needsRuntime) {
+            shapeRuntimeRows.push({ end, domId: fact.domId, staticFact: { present: fact.present, hasSvg: fact.hasSvg, stateConsistent: fact.stateConsistent } });
+            // 静态部分（存在/svg/初始隐藏正确性）先行入账；运行时部分后面补记同一 target。
+            if (!fact.present || !fact.hasSvg || !fact.stateConsistent) {
+              add('D08', fact.domId + ':shape-coverage', false, { ...fact, phase: 'static' });
+              shapeRuntimeRows.pop();
+            }
+          } else {
+            add('D08', fact.domId + ':shape-coverage', fact.present && fact.hasSvg && fact.visible, { ...fact, phase: 'static' });
+          }
         }
         // issue #243：hot/ 热区设计外观核验——painted 的必须有可见 svg 原语且填充/描边
         // 颜色与设计一致；transparent 的不能画任何东西（仍是隐形点击区）。
@@ -2276,7 +2307,10 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
           const facts = await staticPage.evaluate((rows) => rows.map(({ domId, nodeId }) => {
             const host = document.getElementById(domId);
             const art = host?.querySelector(':scope > svg.rect-art,:scope > svg.vector-art') ?? null;
-            const shape = art?.querySelector('rect,path') ?? null;
+            // 真稿修复：clipPath 里的几何是裁剪定义（无 fill/stroke），不是画的形状。
+            // querySelector('rect,path') 按文档序会先命中 clipPath 里的 rect，把 fill/stroke
+            // 读成 null 造成假红。排除 clipPath 后代，只看实际绘制的形状。
+            const shape = art ? [...art.querySelectorAll('rect,path')].find((item) => !item.closest('clipPath')) ?? null : null;
             const box = art?.getBoundingClientRect();
             const hostBox = host?.getBoundingClientRect();
             const fill = shape?.getAttribute('fill') ?? null;
@@ -3092,6 +3126,152 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
           }
         }
       } finally { await context.close(); }
+    }
+    // 内联形状原语运行时核验（真实稿 C3 修复）：初始页里弹层未开、非初始变体面隐藏
+    // 的形状原语，必须进入宿主的弹层/变体状态实测「该状态下可见、其它状态下隐藏」。
+    // 只量存在不量状态是假绿；隐藏面不可见本身正确，不算失败。
+    if (shapeRuntimeRows.length) {
+      auditLog('shape-runtime');
+      // 每端一组：pc 桌面视口、mobile 手机视口——设备切换会重排/换层，跨端量不准。
+      for (const end of [...new Set(shapeRuntimeRows.map((item) => item.end))]) {
+      const endRows = shapeRuntimeRows.filter((item) => item.end === end);
+      const { page, context } = await setup(end === 'mobile' ? { width: 375, height: 812 } : { width: 1440, height: 900 });
+      try {
+        const rowsByOverlay = await page.evaluate((domIds) => {
+          const out = new Map();
+          for (const domId of domIds) {
+            const host = document.getElementById(domId);
+            if (!host) continue;
+            // 面板即弹层（menu-panel 自带 data-overlay，不再向上找）；菜单面板用
+            // data-menu 识别，开层必须带真实 opener（运行时对菜单用 opener 定位/标态）。
+            const overlay = host.closest('[data-overlay]');
+            const face = host.closest('[data-variant-value]');
+            const stateHost = face?.closest('[data-state]') ?? null;
+            const menu = overlay?.hasAttribute('data-menu') ?? false;
+            const openerId = menu ? (overlay.id.endsWith('-expanded') ? overlay.id.slice(0, -'-expanded'.length) + '-toggle' : null) : null;
+            // 嵌套宿主链（最外→最内，不含目标面板自身）：菜单可嵌在弹窗里（预约弹窗内
+            // 区号菜单），宿主不开面板的可见性永远为零，开层必须沿链逐层进入。
+            const chain = [];
+            for (let host = overlay?.parentElement; host; host = host.parentElement) {
+              if (host.hasAttribute('data-overlay')) chain.unshift(host.id);
+              if (host.closest('[data-device]') === host) break;
+            }
+            const key = overlay?.id ?? '';
+            if (!out.has(key)) out.set(key, []);
+            out.get(key).push({ domId,
+              faceValue: face?.dataset.variantValue ?? null,
+              stateHostId: stateHost?.id ?? null,
+              initialState: stateHost?.dataset.state ?? null,
+              menu, openerId, chain,
+              end: host.closest('[data-device]')?.dataset.device ?? 'pc',
+              hostPresent: Boolean(stateHost) });
+          }
+          return [...out.entries()].map(([overlayId, rows]) => ({ overlayId, rows }));
+        }, endRows.map((item) => item.domId));
+        const runtimeResults = new Map();
+        for (const group of rowsByOverlay) {
+          // 无弹层分组：行只需要变体状态进入（宿主就在常显页面里），直接在当前页量；
+          // 既没有弹层也没有状态宿主的行属于静态层漏收集，入账失败并给出诊断。
+          let opened = true;
+          if (!group.overlayId && group.rows.some((row) => !row.stateHostId)) {
+            for (const row of group.rows.filter((row) => !row.stateHostId)) {
+              runtimeResults.set(row.domId, { pass: false, detail: { error: '宿主既不在弹层也没有状态宿主，静态层应已入账，收集逻辑漏管' } });
+            }
+            if (!group.rows.some((row) => row.stateHostId)) continue;
+          }
+          // 进入宿主弹层（运行时完整开层路径，与 menu-hit 同一审计入口）。
+          // 菜单面板必须带真实 opener（menu-toggle 按钮）——运行时对菜单用 opener 做
+          // 定位与 aria-expanded 标注，空 opener 属滥用入口。
+          const openerId = group.rows.find((row) => row.openerId)?.openerId ?? null;
+          const chain = group.rows.find((row) => row.chain?.length)?.chain ?? null;
+          if (group.overlayId) opened = await page.evaluate(({ overlayId, openerId, chain }) => {
+            const node = document.getElementById(overlayId);
+            const opener = openerId ? document.getElementById(openerId) : null;
+            if (openerId && !opener) return false;
+            window.dispatchEvent(new CustomEvent('onepage-audit-open-overlay', { detail: { overlayId, openerId, chain } }));
+            return Boolean(node && !node.hidden);
+          }, { overlayId: group.overlayId, openerId, chain }).catch(() => false);
+          const measure = () => page.evaluate((domIds) => Object.fromEntries(domIds.map((domId) => {
+            const host = document.getElementById(domId);
+            const svg = host?.querySelector('svg.rect-art,svg.vector-art');
+            // 与静态层同口径：退化线（宽或高近零的水平/垂直线）按宽度或高度非零即
+            // 有可见像素，不要求两侧都非零。
+            const visibleNow = Boolean(svg && svg.checkVisibility() && (svg.getBoundingClientRect().width > 0 || svg.getBoundingClientRect().height > 0));
+            return [domId, visibleNow];
+          })), group.rows.map((row) => row.domId));
+          const t0 = opened ? await measure() : {};
+          // 每个状态宿主翻转一次，覆盖另一面；同一宿主多行共用一次翻转。
+          const hostIds = [...new Set(group.rows.map((row) => row.stateHostId).filter(Boolean))];
+          const flips = new Map();
+          for (const hostId of hostIds) {
+            const hostRow = group.rows.find((row) => row.stateHostId === hostId);
+            const states = new Set(group.rows.filter((row) => row.stateHostId === hostId).map((row) => row.faceValue));
+            const initial = hostRow.initialState;
+            const needed = [...states].filter((value) => value && value !== initial);
+            if (!needed.length) continue;
+            // 宿主按钮不一定声明 toggle-state 动作（装饰态/数据态宿主不可点），
+            // 但审计要核的是「原语画在对应面里」，不是动作本身——经运行时同一 setVariant
+            // 路径逐态驱动（onepage-audit-set-variant 审计入口），面的 hidden/inert 全部真实。
+            const before = await page.evaluate((id) => document.getElementById(id)?.dataset.state ?? null, hostId);
+            const byState = new Map();
+            for (const value of needed) {
+              await page.evaluate(({ hostId, value }) => {
+                window.dispatchEvent(new CustomEvent('onepage-audit-set-variant', { detail: { hostId, value } }));
+              }, { hostId, value });
+              await page.waitForTimeout(120);
+              const after = await page.evaluate((id) => document.getElementById(id)?.dataset.state ?? null, hostId);
+              const measured = await measure();
+              byState.set(value, { after, measured });
+              flips.set(hostId, { before, byState });
+            }
+            // 翻回初始态，避免影响后续宿主/行的基准。
+            if (initial) await page.evaluate(({ hostId, initial }) => {
+              window.dispatchEvent(new CustomEvent('onepage-audit-set-variant', { detail: { hostId, value: initial } }));
+            }, { hostId, initial });
+            await page.waitForTimeout(120);
+          }
+          for (const row of group.rows) {
+            if (!opened) { runtimeResults.set(row.domId, { pass: false, detail: { error: '宿主弹层无法打开', overlayId: group.overlayId } }); continue; }
+            const face = row.faceValue;
+            const initial = row.initialState;
+            const inInitial = !face || !row.stateHostId || face === initial;
+            const visibleAtT0 = Boolean(t0[row.domId]);
+            // 初始态一致性：该面是宿主初始态时必须在 T0 可见；非初始态在 T0 必须隐藏。
+            const t0Consistent = inInitial ? visibleAtT0 : !visibleAtT0;
+            if (inInitial) {
+              runtimeResults.set(row.domId, { pass: t0Consistent, detail: { phase: 'runtime', overlayId: group.overlayId, faceValue: face, initialState: initial, visibleInOwnState: visibleAtT0 } });
+              continue;
+            }
+            const flip = row.stateHostId ? flips.get(row.stateHostId) : null;
+            const entry = flip?.byState?.get(face) ?? null;
+            const flipped = Boolean(entry && entry.after === face);
+            const visibleInOwnState = Boolean(entry?.measured?.[row.domId]);
+            runtimeResults.set(row.domId, {
+              pass: Boolean(flipped && visibleInOwnState && t0Consistent),
+              detail: { phase: 'runtime', overlayId: group.overlayId, faceValue: face, initialState: initial,
+                flipped, flipBefore: flip?.before ?? null, flipAfter: entry?.after ?? null,
+                hiddenBeforeFlip: !visibleAtT0, visibleInOwnState },
+            });
+          }
+          // 关闭弹层，避免影响其它分组的上下文。
+          await page.keyboard.press('Escape').catch(() => {});
+        }
+        // 合并出账：静态部分（存在/svg/初始态一致）+ 运行时状态实测 共同构成结论。
+        for (const item of endRows) {
+          shapeRuntimeRows.splice(shapeRuntimeRows.indexOf(item), 1);
+          const runtime = runtimeResults.get(item.domId);
+          const pass = Boolean(item.staticFact.present && item.staticFact.hasSvg && item.staticFact.stateConsistent && runtime?.pass);
+          add('D08', item.domId + ':shape-coverage', pass, { ...item.staticFact, ...(runtime?.detail ?? { error: '运行时核验未执行（结构不在弹层/变体映射内）' }) });
+        }
+      } catch (error) {
+        for (const item of endRows) {
+          if (shapeRuntimeRows.includes(item)) {
+            shapeRuntimeRows.splice(shapeRuntimeRows.indexOf(item), 1);
+            add('D08', item.domId + ':shape-coverage', false, { ...item.staticFact, error: '运行时核验中断：' + error.message });
+          }
+        }
+      } finally { await context.close(); }
+      }
     }
     const missing = server.requestedPaths().filter(({ status }) => status >= 400);
     add('D01', 'runtime', errors.length === 0 && missing.length === 0, { errors, missing });

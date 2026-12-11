@@ -1100,8 +1100,28 @@ export function runtime() {
   // （一个点击只开一个语言命中层），审查脚本经此事件按运行时完整路径开层
   // （popover/inert/焦点/关闭链全部真实），与产品语义无涉（issue #231 决办覆盖）。
   window.addEventListener('onepage-audit-open-overlay', (event) => {
-    const node = typeof event.detail === 'string' ? get(event.detail) : null;
-    if (node) openOverlay(node, null);
+    // detail 兼收字符串与对象：菜单面板的运行时开层需要真实 opener（定位/标态），
+    // 纯字符串调用不传 opener 仅在非菜单弹层上合法。
+    const detail = typeof event.detail === 'object' && event.detail ? event.detail : { overlayId: event.detail };
+    // 嵌套弹层链（最外→最内）：审计目标在原点的闭合宿主里时，需要先开宿主再开目标——
+    // 运行时单弹层模型下嵌套宿主保持打开，跳过外层直接开内层只会落在 inert 树里。
+    if (Array.isArray(detail.chain)) {
+      for (const id of detail.chain) {
+        const hostNode = typeof id === 'string' ? get(id) : null;
+        if (hostNode && !hostNode.hasAttribute('data-menu')) openOverlay(hostNode, null);
+      }
+    }
+    const node = typeof detail.overlayId === 'string' ? get(detail.overlayId) : null;
+    const opener = typeof detail.openerId === 'string' ? document.getElementById(detail.openerId) : null;
+    if (node && (!node.hasAttribute('data-menu') || opener)) openOverlay(node, opener);
+  });
+  // 审计专用入口（issue #245 真实稿修复）：形状原语的变体面覆盖核验需要驱动宿主进
+  // 非初始态量可见性。经同一 setVariant 运行时路径切态（面的 hidden/inert 全部真实），
+  // 与产品语义无涉——宿主按钮不一定声明 toggle-state 动作（装饰态/数据态宿主不可点）。
+  window.addEventListener('onepage-audit-set-variant', (event) => {
+    const { hostId, value } = typeof event.detail === 'object' && event.detail ? event.detail : {};
+    const node = typeof hostId === 'string' ? document.getElementById(hostId) : null;
+    if (node && typeof value === 'string') setVariant(node, value);
   });
   window.addEventListener('onepage-show-tab', (event) => {
     const panel = typeof event.detail === 'string' ? document.getElementById(event.detail) : null;

@@ -527,7 +527,7 @@ function textAppearance(text, box, reset = false) {
   return css;
 }
 
-function rule(node, parent, key, index, family, asset, cover = false, gridChildren = [], design = {}, decorativeImg = false, fixUnit = false, pointerEvents = undefined) {
+function rule(node, parent, key, index, family, asset, cover = false, gridChildren = [], design = {}, decorativeImg = false, fixUnit = false, pointerEvents = undefined, shapePrimitive = false) {
   const box = node.role === 'sec' ? null
     : (parent && node.parentId !== parent.id && node.pageBox && parent.pageBox
       ? { x: node.pageBox.x - parent.pageBox.x, y: node.pageBox.y - parent.pageBox.y, w: node.pageBox.w, h: node.pageBox.h }
@@ -541,6 +541,14 @@ function rule(node, parent, key, index, family, asset, cover = false, gridChildr
     const number = value / 200;
     return '--fix-n-' + property + ':' + number + ';--' + property + ':calc(var(--fix-n-' + property + ') * var(--fix-unit));' + property + ':var(--' + property + ');';
   };
+  // 内联形状原语（shapePrimitive，真实稿 C3 修复）：叶子原语没有自动布局参与语义——
+  // 父容器里其它命名兄弟按稿上坐标绝对摆放时，原语留在 flex/grid 流里会落到流起点
+  // （真稿里导航竖分隔线跑进「进入官网」按钮重叠区）。一律按 parentBox 设计坐标绝对
+  // 定位，与稿一致；原语本身无内容流贡献，不参与 itemSpacing 分摊。
+  if (shapePrimitive && parent) {
+    return '.' + key + '{' + size('width', box?.w) + size('height', box?.h) + '--layer:' + index + ';z-index:var(--layer);'
+      + 'position:absolute;' + size('left', box?.x) + size('top', box?.y) + '}\n';
+  }
   let css = size('width', box?.w) + size('height', box?.h) + '--layer:' + index + ';z-index:var(--layer);' + (decorativeImg || pointerEvents === 'none' ? 'pointer-events:none;' : '');
   const mode = layout.layoutMode ?? ({ row:'HORIZONTAL', column:'VERTICAL', grid:'GRID' }[node.dataBinding?.layout?.mode]);
   if (['HORIZONTAL','VERTICAL'].includes(mode)) {
@@ -1037,7 +1045,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         const painting = shapeArt(node, end + artIndex(node));
         if (!painting) return '';
         const visualId = slug(end, node) + projection + '-art';
-        layouts[end].push(rule(node, parent, visualId, index, null, null));
+        layouts[end].push(rule(node, parent, visualId, index, null, null, false, [], {}, false, false, undefined, true));
         // issue #245：内联原语也进 trace——覆盖核验按 paintedSet 判定「画过了」，
         // C3 可以按 shapeArt 行核验 DOM 存在性与几何。不计入 contentChecks 常规行
         // （无 asset/text 断言对象）。
@@ -1550,7 +1558,10 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         const unit = (value) => fixUnit ? 'calc(' + value / 200 + ' * var(--fix-unit))' : value / 200 + 'rem';
         const decls = [];
         for (const row of rows) {
-          const childId = slug(end, row.child) + projection;
+          // 被跳过的形状原语在 DOM 里的元素 id 带 '-art' 后缀（render 的 !available 分支）；
+          // 选择器不带后缀就是空规则——真稿里导航竖分隔线因此留在 flex 流起点，
+          // 跑进了「进入官网」按钮重叠区（真实稿 C3 修复）。
+          const childId = slug(end, row.child) + projection + (available(row.child) ? '' : '-art');
           // 跨层展平的孩子 rule() 已按 pageBox 相对容器定位坐标系，两者一致时
           // 直接用还原坐标；直子坐标本来就是容器坐标。
           decls.push('.' + id + '>.' + childId + '{position:absolute;left:' + unit(horizontal ? row.main : row.cross)
