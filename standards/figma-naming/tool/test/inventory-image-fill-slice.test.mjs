@@ -1,0 +1,111 @@
+/**
+ * Callers: npm test in standards/figma-naming/tool.
+ * Locks: 无名 IMAGE 填充叶子登记整框 pageBox 切图（真稿 FMGPo4jD-1943-609 左阶段底图修复）。
+ * 边界：叶子才切；ref/invisible/slice-child 链内不切；带子层的不切。
+ */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { buildInventory } from "../src/inventory.mjs";
+
+const imageFill = { type: "IMAGE", visible: true, scaleMode: "FILL" };
+const solidFill = { type: "SOLID", visible: true, color: { r: 1, g: 1, b: 1, a: 1 } };
+
+function page(children) {
+  return {
+    id: "page", name: "pc", type: "FRAME",
+    absoluteBoundingBox: { x: 0, y: 0, width: 3840, height: 2143 },
+    children,
+  };
+}
+
+function rect(id, { fills = [imageFill], children = [], name = "Rectangle", x = 765, y = 1793, w = 3840, h = 2560, visible } = {}) {
+  return {
+    id, name, type: "RECTANGLE",
+    absoluteBoundingBox: { x, y, width: w, height: h },
+    fills,
+    ...(visible === false ? { visible: false } : {}),
+    children,
+  };
+}
+
+test("真稿左阶段：sec 内无名 IMAGE 填充矩形登记整框 pageBox 切图", () => {
+  const sec = {
+    id: "sec1", name: "sec/1", type: "FRAME",
+    absoluteBoundingBox: { x: 0, y: 0, width: 3840, height: 2143 },
+    children: [rect("底图1"), rect("底图2", { h: 2143, x: 765 })],
+  };
+  const inv = buildInventory(page([sec]), { requestedNodeId: "page" });
+  for (const id of ["底图1", "底图2"]) {
+    const node = inv.nodes.find((n) => n.id === id);
+    assert.equal(node.status, "unknown", id + " 状态保持 unknown（无设计前缀）");
+    assert.equal(node.role, null);
+    assert.ok(node.sliceExport, id + " 必须有 sliceExport");
+    assert.equal(node.sliceExport.format, "png");
+    assert.equal(node.sliceExport.scale, 1);
+    assert.equal(node.sliceExport.bounds, "render");
+    assert.deepEqual(node.sliceExport.box, node.pageBox, "整框切图 box = pageBox");
+  }
+});
+
+test("真稿左阶段：混合填充（IMAGE + SOLID）同样登记切图（位图无法内联）", () => {
+  const sec = {
+    id: "sec1", name: "sec/1", type: "FRAME",
+    absoluteBoundingBox: { x: 0, y: 0, width: 3840, height: 2143 },
+    children: [rect("mix1", { fills: [imageFill, solidFill], name: "Rectangle" })],
+  };
+  const inv = buildInventory(page([sec]), { requestedNodeId: "page" });
+  const node = inv.nodes.find((n) => n.id === "mix1");
+  assert.ok(node.sliceExport, "含可见 IMAGE 填充就要切图，不能因为还有 SOLID 就走矢量内联");
+});
+
+test("真稿左阶段：切图链内（fixed-asset-child/slice-child）不重复登记", () => {
+  const bg = {
+    id: "bg1", name: "bg/底", type: "FRAME",
+    absoluteBoundingBox: { x: 0, y: 0, width: 3840, height: 2143 },
+    children: [rect("inside1")],
+  };
+  const inv = buildInventory(page([bg]), { requestedNodeId: "page" });
+  const inner = inv.nodes.find((n) => n.id === "inside1");
+  assert.equal(inner.status, "skipped");
+  assert.ok(["fixed-asset-child", "slice-child"].includes(inner.why), "外观由宿主承载");
+  assert.ok(!inner.sliceExport, "外观由宿主 bg/ 整图承载，不重复切图");
+});
+
+test("真稿左阶段：ref/ 链内与不可见节点不登记切图", () => {
+  const ref = {
+    id: "ref1", name: "ref/参考", type: "FRAME",
+    absoluteBoundingBox: { x: 0, y: 0, width: 100, height: 100 },
+    children: [rect("inRef")],
+  };
+  const hidden = rect("hidden1", { visible: false });
+  const inv = buildInventory(page([ref, hidden]), { requestedNodeId: "page" });
+  assert.ok(!inv.nodes.find((n) => n.id === "inRef").sliceExport, "ref 链内不切");
+  assert.ok(!inv.nodes.find((n) => n.id === "hidden1").sliceExport, "不可见不切");
+});
+
+test("真稿左阶段：带可见子层的 IMAGE 填充容器不切图（子层可能被烙进光栅，照旧显式失败路径）", () => {
+  const container = {
+    id: "frame1", name: "Container", type: "FRAME",
+    absoluteBoundingBox: { x: 0, y: 0, width: 100, height: 100 },
+    fills: [imageFill],
+    children: [{
+      id: "text1", name: "文字", type: "TEXT",
+      absoluteBoundingBox: { x: 0, y: 0, width: 50, height: 20 },
+      characters: "字",
+    }],
+  };
+  const inv = buildInventory(page([container]), { requestedNodeId: "page" });
+  const node = inv.nodes.find((n) => n.id === "frame1");
+  assert.ok(!node.sliceExport, "带子层的 IMAGE 填充容器不整框切——子层与位图同帧无法分离");
+});
+
+test("真稿左阶段：无 IMAGE 填充的无名形状不登记（SOLID 仍可内联，不扩大范围）", () => {
+  const sec = {
+    id: "sec1", name: "sec/1", type: "FRAME",
+    absoluteBoundingBox: { x: 0, y: 0, width: 3840, height: 2143 },
+    children: [rect("solid1", { fills: [solidFill] })],
+  };
+  const inv = buildInventory(page([sec]), { requestedNodeId: "page" });
+  const node = inv.nodes.find((n) => n.id === "solid1");
+  assert.ok(!node.sliceExport, "纯矢量可画内容不切图，照旧内联");
+});

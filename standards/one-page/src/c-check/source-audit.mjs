@@ -74,7 +74,7 @@ export function auditSource(handoff, meta, manifest, revised = [], leaves = []) 
     const edit = leaves.find((item) => item.domId === row.domId);
     const hosts = variantHosts[row.end]?.get(original);
     let visible = views[row.end]?.visible(original) || (original?.status === 'unknown' && hosts?.length === 1 && hosts[0] === row.module);
-    if (!visible && row.shapeArt && original && !original.role && ['skipped', 'unknown'].includes(original.status)) {
+    if (!visible && (row.shapeArt || row.rasterPrimitive) && original && !original.role && ['skipped', 'unknown'].includes(original.status)) {
       // 内联形状原语（真实稿 C3 修复）：渲染引擎对 skipped/unknown 原语的收录不走
       // 「文档可见性」，而是看宿主——trace 行本身就是渲染注册的产物。核验口径是原语
       // 属于确实被渲染展开的宿主结构，且语言链允许（本语）。不能放宽成「是原语就合法」
@@ -89,7 +89,7 @@ export function auditSource(handoff, meta, manifest, revised = [], leaves = []) 
         }
         return true;
       })();
-      const renderedRows = meta.nodes.filter((entry) => entry.end === row.end && !entry.shapeArt);
+      const renderedRows = meta.nodes.filter((entry) => entry.end === row.end && !entry.shapeArt && !entry.rasterPrimitive);
       const hostInstanceRendered = (instanceId) => renderedRows.some((entry) => String(entry.nodeId) === instanceId);
       if (langsOk && String(original.scope ?? '') === 'page') {
         // 展平实例后代（'I{instance};{leaf}'）：宿主实例在本端 meta 有渲染行（变体面、

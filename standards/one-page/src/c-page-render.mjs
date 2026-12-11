@@ -789,6 +789,10 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         else if ((item.status === 'skipped' || item.status === 'unknown') && item.visible !== false && (!item.langs?.length || item.langs.includes(baseLanguage))) {
           // 宿主按钮/容器整颗栅格化（button-artwork 已在素材包里），内部原语不再内联
           if (item.role || assets.has(owner.id)) { /* 外观由宿主 PNG 承载 */ }
+          // 无名 IMAGE 填充形状：抽取期已登记整框切图并进 C1 素材包，位图内
+          // 容按原样光栅渲染（真稿左阶段底图）。先于 visualOnly 判定——IMAGE
+          // 填充永远走不进矢量内联路径。
+          else if (assets.has(item.id)) out.push(item);
           // 切图零件（fixed-asset-child / slice-child 等已决意随父图栅格化的子层）不参与
           // 原语渲染也不走失败判定——它们随父节点整框切图，不是丢内容（issue #240 边界）。
           else if (visualOnly(item, owner, pool)) {
@@ -1042,6 +1046,18 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       let traceBottom = false;
       if (skipClose.has(node.id)) return '';
       if (!available(node)) {
+        const raster = assets.get(node.id);
+        if (raster) {
+          // 无名 IMAGE 填充形状（左阶段底图修复）：位图内容按 C1 导出素材原样渲染，
+          // 定位/层级与内联 shapeArt 同一套原语机制（-art 后缀 id + rule 原语分支）。
+          const visualId = slug(end, node) + projection + '-art';
+          layouts[end].push(rule(node, parent, visualId, index, null, null, false, [], {}, false, false, undefined, true));
+          layouts[end].push('.' + visualId + '>.raster-art{width:100%;height:100%;object-fit:fill;display:block}\n');
+          nodesTrace.push({ end, scope: node.scope, nodeId: node.id, role: null, module: section?.id ?? null, domId: visualId,
+            rasterPrimitive: true, asset: raster.path ?? null, text: null, designBox: node.pageBox ?? null, ancestors: node.ancestorIds ?? [] });
+          return '<span id="' + visualId + '" class="module ' + visualId + '" aria-hidden="true"><img class="raster-art" alt="" draggable="false"'
+            + attr('width', raster.width) + attr('height', raster.height) + ' data-src="' + escape(raster.path) + '"><noscript><img class="raster-art" alt="" src="' + escape(raster.path) + '"></noscript></span>';
+        }
         const painting = shapeArt(node, end + artIndex(node));
         if (!painting) return '';
         const visualId = slug(end, node) + projection + '-art';

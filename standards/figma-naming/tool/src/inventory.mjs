@@ -947,6 +947,21 @@ function serializeTree(root, scope, counts, pageBox = null, stackedSecPageBox = 
       entry.why = why;
       if (role) entry.role = role;
     }
+    // 无名 IMAGE 填充形状（真稿 FMGPo4jD-1943-609 左阶段底图）：位图填充无法也不该
+    // 内联成矢量原语，只能按整框光栅切图。为什么=art-fragment 同样要切——fill 数组里
+    // 只要有一个可见 IMAGE 填充，内联画法的颜色/渐变路径都承载不了位图。
+    // 边界：只收叶子（无子层）。带可见子层的 IMAGE 填充容器会把它孩子一起烙进
+    // 光栅图（子层可能是交互/文字），那种情况照旧走「无法内联渲染」显式失败，不静默丢。
+    // ref/invisible/slice-child/fixed-asset-child 链里的不算——外观已由父级载体承载。
+    {
+      const coveredByParent = ctx.underSlice || entry.why === "slice-child" || entry.why === "fixed-asset-child"
+        || entry.why === "ref" || entry.why === "invisible";
+      if (!entry.sliceExport && !coveredByParent && hasImageFill(node) && !(node.children || []).length
+        && ["RECTANGLE", "VECTOR", "BOOLEAN_OPERATION", "FRAME", "ELLIPSE", "POLYGON", "STAR"].includes(node.type)) {
+        const sliceExport = sliceExportOf(node, null, pageRel, { wholeFrame: true });
+        if (sliceExport) entry.sliceExport = sliceExport;
+      }
+    }
     nodes.push(entry);
     (node.children || []).forEach((child, index) => {
       walk(child, node, `${orderKey}.${index}`, nextCtx);
