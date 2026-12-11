@@ -318,7 +318,9 @@ export async function contentChecks(page, meta, end, bindings = {}) {
       }
       return false;
     };
-    return nodes.filter((row) => row.end === end).map((row) => {
+    // issue #245：内联形状原语行（shapeArt）不参与常规内容断言（无 asset/text 对象），
+    // 由 D08 shape-coverage 专门核验存在性与几何。
+    return nodes.filter((row) => row.end === end && !row.shapeArt).map((row) => {
       const found = index.get(row.domId) ?? [];
       const node = found[0];
       const screen = node?.closest('[data-screen]');
@@ -2184,6 +2186,18 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         const checks = await contentChecks(staticPage, meta, end, config.bindings);
         for (const row of checks) add('D02', row.id, row.matches === 1 && row.text && row.location && row.image && row.device
           && row.blueprintScopes.every(({ valid }) => valid), row);
+        // issue #245：内联形状原语覆盖核验——凡 trace 记了 shapeArt 的节点，DOM 里必须有
+        // 这颗 span 且内部有可见 svg（rect-art/vector-art）。生成期 C2 已硬性拦住未渲染
+        // 节点，本查为运行时双保险（防运行时隐藏/移除）。
+        for (const row of meta.nodes.filter((item) => item.end === end && item.shapeArt)) {
+          const fact = await staticPage.evaluate(({ domId }) => {
+            const host = document.getElementById(domId);
+            const svg = host?.querySelector('svg.rect-art,svg.vector-art');
+            const box = svg?.getBoundingClientRect();
+            return { present: Boolean(host), hasSvg: Boolean(svg), visible: Boolean(svg && box.width > 0 && box.height > 0) };
+          }, { domId: row.domId });
+          add('D08', row.domId + ':shape-coverage', fact.present && fact.hasSvg && fact.visible, fact);
+        }
         // issue #243：hot/ 热区设计外观核验——painted 的必须有可见 svg 原语且填充/描边
         // 颜色与设计一致；transparent 的不能画任何东西（仍是隐形点击区）。
         const hotRows = meta.nodes.filter((row) => row.end === end && row.role === 'hot' && row.hotPaint);

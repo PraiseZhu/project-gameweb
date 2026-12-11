@@ -152,12 +152,25 @@ function vectorArt(node, suffix = '') {
   const box = node.parentBox;
   const style = node.style ?? {};
   const fills = (style.fills ?? []).filter((fill) => fill.visible !== false);
-  const paths = node.fillGeometry ?? [];
+  const paths = [...(node.fillGeometry ?? [])];
   const transform = vectorTransform(node);
   const effects = (style.effects ?? []).filter((effect) => effect.visible !== false);
   const shadow = effects.length === 1 ? vectorShadow(effects[0]) : null;
-  const supportedFill = fills.length === 1 && (!fills[0].blendMode || fills[0].blendMode === 'NORMAL')
-    && (fills[0].type === 'SOLID' || vectorGradientDef(node, fills[0], transform));
+  // 填充可缺省：stroke-only 矢量（装饰线，issue #245）只画描边；有填充则必须
+  // 是单一 NORMAL 的 SOLID 或可表达的线性/径向渐变。
+  const strokeOnly = !fills.length && style.strokeWeight > 0 && Boolean(rgb(style.strokeColor));
+  const supportedFill = strokeOnly || (fills.length === 1 && (!fills[0].blendMode || fills[0].blendMode === 'NORMAL')
+    && (fills[0].type === 'SOLID' || vectorGradientDef(node, fills[0], transform)));
+  // 退化线（Figma Line/高度≈0 的矢量）没有 fillGeometry：stroke-only 且横平竖直时
+  // 合成一条铺满包围盒的矩形路径，描边照常画出（条款弹窗装饰线，issue #245）。
+  // 斜线/旋转的退化线不支持，仍走显式失败。
+  if (!paths.length && strokeOnly && !transform && box) {
+    const horizontal = box.h <= Math.max(1, style.strokeWeight);
+    const vertical = box.w <= Math.max(1, style.strokeWeight);
+    if ((horizontal || vertical) && !(node.rotation % 360)) {
+      paths.push({ path: 'M0 0L' + w + ' 0L' + w + ' ' + h + 'L0 ' + h + 'Z', windingRule: 'NONZERO' });
+    }
+  }
   // 变换存在时路径经 relativeTransform 落到父框坐标，视口按 parentBox 建立；
   // 恒等变换仍要求 localSize 与框铺满一致。只支持单一 NORMAL 投影。
   if (!['VECTOR','BOOLEAN_OPERATION'].includes(node.type) || !box || !(w > 0 && h > 0) || transform === undefined
@@ -168,7 +181,9 @@ function vectorArt(node, suffix = '') {
     || (effects.length && !shadow)) return '';
   let defs = '';
   let fill;
-  if (fills[0].type === 'SOLID') {
+  if (!fills.length) {
+    fill = 'none'; // stroke-only 装饰线（issue #245）
+  } else if (fills[0].type === 'SOLID') {
     fill = rgb(fills[0].color, fills[0].opacity);
   } else {
     defs = vectorGradientDef(node, fills[0], transform, suffix);
@@ -251,10 +266,15 @@ function shapeArt(node, suffix = '') {
 // 有内容却渲不出来（不支持的填充类型/变换/效果）必须显式失败，不静默丢弃（issue #231 决办 A）。
 // issue #236 决办沿用同一口径到 btn/ 变体里的矩形与布尔运算（勾选按钮两态）。
 export function vectorUnrenderable(node) {
-  if (!['VECTOR','BOOLEAN_OPERATION','RECTANGLE'].includes(node?.type)) return false;
+  // issue #245：FRAME/GROUP/INSTANCE 无名容器自身画了可见填充/描边也按本口径判定——
+  // shapeArt 渲不出它们，有可见内容即显式失败，不静默丢（名称就叫 unrenderable，语义已推广）。
+  const isContainer = ['FRAME','GROUP','INSTANCE'].includes(node?.type);
+  if (!['VECTOR','BOOLEAN_OPERATION','RECTANGLE'].includes(node?.type) && !isContainer) return false;
   const style = node.style ?? {};
   const fills = (style.fills ?? []).filter((fill) => fill.visible !== false);
-  const hasVisibleStroke = node.type === 'RECTANGLE' && style.strokeWeight > 0 && rgb(style.strokeColor);
+  // 描边对所有形状类型都算可见内容（stroke-only 装饰线，issue #245）；
+  // 容器带描边同样不可静默丢。
+  const hasVisibleStroke = style.strokeWeight > 0 && rgb(style.strokeColor);
   if (!fills.length && !hasVisibleStroke) return false; // 无可见填充/描边内容，跳过不构成丢内容
   const badFill = fills.find((fill) => !['SOLID', 'GRADIENT_LINEAR', 'GRADIENT_RADIAL'].includes(fill.type)
     || (fill.blendMode && fill.blendMode !== 'NORMAL'));
@@ -262,7 +282,9 @@ export function vectorUnrenderable(node) {
   if (badFill) return badFill.blendMode && badFill.blendMode !== 'NORMAL' ? badFill.type + '/' + badFill.blendMode : badFill.type;
   if (shapeArt(node)) return false;
   // 几何数据缺失（fillGeometry 未抽取）交给清点/资产核验，不在渲染层炸。矩形不需要几何数据。
-  if (node.type !== 'RECTANGLE' && !(node.fillGeometry ?? []).length) return false;
+  // 例外：stroke-only 退化线没有几何是正常的——能否渲染由合成路径决定（旋转/斜线不支持
+  // 必须显式失败，issue #245），不能借这条豁免静默跳过去。
+  if (['VECTOR','BOOLEAN_OPERATION'].includes(node.type) && !(node.fillGeometry ?? []).length && !hasVisibleStroke) return false;
   const effects = (style.effects ?? []).filter((effect) => effect.visible !== false);
   if (effects.length) return effects.map((effect) => effect.type).join('+');
   return fills[0]?.type ?? (hasVisibleStroke ? 'stroke' : 'unknown');
@@ -728,14 +750,15 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       // 被跳过的菜单，也必须内联，不能整段丢掉（issue #231 决办 A）。
       // issue #236 决办沿用：btn/ 组件集的变体内部（勾选按钮两态），owner 是变体根
       // （COMPONENT、无 role），但祖先链上的组件集是 btn/，同样按所在按钮走。
+      // issue #245 决办推广：结构容器（list/、grp/、fix/、modal/ 等）里可见的无名
+      // 简单图形同样按设计内联画出（顶部导航竖分隔线、条款弹窗装饰线）——不再限
+      // 按钮宿主。例外：祖先链上有【页内】节点已整颗栅格化导出（img/ 切片、
+      // button-artwork 位图按钮）时，外观已由那颗 PNG 承载，不内联也不算丢内容。
+      // 组件集自身的整集 asset 是变体底图后备，不代表变体内部原语已被栅格化——
+      // 变体脸内容仍由原语画出（issue #240），不能拿它当豁免。
       if (owner.role === 'ind' || owner.role === 'btn') return true;
-      if ((item.ancestorIds ?? []).some((aid) => nodes.find((entry) => entry.id === aid && entry.scope === item.scope)?.role === 'btn'
-        || /^btn\//.test(item.ancestorNames?.[item.ancestorIds?.indexOf(aid)] ?? ''))) return true;
-      const box = item.parentBox;
-      return pool.some((copy) => copy.parentId === owner.id && copy.scope === owner.scope && available(copy)
-        && /^\d[\d,.]*$/.test(copy.text?.characters ?? '') && copy.parentBox
-        && Math.abs(copy.parentBox.x - box.x - box.w) <= box.w / 4
-        && box.y >= copy.parentBox.y && box.y + box.h <= copy.parentBox.y + copy.parentBox.h);
+      if ((item.ancestorIds ?? []).some((aid) => assets.has(aid) && !String(nodes.find((entry) => entry.id === aid)?.scope ?? '').startsWith('component-set:'))) return false;
+      return true;
     };
     const collectChildren = (owner, pool = owner.__pool || nodes) => {
       const out = [];
@@ -1000,7 +1023,12 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         if (!painting) return '';
         const visualId = slug(end, node) + projection + '-art';
         layouts[end].push(rule(node, parent, visualId, index, null, null));
-        return '<span class="module ' + visualId + '" aria-hidden="true">' + painting + '</span>';
+        // issue #245：内联原语也进 trace——覆盖核验按 paintedSet 判定「画过了」，
+        // C3 可以按 shapeArt 行核验 DOM 存在性与几何。不计入 contentChecks 常规行
+        // （无 asset/text 断言对象）。
+        nodesTrace.push({ end, scope: node.scope, nodeId: node.id, role: null, module: section?.id ?? null, domId: visualId,
+          shapeArt: true, asset: null, text: null, designBox: node.pageBox ?? null, ancestors: node.ancestorIds ?? [] });
+        return '<span id="' + visualId + '" class="module ' + visualId + '" aria-hidden="true">' + painting + '</span>';
       }
       const componentInput = componentInputs.find((item) => item.end === end && item.nodeId === node.id);
       requireAssets(node.bindings?.field?.target !== 'component-input' || componentInput, 'H25 缺组件输入接收器：' + end + ' / ' + node.id + ' / ' + node.bindings?.field?.raw);
@@ -1831,6 +1859,45 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     const fixed = productNodes.filter((node) => node.role !== 'sec' && available(node)
       && !(node.ancestorIds ?? []).some((aid) => available(byRef.get(ref({ id: aid, scope: node.scope }))))
     ).map((node, index) => render(node, null, index, null)).join('');
+    // issue #245 覆盖核验：渲染结束后全量核对——可见的无名形状/绘制容器一个都不许
+    // 静默丢。准入条件：skipped/unknown 状态、可见、不是 ref/invisible/随父切图覆盖
+    // （slice-child/fixed-asset-child 的外观由父图承载）、不在已栅格化宿主（asset）
+    // 的祖先链下、且自身带可见填充/描边。未画出的必须在生成期炸出来，不再靠人眼发现。
+    const paintedSet = new Set(nodesTrace.filter((row) => row.end === end).map((row) => row.nodeId));
+    // 实例投影 id（Ixxx;yyy）的栅格化宿主覆盖其组件内部 id（yyy）：位图按钮内部的
+    // 社媒纹理等，祖先链记的是组件内 bare id，也要认得出来。
+    const coveredAssetIds = new Set();
+    for (const key of assets.keys()) {
+      coveredAssetIds.add(key);
+      const semi = key.indexOf(';');
+      if (semi >= 0) coveredAssetIds.add(key.slice(semi + 1));
+    }
+    const coverageMisses = [];
+    for (const node of nodes) {
+      if (!['skipped','unknown'].includes(node.status) || node.visible === false) continue;
+      if (['ref','invisible','slice-child','fixed-asset-child'].includes(node.why)) continue;
+      if (node.role) continue;
+      // 组件集定义内部节点不参与页面覆盖：它们的渲染由页上实例的变体展开承载，
+      // 未被实例引用的组件内容本来不在页面上，不是丢内容。
+      if (String(node.scope ?? '').startsWith('component-set:')) continue;
+      // 页根框（cn_pc/cn_mobile）自身不是页面内容，其填充/描边由页面底色体系承载。
+      if (!node.parentId) continue;
+      // Figma 对空/退化布尔运算等返回 null bounds：稿上占零面积、没有可见像素，
+      // 不是丢内容（韩文条款区的 Union 残留即此类）。
+      const box = node.parentBox ?? node.box;
+      if (!(box?.w > 0) || !(box?.h > 0)) continue;
+      if (paintedSet.has(node.id)) continue;
+      // 豁免只认页内栅格化宿主；组件集整集 asset 是变体底图后备，不代表内部原语已覆盖。
+      if ((node.ancestorIds ?? []).some((aid) => coveredAssetIds.has(aid) && !String(nodes.find((entry) => entry.id === aid)?.scope ?? '').startsWith('component-set:'))) continue;
+      const style = node.style ?? {};
+      const hasFill = (style.fills ?? []).some((fill) => fill.visible !== false && (fill.opacity ?? fill.color?.a ?? 1) > 0.01);
+      const hasStroke = style.strokeWeight > 0 && Boolean(rgb(style.strokeColor));
+      if (!hasFill && !hasStroke) continue;
+      coverageMisses.push(node.id + ' ' + (node.name ?? node.type) + '（' + node.type + '，'
+        + (hasFill ? '填充 ' + ((style.fills ?? []).find((fill) => fill.visible !== false)?.type ?? '?') : '')
+        + (hasStroke ? (hasFill ? '+' : '') + '描边' : '') + '）');
+    }
+    if (coverageMisses.length) throw new Error('C2 覆盖核验失败：可见但未渲染的节点 ' + end + '：\n  ' + coverageMisses.join('\n  '));
     return '<div class="device" data-device="' + end + '">' + fixed + screens + '</div>';
   }).join('\n');
   const fontVariables = [...fontVariableValues].map(([alias, value]) => '--' + alias + ':' + value + ';').join('');

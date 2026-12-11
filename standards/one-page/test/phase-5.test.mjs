@@ -143,10 +143,15 @@ test('V3–V6 版面保留数字矢量前缀、字距、变量字重、大小写
     vector('segment',null,'ind',0,0,100,10,{status:'unknown'})];
   const {files,trace} = pageFrom([screen,card,copy('amount','1000',30,0),copy('date','11/07    -    11/08',30,55),
     copy('name','kekker',30,100,'UPPER'),ind,...parts]);
-  assert.equal([...files['cn.html'].matchAll(/class="art vector-art"/g)].length,3);
+  // issue #245：grp 里可见的无名矢量（unrelated）同样按设计内联画出，不再静默丢。
+  assert.equal([...files['cn.html'].matchAll(/class="art vector-art"/g)].length,4);
   assert.ok(files['cn.html'].includes('11/07    -    11/08'));
   assert.match(files['cn.html'],/data-carousel-design/);
-  assert.ok(!trace.nodes.some(({nodeId})=>['prefix','segment','unrelated'].includes(nodeId)));
+  // 内联原语进 trace 并标 shapeArt（覆盖核验与 C3 双保险的依据）
+  for (const nodeId of ['prefix','segment','unrelated']) {
+    const row = trace.nodes.find((entry) => entry.nodeId === nodeId);
+    assert.ok(row?.shapeArt, nodeId + ' 应有 shapeArt trace 行');
+  }
   assert.match(files['css/mobile.css'],/white-space:pre;/);
   assert.match(files['css/mobile.css'],/text-transform:uppercase;/);
   assert.match(files['css/styles.css'],/font-synthesis:none/);

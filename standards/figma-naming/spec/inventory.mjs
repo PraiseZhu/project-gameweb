@@ -117,7 +117,9 @@ export function sliceExportPaintBox(node) {
  * 不静默丢。本条只管「btn/ 组件集变体内部」；整框 img/bg/kv、BOOLEAN btn/ 节点本体、
  * ind/ 变体根的切图规则不变。
  * hot/ 同样不走切图：hot/ 节点自身画了可见实心/渐变填充或描边时由做页按设计
- * 内联画出外观（点击语义不变），完全透明保持不可见（#243）。 */
+ * 内联画出外观（点击语义不变），完全透明保持不可见（#243）。
+ * art-fragment 形状在结构容器里同样不走切图：可见的无名矩形/矢量/布尔由做页
+ * 内联画出并参与布局（#245）；可见但未渲染的节点由生成期覆盖核验报出。 */
 export function needsSliceExport(node) {
   if (isWholeFrameSliceNode(node)) return true;
   if (node?.role === "btn" && node.type === "BOOLEAN_OPERATION") return true;
