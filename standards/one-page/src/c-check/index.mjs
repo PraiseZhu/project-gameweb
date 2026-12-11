@@ -74,6 +74,8 @@ export function applyWaiver(waiver, findings, pixels) {
   target.detail = { ...(typeof target.detail === 'object' && target.detail ? target.detail : {}), waiver: { ...marker } };
 }
 
+export const notRunOf = (findings) => CHECKS.filter((check) => findings.some((row) => row.check === check && row.status === 'not_run'))
+  .map((check) => ({ check, targets: [...new Set(findings.filter((row) => row.check === check && row.status === 'not_run').map((row) => row.target.split(':').slice(0, 2).join(':')))].slice(0, 8) }));
 async function auditRound(options, round) {
   const { pack, scopeVersion, expectVersion, out } = options;
   const product = checkPage({ pack, scopeVersion, expectVersion });
@@ -326,7 +328,8 @@ async function auditRound(options, round) {
   if (meta.c4 && options.patchSource?.patchMeta) write('c4-patch-meta.json', json(options.patchSource.patchMeta));
   const current = checkPage({ pack, scopeVersion, expectVersion });
   if (!current.ok) throw new Error('检查期间成品改变：' + current.reason);
-  const body = { schema: 'onepage-c-single-page/v1', status: problems.length ? 'fail' : 'pass', round,
+  const notRun = notRunOf(findings);
+  const body = { schema: 'onepage-c-single-page/v1', status: problems.length ? 'fail' : 'pass', notRun, round,
     ...(waiverEvidence ? { waivers: waiverEvidence } : {}),
     pageVersion: meta.version, scopeVersion, files: meta.files, findings, ...(obligations ? {obligations} : {}), ...(navigationSelection ? {navigationSelection} : {}), ...(indicatorEvidence ? {indicatorEvidence} : {}), pagingSamples, motionSkipped, coverage: summarizeChecks(findings), evidence: { ...evidence }, pixels: browser.screenshots };
   const version = sha256Hex(body);
@@ -335,7 +338,7 @@ async function auditRound(options, round) {
     result: body.status, output: { kind: SINGLE_PAGE, version, path: REPORT, digest: evidence[REPORT].sha256 }, problems }));
   if (body.status === 'pass') options.beforePublish?.(join(root,'stage-record.json'),stage,{pagePack:pack,pageVersion:meta.version,scopeVersion});
   write('stage-record.json',stage);
-  return { root, version, pageVersion: meta.version, status: body.status, findings, problems };
+  return { root, version, pageVersion: meta.version, status: body.status, notRun, findings, problems };
 }
 
 export async function runCCheck(options, { repair } = {}) {

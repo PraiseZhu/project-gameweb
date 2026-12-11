@@ -17,6 +17,8 @@ import { foregroundPieceBoxes, hasHiddenPaginationEvidence, pixelScope } from '.
 import { auditPaging, observeIndicatorCount } from './pagination-audit.mjs';
 import { fullscreenModal, soleCornerClose, visibleBackdrop } from '../c-page-render.mjs';
 
+export const ASSET_MEDIA_TYPES = Object.freeze({ svg: 'image/svg+xml', webp: 'image/webp', png: 'image/png' });
+
 export function planFullscreenDialogs(inventories) {
   const groups = new Map();
   for (const [end, inventory] of Object.entries(inventories ?? {})) {
@@ -295,8 +297,13 @@ export async function contentChecks(page, meta, end, bindings = {}) {
     const copies = (row, node) => {
       const leaf = node?.querySelector('.copy-text,[data-slogan-ink]') ?? node;
       const shown = leaf?.matches?.('input,textarea') ? (leaf.getAttribute('placeholder') ?? '') : leaf?.textContent;
+      // 按字体面 export:"image" 导出的文字：节点里没有网页文字，按图片素材认——
+      // 带原文 alt 的切图在节点里就算文字对应（字体与排版由 D04/D05 以外的方式核验）。
+      const imageText = row.text != null && [...(node?.querySelectorAll('img[alt]') ?? [])]
+        .some((image) => image.getAttribute('alt').trim() === row.text.trim());
       return row.text == null || normNl(shown).trim() === normNl(row.text).trim()
-        || [...(leaf?.childNodes ?? [])].some((child) => child.nodeType === Node.TEXT_NODE && normNl(child.textContent).trim() === normNl(row.text).trim());
+        || [...(leaf?.childNodes ?? [])].some((child) => child.nodeType === Node.TEXT_NODE && normNl(child.textContent).trim() === normNl(row.text).trim())
+        || imageText;
     };
     const art = (row, node) => {
       if (!row.asset) return true;
@@ -606,6 +613,26 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
           missingText, externalLinks: opened.length });
     }
   };
+
+  // 同组前一个页签的测试会把面板切走，导致后一个页签的 canonical 副本落在非激活面板里
+  // 被误报“点不了”。记录进场初始选择，测每个页签前先把所在组复位回初始面板。
+  const selectedTabs = async () => page.evaluate((device) => Object.fromEntries([...document.querySelectorAll('[data-device="' + device + '"] [data-tab-group]')]
+    .filter((node) => node.getAttribute('aria-selected') === 'true').map((node) => [node.dataset.tabGroup, node.dataset.contentKey])), end);
+  const initialTabs = await selectedTabs();
+  const resetTabGroup = async (group, want) => {
+    const current = (await selectedTabs())[group];
+    if (!want || current === want) return;
+    const target = await page.evaluate(({ group, want, device }) => {
+      const candidates = [...document.querySelectorAll('[data-device="' + device + '"] [data-tab-group="' + group + '"]')]
+        .filter((node) => node.dataset.contentKey === want);
+      const live = candidates.find((node) => node.checkVisibility() && !node.closest('[inert],[hidden]'));
+      if (!live) return false;
+      live.click();
+      return true;
+    }, { group, want, device: end });
+    if (target) await page.waitForFunction(({ group, want, device }) => [...document.querySelectorAll('[data-device="' + device + '"] [data-tab-group="' + group + '"]')]
+      .some((node) => node.checkVisibility() && node.getAttribute('aria-selected') === 'true' && node.dataset.contentKey === want), { group, want, device: end }, { timeout: 2000 }).catch(() => {});
+  };
   for (const node of meta.nodes.filter((item) => item.end === end && item.module === screen.nodeId && item.scrollCue === 'bounce')) {
     const cue = page.locator(idSelector(node.domId));
     const fact = await cue.count() === 1 ? await cue.evaluate((element) => {
@@ -632,11 +659,13 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
     const tab = find(row.tab);
     const panel = find(row.panel);
     if (!tab || !panel || tab.module !== screen.nodeId) continue;
+    const group = await page.locator(idSelector(tab.domId)).count() === 1
+      ? await page.locator(idSelector(tab.domId)).getAttribute('data-tab-group') : null;
+    if (group) await resetTabGroup(group, initialTabs[group]);
     if (!await active(tab.domId)) {
       add('D08', tab.domId + ':activation', false, 'TAB 在适用屏不可操作');
       continue;
     }
-    const group = await page.locator(idSelector(tab.domId)).getAttribute('data-tab-group');
     const snapshot = () => page.evaluate((group) => {
       const all = [...document.querySelectorAll('[data-tab-group]')].filter((node) => node.dataset.tabGroup === group
         && node.closest('[data-device]')?.checkVisibility());
@@ -1845,9 +1874,17 @@ function writeListRows(data, path, rows, keyName) {
     const part = parts[index];
     if (part.startsWith('slot:')) {
       const key = part.slice(5);
-      if (!keyName || !Array.isArray(cursor)) return;
-      let slot = cursor.find((item) => item?.[keyName] === key);
-      if (!slot) { slot = { [keyName]: key }; cursor.push(slot); }
+      if (!Array.isArray(cursor)) return;
+      const slotIndex = !keyName && /^\d+$/.test(key) ? Number(key) : -1;
+      let slot;
+      if (slotIndex >= 0) {
+        while (cursor.length <= slotIndex) cursor.push({});
+        slot = cursor[slotIndex];
+      } else {
+        if (!keyName) return;
+        slot = cursor.find((item) => item?.[keyName] === key);
+        if (!slot) { slot = { [keyName]: key }; cursor.push(slot); }
+      }
       const leaf = parts[index + 1];
       if (!leaf) return;
       if (index + 1 === parts.length - 1) slot[leaf] = rows;
@@ -2217,7 +2254,14 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
             const hit = await hitTarget(page, idSelector(id));
             add('D08', screen.domId + ':hit:' + id, hit.ok, hit);
           }
-          const text = await page.locator(selector + ' .copy').evaluateAll((nodes) => nodes.filter((node) => node.checkVisibility()).map((node) => {
+          const text = await page.locator(selector + ' .copy').evaluateAll((nodes) => nodes.filter((node) => node.checkVisibility()
+            // 按字体面 export:"image" 导出的文字是图片素材不是网页文字：容器里已没有文本，
+            // 取而代之的是带原文 alt 的切图，不走字体加载检查（切图有无与 alt 由 D02/D06 查）。
+            // 注意 noscript 在启用脚本的 DOM 里是纯文本节点，会把 textContent 弄脏，
+            // 所以先看元素子节点：只含 noscript + 带 alt 切图、没有其余元素/文字，就按切图认。
+            && !([...node.childNodes].every((child) => child.nodeType !== Node.TEXT_NODE || !child.textContent.trim())
+              && ![...node.children].some((child) => child.tagName !== 'NOSCRIPT' && child.tagName !== 'IMG')
+              && [...node.querySelectorAll('img[alt]')].some((image) => image.getAttribute('alt').trim()))).map((node) => {
             const style = getComputedStyle(node);
             const font = style.fontFamily.split(',')[0].replace(/["']/g, '').trim();
             const range = document.createRange();
@@ -2350,11 +2394,11 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         }
         auditLog('asset-decode-enter:' + end);
         const assetEntries = manifest.assets.filter((row) => row.end === end);
-        const decodes = await page.evaluate(async (entries) => Promise.all(entries.map(async ({ path, format, width, height, original, hasAlpha, lossless }) => {
+        const decodes = await page.evaluate(async ({ entries, types }) => Promise.all(entries.map(async ({ path, format, width, height, original, hasAlpha, lossless }) => {
           try {
             const response = await fetch(path);
             const asset = await response.blob();
-            const correctFormat = ({ svg: 'image/svg+xml', webp: 'image/webp' })[format] === asset.type.split(';')[0];
+            const correctFormat = types[format] === asset.type.split(';')[0];
             const url = URL.createObjectURL(asset);
             try {
               const image = new Image();
@@ -2400,7 +2444,7 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
                 && (height === undefined || height === image.naturalHeight) && originalOk, width: image.naturalWidth, height: image.naturalHeight, pixels };
             } finally { URL.revokeObjectURL(url); }
           } catch (error) { return { path,ok:false,engine:original ? 'ImageDecoder' : 'HTMLImageElement',error:String(error) }; }
-        })), assetEntries);
+        })), { entries: assetEntries, types: ASSET_MEDIA_TYPES });
         for (const row of decodes) add('D06', end + ':' + row.path, row.ok, row);
         auditLog('asset-decode-done:' + end);
       } finally { await context.close(); }

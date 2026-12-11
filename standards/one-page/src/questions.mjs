@@ -2,6 +2,7 @@ import { nextSectionOptions } from './obligations.mjs';
 import { sha256Hex } from './canonical.mjs';
 import {
   productNodes,
+  clickNodes,
   nodeById,
   sectionNumberOf,
   ancestorsOf,
@@ -93,11 +94,24 @@ function groupButtons(inventories) {
     const inv = inventories[end];
     if (!inv) continue;
     const byId = nodeById(inv);
-    for (const node of productNodes(inv)) {
+    for (const node of clickNodes(inv)) {
       if (!['btn', 'hot'].includes(node.role)) continue;
       if (declaredAction(node)) continue;
+      if (ancestorsOf(node, byId).some((parent) => ['btn', 'hot'].includes(parent.role))) continue;
       // 隐含点击语义只读 compile 打上的唯一标记（tab 项 / 语言行），此处不重复发明规则。
       if (node.implicitClick) continue;
+      // 语言行组件家族也不出按钮卡：行没打 implicitClick 只说明文字不在自称表，
+      // 出卡入口是 variant-action 义务卡（人工指定 locale 答法在义务层）。
+      // 同组件打标行/未打标行混在面板里的，整组都归语言义务管，同组件绑定会互相覆盖。
+      const dropmenuHost = ancestorsOf(node, byId).find((parent) => parent.role === 'dropmenu');
+      if (dropmenuHost) {
+        const family = clickNodes(inv).filter((other) => other.componentId && other.componentId === node.componentId);
+        if (family.some((other) => other.implicitClick?.kind === 'lang-option')
+          || family.some((other) => ancestorsOf(other, byId).some((parent) => parent.role === 'dropmenu'))) continue;
+      }
+      const modalHost = ancestorsOf(node, byId).find((parent) => parent.role === 'modal');
+      if (modalHost && node.componentId && clickNodes(inv).some((other) => other.componentId === node.componentId
+        && other.implicitClick?.kind === 'lang-option')) continue;
       const key = node.componentId ? `component:${node.componentId}` : `name:${node.role}/${node.label}`;
       if (!groups.has(key)) {
         groups.set(key, {
@@ -123,7 +137,7 @@ function buttonOptions(inventories, style) {
   for (const end of ['pc', 'mobile']) {
     const inv = inventories[end];
     if (!inv) continue;
-    for (const node of productNodes(inv)) {
+    for (const node of clickNodes(inv)) {
       if (node.role === 'sec') {
         const number = Number(String(node.label).match(/^[0-9]+/)?.[0]);
         if (Number.isSafeInteger(number)) sections.add(number);

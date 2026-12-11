@@ -4,7 +4,7 @@ import { parseArgs } from 'node:util';
 import { ASSET_MANIFEST, ASSET_STAGE, AssetError, describeFile, requireAssets } from './assets-manifest.mjs';
 import { assetFiles, checkPage, itemDigest, pageInputs, PAGE_KIND, PAGE_META, PAGE_SCHEMA, PAGE_STAGE, validLanguage } from './c-page-check.mjs';
 import { canonicalJson, sha256Hex } from './canonical.mjs';
-import { assetPlan, byteDigest, checkHandoff, endFile, isDigest, PACK_FILES } from './handoff-check.mjs';
+import { byteDigest, c1AssetPlan, checkHandoff, endFile, isDigest, PACK_FILES } from './handoff-check.mjs';
 import { buildStageRecord, checkEntry } from './stage-record.mjs';
 import { deriveObligations } from './obligations.mjs';
 import { buildPage } from './c-page-render.mjs';
@@ -27,8 +27,8 @@ function checkInputs(options) {
     && record.output.digest === options.assetsSha256, 'C1 基础语言、来源 B3 或素材清单 SHA-256 不匹配');
   const inventories = Object.fromEntries(b3.ends.map((end) => [end, readPayload(b3, endFile(end)).inventory]));
   const views = Object.fromEntries(b3.ends.map((end) => [end, c2NodeView(inventories[end], baseLanguage)]));
-  const includesLanguage = ({ end, nodeId }) => views[end].visible(views[end].byId.get(nodeId));
-  const plan = assetPlan(inventories).filter(includesLanguage);
+  const fontIndex = readPayload(b3, PACK_FILES.fonts);
+  const plan = c1AssetPlan(inventories, fontIndex, baseLanguage);
   const key = ({ end, nodeId, visualFingerprint }) => JSON.stringify([end, nodeId, visualFingerprint]);
   requireAssets(json(plan.map(key).sort()) === json(manifest.assets.map(key).sort()), 'C1 素材未覆盖 B3 的导出计划');
   requireAssets(manifest.fonts.every((font) => font.language === baseLanguage), 'C1 包含非基础语言字体');
@@ -108,7 +108,9 @@ export function runCGenerate(options = {}) {
     scratch = undefined;
     return { ok: true, result: 'pass', pack, stagePath: join(pack, PAGE_STAGE), version, scopeVersion: b3.scopeVersion, metaSha256: byteDigest(metaBytes) };
   } catch (error) {
-    return { ok: false, result: 'stopped', message: error instanceof AssetError ? error.message : 'C2 生成失败：' + String(error?.message ?? error).slice(0, 200) };
+    if (error instanceof AssetError) return { ok: false, result: 'stopped', message: error.message };
+    const detail = error instanceof Error ? (error.name !== 'Error' ? error.name + '：' : '') + error.message : String(error);
+    return { ok: false, result: 'stopped', code: (typeof error?.code === 'string' && error.code) || 'internal', message: 'C2 生成失败：' + detail };
   } finally {
     if (scratch) rmSync(scratch, { recursive: true, force: true });
     if (lock) rmdirSync(lock);

@@ -593,18 +593,9 @@ export function runtime() {
     const first = panels[index * size];
     if (first && (!state || move || page != null || anchor < 0)) carouselState.set(key, { anchor: itemKey(first) });
     panels.forEach((panel, position) => hide(panel, Math.floor(position / size) !== index));
+    // 空态只呈现设计稿画的：稿上没画（合同 empty:'none'）时 0 条什么都不显示，
+    // 不凭空生成「暂无内容」兜底节点（标准 9.4d：0 条只显示设计稿画的空状态）。
     const empty = findFor('empty',list?.id ?? container.id).concat(list ? findFor('empty',container.id) : []);
-    if (list && listRows.has(list.id) && !count && !empty.length) {
-      const notice = document.createElement('div');
-      notice.className = 'list-empty-fallback carousel-empty';
-      notice.dataset.emptyFor = list.id;
-      notice.setAttribute('role','status');
-      const label = document.createElement('span');
-      label.textContent = ({'zh-CN':'暂无内容','zh-TW':'暫無內容',ja:'表示できる項目はありません',ko:'표시할 항목이 없습니다'})[config.language] ?? 'No items to display';
-      notice.append(label);
-      container.append(notice);
-      empty.push(notice);
-    }
     for (const notice of empty) {
       hide(notice, count !== 0 || list && !listRows.has(list.id));
       if (list && count === 0 && !notice.hidden) {

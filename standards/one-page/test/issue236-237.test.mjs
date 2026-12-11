@@ -13,7 +13,7 @@ function frame(id, name, children = []) {
 function btn(id, name) {
   return { id, name, type: 'INSTANCE', absoluteBoundingBox: box, children: [] };
 }
-function compileDoc(children, config = {}) {
+function compileDoc(children, config = {}, modalChildren = []) {
   return compileOnePage({
     id: '1:2',
     name: '规范页',
@@ -23,6 +23,7 @@ function compileDoc(children, config = {}) {
         frame('10:2', 'sec/1-首页', children),
         frame('10:5', 'modal/预约弹窗', [
           { id: 'm1bg', name: 'img/底板', type: 'RECTANGLE', absoluteBoundingBox: box },
+          ...modalChildren,
         ]),
       ]),
     ],
@@ -80,9 +81,11 @@ test('B2 按钮卡提供关闭弹窗、切换选中、弹窗内播放视频选�
 });
 
 test('applyAnswers 把关闭弹窗/勾选/视频答案写进绑定与集中配置', () => {
-  const inventory = compileDoc([btn('b1', 'btn/关闭'), btn('b2', 'btn/勾选框'), btn('b3', 'hot/视频播放区域')]);
+  // #228 决办：弹窗内叫「关闭」的按钮由 compile 自动推断 close-modal，不出卡；
+  // 非标名按钮（如 btn/返回）仍走答卡，目标按实例所在弹窗推导，不再吃答案里的 modal 参数。
+  const inventory = compileDoc([btn('b2', 'btn/勾选框'), btn('b3', 'hot/视频播放区域')], {}, [btn('b1', 'btn/返回')]);
   const { questions } = { questions: numberCards(buildButtonQuestions({ pc: inventory }).questions) };
-  const closeCard = questions.find((item) => item.object === 'btn/关闭');
+  const closeCard = questions.find((item) => item.object === 'btn/返回');
   const checkCard = questions.find((item) => item.object === 'btn/勾选框');
   const videoCard = questions.find((item) => item.object === 'hot/视频播放区域');
   const next = applyAnswers({
@@ -107,14 +110,18 @@ test('applyAnswers 把关闭弹窗/勾选/视频答案写进绑定与集中配�
 });
 
 test('applyAnswers 拒绝缺参的关闭弹窗/勾选/视频答案', () => {
-  const inventory = compileDoc([btn('b1', 'btn/关闭'), btn('b3', 'hot/视频播放区域')]);
+  const inventory = compileDoc([btn('b3', 'hot/视频播放区域')], {}, [btn('b1', 'btn/返回')]);
   const { questions } = { questions: numberCards(buildButtonQuestions({ pc: inventory }).questions) };
-  const closeCard = questions.find((item) => item.object === 'btn/关闭');
+  const closeCard = questions.find((item) => item.object === 'btn/返回');
   const videoCard = questions.find((item) => item.object === 'hot/视频播放区域');
+  // 按钮不在任何弹窗里却答 close-modal：推导不出目标弹窗，必须拒绝
+  const orphanInv = compileDoc([btn('b9', 'btn/返回')]);
+  const orphanQ = numberCards(buildButtonQuestions({ pc: orphanInv }).questions);
+  const orphanCard = orphanQ.find((item) => item.object === 'btn/返回');
   assert.throws(() => applyAnswers({
-    config: {}, questions, inventories: { pc: inventory },
-    answers: [{ id: closeCard.id, fingerprint: closeCard.fingerprint, value: { choice: 'close-modal' } }],
-  }), /需要 modal/);
+    config: {}, questions: orphanQ, inventories: { pc: orphanInv },
+    answers: [{ id: orphanCard.id, fingerprint: orphanCard.fingerprint, value: { choice: 'close-modal' } }],
+  }), /需要所在弹窗/);
   assert.throws(() => applyAnswers({
     config: {}, questions, inventories: { pc: inventory },
     answers: [{ id: videoCard.id, fingerprint: videoCard.fingerprint, value: { choice: 'play-video', videoKey: '  ' } }],

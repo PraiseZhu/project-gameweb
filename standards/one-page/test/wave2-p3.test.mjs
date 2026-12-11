@@ -63,7 +63,11 @@ test('E/F H31 对同一列表过滤后多页、单页与空态同步', { skip: s
         assert.equal(await pager.textContent(),count===1?'01/01':'01/02');
         assert.deepEqual(await page.locator('[data-carousel-item]:visible span').allTextContents(),
           count===1?['Row 0']:['Row 0','Row 1']);
-      } else assert.equal(await page.locator('[data-empty-for]:visible').textContent(),'No items to display');
+      } else {
+        // #222：稿上没画空态时 0 条什么都不显示，运行时不得凭空创建兜底文案
+        assert.equal(await page.locator('[data-empty-for]:visible').count(),0);
+        assert.equal(await page.locator('.list-empty-fallback').count(),0);
+      }
     }
   } finally { await browser.close(); }
 });

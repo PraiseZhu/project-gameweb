@@ -9,7 +9,9 @@ import { parseDataPath } from '../../figma-naming/tool/src/onepage/paths.mjs';
 import { requireAssets } from './assets-manifest.mjs';
 import { sha256Hex } from './canonical.mjs';
 import { pageFiles } from './c-page-check.mjs';
-import { isTestUrl } from './obligations.mjs';
+import { isTestUrl, languageLinkKey, socialGroupKeyOf, obligationMemberRefs } from './obligations.mjs';
+import { normalizePanelBinding } from './data-contract.mjs';
+import { langTagOf } from '../../figma-naming/tool/src/onepage/language-selfnames.mjs';
 import { tabChangeMotion } from './motion-auto.mjs';
 import { runtime } from './c-page-runtime.mjs';
 import { authoredDisabledArrow, c2NodeView } from './c2-contract.mjs';
@@ -18,7 +20,8 @@ import { variantPropertyName, variantPropertyPairs, variantPropertyRaw } from '.
 const escape = (value) => String(value).replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 const attr = (name, value) => value == null ? '' : ' ' + name + '="' + escape(value) + '"';
 const ref = (node) => JSON.stringify([node?.scope, node?.id]);
-const langTag = (lang) => ({ cn: 'zh-CN', tw: 'zh-TW', jp: 'ja', kr: 'ko' }[lang] ?? lang);
+// 五码 → 页面语言 tag 的唯一真源：language-selfnames.mjs 共享双向映射
+const langTag = langTagOf;
 
 function variantValues(variant) {
   return new Map([...variantPropertyPairs(variant.name).map(({key,value}) => [key,value]),
@@ -667,6 +670,8 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
   const faces = new Map();
   const varFaces = [];
   const fontCss = new Set();
+  const aliasesByFace = new Map();
+  const fontVariableValues = new Map();
   for (const font of manifest.fonts) {
     const alias = 'type-' + font.sha256.slice(0, 16);
     const extension = font.path.split('.').at(-1);
@@ -675,13 +680,24 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     for (const face of font.faces) {
       const weight = Number(face.split('/').at(-1));
       requireAssets(Number.isInteger(weight) && weight >= 1 && weight <= 1000 && /^css\/font\/[a-f0-9]{64}\.(otf|ttf|woff2?)$/.test(font.path), '字体字重或路径无效');
-      faces.set(face, alias);
       if (axis && Number.isFinite(axis.min) && Number.isFinite(axis.max)) {
         varFaces.push({ family: face.slice(0, face.lastIndexOf('/')), min: axis.min, max: axis.max, alias });
       }
       fontCss.add('@font-face{font-family:' + alias + ';src:url("' + font.path.slice(4) + '") format("'
         + ({ otf:'opentype', ttf:'truetype' }[extension] ?? extension) + '");font-weight:' + fontWeightDescriptor(weight, axis) + ';font-display:swap}');
     }
+    for (const entry of font.faceStacks ?? font.faces.map((face) => ({ face, order: 0 }))) {
+      const stack = aliasesByFace.get(entry.face) ?? new Map();
+      stack.set(entry.order, alias);
+      aliasesByFace.set(entry.face, stack);
+    }
+  }
+  for (const [face, ordered] of aliasesByFace) {
+    const stack = [...ordered].sort(([left], [right]) => left - right).map(([, alias]) => alias)
+      .filter((alias, index, all) => all.indexOf(alias) === index);
+    const variable = stack.length > 1 ? 'font-stack-' + sha256Hex(face).slice(0, 16) : stack[0];
+    faces.set(face, variable);
+    fontVariableValues.set(variable, stack.join(',') + ',sans-serif');
   }
   const config = { language: langTag(baseLanguage), links: Object.create(null), dataUrl: null, languageUrls: {}, social: {},
     components: { footer: {}, backgroundVideo: { src: null, options: {} }, tracking: {} }, bindings: {}, actions: {} };
@@ -799,30 +815,69 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       if (!tabGroupMaps.has(key)) tabGroupMaps.set(key, []);
       tabGroupMaps.get(key).push(binding);
     }
-    const confirmed = (kind, node) => (obligations?.obligations ?? []).find((row) =>
-      row.end === end && row.kind === kind && row.status === 'determined' && ref(row.subject) === ref(node))?.contract;
+    const confirmed = (kind, node) => {
+      const rows = obligations?.obligations ?? [];
+      const direct = rows.find((row) =>
+        row.end === end && row.kind === kind && row.status === 'determined' && ref(row.subject) === ref(node))?.contract;
+      if (direct) return direct;
+      // 社媒义务行按组件归并后主体只是一个代表实例：实例兑底必须与义务行同一分组
+      // [end, key, source 变体, langs]（与 obligations 归并同一把 socialGroupKeyOf）。
+      // 同键不同 source/语言分组不互相兑底；匹配不到唯一分组就不兑底，避免拿别组合同绕过 B2。
+      if (kind === 'external-link' && node?.action?.type === 'open-link' && node.action.key) {
+        // 成员节点解析覆盖页节点 + modal/attachment 节点，按 (scope, id) 键控避免跨 scope 重复 id 误取。
+        const allNodes = [...(inventory.nodes ?? []),
+          ...(inventory.attachments?.modals ?? []).flatMap((modal) => modal.nodes ?? []),
+          ...(inventory.attachments?.componentSets ?? []).flatMap((set) => set.nodes ?? [])];
+        const byNodeKey = new Map(allNodes.map((item) => [(item.scope ?? 'page') + '\0' + item.id,item]));
+        const resolveMember = (entry) => byNodeKey.get((entry?.scope ?? 'page') + '\0' + entry?.id)
+          ?? byNodeKey.get('page\0' + entry?.id);
+        const variantOf = (item) => inventory.relations.find((row) => row.kind === 'instance-uses-variant'
+          && ref(row.from) === ref(item))?.to ?? { id:item.id, scope:item.scope ?? 'page' };
+        const groupKey = socialGroupKeyOf(end,node,variantOf(node));
+        const candidates = rows.filter((row) => row.end === end && row.kind === kind && row.status === 'determined'
+          && row.evidence.social === true && row.contract?.key === node.action.key);
+        // 行侧分组键从义务行的归并成员（obligationMemberRefs 统一取法）重建：langs 取成员节点上的语言声明，
+        // source 变体取证据里的 source。成员集本身就是 obligations 用同一把 socialGroupKeyOf 归并出来的。
+        const matched = candidates.filter((row) => {
+          const member = obligationMemberRefs(row).map(resolveMember).find(Boolean);
+          const rowKey = socialGroupKeyOf(end,{ action:{ key:node.action.key }, langs:member?.langs ?? [] },row.evidence.source ?? null);
+          return rowKey === groupKey;
+        });
+        if (matched.length === 1) return matched[0].contract;
+        return null;
+      }
+      return undefined;
+    };
     const sourceVariant = (owner) => inventory.relations.find((row) => row.kind === 'instance-uses-variant'
       && row.status === 'determined' && ref(row.from) === ref(owner))?.to;
     const descendantId = (owner, source) => {
       const prefix = (owner.id.startsWith('I') ? owner.id : 'I' + owner.id) + ';';
       return source.id.startsWith(prefix) ? source.id.slice(prefix.length) : null;
     };
-    const obligationField = (source) => {
+    // 统一走 data-contract 的 normalizePanelBinding：旧 {nodeId,path} 按 evidence.projection 恢复 data/field，
+    // data 槽位保留 kind/slots/template/mapping/missing 并覆盖回答的路径与来源；target 按节点角色映射，其余留空。
+    const obligationBinding = (source) => {
       for (const row of obligations?.obligations ?? []) {
         if (row.end !== end || row.kind !== 'panel-data' || row.status !== 'determined') continue;
-        const field = (row.contract?.fields ?? []).find((item) => item.node?.id === source.id && item.field?.path);
-        if (field) return field.field;
+        const item = (row.contract?.fields ?? []).find((entry) => (entry.node?.id ?? entry.nodeId) === source.id
+          && (entry.field?.path || entry.data || typeof entry.path === 'string'));
+        if (item) return normalizePanelBinding(item, row.evidence?.projection,
+          { roleHint: source.role === 'copy' ? 'text' : source.role === 'img' ? 'image' : null });
       }
       return null;
     };
+    const obligationField = (source) => obligationBinding(source)?.field ?? null;
     const instanceSources = (owner, root, pool) => {
       const result = new Map();
       const candidates = (String(owner.scope || '').startsWith('component-set:') ? nodes.filter((item) => item.scope === owner.scope) : productNodes)
         .filter((source) => available(source) && source.scope === owner.scope && source.ancestorIds?.includes(owner.id));
       const wrap = (source) => {
         const pageAlias = productNodes.find((item) => item.scope === 'page' && item.id.endsWith(';' + String(source.id).replace(/^I/, '')));
-        const declared = obligationField(pageAlias || source) || obligationField(source);
-        return { ...source, ...(pageAlias ? { stateHostId: pageAlias.id } : {}), ...(declared ? { bindings: { ...source.bindings, field: { path: declared.path, target: declared.target, raw: declared.raw, source: declared.source } } } : {}) };
+        const normalized = obligationBinding(pageAlias || source) || obligationBinding(source);
+        const declared = normalized?.field;
+        return { ...source, ...(pageAlias ? { stateHostId: pageAlias.id } : {}),
+          ...(normalized?.data ? { dataBinding: normalized.data } : {}),
+          ...(declared ? { bindings: { ...source.bindings, field: { path: declared.path, target: declared.target, raw: declared.raw, source: declared.source } } } : {}) };
       };
       const remember = (target, source) => {
         if (result.has(target.id)) return;
@@ -953,7 +1008,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const w = node.text?.fontWeight ?? 400;
       const family = node.text && (faces.get(node.text.fontFamily + '/' + w)
         ?? varFaces.find((vf) => vf.family === node.text.fontFamily && w >= vf.min && w <= vf.max)?.alias);
-      if (node.text?.characters?.trim()) requireAssets(family, 'C1 缺本语正文核验字体：' + node.text.fontFamily);
+      if (node.text?.characters?.trim() && !asset?.fontExportText) requireAssets(family, 'C1 缺本语正文核验字体：' + node.text.fontFamily);
       const children = collectChildren(node);
       const ownTab = tabBindings.find((item) => item.end === end && ref(item.tab) === ref(node));
       const childTabCtx = ownTab ? { bindings: tabGroupMaps.get(ref(ownTab.switch)) ?? [] }
@@ -965,14 +1020,17 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       // 自身及子孙都没有交互的结构容器（grp/时间 满幅盖住 list/社媒按钮导致点不到）输出
       // pointer-events:none。实测 Chrome：none 会让整个子树都点不到（含内部 button），
       // 所以可交互的元素必须显式 pointer-events:auto 恢复。弹层 overlay/menu 与分屏 sec
-      // 保持原命中语义，不参与。
+      // 保持原命中语义，不参与。义务合同推出的交互（下滑箭头等稿上 img/ 的 next-section）
+      // 同样算交互，漏算会给按钮刷 pointer-events:none，点在固定条里却打不中（#233 ⑤）。
       const INTERACTIVE_ROLES = new Set(['btn', 'hot', 'tab', 'dropmenu', 'scroll', 'switch']);
       const selfInteractive = (item) => Boolean(item.action || INTERACTIVE_ROLES.has(item.role)
         || item.bindings?.field?.target === 'link' || item.input?.kind || item.pagination
         || item.bindings?.state || item.implicitClick);
       const hasInteractiveSubtree = (item) => Boolean(selfInteractive(item) || collectChildren(item).some(hasInteractiveSubtree));
-      const passive = !['sec', 'modal'].includes(node.role) && !hasInteractiveSubtree(node);
-      const decorativeImg = node.role === 'img' && !node.action && !ownTab && !hasInteractiveSubtree(node);
+      const obligationInteractive = Boolean(confirmed('next-section', node)
+        || confirmed('external-link', node) || confirmed('language-action', node));
+      const passive = !['sec', 'modal'].includes(node.role) && !hasInteractiveSubtree(node) && !obligationInteractive;
+      const decorativeImg = node.role === 'img' && !node.action && !ownTab && !obligationInteractive && !hasInteractiveSubtree(node);
       const navOwner = parent?.action?.type === 'go-section' ? navArt(parent) : null;
       if (navOwner?.authored && descendantId(parent,node) === navOwner.layer.id) {
         layouts[end].push('[data-nav-control]:not([aria-current=true])>.' + id + '{visibility:hidden}\n');
@@ -1095,12 +1153,20 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       }
       if (placement?.panel) trace.panelOwnerDomId = placement.panel.panelState.owner;
       const actionNode = instanceSource?.action ? instanceSource : node;
-      const external = confirmed('language-action',actionNode) ?? confirmed('external-link',actionNode);
+      const externalLang = confirmed('language-action',actionNode)
+        // implicitClick 语言行的义务主体是页实例展平节点；渲染对象是定义空间源节点，
+        // 两者经 instanceSources 对应。源节点侧再查一次，展平主体才能兑到合同。
+        ?? (instanceSource ? confirmed('language-action', instanceSource) : null);
+      const external = externalLang ?? confirmed('external-link',actionNode);
       const cue = confirmed('next-section',node);
       const scrollCue = cue?.action === 'decorative' && cue.motion === 'scroll-cue';
       const action = scrollCue || variantAction?.type === 'decorative' ? null
         : ['open-link','previous-page','next-page'].includes(variantAction?.type) ? variantAction
-        : actionNode.action ?? (cue?.action === 'next-section' ? {type:'next-section'} : null);
+        : actionNode.action ?? (cue?.action === 'next-section' ? {type:'next-section'} : null)
+        // implicitClick 语言行（含人工指定 locale 的行）：义务合同就是动作的唯一来源，
+        // 稿上没有节点级动作对象。不接入则合同/todos 键有、渲染 config.links/actions 无，
+        // 三处口径分岔（Issue #221 (a) key 一致性要求）。
+        ?? (externalLang ? { type:'open-link', key:externalLang.key, url:externalLang.url } : null);
       if (variantAction?.type === 'decorative') trace.variantDecorative = true;
       if (scrollCue) {
         trace.scrollCue = 'bounce';
@@ -1136,7 +1202,15 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           const language = placement?.owner.role === 'dropmenu';
           const sameSource = instanceSource && descendantId(placement.owner,instanceSource);
           const linkKey = external?.key ?? (testAddress || language
-            ? (language ? 'language-' : 'pending-') + sha256Hex(sameSource ? ref(node) : ref(actionNode)).slice(0,16) : key ?? id);
+            ? (language ? languageLinkKey(sameSource ? node : actionNode) : 'pending-' + sha256Hex(sameSource ? ref(node) : ref(actionNode)).slice(0,16)) : key ?? id);
+          // 键共享断言：只约束 language-action 义务合同键与渲染散列同口径
+          //（社媒 external-link 的合同键是业务键不是 languageLinkKey，不在本断言范围，
+          // 否则会误报组件内社媒链接，破坏社媒归并行为）。分岔时 fail-visible，不静默选边。
+          if (externalLang?.key && sameSource) {
+            const shared = languageLinkKey(node);
+            requireAssets(externalLang.key === shared || externalLang.key === languageLinkKey(actionNode),
+              '语言义务键与渲染散列不一致：' + externalLang.key + ' / ' + shared);
+          }
           const address = external ? external.url : testAddress ? null : url ?? null;
           requireAssets(!isTestUrl(address) && (!Object.hasOwn(config.links,linkKey) || config.links[linkKey] === address),
             '生产外链键或地址冲突：' + linkKey);
@@ -1268,11 +1342,15 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       if (['page-current','page-total'].includes(node.part)) attrs += attr('data-page-value', node.part);
       if (parent?.role === 'switch' && parent.pagination?.list && node.part !== 'empty' && !node.__emptyFor) attrs += attr('data-nonempty-for', renderRef(parent.pagination.list));
       if (node.__emptyFor) attrs += attr('data-empty-for', node.__emptyFor) + ' hidden';
-      const panelField = placement?.panel && panelData.find((row) => row.subject.id === placement.root.id
-        && row.subject.scope === placement.root.scope && row.evidence.owner?.id === placement.owner.id)?.contract.fields
+      const panelRow = placement?.panel && panelData.find((row) => row.subject.id === placement.root.id
+        && row.subject.scope === placement.root.scope && row.evidence.owner?.id === placement.owner.id);
+      const panelField = panelRow?.contract.fields
         ?.find((field) => field.nodeId === node.id || ref(field.node) === ref(node));
-      const confirmedField = panelField?.field ?? (panelField?.path
-        ? { path:parseDataPath(panelField.path).tokens, target:node.text ? 'text' : node.role === 'img' ? 'image' : 'link' } : null);
+      // 统一归一化：旧 {nodeId,path} 也恢复 data/field；角色按 copy→text、img→image 映射，其余留空。
+      const panelBinding = panelField ? normalizePanelBinding(panelField, panelRow?.evidence?.projection,
+        { roleHint: node.role === 'copy' ? 'text' : node.role === 'img' ? 'image' : null }) : null;
+      const confirmedField = panelBinding?.field ?? null;
+      const confirmedData = panelBinding?.data ?? null;
       const inherited = instanceSource?.bindings;
       const stateField = declaredStateField(node,placement);
       const declaration = confirmed('video-link',parent);
@@ -1302,9 +1380,9 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         attrs += ' data-dynamic-link=""' + attr('data-missing-link',fields.field.missingMessage?.[baseLanguage]);
       }
       const provedList = listFor(node);
-      const data = panelField?.data ?? instanceSource?.dataBinding ?? node.dataBinding ?? (provedList ? { kind: 'list', path: provedList.listPathTokens, template: provedList.hostRef } : null);
+      const data = confirmedData ?? instanceSource?.dataBinding ?? node.dataBinding ?? (provedList ? { kind: 'list', path: provedList.listPathTokens, template: provedList.hostRef } : null);
       const slotDomId = (target) => {
-        if (panelField?.data || !instanceSource?.dataBinding) return targeted(target);
+        if (confirmedData || !instanceSource?.dataBinding) return targeted(target);
         const hits = [...placement.sources].filter(([, source]) => ref(source) === ref(target));
         requireAssets(hits.length === 1, '已确认分区接收器在实例内缺失或不唯一：' + target.id);
         return targeted({ id:hits[0][0],scope:node.scope });
@@ -1315,7 +1393,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         const { receiver, valueShape, valueTypes } = componentInput;
         config.bindings[id].fields = { ...node.bindings, field: { ...node.bindings.field, receiver, valueShape, valueTypes } };
       }
-      if (data) attrs += attr('data-node-key',instanceSource?.dataBinding && !panelField?.data ? instanceSource.id : node.id);
+      if (data) attrs += attr('data-node-key',instanceSource?.dataBinding && !confirmedData ? instanceSource.id : node.id);
       if (node.role === 'item') attrs += ' data-carousel-item' + attr('data-item-key', groupKey(node));
       if (overlay) attrs += ' data-overlay data-dismiss-backdrop hidden inert role="dialog" aria-modal="true" tabindex="-1"'
         + attr('aria-label',node.label || ({cn:'导航菜单',tw:'導覽選單'}[baseLanguage] ?? 'Navigation menu'));
@@ -1362,9 +1440,10 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       if (parent?.pagination?.panels?.some((panel) => ref(panel) === ref(node))) attrs += attr('data-item-key', groupKey(node));
       const whole = ['bg','kv'].includes(node.role);
       if (cover && asset && sectionIndex === 0 && !preloads.some((item)=>item.end===end)) preloads.push({ end, path:asset.path });
-      const img = asset ? '<img class="' + (cover ? 'cover' : 'art') + '" alt="" draggable="false"'
+      const imageAlt = asset?.fontExportText ? attr('alt', asset.fontExportText.alt) : ' alt=""';
+      const img = asset ? '<img class="' + (cover ? 'cover' : 'art') + '"' + imageAlt + ' draggable="false"'
         + attr('width', asset.width) + attr('height', asset.height) + ((cover || node.role === 'kv') && sectionIndex === 0 ? ' data-hero-background' : '')
-        + ' data-src="' + escape(asset.path) + '"><noscript><img class="' + (cover ? 'cover' : 'art') + '" alt="" src="' + escape(asset.path) + '"></noscript>'
+        + ' data-src="' + escape(asset.path) + '"><noscript><img class="' + (cover ? 'cover' : 'art') + '"' + imageAlt + ' src="' + escape(asset.path) + '"></noscript>'
         : node.bindings?.field?.target === 'image' ? '<img class="art" alt="" draggable="false" data-src="">'
           : node.role === 'ind' || (node.role === 'btn' && String(node.scope).startsWith('modal:')) ? vectorArt(node) : '';
       // #231-1 auto-layout 精确还原：实例被 resize 或子节点跳过层展平后，子节点
@@ -1506,7 +1585,8 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       // hot/ 热区是透明点击区，说明文字不可见但必须读屏可读（issue #236 决办）。
       const rawCopy = node.text?.characters ?? (tag === 'button' && !inside && !img && !['next-page','previous-page'].includes(action?.type) ? node.label : '') ?? '';
       let copy = node.role === 'hot' && rawCopy ? '<span class="sr-only">' + escape(rawCopy) + '</span>' : escape(rawCopy);
-      if (node === heading && sectionIndex === 0) copy = '<span data-slogan-ink>' + copy + '</span>';
+      if (asset?.fontExportText) copy = '';
+      else if (node === heading && sectionIndex === 0) copy = '<span data-slogan-ink>' + copy + '</span>';
       // 输入模拟（issue #231 决办 B）：答卡绑定 input 的 copy 节点渲染为可输入控件，
       // 稿上原文作为 placeholder，字体/字号/颜色沿用 copy 的排版样式；提交前校验
       // 由运行时按 action.validateInput 门控（compile/render 共同衔接）。
@@ -1738,7 +1818,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     ).map((node, index) => render(node, null, index, null)).join('');
     return '<div class="device" data-device="' + end + '">' + fixed + screens + '</div>';
   }).join('\n');
-  const fontVariables = [...new Set(faces.values())].map((alias) => '--' + alias + ':' + alias + ',sans-serif;').join('');
+  const fontVariables = [...fontVariableValues].map(([alias, value]) => '--' + alias + ':' + value + ';').join('');
   const dual = ends.length === 2;
   const base = pageFiles(baseLanguage);
   const footer = { cn:'版权与法律信息', tw:'版權與法律資訊' }[baseLanguage] ?? 'Copyright and legal information';

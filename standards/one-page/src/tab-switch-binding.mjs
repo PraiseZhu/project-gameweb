@@ -51,7 +51,9 @@ export function analyzeTabSwitch(inventory, hostOwner, tabRef) {
   const setRef = relations.find((row) => row.kind === 'instance-uses-variant' && row.from?.id === hostOwner.id)?.to;
   const setId = setRef?.componentSetId ?? null;
   const set = (inventory.attachments?.componentSets ?? []).find((item) => item.id === setId) ?? null;
-  const panels = set?.variants ?? [];
+  // 变体条目自身没有 scope 字段；组件集变体的正确范围是 component-set:<组件集ID>，
+  // 与编译器 pagination.panels 同口径。缺省补成 page 会让义务合同与做页侧错配（H29）。
+  const panels = (set?.variants ?? []).map((variant) => ({ ...variant, scope: variant.scope ?? (set ? 'component-set:' + set.id : undefined) }));
 
   // ── 一致性校验：每个面板变体内嵌页签条实例的 VARIANT 轴值 == 该面板变体属性值 ──
   // 前提条件（已确认决定 10 补充约束）：只有组件集内嵌 tab/ 页签条的 switch 才按页签处理。

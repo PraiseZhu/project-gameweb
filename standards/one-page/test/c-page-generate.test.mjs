@@ -129,7 +129,7 @@ async function inputs(context, settings) {
     mkdirSync(join(retainedDir, path, '..'), { recursive: true });
     writeFileSync(join(retainedDir, path), bytes);
   }
-  const assets = await runCAssets({ ...options, retainedDir });
+  const assets = await runCAssets({ ...options, retainedDir, ...settings?.c1Options });
   assert.equal(assets.ok, true, JSON.stringify(assets));
   return { root, options: { pack: options.pack, expectVersion: options.expectVersion, scopeVersion: assets.scopeVersion,
     consumerContract: options.consumerContract, runDir: join(root, 'runs', 'c2'), assetsPack: assets.pack,
@@ -158,6 +158,33 @@ test('A/B1/B2/B3/C1 → C2：真实工具链、两轮字节一致、断源迁移
   assert.ok(!html.includes(root) && !html.includes(tokenValue) && !html.includes('data-figma-'));
   writeFileSync(join(transferred, 'page', 'cn.html'), 'tampered');
   assert.equal(checkEntry(stage, expected).ok, false);
+});
+
+test('⑥ C1 → C2：export:image TEXT 按同一导出计划完成并生成原文 alt 图片', async (context) => {
+  const alt = 'Segoe Historic title';
+  const { options } = await inputs(context, {
+    config: { fontSubstitutions: { 'Segoe UI Historic/400': { reason: 'C2 integration fixture', export: 'image' } } },
+    c1Options: { compositeTextExcluded: true },
+    downloads: { '10:8': png(128), '10:8/png': png(128), '10:9': png(128), '10:9/png': png(128) },
+    mutateDocument(document) {
+      const screen = document.children[0].children[0];
+      const shape = frame('10:8', 'shape', [], { type: 'VECTOR', fills: [{ type: 'SOLID' }] });
+      const text = frame('10:9', alt, [], { type: 'TEXT', characters: alt,
+        style: { fontFamily: 'Segoe UI Historic', fontWeight: 400 } });
+      screen.children.push(frame('10:10', 'img/Segoe headline', [shape, text]));
+    },
+  });
+  const product = runCGenerate(options);
+  assert.equal(product.ok, true, JSON.stringify(product));
+  const html = readFileSync(join(product.pack, 'page', 'cn.html'), 'utf8');
+  const css = readdirSync(join(product.pack, 'page', 'css')).filter((name) => name.endsWith('.css'))
+    .map((name) => readFileSync(join(product.pack, 'page', 'css', name), 'utf8')).join('\n');
+  assert.ok(html.includes('alt="' + alt + '"'), 'C2 页面有原文 alt 的图片');
+  assert.doesNotMatch(html + css, /Segoe UI Historic/);
+  const manifest = json(join(product.pack, 'page', 'assets', 'manifest.json'));
+  const textAsset = manifest.assets.find((item) => item.nodeId === '10:9');
+  assert.equal(textAsset.format, 'png');
+  assert.deepEqual(textAsset.fontExportText, { alt, faces: ['Segoe UI Historic/400'] });
 });
 
 test('C3：真实 C2 成品经 Chromium 与独立合成参考生成三图；缺参考不放行',
@@ -1754,7 +1781,7 @@ test('G5 C3 到 D/C4 的双端实例面板贯通，含 W2 单页禁用与变体�
   const configSource = readFileSync(join(product.pack,'page/js/config.js'),'utf8');
   const productConfig = JSON.parse(JSON.parse(configSource.match(/JSON\.parse\((.*)\);/)[1]));
   const projected = accepted.page.nodes.find((row) => row.nodeId==='70:8');
-  assert.deepEqual(productConfig.bindings[projected.domId].fields.field,{path:['badge'],target:'text'});
+  assert.deepEqual(productConfig.bindings[projected.domId].fields.field,{path:['badge'],target:'text',raw:'badge',source:'b2-answer'});
   const index = json(references.references);
   const derived = index.screens.find((screen) => screen.disabledArrows);
   assert.ok(derived && derived.disabledArrows.layers.length === 1);

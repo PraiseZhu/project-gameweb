@@ -3,8 +3,10 @@ import { buildInventory, allNodesOf, rebuildInventoryIndexes } from '../inventor
 import { parseOnePageName } from './names.mjs';
 import { parseDataPath, joinDataPath, valuesAtPath } from './paths.mjs';
 import { localeOfSelfName } from './language-selfnames.mjs';
+import { nameListHit, socialLinkKey, CLOSE_TERMS, SOCIAL_TERMS } from './name-list.mjs';
 import { CONTRACT_VERSION, INVENTORY_SCHEMA, CAPABILITIES, ACTION_TYPES, ROLE_BEHAVIOR, diagnostic, nodeSectionNumber, CONFIG_KEYS, FONT_RESOURCE_REQUIRED, LANG_CODES, PAGINATION_ENDS } from '../../../spec/onepage.mjs';
 import { foregroundWarnings } from '../foreground-diagnostic.mjs';
+import { variantPropertyPairs, variantPropertyRaw } from '../lang-axis.mjs';
 
 const own = (obj, key) => obj != null && Object.hasOwn(obj, key) ? obj[key] : undefined;
 const object = x => x != null && typeof x === 'object' && !Array.isArray(x);
@@ -289,14 +291,31 @@ export function compileOnePage(document, options = {}) {
     return one ? [one] : [];
   };
   const settings = new Map();
+  const bindingKind = new Map();
   for (const [ref, value] of Object.entries(config.bindings || {})) {
     const targets = resolveBindingTargets(ref);
     if (!targets.length) continue;
     if (!object(value)) { fail('BINDING_CONFIG', targets[0], '对象配置必须是对象'); continue; }
     for (const k of Object.keys(value)) if (!BINDING_KEYS.includes(k)) fail('BINDING_KEY', targets[0], `未知对象配置 ${k}`);
+    const kind = ref.startsWith('node:') ? 'node' : ref.startsWith('component:') ? 'component' : 'other';
     for (const target of targets) {
-      if (settings.has(target.id)) fail('BINDING_DUPLICATE', target, '多个配置引用同一对象');
-      settings.set(target.id, value);
+      const prev = bindingKind.get(target.id);
+      if (!prev) {
+        settings.set(target.id, value);
+        bindingKind.set(target.id, kind);
+        continue;
+      }
+      // 组件级和节点级按字段合并：互不重叠就合上；同名字段值不同则阻断，相同则不算冲突。
+      if ((prev === 'component' && kind === 'node') || (prev === 'node' && kind === 'component')) {
+        const merged = mergeBindingFields(settings.get(target.id), value);
+        if (!merged) fail('BINDING_DUPLICATE', target, '多个配置引用同一对象');
+        else {
+          settings.set(target.id, merged);
+          bindingKind.set(target.id, 'both');
+        }
+        continue;
+      }
+      fail('BINDING_DUPLICATE', target, '多个配置引用同一对象');
     }
   }
   const cfg = (n) => settings.get(n.id) || {};
@@ -488,6 +507,22 @@ export function validateOnePageData(inv, data, { state = 'success' } = {}) {
   return { ok: !issues.length, issues, useDesignDefaults: false };
 }
 
+
+function mergeBindingFields(left, right) {
+  const out = { ...left };
+  for (const key of Object.keys(right)) {
+    if (!Object.hasOwn(out, key)) { out[key] = right[key]; continue; }
+    if (object(out[key]) && object(right[key])) {
+      const nested = mergeBindingFields(out[key], right[key]);
+      if (!nested) return null;
+      out[key] = nested;
+      continue;
+    }
+    if (!isDeepStrictEqual(out[key], right[key])) return null;
+  }
+  return out;
+}
+
 function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,sectionNumber,resolve,cfg,merge,fail,stateOptions }, config) {
   const relations = inv.relations.filter(r => ['instance-uses-variant','component-set-has-variant'].includes(r.kind));
   const add = (n,t,kind,source) => { if(t) relations.push({ from:refOf(n),to:refOf(t),kind,source,status:'determined' }); };
@@ -600,7 +635,8 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
       }
       n.action = out;
     }
-    if (n.action?.type === 'open-link' && n.action.url === null) {
+    const nestedInButton = ancestors(n).some((item) => product(item) && ['btn', 'hot'].includes(item.role));
+    if (n.action?.type === 'open-link' && n.action.url === null && !nestedInButton) {
       const sec = [...ancestors(n), n].reverse().find((item) => item.role === 'sec');
       const number = sectionNumber(sec);
       devTodo.push({
@@ -611,7 +647,7 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
         source: n.action.source === 'config.bindings:action' ? 'config.bindings:action' : 'figma:name:@link',
       });
     }
-    if (['btn','hot'].includes(n.role) && !n.action) implicitClickCandidates.push(n);
+    if (['btn','hot'].includes(n.role)) implicitClickCandidates.push(n);
     if (n.bindings?.field?.target === 'link' && n.action?.type !== 'open-link') fail('FIELD_ACTION',n,'链接字段须有明确 open-link 动作');
     const role = n.part === 'pager' ? 'pager' : n.part === 'empty' ? 'empty' : ['tab','ind'].includes(n.role) ? n.role : null;
     if (role) {
@@ -661,25 +697,114 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
       }
     }
   }
-  // 唯一来源判定：btn/hot 无显式动作时的隐含点击语义在此打标（n.implicitClick）。
-  // 下游 ACTION_MISSING、B2 按钮卡与统计都只读这个标记，不得在别处重复发明判定规则。
+  // 唯一来源判定：btn/hot 的隐含点击语义在此打标（n.implicitClick）。
+  // 打标由结构与文字判定（tab 项 / 语言行），不因行上后来绑定了动作而消失——
+  // 否则人在按钮卡上答 open-link 后，同组件各语言行的键会坍缩成一个共享 key。
+  // 已标行不再需要 ACTION_MISSING：语义已由标记或动作表达，双重计数没意义。
+  // 下游 B2 按钮卡与统计都只读这个标记，不得在别处重复发明判定规则。
   // 必须在主循环之后跑：tab/ → switch/ 的关系在各节点迭代的动作判定之后才闭合。
+  const openedModal = (modal) => nodes.some((opener) => runtimeProduct(opener) && ['btn', 'hot'].includes(opener.role)
+    && opener.action?.type === 'open-modal' && (opener.action.targets || []).some((target) => target.id === modal.id));
   for (const n of implicitClickCandidates) {
     const chain = [...ancestors(n)].reverse(); // 由近到远
+    if (chain.some((item) => product(item) && ['btn', 'hot'].includes(item.role))) continue;
+    // Figma 上的显式动作（@link / @go / @action 名字标记）是设计师已经给出的答案，
+    // 不需要隐式推断，不再打标——否则打标投影会生成 url:null 的语言合同把显式地址盖掉。
+    // Figma 上的显式动作是设计师已经给出的答案，不需要隐式推断，不再打标——否则打标投影
+    // 会生成 url:null 的语言合同把显式地址/动作盖掉。显式来源有两类：figma: 命名直译
+    //（@link/@go）与 config.actions:<name>（@action 引用用户自己写的动作配置）。
+    // 唯一例外：config.bindings:action 且恰好是 url 为 null 的 open-link——这是答卡回写
+    // 形状（人工指定 locale 的节点绑定），不是设计事实，仍要打标，否则答卡后标记消失、键坍缩。
+    const hasFigmaExplicitAction = typeof n.action?.source === 'string'
+      && (n.action.source.startsWith('figma:') || n.action.source.startsWith('config.actions:'));
     const tabAncestor = chain.find((a) => a?.role === 'tab' && product(a));
     const tabLink = tabAncestor && relations.find((r) => r.kind === 'tab' && r.status === 'determined' && r.from?.id === tabAncestor.id && r.from?.scope === tabAncestor.scope);
-    if (tabLink) n.implicitClick = { kind: 'tab-item', tab: refOf(tabAncestor), switch: tabLink.to };
-    else {
+    if (tabLink && !hasFigmaExplicitAction) n.implicitClick = { kind: 'tab-item', tab: refOf(tabAncestor), switch: tabLink.to };
+    else if (!hasFigmaExplicitAction) {
       const dropmenuAncestor = chain.find((a) => a?.role === 'dropmenu' && product(a));
-      if (dropmenuAncestor) {
+      const modalAncestor = chain.find((a) => a?.role === 'modal' && product(a) && openedModal(a));
+      const host = dropmenuAncestor || modalAncestor;
+      if (host) {
         const candidates = [n.label];
         if (n.text?.characters) candidates.push(n.text.characters);
         for (const child of descendants(n)) if (child.type === 'TEXT' && child.text?.characters) candidates.push(child.text.characters);
         const locales = [...new Set(candidates.map((text) => localeOfSelfName(text)).filter(Boolean))];
-        if (locales.length === 1) n.implicitClick = { kind: 'lang-option', dropmenu: refOf(dropmenuAncestor), locale: locales[0] };
+        if (locales.length === 1) n.implicitClick = dropmenuAncestor
+          ? { kind: 'lang-option', dropmenu: refOf(dropmenuAncestor), locale: locales[0] }
+          : { kind: 'lang-option', modal: refOf(modalAncestor), locale: locales[0] };
       }
     }
-    if (!n.implicitClick) fail('ACTION_MISSING',n,'点击入口缺明确动作');
+    if (!n.implicitClick && !n.action) {
+      const modalAncestor = chain.find((a) => a?.role === 'modal' && product(a));
+      const ownName = `${n.name ?? ''} ${n.label ?? ''}`;
+      if (modalAncestor && nameListHit(ownName, CLOSE_TERMS)) {
+        n.action = { type: 'close-modal', targets: [refOf(modalAncestor)], source: 'inferred:name-list' };
+        add(n, modalAncestor, 'action-target', n.action.source);
+      } else {
+        const blob = [ownName, ...chain.filter((item) => ['list', 'grp'].includes(item.role)).map((item) => `${item.name ?? ''} ${item.label ?? ''}`)].join('\n');
+        if (nameListHit(blob, SOCIAL_TERMS)) {
+          const key = socialLinkKey(n.componentId || n.id);
+          n.action = { type: 'open-link', key, url: null, source: 'inferred:name-list' };
+          devTodo.push({ kind: 'link-url-pending', node: refOf(n), key, section: null, source: 'inferred:name-list' });
+        } else fail('ACTION_MISSING', n, '点击入口缺明确动作');
+      }
+    }
+  }
+  // switch 状态变体里画的空态：组件集内含 @part=empty 的变体就是空态变体，
+  // 与画在列表旁同等，关联到使用该组件集的页面 switch 实例（变体名不作认定依据）。
+  // 这些空态节点 scope 是 component-set:*，不在页面上，主循环只看 runtimeProduct，
+  // 所以关系必须在主循环之后按组件集补建；不在这里建，下游永远看不到它。
+  const EMPTY_VARIANT_WORDS = new Set(['空状态','空态','empty']);
+  // 变体值逐轴匹配：多轴写法「Property 1=empty,Property 2=cn」按每个轴的值精确比对封闭词表，
+  // 不能只看最后一个「=」（那会把 empty 轴漏掉）；componentProperties 有值时同样按值检查。
+  const variantValue = (variant) => {
+    const values = variantPropertyPairs(variant?.name).map((pair) => pair.value.trim());
+    if (!values.length && variant?.name) values.push(String(variant.name).trim());
+    for (const [key, raw] of Object.entries(variant?.componentProperties ?? {})) {
+      const value = String(variantPropertyRaw(raw) ?? '').trim();
+      if (value && !values.includes(value)) values.push(value);
+    }
+    return values;
+  };
+  for (const set of inv.attachments?.componentSets ?? []) {
+    const usedBy = nodes.filter((node) => runtimeProduct(node) && node.role === 'switch'
+      && relations.some((row) => row.kind === 'instance-uses-variant' && row.from?.id === node.id
+        && row.to?.componentSetId === set.id));
+    // 只对真正被页面 switch 实例使用的组件集做空态校验与关系建立：
+    // 普通 img/btn 组件集有 empty 命名的变体是无关装饰，不得因此阻断页面。
+    if (!usedBy.length) continue;
+    const marked = (set.variants ?? []).map((variant) => ({
+      variant,
+      empties: (variant.nodes ?? []).filter((node) => node.part === 'empty'),
+    })).filter((row) => row.empties.length);
+    // 歧义只禁止建立 empty 关系，不跳过后续 unmarked 点名：词表命中未标变体依然逐个报告。
+    if (marked.length > 1) {
+      fail('EMPTY_VARIANT_AMBIGUOUS', null,
+        `${set.id}（${set.name ?? ''}）有 ${marked.length} 个变体含 @part=empty（${marked.map((row) => row.variant.id).join('、')}），无法确定唯一空态变体`);
+    }
+    if (marked.length === 1) {
+      const [{ variant, empties }] = marked;
+      for (const emptyNode of empties) {
+        emptyNode.emptyPolicy = { visibleOn:'successful-zero-items',failureIsEmpty:false };
+        for (const instance of usedBy) {
+          relations.push({
+            from: { id: emptyNode.id, scope: emptyNode.scope },
+            to: { id: instance.id, scope: instance.scope },
+            kind: 'empty',
+            source: 'component-set:variant',
+            evidence: { componentSetId: set.id, variantId: variant.id },
+            status: 'determined',
+          });
+        }
+      }
+    }
+    // 封闭词表只用于防漏报错：变体值精确等于 空状态/空态/empty 却没有标 @part=empty 时点名，不猜。
+    // 即使已有唯一正确空态变体，其余词表命中却未标记的变体仍要报（开发者漏标的信号），歧义分支同理。
+    for (const unmarked of (set.variants ?? []).filter((row) => variantValue(row).some((value) => EMPTY_VARIANT_WORDS.has(value))
+      && !marked.some((entry) => entry.variant.id === row.id))) {
+      fail('EMPTY_VARIANT_UNMARKED', null,
+        `${set.id}（${set.name ?? ''}）的变体 ${unmarked.id}（${unmarked.name ?? ''}）名称落在空态词表但内部没有 @part=empty，请在变体内标记或改名`);
+    }
   }
   inv.relations = relations;
   inv.devTodo = devTodo;

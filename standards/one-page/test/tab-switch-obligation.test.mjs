@@ -98,6 +98,78 @@ test('tab-item 义务：按钮对象名等于 switch 变体属性值即目标面
   assert.equal(obligationCards(result).filter((card) => card.object === 'variant-action').length, 0);
 });
 
+/** 把 fixture 全部作用域（页实例 / 组件集平铺 / 变体内叶子）的按钮统一重命名，构造零命中。 */
+const renameFixtureButtons = (fixtureInventory, name) => {
+  for (const node of fixtureInventory.nodes) if (node.role === 'btn') { node.name = 'btn/' + name; node.label = name; }
+  for (const set of fixtureInventory.attachments.componentSets) {
+    for (const node of set.nodes ?? []) if (node.role === 'btn') { node.name = 'btn/' + name; node.label = name; }
+    for (const variant of set.variants ?? []) for (const node of variant.nodes ?? []) if (node.role === 'btn') { node.name = 'btn/' + name; node.label = name; }
+  }
+  return fixtureInventory;
+};
+
+/** 零命中 / 多重命中 / 不一致反例的三条直接断言（issue #221）：
+ *  1) 不生成合同：行的 contract 为空，且没有任何 switch-tab 合同；
+ *  2) 仍出卡：走真实出卡路径 obligationCards()，variant-action 卡实际出现在问题卡里；
+ *  3) 卡面或诊断文本写明原因：卡 evidence.tabBinding 带 code/reason，且结构分析诊断消息
+ *     用中文写明（零命中 / 多重命中 / 不一致）。 */
+const assertTabMismatchFallback = ({ inventory, cardReason, diagnosisRegex, rowFilter }) => {
+  const result = derive(inventory);
+  const rows = result.obligations.filter((row) => row.kind === 'variant-action' && row.evidence.tabBinding && rowFilter(row));
+  assert.ok(rows.length > 0, 'fixture 应产生该形态的 variant-action 行');
+  // (1) 不生成合同
+  assert.ok(rows.every((row) => row.status === 'needs_b2'), '全部行照旧 needs_b2');
+  assert.ok(rows.every((row) => row.contract == null), '不生成合同：行的 contract 为空');
+  assert.ok(rows.every((row) => row.contract?.action?.type !== 'switch-tab'), '不生成合同：没有 switch-tab 合同');
+  // (2) 仍出卡：走真实出卡路径 obligationCards，卡实际出现在问题卡里
+  const cards = obligationCards(result).filter((card) => card.object === 'variant-action');
+  assert.ok(cards.length > 0, '仍出卡：obligationCards 里有 variant-action 问题卡');
+  const rowIds = new Set(rows.map((row) => row.id));
+  assert.ok(cards.some((card) => rowIds.has(card.obligationId)), '出的卡就是这批 mismatch 义务行的卡');
+  // (3) 卡面或诊断文本写明原因
+  const matchingCards = cards.filter((card) => rowIds.has(card.obligationId));
+  assert.ok(matchingCards.every((card) => card.evidence.tabBinding.code === 'TAB_VARIANT_MISMATCH'
+    && card.evidence.tabBinding.reason === cardReason), `卡面写明原因（${cardReason}）`);
+  const host = inventory.nodes.find((node) => node.id === 'host');
+  const analysis = analyzeTabSwitch(inventory, host, ref('Ihost;tabinst0'));
+  assert.ok(analysis.diagnosis.some((row) => row.code === 'TAB_VARIANT_MISMATCH'
+    && diagnosisRegex.test(row.message ?? '')), `诊断文本写明原因（${diagnosisRegex}）`);
+  return { rows, cards, analysis };
+};
+
+test('零命中直接断言：变体属性值与按钮对象名对不上 → 不生成合同、仍出卡、卡与诊断写明零命中', () => {
+  const zero = tabSwitchFixture();
+  renameFixtureButtons(zero.inventory, '其他');
+  assertTabMismatchFallback({
+    inventory: zero.inventory,
+    cardReason: 'no-variant-match',
+    diagnosisRegex: /零命中/,
+    rowFilter: (row) => row.evidence.tabBinding.buttonName === '其他',
+  });
+});
+
+test('多重命中直接断言：一名命中多个变体 → 不生成合同、仍出卡、卡与诊断写明多重命中', () => {
+  const dup = tabSwitchFixture({ duplicateValue: true });
+  assertTabMismatchFallback({
+    inventory: dup.inventory,
+    cardReason: 'multiple-variant-matches',
+    diagnosisRegex: /多重命中/,
+    rowFilter: (row) => row.evidence.tabBinding.buttonName === dup.values[0],
+  });
+});
+
+test('不一致直接断言：内嵌页签条变体值与面板变体值不一致 → 不生成合同、仍出卡、卡与诊断写明不一致', () => {
+  const bad = tabSwitchFixture({ mismatch: true });
+  // mismatch fixture 把 pv1（面板值「国际服」）内嵌页签条变体值改成「错乱值」，
+  // 只有 pv1 里的按钮行按 consistency-failed 处理；pv0/pv2 的行不受影响。
+  assertTabMismatchFallback({
+    inventory: bad.inventory,
+    cardReason: 'consistency-failed',
+    diagnosisRegex: /不一致/,
+    rowFilter: (row) => row.evidence.tabBinding.buttonName === '国际服' && row.evidence.tabBinding.reason === 'consistency-failed',
+  });
+});
+
 test('反例：按钮对象名零命中 / 多重命中 / 页签条变体值不一致，照旧出卡并写明原因', () => {
   // 多重命中：两个面板变体同值
   const dup = tabSwitchFixture({ duplicateValue: true });

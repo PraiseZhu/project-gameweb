@@ -1,6 +1,6 @@
 # one-page 命名与绑定规范
 
-契约：`onepage-naming/v1.1`；日期：2026-12-09。用户已确认完整方案 ee6d5d260f3b；v1.1 增补 tab/switch 变体对应规则（tab/ 行）。
+契约：`onepage-naming/v1.3`；日期：2026-12-10。用户已确认完整方案 ee6d5d260f3b；v1.1 增补 tab/switch 变体对应规则（tab/ 行），v1.2 增补空态变体规则（@part=empty 与 EMPTY_VARIANT_* 报错），v1.3 增补弹窗内关闭、语言行与社媒名单。
 
 本规范用于显式新 one-page 入口；旧 naming-spec.md / spec.mjs、旧游戏入口及 mix 保持兼容。确认稿保留原字节作授权凭据，不作为现役说明。
 
@@ -49,7 +49,7 @@
 |---|---|---|
 | @part=foreground | 独立前景装饰 | img/、kv/；明确的一组前景也可由grp/承载 |
 | @part=pager | 轮播页码显示 | dyn/的文字或组合容器 |
-| @part=empty | 列表/轮播的空状态内容 | grp/或img/；内部文字仍按H08处理 |
+| @part=empty | 列表/轮播的空状态内容 | grp/或img/；内部文字仍按H08处理；也可画成switch组件集的一个状态变体，变体内照常标@part=empty |
 
 这些是最终标准已经要求识别的通用职责，不增加具体业务类型。
 
@@ -101,6 +101,7 @@ list/奖励@data=list:rewards
 - modal/fix等全页对象按其明确的全页范围查找；普通节点不能因为找不到目标就降级成全页匹配。
 - 现有嵌套/组件状态已经唯一表达关系时不要求重复填for；显式参数与结构矛盾则报告。最终清单记录自动解析出的节点ID、范围、关系和来源，原稿不另填ID。
 - pager/ind只关联分页switch，empty关联列表或switch，tab关联switch；按钮的目标类型由明确动作决定。for只说明目标，不自动产生动作。关系可一对多：复杂关系用统一配置明确列出已有对象/状态，工具解析引用；不要求在名字里堆一串ID，也不把for的单目标示例变成一对一限制。
+- 空态也可以画成switch组件集的一个状态变体：变体内部照常标@part=empty，工具自动把它关联到使用该组件集的页面实例，与画在列表旁同等对待。认定只看@part=empty，变体名不作依据。防漏：变体值精确等于`空状态`/`空态`/`empty`却没有标@part=empty时报EMPTY_VARIANT_UNMARKED；同一组件集多个变体都含@part=empty时报EMPTY_VARIANT_AMBIGUOUS。词表只用于报错提示，不用于认定。
 - 原`@go`、`@link`、数字`@sec`继续使用。补充规则`@sec=next`表示到下一个可见屏、末屏回首页；不等同于滚动距离，也不是屏内轮播下一页。入口数量按实际稿件与明确身份处理，不因样本只有一颗就自动限制所有项目。
 - 原参数不能表达的动作可用`@action=配置键`引用明确动作配置。配置只能使用受支持动作类型及参数，不接受任意脚本；缺键/不支持类型报告。多个来源一致可复用，冲突不能按代码顺序偷偷取一个。
 
@@ -153,7 +154,7 @@ grp/没有奖励@part=empty@for=switch/奖励轮播
 
 | 字段 | 内容与责任 |
 |---|---|
-| schema / contract | 清单 inventory/onepage-v1；包 handoff/onepage-v1；契约 onepage-naming/v1 |
+| schema / contract | 清单 inventory/onepage-v1；包 handoff/onepage-v1；契约 onepage-naming/v1.3 |
 | declaration | 原始名称、解析参数及 figma:name 来源；自然 TEXT 名等于 characters 时一律按正文保留 |
 | dataBinding / bindings | 数据类型、原声明、解析 token 路径、模板/槽位引用、字段去向和状态映射 |
 | relations / action | 节点 ID、scope、明确目标、动作及名称/结构/配置来源；一对多显式列出 |
@@ -194,7 +195,7 @@ grp/没有奖励@part=empty@for=switch/奖励轮播
       }
     }
 
-外链入口只有两种：图层 `@link=键` 且 `links` 项自有 `url` 属性（`null` 或合法 http(s)），或 `bindings` 给该按钮写 `open-link` 动作。`links` 项缺 `url` 只报错，不建动作、不进待办。经 `@action` / `@go` 引用 `config.actions` 产生 `open-link` 报 ACTION_LINK_SOURCE。已声明且 url 为 null 不阻断编译，写入 `devTodo`（来源 `figma:name:@link` 或 `config.bindings:action`）供 H 汇总；不按「社媒/官网/下载」等名字猜测入口。@go=modal/名称 直接指现有弹窗，其它非外链 `@go` / `@action` 值为 actions 配置键。@for 只给目标，不代替动作。
+外链入口只有两种：图层 `@link=键` 且 `links` 项自有 `url` 属性（`null` 或合法 http(s)），或 `bindings` 给该按钮写 `open-link` 动作。`links` 项缺 `url` 只报错，不建动作、不进待办。经 `@action` / `@go` 引用 `config.actions` 产生 `open-link` 报 ACTION_LINK_SOURCE。已声明且 url 为 null 不阻断编译，写入 `devTodo`（来源 `figma:name:@link` 或 `config.bindings:action`）供 H 汇总。社媒名单命中按钮自身或所在列表/容器（中文包含，英文不分大小写整词；社媒、社交、关注我们、Social、SNS、Discord、Twitter、YouTube、Facebook、Instagram、TikTok、抖音、微博、微信、B站、bilibili、小红书、QQ、Reddit、Telegram、LINE、KakaoTalk、Twitch；单字母 X 不算）时自动 `open-link`、url 为 null、每个组件一个键、不写平台身份；稿上或配置里已有动作或链接的不覆盖。官网、下载等仍不按名字猜。弹窗内按钮名含「关闭」或整词 close（不分大小写）自动关闭该弹窗，「×」不算，页面按钮不适用。按钮里的按钮算外层，不单独要动作。按钮打开的弹窗里的语言行与 dropmenu 行共用自称表和语言键。@go=modal/名称 直接指现有弹窗，其它非外链 `@go` / `@action` 值为 actions 配置键。@for 只给目标，不代替动作。
 
 - slotMapping.kind=key 时还须 field（键字段路径）、keys（按设计槽位顺序逐槽唯一键）；missing 为 design-default 或已约定的 pending，超量/重复/未知键都拒绝。
 - pagination.kind=panels 时列 panels 对象引用数组；cards 须有内部 list 和设计明确的 perPage。perPage 为正整数，或只含 pc/mobile 的对象且各端为正整数；旧的单值写法继续有效。页数由消费端据实际数据计算。

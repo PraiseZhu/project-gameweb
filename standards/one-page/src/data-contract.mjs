@@ -562,15 +562,66 @@ export function checkSamples(fields, samples, inventories) {
   return { ok: !issues.length, issues, status: issues.length ? 'fail' : 'pass' };
 }
 
+/** panel-data 合同单条绑定归一化，obligations 推导 / data-contract 推断 / c-page-render / source-audit 共用。
+ * 双读过渡：旧配置手答形状为 {nodeId,path}，无 .node；新形状统一为投影形状。
+ * 旧形状先按 nodeId 对齐该卡 evidence.projection 里的 {node,field|data} 元数据（scope/target/data/声明）：
+ *  命中 data 槽位时保留完整 data 形状（kind/slots/template/mapping/missing），只用回答的路径与来源
+ *  覆盖 data.path/source，绝不同时生成普通 field；命中 field 时恢复 target；
+ *  找不到元数据才走保守兜底（scope:'page'；target 由调用方按 roleHint 决定）。
+ * roleHint 由调用方按节点角色给出（copy→'text'、img→'image'），其余保守留空。 */
+export function normalizePanelBinding(binding, projection, { roleHint } = {}) {
+  const nodeId = binding.node?.id ?? binding.nodeId;
+  const projected = !binding.node?.scope || (!binding.field && !binding.data)
+    ? (projection?.fields ?? []).find((item) => item.node?.id === nodeId) ?? null
+    : null;
+  const answerPath = typeof binding.path === 'string' ? binding.path : null;
+  if (answerPath) {
+    const answer = parseDataPath(answerPath).tokens;
+    const dataTemplate = binding.data ?? projected?.data;
+    if (dataTemplate) {
+      return {
+        node:{ id:nodeId, scope:binding.node?.scope ?? projected?.node?.scope ?? binding.scope ?? 'page' },
+        data:{ ...dataTemplate, path:answer, source:'b2-answer' },
+        field:null,
+      };
+    }
+    const target = binding.field?.target ?? projected?.field?.target ?? roleHint ?? null;
+    return {
+      node:{ id:nodeId, scope:binding.node?.scope ?? projected?.node?.scope ?? binding.scope ?? 'page' },
+      data:null,
+      field:{ path:answer, target, raw:answerPath, source:'b2-answer' },
+    };
+  }
+  const data = binding.data ?? projected?.data ?? null;
+  const field = binding.field ?? projected?.field ?? null;
+  return {
+    node:{ id:nodeId, scope:binding.node?.scope ?? binding.scope ?? 'page' },
+    data,
+    // 新/旧形状 target 缺失时同样按调用方给出的节点角色补（copy→text/img→image），其余留空。
+    field:field && field.target == null && roleHint ? { ...field, target:roleHint } : field,
+  };
+}
+
+/** panel-data 合同单条绑定 → 推断节点（清单节点形状）。基于 normalizePanelBinding。 */
+export function inferDataBinding(binding, projection, screen, options) {
+  const normalized = normalizePanelBinding(binding, projection, options);
+  return {
+    id:normalized.node.id,scope:normalized.node.scope,parentId:screen?.id,status:'determined',
+    role:normalized.data ? 'list' : normalized.field?.target === 'image' ? 'img' : 'copy',
+    dataBinding:normalized.data,bindings:normalized.field ? { field:normalized.field } : {},
+  };
+}
+
 export function buildDataContractResult({ inventories, config, languages, baseLanguage = 'cn', b1Version, c2, obligations }) {
   const projected = (obligations?.obligations ?? []).filter(row => row.kind === 'panel-data'
     && row.status === 'determined' && row.evidence.projection && row.contract.fields);
   inventories = Object.fromEntries(Object.entries(inventories).map(([end,inventory]) => {
-    const inferred = projected.filter(row => row.end === end).flatMap(row => row.contract.fields.map(binding => ({
-      id:binding.node.id,scope:binding.node.scope,parentId:row.screen?.id,status:'determined',
-      role:binding.data ? 'list' : binding.field?.target === 'image' ? 'img' : 'copy',
-      dataBinding:binding.data,bindings:binding.field ? {field:binding.field} : {},
-    })));
+    const byNodeId = new Map((inventory.nodes ?? []).map((node) => [node.id, node]));
+    const inferred = projected.filter(row => row.end === end).flatMap(row => row.contract.fields.map(
+      binding => inferDataBinding(binding, row.evidence?.projection, row.screen,
+        // 清单内能查到的节点按其角色补 target 提示（copy→text、img→image）；查不到的保守留空。
+        { roleHint: (() => { const node = byNodeId.get(binding.node?.id ?? binding.nodeId);
+          return node?.role === 'copy' ? 'text' : node?.role === 'img' ? 'image' : null; })() })));
     return [end,{...inventory,nodes:[...inventory.nodes,...inferred]}];
   }));
   const fields = collectDataFields(inventories, { languages });

@@ -1,10 +1,11 @@
 import { parseDataPath } from '../../../figma-naming/tool/src/onepage/paths.mjs';
-import { deriveObligations, isTestUrl, OBLIGATIONS_RULE } from '../obligations.mjs';
+import { deriveObligations, isTestUrl, OBLIGATIONS_RULE, obligationMemberRefs } from '../obligations.mjs';
 import { c2NodeView } from '../c2-contract.mjs';
-import { assetPlan, byteDigest, endFile, PACK_FILES } from '../handoff-check.mjs';
+import { byteDigest, c1AssetPlan, endFile, PACK_FILES } from '../handoff-check.mjs';
 import { canonicalJson, sha256Hex } from '../canonical.mjs';
 import { observed } from './static-audit.mjs';
 import { inspectC2Contract } from '../c2-contract.mjs';
+import { normalizePanelBinding } from '../data-contract.mjs';
 
 const identity = ({ end, scope, nodeId }) => JSON.stringify([end, scope, nodeId]);
 const sameRef = (left, right) => left?.id === right.id && left?.scope === right.scope;
@@ -85,7 +86,7 @@ export function auditSource(handoff, meta, manifest, revised = [], leaves = []) 
     panelId: row.panel.id, selection: { kind: row.selection, nodeId: row.selectedArt?.id } })).sort();
   results.push(observed('D04', 'bound-tab-scope', !contract.faults.length && !contract.questions.length
     && canonicalJson(declared) === canonicalJson(traced), { declared: declared.length, traced: traced.length }));
-  const planned = assetPlan(inventories).filter((row) => views[row.end].visible(views[row.end].byId.get(row.nodeId)));
+  const planned = c1AssetPlan(inventories, handoff.payloads.has(PACK_FILES.fonts) ? read(PACK_FILES.fonts) : null, meta.baseLanguage);
   const assetKey = ({ end, nodeId, visualFingerprint }) => JSON.stringify([end, nodeId, visualFingerprint]);
   const expected = planned.map((row) => revised.find((item) => item.end === row.end && item.nodeId === row.nodeId) ?? row);
   results.push(observed('D06', 'b3-export-plan', canonicalJson(expected.map(assetKey).sort()) === canonicalJson(manifest.assets.map(assetKey).sort()),
@@ -138,12 +139,20 @@ export function auditObligations(bytes, meta, config, browser) {
           : action('next-section');
         exact = candidates.length > 0;
         break;
-      case 'external-link': case 'language-action':
-        candidates = action('open-link').filter((id) => config.actions[id].key === contract.key
+      case 'external-link': case 'language-action': {
+        // 归并社媒行覆盖全体成员实例（obligationMemberRefs 统一取 evidence.instances/主体）：
+        // 每个成员都要 action key/URL 合同正确且有运行证据，不能只审代表实例。
+        const members = obligationMemberRefs(row);
+        const memberNodes = members.flatMap((entry) => matches(row,entry));
+        const urlOk = (id) => config.actions?.[id]?.type === 'open-link' && config.actions[id].key === contract.key
           && Object.hasOwn(config.links ?? {},contract.key)
-          && (config.links[contract.key] === contract.url || (contract.url == null && isTestUrl(config.links[contract.key]))));
-        exact = candidates.length > 0;
+          && (config.links[contract.key] === contract.url || (contract.url == null && isTestUrl(config.links[contract.key])));
+        const runtimeOf = (id) => browser.some((result) => result.status === 'pass'
+          && (result.detail?.actionId === id || result.target === id || result.target.startsWith(id+':') || result.target.endsWith(':'+id)));
+        candidates = memberNodes.filter((node) => urlOk(node.domId) && runtimeOf(node.domId)).map((node) => node.domId);
+        exact = memberNodes.length > 0 && memberNodes.every((node) => candidates.includes(node.domId));
         break;
+      }
       case 'variant-action': {
         const expected = contract.action;
         if (expected?.type === 'switch-tab') {
@@ -164,15 +173,28 @@ export function auditObligations(bytes, meta, config, browser) {
       }
       case 'panel-data':
         exact = Boolean(contract.fields?.length) && contract.fields.every((field) => {
-          const declaration = field.field?.path ?? paths(field.path) ?? field.data?.path;
+          // 统一归一化：旧 {nodeId,path} 结合 row.evidence.projection 恢复 data/field，与新形状同一套语义。
+          // target 为空时先按接收节点角色推导（copy→text、img→image），与 c-page-render 同一语义；
+          // 已知角色时严格比较 target，不再把 null 当通配。
+          const base = normalizePanelBinding(field, row.evidence?.projection);
+          const declaration = base.field?.path ?? base.data?.path;
           const sourceId = field.nodeId ?? field.node?.id;
           const receivers = meta.nodes.filter((node) => node.end === row.end && (node.nodeId === sourceId || node.sourceNodeId === sourceId)
             && (node.ancestors?.includes(row.subject.id) || node.panelOwnerDomId && host.some((owner) => owner.domId === node.panelOwnerDomId)));
           const fitted = receivers.filter((node) => {
             const binding = config.bindings[node.domId];
-            if (!declaration || !fieldPath(field.data ? binding?.data?.path : binding?.fields?.field?.path,declaration)) return false;
-            if (!field.data) return !field.field?.target || binding.fields.field.target === field.field.target;
-            const {kind,slots,mapping,missing,template} = field.data;
+            const roleHint = node.role === 'copy' ? 'text' : node.role === 'img' ? 'image' : null;
+            const normalized = normalizePanelBinding(field, row.evidence?.projection, { roleHint });
+            if (!declaration || !fieldPath(normalized.data ? binding?.data?.path : binding?.fields?.field?.path,declaration)) return false;
+            if (!normalized.data) {
+              // 角色已知时严格比较 target（copy/img 合同 null target 不再是通配）；
+              // 角色与合同 target 都缺失的退化形状保持旧语义：没有可比较的目标，按通过。
+              const expectedTarget = normalized.field?.target ?? null;
+              if (!roleHint && !normalized.field?.target) return true;
+              return binding?.fields?.field?.target === expectedTarget;
+            }
+            if (!binding?.data) return false;
+            const {kind,slots,mapping,missing,template} = normalized.data;
             if (binding.data.kind !== kind || !fieldPath(binding.data.mapping,mapping) || binding.data.missing !== missing
               || !fieldPath(binding.data.template,template)) return false;
             return !slots || slots.length === binding.data.slots?.length && slots.every((slot,index) =>
