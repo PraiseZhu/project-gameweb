@@ -1,9 +1,11 @@
 import { isDeepStrictEqual } from 'node:util';
 import { validateOnePageData } from '../../figma-naming/tool/src/onepage/compile.mjs';
+import { allNodesOf } from '../../figma-naming/tool/src/inventory.mjs';
 import { parseDataPath, valuesAtPath } from '../../figma-naming/tool/src/onepage/paths.mjs';
 import { sha256Hex } from './canonical.mjs';
 import { fingerprintOf } from './questions.mjs';
 import {
+  ancestorsOf,
   productNodes,
   nodeById,
   sectionNumberOf,
@@ -144,7 +146,12 @@ export function designHints(inventories) {
     for (const node of productNodes(inv)) {
       const underPager = node.part === 'pager' || (node.ancestorIds ?? []).some((id) => byId.get(id)?.part === 'pager');
       if (underPager && (node.dataBinding?.path || node.bindings?.field?.path || node.params?.field)) pager.push({ end, nodeId: node.id, name: node.name || '' });
-      if (['btn', 'hot'].includes(node.role) && (node.ancestorIds ?? []).some((id) => ['btn', 'hot'].includes(byId.get(id)?.role))) nested.push({ end, nodeId: node.id, name: node.name || '' });
+    }
+    const nodes = allNodesOf(inv);
+    const allById = new Map(nodes.map((node) => [node.id, node]));
+    const insideButton = (node) => ancestorsOf(node, allById).some((parent) => ['btn', 'hot'].includes(parent.role));
+    for (const node of nodes) {
+      if (['btn', 'hot'].includes(node.role) && insideButton(node)) nested.push({ end, nodeId: node.id, name: node.name || '' });
     }
   }
   return [

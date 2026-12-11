@@ -26,6 +26,7 @@ import { assertDesignSets } from './design-sets.mjs';
 import { pairEnds } from './same-modules.mjs';
 import { dedupeProblems, problemFromStopped, problemsFromInventories } from './problems.mjs';
 import { loadProjectConfig } from './project-config.mjs';
+import { designHints } from './data-contract.mjs';
 
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const DEFAULT_RUN_ROOT = resolve(PACKAGE_ROOT, '../..');
@@ -276,8 +277,12 @@ function writeBOutputs({ dir, ctx, secret, runId, beforePublish }) {
     assertNoSecret(candidates,secret);
     writeJsonFile(obligationPath,candidates);
   }
+  const hints = designHints(ctx.inventories ?? {});
+  const hintsPath = join(outDir, 'hints.json');
+  assertNoSecret(hints, secret);
   assertNoSecret(ctx.problems, secret);
   assertNoSecret(ctx.pairing, secret);
+  writeJsonFile(hintsPath, hints);
   writeJsonFile(problemsPath, ctx.problems);
   writeJsonFile(pairingPath, ctx.pairing);
 
@@ -302,6 +307,7 @@ function writeBOutputs({ dir, ctx, secret, runId, beforePublish }) {
       ...(obligationPath ? { obligationCandidates:artifact(obligationPath) } : {}),
       problems: artifact(problemsPath),
       pairing: artifact(pairingPath),
+      hints: artifact(hintsPath),
     },
   });
   assertNoSecret(extractRecord, secret);
@@ -340,7 +346,7 @@ function writeBOutputs({ dir, ctx, secret, runId, beforePublish }) {
     tools: ctx.snapshot
       ? [{ name: 'figma-access', version: ctx.snapshot.fileVersion, result: ctx.result }]
       : [],
-    devTodo: [],
+    devTodo: hints,
   });
   assertNoSecret(stageDraft, secret);
   const stagePath = join(dir, `stage-B-${stageDraft.version}.json`);

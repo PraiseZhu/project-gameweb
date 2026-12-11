@@ -19,14 +19,19 @@ test('页码字段不进合同并只出一条提示，普通字段还在', () =>
     node('sec', 'sec'),
     node('pager', 'dyn', { part: 'pager', ancestorIds: ['sec'], name: 'dyn/页码@part=pager@field=页码', bindings: { field: { path: ['页码'], target: 'text' } } }),
     node('name', 'copy', { ancestorIds: ['sec'], bindings: { field: { path: ['name'], target: 'text' } } }),
-    node('outer', 'btn', { ancestorIds: ['sec'], name: 'btn/外层' }),
-    node('inner', 'btn', { ancestorIds: ['sec', 'outer'], name: 'btn/内层' }),
-  ] };
+    node('outer', 'btn', { parentId: 'sec', ancestorIds: ['sec'], name: 'btn/外层' }),
+    node('inner', 'btn', { parentId: 'outer', ancestorIds: ['sec', 'outer'], name: 'btn/内层' }),
+  ], attachments: { modals: [{ id: 'm', nodes: [
+    node('m', 'modal', { scope: 'modal:m' }),
+    node('m-outer', 'btn', { parentId: 'm', scope: 'modal:m', name: 'btn/弹窗外层' }),
+    node('m-inner', 'btn', { parentId: 'm-outer', scope: 'modal:m', name: 'btn/弹窗内层' }),
+  ] }] } };
   const fields = collectDataFields({ pc: inventory });
   assert.equal(fields.some((row) => row.path === '页码'), false);
   assert.equal(fields.some((row) => row.path === 'name'), true);
   const hints = designHints({ pc: inventory });
   assert.deepEqual(hints.map((row) => row.kind), ['pager-field', 'nested-button']);
+  assert.deepEqual(hints.find((row) => row.kind === 'nested-button').locations.map((row) => row.nodeId), ['inner', 'm-inner']);
   assert.equal(hints.every((row) => row.blocking === false), true);
 });
 
