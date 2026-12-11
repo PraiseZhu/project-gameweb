@@ -1090,16 +1090,26 @@ export function runtime() {
   root.classList.remove('no-js');
   root.classList.add('is-enhanced');
   align();
+  // QA / 审计入口闸门（复审收口）：以下事件全部是 QA 壳与 C3 审计的驱动口，
+  // 不属于产品交互。正式产品页（顶层打开、URL 不带 qa 参数）加载后 dispatch
+  // 它们必须是无操作——审计事件能强制开弹层/切变体，无条件注册等于把页面
+  // 状态机对任意脚本敞开。判定：QA 壳 iframe 嵌入（self !== top），或 C3 审
+  // 计导航带 ?qa=1。这些入口历史上无条件注册（onepage-show-screen/tab/
+  // load-images 同源问题），本批一并收紧。
+  const qaDrive = (() => {
+    try { if (window.self !== window.top) return true; } catch { return true; }
+    return new URLSearchParams(window.location.search).has('qa');
+  })();
   window.addEventListener('resize', () => align(true));
-  window.addEventListener('onepage-show-screen', (event) => {
+  if (qaDrive) window.addEventListener('onepage-show-screen', (event) => {
     const screen = typeof event.detail === 'string' ? document.getElementById(event.detail) : null;
     if (screen) present(screen);
   });
-  window.addEventListener('onepage-load-images', () => images(device));
+  if (qaDrive) window.addEventListener('onepage-load-images', () => images(device));
   // 审计专用入口：语言分流弹层等分流目标无法通过点击 opener 逐个实测
   // （一个点击只开一个语言命中层），审查脚本经此事件按运行时完整路径开层
   // （popover/inert/焦点/关闭链全部真实），与产品语义无涉（issue #231 决办覆盖）。
-  window.addEventListener('onepage-audit-open-overlay', (event) => {
+  if (qaDrive) window.addEventListener('onepage-audit-open-overlay', (event) => {
     // detail 兼收字符串与对象：菜单面板的运行时开层需要真实 opener（定位/标态），
     // 纯字符串调用不传 opener 仅在非菜单弹层上合法。
     const detail = typeof event.detail === 'object' && event.detail ? event.detail : { overlayId: event.detail };
@@ -1118,12 +1128,12 @@ export function runtime() {
   // 审计专用入口（issue #245 真实稿修复）：形状原语的变体面覆盖核验需要驱动宿主进
   // 非初始态量可见性。经同一 setVariant 运行时路径切态（面的 hidden/inert 全部真实），
   // 与产品语义无涉——宿主按钮不一定声明 toggle-state 动作（装饰态/数据态宿主不可点）。
-  window.addEventListener('onepage-audit-set-variant', (event) => {
+  if (qaDrive) window.addEventListener('onepage-audit-set-variant', (event) => {
     const { hostId, value } = typeof event.detail === 'object' && event.detail ? event.detail : {};
     const node = typeof hostId === 'string' ? document.getElementById(hostId) : null;
     if (node && typeof value === 'string') setVariant(node, value);
   });
-  window.addEventListener('onepage-show-tab', (event) => {
+  if (qaDrive) window.addEventListener('onepage-show-tab', (event) => {
     const panel = typeof event.detail === 'string' ? document.getElementById(event.detail) : null;
     if (!panel) return;
     const buttons = [...device.querySelectorAll('[data-tab-target="' + panel.id + '"]')];

@@ -109,3 +109,68 @@ test("真稿左阶段：无 IMAGE 填充的无名形状不登记（SOLID 仍可�
   const node = inv.nodes.find((n) => n.id === "solid1");
   assert.ok(!node.sliceExport, "纯矢量可画内容不切图，照旧内联");
 });
+
+test("复审收口：有名字的 IMAGE 填充叶子不登记切图（走原有显式失败路径）", () => {
+  // 设计师自定义命名（非 Figma 默认名）即使无合法前缀，也不能用切图悄悄豁免——
+  // A15 的「无名形状」口径就是 Figma 默认名，词表不认的命名照旧显式失败。
+  const sec = {
+    id: "sec1", name: "sec/1", type: "FRAME",
+    absoluteBoundingBox: { x: 0, y: 0, width: 3840, height: 2143 },
+    children: [rect("named1", { name: "装饰底图" })],
+  };
+  const inv = buildInventory(page([sec]), { requestedNodeId: "page" });
+  const node = inv.nodes.find((n) => n.id === "named1");
+  assert.equal(node.status, "unknown");
+  assert.ok(!node.sliceExport, "自定义命名不切图");
+});
+
+test("复审收口：未知前缀命名的 IMAGE 填充叶子不登记切图", () => {
+  // xyz/装饰 这类「设计师标了但词表不认」的名字必须照旧 fail-visible，
+  // 不能被切图路径化解成资产。
+  const sec = {
+    id: "sec1", name: "sec/1", type: "FRAME",
+    absoluteBoundingBox: { x: 0, y: 0, width: 3840, height: 2143 },
+    children: [rect("unk1", { name: "xyz/装饰" })],
+  };
+  const inv = buildInventory(page([sec]), { requestedNodeId: "page" });
+  const node = inv.nodes.find((n) => n.id === "unk1");
+  assert.ok(!node.sliceExport, "未知前缀命名不切图");
+});
+
+test("复审收口：非 NORMAL 混合模式填充不登记切图（合成依赖背景，照旧显式失败）", () => {
+  const sec = {
+    id: "sec1", name: "sec/1", type: "FRAME",
+    absoluteBoundingBox: { x: 0, y: 0, width: 3840, height: 2143 },
+    children: [rect("blend1", { fills: [{ ...imageFill, blendMode: "COLOR" }] })],
+  };
+  const inv = buildInventory(page([sec]), { requestedNodeId: "page" });
+  const node = inv.nodes.find((n) => n.id === "blend1");
+  assert.ok(!node.sliceExport, "fill blendMode 非 NORMAL 不切图");
+});
+
+test("复审收口：节点级混合模式与效果不登记切图", () => {
+  const sec = {
+    id: "sec1", name: "sec/1", type: "FRAME",
+    absoluteBoundingBox: { x: 0, y: 0, width: 3840, height: 2143 },
+    children: [
+      { ...rect("nb1"), blendMode: "MULTIPLY" },
+      { ...rect("ef1"), effects: [{ type: "BACKGROUND_BLUR", visible: true, radius: 12 }] },
+      { ...rect("ef2"), effects: [{ type: "DROP_SHADOW", visible: true, color: { r: 0, g: 0, b: 0, a: 0.5 }, offset: { x: 0, y: 4 }, radius: 8 }] },
+    ],
+  };
+  const inv = buildInventory(page([sec]), { requestedNodeId: "page" });
+  assert.ok(!inv.nodes.find((n) => n.id === "nb1").sliceExport, "节点 blendMode 不切图");
+  assert.ok(!inv.nodes.find((n) => n.id === "ef1").sliceExport, "BACKGROUND_BLUR 不切图");
+  assert.ok(!inv.nodes.find((n) => n.id === "ef2").sliceExport, "DROP_SHADOW 不切图——A15 只收纯位图填充");
+});
+
+test("复审收口：NORMAL/PASS_THROUGH 混合模式的纯 IMAGE 填充仍登记（不误伤）", () => {
+  const sec = {
+    id: "sec1", name: "sec/1", type: "FRAME",
+    absoluteBoundingBox: { x: 0, y: 0, width: 3840, height: 2143 },
+    children: [{ ...rect("ok1"), blendMode: "NORMAL" }, rect("ok2", { fills: [{ ...imageFill, blendMode: "PASS_THROUGH" }] })],
+  };
+  const inv = buildInventory(page([sec]), { requestedNodeId: "page" });
+  assert.ok(inv.nodes.find((n) => n.id === "ok1").sliceExport, "NORMAL 照常切图");
+  assert.ok(inv.nodes.find((n) => n.id === "ok2").sliceExport, "PASS_THROUGH 照常切图");
+});

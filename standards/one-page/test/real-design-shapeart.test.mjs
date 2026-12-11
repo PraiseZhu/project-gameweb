@@ -209,12 +209,14 @@ test('真稿 C3（运行时）：弹层内菜单的形状原语——宿主链�
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     const port = server.address().port;
-    await page.goto('http://127.0.0.1:' + port + '/');
+    // 复审收口：审计驱动入口只在 QA 语境注册——C3 审计/QA 壳用 ?qa=1（或 iframe 嵌入），
+    // 正式产品页顶层不带 qa 参数时 dispatch 无效。
+    await page.goto('http://127.0.0.1:' + port + '/?qa=1');
     await page.evaluate((src) => { window.OnePageConfig = { language: 'cn', actions: {}, components: {}, bindings: {} }; eval(src); }, '(' + runtime.toString() + ')();');
     const measure = () => page.evaluate(() => {
       const host = document.getElementById('panel-x-art');
       const svg = host?.querySelector('svg.rect-art,svg.vector-art');
-      return Boolean(svg && svg.checkVisibility() && (svg.getBoundingClientRect().width > 0 || svg.getBoundingClientRect().height > 0));
+      return Boolean(svg && svg.checkVisibility({ visibilityProperty: true }) && (svg.getBoundingClientRect().width > 0 || svg.getBoundingClientRect().height > 0));
     });
     assert.equal(await measure(), false, '弹层未开原语不可见');
     // 只开内层（不带宿主链）：落在 inert 树里，依然不可见 —— 旧核验误判点

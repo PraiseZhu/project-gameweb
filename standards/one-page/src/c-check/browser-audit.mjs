@@ -2012,6 +2012,32 @@ export function checkHotAppearance(fact, design) {
       stroke: fact.stroke, wantStroke, strokeWidth: fact.strokeWidth, wantStrokeWidth: wantWidth, strokeOk } };
 }
 
+// shape-coverage 可见性口径（静态层与运行时层共用）：checkVisibility 必须参与——
+// visibility:hidden 的元素仍有非零盒子，只量盒子会把常显宿主里的隐藏原语判成
+// 可见（假绿）。退化线（宽或高近零的水平/垂直线）有一侧非零即有可见像素。
+// 该函数被注入页面 evaluate，保持零依赖、无闭包变量。
+export function shapeSvgVisibleInPage(svg) {
+  if (!svg) return false;
+  const box = svg.getBoundingClientRect();
+  return Boolean(svg.checkVisibility({ visibilityProperty: true }) && (box.width > 0 || box.height > 0));
+}
+
+// 运行时变体核验的纯逻辑判定（静态层/翻转实测数据的合并口径，独立于浏览器）：
+// 每个面必须「本面可见、其它状态隐藏」——base 面始终可见的坏页（重叠渲染）必须
+// 判 fail。facts 字段：inInitial / visibleAtT0 / flipped / visibleInOwnState /
+// hiddenInOtherStates / opened / hostMeasured。
+export function shapeRuntimeVerdict(facts) {
+  if (facts.opened === false) return { pass: false, reason: '宿主弹层无法打开' };
+  const t0Consistent = facts.inInitial ? Boolean(facts.visibleAtT0) : !facts.visibleAtT0;
+  if (!t0Consistent) return { pass: false, reason: facts.inInitial ? '初始态下本面原语不可见' : '初始态下非本面原语泄露可见' };
+  if (!facts.hiddenInOtherStates) return { pass: false, reason: '其它状态下原语仍然可见（本面泄露）' };
+  if (!facts.inInitial) {
+    if (!facts.flipped) return { pass: false, reason: '变体未能驱动到本面状态' };
+    if (!facts.visibleInOwnState) return { pass: false, reason: '本面状态下原语不可见' };
+  }
+  return { pass: true, reason: null };
+}
+
 export async function auditBrowser({ root, meta, config, manifest, samples, referenceCases, sourceRails, designDialogs, capture, sourceInventories = null, dataContract = null, obligations = null }) {
   const server = createSafeStaticServer(root);
   const watchdog = setInterval(() => {}, 60000);
@@ -2079,7 +2105,8 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         if (message.type() === 'error' && !(sample && (message.location().url.startsWith(origin + '/__c3_sample__?')
             || failedImages.has(message.location().url)))) errors.push({ kind: 'console', message: message.text() });
       });
-      const response = await page.goto(origin + '/' + meta.baseLanguage + '.html', { waitUntil: 'load' });
+      // C3 审计带 qa=1 导航，启用 QA/审计驱动入口（正式页不带该参数，入口不注册）。
+      const response = await page.goto(origin + '/' + meta.baseLanguage + '.html?qa=1', { waitUntil: 'load' });
       if (!response?.ok()) throw new Error('基础语言 HTML 未正常返回');
       return { page, context, requests, failedImages, releaseResponse: responseGate.resolve };
     };
@@ -2271,7 +2298,9 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
           const svg = host?.querySelector('svg.rect-art,svg.vector-art');
           const box = svg?.getBoundingClientRect();
           // 退化线（宽或高近零的水平/垂直线）有一侧非零即有可见像素，不要求两侧都非零。
-          const visible = Boolean(svg && box.width > 0 && box.height > 0) || Boolean(svg && (box.width > 0 || box.height > 0) && svg.checkVisibility());
+          // checkVisibility 必须参与：visibility:hidden 的元素仍有非零盒子，只量盒子会把
+          // 常显宿主里的隐藏原语判成可见（假绿）。
+          const visible = Boolean(svg && svg.checkVisibility({ visibilityProperty: true }) && (box.width > 0 || box.height > 0));
           const face = host?.closest('[data-variant-value]') ?? null;
           const stateHost = face?.closest('[data-state]') ?? null;
           const overlay = host?.closest('[data-overlay][hidden], [data-menu][hidden]') ?? null;
@@ -3194,9 +3223,10 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
           const measure = () => page.evaluate((domIds) => Object.fromEntries(domIds.map((domId) => {
             const host = document.getElementById(domId);
             const svg = host?.querySelector('svg.rect-art,svg.vector-art');
-            // 与静态层同口径：退化线（宽或高近零的水平/垂直线）按宽度或高度非零即
-            // 有可见像素，不要求两侧都非零。
-            const visibleNow = Boolean(svg && svg.checkVisibility() && (svg.getBoundingClientRect().width > 0 || svg.getBoundingClientRect().height > 0));
+            // 与静态层同口径（shapeSvgVisibleInPage）：退化线按宽度或高度非零即有
+            // 可见像素；checkVisibility 必须参与，visibility:hidden 不算可见。
+            const box = svg?.getBoundingClientRect();
+            const visibleNow = Boolean(svg && svg.checkVisibility({ visibilityProperty: true }) && (box.width > 0 || box.height > 0));
             return [domId, visibleNow];
           })), group.rows.map((row) => row.domId));
           const t0 = opened ? await measure() : {};
@@ -3237,20 +3267,22 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
             const inInitial = !face || !row.stateHostId || face === initial;
             const visibleAtT0 = Boolean(t0[row.domId]);
             // 初始态一致性：该面是宿主初始态时必须在 T0 可见；非初始态在 T0 必须隐藏。
-            const t0Consistent = inInitial ? visibleAtT0 : !visibleAtT0;
-            if (inInitial) {
-              runtimeResults.set(row.domId, { pass: t0Consistent, detail: { phase: 'runtime', overlayId: group.overlayId, faceValue: face, initialState: initial, visibleInOwnState: visibleAtT0 } });
-              continue;
-            }
+            // 其它状态隐藏核验：本面原语在任何翻转后的状态下都必须不可见——
+            // base 面始终可见的坏页（重叠渲染）必须判 fail，不能只看本面可见。
             const flip = row.stateHostId ? flips.get(row.stateHostId) : null;
-            const entry = flip?.byState?.get(face) ?? null;
-            const flipped = Boolean(entry && entry.after === face);
-            const visibleInOwnState = Boolean(entry?.measured?.[row.domId]);
+            const hiddenInOtherStates = !flip || [...flip.byState.entries()]
+              .filter(([value]) => value !== face || inInitial)
+              .every(([, entry]) => !entry.measured?.[row.domId]);
+            const entry = inInitial ? null : flip?.byState?.get(face) ?? null;
+            const flipped = inInitial || Boolean(entry && entry.after === face);
+            const visibleInOwnState = inInitial ? visibleAtT0 : Boolean(entry?.measured?.[row.domId]);
+            const verdict = shapeRuntimeVerdict({ opened, inInitial, visibleAtT0, flipped, visibleInOwnState, hiddenInOtherStates });
             runtimeResults.set(row.domId, {
-              pass: Boolean(flipped && visibleInOwnState && t0Consistent),
+              pass: verdict.pass,
               detail: { phase: 'runtime', overlayId: group.overlayId, faceValue: face, initialState: initial,
                 flipped, flipBefore: flip?.before ?? null, flipAfter: entry?.after ?? null,
-                hiddenBeforeFlip: !visibleAtT0, visibleInOwnState },
+                hiddenBeforeFlip: !visibleAtT0, visibleInOwnState, hiddenInOtherStates,
+                reason: verdict.reason },
             });
           }
           // 关闭弹层，避免影响其它分组的上下文。

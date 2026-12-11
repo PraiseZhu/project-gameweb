@@ -163,3 +163,38 @@ test('左阶段底图（D02）：rasterPrimitive 行走宿主判定——宿主�
   const failCheck = auditFixture(inventory, [rasterRow], assets);
   assert.equal(failCheck.get('raster-art:trace'), 'fail', '宿主未渲染时登记位图原语 = 假绿，必须 fail');
 });
+
+// —— 复审收口：混合模式/效果不借切图豁免 ——
+
+test('复审收口：切图素材节点含非 NORMAL 混合模式/效果时渲染显式失败（不借素材豁免）', () => {
+  const screen = node('s1', 'FRAME', 'sec', null, rect(0, 0, 3840, 2143), { name: 'sec/1', label: '1' });
+  screen.ancestorIds = [];
+  const blendNode = imageNode('blend1', 's1', rect(765, 1793, 3840, 2560), {
+    style: { fills: [{ type: 'IMAGE', visible: true, scaleMode: 'FILL', blendMode: 'COLOR' }] } });
+  blendNode.ancestorIds = ['s1'];
+  assert.throws(() => build(withAncestors([screen, blendNode]), { assets: [rasterAsset('blend1')] }),
+    /不支持的混合模式\/效果/, 'fill blendMode 非 NORMAL 的位图节点必须炸出来，不能借素材豁免');
+
+  const effectNode = imageNode('effect1', 's1', rect(765, 1793, 3840, 2560), {
+    style: { fills: [{ type: 'IMAGE', visible: true, scaleMode: 'FILL' }],
+      effects: [{ type: 'DROP_SHADOW', visible: true, color: { r: 0, g: 0, b: 0, a: 0.5 }, offset: { x: 0, y: 4 }, radius: 8 }] } });
+  effectNode.ancestorIds = ['s1'];
+  assert.throws(() => build(withAncestors([screen, effectNode]), { assets: [rasterAsset('effect1')] }),
+    /effects:DROP_SHADOW/, '含效果的位图节点必须炸出来');
+
+  const nodeBlend = imageNode('nb1', 's1', rect(765, 1793, 3840, 2560), {
+    style: { fills: [{ type: 'IMAGE', visible: true, scaleMode: 'FILL' }], blendMode: 'MULTIPLY' } });
+  nodeBlend.ancestorIds = ['s1'];
+  assert.throws(() => build(withAncestors([screen, nodeBlend]), { assets: [rasterAsset('nb1')] }),
+    /node-blend:MULTIPLY/, '节点级混合模式必须炸出来');
+});
+
+test('复审收口：NORMAL 混合模式纯位图节点照常渲染（不误伤）', () => {
+  const screen = node('s1', 'FRAME', 'sec', null, rect(0, 0, 3840, 2143), { name: 'sec/1', label: '1' });
+  screen.ancestorIds = [];
+  const okNode = imageNode('ok1', 's1', rect(765, 1793, 3840, 2560), {
+    style: { fills: [{ type: 'IMAGE', visible: true, scaleMode: 'FILL', blendMode: 'NORMAL' }], blendMode: 'PASS_THROUGH' } });
+  okNode.ancestorIds = ['s1'];
+  const built = build(withAncestors([screen, okNode]), { assets: [rasterAsset('ok1')] });
+  assert.match(built.files['cn.html'], /<img class="raster-art"/, 'NORMAL/PASS_THROUGH 照常渲染');
+});

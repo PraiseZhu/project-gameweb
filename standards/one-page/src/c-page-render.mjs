@@ -792,7 +792,18 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           // 无名 IMAGE 填充形状：抽取期已登记整框切图并进 C1 素材包，位图内
           // 容按原样光栅渲染（真稿左阶段底图）。先于 visualOnly 判定——IMAGE
           // 填充永远走不进矢量内联路径。
-          else if (assets.has(item.id)) out.push(item);
+          else if (assets.has(item.id)) {
+            // 生成层最后防线（复审收口）：混合模式与效果不允许借切图路径豁
+            // 免显式失败——抽取期登记已拦截，此处防清单被修补/手写后绕过。
+            const style = item.style ?? {};
+            const badFillBlend = (style.fills ?? []).some((fill) => fill && fill.visible !== false
+              && fill.blendMode && fill.blendMode !== 'NORMAL' && fill.blendMode !== 'PASS_THROUGH');
+            const badNodeBlend = Boolean(style.blendMode && style.blendMode !== 'NORMAL' && style.blendMode !== 'PASS_THROUGH');
+            const badEffects = (style.effects ?? []).filter((effect) => effect && effect.visible !== false).map((effect) => effect.type);
+            if (badFillBlend || badNodeBlend || badEffects.length) throw new Error('C2 位图切图节点含不支持的混合模式/效果，不允许静默丢弃：' + end + ' / ' + item.id
+              + '（' + [badFillBlend ? 'fill-blend' : '', badNodeBlend ? 'node-blend:' + style.blendMode : '', badEffects.length ? 'effects:' + badEffects.join('+') : ''].filter(Boolean).join(' ') + '）');
+            out.push(item);
+          }
           // 切图零件（fixed-asset-child / slice-child 等已决意随父图栅格化的子层）不参与
           // 原语渲染也不走失败判定——它们随父节点整框切图，不是丢内容（issue #240 边界）。
           else if (visualOnly(item, owner, pool)) {
