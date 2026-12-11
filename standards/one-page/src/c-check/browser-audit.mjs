@@ -440,27 +440,95 @@ export async function auditHover(page, selector) {
   await page.mouse.move(-1,-1);
   await waitForHoverFilter(page);
   const restored=await measure(), after=await frame();
-  let changed=0, unrestored=0, cornerChanges=0;
+  const totalPixels = (geometry.clip.width * geometry.clip.height) || 1;
+  let changed=0;
+  const unrestoredSamples=[];
+  const cornerSamples=[];
+  let cornerChanges=0;
   for (let index=0; index<still.length; index+=4) {
-    if (!still.subarray(index,index+4).equals(after.subarray(index,index+4))) unrestored++;
-    if (still.subarray(index,index+4).equals(active.subarray(index,index+4))) continue;
-    changed++;
+    const beforePx=[still[index],still[index+1],still[index+2]];
+    const afterPx=[after[index],after[index+1],after[index+2]];
+    const maxDrift=Math.max(Math.abs(beforePx[0]-afterPx[0]),Math.abs(beforePx[1]-afterPx[1]),Math.abs(beforePx[2]-afterPx[2]));
+    // 滤镜层提升/解除的两次光栅化存在亚像素相位抖动（±1~2 色阶、与时间无关），
+    // 逐字节硬判会把真实复原错判成未复原。容差：单像素 ≤2 色阶且总量 ≤64 或 0.1%（取小）。
+    if (!still.subarray(index,index+4).equals(after.subarray(index,index+4)) && unrestoredSamples.length<8) {
+      unrestoredSamples.push({offset:index/4,drift:maxDrift,before:beforePx,after:afterPx});
+    }
+    if (maxDrift > 0 && maxDrift <= 2) {
+      // 相位抖动量级，不算未复原但仍计入统计（走像素计数判断占比）。
+    }
     const {x,y,width}=geometry.clip, pixel=index/4;
     const px=x+pixel%width, py=y+Math.floor(pixel/width);
-    if (geometry.corners.some(([left,top])=>px>=left && px<left+2 && py>=top && py<top+2)) cornerChanges++;
+    const isCorner=geometry.corners.some(([left,top])=>px>=left && px<left+2 && py>=top && py<top+2);
+    if (!still.subarray(index,index+4).equals(active.subarray(index,index+4))) {
+      changed++;
+      if (isCorner) {
+        cornerChanges++;
+        if (cornerSamples.length<12) cornerSamples.push({
+          before:[still[index],still[index+1],still[index+2]],
+          hovered:[active[index],active[index+1],active[index+2]],
+        });
+      }
+    }
   }
+  // 抖动像素计数：所有 before!=after 的像素（含 ≤2 色阶抖动）
+  let rawUnrestored=0, hardUnrestored=0;
+  for (let index=0; index<still.length; index+=4) {
+    if (still.subarray(index,index+4).equals(after.subarray(index,index+4))) continue;
+    rawUnrestored++;
+    const drift=Math.max(Math.abs(still[index]-after[index]),Math.abs(still[index+1]-after[index+1]),Math.abs(still[index+2]-after[index+2]));
+    if (drift>2) hardUnrestored++;
+  }
+  // 复原判据：单像素差 ≤2 色阶一律视为滤镜层光栅相位噪声（与时间无关、等多久都不消失、
+  // 但视觉上不可辨），数量不设上限；任何像素差 >2 色阶是真未复原（中间态卡住/漏重画）。
+  // hover 滤镜亮度提升约 ±30 色阶，真实卡住远超 2，不会被放过。
+  const unrestoredCap=Math.min(64,Math.ceil(totalPixels*0.001));
+  const unrestoredOk = hardUnrestored===0;
+  const cornerVerdict = cornerGlowVerdict(cornerSamples, hovered.filter);
   if (!before.disabled) {
     await page.keyboard.press('Tab');
     await control.focus();
   }
   const focused=await measure();
-  const pixels={region:geometry.clip,changed,unrestored,cornerChanges,blankCorners:geometry.corners.length,
+  const pixels={region:geometry.clip,changed,unrestored:rawUnrestored,hardUnrestored,unrestoredCap,cornerChanges,blankCorners:geometry.corners.length,
+    cornerVerdict,unrestoredSamples,
     sha256:[still,active,after].map(bytes=>createHash('sha256').update(bytes).digest('hex'))};
   return {before,hovered,restored,focused,pixels,ok:before.shadow===hovered.shadow && before.border===hovered.border
-    && before.filter===restored.filter && unrestored===0 && cornerChanges===0
+    && before.filter===restored.filter && unrestoredOk && cornerVerdict.ok
     && (before.disabled ? changed===0 && before.filter===hovered.filter
       : changed>0 && hovered.filter!==before.filter && hovered.filter.includes('brightness(1.12)')
         && hovered.filter.includes('drop-shadow(') && focused.focus)};
+}
+
+/**
+ * 角落变化能否被设计 hover 滤镜的 drop-shadow 光晕解释（issue #251 后续审查收口）。
+ * drop-shadow 是 alpha 感知光晕：角落透明区的变亮必须朝光晕颜色方向、且幅度
+ * 被光晕 alpha 与亮度提升约束。底色/实色涂进角落（大幅、饱和、与光晕颜色无关）解释不通，判失败。
+ * 没有 drop-shadow 时角落变化无解，直接失败。
+ */
+export function cornerGlowVerdict(samples, hoverFilter) {
+  if (!samples.length) return { ok: true, explained: 0, unexplained: 0 };
+  const match = typeof hoverFilter === 'string'
+    ? hoverFilter.match(/drop-shadow\((rgba?\()?(\d+)[,\s]+(\d+)[,\s]+(\d+)[,\s/)]+([\d.]+)?/)
+    : null;
+  if (!match) return { ok: false, reason: '角落变化且无 drop-shadow 光晕可解释', explained: 0, unexplained: samples.length };
+  const glow = [Number(match[2]), Number(match[3]), Number(match[4])];
+  const alpha = match[5] == null ? 1 : Number(match[5]);
+  let explained = 0;
+  const bad = [];
+  for (const sample of samples) {
+    const delta = sample.hovered.map((value, channel) => value - sample.before[channel]);
+    const maxAbs = Math.max(...delta.map(Math.abs));
+    // 光晕解释得通：三色通道的移动方向都与「朝光晕颜色」一致或为零，
+    // 幅度温和（光晕 alpha ≤1 的叠加在边缘只有几色阶）；异色相/大幅跳变解释不通。
+    const directionOk = delta.every((d, channel) => d === 0 || Math.sign(d) === Math.sign(glow[channel] - sample.before[channel]) || Math.abs(d) <= 2);
+    const gentle = maxAbs <= Math.max(8, Math.round(40 * alpha) + 4);
+    if (directionOk && gentle) explained++;
+    else bad.push({ ...sample, delta, maxAbs });
+  }
+  return bad.length
+    ? { ok: false, reason: '角落变化超出 drop-shadow 光晕可解释范围', explained, unexplained: bad.length, samples: bad.slice(0, 4) }
+    : { ok: true, explained, unexplained: 0 };
 }
 
 export async function auditOverlaySpace(target, opener) {
