@@ -385,26 +385,39 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
         returnTo: '工具',
       }));
     }
+    const headerRows = identified.autoSegments?.length
+      ? identified.autoSegments.map((seg) => seg.row)
+      : [0];
     questions.push({
       type: 'l10n-columns',
       object: '翻译表语言列',
       componentKey: 'l10n-columns',
       locations: [],
       options: [
-        ...identified.columns.map((col) => ({ id: `col-${col.index}`, lang: col.lang, header: col.header, index: col.index })),
-        ...identified.unknown.map((col) => ({ id: `col-${col.index}`, lang: null, header: col.header, index: col.index })),
+        ...(identified.autoSegments ?? []).flatMap((seg) => seg.columns.flatMap((col) => col.indices.map((index) => ({
+          id: `col-${seg.row}-${index}`,
+          lang: col.lang,
+          header: col.header,
+          index,
+          row: seg.row,
+        })))),
+        ...identified.columns.map((col) => ({ id: `col-0-${col.index}`, lang: col.lang, header: col.header, index: col.index, row: 0 })),
+        ...identified.unknown.map((col) => ({ id: `col-${col.row ?? 0}-${col.index}`, lang: null, header: col.header, index: col.index, row: col.row ?? 0 })),
         ...identified.duplicates.flatMap((row) => row.columns.map((col) => ({
-          id: `col-${col.index}`,
+          id: `col-0-${col.index}`,
           lang: row.lang,
           header: col.header,
           index: col.index,
+          row: 0,
           duplicate: true,
         }))),
       ],
       suggested: null,
-      prompt: '表头语言列无法唯一识别，请确认每列对应哪种语言（同一语言多列请勾选本次使用的列）。',
+      prompt: identified.segmented
+        ? '表头按段识别，无法唯一确认。请对每段表头标注各列语言（认不出的列标记 skip）；同一语言占两列的保留两列。'
+        : '表头语言列无法唯一识别，请确认每列对应哪种语言（同一语言多列请勾选本次使用的列）。',
       splitAllowed: false,
-      fingerprint: sha256Hex({ type: 'l10n-columns', headers: unwrapped.values[0] }),
+      fingerprint: sha256Hex({ type: 'l10n-columns', headers: headerRows.map((row) => unwrapped.values[row] ?? []) }),
     });
     return { questions, translations, problems };
   }
@@ -439,6 +452,7 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
   const matched = matchTranslations({
     values: unwrapped.values,
     columns: identified.columns,
+    segments: identified.segments ?? null,
     batches,
     selectedBatchIds: selectedIds,
     texts,

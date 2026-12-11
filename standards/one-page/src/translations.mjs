@@ -60,6 +60,190 @@ export function validateConfirmedColumns(header, confirmed) {
   return { ok: true, columns };
 }
 
+// ---------- 按段表头（#249） ----------
+// 表头行由模型/人确认，代码只做硬校验。自动发现只做非破坏性的初步提示：
+// 一行里有 ≥2 个语言别名格即候选表头行；语言格右侧紧邻的空格算该语言的成对延续列
+// （如阶段二导航行的「导航名 + 按钮文字」两列）。延续列与首列属于同一语言，
+// 读取时按位置对齐（cn 取本组第 k 个非空格，其他语言也取本组第 k 个非空格）。
+
+function headerRowScan(values, rowIndex) {
+  const row = values?.[rowIndex] || [];
+  const cols = [];
+  const unknown = [];
+  for (let i = 0; i < row.length; i += 1) {
+    const cell = row[i];
+    if (cell == null || String(cell).trim() === '') continue;
+    const lang = headerLang(cell);
+    if (!lang) unknown.push({ index: i, header: String(cell) });
+    else cols.push({ index: i, lang, header: String(cell) });
+  }
+  return { cols, unknown, width: row.length };
+}
+
+function expandPairs(row, cols) {
+  // 语言格右侧紧邻的空格（不是任何已知语言的表头格）归为该语言的延续列。
+  const claimed = new Set(cols.map((col) => col.index));
+  return cols.map((col) => {
+    const indices = [col.index];
+    // 成对延续列至多一个（如导航行的「导航名 + 按钮文字」），不吞噬表尾的空列区。
+    const next = col.index + 1;
+    if (!claimed.has(next) && next < row.length && (row[next] == null || String(row[next]).trim() === '')) {
+      indices.push(next);
+    }
+    return { lang: col.lang, indices, header: col.header };
+  });
+}
+
+export function detectHeaderRows(values) {
+  // 返回候选表头行号（行内 ≥2 个不同语言别名格）。只读 values，不猜内容语义。
+  const rows = [];
+  const scanLimit = Math.min(values?.length ?? 0, 400);
+  for (let r = 0; r < scanLimit; r += 1) {
+    const { cols } = headerRowScan(values, r);
+    if (new Set(cols.map((col) => col.lang)).size >= 2) rows.push(r);
+  }
+  return rows;
+}
+
+export function segmentsFromConfirmed(values, confirmedColumns) {
+  // 人确认格式（扁平，向后兼容旧卡）：每行 {index, lang}，可选 row（表头行号，默认 0）、skip: true。
+  // 输出段结构：[{ row, end, columns: [{lang, indices, header}] }]，end 为下一段表头行号（含）。
+  const active = (confirmedColumns || []).filter((col) => !col.skip);
+  const rows = [...new Set(active.map((col) => (Number.isInteger(col.row) ? col.row : 0)))].sort((a, b) => a - b);
+  const segments = rows.map((row, i) => {
+    const inRow = active.filter((col) => (Number.isInteger(col.row) ? col.row : 0) === row);
+    const headerRow = values[row] || [];
+    const byLang = new Map();
+    for (const col of inRow) {
+      if (!byLang.has(col.lang)) byLang.set(col.lang, []);
+      byLang.get(col.lang).push(col.index);
+    }
+    const columns = [...byLang.entries()].map(([lang, idx]) => ({
+      lang,
+      // 保留确认顺序：第一列必须是表头语言格，其后是成对/附加列（表头格为空）。
+      indices: [...idx],
+      header: headerRow[idx[0]] != null ? String(headerRow[idx[0]]) : '',
+    }));
+    return { row, end: rows[i + 1] ?? values.length, columns };
+  });
+  return segments;
+}
+
+export function validateSegments(values, segments) {
+  // 硬校验：表头格确实是对应语言名（延续列须为空格）、列号在表内、各段行区间不重叠、
+  // 每段恰好一个 cn 语言组。
+  for (let s = 0; s < segments.length; s += 1) {
+    const seg = segments[s];
+    if (!Number.isInteger(seg.row) || seg.row < 0 || seg.row >= values.length) {
+      return { ok: false, reason: `段表头行不存在：${seg.row}` };
+    }
+    if (s && segments[s - 1].row >= seg.row) {
+      return { ok: false, reason: '段表头行必须递增且不重叠' };
+    }
+    const headerRow = values[seg.row] || [];
+    const seenCols = new Set();
+    for (const col of seg.columns) {
+      if (!LANG_CODE_SET.has(col.lang)) return { ok: false, reason: `语言码不合法：${col.lang}` };
+      for (const index of col.indices) {
+        if (!Number.isInteger(index) || index < 0 || index >= headerRow.length) {
+          return { ok: false, reason: `列索引不存在：${seg.row} 行 ${index} 列` };
+        }
+        if (seenCols.has(index)) return { ok: false, reason: `列索引重复：${index}` };
+        seenCols.add(index);
+      }
+      const first = headerRow[col.indices[0]];
+      if (headerLang(first) !== col.lang) {
+        return { ok: false, reason: `表头格不是对应语言名：${seg.row} 行 ${col.indices[0]} 列（${JSON.stringify(first)}）` };
+      }
+      for (const extra of col.indices.slice(1)) {
+        const cell = headerRow[extra];
+        if (cell != null && String(cell).trim() !== '') {
+          return { ok: false, reason: `延续列表头格必须为空：${seg.row} 行 ${extra} 列（${JSON.stringify(cell)}）` };
+        }
+      }
+    }
+    const cnCount = seg.columns.filter((col) => col.lang === 'cn').length;
+    if (cnCount !== 1) return { ok: false, reason: `第 ${s + 1} 段必须有且只有一个 cn 源列` };
+  }
+  return { ok: true };
+}
+
+function autoSegments(values) {
+  // 自动发现段表头（初步提示，人未确认时只在无歧义时直接使用）。
+  const rows = detectHeaderRows(values);
+  if (!rows.length) {
+    // 兼容：没有多语言表头行时按第一行单列识别（旧单语言别名小表）。
+    const { cols, unknown } = headerRowScan(values, 0);
+    return { rows: [0], segments: cols.length ? [{ row: 0, end: values.length, columns: expandPairs(values[0] || [], cols) }] : [], unknown, auto: true };
+  }
+  const unknown = [];
+  const segments = rows.map((row, i) => {
+    const { cols, unknown: rowUnknown } = headerRowScan(values, row);
+    for (const u of rowUnknown) unknown.push({ ...u, row });
+    return { row, end: rows[i + 1] ?? values.length, columns: expandPairs(values[row] || [], cols) };
+  });
+  return { rows, segments, unknown, auto: true };
+}
+
+export function segmentOfRow(segments, rowIndex) {
+  for (const seg of segments) {
+    if (rowIndex > seg.row && rowIndex < seg.end) return seg;
+  }
+  return null;
+}
+
+export function segmentColumnsForRow(segments, rowIndex) {
+  return segmentOfRow(segments, rowIndex)?.columns ?? null;
+}
+
+function textsForLang(rowCells, column) {
+  // 语言组按列位序的非空格列表。
+  const texts = [];
+  for (const index of column.indices) {
+    const text = String(rowCells?.[index] ?? '');
+    if (text.trim()) texts.push(text);
+  }
+  return texts;
+}
+
+function rowTranslationHits(row, segments, cnColOf, targetLanguages) {
+  // 行按所在段的列映射展开：cn 组里每个非空格各成一条候选（成对列场景）。
+  // 其他语言按该 cn 格在本行非空 cn 格中的位序（按列号排序后的名次）取同位序译文列：
+  // 如导航行 cn 第 1 格（导航名）对其他语言第 1 列、cn 第 2 格（按钮文字）对其他语言第 2 列。
+  const seg = segmentOfRow(segments, row.row);
+  if (!seg) return [];
+  const cn = cnColOf(seg);
+  if (!cn) return [];
+  const cnCells = [];
+  for (const index of cn.indices) {
+    const text = String(row.cells?.[index] ?? '');
+    if (text.trim()) cnCells.push({ index, text });
+  }
+  if (!cnCells.length) return [];
+  cnCells.sort((a, b) => a.index - b.index);
+  const targets = new Set(targetLanguages || []);
+  const hits = [];
+  for (let rank = 0; rank < cnCells.length; rank += 1) {
+    const byLang = {};
+    for (const col of seg.columns) {
+      if (col.lang === 'cn' || !targets.has(col.lang)) continue;
+      const texts = textsForLang(row.cells, col);
+      if (!texts.length) continue;
+      const picked = texts[Math.min(rank, texts.length - 1)];
+      if (picked.trim()) byLang[col.lang] = picked;
+    }
+    hits.push({ cnText: cnCells[rank].text, byLang, pickIndex: rank });
+  }
+  // cn 组多格文本相同（镜像列）时去重，避免同文同译变成“多种译法”。
+  const seen = new Set();
+  return hits.filter((hit) => {
+    const key = hit.cnText + '\u0000' + canonicalJson(hit.byLang);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
 function headerLang(cell) {
   const text = String(cell ?? '').trim();
   if (!text) return null;
@@ -91,8 +275,7 @@ export function unwrapSnapshot(raw) {
   return null;
 }
 
-export function identifyLanguageColumns(values, confirmed = null) {
-  const header = values?.[0] || [];
+function flatDetected(header) {
   const detected = [];
   const unknown = [];
   for (let i = 0; i < header.length; i += 1) {
@@ -102,6 +285,12 @@ export function identifyLanguageColumns(values, confirmed = null) {
     if (!lang) unknown.push({ index: i, header: String(cell) });
     else detected.push({ index: i, lang, header: String(cell) });
   }
+  return { detected, unknown };
+}
+
+export function identifyLanguageColumns(values, confirmed = null) {
+  const header = values?.[0] || [];
+  const { detected, unknown } = flatDetected(header);
   const byLang = new Map();
   for (const col of detected) {
     if (!byLang.has(col.lang)) byLang.set(col.lang, []);
@@ -111,8 +300,12 @@ export function identifyLanguageColumns(values, confirmed = null) {
     .filter(([, cols]) => cols.length > 1)
     .map(([lang, cols]) => ({ lang, columns: cols }));
 
+  const needsSegments = detectHeaderRows(values).length > 1
+    || (detectHeaderRows(values).length === 1 && detectHeaderRows(values)[0] !== 0);
+
   if (confirmed?.columns) {
-    const validated = validateConfirmedColumns(header, confirmed.columns);
+    const segments = segmentsFromConfirmed(values, confirmed.columns);
+    const validated = validateSegments(values, segments);
     if (!validated.ok) {
       return {
         ok: false,
@@ -121,9 +314,40 @@ export function identifyLanguageColumns(values, confirmed = null) {
         columns: detected,
         unknown,
         duplicates,
+        segmented: needsSegments,
       };
     }
-    return { ok: true, columns: validated.columns, unknown: [], duplicates: [] };
+    const flat = [];
+    for (const seg of segments) {
+      for (const col of seg.columns) {
+        for (const index of col.indices) {
+          flat.push({
+            index,
+            lang: col.lang,
+            header: (values[seg.row] || [])[index] != null ? String((values[seg.row] || [])[index]) : col.header,
+            row: seg.row,
+          });
+        }
+      }
+    }
+    return { ok: true, columns: flat, segments, unknown: [], duplicates: [], segmented: segments.length > 1 || segments[0]?.row !== 0 };
+  }
+
+  if (needsSegments) {
+    // 多段/首行非表头：自动发现只做提示，必须出卡由人确认，不静默猜。
+    const auto = autoSegments(values);
+    return {
+      ok: false,
+      need: 'l10n-columns',
+      columns: detected,
+      unknown: [...unknown, ...auto.unknown],
+      duplicates,
+      segmented: true,
+      autoSegments: auto.segments.map((seg) => ({
+        row: seg.row,
+        columns: seg.columns.map((col) => ({ lang: col.lang, indices: col.indices, header: col.header })),
+      })),
+    };
   }
 
   if (unknown.length || duplicates.length) {
@@ -241,23 +465,58 @@ export function classifyCompleteness(byLang, targetLanguages = []) {
   return { kind: 'empty', byLang: {}, missingLanguages: targets };
 }
 
-function translationsForSource(source, rows, columns, cnIndex, targetLanguages) {
+function normalizeSegmentsForLookup(values, columns, segments) {
+  // 统一为段结构。segments 缺省时把扁平 columns 合成单段（row 0 或列上的 row 字段），向后兼容。
+  if (Array.isArray(segments) && segments.length) return segments;
+  const cols = Array.isArray(columns) ? columns : [];
+  const grouped = new Map();
+  for (const col of cols) {
+    const row = Number.isInteger(col.row) ? col.row : 0;
+    const key = row + ':' + col.lang;
+    if (!grouped.has(key)) grouped.set(key, { row, lang: col.lang, indices: [], header: col.header });
+    const indices = Number.isInteger(col.indices?.[0]) ? col.indices : [col.index];
+    for (const index of indices) if (!grouped.get(key).indices.includes(index)) grouped.get(key).indices.push(index);
+  }
+  const rows = [...new Set([...grouped.values()].map((col) => col.row))].sort((a, b) => a - b);
+  return rows.map((row, i) => ({
+    row,
+    end: rows[i + 1] ?? values.length,
+    columns: [...grouped.values()].filter((col) => col.row === row)
+      .map((col) => ({ lang: col.lang, indices: col.indices, header: col.header ?? '' })),
+  }));
+}
+
+function translationsForSource(source, rows, columns, cnIndex, targetLanguages, segments = null, values = null) {
   const exact = [];
   const normalized = [];
   const targets = new Set(targetLanguages || []);
-  for (const row of rows) {
-    const cn = rowText(row.cells, cnIndex);
-    const basis = sentenceMatchBasis(source, cn);
-    if (!basis) continue;
-    const byLang = {};
-    for (const col of columns) {
-      if (col.lang === 'cn' || !targets.has(col.lang)) continue;
-      const text = rowText(row.cells, col.index);
-      if (text.trim()) byLang[col.lang] = text;
+  if (!segments) {
+    for (const row of rows) {
+      const cn = rowText(row.cells, cnIndex);
+      const basis = sentenceMatchBasis(source, cn);
+      if (!basis) continue;
+      const byLang = {};
+      for (const col of columns) {
+        if (col.lang === 'cn' || !targets.has(col.lang)) continue;
+        const text = rowText(row.cells, col.index);
+        if (text.trim()) byLang[col.lang] = text;
+      }
+      const hit = { row: row.row, batchId: row.batchId, basis, byLang, source: cn };
+      if (basis === 'exact') exact.push(hit);
+      else normalized.push(hit);
     }
-    const hit = { row: row.row, batchId: row.batchId, basis, byLang, source: cn };
-    if (basis === 'exact') exact.push(hit);
-    else normalized.push(hit);
+    return { exact, normalized };
+  }
+  const cnColOf = (seg) => seg.columns.find((col) => col.lang === 'cn');
+  for (const row of rows) {
+    const candidates = rowTranslationHits(row, segments, cnColOf, targets);
+    for (const candidate of candidates) {
+      const basis = sentenceMatchBasis(source, candidate.cnText);
+      if (!basis) continue;
+      const hit = { row: row.row, batchId: row.batchId, basis, byLang: candidate.byLang, source: candidate.cnText };
+      if (basis === 'exact') exact.push(hit);
+      else normalized.push(hit);
+    }
   }
   return { exact, normalized };
 }
@@ -313,20 +572,23 @@ export function matchTranslations({
   selectedBatchIds,
   texts,
   targetLanguages,
+  segments = null,
 }) {
   const cnCol = columns.find((col) => col.lang === 'cn');
   if (!cnCol) {
     return { ok: false, reason: '没有中文列' };
   }
+  const lookupSegments = normalizeSegmentsForLookup(values, columns, segments);
   const targets = Array.isArray(targetLanguages)
     ? targetLanguages
     : (columns || []).map((col) => col.lang).filter((lang) => lang && lang !== 'cn');
-  const rows = rowsForSelectedBatches(values, batches, selectedBatchIds);
+  const rows = rowsForSelectedBatches(values, batches, selectedBatchIds)
+    .filter((row) => segmentOfRow(lookupSegments, row.row));
   const matched = [];
   const pending = [];
   const choices = [];
   for (const item of texts) {
-    const hits = translationsForSource(item.characters, rows, columns, cnCol.index, targets);
+    const hits = translationsForSource(item.characters, rows, columns, cnCol.index, targets, lookupSegments, values);
     const pool = [...hits.exact, ...hits.normalized];
     if (!pool.length) {
       pending.push({
