@@ -150,7 +150,7 @@ async function auditRound(options, round) {
     } else findings.push(finding('D02', 'handoff', 'not_run', checked.message ?? 'B3 不属于这份 C2'));
   } else findings.push(finding('D02', 'handoff', 'not_run', '需要同版 B3 清单独立对账，不能仅凭 C2 追溯自证'));
   let references = [];
-  try { references = checkedReferences(options.references, options.referencesSha256, meta, pack, findings, tweaks, fileVersion, config, referenceInventories, JSON.parse(obligationBytes ?? 'null')); }
+  try { references = checkedReferences(options.references, options.referencesSha256, meta, pack, findings, tweaks, fileVersion, config, referenceInventories, JSON.parse(obligationBytes ?? 'null'), referenceHandoff?.payloads?.has(PACK_FILES.translations) ? JSON.parse(referenceHandoff.payloads.get(PACK_FILES.translations)) : null); }
   catch (error) { findings.push(finding('D04', 'references', 'not_run', error.message)); }
   let navigationSelection;
   const navigationCases=references.filter(item=>item.navigationSelection);
@@ -354,9 +354,14 @@ async function auditRound(options, round) {
   const current = checkPage({ pack, scopeVersion, expectVersion });
   if (!current.ok) throw new Error('检查期间成品改变：' + current.reason);
   const notRun = notRunOf(findings);
+  // 外语分流弹窗核验义务（issue #251 后续批）：C3 已完成开层/懒加载/几何结构核验，
+  // 像素核验因基础语言页缺外语真实字形而移交 E。机器可核清单进报告体，
+  // E 的 runEBuild/闭环闸必须逐条消费，缺一条即 build 失败，绝不允许静默跳过。
+  const deferredOverlayProofs = browser.deferredOverlays ?? [];
   const body = { schema: 'onepage-c-single-page/v1', status: problems.length ? 'fail' : 'pass', notRun, round,
     ...(waiverEvidence ? { waivers: waiverEvidence } : {}),
-    pageVersion: meta.version, scopeVersion, files: meta.files, findings, ...(obligations ? {obligations} : {}), ...(navigationSelection ? {navigationSelection} : {}), ...(indicatorEvidence ? {indicatorEvidence} : {}), pagingSamples, motionSkipped, coverage: summarizeChecks(findings), evidence: { ...evidence }, pixels: browser.screenshots };
+    pageVersion: meta.version, scopeVersion, files: meta.files, findings, ...(obligations ? {obligations} : {}), ...(navigationSelection ? {navigationSelection} : {}), ...(indicatorEvidence ? {indicatorEvidence} : {}), pagingSamples, motionSkipped, coverage: summarizeChecks(findings), evidence: { ...evidence }, pixels: browser.screenshots,
+    ...(deferredOverlayProofs.length ? { deferredOverlayProofs } : {}) };
   const version = sha256Hex(body);
   write(REPORT, json({ ...body, version }));
   const stage = json(buildStageRecord({ stage: 'C', round: round + 1, inputs: inputBinding(meta),

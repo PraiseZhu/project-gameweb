@@ -77,7 +77,7 @@ export function composeDisabledArrows(source, background, layers) {
   return PNG.sync.write(bright);
 }
 
-export function checkedReferences(path, digest, meta, pack, findings, tweaks = [], fileVersion, config, inventories, obligations) {
+export function checkedReferences(path, digest, meta, pack, findings, tweaks = [], fileVersion, config, inventories, obligations, translations = null) {
   if (!path) {
     for (const { screen, caseId } of pixelScope(meta)) findings.push(finding('D04', screen.domId + ':' + caseId, 'not_run', '缺同版必验视觉状态参考图；请先运行 npm run c:references 生成 references.json 并传入 --references/--references-sha256'));
     return [];
@@ -121,7 +121,8 @@ export function checkedReferences(path, digest, meta, pack, findings, tweaks = [
       throw new Error('弹窗参考图 PNG 尺寸与视口不符');
     }
     overlayRefs.push({ ...item, reference, domId: item.overlayId, screenId: item.overlayId, caseId: 'overlay',
-      viewport, frameWidth: viewport.width, frameHeight: viewport.height });
+      viewport, frameWidth: viewport.width, frameHeight: viewport.height,
+      scopeTargets: translations?.targetLanguages ?? [] });
   }
   for (const row of expectedOverlays) {
     if (!seenOverlays.has(row.overlayId)) {

@@ -42,7 +42,7 @@ export function previousLocaleLocks(options, { meta, targets, inputs }) {
   const { localeLocks, localeLocksSha256, previousE, previousEVersion, scopeVersion } = options;
   if ([localeLocks,localeLocksSha256,previousE,previousEVersion].every((value) => value === undefined)) return (css) => css;
   need(localeLocks && localeLocksSha256 && previousE && previousEVersion, '需要完整的旧 E 与 F 锁交接');
-  const previous = checkEEntry(previousE, { expectedStage:'E', expectedOutputVersion:previousEVersion,scopeVersion });
+  const previous = checkEEntry(previousE, { expectedStage:'E', expectedOutputVersion:previousEVersion,scopeVersion, check:options.check, targets });
   need(previous.ok, previous.reason);
   const bytes = readRegular(dirname(localeLocks), basename(localeLocks));
   need(byteDigest(bytes) === localeLocksSha256, 'F 手调文件摘要不匹配');

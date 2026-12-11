@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -10,7 +10,8 @@ import { readRegular } from '../c-check/evidence.mjs';
 import { sha256Hex } from '../canonical.mjs';
 import { byteDigest, PACK_FILES } from '../handoff-check.mjs';
 import { buildStageRecord } from '../stage-record.mjs';
-import { checkEEntry, checkInputs, E_BROWSER_RULE, E_KIND, E_MANIFEST, E_SCHEMA, E_STAGE, equal, fileHashes, languageFilterCases, measureLocale, need } from './e-check.mjs';
+import { assertOverlayProofCoverage, checkEEntry, checkInputs, E_BROWSER_RULE, E_KIND, E_MANIFEST, E_SCHEMA, E_STAGE, equal, fileHashes, languageFilterCases, measureLocale, need } from './e-check.mjs';
+import { measureOverlayProofs } from './overlay-proof.mjs';
 import { previousLocaleLocks } from '../f-locale-locks.mjs';
 import { fitGroup, fitGroups, localeSelector } from './locale-css-fit.mjs';
 import { localeConfig, localeHtml, localeRuntime, parseConfig, payloadJson, prepareLocale, regionalActions } from './locale-html.mjs';
@@ -80,13 +81,49 @@ export function verifyLocaleImage(base, next, id) {
   return next.path;
 }
 
+/**
+ * 载入并校验外语弹窗参考图（issue #251 后续批闭环）。references.json 必须与 meta 同语言、
+ * 同范围、同 B3 版本绑定，index screens 中每个弹窗条目 sha 与文件一致；返回
+ * { overlayId → { ...obligation, reference(bytes) } } 。有义务而未传参考即 throw，绝不静默跳过。
+ */
+export function loadOverlayReferences({ options, meta, obligations }) {
+  // 无义务时整段跳过（向后兼容）：不强制 references 参数。
+  if (!obligations.length) return new Map();
+  need(options.references && isDigestLike(options.referencesSha256), '有外语弹窗核验义务，必须提供 --references/--references-sha256');
+  const bytes = readFileSync(resolve(options.references));
+  need(byteDigest(bytes) === options.referencesSha256, '参考索引 SHA-256 不符');
+  const index = JSON.parse(bytes);
+  need(index.schema === 'onepage-pixel-reference/v1' && index.baseLanguage === meta.baseLanguage
+    && index.scopeVersion === meta.scopeVersion && index.b3Digest === meta.b3.digest
+    && Array.isArray(index.screens), '参考索引与成品未绑定同一语言、范围或 B3 版本');
+  const root = dirname(resolve(options.references));
+  const entries = new Map();
+  for (const row of obligations) {
+    const items = index.screens.filter((item) => typeof item?.overlayId === 'string' && item.overlayId === row.overlayId);
+    need(items.length === 1 && items[0].end === row.end && items[0].nodeId === row.nodeId
+      && items[0].sha256 === row.figmaReferenceSha256 && typeof items[0].path === 'string'
+      && items[0].viewport?.width === row.viewport.width && items[0].viewport?.height === row.viewport.height,
+      '外语弹窗参考条目缺失或与 C3 义务不符：' + row.overlayId);
+    const reference = readRegular(root, items[0].path);
+    need(byteDigest(reference) === items[0].sha256, '外语弹窗参考图 SHA-256 不符：' + row.overlayId);
+    entries.set(row.overlayId, { ...row, reference, referencePath: items[0].path });
+  }
+  return entries;
+}
+
+const isDigestLike = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+
 export async function runEBuild(options = {}) {
   let scratch;
   let lock;
   const guide = {};
   try {
-    const { meta, targets, b3, inputs } = checkInputs(options);
+    const { meta, targets, b3, inputs, overlayObligations = [] } = checkInputs(options);
     if (!targets.length) return { ok:true, result:'skipped', reason:'D 已确认的范围没有目标外语' };
+    // 外语弹窗核验义务（C3 deferred）：按语言分组并校验参考图——后续测量与闭环闸共用。
+    const overlayRefs = loadOverlayReferences({ options, meta, obligations: overlayObligations });
+    const overlayJobs = new Map(targets.map((lang) => [lang, overlayObligations
+      .filter((row) => row.languages.includes(lang)).map((row) => overlayRefs.get(row.overlayId))]));
     const locks = previousLocaleLocks(options, { meta, targets, inputs });
     need(typeof options.runDir === 'string' && options.runDir, '必须指定独立 E 运行目录');
     const root = isolatedOutputRoot(options.runDir,
@@ -131,6 +168,7 @@ export async function runEBuild(options = {}) {
     const { browser } = await launchChromium(null, { headless:true });
     const observations = {};
     const screenshots = [];
+    const overlayProofs = [];
     try {
       const context = await browser.newContext({ serviceWorkers:'block' });
       try {
@@ -172,14 +210,39 @@ export async function runEBuild(options = {}) {
           }
           saveCss();
         }
+        // 外语弹窗像素核验（C3 deferred 义务消费）：必须在排版收敛（最终 CSS）后测量——
+        // 排版调整会移动/缩放文字，拿旧排版截图当证据就是假绿。fail 即 build 失败，绝不含糊。
+        const jobs = overlayJobs.get(locale.lang) ?? [];
+        if (jobs.length) {
+          const artifactFiles = new Map();
+          const proofs = await measureOverlayProofs({ browser, pageRoot: join(scratch, 'page'), lang: locale.lang,
+            deferredEntries: jobs, meta,
+            write: (entry, name, bytes) => {
+              const path = 'browser-screenshots/overlay-' + locale.lang + '-' + entry.overlayId + '-' + name;
+              artifactFiles.set(path, bytes);
+              return path;
+            } });
+          for (const [path, bytes] of artifactFiles) write(scratch, path, bytes);
+          for (const proof of proofs) {
+            overlayProofs.push({ lang: locale.lang, overlayId: proof.overlayId, end: proof.detail.end, nodeId: proof.detail.nodeId,
+              status: proof.status, figmaReferenceSha256: proof.detail.figmaReferenceSha256,
+              compositeSha256: proof.detail.compositeSha256 ?? null, fingerprint: proof.detail.fingerprint ?? null,
+              artifacts: proof.artifacts ? Object.fromEntries(['reference', 'actual', 'diff']
+                .map((role) => [role, 'browser-screenshots/overlay-' + locale.lang + '-' + proof.overlayId + '-' + role + '.png'])) : null,
+              detail: proof.detail });
+          }
+        }
       }
+      // 闭环闸：属于本批 targets 的每条义务必须已有 pass 结论，缺一条即 build 失败。
+      assertOverlayProofCoverage({ obligations: overlayObligations, targets, overlayProofs });
     } finally { await browser.close(); }
     const current = checkInputs(options);
     need(equal(current.inputs, inputs) && equal(current.meta.files, meta.files), '上游在制作中发生变化');
     write(scratch, 'locale-guide.json', json(guide));
     write(scratch, 'locale-adjustments.json', json(Object.fromEntries(locales.map(({ lang, lists, locked }) => [lang, { locks:locked, adjustments:lists.adjustments }]))));
     write(scratch, 'browser-checks.json', json(observations));
-    write(scratch, 'browser-screenshots.json', json({ rule:E_BROWSER_RULE, reportSha256:byteDigest(Buffer.from(json(observations))), screenshots }));
+    write(scratch, 'browser-screenshots.json', json({ rule:E_BROWSER_RULE, reportSha256:byteDigest(Buffer.from(json(observations))), screenshots,
+      ...(overlayProofs.length ? { overlayProofs } : {}) }));
     const files = fileHashes(scratch);
     for (const [path, hash] of Object.entries(meta.files)) if (path !== 'page/css/locales.css') need(equal(files[path], hash), '批准成品被改动：' + path);
     const body = { schema:E_SCHEMA, scopeVersion:options.scopeVersion, baseLanguage:meta.baseLanguage, targets, inputs, exports, files };
@@ -188,7 +251,8 @@ export async function runEBuild(options = {}) {
     write(scratch, E_MANIFEST, manifest);
     write(scratch, E_STAGE, json(buildStageRecord({ stage:'E', round, inputs, result:'pass',
       output:{ kind:E_KIND, version, path:E_MANIFEST, digest:byteDigest(manifest) }, tools:[{ name:'e:build', version:E_SCHEMA, result:'pass' }] })));
-    const verified = checkEEntry(join(scratch, E_STAGE), { expectedStage:'E', expectedOutputVersion:version, scopeVersion:options.scopeVersion, beforePublish:true });
+    const verified = checkEEntry(join(scratch, E_STAGE), { expectedStage:'E', expectedOutputVersion:version, scopeVersion:options.scopeVersion, beforePublish:true,
+      check: options.check, targets });
     need(verified.ok, verified.reason);
     const pack = join(root, 'e.r' + round);
     options.beforePublish?.(join(pack,E_STAGE),readRegular(scratch,E_STAGE));
@@ -206,7 +270,8 @@ export async function runEBuild(options = {}) {
 const flags = { approval:'approval', 'approval-version':'approvalVersion', 'page-pack':'pagePack', 'page-version':'pageVersion', check:'check',
   'check-version':'checkVersion', 'scope-version':'scopeVersion', 'handoff-pack':'handoffPack', 'handoff-version':'handoffVersion',
   'consumer-contract':'consumerContract', 'assets-pack':'assetsPack', 'assets-version':'assetsVersion', 'assets-sha256':'assetsSha256', 'run-dir':'runDir',
-  'locale-locks':'localeLocks', 'locale-locks-sha256':'localeLocksSha256', 'previous-e':'previousE', 'previous-e-version':'previousEVersion' };
+  'locale-locks':'localeLocks', 'locale-locks-sha256':'localeLocksSha256', 'previous-e':'previousE', 'previous-e-version':'previousEVersion',
+  'references':'references', 'references-sha256':'referencesSha256' };
 
 export async function main(argv) {
   try {

@@ -145,7 +145,7 @@ export async function readyForCapture(page, selector) {
   }, selector);
 }
 
-async function liveTextProof(page, context, screen, meta) {
+export async function liveTextProof(page, context, screen, meta) {
   // 参考图由 Figma 渲染，文字全部栅格化为轮廓；浏览器里文字是 live 排版。
   // 两者字形光栅不可逐像素一致，所以凡屏内 live 文本节点（不落关键局部区域的除外）
   // 都要提供设计几何锚定的遮罩，否则文字区永远假红（issue #231-4）。
@@ -2149,7 +2149,7 @@ export function shapeRuntimeVerdict(facts) {
  * 复比，文字遮罩/豁免/阈值与 sec default 同一套口径。打不开、懒加载未完成、
  * 缺参考图一律 fail 或 not_run，绝不静默当作通过。
  */
-export async function auditOverlayReference({ page, context, overlayRef, hostScreen, meta, chromium, capture, add, screenshots, results = [] }) {
+export async function auditOverlayReference({ page, context, overlayRef, hostScreen, meta, chromium, capture, add, screenshots, results = [], deferredOverlays = null }) {
   const target = overlayRef.overlayId + ':overlay';
   auditLog('overlay-enter:' + overlayRef.overlayId);
   const ready = await enterScreenState(page, { end: overlayRef.end, domId: hostScreen.domId, selectedTabs: [] });
@@ -2219,12 +2219,78 @@ export async function auditOverlayReference({ page, context, overlayRef, hostScr
     expected: { width: expectedW, height: expectedH },
     actual: { x: geometry.x, y: geometry.y, width: geometry.width, height: geometry.height },
     fullscreen: geometry.fullscreen });
-  const overlayScreenshot = await page.screenshot({ animations: 'allow', scale: 'css' });
   const placement = overlayPlacement({ frameWidth: expectedW, frameHeight: expectedH,
     viewport: overlayRef.viewport, fullscreen: geometry.fullscreen });
+  // 外语分流弹窗（foreign-target）像素核验延后到 E（issue #251 后续批）：外语文字
+  // 只在对应语言页有正确字体与文案语境；基础语言页上字形必然回落系统字体，
+  // liveTextProof 的元素盒遮罩验证会炸，且即使遮住文字区，遮罩外围的笔画出血/字距
+  // 差也会让非文字区像素比对假红——字体相关的核验在 C3 结构性上做不出可靠结论。
+  // 这里只留结构核验（开层/懒加载/几何已照常入账），跳过合成与像素比对，写 pass 级
+  // deferred 义务移交 E 强制消费（闭环闸在 e-build/f-proof）。deferred 绝不算 fail
+  // 或 not_run：它是「结构核验通过 + 像素义务显式移交」的确定性结论。
+  // 路由判定（不是 verifyIn）：languages 含除 'direct' 外任何语言码即该弹窗是外语分流
+  // 目标（langTargets 命中）——其内容是该外语原文、基础页无对应字体，C3 结构性上无法
+  // 可靠像素核验。languages 只有 'direct' 的才是基础语言弹窗，C3 全量验。
+  const routed = overlayRef.languages?.some((lang) => lang !== 'direct');
+  let fontFallback = false;
+  let fontProbeError = null;
+  let liveText = [];
+  let liveTextError = null;
+  if (!routed) {
+    // 运行时字体事实判定：direct-only 弹窗仍可能是外语原文（translations 未覆盖的
+    // legal/分流文案直接编译进基础语言 HTML）。基础页字体已加载时逐一测量字形字体——
+    // 非自定义字体（系统回落）即 C3 无字体真相，必须移交 E。
+    fontFallback = await page.evaluate((id) => {
+      const host = document.getElementById(id);
+      if (!host) return false;
+      const nodes = [...host.querySelectorAll('p,span,div,h1,h2,h3')].filter((node) =>
+        node.checkVisibility() && (node.textContent ?? '').trim()
+        && [...node.childNodes].some((child) => child.nodeType === 3 && child.textContent.trim()));
+      for (const node of nodes) {
+        const style = getComputedStyle(node);
+        const copy = style.fontFamily.split(',')[0].replace(/["']/g, '').trim();
+        const loaded = [...document.fonts].some((face) => face.family === copy && face.status === 'loaded');
+        if (!loaded) return true;
+      }
+      return false;
+    }, overlayRef.overlayId).catch(() => false);
+    // 文字可验性预验：遮罩验证失败（墨迹越出设计盒、字体不对、溢出）即该弹窗的文字
+    // 在此页语境下无法像素核验——弹窗是文字主体，文字不可验就没有可比性，整体移交 E。
+    // 注意不静默：失败原因原文进 deferred 证据，E 页上若同样失败会再次抛出变 fail。
+    try {
+      liveText = await liveTextProof(page, context, { ...overlayRef, overlayNodeId: overlayRef.nodeId, nodeId: null }, meta);
+    } catch (error) {
+      liveTextError = error.message;
+    }
+  }
+  const deferred = routed || fontFallback || Boolean(liveTextError);
+  if (deferred) {
+    // verifyOn：路由弹窗用 langTargets 语言；direct-only 回落弹窗内容所属语言无法从
+    // 路由推出，逐目标语言页试验（字体齐备的语言页才可能出 pass，闭环闸要求至少一条）。
+    const verifyOn = routed
+      ? overlayRef.languages.filter((lang) => lang !== 'direct')
+      : (overlayRef.scopeTargets ?? []);
+    const entry = { overlayId: overlayRef.overlayId, end: overlayRef.end, nodeId: overlayRef.nodeId,
+      languages: overlayRef.languages, verifyIn: overlayRef.verifyIn, verifyOn,
+      fontFallback: fontFallback || undefined, fontProbeError: fontProbeError ?? undefined,
+      liveTextError: liveTextError ?? undefined,
+      figmaReferenceSha256: overlayRef.sha256, referenceSha256: overlayRef.sha256,
+      referencePath: overlayRef.path ?? null, viewport: overlayRef.viewport,
+      placement, fullscreen: geometry.fullscreen, geometryOk,
+      reason: routed
+        ? '外语分流弹窗只在对应语言页具备真实字体与文案语境，C3 完成结构核验，像素核验移交 E'
+        : liveTextError
+          ? '弹窗文字遮罩验证失败（墨迹/字体与设计几何不符），此页语境下文字不可像素核验，整体移交 E 逐目标语言页试验'
+          : '弹窗文案在基础语言页回落系统字体（译文未覆盖的外语原文），C3 无字体真相，像素核验移交 E 逐目标语言页试验' };
+    add('D04', target + ':deferred', true, { ...entry, lazy });
+    deferredOverlays?.push(entry);
+    auditLog('overlay-deferred:' + overlayRef.overlayId);
+    return results;
+  }
+  const overlayScreenshot = await page.screenshot({ animations: 'allow', scale: 'css' });
   const composite = compositeOverlayReference({ baseScreenshot: geometry.fullscreen ? null : baseScreenshot,
     overlayPng: overlayRef.reference, placement, viewport: overlayRef.viewport, fullscreen: geometry.fullscreen });
-  const liveText = await liveTextProof(page, context, { ...overlayRef, overlayNodeId: overlayRef.nodeId, nodeId: null }, meta);
+  liveText = await liveTextProof(page, context, { ...overlayRef, overlayNodeId: overlayRef.nodeId, nodeId: null }, meta);
   const compositeSha = createHash('sha256').update(composite).digest('hex');
   const overlayProof = { overlayId: overlayRef.overlayId, languages: overlayRef.languages, verifyIn: overlayRef.verifyIn,
     figmaReferenceSha256: overlayRef.sha256, baseScreenshotSha256: geometry.fullscreen ? null : createHash('sha256').update(baseScreenshot).digest('hex'),
@@ -2234,6 +2300,18 @@ export async function auditOverlayReference({ page, context, overlayRef, hostScr
     overlayScreenshot, { ...ready, chromium, liveText, overlayProof }, results));
   auditLog('overlay-done:' + overlayRef.overlayId);
   return results;
+}
+
+/**
+ * 弹窗覆盖闭环判定（纯函数，供测试与主循环共用）：每个 overlayRefs 条目必须要么
+ * 有像素比对行（screenshots 里同 overlayId/caseId=overlay），要么有 deferred 义务
+ * 移交。两条出路都不存在即「核验静默漏掉」，返回未覆盖清单。
+ */
+export function judgeOverlayCoverage(overlayRefs, screenshots, deferredOverlays) {
+  return (overlayRefs ?? []).filter((row) =>
+    !screenshots.some((item) => item.domId === row.overlayId && item.caseId === 'overlay')
+    && !(deferredOverlays ?? []).some((item) => item.overlayId === row.overlayId))
+    .map((row) => row.overlayId);
 }
 
 export async function auditBrowser({ root, meta, config, manifest, samples, referenceCases, sourceRails, designDialogs, capture, sourceInventories = null, dataContract = null, obligations = null }) {
@@ -3200,6 +3278,7 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
     // 实测截图 + 遮罩/实底 + Figma 弹窗参考图 alpha 合成」的期望图逐像素复比，
     // 文字遮罩/豁免/阈值与 sec default 同一套口径。打不开、懒加载未完成、
     // 缺参考图一律 fail 或 not_run，绝不静默当作通过。
+    const deferredOverlays = [];
     for (const overlayRef of referenceCases.overlayRefs ?? []) {
       const target = overlayRef.overlayId + ':overlay';
       const screensOfEnd = meta.nodes.filter((row) => row.end === overlayRef.end && row.role === 'sec');
@@ -3210,11 +3289,16 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
       const { page, context } = await setup(overlayRef.viewport);
       try {
         await auditOverlayReference({ page, context, overlayRef, hostScreen: screensOfEnd[0], meta,
-          chromium: browser.version(), capture, add, screenshots, results });
+          chromium: browser.version(), capture, add, screenshots, results, deferredOverlays });
       } catch (error) {
         results.push(finding('D04', target, 'not_run', error.message));
       } finally { await context.close(); }
     }
+    // 弹窗覆盖闭环：references.json 的每个弹窗条目必须在 C3 有一条确定性出路——
+    // 当前语言/直连的走完像素比对（有 screenshots 行），纯外语分流的移交 deferred。
+    // 两边都没有意味着核验静默漏掉（例如开层失败中断后续），必须显式 fail。
+    const uncovered = judgeOverlayCoverage(referenceCases.overlayRefs ?? [], screenshots, deferredOverlays);
+    add('D04', 'overlay-coverage', uncovered.length === 0, { total: (referenceCases.overlayRefs ?? []).length, uncovered });
     if (sourceInventories && dataContract) {
       const hosts = proveStateHosts({ inventories: sourceInventories, dataContract });
       for (const round of stateAuditRounds({ dataContract, hosts, manifest })) {
@@ -3525,7 +3609,7 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
     }
     const missing = server.requestedPaths().filter(({ status }) => status >= 400);
     add('D01', 'runtime', errors.length === 0 && missing.length === 0, { errors, missing });
-    return { results, screenshots, environment: { chromium: browser.version() } };
+    return { results, screenshots, deferredOverlays, environment: { chromium: browser.version() } };
   } finally {
     clearInterval(watchdog);
     if (browser?.isConnected()) {
