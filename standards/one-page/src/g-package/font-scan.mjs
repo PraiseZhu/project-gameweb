@@ -64,16 +64,17 @@ function cffStrings(buf) {
   return strings;
 }
 
-// meta 表真实结构：version u32(=1) + flags u32 + reserved u32 + dataMapsCount u32，
-// 每条 dataMap：tag 4 + offset u32 + length u32（相对表头）。结构不合法返回 null，
-// 合法时只把各数据映射的内容当文字；dataMapsCount=0 是有效空表。
+// meta 表真实结构（OpenType/Apple）：16 字节头 version u32(=1) + flags u32 + dataOffset u32
+// + numDataMaps u32(+12)；DataMap 记录从 +16 起，每条 tag 4 + dataOffset u32（相对表头）
+// + dataLength u32。结构不合法返回 null；合法时每个映射的数据内容是独立文字片段，
+// numDataMaps=0 是有效空表。
 function metaStrings(buf) {
-  if (buf.length < 12 || buf.readUInt32BE(0) !== 1) return null;
-  const count = buf.readUInt32BE(8);
-  if (12 + count * 12 > buf.length) return null;
+  if (buf.length < 16 || buf.readUInt32BE(0) !== 1) return null;
+  const count = buf.readUInt32BE(12);
+  if (!Number.isSafeInteger(count) || 16 + count * 12 > buf.length) return null;
   const strings = [];
   for (let i = 0; i < count; i += 1) {
-    const rec = 12 + i * 12;
+    const rec = 16 + i * 12;
     const offset = buf.readUInt32BE(rec + 4);
     const length = buf.readUInt32BE(rec + 8);
     if (!Number.isSafeInteger(offset + length) || offset + length > buf.length) return null;

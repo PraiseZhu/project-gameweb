@@ -310,15 +310,17 @@ function cleanCffTable() {
   return buildCffTable({ name:'Fixture' });
 }
 
-// meta 表：version=1 + flags + reserved + count + 每条 dataMap（tag+offset+length 相对表头）。
+// meta 表（OpenType 标准布局）：16 字节头（version=1、flags、dataOffset、numDataMaps 在 +12）
+// + DataMap 记录从 +16 起（tag + dataOffset 相对表头 + dataLength）。
 function buildMetaTable(dataMaps) {
-  const head = Buffer.alloc(12 + dataMaps.length * 12);
+  const head = Buffer.alloc(16 + dataMaps.length * 12);
   head.writeUInt32BE(1,0);
-  head.writeUInt32BE(dataMaps.length,8);
-  let cursor = 12 + dataMaps.length * 12;
+  head.writeUInt32BE(16 + dataMaps.length * 12,8);
+  head.writeUInt32BE(dataMaps.length,12);
+  let cursor = 16 + dataMaps.length * 12;
   const parts = [head];
   dataMaps.forEach(({ tag,data },index) => {
-    const rec = 12 + index * 12;
+    const rec = 16 + index * 12;
     head.write(tag,rec,'ascii');
     head.writeUInt32BE(cursor,rec + 4);
     head.writeUInt32BE(data.length,rec + 8);
@@ -328,10 +330,10 @@ function buildMetaTable(dataMaps) {
   return Buffer.concat(parts);
 }
 
-// meta dataMap 越界：唯一映射指向表尾之后，结构不合法。
+// meta dataMap 越界：唯一映射指向表尾之后，结构不合法；值仍在表内，回退扫描能命中。
 function corruptMetaTable(pathText) {
   const copy = Buffer.from(buildMetaTable([{ tag:'dlng',data:Buffer.from('\0' + pathText + '\0','latin1') }]));
-  copy.writeUInt32BE(copy.length + 64,16);
+  copy.writeUInt32BE(copy.length + 64,20);
   return copy;
 }
 
@@ -370,7 +372,9 @@ test('G：字体只查文字信息（name/CFF/Debg/meta），字形与排版表�
     ['otf CFF String INDEX 本机路径报',true,() => buildOtf([['CFF ',buildCffTable({ strings:[leakMac] })],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
     ['otf CFF Name INDEX 本机路径报',true,() => buildOtf([['CFF ',buildCffTable({ name:leakMac })],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
     ['Debg 调试表本机路径报',true,() => buildTtf([['Debg',Buffer.from('{"built":"' + leakUtf16 + '"}','latin1')],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
-    ['meta 表本机路径报',true,() => buildTtf([['meta',buildMetaTable([{ tag:'dlng',data:macBytes('/opt/font-build/private') }])],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['meta 标准布局合法、dlng 值是本机路径报',true,() => buildTtf([['meta',buildMetaTable([{ tag:'dlng',data:macBytes('/opt/font-build/private') }])],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['meta 标准布局合法、dlng 值是 en-Latn 不报',false,() => buildTtf([['meta',buildMetaTable([{ tag:'dlng',data:macBytes('en-Latn') }])],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['meta numDataMaps=0 有效空表不报',false,() => buildTtf([['meta',buildMetaTable([])],['glyf',pathBytes],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
     ['非首选 name 记录（platform 2 单字节）本机路径报',true,() => buildTtf([['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') },{ platform:2,bytes:macBytes(leakMac) }])]])],
     ['有效空 name 表不报',false,() => buildTtf([['name',buildNameTable([])],['glyf',pathBytes]])],
     ['目录有效但 name 内部损坏：回退整份扫描报出明文路径',true,() => buildTtf([['name',corruptNameTable('/opt/font-build/private')],['glyf',pathBytes]])],
