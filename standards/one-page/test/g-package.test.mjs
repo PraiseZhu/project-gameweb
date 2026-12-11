@@ -254,6 +254,24 @@ function buildCffTable({ name = 'Fixture',strings = [] } = {}) {
   return Buffer.concat([header,cffIndex([Buffer.from(name,'latin1')]),cffIndex([]),cffIndex(strings.map((item) => Buffer.from(item,'latin1')))]);
 }
 
+// name 表头损坏（count 虚增超出表尾）：表目录仍有效，但内部解析必须失败。
+// 存储区明文路径以 \0 起始：二进制整份扫描要求路径前是空字节边界才能命中。
+function corruptNameTable(pathText) {
+  const copy = Buffer.from(buildNameTable([{ platform:1,bytes:macBytes('\0' + pathText + '\0') }]));
+  copy.writeUInt16BE(50,2);
+  return copy;
+}
+
+// CFF String INDEX 损坏：首偏移后的次偏移恰是明文路径的前导 \0（0 < 1 非法），
+// 解析必须失败；路径前仍是空字节边界，回退整份扫描能命中。
+function corruptCffTable(pathText) {
+  const header = Buffer.from([1,0,4,4]);
+  const names = cffIndex([Buffer.from('Fixture','latin1')]);
+  const emptyTop = cffIndex([]);
+  const badStrings = Buffer.concat([Buffer.from([0,1,1,1]),Buffer.from('\0' + pathText + '\0','latin1')]);
+  return Buffer.concat([header,names,emptyTop,badStrings]);
+}
+
 test('G：字体只查文字信息（name/CFF/Debg/meta），字形与排版表不看，读不出表目录退回整份扫描', async (context) => {
   const leakUtf16 = '/opt/font-build/private';
   const leakMac = 'D:\\team\\build\\font';
@@ -267,7 +285,13 @@ test('G：字体只查文字信息（name/CFF/Debg/meta），字形与排版表�
     ['name 只有 http(s) 网址不报',false,() => buildTtf([['name',buildNameTable([{ platform:3,bytes:utf16be('https://fonts.example/license') },{ platform:1,bytes:macBytes('http://fonts.example/about') }])]])],
     ['同内容打成 woff 结论相同',true,() => buildWoff('\x00\x01\x00\x00',[['glyf',pathBytes],['name',buildNameTable([{ platform:3,bytes:utf16be(leakUtf16) }])]])],
     ['otf CFF String INDEX 本机路径报',true,() => buildOtf([['CFF ',buildCffTable({ strings:[leakMac] })],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['otf CFF Name INDEX 本机路径报',true,() => buildOtf([['CFF ',buildCffTable({ name:leakMac })],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
     ['Debg 调试表本机路径报',true,() => buildTtf([['Debg',Buffer.from('{"built":"' + leakUtf16 + '"}','latin1')],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['meta 表本机路径报',true,() => buildTtf([['meta',Buffer.from('\0/opt/font-build/private\0','latin1')],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['非首选 name 记录（platform 2 单字节）本机路径报',true,() => buildTtf([['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') },{ platform:2,bytes:macBytes(leakMac) }])]])],
+    ['有效空 name 表不报',false,() => buildTtf([['name',buildNameTable([])],['glyf',pathBytes]])],
+    ['目录有效但 name 内部损坏：回退整份扫描报出明文路径',true,() => buildTtf([['name',corruptNameTable('/opt/font-build/private')],['glyf',pathBytes]])],
+    ['目录有效但 CFF 内部损坏：回退整份扫描报出明文路径',true,() => buildOtf([['CFF ',corruptCffTable('D:\\team\\build\\font')],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
   ];
   for (const [title,shouldReport,build] of cases) {
     await context.test(title,(sub) => {

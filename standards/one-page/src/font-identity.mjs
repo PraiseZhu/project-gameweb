@@ -26,12 +26,14 @@ export function decodeName(buf, platform) {
 
 // name 表逐条解码的全部记录：平台 0/3 按 UTF-16BE，其余按单字节（latin1）。
 // 身份解析只挑 pick(…) 那几条；G 干净度扫描消费全部记录的文字，同一份解码不另写。
+// 解析失败 fail-closed：头损坏返回 null，任一记录越界也返回 null（不容忍部分读取），
+// 由调用方区分「有效空表」与「解析失败」——干净度扫描据此回退整份字节扫描。
 export function nameTableRecords(buf, table) {
   const start = table.offset;
   const end = table.offset + table.length;
-  if (table.length < 6 || start + 6 > buf.length || end > buf.length) return [];
+  if (table.length < 6 || start + 6 > buf.length || end > buf.length) return null;
   const count = u16(buf, start + 2);
-  if (start + 6 + count * 12 > end) return [];
+  if (start + 6 + count * 12 > end) return null;
   const stringOffset = u16(buf, start + 4);
   const records = [];
   for (let i = 0; i < count; i += 1) {
@@ -43,7 +45,7 @@ export function nameTableRecords(buf, table) {
     const length = u16(buf, rec + 8);
     const offset = u16(buf, rec + 10);
     const from = start + stringOffset + offset;
-    if (from < start || from + length > end) continue;
+    if (from < start || from + length > end) return null;
     const value = decodeName(buf.subarray(from, from + length), platformID);
     if (value) records.push({ platformID, encodingID, languageID, nameID, value });
   }
@@ -51,7 +53,7 @@ export function nameTableRecords(buf, table) {
 }
 
 function parseNameTable(buf, table) {
-  const records = nameTableRecords(buf, table);
+  const records = nameTableRecords(buf, table) || [];
   const pick = (id) => {
     const windows = records.find((row) => row.nameID === id && row.platformID === 3 && (row.languageID === 0x0409 || row.languageID === 0x0804 || row.languageID === 0));
     const anyWin = records.find((row) => row.nameID === id && row.platformID === 3);

@@ -2,25 +2,31 @@
  * G 干净度的字体文字提取：用 inspectFontStructure 读表目录（woff/woff2 已解开），
  * 只收集文字信息——name 全部记录、otf CFF 的 Name/String INDEX、Debg、meta。
  * 字形、度量、排版等其他表（glyf/gvar/GPOS/GSUB/cmap/…）一律不看。
- * scanFontBytes 对解析失败的输入返回 null，由调用方退回整份字节扫描。
+ * 所有文字表解析都是 fail-closed：目录读不出、或任一在册文字表头损坏/越界，
+ * fontTextSegments 整体返回 null，调用方对整个字体回退整份字节扫描，不漏查。
  */
 import { inspectFontStructure } from '../font-inspect.mjs';
 import { nameTableRecords } from '../font-identity.mjs';
 
+// 表记录已承诺 offset+length 落在 sfnt 内（parseSfntTables 校验），仍防御性复查；
+// 取不到就是表损坏，返回 null 触发整份回退。
 function tableBytes(sfnt, table) {
-  if (!table || table.offset + table.length > sfnt.length) return null;
+  if (!table || table.offset < 0 || table.offset + table.length > sfnt.length) return null;
   return sfnt.subarray(table.offset, table.offset + table.length);
 }
 
-// CFF INDEX：count u16 + offSize + count+1 个偏移 + 数据。越界/截断返回 null。
+// CFF INDEX：count u16 + offSize + count+1 个偏移 + 数据。
+// 偏移数组按 (count+1)*offSize 完整校验，越界/截断/非法 offSize 返回 null（解析失败）；
+// count 为 0 是有效空 INDEX。
 function parseCffIndex(buf, at) {
   if (at + 2 > buf.length) return null;
   const count = buf.readUInt16BE(at);
   if (count === 0) return { strings: [], next: at + 2 };
-  if (at + 3 + count + 1 > buf.length) return null;
+  if (at + 3 > buf.length) return null;
   const offSize = buf[at + 2];
   if (offSize < 1 || offSize > 4) return null;
   const base = at + 3;
+  if (base + (count + 1) * offSize > buf.length) return null;
   const offsets = [];
   for (let i = 0; i <= count; i += 1) {
     let value = 0;
@@ -39,29 +45,29 @@ function parseCffIndex(buf, at) {
 }
 
 // CFF 里文字只存在于 Name INDEX 与 String INDEX（标准串是规范固定字面量，不含路径）；
-// CharStrings 轮廓、DICT 数字不看。结构读不出就当作没有文字，绝不放宽到其他字节。
+// CharStrings 轮廓、DICT 数字不看。表在册但结构读不出返回 null，绝不降级成部分文字。
 function cffStrings(buf) {
   const strings = [];
-  if (buf.length < 4) return strings;
+  if (buf.length < 4) return null;
   const headerSize = buf[2];
-  if (headerSize < 4 || headerSize > buf.length) return strings;
+  if (headerSize < 4 || headerSize > buf.length) return null;
   let at = headerSize;
   const names = parseCffIndex(buf, at);
-  if (!names) return strings;
+  if (!names) return null;
   strings.push(...names.strings.map((item) => item.toString('latin1')));
   at = names.next;
   const topDict = parseCffIndex(buf, at);
-  if (!topDict) return strings;
+  if (!topDict) return null;
   at = topDict.next;
   const custom = parseCffIndex(buf, at);
-  if (!custom) return strings;
+  if (!custom) return null;
   strings.push(...custom.strings.map((item) => item.toString('latin1')));
   return strings;
 }
 
 /**
- * 返回字体里全部文字信息片段（数组）；读不出表目录返回 null。
- * Debg/meta 是纯文字表，按 latin1 取整表内容。
+ * 返回字体里全部文字信息片段（数组）；表目录或任一在册文字表（name/CFF/Debg/meta）
+ * 解析失败返回 null。Debg/meta 是纯文字表，按 latin1 取整表内容。
  */
 export function fontTextSegments(bytes) {
   const structure = inspectFontStructure(bytes);
@@ -69,13 +75,22 @@ export function fontTextSegments(bytes) {
   const { sfnt, tables } = structure;
   const segments = [];
   if (tables.name) {
-    for (const record of nameTableRecords(sfnt, tables.name)) segments.push(record.value);
+    const raw = tableBytes(sfnt, tables.name);
+    const records = raw && nameTableRecords(sfnt, tables.name);
+    if (!records) return null;
+    for (const record of records) segments.push(record.value);
   }
-  const cff = tableBytes(sfnt, tables['CFF ']);
-  if (cff) segments.push(...cffStrings(cff));
+  if (tables['CFF ']) {
+    const cff = tableBytes(sfnt, tables['CFF ']);
+    const strings = cff && cffStrings(cff);
+    if (!strings) return null;
+    segments.push(...strings);
+  }
   for (const tag of ['Debg', 'meta']) {
+    if (!tables[tag]) continue;
     const raw = tableBytes(sfnt, tables[tag]);
-    if (raw) segments.push(raw.toString('latin1'));
+    if (!raw) return null;
+    segments.push(raw.toString('latin1'));
   }
   return segments;
 }
