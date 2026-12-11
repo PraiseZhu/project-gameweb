@@ -2,7 +2,7 @@ import { indicatorEvidenceFiles, verifyIndicatorEvidence } from './indicator-ref
 import { navigationEvidenceFiles, verifyNavigationEvidence } from './navigation-reference.mjs';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, sep } from 'node:path';
-import { canonicalJson, sha256Hex } from '../canonical.mjs';
+import { canonicalJson, sha256Hex, strictIsoTime } from '../canonical.mjs';
 import { checkPage, PAGE_KIND } from '../c-page-check.mjs';
 import { byteDigest, isDigest, safeRelative } from '../handoff-check.mjs';
 import { affectedDomIds, caseTargetRegion, criticalModules, hasHiddenPaginationEvidence, overlayExceptions, panelGeometry, pixelScope, targetRegion } from './pixel-scope.mjs';
@@ -143,19 +143,21 @@ export function checkSinglePageEntry(path, options) {
         || row.geometryAligned !== true || !Number.isFinite(row.geometryMaxErrorPx) || row.geometryMaxErrorPx > 0.5
         || row.rasterizationDifference !== true || row.previewFlagRequired !== true
         || typeof row.decidedBy !== 'string' || !row.decidedBy.trim()
-        || typeof row.decidedAt !== 'string' || Number.isNaN(Date.parse(row.decidedAt))) {
+        || !strictIsoTime(row.decidedAt)) {
         throw new Error('豁免记录缺三点证明或用户确认：' + (row?.target ?? 'unknown'));
       }
       // 复核标记与 C3 写入端同口径（A-v1.24 A16）：非空字符串 reviewer + ISO 时间成对，
       // 缺一半、reviewer 不是非空字符串或时间不合法的记录不算有效复核，正式验收直接拒绝，
       // 不能让残缺的复核状态混进证据链。
       const validReviewedBy = typeof row.reviewedBy === 'string' && row.reviewedBy.trim().length > 0;
-      const validReviewedAt = typeof row.reviewedAt === 'string' && /^[1-9]\d{3}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(row.reviewedAt)
-        && !Number.isNaN(Date.parse(row.reviewedAt));
+      const validReviewedAt = typeof row.reviewedAt === 'string' && strictIsoTime(row.reviewedAt);
       if (validReviewedBy !== validReviewedAt
         || (row.reviewedBy !== undefined && !validReviewedBy)
         || (row.reviewedAt !== undefined && !validReviewedAt)) {
         throw new Error('豁免复核标记 reviewedBy/reviewedAt 必须成对且时间合法：' + row.target);
+      }
+      if (waivedTargets.has(row.target)) {
+        throw new Error('豁免清单存在重复 target，无法对账复核状态：' + row.target);
       }
       waivedTargets.add(row.target);
     }

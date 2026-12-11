@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { compareOnePage } from '../../../stop1-figma-pixel/tool/src/one-page-pixel.mjs';
 import { endFile, byteDigest, checkHandoff, PACK_FILES } from '../handoff-check.mjs';
-import { sha256Hex } from '../canonical.mjs';
+import { sha256Hex, strictIsoTime } from '../canonical.mjs';
 import { checkPage } from '../c-page-check.mjs';
 import { buildStageRecord } from '../stage-record.mjs';
 import { auditStatic, finding, usesData } from './static-audit.mjs';
@@ -33,8 +33,8 @@ export function applyWaiver(waiver, findings, pixels) {
   for (const key of REQUIRED_WAIVER_KEYS) {
     if (typeof waiver[key] !== 'string' || !waiver[key].trim()) throw new Error('豁免缺必填字段：' + key);
   }
-  if (!/^[1-9]\d{3}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(waiver.decidedAt) || Number.isNaN(Date.parse(waiver.decidedAt))) {
-    throw new Error('豁免 decidedAt 必须是 ISO 时间');
+  if (!strictIsoTime(waiver.decidedAt)) {
+    throw new Error('豁免 decidedAt 必须是严格 ISO 时间（带时区、字段不得被归一）');
   }
   // 三点证明缺一不可（用户决办原文要件）。
   if (waiver.geometryAligned !== true || !Number.isFinite(waiver.geometryMaxErrorPx) || waiver.geometryMaxErrorPx > 0.5) {
@@ -63,8 +63,8 @@ export function applyWaiver(waiver, findings, pixels) {
   if (Boolean(hasReviewedBy) !== Boolean(hasReviewedAt)) {
     throw new Error('豁免复核标记 reviewedBy/reviewedAt 必须成对出现：' + waiver.target);
   }
-  if (hasReviewedAt && (!/^[1-9]\d{3}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(waiver.reviewedAt) || Number.isNaN(Date.parse(waiver.reviewedAt)))) {
-    throw new Error('豁免 reviewedAt 必须是 ISO 时间');
+  if (hasReviewedAt && !strictIsoTime(waiver.reviewedAt)) {
+    throw new Error('豁免 reviewedAt 必须是严格 ISO 时间（带时区、字段不得被归一）');
   }
   const marker = {
     kind: 'manual-waiver-with-reason',
@@ -328,6 +328,10 @@ async function auditRound(options, round) {
   // 只改判定；详情保留 originalStatus 与 diff 图路径供复核。
   let waiverEvidence;
   if (options.waivers?.length) {
+    // 同一 target 重复行直接拒绝（写入端与验收端同口径，A16 复审加固）：
+    // 重复意味着复核状态可能冲突，不能静默只生效一行。
+    const targets = options.waivers.map((row) => row?.target);
+    if (new Set(targets).size !== targets.length) throw new Error('豁免清单存在重复 target，拒绝写入');
     for (const waiver of options.waivers) {
       applyWaiver(waiver, findings, browser.screenshots);
     }

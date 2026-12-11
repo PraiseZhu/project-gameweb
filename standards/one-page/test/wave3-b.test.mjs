@@ -523,6 +523,12 @@ test('checkSinglePageEntry 豁免复核：只写一半字段、reviewer 非法�
     ['reviewer 是空串', { reviewedBy: '  ', reviewedAt: '2026-12-10T12:00:00.000Z' }],
     ['时间不是 ISO', { reviewedBy: 'user', reviewedAt: 'yesterday' }],
     ['时间缺 T 分隔', { reviewedBy: 'user', reviewedAt: '2026-12-10 12:00:00' }],
+    // 严格 ISO 复审加固：Date.parse 会归一非法日历日、宽容解析尾部垃圾，都必须拒绝
+    ['2 月 30 日被归一', { reviewedBy: 'user', reviewedAt: '2026-02-30T12:00:00.000Z' }],
+    ['尾部带垃圾字符', { reviewedBy: 'user', reviewedAt: '2026-12-10T12:00:00.000Zjunk' }],
+    ['缺时区后缀', { reviewedBy: 'user', reviewedAt: '2026-12-10T12:00:00' }],
+    ['非法偏移量', { reviewedBy: 'user', reviewedAt: '2026-12-10T12:00:00+99:99' }],
+    ['不存在的 25 点', { reviewedBy: 'user', reviewedAt: '2026-12-10T25:00:00Z' }],
   ]) {
     const fx = buildAcceptanceFixture({ inputReviewed });
     const out = checkFixture(fx);
@@ -557,6 +563,30 @@ test('checkSinglePageEntry 豁免复核：输入行与报告/像素标记不一�
     assert.equal(out.ok, false);
     assert.match(out.reason, /reviewedBy\/reviewedAt|不一致/, out.reason);
   }
+});
+
+test('checkSinglePageEntry 豁免复核：严格 ISO 合法形式通过（Z、毫秒、正偏移）', () => {
+  for (const reviewedAt of ['2026-12-10T12:00:00Z', '2026-12-10T12:00:00.000Z', '2026-12-10T12:00:00+08:00', '2026-12-10T12:00:00.500-05:30']) {
+    const fx = buildAcceptanceFixture({ reviewed: { reviewedBy: 'user', reviewedAt } });
+    const out = checkFixture(fx);
+    assert.ok(out.ok, reviewedAt + ' 是合法 ISO 时间必须过验收：' + (out.reason ?? ''));
+  }
+});
+
+test('checkSinglePageEntry 豁免复核：同 target 重复行拒绝，不静默取最后一行', () => {
+  // 两行 target 相同、复核状态不同——即使报告/像素 marker 与其中一行一致也必须拒绝
+  const fx = buildAcceptanceFixture({
+    inputReviewed: { reviewedBy: 'user', reviewedAt: '2026-12-10T12:00:00.000Z' },
+    extraWaiverRows: [{
+      target: 'sec-a:default:btn-a',
+      reason: '几何对齐误差 ≤0.5px，差异来自 Figma 与 Chrome 光栅差异，用户确认人工豁免，预览页显著标注由人复核。',
+      geometryAligned: true, geometryMaxErrorPx: 0.5, rasterizationDifference: true, previewFlagRequired: true,
+      decidedBy: 'user-via-orca-lead', decidedAt: '2026-12-10T09:00:00.000Z',
+    }],
+  });
+  const out = checkFixture(fx);
+  assert.equal(out.ok, false, '重复 target 必须通过验收失败');
+  assert.match(out.reason, /重复 target/, out.reason);
 });
 
 test('checkSinglePageEntry 豁免复核：三处都不带复核字段（未复核豁免）仍通过', () => {

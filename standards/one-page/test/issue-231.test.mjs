@@ -230,6 +230,12 @@ test('manual-waiver-with-reason：三点证明齐才豁免，缺证/几何失败
     { ...base, reason: '豁免' },
     { ...base, decidedAt: 'not-a-date' },
     { ...base, decidedBy: '' },
+    // 严格 ISO 复审加固：被 Date.parse 归一/宽容解析的时间写入端也必须拒绝
+    { ...base, decidedAt: '2026-02-30T09:00:00.000Z' },
+    { ...base, decidedAt: '2026-12-10T09:00:00.000Zjunk' },
+    { ...base, decidedAt: '2026-12-10T09:00:00' },
+    { ...base, decidedAt: '2026-12-10T25:00:00Z' },
+    { ...base, reviewedBy: 'user', reviewedAt: '2026-02-30T12:00:00.000Z' },
   ]) {
     assert.throws(() => applyWaiver(bad, mkFindings(), mkPixels()), JSON.stringify(Object.keys(bad)));
   }
