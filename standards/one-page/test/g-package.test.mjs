@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { deflateSync } from 'node:zlib';
+import { deflateSync, brotliCompressSync } from 'node:zlib';
 import test from 'node:test';
 import { assembleDist, deliveryReadme, publishRound, put } from '../src/g-package/assemble-dist.mjs';
 import { auditCleanliness, missingParts } from '../src/g-package/cleanliness-audit.mjs';
 import { confirmG, runGPackage } from '../src/g-package/g-package.mjs';
 import { fileHashes } from '../src/e-multilang/e-check.mjs';
 import { inspectFontBytes } from '../src/font-identity.mjs';
+import { WOFF2_TAGS } from '../src/font-unpack.mjs';
 import { symlinkProbe } from './helpers/symlink.mjs';
 
 function fixture(context) {
@@ -203,6 +204,37 @@ function buildWoff(flavor,tableEntries) {
   return woff;
 }
 
+// WOFF2 打包器（测试用）：无变换、单块 brotli 压缩，tag 索引见 font-unpack 的 WOFF2_TAGS。
+function writeBase128(value) {
+  const bytes = [];
+  let n = value;
+  do { bytes.unshift(n & 0x7f); n = Math.floor(n / 128); } while (n > 0);
+  for (let i = 0; i < bytes.length - 1; i += 1) bytes[i] |= 0x80;
+  return Buffer.from(bytes);
+}
+
+function buildWoff2(tableEntries) {
+  const parts = [];
+  const datas = [];
+  for (const [tag,data] of tableEntries) {
+    const idx = WOFF2_TAGS.indexOf(tag);
+    const flags = idx < 0 ? 63 : tag === 'glyf' || tag === 'loca' ? (3 << 6) | idx : idx;
+    parts.push(Buffer.from([flags]));
+    if (idx < 0) parts.push(Buffer.from(tag,'ascii'));
+    parts.push(writeBase128(data.length));
+    datas.push(data);
+  }
+  const compressed = brotliCompressSync(Buffer.concat(datas));
+  const header = Buffer.alloc(48);
+  header.write('wOF2',0,'ascii');
+  header.writeUInt32BE(0x00010000,4);
+  header.writeUInt16BE(tableEntries.length,12);
+  header.writeUInt32BE(compressed.length,20);
+  const out = Buffer.concat([header,...parts,compressed]);
+  out.writeUInt32BE(out.length,8);
+  return out;
+}
+
 const utf16be = (text) => {
   const buf = Buffer.alloc(text.length * 2);
   for (let index = 0; index < text.length; index++) buf.writeUInt16BE(text.charCodeAt(index),index * 2);
@@ -278,24 +310,29 @@ function cleanCffTable() {
   return buildCffTable({ name:'Fixture' });
 }
 
-// CFF String INDEX count 虚增：偏移数组 (count+1)*offSize 超出表尾，解析失败。
-function inflatedCountCffTable(pathText) {
-  const header = Buffer.from([1,0,4,4]);
-  const names = cffIndex([Buffer.from('Fixture','latin1')]);
-  const emptyTop = cffIndex([]);
-  const badStrings = Buffer.concat([Buffer.from([0,200,1]),Buffer.from('\0' + pathText + '\0','latin1')]);
-  return Buffer.concat([header,names,emptyTop,badStrings]);
+// meta 表：version=1 + flags + reserved + count + 每条 dataMap（tag+offset+length 相对表头）。
+function buildMetaTable(dataMaps) {
+  const head = Buffer.alloc(12 + dataMaps.length * 12);
+  head.writeUInt32BE(1,0);
+  head.writeUInt32BE(dataMaps.length,8);
+  let cursor = 12 + dataMaps.length * 12;
+  const parts = [head];
+  dataMaps.forEach(({ tag,data },index) => {
+    const rec = 12 + index * 12;
+    head.write(tag,rec,'ascii');
+    head.writeUInt32BE(cursor,rec + 4);
+    head.writeUInt32BE(data.length,rec + 8);
+    parts.push(data);
+    cursor += data.length;
+  });
+  return Buffer.concat(parts);
 }
 
-// CFF String INDEX 首偏移 2（合法形状但跳过了数据区开头）：首偏移必须恰为 1，
-// 解析失败回退后数据区开头的路径被整份扫描命中。
-function skippedStartCffTable(pathText) {
-  const header = Buffer.from([1,0,4,4]);
-  const names = cffIndex([Buffer.from('Fixture','latin1')]);
-  const emptyTop = cffIndex([]);
-  const data = '\0' + pathText + '\0';
-  const badStrings = Buffer.concat([Buffer.from([0,1,1,2,data.length + 1]),Buffer.from(data,'latin1')]);
-  return Buffer.concat([header,names,emptyTop,badStrings]);
+// meta dataMap 越界：唯一映射指向表尾之后，结构不合法。
+function corruptMetaTable(pathText) {
+  const copy = Buffer.from(buildMetaTable([{ tag:'dlng',data:Buffer.from('\0' + pathText + '\0','latin1') }]));
+  copy.writeUInt32BE(copy.length + 64,16);
+  return copy;
 }
 
 // name 表尾截断：合法 family 记录（platform 3，UTF-16BE）在表内，第二条记录的
@@ -329,17 +366,21 @@ test('G：字体只查文字信息（name/CFF/Debg/meta），字形与排版表�
     ['name Mac 单字节本机路径报',true,() => buildTtf([['name',buildNameTable([{ platform:1,bytes:macBytes(leakMac) }])]])],
     ['name 只有 http(s) 网址不报',false,() => buildTtf([['name',buildNameTable([{ platform:3,bytes:utf16be('https://fonts.example/license') },{ platform:1,bytes:macBytes('http://fonts.example/about') }])]])],
     ['同内容打成 woff 结论相同',true,() => buildWoff('\x00\x01\x00\x00',[['glyf',pathBytes],['name',buildNameTable([{ platform:3,bytes:utf16be(leakUtf16) }])]])],
+    ['同内容打成 woff2 结论相同',true,() => buildWoff2([['glyf',pathBytes],['name',buildNameTable([{ platform:3,bytes:utf16be(leakUtf16) }])]])],
     ['otf CFF String INDEX 本机路径报',true,() => buildOtf([['CFF ',buildCffTable({ strings:[leakMac] })],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
     ['otf CFF Name INDEX 本机路径报',true,() => buildOtf([['CFF ',buildCffTable({ name:leakMac })],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
     ['Debg 调试表本机路径报',true,() => buildTtf([['Debg',Buffer.from('{"built":"' + leakUtf16 + '"}','latin1')],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
-    ['meta 表本机路径报',true,() => buildTtf([['meta',Buffer.from('\0/opt/font-build/private\0','latin1')],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['meta 表本机路径报',true,() => buildTtf([['meta',buildMetaTable([{ tag:'dlng',data:macBytes('/opt/font-build/private') }])],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
     ['非首选 name 记录（platform 2 单字节）本机路径报',true,() => buildTtf([['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') },{ platform:2,bytes:macBytes(leakMac) }])]])],
     ['有效空 name 表不报',false,() => buildTtf([['name',buildNameTable([])],['glyf',pathBytes]])],
     ['目录有效但 name 内部损坏：回退整份扫描报出明文路径',true,() => buildTtf([['name',corruptNameTable('/opt/font-build/private')],['glyf',pathBytes]])],
     ['对照组：合法且不含路径的 CFF 不报',false,() => buildOtf([['CFF ',cleanCffTable()],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
     ['目录有效但 CFF 内部损坏（INDEX 非递增）：回退整份扫描报出明文路径',true,() => buildOtf([['CFF ',corruptCffTable('D:\\team\\build\\font')],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
-    ['目录有效但 CFF count 虚增越界：回退整份扫描报出明文路径',true,() => buildOtf([['CFF ',inflatedCountCffTable('D:\\team\\build\\font')],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
-    ['CFF 首偏移跳过数据区开头：回退整份扫描报出明文路径',true,() => buildOtf([['CFF ',skippedStartCffTable('/opt/font-build/private')],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['空表目录（numTables=0）：回退整份扫描报出明文路径',true,() => Buffer.concat([Buffer.from('\x00\x01\x00\x00','latin1'),Buffer.from([0,0,0,16,0,0,0,0]),pathBytes])],
+    ['重复表目录：回退整份扫描报出明文路径',true,() => buildTtf([['name',corruptNameTable('/opt/font-build/private')],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['name 平台 3 奇数字节（严格模式判失败）：回退整份扫描报出明文路径',true,() => buildTtf([['name',buildNameTable([{ platform:3,bytes:macBytes('\0/opt/font-build/private\0') }])]])],
+    ['meta dataMap 越界：回退整份扫描报出明文路径',true,() => buildTtf([['meta',corruptMetaTable('/opt/font-build/private')],['name',buildNameTable([{ platform:3,bytes:utf16be('Fixture') }])]])],
+    ['woff 损坏回退：路径只在解包后的 sfnt 里（压缩原件不含）仍报',true,() => buildWoff('\x00\x01\x00\x00',[['glyf',pathBytes],['name',corruptNameTable('/opt/font-build/private')]])],
   ];
   for (const [title,shouldReport,build] of cases) {
     await context.test(title,(sub) => {

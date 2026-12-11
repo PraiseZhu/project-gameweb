@@ -6,7 +6,7 @@ import { equal, need } from '../e-multilang/e-check.mjs';
 import { ASSET_MANIFEST, measureAssets } from '../assets-manifest.mjs';
 import { safeRelative } from '../handoff-check.mjs';
 import { exactFile, localTarget, referencesIn } from './case-sensitive-refs.mjs';
-import { fontTextSegments } from './font-scan.mjs';
+import { scanFont } from './font-scan.mjs';
 
 const textFiles = /\.(?:html?|css|m?js|svg|json|md|txt)$/i;
 const font = /\.(?:otf|ttf|woff2?)$/i;
@@ -235,10 +235,17 @@ function scanFiles(root,expected) {
       } finally { closeSync(fd); }
       if (fontBytes) {
         // 字体只看文字信息（name/CFF/Debg/meta），按文本文件同一条规则判断；
-        // 读不出表目录时退回现在的整份字节扫描，不因解析失败放过。
-        const segments = fontTextSegments(Buffer.concat(fontBytes));
-        if (segments) machinePath = includesMachinePath(segments.join('\0'),expected);
-        else machinePath = includesMachinePath(Buffer.concat(fontBytes).toString('latin1'),expected,true,true);
+        // 解析失败（含解包失败与任何结构异常）时回退整份字节扫描——压缩原件与
+        // 已解包的整份 sfnt 都扫（路径可能只在解包后可见），不因解析失败放过。
+        const fontBuffer = Buffer.concat(fontBytes);
+        const result = scanFont(fontBuffer);
+        if (!result.failed) machinePath = includesMachinePath(result.segments.join('\0'),expected);
+        else {
+          machinePath = includesMachinePath(fontBuffer.toString('latin1'),expected,true,true);
+          if (!machinePath && result.sfnt) {
+            machinePath = includesMachinePath(result.sfnt.toString('latin1'),expected,true,true);
+          }
+        }
       } else if (!textFiles.test(path) && !machinePath) machinePath = includesMachinePath(tail,expected,true,bytes === tail.length);
       need(bytes > 0,'交付文件为空：' + path);
       files.push({ path,hash:{ bytes,sha256:hash.digest('hex') },machinePath });
