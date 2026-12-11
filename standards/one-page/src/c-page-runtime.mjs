@@ -1143,7 +1143,7 @@ export function runtime() {
     const node = typeof hostId === 'string' ? document.getElementById(hostId) : null;
     if (node && typeof value === 'string') setVariant(node, value);
   });
-  if (qaDrive) window.addEventListener('onepage-show-carousel', (event) => {
+  window.addEventListener('onepage-show-carousel', (event) => {
     const owner = document.getElementById(event.detail?.owner ?? '');
     const page = event.detail?.page;
     if (owner && Number.isInteger(page)) carousel(owner, 0, page);
