@@ -136,6 +136,8 @@ export async function servePreview(options, accepted) {
       originalStatus: pixel.waiver.originalStatus,
       decidedBy: pixel.waiver.decidedBy,
       decidedAt: pixel.waiver.decidedAt,
+      // 已人工复核（A-v1.24 A16）：复核标记随豁免记录下发，QA 壳据此只给未复核项挂红色横幅
+      ...(pixel.waiver.reviewedBy ? { reviewedBy: pixel.waiver.reviewedBy, reviewedAt: pixel.waiver.reviewedAt } : {}),
     }));
   const info = { entry, language: binding.language, fingerprint, base: Object.fromEntries(bases.map((key) => [key, binding[key]])),
     ...accepted.localeReview,

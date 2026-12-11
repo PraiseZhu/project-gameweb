@@ -12,7 +12,7 @@ export const SPEC_VERSION = "v2.23 (2026-11-18)";
 export const SPEC_DOC = "spec/naming-spec.md";
 
 /** 下游消费假定（判定后果的前提），见 spec/consumer-assumptions.md */
-export const ASSUMPTIONS_VERSION = "A-v1.23 (2026-12-11)";
+export const ASSUMPTIONS_VERSION = "A-v1.24 (2026-12-11)";
 export const ASSUMPTIONS_DOC = "spec/consumer-assumptions.md";
 
 /**
@@ -220,7 +220,7 @@ export const DISPOSITIONS = ["must_fix", "must_answer", "confirm"];
 export const BASES = ["deterministic", "heuristic"];
 
 /** consumer-assumptions.md 里定义的假定编号 */
-export const ASSUMPTION_IDS = ["A0", "A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "A10", "A11", "A12", "A13", "A14", "A15"];
+export const ASSUMPTION_IDS = ["A0", "A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "A10", "A11", "A12", "A13", "A14", "A15", "A16"];
 
 /** A12：img/ 整图可替换标记。不是前缀、不是 @ 参数。 */
 export const REPLACEABLE_TOKEN = "[replaceable]";

@@ -55,6 +55,17 @@ export function applyWaiver(waiver, findings, pixels) {
   if (findings.some((row) => row.id === geometryKey && row.status === 'fail')) {
     throw new Error('豁免目标几何核验失败，不允许豁免：' + id);
   }
+  // 已人工复核状态（A-v1.24 A16）：reviewedBy/reviewedAt 成对可选，
+  // 标明差异已被人在 QA 预览页核过。两者缺其一即拒绝，时间不合法同样拒绝；
+  // 未复核豁免照旧显示醒目红色横幅，复核不能靠缺省偷偷发生。
+  const hasReviewedBy = typeof waiver.reviewedBy === 'string' && waiver.reviewedBy.trim();
+  const hasReviewedAt = typeof waiver.reviewedAt === 'string' && waiver.reviewedAt.trim();
+  if (Boolean(hasReviewedBy) !== Boolean(hasReviewedAt)) {
+    throw new Error('豁免复核标记 reviewedBy/reviewedAt 必须成对出现：' + waiver.target);
+  }
+  if (hasReviewedAt && (!/^[1-9]\d{3}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(waiver.reviewedAt) || Number.isNaN(Date.parse(waiver.reviewedAt)))) {
+    throw new Error('豁免 reviewedAt 必须是 ISO 时间');
+  }
   const marker = {
     kind: 'manual-waiver-with-reason',
     reason,
@@ -63,6 +74,7 @@ export function applyWaiver(waiver, findings, pixels) {
     geometryMaxErrorPx: waiver.geometryMaxErrorPx,
     previewFlagRequired: true,
     originalStatus: 'fail',
+    ...(hasReviewedBy ? { reviewedBy: waiver.reviewedBy.trim(), reviewedAt: waiver.reviewedAt.trim() } : {}),
     artifacts: target.detail && typeof target.detail === 'object' ? { ...target.detail } : undefined,
   };
   const [screenId, caseId, domId] = waiver.target.split(':');

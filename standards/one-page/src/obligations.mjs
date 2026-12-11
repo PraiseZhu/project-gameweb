@@ -124,12 +124,23 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
       const confirmation = config.dataContract?.obligations?.[id];
       const basis = sha256Hex({scopeVersion:scope.scopeVersion,kind,end,subject,evidence});
       if ((status === 'needs_b2' || ['next-section','navigation-selection'].includes(kind)) && confirmation?.basis === basis) {
+        // 回放只走形状校验（不带 subject，散列键等值校验只约束写卡阶段）：
+        // basis 匹配已经证明义务主体同一，键不等于散列键的存量答案（真稿是业务键 'link'）
+        // 就地规范化迁移，url/identity 原样保留，原键进 evidence.legacyKey 审计；
+        // C2 的键共享断言不吃存量炸线（issue #221 口径统一）。
         const decision = validatedDecision(kind, confirmation.value, evidence, scope.languages ?? []);
         if (decision) {
           status = decision.status;
           contract = decision.contract;
           evidence = { ...evidence, confirmation:{ basis, value:confirmation.value },
             ...(decision.manualLocale ? { manualLocale:true } : {}) };
+          if (kind === 'language-action' && contract?.key) {
+            const canonical = languageLinkKey(subject);
+            if (canonical && contract.key !== canonical) {
+              evidence = { ...evidence, legacyKey: contract.key };
+              contract = { ...contract, key: canonical };
+            }
+          }
         }
       }
       obligations.push({ id, kind, end, screen:ref(screen), subject, status, basis, evidence, contract });
@@ -580,14 +591,19 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
         };
         const confirmation = config.dataContract?.obligations?.[conflictRow.id];
         if (confirmation?.basis === conflictRow.basis) {
+          // 冲突行重答回放同 add()：形状校验（不带 subject），合同键硬编 canonical key。
           const decision = validatedDecision('language-action', confirmation.value, evidence, scope.languages ?? []);
           if (decision) {
             // language-action 合同统一为 {key,url:null,language} 形状（todos/H 链路消费 contract.language）；
             // validatedDecision 通用分支的 identity 在这里就是人工选定的五码语言。
             conflictRow.status = 'determined';
             conflictRow.contract = { key, url: null, language: decision.contract.identity };
+            // 与 add() 回放同一迁移口径：存量答案键不同于归一散列键时，原键进 evidence.legacyKey
+            // 审计（A-v1.24 A9-6），不因走冲突行通道就静默丢掉原答案键的追溯。
+            const answerKey = confirmation.value?.key;
             conflictRow.evidence = { ...evidence, identity: decision.contract.identity,
-              confirmation: { basis: conflictRow.basis, value: confirmation.value } };
+              confirmation: { basis: conflictRow.basis, value: confirmation.value },
+              ...(typeof answerKey === 'string' && answerKey !== key ? { legacyKey: answerKey } : {}) };
           }
         }
         obligations.push(conflictRow);
@@ -683,6 +699,14 @@ export function validatedDecision(kind, value, facts, languages) {
       // 语言入口与非社媒外链仍必须给出身份。
       const identityOk = word(value.identity) || (kind === 'external-link' && facts.social === true && (value.identity == null));
       if (!word(value.key) || !identityOk || (kind === 'language-action' && !LANG_CODES.includes(value.identity))) break;
+      // language-action 的键在写卡层就是渲染散列键（languageLinkKey(subject)）：新答案必须等值，
+      // 业务键/错别字不规范化、不静默接受——那是另一个目的地，不落定、继续出卡。等值校验只在
+      // 写卡阶段生效（facts.subject 由义务卡面 obligationCards 提供）；回放不带 subject，
+      // 存量业务键 answer 由 derive 的规范化迁移统一收编，不走本分支。
+      if (kind === 'language-action' && facts.subject) {
+        const canonical = languageLinkKey(facts.subject);
+        if (!canonical || value.key !== canonical) break;
+      }
       try {
         if (value.url !== null) {
           const url = new URL(value.url);
@@ -756,6 +780,14 @@ export function validatedDecision(kind, value, facts, languages) {
       break;
     case 'variant-action':
       if (value.action === 'open-link' && word(value.key) && value.url === null) {
+        // switch-language（manual-locale）写键校验：语言行链接键唯一合法值是渲染散列键
+        // languageLinkKey(flattenedRef(owner, subject))，与卡面 options 预填值、义务抬升、C2
+        // 键共享断言同一把。业务键/错别字不落定为 open-link——那会把 compile 动作键写偏。
+        const ownerId = facts?.owner?.id ?? facts?.activator?.owner?.id;
+        const isLanguageShape = facts?.activator?.kind === 'toggle' && facts?.logicalKey === 'on'
+          || value.locale != null || value.language != null;
+        if (isLanguageShape && ownerId && facts?.subject?.id
+          && value.key !== languageLinkKey(flattenedRef(ownerId, facts.subject.id))) break;
         contract = {action:{type:'open-link',key:value.key,url:null}};
         // switch-language 答法（已确认决定 11）：卡面字段是页面语言 tag locale
         //（zh-CN/zh-TW/en/ja/ko），经共享双向映射转五码进合同；缺失或非法即拒绝，
@@ -838,7 +870,13 @@ export function obligationCards({ obligations }) {
     }
     return {
     id:item.id, type:'obligation', componentKey:'obligation:' + item.id, object:item.kind, obligationId:item.id, options, suggested:null,
-    prompt:prompts[item.kind], evidence:item.evidence, basis:item.basis,
+    prompt:prompts[item.kind],
+    // evidence 原样进卡；subject 是写键校验（language-action 散列键）的唯一合法事实来源，
+    // 与回放（derive）使用的主体同一份，不能靠卡面 evidence.key 猜。
+    evidence:item.kind === 'language-action' || item.kind === 'variant-action'
+      ? { ...item.evidence, subject:item.subject }
+      : item.evidence,
+    basis:item.basis,
     locations:[{end:item.end,nodeId:item.subject?.id ?? null,scope:item.subject?.scope ?? null,screen:item.screen},
       ...(item.evidence?.extraNodes || []).map((node) => ({ end:node.end, nodeId:node.id, scope:node.scope, screen:item.screen }))],
     fingerprint:sha256Hex(item),

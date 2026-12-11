@@ -334,3 +334,95 @@ test('vectorUnrenderable: 图片填充与不支持类型必须显式报出，不
   };
   assert.equal(mod.vectorUnrenderable(noFill), false, '无可见填充的矢量允许跳过（透明占位不构成丢内容）');
 });
+
+test('manual-waiver 复核标记：成对可选写入并下发，缺一半或时间非法拒绝（A-v1.24 A16）', async () => {
+  const { applyWaiver } = await import('../src/c-check/index.mjs');
+  const screenId = 'sec-y', caseId = 'default', domId = 'btn-b';
+  const target = screenId + ':' + caseId + ':' + domId;
+  const mkFindings = () => [{ id: 'D04:' + target, check: 'D04', target, status: 'fail', detail: { diff: 'diff.png' } }];
+  const mkPixels = () => [{ screenId, caseId, domId, status: 'fail', fingerprint: 'f'.repeat(64), artifacts: { diff: 'diff.png' } }];
+  const base = {
+    target,
+    geometryAligned: true,
+    geometryMaxErrorPx: 0.5,
+    rasterizationDifference: true,
+    previewFlagRequired: true,
+    reason: '几何对齐误差 ≤0.5px，差异来自 Figma 与 Chrome 光栅差异，用户确认人工豁免，预览页显著标注由人复核。',
+    decidedBy: 'user-via-orca-lead',
+    decidedAt: '2026-12-10T09:00:00.000Z',
+  };
+  // 未复核豁免照旧合法，不强制复核状态（复核是 QA 展示降噪，不是新通过闸）
+  {
+    const findings = mkFindings();
+    const pixels = mkPixels();
+    applyWaiver({ ...base }, findings, pixels);
+    assert.equal(pixels[0].waiver.reviewedBy, undefined, '未复核豁免不带复核字段');
+  }
+  // 成对写入：marker 与像素报告都带复核状态，可追溯
+  {
+    const findings = mkFindings();
+    const pixels = mkPixels();
+    applyWaiver({ ...base, reviewedBy: 'user', reviewedAt: '2026-12-10T12:00:00.000Z' }, findings, pixels);
+    assert.equal(pixels[0].waiver.reviewedBy, 'user');
+    assert.equal(pixels[0].waiver.reviewedAt, '2026-12-10T12:00:00.000Z');
+    assert.equal(findings[0].detail.waiver.reviewedBy, 'user', '报告 detail 同样可查');
+    assert.equal(findings[0].detail.waiver.originalStatus, 'fail', '豁免本身、原始失败状态保留不放宽');
+  }
+  // 只写一半 → 拒绝，不能让残缺的复核状态混进证据链
+  for (const partial of [
+    { ...base, reviewedBy: 'user' },
+    { ...base, reviewedAt: '2026-12-10T12:00:00.000Z' },
+  ]) {
+    assert.throws(() => applyWaiver(partial, mkFindings(), mkPixels()), /reviewedBy\/reviewedAt/);
+  }
+  // 时间非法 → 拒绝
+  assert.throws(() => applyWaiver({ ...base, reviewedBy: 'user', reviewedAt: 'yesterday' }, mkFindings(), mkPixels()), /reviewedAt/);
+});
+
+test('qa-waivers：红色横幅只装未复核豁免，已复核项降为可查记录（A-v1.24 A16）', async () => {
+  const { renderWaiverBanner } = await import('../qa-shell/qa-waivers.mjs');
+  const mkDom = () => {
+    const banner = { hidden: true, innerHTML: '', after(node) { this.appended = node; } };
+    return { banner, doc: { getElementById: (id) => id === 'waiver-banner' ? banner : null, createElement: () => ({ id: '', innerHTML: '' }) } };
+  };
+  const rows = [
+    { target: 'sec-a:default:btn-1', reason: 'r1', decidedBy: 'u', reviewedBy: 'user', reviewedAt: '2026-12-10T12:00:00Z' },
+    { target: 'sec-b:default:btn-2', reason: 'r2', decidedBy: 'u' },
+  ];
+  // 混合：横幅只报未复核那一项，已复核项进 note
+  {
+    const { banner, doc } = mkDom();
+    const counts = renderWaiverBanner(rows, doc);
+    assert.equal(banner.hidden, false, '还有未复核项时横幅显示');
+    assert.match(banner.innerHTML, /1 项/, '横幅计数只算未复核');
+    assert.match(banner.innerHTML, /btn-2/, '未复核项在横幅里');
+    assert.ok(!banner.innerHTML.includes('btn-1'), '已复核项不占横幅');
+    assert.equal(counts.pending, 1);
+    assert.equal(counts.reviewed, 1);
+    assert.match(banner.appended.innerHTML, /已人工复核的豁免 1 项/, '复核记录可查');
+    assert.match(banner.appended.innerHTML, /btn-1/, '复核记录含目标');
+    assert.match(banner.appended.innerHTML, /复核人 user/, '复核人可追溯');
+  }
+  // 全部复核：横幅整个消失，只剩 note
+  {
+    const { banner, doc } = mkDom();
+    renderWaiverBanner(rows.filter((row) => row.reviewedBy), doc);
+    assert.equal(banner.hidden, true, '全复核完横幅整体消失');
+    assert.ok(banner.appended, '仍留可查记录');
+  }
+  // 全部未复核：横幅照显，不出 note（未复核豁免不能悄悄消失）
+  {
+    const { banner, doc } = mkDom();
+    renderWaiverBanner(rows.filter((row) => !row.reviewedBy), doc);
+    assert.equal(banner.hidden, false);
+    assert.match(banner.innerHTML, /1 项/);
+    assert.equal(banner.appended, undefined, '无已复核项不出记录条');
+  }
+  // 只写一半复核字段的记录按未复核处理，不会蒙混降旗
+  {
+    const { banner, doc } = mkDom();
+    renderWaiverBanner([{ target: 'sec-c:default:btn-3', reason: 'r3', decidedBy: 'u', reviewedBy: 'user' }], doc);
+    assert.equal(banner.hidden, false, '残缺复核状态按未复核处理');
+    assert.equal(banner.appended, undefined);
+  }
+});

@@ -1,4 +1,5 @@
 import { bootQaChrome } from './qa-chrome.mjs';
+import { renderWaiverBanner } from './qa-waivers.mjs';
 
 const remote = /\/xdsite-toolbar\.mjs$/.test(new URL(import.meta.url).pathname);
 if ((location.protocol === 'http:' && location.hostname === '127.0.0.1') || (remote && location.protocol === 'https:')) {
@@ -15,14 +16,9 @@ if ((location.protocol === 'http:' && location.hostname === '127.0.0.1') || (rem
       });
     }
     // manual-waiver-with-reason：预览页必须显著标注被豁免像素项由人重点复核（issue #231 决办）。
-    if (Array.isArray(config.waivers) && config.waivers.length) {
-      const banner = document.getElementById('waiver-banner');
-      banner.hidden = false;
-      const escape = (value) => String(value).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
-      const items = config.waivers.map((row) => '<li><code>' + escape(row.target) + '</code>：' + escape(row.reason) + '</li>').join('');
-      banner.innerHTML = '<strong>⚠ 人工豁免像素差异 ' + config.waivers.length + ' 项——以下区域未经像素门核验，验收时必须由人重点复核</strong>'
-        + '<details open><summary>豁免清单与理由（manual-waiver-with-reason）</summary><ul>' + items + '</ul></details>';
-    }
+    // A-v1.24 A16：已人工复核（reviewedBy/reviewedAt 成对写入豁免记录）的不再占页面——
+    // 红色横幅只装未复核项，全复核完横幅整个消失；已复核项保留一条可查的静默记录。
+    renderWaiverBanner(config.waivers, document);
     bootQaChrome(config, presets);
   } catch (error) { status.textContent = error.message; }
 }

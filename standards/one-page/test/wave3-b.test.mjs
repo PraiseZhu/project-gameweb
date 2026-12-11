@@ -495,3 +495,95 @@ test('真实页面经本地 xdsite Worker 调试，非法字段被拒', { skip: 
     writeFileSync(join(ensureTmpDir(),'w3b-real-worker.json'), JSON.stringify({ screen, featured:1, videos:4, rejected:true }, null, 2));
   } finally { await browser?.close(); await new Promise((resolve) => server.close(resolve)); }
 });
+
+
+// ===== A-v1.24 A16 复审加固：正式验收层（checkSinglePageEntry）的豁免复核标记 =====
+// 通过完整合成验收环境（摘要链逐字重建）走到真正会失败的那一层，
+// 不再用伪造 accepted 绕过验收。
+import { buildAcceptanceFixture } from './helpers/acceptance-fixture.mjs';
+import { checkSinglePageEntry } from '../src/c-check/evidence.mjs';
+import { inspectAcceptance } from '../src/d-proof.mjs';
+
+const checkFixture = (fx) => checkSinglePageEntry(fx.stageRecord, {
+  expectedStage: 'C', expectedOutputVersion: fx.checkVersion,
+  pagePack: fx.pack, pageVersion: fx.pageVersion, scopeVersion: fx.scopeVersion,
+});
+
+test('checkSinglePageEntry 豁免复核：三处一致的合法复核状态通过验收（A16 正例）', () => {
+  const fx = buildAcceptanceFixture();
+  const out = checkFixture(fx);
+  assert.ok(out.ok, '基线必须过正式验收：' + (out.reason ?? ''));
+});
+
+test('checkSinglePageEntry 豁免复核：只写一半字段、reviewer 非法、时间非 ISO 全部拒绝', () => {
+  for (const [label, inputReviewed] of [
+    ['只有 reviewedBy', { reviewedBy: 'user' }],
+    ['只有 reviewedAt', { reviewedAt: '2026-12-10T12:00:00.000Z' }],
+    ['reviewer 是数字', { reviewedBy: 1, reviewedAt: '2026-12-10T12:00:00.000Z' }],
+    ['reviewer 是空串', { reviewedBy: '  ', reviewedAt: '2026-12-10T12:00:00.000Z' }],
+    ['时间不是 ISO', { reviewedBy: 'user', reviewedAt: 'yesterday' }],
+    ['时间缺 T 分隔', { reviewedBy: 'user', reviewedAt: '2026-12-10 12:00:00' }],
+  ]) {
+    const fx = buildAcceptanceFixture({ inputReviewed });
+    const out = checkFixture(fx);
+    assert.equal(out.ok, false, label + ' 必须通过验收失败');
+    assert.match(out.reason, /reviewedBy\/reviewedAt/, label + ' 的拒绝理由：' + out.reason);
+  }
+});
+
+test('checkSinglePageEntry 豁免复核：输入行与报告/像素标记不一致拒绝（对账）', () => {
+  // finding marker 漂移（reviewedAt 差一小时），输入行与像素标记一致也不行
+  {
+    const fx = buildAcceptanceFixture({
+      findingReviewed: { reviewedBy: 'user', reviewedAt: '2026-12-10T13:00:00.000Z' },
+    });
+    const out = checkFixture(fx);
+    assert.equal(out.ok, false);
+    assert.match(out.reason, /报告豁免标记不一致/, out.reason);
+  }
+  // 像素 marker 漂移（reviewedBy 换人）
+  {
+    const fx = buildAcceptanceFixture({
+      pixelReviewed: { reviewedBy: 'someone-else', reviewedAt: '2026-12-10T12:00:00.000Z' },
+    });
+    const out = checkFixture(fx);
+    assert.equal(out.ok, false);
+    assert.match(out.reason, /像素豁免标记不一致/, out.reason);
+  }
+  // 输入行单边去掉复核字段（markers 仍带）也拒绝——不能让复核状态靠半边隐身
+  {
+    const fx = buildAcceptanceFixture({ inputReviewed: null });
+    const out = checkFixture(fx);
+    assert.equal(out.ok, false);
+    assert.match(out.reason, /reviewedBy\/reviewedAt|不一致/, out.reason);
+  }
+});
+
+test('checkSinglePageEntry 豁免复核：三处都不带复核字段（未复核豁免）仍通过', () => {
+  const fx = buildAcceptanceFixture({ reviewed: null });
+  const out = checkFixture(fx);
+  assert.ok(out.ok, '未复核豁免不是非法状态，只是 QA 壳挂醒目横幅：' + (out.reason ?? ''));
+});
+
+test('d-preview 豁免复核下发：走正式验收函数而非伪造 accepted（A16 复审）', async () => {
+  const fx = buildAcceptanceFixture();
+  const accepted = inspectAcceptance({
+    check: fx.stageRecord, pagePack: fx.pack,
+    pageVersion: fx.pageVersion, checkVersion: fx.checkVersion, scopeVersion: fx.scopeVersion,
+  });
+  assert.ok(accepted.report.pixels.some((pixel) => pixel.waiver?.reviewedBy === 'user'), '验收产物保留复核标记');
+  const preview = await servePreview({ pagePack: fx.pack }, accepted);
+  try {
+    const info = await (await fetch(new URL(preview.url).origin + '/qa-preview/config.json')).json();
+    assert.equal(info.waivers.length, 1);
+    const row = info.waivers[0];
+    assert.equal(row.target, 'sec-a:default:btn-a');
+    assert.equal(row.reviewedBy, 'user', '复核人随预览下发，QA 壳据此不挂红横幅');
+    assert.equal(row.reviewedAt, '2026-12-10T12:00:00.000Z');
+    assert.equal(row.decidedBy, 'user-via-orca-lead', '豁免决定人保留');
+    assert.equal(row.originalStatus, 'fail', '原始失败状态保留');
+  } finally {
+    await preview.close();
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
