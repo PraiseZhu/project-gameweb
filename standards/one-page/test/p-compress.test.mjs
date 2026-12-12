@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { pillowPython } from './helpers/python.mjs';
 import { buildAcceptanceFixture } from './helpers/acceptance-fixture.mjs';
@@ -378,4 +379,64 @@ test('P：压缩副本浏览器核验——引用无 404、字体族与字重不
   assert.equal(facts.weight, '400', '字重不变');
   assert.ok(facts.loaded.some((f) => f.family.includes('PTest Sans') && f.status === 'loaded'), 'woff2 子集字体应实际加载：' + JSON.stringify(facts.loaded) + ' debug=' + JSON.stringify(facts.fontDebug));
   assert.ok(facts.widthJia > 0 && Math.abs(facts.widthJia - facts.fallbackWidth) > 0.5, '甲 必须使用子集字体的字形宽度（区别于 serif 回退）：wJia=' + facts.widthJia + ' fallback=' + facts.fallbackWidth);
+});
+
+// —— TDZ 循环依赖回归与无字形字符过滤（真数据首跑暴露的两个 bug）——
+test('P bin 直接 spawn 能起来（循环导入 TDZ 回归）', () => {
+  const cli = fileURLToPath(new URL('../bin/p-compress.mjs', import.meta.url));
+  const out = execFileSync(process.execPath, [cli, '--help'], { encoding: 'utf8', timeout: 10_000 });
+  assert.ok(out.includes('p:compress'), '帮助输出应有用法行');
+});
+
+test('子集字符集排除换行/控制符/零宽字符，可见字符照常保留', () => {
+  const chars = collectChars({ a: '甲\r\n乙 丙\u00ad丁\u200b', b: ['x', 'A', '\ufeff'] });
+  assert.ok(!chars.has('\r') && !chars.has('\n'), '换行符必须排除');
+  assert.ok(!chars.has(' '), '软连字符必须排除');
+  assert.ok(!chars.has('​'), '零宽空格必须排除');
+  assert.ok(!chars.has('﻿'), 'BOM 必须排除');
+  assert.ok(chars.has('甲') && chars.has('乙') && chars.has('丙') && chars.has('丁'), '可见 CJK 必须保留');
+  assert.ok(chars.has('x') && chars.has('A'), '可见 ASCII 必须保留');
+  // subsetChars 同样口径
+  const subset = subsetChars(JSON.stringify({ targetLanguages: ['cn'], matched: { cn: { k: '甲\r\n乙' } }, pending: {} }));
+  assert.ok(!subset.includes('\r') && !subset.includes('\n'), 'subsetChars 不得含换行');
+  assert.ok(subset.includes('甲') && subset.includes('乙'), 'subsetChars 保留可见字符');
+});
+
+test('P 端到端：带 CRLF 换行的翻译不再误报缺字，可见字符缺字仍 fail', { skip: skipEnv }, (t) => {
+  // 正：translations 每条文案含 \r\n（复刻真实 B3 形状），合成字体 cmap 无换行符——
+  // 修复前必报「字体子集缺字：缺 1 字（如 000a）」，修复后通过。
+  const chain = makeApprovedChain(t);
+  const root = tmpRoot(t);
+  const trPath = join(root, 'translations.json');
+  const output = join(root, 'p-copy');
+  const posBase = { ...baseOptions(chain, root), translations: trPath, output, evidence: join(root, 'p-evidence') };
+  writeFileSync(trPath, JSON.stringify({
+    targetLanguages: ['cn'],
+    matched: { cn: {
+      'copy.title': 'Title A\r\nSecond line',
+      'copy.body': '\u7532\u4e59\r\n\u4e59\u7532',
+      'copy.note': 'line1\r\nline2\r\nline3',
+      'copy.a': 'a\r\nb', 'copy.b': 'c\r\nd', 'copy.c': 'e\r\nf',
+      'copy.d': 'g\r\nh', 'copy.e': 'i\r\nj',
+    } },
+    pending: {},
+  }));
+  const result = runPCompress(posBase);
+  assert.equal(result.status, 'pass', '带 CRLF 翻译不应误报缺字：' + (result.reason ?? ''));
+  assert.equal(JSON.parse(readFileSync(join(result.evidenceDir, P_REPORT), 'utf8')).coverage.missing, 0);
+
+  // 反：可见字符缺字（丙丁不在合成字体 cmap——cmap 只有甲乙）必须 fail。
+  // 合成字体 cmap 含 0x20-0x7E + 甲乙；用「丙丁」之外的缺字字符：汉字「馈」
+  const chain2 = makeApprovedChain(t);
+  const root2 = tmpRoot(t);
+  const tr2 = join(root2, 'translations.json');
+  // 注意：baseOptions 的 translationsFile(root2) 会向同一路径写默认内容——
+  // 必须先求值 base、再写 tr2，避免默认内容覆写馈字符（顺序陷阱）。
+  const negBase = { ...baseOptions(chain2, root2), output: join(root2, 'p-copy'), evidence: join(root2, 'p-evidence') };
+  writeFileSync(tr2, JSON.stringify({
+    targetLanguages: ['cn'],
+    matched: { cn: { 'copy.x': '\u9988\u8d60' } },
+    pending: {},
+  }));
+  assert.throws(() => runPCompress({ ...negBase, translations: tr2 }), /缺字/, '真实可见字符缺字必须 fail');
 });

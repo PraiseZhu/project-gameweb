@@ -27,36 +27,9 @@ import { checkGPackage } from './g-package/g-package.mjs';
 import { checkHFreeze } from './h-freeze/h-freeze.mjs';
 import { checkPEntry, P_KIND as P_KIND_OUT } from './p-compress/p-compress.mjs';
 
-const STAGES = new Set(['A', 'B', 'C', 'D', 'P', 'E', 'F', 'xdsite', 'G', 'H']);
-const RESULTS = new Set(['pass', 'fail', 'stopped', 'needs-input']);
+export { buildStageRecord, stageRecordBody } from './stage-record-builder.mjs';
 export const KNOWN_OUTPUT_KINDS = Object.freeze(['scope', 'b-extract', 'b-supplement', 'b-handoff', 'b-delta-handoff', 'c-assets', PAGE_KIND, SINGLE_PAGE, APPROVED, P_KIND_OUT, E_KIND, F_KIND, XDSITE_KIND, 'g-package', 'h-freeze']);
 
-export function stageRecordBody(fields) {
-  return {
-    stage: fields.stage,
-    round: fields.round,
-    inputs: fields.inputs ?? [],
-    output: fields.output,
-    result: fields.result,
-    problems: fields.problems ?? [],
-    tools: fields.tools ?? [],
-    devTodo: fields.devTodo ?? [],
-  };
-}
-
-export function buildStageRecord(fields) {
-  if (!STAGES.has(fields.stage)) {
-    throw new Error(`stage 必须是 A～H 或 xdsite，收到 ${fields.stage}`);
-  }
-  if (!RESULTS.has(fields.result)) {
-    throw new Error(`result 必须是 pass|fail|stopped|needs-input，收到 ${fields.result}`);
-  }
-  if (!Number.isInteger(fields.round) || fields.round < 1) {
-    throw new Error('round 必须是从 1 起的整数');
-  }
-  const body = stageRecordBody(fields);
-  return { ...body, version: sha256Hex(body) };
-}
 
 export function verifyStageRecord(record) {
   if (!record || typeof record !== 'object' || Array.isArray(record)) {

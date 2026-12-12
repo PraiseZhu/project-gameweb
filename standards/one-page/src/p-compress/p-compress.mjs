@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { sha256Hex } from '../canonical.mjs';
 import { byteDigest, isDigest } from '../handoff-check.mjs';
 import { checkDesignApproved } from '../d-proof.mjs';
-import { buildStageRecord } from '../stage-record.mjs';
+import { buildStageRecord } from '../stage-record-builder.mjs';
 import { ASSET_MANIFEST } from '../assets-manifest.mjs';
 
 export const P_KIND = 'p-preview-compress';
@@ -50,8 +50,20 @@ function walk(root, prefix = '') {
 const ASCII = [...Array(95)].map((_, index) => String.fromCharCode(32 + index)).join('');
 
 /** 递归收集 JSON 里所有字符串的字符（translations 形状不固化为合同，P 只取字不取义）。 */
+// 不需要字形的字符不进子集/覆盖核验：C0/C1 控制符与 DEL（含 \r\n 等换行——
+// 翻译文案里的换行是排版指令不是可绘制字符，字体的 cmap 通常不映射它们）、
+// 零宽不可见格式符（软连字符、ZWSP/ZWNJ/ZWJ、word joiner、BOM）。
+// 这些字符即使出现在文案里也不产生墨迹，字体缺少它们的 cmap 条目不是缺陷；
+// 真实可见字符缺字照样 fail（覆盖核验语义不变）。
+export const GLYPHLESS = new Set([0x00ad, 0x200b, 0x200c, 0x200d, 0x2060, 0xfeff]);
+export function needsGlyph(char) {
+  const cp = char.codePointAt(0);
+  if (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)) return false;
+  return !GLYPHLESS.has(cp);
+}
+
 export function collectChars(value, into = new Set()) {
-  if (typeof value === 'string') for (const char of value) into.add(char);
+  if (typeof value === 'string') for (const char of value) { if (needsGlyph(char)) into.add(char); }
   else if (Array.isArray(value)) for (const item of value) collectChars(item, into);
   else if (value && typeof value === 'object') for (const item of Object.values(value)) collectChars(item, into);
   return into;
