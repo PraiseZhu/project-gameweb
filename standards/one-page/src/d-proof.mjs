@@ -1,7 +1,7 @@
 import { pixelScope } from './c-check/pixel-scope.mjs';
 import { basename, dirname } from 'node:path';
 import { loadPagePixelApi, pagePixelsPass, parameters, pixelDifferenceLimit, SMALL_ELEMENT_SIDE } from '../../stop1-figma-pixel/tool/src/one-page-pixel.mjs';
-import { canonicalJson, sha256Hex } from './canonical.mjs';
+import { canonicalJson, sha256Hex, strictIsoTime } from './canonical.mjs';
 import { byteDigest, isDigest } from './handoff-check.mjs';
 import { assertSeparated, checkSinglePageEntry, readRegular } from './c-check/evidence.mjs';
 import { checkPage } from './c-page-check.mjs';
@@ -11,6 +11,29 @@ export const APPROVAL_FILE = 'design-approved.json';
 export const same = (left, right) => canonicalJson(left) === canonicalJson(right);
 export function requireD(condition, message) {
   if (!condition) throw new Error(message);
+}
+
+// 人工豁免标记与 C3 写入端 / 正式验收链同口径：三点证明（geometryAligned 由
+// originalStatus=fail + geometry 无 fail 证据在验收链里核验；行内必须带光栅差异
+// 实质说明、预览显著标注承诺与 ≤0.5px 几何误差）、决定人/决定时间齐全、
+// 复核标记 reviewedBy/reviewedAt 成对且时间合法。verifyPixels 运行在
+// checkSinglePageEntry 之后，豁免行的完整输入清单—报告—像素三方对账已由
+// 证据链核验（残缺/伪造行根本到不了这里）；本函数的行内校验是纵深防御，
+// 凡行内形状不齐的一律按无豁免处理，照旧过 small-element 硬门。
+export function validWaiverMarker(waiver) {
+  if (!waiver || typeof waiver !== 'object') return false;
+  if (waiver.kind !== 'manual-waiver-with-reason' || waiver.originalStatus !== 'fail') return false;
+  if (typeof waiver.reason !== 'string' || waiver.reason.length < 40
+    || !/光栅|Figma|Chrome/.test(waiver.reason) || !/用户|人/.test(waiver.reason)) return false;
+  if (waiver.previewFlagRequired !== true) return false;
+  if (!Number.isFinite(waiver.geometryMaxErrorPx) || waiver.geometryMaxErrorPx > 0.5) return false;
+  if (typeof waiver.decidedBy !== 'string' || !waiver.decidedBy.trim()) return false;
+  if (!strictIsoTime(waiver.decidedAt)) return false;
+  const validReviewedBy = typeof waiver.reviewedBy === 'string' && waiver.reviewedBy.trim().length > 0;
+  const validReviewedAt = typeof waiver.reviewedAt === 'string' && strictIsoTime(waiver.reviewedAt);
+  if (validReviewedBy !== validReviewedAt) return false;
+  if ((waiver.reviewedBy !== undefined && !validReviewedBy) || (waiver.reviewedAt !== undefined && !validReviewedAt)) return false;
+  return true;
 }
 
 export function verifyPixels(report, root) {
@@ -50,7 +73,16 @@ export function verifyPixels(report, root) {
         && byteDigest(bytes) === report.evidence[pixel.artifacts[role]].sha256, '缺当前版非空三图或截图尺寸不符');
       if (!region && role !== 'diff') requireD(byteDigest(bytes) === (role === 'reference' ? referenceSha256 : screenshotSha256), '整屏图与像素输入不符');
     }
-    if (Math.max(...size) <= SMALL_ELEMENT_SIDE) {
+    const vacuousOwnText = pixel.vacuousOwnText === true && pixel.differingPixels === 0 && pixel.effectivePixels === 1
+      && Array.isArray(pixel.textMasks) && pixel.textMasks.length > 0;
+    let waiverValid = false;
+    if (validWaiverMarker(pixel.waiver)) {
+      const finding = report.findings?.find((item) => item.id === 'D04:' + [pixel.screenId, pixel.caseId, pixel.domId].join(':'));
+      const reviewOf = (item) => [item?.reviewedBy ?? null, item?.reviewedAt ?? null];
+      waiverValid = finding?.status === 'pass' && validWaiverMarker(finding.detail?.waiver)
+        && same(reviewOf(finding.detail.waiver), reviewOf(pixel.waiver));
+    }
+    if (Math.max(...size) <= SMALL_ELEMENT_SIDE && !waiverValid && !vacuousOwnText) {
       pixelApi ??= loadPagePixelApi();
       const masks = [...(textMasks ?? []), ...(designMasks ?? [])].flatMap((item) => Array.isArray(item?.rect) ? [item.rect] : []);
       const read = (role) => pixelApi.PNG.sync.read(readRegular(root, pixel.artifacts[role]));

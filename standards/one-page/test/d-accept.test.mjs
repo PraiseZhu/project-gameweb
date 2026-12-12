@@ -18,7 +18,7 @@ import { targetRegion } from '../src/c-check/pixel-scope.mjs';
 import { byteDigest, HANDOFF_CONSUMER } from '../src/handoff-check.mjs';
 import { projectConfigPath, writeProjectConfigAtomic } from '../src/project-config.mjs';
 import { designInstruction } from '../src/d-accept.mjs';
-import { inspectAcceptance, validateConfirmation, verifyPixels } from '../src/d-proof.mjs';
+import { inspectAcceptance, validateConfirmation, validWaiverMarker, verifyPixels } from '../src/d-proof.mjs';
 import { qaFitScale } from '../qa-shell/qa-chrome.mjs';
 import { framePoint } from '../qa-shell/qa-comments.mjs';
 import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
@@ -244,3 +244,100 @@ test('D Chromium：同版 C3、外置 QA 样例/定位/焦点、C4 局部确认�
     writeFileSync(html,Buffer.concat([readFileSync(html),Buffer.from(' ')]));
     assert.equal(checkEntry(approval.record,gate).ok,false);
   });
+
+// —— small-element 硬门与人工豁免的并口（main 合并引入的小元素判定必须让位于
+// 已经通过验收链核验的合法豁免；伪造或残缺标记不得跳过）——
+test('D 验包小元素硬门：合法豁免放行，无豁免拒绝，伪造残缺豁免仍拒绝', async (context) => {
+  const { loadPngClass, skipWithoutPngjs } = await import('./helpers/env.mjs');
+  const PNG = loadPngClass();
+  if (!PNG) { context.diagnostic('需要本地 pngjs'); return; }
+  const { compareOnePage } = await import('../../stop1-figma-pixel/tool/src/one-page-pixel.mjs');
+  const smallViewport = { width: 60, height: 60 };
+  const paint = (mutate) => {
+    const png = new PNG({ width: 60, height: 60 });
+    for (let y = 0; y < 60; y += 1) for (let x = 0; x < 60; x += 1) {
+      const i = (y * 60 + x) * 4;
+      png.data[i] = 128; png.data[i + 1] = 128; png.data[i + 2] = 128; png.data[i + 3] = 255;
+    }
+    if (mutate) for (const [x, y] of [[30, 30], [31, 30], [30, 31], [31, 31], [32, 30], [30, 32], [32, 32], [31, 31], [33, 33], [29, 29]]) {
+      const i = (y * 60 + x) * 4;
+      png.data[i] = 255; png.data[i + 1] = 0; png.data[i + 2] = 0;
+    }
+    return PNG.sync.write(png);
+  };
+  const ref = paint(false);
+  const act = paint(true);
+  const root = mkdtempSync(join(realpathSync.native(fileURLToPath(new URL('../../..', import.meta.url))), '_tmp', 'd-waiver-'));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(root, { recursive: true });
+  const evidence = {};
+  const write = (name, png) => {
+    writeFileSync(join(root, name), png);
+    evidence[name] = { sha256: byteDigest(png), bytes: png.length };
+    return name;
+  };
+  const binding = 'c'.repeat(64);
+  const basePixel = await compareOnePage({ reference: ref, screenshot: act, viewport: smallViewport,
+    referenceSha256: byteDigest(ref), binding, write });
+  // 约 2.8% 差异率，高于大元素 6% 上限的一半以下？——实测差异位置全部在图形内部，
+  // pagePixelsPass 必须判 fail（差异不在图形边缘），但 ratio 本身低于任何上限。
+  // 需要内部差异被 small-element 硬门拦截：先把差异率抬过 6% 大元素上限、不超过 12% 小元素上限。
+  const paintHeavy = () => {
+    const png = PNG.sync.read(act);
+    for (let y = 21; y < 38; y += 1) for (let x = 21; x < 38; x += 1) {
+      const i = (y * 60 + x) * 4;
+      png.data[i] = 255; png.data[i + 1] = 0; png.data[i + 2] = 0;
+    }
+    return PNG.sync.write(png);
+  };
+  writeFileSync(join(root, 'actual.png'), paintHeavy());
+  const heavy = readFileSync(join(root, 'actual.png'));
+  evidence['actual.png'] = { sha256: byteDigest(heavy), bytes: heavy.length };
+  const pixel = await compareOnePage({ reference: ref, screenshot: heavy, viewport: smallViewport,
+    referenceSha256: byteDigest(ref), binding, write });
+  assert.ok(pixel.differingPixels / pixel.effectivePixels > 0.06, '差异率必须超过大元素上限（预置条件）');
+  assert.ok(pixel.differingPixels / pixel.effectivePixels <= 0.12, '差异率必须在小元素上限内（预置条件）');
+
+  const legitWaiver = {
+    kind: 'manual-waiver-with-reason',
+    reason: '合成测试：几何对齐误差 ≤0.5px，差异来自 Figma 与 Chrome 光栅相位差异，用户确认人工豁免，预览页显著标注由人复核',
+    decidedBy: 'user-via-test', decidedAt: '2026-12-10T09:00:00.000Z',
+    geometryMaxErrorPx: 0.5, previewFlagRequired: true, originalStatus: 'fail',
+    reviewedBy: 'user', reviewedAt: '2026-12-10T12:00:00Z',
+  };
+  const targetKey = ['screen', 'default', 'badge-test'].join(':');
+  const makeReport = (waiver, findingWaiver = waiver) => {
+    const row = { ...pixel, viewport: smallViewport, screenId: 'screen', caseId: 'default', domId: 'badge-test' };
+    if (waiver) { row.status = 'pass'; row.waiver = waiver; }
+    const findings = waiver ? [{ id: 'D04:' + targetKey, status: 'pass', detail: { waiver: findingWaiver } }] : [];
+    return { pixels: [row], findings, evidence: { ...evidence } };
+  };
+
+  // 1. 无豁免：小元素内部差异必须被新判定拦下（main 语义不放松）
+  assert.throws(() => verifyPixels(makeReport(null), root), /小元素差异不在图形边缘|整数像素错位|差异率/);
+  // 2. 合法豁免：跳过 small-element 硬门，整体验收通过
+  verifyPixels(makeReport(legitWaiver), root);
+  // 3. 伪造豁免（kind 不对）仍然拒绝
+  assert.throws(() => verifyPixels(makeReport({ ...legitWaiver, kind: 'self-declared' }), root), /小元素差异不在图形边缘|整数像素错位|差异率/);
+  // 4. 残缺豁免（缺 geometryMaxErrorPx）仍然拒绝
+  const incomplete = { ...legitWaiver };
+  delete incomplete.geometryMaxErrorPx;
+  assert.throws(() => verifyPixels(makeReport(incomplete), root), /小元素差异不在图形边缘|整数像素错位|差异率/);
+  // 5. 残缺豁免（reviewedBy 有 reviewedAt 无）仍然拒绝
+  assert.throws(() => verifyPixels(makeReport({ ...legitWaiver, reviewedAt: undefined }), root), /小元素差异不在图形边缘|整数像素错位|差异率/);
+  // 6. 空套话 reason（无实质三点说明）仍然拒绝
+  assert.throws(() => verifyPixels(makeReport({ ...legitWaiver, reason: '用户说豁免' }), root), /小元素差异不在图形边缘|整数像素错位|差异率/);
+
+  // 6b. 复核字段与 finding 豁免标记不一致仍然拒绝（三方对账口径）
+  verifyPixels(makeReport(legitWaiver), root);
+  assert.throws(() => verifyPixels(makeReport(legitWaiver, { ...legitWaiver, reviewedBy: 'someone-else' }), root), /小元素差异不在图形边缘|整数像素错位|差异率/);
+  // 6c. finding 豁免标记残缺（kind 伪造）仍然拒绝
+  assert.throws(() => verifyPixels(makeReport(legitWaiver, { ...legitWaiver, kind: 'self-declared' }), root), /小元素差异不在图形边缘|整数像素错位|差异率/);
+
+  // validWaiverMarker 单元校验
+  assert.equal(validWaiverMarker(legitWaiver), true);
+  assert.equal(validWaiverMarker(null), false);
+  assert.equal(validWaiverMarker({ ...legitWaiver, originalStatus: 'pass' }), false);
+  assert.equal(validWaiverMarker({ ...legitWaiver, previewFlagRequired: false }), false);
+  assert.equal(validWaiverMarker({ ...legitWaiver, decidedAt: 'not-a-date' }), false);
+});
