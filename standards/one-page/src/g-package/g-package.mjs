@@ -5,7 +5,8 @@ import { sha256Hex } from '../canonical.mjs';
 import { checkPage } from '../c-page-check.mjs';
 import { equal, fileHashes, need } from '../e-multilang/e-check.mjs';
 import { isolatedOutputRoot } from '../e-multilang/e-build.mjs';
-import { byteDigest, isDigest } from '../handoff-check.mjs';
+import { byteDigest, checkHandoff, HANDOFF_CONSUMER, isDigest, PACK_FILES } from '../handoff-check.mjs';
+import { handoffObligations } from '../c-check/source-audit.mjs';
 import { buildStageRecord } from '../stage-record.mjs';
 import { inspectSiteSource, json, plainPath } from '../xdsite/build-preview-site.mjs';
 import { boundJson, hasText } from '../xdsite/deploy-xdsite.mjs';
@@ -42,6 +43,21 @@ function inputConfirmation(options,key,kind,fingerprint,details,root) {
   }
   const material = boundJson(checkedPath(options[key]),expected);
   return { bytes:material.bytes,proof:confirmG(material,kind,fingerprint,details) };
+}
+
+export function postPackObligations(meta, checked) {
+  if (!meta?.obligations && !checked) return null;
+  need(checked?.ok, checked?.message ?? 'B3 不属于这份 C2');
+  need(meta?.b3?.version === checked.version && meta?.b3?.digest === checked.manifestSha256, 'G B3 交接包与成品记录不一致');
+  if (!meta?.obligations && !checked.payloads?.has(PACK_FILES.obligations)) return null;
+  let bytes;
+  try { bytes = handoffObligations(checked); }
+  catch (error) { throw new Error('G 无法读取 B3 义务清单：' + error.message,{ cause:error }); }
+  let parsed;
+  try { parsed = JSON.parse(bytes); }
+  catch (error) { throw new Error('G B3 义务清单不是有效 JSON：' + error.message,{ cause:error }); }
+  if (meta?.obligations) need(Array.isArray(parsed?.obligations), 'G 页面声明有义务却缺少 B3 义务清单');
+  return parsed;
 }
 
 function upstream(options,root) {
@@ -132,6 +148,8 @@ export async function runGPackage(options) {
   const parent = isolatedOutputRoot(checkedPath(options.output),separate);
   const meta = checkPage({ pack:options.pagePack,expectVersion:options.pageVersion,scopeVersion:options.scopeVersion });
   need(meta.ok,meta.reason);
+  source.obligations = postPackObligations(meta.manifest, checkHandoff({ pack:options.handoffPack, expectVersion:meta.manifest.b3?.version,
+    scopeVersion:options.scopeVersion, consumerContract:options.consumerContract ?? HANDOFF_CONSUMER }, { includePayloads:true }));
   return publishRound(parent,async (scratch,round,target) => {
     const dist = join(scratch,'dist');
     const originals = originalFiles(source.binding);
