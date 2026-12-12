@@ -151,7 +151,12 @@ function buttonOptions(inventories, style) {
     { id: 'go-section', label: '跳到指定屏', suggested: '@sec=2', extra: ['section'], sections: [...sections].sort((a, b) => a - b) },
     { id: 'next-section', label: nextSectionOptions()[0].label, suggested: '@sec=next' },
     { id: 'open-modal', label: '打开弹窗', suggested: '@go=modal/名称', extra: ['modal'], modals: [...new Set(modals)] },
-    { id: 'close-modal', label: '关闭弹窗' },
+    // issue #236 决办：关闭弹窗与勾选切换是标准交互，不是外链；视频热区在弹窗内播放，地址走集中配置
+    { id: 'close-modal', label: '关闭所在弹窗', suggested: '@action=close-modal', extra: ['modal'], modals: [...new Set(modals)] },
+    { id: 'set-state', label: '设为指定状态', suggested: '@action=set-state', extra: ['target', 'property', 'value'] },
+    // issue #236 决办：勾选框来回切换是显式的 toggle-state，与固定目标值的 set-state 分开
+    { id: 'toggle-state', label: '切换选中状态（勾选框来回切换）', suggested: '@action=toggle-state', extra: ['target', 'property'] },
+    { id: 'play-video', label: '在弹窗内播放视频', suggested: '@action=play-video', extra: ['videoKey'] },
     { id: 'next-page', label: '轮播下一页', suggested: '@action=next-page', extra: ['switch'], switches: [...new Set(switches)] },
     { id: 'previous-page', label: '轮播上一页', suggested: '@action=previous-page', extra: ['switch'], switches: [...new Set(switches)] },
     { id: 'copy-text', label: '复制文字', suggested: '@action=copy', extra: ['value'] },
@@ -178,6 +183,9 @@ function suggestedButtonName(object, choice, style, extras = {}) {
   if (choice === 'next-section') return `${object}@sec=next`;
   if (choice === 'open-modal') return `${object}@go=${extras.modal || 'modal/名称'}`;
   if (choice === 'close-modal') return `${object}@action=close-modal`;
+  if (choice === 'set-state') return `${object}@action=set-state`;
+  if (choice === 'toggle-state') return `${object}@action=toggle-state`;
+  if (choice === 'play-video') return `${object}@action=play-video`;
   if (choice === 'next-page') return `${object}@action=next-page`;
   if (choice === 'previous-page') return `${object}@action=previous-page`;
   if (choice === 'copy-text') return `${object}@action=copy`;

@@ -71,12 +71,17 @@ test('V1 全屏弹窗遮住原页，等价链接图标保留单一键盘入口�
 });
 
 test('短视口导航使用单层全宽背景，滚动后可点击底部链接', { skip: skipWithoutPlaywright() }, async () => {
+  // #230 之后全屏设计按实际 sec 高精确缩放，设计框本身在任何视口都不会溢出
+  // （宽度驱动时等比高度恒小于视口，高度驱动时正好等于视口）。要保留
+  // 「内容超出视口时滚到底部链接仍可点」的本意，fixture 必须让内容真的高过
+  // 设计框——导航菜单内容超出全屏框（多语言文案增高）是真实场景：把底部
+  // 按钮放到设计框高度之外，断言前置条件（真的可滚动、按钮真的在屏外）成立。
   const screen = figmaNode('screen','sec',null,rect(0,0,750,1624),{label:'1'});
   const scope = 'modal:overlay';
   const dialog = figmaNode('overlay','modal',null,screen.box,{scope});
   const backdrop = figmaNode('back','bg',dialog.id,screen.box,{scope});
   const target = 'https://destination.fixture.internal/';
-  const site = figmaNode('site','btn',dialog.id,rect(41,1442,669,92),{
+  const site = figmaNode('site','btn',dialog.id,rect(41,1700,669,92),{
     scope,label:'前往官网',action:{type:'open-link',key:'site',url:target},
   });
   const opener = figmaNode('open','btn','screen',rect(0,0,90,90),{action:{type:'open-modal',target:{id:dialog.id,scope}}});
@@ -106,7 +111,12 @@ test('短视口导航使用单层全宽背景，滚动后可点击底部链接',
     const expected = {x:0,y:0,width:390,height:664,fit:'cover'};
     assert.deepEqual(await art(),expected);
     const button = page.locator(h(id('site')));
-    assert.ok((await button.boundingBox()).y > 664);
+    // 前置条件：内容真的溢出（可滚动），按钮初始位置在视口之外。
+    assert.ok(await page.evaluate(() => {
+      const scroller = document.querySelector('[data-overlay-content]');
+      return scroller.scrollHeight > scroller.clientHeight;
+    }), 'fixture 前置失败：弹窗内容应可滚动');
+    assert.ok((await button.boundingBox()).y > 664, 'fixture 前置失败：底部链接初始应在视口外');
     await page.mouse.move(195,550);
     await page.mouse.wheel(0,500);
     await page.waitForFunction(() => document.querySelector('[data-overlay-content]').scrollTop > 0);
@@ -133,10 +143,15 @@ test('V3–V6 版面保留数字矢量前缀、字距、变量字重、大小写
     vector('segment',null,'ind',0,0,100,10,{status:'unknown'})];
   const {files,trace} = pageFrom([screen,card,copy('amount','1000',30,0),copy('date','11/07    -    11/08',30,55),
     copy('name','kekker',30,100,'UPPER'),ind,...parts]);
-  assert.equal([...files['cn.html'].matchAll(/class="art vector-art"/g)].length,3);
+  // issue #245：grp 里可见的无名矢量（unrelated）同样按设计内联画出，不再静默丢。
+  assert.equal([...files['cn.html'].matchAll(/class="art vector-art"/g)].length,4);
   assert.ok(files['cn.html'].includes('11/07    -    11/08'));
   assert.match(files['cn.html'],/data-carousel-design/);
-  assert.ok(!trace.nodes.some(({nodeId})=>['prefix','segment','unrelated'].includes(nodeId)));
+  // 内联原语进 trace 并标 shapeArt（覆盖核验与 C3 双保险的依据）
+  for (const nodeId of ['prefix','segment','unrelated']) {
+    const row = trace.nodes.find((entry) => entry.nodeId === nodeId);
+    assert.ok(row?.shapeArt, nodeId + ' 应有 shapeArt trace 行');
+  }
   assert.match(files['css/mobile.css'],/white-space:pre;/);
   assert.match(files['css/mobile.css'],/text-transform:uppercase;/);
   assert.match(files['css/styles.css'],/font-synthesis:none/);

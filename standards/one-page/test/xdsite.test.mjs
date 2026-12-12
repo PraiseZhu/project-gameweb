@@ -3,7 +3,12 @@ import test from 'node:test';
 import { createServer } from 'node:http';
 import worker from '../xdsite/worker-template.js';
 import { buildPlan, checkDeployment } from '../src/xdsite/deploy-xdsite.mjs';
-import { previewShellFiles } from '../src/xdsite/build-preview-site.mjs';
+import { inspectRound, previewShellFiles } from '../src/xdsite/build-preview-site.mjs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { sha256Hex } from '../src/canonical.mjs';
+import { byteDigest } from '../src/handoff-check.mjs';
 import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
 import { browserCaseMs } from './browser-test-budget.mjs';
 
@@ -125,3 +130,35 @@ test('xdsite Chromium：同源预览、二级模拟菜单、分享参数、正�
       try { await browser?.close(); } finally { await new Promise((resolve) => server.close(resolve)); }
     }
   });
+
+test('xdsite 单语预览轮清单契约：单语集合与外语义务缺一拒绝，合规通过',(t) => {
+  // 单语预览是「简中先行给人看」的交付形态，不是终审多语交付。
+  // 清单必须自证身份：monolingualPreview 为真时 binding.languages 必须只剩单语，
+  // 且必须随带 deferredForeignObligations，否则外语义务会被悄悄抹掉。
+  const root = mkdtempSync(join(tmpdir(),'xdsite-mono-round-'));
+  t.after(() => rmSync(root,{ recursive:true,force:true }));
+  const roundDir = join(root,'xdsite-deploy.r1');
+  mkdirSync(roundDir,{ recursive:true });
+  // 放一个伪造 product 文件让 files 集合非空可核对
+  mkdirSync(join(roundDir,'assets/product'),{ recursive:true });
+  writeFileSync(join(roundDir,'assets/product/index.html'),'<html></html>');
+  const htmlBytes = Buffer.from('<html></html>');
+  const htmlMeta = { bytes:htmlBytes.length,sha256:byteDigest(htmlBytes) };
+  const binding = { project:'fixture:1:2',languages:['cn'],files:{ 'page/index.html':htmlMeta } };
+  const write_manifest = (extra,languages=['cn']) => {
+    const manifest = { schema:'onepage-xdsite-preview/v1',round:1,binding:{ ...binding,languages },
+      fingerprint:sha256Hex({ ...binding,languages }),
+      files:{ 'assets/product/index.html':htmlMeta },...extra };
+    writeFileSync(join(roundDir,'xdsite-manifest.json'),JSON.stringify(manifest));
+    return manifest;
+  };
+  // 非压缩路径要求副本与 binding.files 严格一致 —— sha 不一致会在压缩分支外触发，
+  // 所以这三例都挂 compression 标记绕开文件级一致性（本测试只关心单语契约形状）。
+  const compression = { actualBytes:1,estimateBytes:2,budgetBytes:15e6 };
+  write_manifest({ monolingualPreview:true,deferredForeignObligations:[{ id:'x' }],compression });
+  assert.ok(inspectRound(roundDir).manifest.monolingualPreview,'合规单语轮必须通过 inspectRound');
+  write_manifest({ monolingualPreview:true,deferredForeignObligations:[],compression },['cn','en']);
+  assert.throws(() => inspectRound(roundDir),/单语预览轮语言集合不合法/);
+  write_manifest({ monolingualPreview:true,compression });
+  assert.throws(() => inspectRound(roundDir),/单语预览轮缺外语义务清单/);
+});

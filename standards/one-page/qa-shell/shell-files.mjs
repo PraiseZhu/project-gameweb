@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 
-const shared = ['qa-chrome.mjs','qa-comments.mjs','qa-debug.mjs','qa-visual.mjs','qa-devices.json','qa.css','locale-switcher.mjs','multilang-guide.mjs'];
+const shared = ['qa-chrome.mjs','qa-comments.mjs','qa-debug.mjs','qa-visual.mjs','qa-devices.json','qa.css','locale-switcher.mjs','multilang-guide.mjs','qa-waivers.mjs'];
 export function shellFiles({ remote = false } = {}) {
   const read = (name, encoding) => readFileSync(new URL(name,import.meta.url),encoding);
   const mode = remote ? '需求方预览' : '设计验收';

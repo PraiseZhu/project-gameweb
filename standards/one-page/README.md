@@ -131,6 +131,19 @@ C1 先验证外传的 B3 版本、范围和消费契约，再按同一 Figma 版
 - 当前结构化局部改稿沿用 C4 支持的图片 `opacity`。按导出意见取精确 `target`，把 `target/property/value/fingerprint` 写入请求 JSON；设计师明确同意覆盖原稿局部基线时，另写对应的 `caseId` 和对话依据 `basis`。用 `d:accept --design <请求JSON> --design-sha256 <外传SHA-256>` 生成原生 C4 指令。坐标仅作定位用；可覆盖范围由已核验的源几何及参考视口计算，不能以点选坐标自报范围。新版 C4 必须重新验收。
 - 设计师在对话中确认**当前验收指纹**后，人工记录 `{"schema":"onepage-d-dialogue-confirmation/v1","designer":"…","basis":"对话依据…","fingerprint":"…"}`。用 `d:approve --confirmation <确认JSON> --confirmation-sha256 <外传SHA-256> --output <外置新目录>` 签发；页面没有签发入口，CLI 不代替设计师确认，也不认证对话身份。消费时 `checkEntry` 指定 D、`d-design-approved`、外传批准版本及上述 C 凭证参数；任一成品或证据漂移即拒绝。
 - D 浏览器定向：`ONEPAGE_D_BROWSER=1 node --test standards/one-page/test/d-accept.test.mjs`。浏览器全量同时开启 C2/C3/C4/D；不启用开关时只运行非浏览器覆盖。合成确认不代表真实设计师签发。
+
+## P 预览压缩（XD Site 旁路副本）
+
+D 签发之后、E 之前运行，只为 XD Site 预览产出旁路压缩副本，不写主链任何成品：
+
+    npm --prefix standards/one-page run p:compress -- --approval <D阶段记录> --approval-version <D版本> --check <C检查阶段记录> --check-version <C检查版本> --page-pack <单页包> --page-version <单页版本> --scope-version <A范围版本> --translations <B3翻译表路径> --output <副本目录> [--evidence <证据目录>] [--quality 70] [--budget-bytes 15000000]
+
+- 压缩只作用在副本：有损 WebP（默认 quality 70、保留 alpha）、字体子集为「全部目标语言文案（translations.json 全文字符）+ ASCII」并输出 woff2，引用原地改写。不得为预算丢任一语言字体或静默换字体族；子集缺字即停。
+- 简中阶段即按全语言预估体积：超出预算（默认 15,000,000 字节）返回 fail 停下等人处理（调 quality 或按语言拆目录），不会等到多语言之后才发现。
+- 阶段记录 kind 为 `p-preview-compress`；compression-report.json 与逐文件体积证据放在副本之外。副本消费时可用 checkEntry（stage P）回验。
+- G/H 交付包不消费 P 副本，仍是完整字库与切片期 q90/无损 WebP——H19/H22 约束只针对交付包；H22 的 quality=90/无损口径不适用于 P 预览副本（P 副本在交付-and-acceptance 中有专门说明）。
+- `xdsite:build` 接受 `--p-record <P证据目录> --p-version <P版本>`：按同一份参数与子集文字对多语言成品自动重压，无需再确认；只有实际字节超出 P 预估或预算时才停。不传则保持未压缩副本。
+
 ## E 多语言制作
 
 在同一范围取得 D 阶段批准、C3/C4 单页检查记录、B3 和 C1 后，使用：
@@ -157,6 +170,8 @@ F 的真实浏览器正例与 E 共用真实上游夹具，开启 `ONEPAGE_E_BRO
 四个入口用 `npm --prefix standards/one-page run xdsite:<命令> -- --help` 查看参数。单语只用原 D/C/B3/C1；多语另传同版 E 和 F 阶段记录及各自的版本，如有剥离同时传对应凭证。以下步骤均不写原包。
 
 1. `xdsite:build`：给出已存在的外置 `--output` 父目录。锁保护轮次分配，在 `xdsite-deploy.rN` 生成独立副本、同源 HTTP QA 壳和 Worker。请求默认用真实配置；模拟入口藏在“预览选项”，模拟时有橙色提醒。分享复制只保留版本参数。壳不是不受信任脚本的安全沙箱。
+
+**单语预览轮**：范围含外语、但简中先行交付给人看时，传 `--monolingual-preview true`。`xdsite:build` 只消费 D 凭证与 P 副本、不要求 E/F 记录，轮次清单写入 `monolingualPreview: true` 与 `deferredForeignObligations`（C3 延期外语弹窗义务随行保留，待 E/F 阶段处理）。单语预览轮只用于部署给人看：`xdsite:approve` 拒绝签发此类轮次作为终审交付，多语言交付必须走完整 E/F 链。不传该开关且范围有外语时，仍强制要求 E/F 凭证（缺则拒绝）。
 2. `xdsite:deploy`：给出轮次目录、外传的轮次清单 SHA、项目固定目标、正式插件只读回读及真实部署确认。CLI **仅输出发布计划，不联网执行**。项目目标 schema 为 `onepage-xdsite-project-target/v1`：`project` 是 B3 的 `fileKey:nodeId`，另有 `siteId/slug/url/exposure/accessMode/acl`。仅允许 `https://<slug>.workers.xd.team/`、`internal` 及 `org` 或 `acl`（名单须与可信读取一致）。插件回读 schema `onepage-xdsite-plugin-readback/v1` 附同一组目标字段和当前 `deploymentId`（站点未曾部署时为 `null`）。部署确认 schema `onepage-xdsite-deploy-confirmation/v1` 附 `manifestSha256/target/previousDeploymentId/basis`。由确有授权的操作者按官方插件当轮计划与确认步骤另行发布；实际域名、权限、版本或现网基线不符即停，不替代插件的校验。
 3. `xdsite:triage`：QA 可把当前页内未解决意见导出。刷新前先导出。重复传 `--comments`，按首次快照、处理期间回收快照的顺序读取；失效锚点降为未定位、保留原话和原锚点，新增与冲突显式标出。可选 `--decisions` 提供按 ID 的人工分类及 `basis`；`locale` 外语回 E，`shared-css/shared-script/base-language` 或基础语意见回 C4 后再同步适用的 E。未分类、新需求、歧义、冲突留人工，既不删也不标解决。
 4. `xdsite:approve`：另传已核插件回执与真实终审对话确认，只由 CLI 签发。回执 schema `onepage-xdsite-plugin-receipt/v1` 保留插件成功的 `result`，以及受信回读的 `target/previousDeploymentId/manifestSha256/verifiedFiles/previewUrl`；版本 URL 保留 `?v=<12位清单摘要>`，资产哈希必须从已登录站点独立对账，不能用本地文件冒充远端。确认 schema `onepage-xdsite-stakeholder-dialogue/v1` 附 `stakeholder/basis/fingerprint/manifestSha256/receiptSha256/previewUrl`。目标与回执摘要须由信任来源外传；CLI 校验绑定与一致性，不认证对话身份，不签造插件回执。下游用 `checkEntry` 指定阶段 `xdsite`、kind `xdsite-stakeholder-approved`、外传批准版本及原上游参数；回验只定位原 D/F 成品，绝不消费预览副本。默认不下线留档站；版本链接是缓存标识，不是历史部署寻址保证。

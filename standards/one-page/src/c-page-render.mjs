@@ -45,7 +45,10 @@ function variantPlan(inventory, node, property, wanted, end) {
   const mapped = new Map();
   const rawOf = (value) => axisDefinition.variantOptions?.includes(value) ? value
     : axisDefinition.variantOptions?.find((option) => normalizeVariantName(option) === value);
-  const pairs = [...wanted.map((value) => [value, rawOf(value)]), [values.get(propertyName), values.get(propertyName)]];
+  // issue #236 决办：toggle-state 是来回切换，同一轴上的所有状态都要画出来才能循环。
+  // 不能只画初始态与点亮态——勾选框点回 normal 需要那一面也存在。
+  const faceValues = [...new Set([...wanted, values.get(propertyName), ...(axisDefinition.variantOptions ?? [])])];
+  const pairs = faceValues.map((value) => [value, rawOf(value)]);
   const seen = new Set();
   for (const [face, value] of pairs) {
     if (seen.has(face)) continue;
@@ -79,26 +82,225 @@ export function fontWeightDescriptor(weight, axis) {
     && weight >= axis.min && weight <= axis.max ? axis.min + ' ' + axis.max : String(weight);
 }
 
-function vectorArt(node) {
+function vectorGradientId(node, suffix = '') {
+  return 'vg-' + String(node.id).replace(/[^A-Za-z0-9_-]/g, '_') + (suffix ? '-' + suffix : '');
+}
+
+// Figma 渐变填充 → SVG 渐变定义。只支持线性（GRADIENT_LINEAR）与径向（GRADIENT_RADIAL）
+// 纯色 stops；角度/菱形渐变、图片填充、混合模式等返回 null，由调用方按「不可渲染填充」
+// 显式失败，不静默丢弃（issue #231 决办 A）。
+function vectorGradientDef(node, fill, transform = null, suffix = '') {
+  const handles = fill.gradientHandlePositions ?? [];
+  const stops = fill.gradientStops ?? [];
+  if (!['GRADIENT_LINEAR', 'GRADIENT_RADIAL'].includes(fill.type) || handles.length < 2 || stops.length < 2) return null;
+  if (stops.some((stop) => !stop?.color || !Number.isFinite(stop.position))) return null;
+  const opacity = Number.isFinite(fill.opacity) ? fill.opacity : 1;
+  const stopMarkup = stops.map((stop) => {
+    // alpha 只乘一次：stop.a × fill.opacity（rgb() 内部已乘 stop.a）。
+    const color = rgb(stop.color, opacity);
+    if (!color) return null;
+    return '<stop offset="' + Math.max(0, Math.min(1, stop.position)) + '" stop-color="' + color + '"/>';
+  });
+  if (stopMarkup.some((stop) => !stop)) return null;
+  const [start, end] = handles;
+  let attrs;
+  if (transform) {
+    // 变换矢量：objectBoundingBox 以变换后包围盒为准会失真，改用 userSpaceOnUse
+    // （本地单位 = 归一化手柄 × 本地尺寸）并施加同一变换矩阵，使渐变随路径同步变换。
+    const { w: lw = 1, h: lh = 1 } = node.localSize ?? {};
+    attrs = ' gradientUnits="userSpaceOnUse"' + attr('gradientTransform', transform)
+      + (fill.type === 'GRADIENT_LINEAR'
+        ? attr('x1', start.x * lw) + attr('y1', start.y * lh) + attr('x2', end.x * lw) + attr('y2', end.y * lh)
+        : attr('cx', start.x * lw) + attr('cy', start.y * lh) + attr('r', Math.hypot(end.x - start.x, end.y - start.y) * Math.max(lw, lh)));
+  } else {
+    attrs = fill.type === 'GRADIENT_LINEAR'
+      ? attr('x1', start.x) + attr('y1', start.y) + attr('x2', end.x) + attr('y2', end.y)
+      : attr('cx', start.x) + attr('cy', start.y) + attr('r', Math.hypot(end.x - start.x, end.y - start.y));
+  }
+  return '<defs><' + (fill.type === 'GRADIENT_LINEAR' ? 'linearGradient' : 'radialGradient')
+    + ' id="' + vectorGradientId(node, suffix) + '"' + attrs + '>' + stopMarkup.join('') + '</' + (fill.type === 'GRADIENT_LINEAR' ? 'linearGradient' : 'radialGradient') + '></defs>';
+}
+
+function vectorTransform(node) {
+  // Figma relativeTransform [[a,c,e],[b,d,f]]（父坐标系）→ SVG matrix(a,b,c,d,e,f)，
+  // 平移量减去 parentBox 原点，使路径落在以 parentBox 为原点的视口坐标里。
+  // 恒等变换返回 null；非有限数值返回 undefined（显式不可渲染）。
+  const rt = node.relativeTransform;
+  if (!Array.isArray(rt) || rt.length < 2) return null;
+  const box = node.parentBox;
+  const [r0, r1] = rt;
+  const a = r0?.[0], b = r1?.[0], c = r0?.[1], d = r1?.[1];
+  const e = (r0?.[2] ?? 0) - (box?.x ?? 0), f = (r1?.[2] ?? 0) - (box?.y ?? 0);
+  if (![a, b, c, d, e, f].every(Number.isFinite)) return undefined;
+  if (a === 1 && b === 0 && c === 0 && d === 1) return null;
+  return 'matrix(' + a + ' ' + b + ' ' + c + ' ' + d + ' ' + e + ' ' + f + ')';
+}
+
+function vectorShadow(effect) {
+  if (!effect || effect.type !== 'DROP_SHADOW') return null;
+  if (effect.blendMode && effect.blendMode !== 'NORMAL') return null;
+  const color = rgb(effect.color);
+  const dx = effect.offset?.x ?? 0;
+  const dy = effect.offset?.y ?? 0;
+  const radius = effect.radius ?? 0;
+  if (!color || ![dx, dy, radius].every(Number.isFinite)) return null;
+  // Figma 模糊半径对齐 SVG 高斯 stdDeviation 的常用折半。
+  return { dx, dy, std: radius / 2, color, opacity: paintAlpha(effect.color) };
+}
+
+function vectorArt(node, suffix = '') {
   const { w, h } = node.localSize ?? {};
   const box = node.parentBox;
   const style = node.style ?? {};
   const fills = (style.fills ?? []).filter((fill) => fill.visible !== false);
-  const paths = node.fillGeometry ?? [];
-  if (node.type !== 'VECTOR' || !box || !(w > 0 && h > 0) || Math.abs(w - box.w) > 0.01 || Math.abs(h - box.h) > 0.01
-    || !(node.relativeTransform?.[0]?.[0] === 1 && node.relativeTransform[0][1] === 0
-      && node.relativeTransform[1]?.[0] === 0 && node.relativeTransform[1][1] === 1)
-    || fills.length !== 1 || fills[0].type !== 'SOLID' || !paths.length
+  const paths = [...(node.fillGeometry ?? [])];
+  const transform = vectorTransform(node);
+  const effects = (style.effects ?? []).filter((effect) => effect.visible !== false);
+  const shadow = effects.length === 1 ? vectorShadow(effects[0]) : null;
+  // 填充可缺省：stroke-only 矢量（装饰线，issue #245）只画描边；有填充则必须
+  // 是单一 NORMAL 的 SOLID 或可表达的线性/径向渐变。
+  const strokeOnly = !fills.length && style.strokeWeight > 0 && Boolean(rgb(style.strokeColor));
+  const supportedFill = strokeOnly || (fills.length === 1 && (!fills[0].blendMode || fills[0].blendMode === 'NORMAL')
+    && (fills[0].type === 'SOLID' || vectorGradientDef(node, fills[0], transform)));
+  // 纯描边矢量优先用 strokeGeometry——Figma 把描边轮廓以填充路径导出（勾选框
+  // 对勾这类斜线，issue #245 附则）：轮廓本身已含描边宽度与端帽/拐角，按描边色
+  // 填充画出，不再叠加 stroke 描边。
+  const strokeOutline = !paths.length && strokeOnly && (node.strokeGeometry ?? []).length;
+  if (strokeOutline) paths.push(...node.strokeGeometry);
+  // 退化线（Figma Line/高度≈0 的矢量）没有 fillGeometry/strokeGeometry：stroke-only 且横平竖直时
+  // 合成一条铺满包围盒的矩形路径，描边照常画出（条款弹窗装饰线，issue #245）。
+  // 斜线/旋转的退化线不支持，仍走显式失败。
+  if (!paths.length && strokeOnly && !transform && box) {
+    const horizontal = box.h <= Math.max(1, style.strokeWeight);
+    const vertical = box.w <= Math.max(1, style.strokeWeight);
+    if ((horizontal || vertical) && !(node.rotation % 360)) {
+      paths.push({ path: 'M0 0L' + w + ' 0L' + w + ' ' + h + 'L0 ' + h + 'Z', windingRule: 'NONZERO' });
+    }
+  }
+  // 变换存在时路径经 relativeTransform 落到父框坐标，视口按 parentBox 建立；
+  // 恒等变换仍要求 localSize 与框铺满一致。只支持单一 NORMAL 投影。
+  if (!['VECTOR','BOOLEAN_OPERATION'].includes(node.type) || !box || !(w > 0 && h > 0) || transform === undefined
+    || (!transform && (Math.abs(w - box.w) > 0.01 || Math.abs(h - box.h) > 0.01))
+    || !supportedFill || !paths.length
     || !paths.every(({ path, windingRule }) => typeof path === 'string' && /^[Mm][MmZzLlHhVvCcSsQqTtAaEe0-9.,+\-\s]*$/.test(path)
       && ['NONZERO','EVENODD'].includes(windingRule))
-    || style.effects?.some((effect) => effect.visible !== false)
-    || (style.strokeWeight > 0 && style.strokeAlign !== 'CENTER')) return '';
-  const fill = rgb(fills[0].color, fills[0].opacity);
+    || (effects.length && !shadow)) return '';
+  let defs = '';
+  let fill;
+  if (strokeOutline) {
+    fill = rgb(style.strokeColor); // 描边轮廓路径：按描边色填充（斜线对勾等，issue #245 附则）
+  } else if (!fills.length) {
+    fill = 'none'; // stroke-only 装饰线（issue #245）
+  } else if (fills[0].type === 'SOLID') {
+    fill = rgb(fills[0].color, fills[0].opacity);
+  } else {
+    defs = vectorGradientDef(node, fills[0], transform, suffix);
+    fill = 'url(#' + vectorGradientId(node, suffix) + ')';
+  }
   if (!fill) return '';
   const stroke = style.strokeWeight > 0 && rgb(style.strokeColor);
-  return '<svg class="art vector-art" aria-hidden="true" viewBox="0 0 ' + w + ' ' + h + '">' + paths.map(({ path, windingRule }) =>
+  const vbW = transform ? box.w : w;
+  const vbH = transform ? box.h : h;
+  const shadowId = 'vs-' + vectorGradientId(node, suffix);
+  if (shadow) {
+    defs += '<defs><filter id="' + shadowId + '" x="-50%" y="-50%" width="200%" height="200%">'
+      + '<feDropShadow' + attr('dx', shadow.dx) + attr('dy', shadow.dy) + attr('stdDeviation', shadow.std)
+      + attr('flood-color', shadow.color) + attr('flood-opacity', shadow.opacity) + '/></filter></defs>';
+  }
+  return '<svg class="art vector-art" aria-hidden="true" viewBox="0 0 ' + vbW + ' ' + vbH + '">' + defs + paths.map(({ path, windingRule }) =>
     '<path' + attr('d', path) + attr('fill', fill) + attr('fill-rule', windingRule === 'EVENODD' ? 'evenodd' : 'nonzero')
-    + (stroke ? attr('stroke', stroke) + attr('stroke-width', style.strokeWeight) : '') + '></path>').join('') + '</svg>';
+    + (stroke && !strokeOutline ? attr('stroke', stroke) + attr('stroke-width', style.strokeWeight) : '')
+    + (transform ? attr('transform', transform) : '')
+    + (shadow ? ' filter="url(#' + shadowId + ')"' : '') + '></path>').join('') + '</svg>';
+}
+
+// 矩形原语的内联画法：无需几何数据，实心填充 + 内描边 + 圆角用 CSS 盒子表达。
+// 只支持单一 SOLID 填充（含透明填充，例如勾选框的白描边矩形）、无渐变叠加、
+// 无多填充、无效果；不满足的交 shapeUnrenderable 显式失败，不静默丢。
+// issue #243 附则：未旋转的 FRAME/GROUP/INSTANCE 容器自身画了简单实心/渐变填充
+// 或描边时同样内联——hot/ 视频播放框在稿上可能是容器而非 RECTANGLE，规范不按
+// 类型限死。旋转容器不支持（rect 画法不处理旋转），仍走显式失败。
+function rectArt(node, suffix = '') {
+  const isContainer = ['FRAME','GROUP','INSTANCE'].includes(node?.type);
+  if (node?.type !== 'RECTANGLE' && !isContainer) return '';
+  if (isContainer && (node.rotation ?? 0) % 360) return '';
+  const box = node.parentBox;
+  const style = node.style ?? {};
+  const fills = (style.fills ?? []).filter((fill) => fill.visible !== false);
+  const effects = (style.effects ?? []).filter((effect) => effect.visible !== false);
+  if (!box || !(box.w > 0 && box.h > 0)) return '';
+  if (fills.length > 1 || effects.length) return '';
+  const fill = fills[0];
+  if (fill && !['SOLID','GRADIENT_LINEAR','GRADIENT_RADIAL'].includes(fill.type)) return '';
+  if (fill?.blendMode && fill.blendMode !== 'NORMAL') return '';
+  // 用 SVG <rect> 表达（不用 inline style——D03 禁止逐节点静态样式）：实心/渐变填充、
+  // 圆角、INSIDE 描边用 stroke + 裁切到自身体内（INSIDE 对齐即不越出边界）。
+  let defs = '';
+  let paint = null;
+  if (fill?.type === 'SOLID') paint = rgb(fill.color, fill.opacity);
+  else if (fill) {
+    defs = vectorGradientDef(node, fill, null, suffix) ?? '';
+    if (!defs) return '';
+    paint = 'url(#' + vectorGradientId(node, suffix) + ')';
+  }
+  if (fill && !paint) return '';
+  const rx = Number.isFinite(style.radius) && style.radius > 0 ? style.radius : null;
+  if (Array.isArray(style.rectangleCornerRadii) && style.rectangleCornerRadii.some((value) => value > 0)) return ''; // 异圆角 SVG rect 表达不了，交显式失败
+  const strokeW = style.strokeWeight > 0 && rgb(style.strokeColor) ? style.strokeWeight : 0;
+  if (style.strokeWeight > 0 && !strokeW) return '';
+  if (strokeW && style.strokeAlign && style.strokeAlign !== 'INSIDE') return '';
+  // 完全没有可见填充和描边时什么都不画（透明占位矩形仍隐形——issue #243：
+  // 全透明 hot/ 保持不可见）；避免输出一颗只写 fill="none" 的空壳 SVG。
+  if (!paint && !strokeW) return '';
+  // 内描边：描边向内收缩一半宽度，clipPath 裁掉外半，效果等同 INSIDE 对齐
+  const inset = strokeW / 2;
+  const w = box.w, h = box.h;
+  let clip = '';
+  let clipAttr = '';
+  if (strokeW) {
+    const clipId = 'rc-' + vectorGradientId(node, suffix);
+    clip = '<clipPath id="' + clipId + '"><rect width="' + w + '" height="' + h + '"' + (rx ? ' rx="' + rx + '"' : '') + '/></clipPath>';
+    clipAttr = ' clip-path="url(#' + clipId + ')"';
+  }
+  return '<svg class="art rect-art" aria-hidden="true" viewBox="0 0 ' + w + ' ' + h + '">' + defs + clip
+    + '<rect width="' + w + '" height="' + h + '"' + (rx ? attr('rx', rx) : '')
+    + (paint ? attr('fill', paint) : ' fill="none"')
+    + (strokeW ? attr('stroke', rgb(style.strokeColor)) + attr('stroke-width', strokeW * 2) + clipAttr : '')
+    + '/></svg>';
+}
+
+// 未命名形状原语的内联画法：矢量/布尔运算走 SVG 路径，矩形走 CSS 盒子。
+// rectArt 依赖 linearGradient，但它在下方定义——函数声明提升，运行时可用。
+function shapeArt(node, suffix = '') {
+  return vectorArt(node, suffix) || rectArt(node, suffix);
+}
+
+// 未命名矢量是否可以安全跳过：只有它根本没有可见填充内容时才允许（透明占位路径之类）。
+// 有内容却渲不出来（不支持的填充类型/变换/效果）必须显式失败，不静默丢弃（issue #231 决办 A）。
+// issue #236 决办沿用同一口径到 btn/ 变体里的矩形与布尔运算（勾选按钮两态）。
+export function vectorUnrenderable(node) {
+  // issue #245：FRAME/GROUP/INSTANCE 无名容器自身画了可见填充/描边也按本口径判定——
+  // shapeArt 渲不出它们，有可见内容即显式失败，不静默丢（名称就叫 unrenderable，语义已推广）。
+  const isContainer = ['FRAME','GROUP','INSTANCE'].includes(node?.type);
+  if (!['VECTOR','BOOLEAN_OPERATION','RECTANGLE'].includes(node?.type) && !isContainer) return false;
+  const style = node.style ?? {};
+  const fills = (style.fills ?? []).filter((fill) => fill.visible !== false);
+  // 描边对所有形状类型都算可见内容（stroke-only 装饰线，issue #245）；
+  // 容器带描边同样不可静默丢。
+  const hasVisibleStroke = style.strokeWeight > 0 && rgb(style.strokeColor);
+  if (!fills.length && !hasVisibleStroke) return false; // 无可见填充/描边内容，跳过不构成丢内容
+  const badFill = fills.find((fill) => !['SOLID', 'GRADIENT_LINEAR', 'GRADIENT_RADIAL'].includes(fill.type)
+    || (fill.blendMode && fill.blendMode !== 'NORMAL'));
+  // 填充类型本身不支持（图片/角度渐变/混合模式等）无论几何数据是否齐备都必须显式失败。
+  if (badFill) return badFill.blendMode && badFill.blendMode !== 'NORMAL' ? badFill.type + '/' + badFill.blendMode : badFill.type;
+  if (shapeArt(node)) return false;
+  // 几何数据缺失（fillGeometry 未抽取）交给清点/资产核验，不在渲染层炸。矩形不需要几何数据。
+  // 例外：stroke-only 退化线没有几何是正常的——能否渲染由合成路径决定（旋转/斜线不支持
+  // 必须显式失败，issue #245），不能借这条豁免静默跳过去。
+  if (['VECTOR','BOOLEAN_OPERATION'].includes(node.type) && !(node.fillGeometry ?? []).length && !hasVisibleStroke) return false;
+  const effects = (style.effects ?? []).filter((effect) => effect.visible !== false);
+  if (effects.length) return effects.map((effect) => effect.type).join('+');
+  return fills[0]?.type ?? (hasVisibleStroke ? 'stroke' : 'unknown');
 }
 
 function linearGradient(paint, box) {
@@ -264,14 +466,14 @@ const common = [
   '@media (min-aspect-ratio:16/9){:root{font-size:calc(100vh / 10.8);font-size:calc(100dvh / 10.8)}}',
   '@media (min-width:1025px) and (min-aspect-ratio:16/9){:root{--fix-unit:var(--nav-unit)}}@media (min-width:1025px) and (min-aspect-ratio:8/3){[data-viewport-side="right"] :is(.menu-panel,[data-side-popover],[data-overlay-inline]){left:auto;right:100%}[data-viewport-side="left"] :is(.menu-panel,[data-side-popover],[data-overlay-inline]){right:auto;left:100%}}',
   '@media (max-width:1024px) and (min-aspect-ratio:750/1600){html[data-page-platform="mobile"] .screen-content,html[data-page-platform="dual"] [data-device="mobile"] .screen-content{height:min(var(--stage-height),100vh);height:min(var(--stage-height),100dvh)}}',
-  '*,*::before,*::after{box-sizing:border-box}body{margin:0;font-size:.16rem;user-select:none;background:#0a0b10;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}input,textarea,[contenteditable],[data-copy]{user-select:text}button{margin:0;padding:0;border:0;background:none;color:inherit;font:inherit;cursor:pointer;-webkit-font-smoothing:auto;-moz-osx-font-smoothing:auto}img{display:block;max-width:100%;-webkit-user-drag:none}button:focus-visible,a:focus-visible{outline:.03rem solid var(--focus-color);outline-offset:.05rem}[hidden]{display:none!important}',
+  '*,*::before,*::after{box-sizing:border-box}[data-action],[data-tab-group],[data-carousel-page],[data-dynamic-link],input[data-input-kind]{pointer-events:auto}body{margin:0;font-size:.16rem;user-select:none;background:#0a0b10;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}input,textarea,[contenteditable],[data-copy]{user-select:text}button{margin:0;padding:0;border:0;background:none;color:inherit;font:inherit;cursor:pointer;-webkit-font-smoothing:auto;-moz-osx-font-smoothing:auto}img{display:block;max-width:100%;-webkit-user-drag:none}button:focus-visible,a:focus-visible{outline:.03rem solid var(--focus-color);outline-offset:.05rem}[hidden]{display:none!important}',
   ':root{font-synthesis:none}.vector-art{overflow:visible}.overlay.overlay-fullscreen:popover-open,.overlay.overlay-fullscreen{background:#0a0b10;isolation:isolate;display:grid;grid-template-rows:minmax(0,1fr);place-items:stretch;overflow:hidden}.overlay-fullscreen>.overlay-backdrop{pointer-events:none}.overlay-fullscreen>.overlay-content{display:block;min-height:0;width:100%;max-height:100%;overflow:auto;overscroll-behavior:contain;touch-action:pan-y}.overlay-fullscreen .overlay-layout{display:grid;position:relative;isolation:isolate;margin-inline:auto;width:var(--overlay-width);height:var(--overlay-height);max-width:100%}.overlay-fullscreen .overlay-layout>.module{grid-area:1/1}.overlay-fullscreen .overlay-layout button{flex-shrink:0}.carousel-design{display:contents}[data-carousel-page]{flex:1 1 0;min-width:0;height:100%;background:#dce5f5;box-shadow:0 0 0 1px #25233b;border-radius:1em;opacity:.65}[data-carousel-page][aria-pressed=true]{opacity:1;background:#fff}[data-carousel-page][data-ind-artwork]{background:none;box-shadow:none;opacity:1}',
   'button[data-page-arrow]:disabled{cursor:not-allowed}button[data-page-arrow]:disabled:not([data-authored-disabled]){filter:grayscale(1) brightness(.7);opacity:.55}'
     + 'button[data-authored-disabled]>.disabled-arrow-art,button[data-authored-disabled]:disabled>:not(.disabled-arrow-art){visibility:hidden}'
     + 'button[data-authored-disabled]:disabled>.disabled-arrow-art{visibility:visible;inset:0;width:100%;height:100%}',
   '/* Skeleton */',
   '[data-text-slot][data-bound-text]{box-sizing:border-box;width:var(--width);max-width:100%;min-width:0;min-height:0;max-height:var(--height);overflow:hidden;text-overflow:ellipsis;overflow-wrap:anywhere;display:block;align-content:var(--text-slot-align,normal);white-space:nowrap}[data-text-slot="multi"][data-bound-text]{display:-webkit-box;white-space:pre-wrap;-webkit-box-orient:vertical;-webkit-line-clamp:var(--text-slot-lines)}',
-  '.stage{position:relative;min-height:100vh;min-height:100dvh}.screen{position:relative;display:grid;place-items:center;isolation:isolate;min-height:100dvh}.screen-content{position:relative;display:grid;width:var(--stage-width);height:var(--stage-height)}.module{position:relative;min-width:0}.art{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}.cover{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:-1}.copy{margin:0;white-space:pre-wrap;overflow-wrap:break-word}.is-enhanced img:not([src]){visibility:hidden}',
+  '.stage{position:relative;min-height:100vh;min-height:100dvh}.screen{position:relative;display:grid;place-items:center;isolation:isolate;min-height:100dvh}.screen-content{position:relative;display:grid;width:var(--stage-width);height:var(--stage-height)}.module{position:relative;min-width:0}.art{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}.cover{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:-1}.copy{margin:0;white-space:pre-wrap;overflow-wrap:break-word}input.module.copy[data-input-kind]{display:block;box-sizing:border-box;width:var(--width);min-width:0;max-width:var(--width);height:var(--height);margin:0;padding:0;border:0;outline:none;background:transparent;font:inherit;color:inherit;caret-color:currentColor;user-select:text;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}input.module.copy[data-input-kind]::placeholder{color:inherit;opacity:.55}input.module.copy[data-input-kind].input-invalid{outline:.02rem solid #e5484d;outline-offset:.02rem}.is-enhanced img:not([src]){visibility:hidden}',
   '/* Screens */',
   '.is-enhanced{overflow:hidden}.is-enhanced .screen{position:absolute;inset:0;opacity:0;transition:opacity var(--screen-duration) ease;pointer-events:none}.is-enhanced .screen.is-current{opacity:1;pointer-events:auto}.is-aligning .screen{transition:none}.is-locked{overflow:hidden}.hero-video{position:absolute;inset:0;z-index:-1}.hero-video video{width:100%;height:100%;object-fit:cover}',
   '/* Modules */',
@@ -282,14 +484,14 @@ const common = [
   ':root{--hover-duration:160ms}@media(hover:hover){button:is([data-action],[data-tab-group],[data-dynamic-link],[data-carousel-page]):not(:disabled){transition:filter var(--hover-duration) ease}button:is([data-action],[data-tab-group],[data-dynamic-link],[data-carousel-page]):not(:disabled):hover{filter:brightness(1.12) drop-shadow(0 0 .06rem rgba(255,255,255,.28))}}button:is([data-action],[data-tab-group],[data-dynamic-link],[data-carousel-page]):focus-visible{outline:2px solid currentColor;outline-offset:2px}',
   '.carousel-empty{--carousel-empty-ink:#fff;display:grid;place-items:center}.list-empty-fallback{position:absolute;inset:0;pointer-events:none}.carousel-empty>span{padding:.08rem .17rem;color:var(--carousel-empty-ink);background:#282442;border:1px solid #8d86a7;border-radius:.06rem;font-size:clamp(14px,.15rem,24px);line-height:1.4}',
   '.nav-selection{visibility:hidden;pointer-events:none}[data-nav-control][aria-current=true]>.nav-selection{visibility:visible}',
-  '[data-fixed-from]{position:fixed;padding-block-end:var(--safe-bottom)}.overlay:popover-open{display:grid;position:fixed;inset:0;width:100%;height:100%;max-width:none;max-height:none;border:0;padding:0;background:none;color:inherit}.menu-panel,.overlay-content,.page-footer-mount{padding-block-end:var(--safe-bottom)}[data-nav-control]{font-size:var(--nav-unit)}',
+  '[data-fixed-from]{position:fixed;padding-block-end:var(--safe-bottom)}.overlay:popover-open{display:grid;position:fixed;inset:0;width:100%;height:100%;max-width:none;max-height:none;border:0;padding:0;background:rgba(0,0,0,.6);color:inherit}.menu-panel,.overlay-content,.page-footer-mount{padding-block-end:var(--safe-bottom)}[data-nav-control]{font-size:var(--nav-unit)}',
   '.module[data-viewport-rail]{position:fixed;left:0;right:auto;width:100%}.module[data-viewport-rail="top"]{top:0;bottom:auto}.module[data-viewport-rail="bottom"]{top:calc(100dvh - var(--height) + clamp(0px,calc(var(--stage-height) - 100dvh),1px));bottom:auto}',
-  '[data-nav-dialog]{--nav-excess:max(0px,calc(var(--nav-content-bottom) - var(--viewport-height,100dvh)));--nav-lift:min(var(--nav-excess),var(--nav-top-room));--nav-gap-cut:min(var(--nav-original-gap),calc((var(--nav-excess) - var(--nav-lift)) / var(--nav-gaps)));--nav-shrink:calc(var(--nav-gap-cut)*var(--nav-gaps))}[data-nav-dialog] .overlay-layout{height:min(var(--overlay-height),max(var(--viewport-height,100dvh),calc(var(--nav-content-bottom) - var(--nav-lift) - var(--nav-shrink))))}.overlay-fullscreen > [data-dialog-close]{position:absolute;z-index:4;top:var(--dialog-close-top);left:auto;right:max(env(safe-area-inset-right, 0px), var(--dialog-close-right));margin:0}.overlay.overlay-fullscreen[data-overlay-scrim]{background:rgba(0, 0, 0, .7)}[data-nav-dialog] [data-dialog-nav]{margin-top:calc(var(--nav-layout-y) - var(--nav-lift));gap:calc(var(--nav-original-gap) - var(--nav-gap-cut));height:calc(var(--height) - var(--nav-shrink))}[data-nav-dialog] [data-dialog-follow]{margin-top:calc(var(--nav-layout-y) - var(--nav-lift) - var(--nav-shrink))}',
+  '[data-nav-dialog]{--nav-excess:max(0px,calc(var(--nav-content-bottom) - var(--viewport-height,100dvh)));--nav-lift:min(var(--nav-excess),var(--nav-top-room));--nav-gap-cut:min(var(--nav-original-gap),calc((var(--nav-excess) - var(--nav-lift)) / var(--nav-gaps)));--nav-shrink:calc(var(--nav-gap-cut)*var(--nav-gaps))}[data-nav-dialog] .overlay-layout{height:min(var(--overlay-height),max(var(--viewport-height,100dvh),calc(var(--nav-content-bottom) - var(--nav-lift) - var(--nav-shrink))))}.overlay-fullscreen > [data-dialog-close]{position:absolute;z-index:4;top:var(--dialog-close-top);left:auto;right:max(env(safe-area-inset-right, 0px), var(--dialog-close-right));margin:0}[data-nav-dialog] [data-dialog-nav]{margin-top:calc(var(--nav-layout-y) - var(--nav-lift));gap:calc(var(--nav-original-gap) - var(--nav-gap-cut));height:calc(var(--height) - var(--nav-shrink))}[data-nav-dialog] [data-dialog-follow]{margin-top:calc(var(--nav-layout-y) - var(--nav-lift) - var(--nav-shrink))}',
   '[data-single-indicator][data-ind-single]{display:grid;place-items:center}[data-ind-active]{position:relative;width:var(--indicator-width);height:var(--indicator-height);pointer-events:none;display:block}',
   ':root{--track-duration:420ms}.carousel-viewport{position:relative;overflow:clip;min-width:0;width:100%;grid-area:1/1}.carousel-track{display:flex;width:100%}.carousel-page{flex:0 0 100%;min-width:0;justify-content:center;box-sizing:border-box}',
   '.menu-panel,.overlay-content,.page-footer-mount{scrollbar-width:none;overflow-x:hidden}.menu-panel::-webkit-scrollbar,.overlay-content::-webkit-scrollbar,.page-footer-mount::-webkit-scrollbar{display:none;width:0;height:0}',
-  '.menu-toggle,.variant-face,.menu-panel{display:grid;position:relative;width:100%;min-height:inherit}.menu-toggle{padding:0;border:0;background:none}.menu-panel{position:absolute;inset:var(--menu-offset,0px) auto auto 0;z-index:40;width:var(--menu-width,100%);height:var(--menu-height,auto);max-height:var(--menu-space,var(--viewport-height,100dvh));min-height:0;padding-block-end:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain}.menu-panel[inert]{pointer-events:none}:is([data-viewport-rail],[data-viewport-side],[data-fixed],.module):is(:has(.menu-panel:not([hidden])),:has([data-menu]:not([hidden])),.has-open-menu){z-index:45}[data-selected-art]{opacity:0}[aria-selected=true] [data-selected-art]{opacity:1}.tab-indicator{position:absolute;inset:auto 0 0;border-block-end:.03rem solid currentColor;pointer-events:none}',
-  '[data-carousel]{touch-action:pan-y}.overlay{position:fixed;inset:0;margin:0;width:auto;min-height:0;display:grid;place-items:center;z-index:50;animation:overlay-in var(--panel-duration) ease}.overlay-content{position:relative;display:grid;max-height:var(--viewport-height,100dvh);overflow:auto}.status{pointer-events:none}.status:empty{display:none}.status:not(:empty){position:fixed;left:50%;transform:translateX(-50%);bottom:max(28px,calc(env(safe-area-inset-bottom,0px) + 20px));z-index:var(--status-layer);box-sizing:border-box;width:max-content;max-width:min(90vw,420px);padding:8px 18px;border-radius:999px;background:rgba(18,20,32,.92);color:var(--status-color);border:1px solid rgba(255,255,255,.24);box-shadow:0 6px 20px rgba(0,0,0,.45);font-size:clamp(14px,.16rem,20px);line-height:1.4;text-align:center;white-space:normal;overflow-wrap:anywhere}.page-footer-mount{max-height:var(--viewport-height,100dvh);overflow:auto;position:absolute;inset:auto 0 0;z-index:2}.is-footer-open [data-fixed],.is-footer-open [data-foreground]{visibility:hidden}@keyframes overlay-in{from{opacity:0}}',
+  '.menu-toggle,.variant-face,.menu-panel{display:grid;position:relative;width:100%}.variant-face,.menu-panel{min-height:inherit}.module:has(>.menu-toggle){pointer-events:none}.menu-toggle,.menu-panel{pointer-events:auto}.menu-toggle{align-self:start;height:auto;padding:0;border:0;background:none}.menu-panel{position:absolute;inset:var(--menu-offset,0px) auto auto 0;z-index:40;width:var(--menu-width,100%);height:var(--menu-height,auto);max-height:var(--menu-space,var(--viewport-height,100dvh));min-height:0;padding-block-end:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain}.menu-panel[inert]{pointer-events:none}:is([data-viewport-rail],[data-viewport-side],[data-fixed],.module):is(:has(.menu-panel:not([hidden])),:has([data-menu]:not([hidden])),.has-open-menu){z-index:45}[data-selected-art]{opacity:0}[aria-selected=true] [data-selected-art]{opacity:1}.tab-indicator{position:absolute;inset:auto 0 0;border-block-end:.03rem solid currentColor;pointer-events:none}',
+  '[data-carousel]{touch-action:pan-y}.overlay{position:fixed;inset:0;margin:0;width:auto;min-height:0;display:grid;place-items:center;z-index:50;animation:overlay-in var(--panel-duration) ease;background:rgba(0,0,0,.6)}.overlay-content{position:relative;display:grid;max-height:var(--viewport-height,100dvh);overflow:auto}.overlay:not(.overlay-fullscreen)>.overlay-content>.overlay-layout{display:grid;position:relative;isolation:isolate;width:var(--overlay-width);height:var(--overlay-height);max-width:100%;max-height:var(--viewport-height,100dvh)}.overlay:not(.overlay-fullscreen)>.overlay-content>.overlay-layout>.module{grid-area:1/1}.sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap;border:0}[data-video-inline]{position:absolute;inset:0;z-index:2;background:#000}[data-video-inline] video{width:100%;height:100%;object-fit:contain;display:block}.status{pointer-events:none}.status:empty{display:none}.status:not(:empty){position:fixed;left:50%;transform:translateX(-50%);bottom:max(28px,calc(env(safe-area-inset-bottom,0px) + 20px));z-index:var(--status-layer);box-sizing:border-box;width:max-content;max-width:min(90vw,420px);padding:8px 18px;border-radius:999px;background:rgba(18,20,32,.92);color:var(--status-color);border:1px solid rgba(255,255,255,.24);box-shadow:0 6px 20px rgba(0,0,0,.45);font-size:clamp(14px,.16rem,20px);line-height:1.4;text-align:center;white-space:normal;overflow-wrap:anywhere}.page-footer-mount{max-height:var(--viewport-height,100dvh);overflow:auto;position:absolute;inset:auto 0 0;z-index:2}.is-footer-open [data-fixed],.is-footer-open [data-foreground]{visibility:hidden}@keyframes overlay-in{from{opacity:0}}',
   '@media (prefers-reduced-motion:reduce){:root{--screen-duration:0ms;--panel-duration:0ms;--hover-duration:0ms}}',
   ':root{--intro-nav-delay:320ms;--intro-crystal-delay:440ms;--intro-social-delay:480ms;--intro-slogan-delay:600ms;--intro-flash-delay:700ms;--return-slogan-delay:80ms;--return-flash-delay:180ms;--intro-chrome-duration:500ms;--intro-slogan-duration:650ms;--intro-flash-duration:200ms;--intro-crystal-duration:600ms;--intro-shift:.18rem;--intro-flash-floor:.5}',
 ].join('\n');
@@ -325,7 +527,7 @@ function textAppearance(text, box, reset = false) {
   return css;
 }
 
-function rule(node, parent, key, index, family, asset, cover = false, gridChildren = [], design = {}, decorativeImg = false, fixUnit = false) {
+function rule(node, parent, key, index, family, asset, cover = false, gridChildren = [], design = {}, decorativeImg = false, fixUnit = false, pointerEvents = undefined, shapePrimitive = false) {
   const box = node.role === 'sec' ? null
     : (parent && node.parentId !== parent.id && node.pageBox && parent.pageBox
       ? { x: node.pageBox.x - parent.pageBox.x, y: node.pageBox.y - parent.pageBox.y, w: node.pageBox.w, h: node.pageBox.h }
@@ -339,7 +541,15 @@ function rule(node, parent, key, index, family, asset, cover = false, gridChildr
     const number = value / 200;
     return '--fix-n-' + property + ':' + number + ';--' + property + ':calc(var(--fix-n-' + property + ') * var(--fix-unit));' + property + ':var(--' + property + ');';
   };
-  let css = size('width', box?.w) + size('height', box?.h) + '--layer:' + index + ';z-index:var(--layer);' + (decorativeImg ? 'pointer-events:none;' : '');
+  // 内联形状原语（shapePrimitive，真实稿 C3 修复）：叶子原语没有自动布局参与语义——
+  // 父容器里其它命名兄弟按稿上坐标绝对摆放时，原语留在 flex/grid 流里会落到流起点
+  // （真稿里导航竖分隔线跑进「进入官网」按钮重叠区）。一律按 parentBox 设计坐标绝对
+  // 定位，与稿一致；原语本身无内容流贡献，不参与 itemSpacing 分摊。
+  if (shapePrimitive && parent) {
+    return '.' + key + '{' + size('width', box?.w) + size('height', box?.h) + '--layer:' + index + ';z-index:var(--layer);'
+      + 'position:absolute;' + size('left', box?.x) + size('top', box?.y) + '}\n';
+  }
+  let css = size('width', box?.w) + size('height', box?.h) + '--layer:' + index + ';z-index:var(--layer);' + (decorativeImg || pointerEvents === 'none' ? 'pointer-events:none;' : '');
   const mode = layout.layoutMode ?? ({ row:'HORIZONTAL', column:'VERTICAL', grid:'GRID' }[node.dataBinding?.layout?.mode]);
   if (['HORIZONTAL','VERTICAL'].includes(mode)) {
     css += 'display:flex;flex-direction:' + (mode === 'HORIZONTAL' ? 'row' : 'column') + ';';
@@ -394,7 +604,11 @@ function rule(node, parent, key, index, family, asset, cover = false, gridChildr
   }
   else if (box && (node.part === 'foreground' || layout.layoutPositioning === 'ABSOLUTE')) css += 'position:absolute;' + size('left', box.x) + size('top', box.y);
   else if (box && !['HORIZONTAL', 'VERTICAL','GRID'].includes(parent?.layout?.layoutMode) && !parent?.dataBinding?.layout) {
-    css += 'grid-area:1/1;align-self:start;justify-self:start;' + size('margin-left', box.x) + size('margin-top', box.y);
+    // 画布根孤儿（parent=null、非 modal/fix/nav）：parentBox 是相对画布根的全局坐标，
+    // 网格流内 margin 会把 sec 推走（issue #231-2）。脱离文档流绝对定位，坐标仍按
+    // 全局设计坐标还原（多落到屏外，与稿一致；D02 追溯不丢节点）。
+    if (!parent) css += 'position:absolute;' + size('left', box.x) + size('top', box.y);
+    else css += 'grid-area:1/1;align-self:start;justify-self:start;' + size('margin-left', box.x) + size('margin-top', box.y);
   }
   if (node.text) {
     css += size('font-size', node.text.fontSize) + size('line-height', node.text.lineHeight) + size('letter-spacing', node.text.letterSpacing);
@@ -500,6 +714,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
   }
   const slug = (end, node) => (node.role ?? 'panel') + '-' + sha256Hex([end, node.scope, node.id]).slice(0, 16);
   const faces = new Map();
+  const varFaces = [];
   const fontCss = new Set();
   const aliasesByFace = new Map();
   const fontVariableValues = new Map();
@@ -511,6 +726,9 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     for (const face of font.faces) {
       const weight = Number(face.split('/').at(-1));
       requireAssets(Number.isInteger(weight) && weight >= 1 && weight <= 1000 && /^css\/font\/[a-f0-9]{64}\.(otf|ttf|woff2?)$/.test(font.path), '字体字重或路径无效');
+      if (axis && Number.isFinite(axis.min) && Number.isFinite(axis.max)) {
+        varFaces.push({ family: face.slice(0, face.lastIndexOf('/')), min: axis.min, max: axis.max, alias });
+      }
       fontCss.add('@font-face{font-family:' + alias + ';src:url("' + font.path.slice(4) + '") format("'
         + ({ otf:'opentype', ttf:'truetype' }[extension] ?? extension) + '");font-weight:' + fontWeightDescriptor(weight, axis) + ';font-display:swap}');
     }
@@ -545,13 +763,23 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     const originOf = (node) => byRef.get(ref({ id: node.parentId, scope: node.scope }));
     const isVariantPanel = (target) => Boolean(target && String(target.scope || '').startsWith('component-set:'));
     const visualOnly = (item, owner, pool) => {
-      if (item.role || assets.has(owner.id) || !vectorArt(item)) return false;
-      if (owner.role === 'ind' || (owner.role === 'btn' && owner.type === 'INSTANCE' && owner.action?.type === 'open-link')) return true;
-      const box = item.parentBox;
-      return pool.some((copy) => copy.parentId === owner.id && copy.scope === owner.scope && available(copy)
-        && /^\d[\d,.]*$/.test(copy.text?.characters ?? '') && copy.parentBox
-        && Math.abs(copy.parentBox.x - box.x - box.w) <= box.w / 4
-        && box.y >= copy.parentBox.y && box.y + box.h <= copy.parentBox.y + copy.parentBox.h);
+      // 宿主按钮本身已被 button-artwork 整颗栅格化导出（社媒按钮、年龄按钮这类位图
+      // 内容按钮）时，外观已由那颗 PNG 承载，内部原语不内联也不算丢内容（issue #240）。
+      if (item.role || assets.has(owner.id)) return false;
+      if (!shapeArt(item)) return false;
+      // 未命名形状原语跟着所在按钮走（不限实例、不限 open-link）。渐变矢量即使宿主是
+      // 被跳过的菜单，也必须内联，不能整段丢掉（issue #231 决办 A）。
+      // issue #236 决办沿用：btn/ 组件集的变体内部（勾选按钮两态），owner 是变体根
+      // （COMPONENT、无 role），但祖先链上的组件集是 btn/，同样按所在按钮走。
+      // issue #245 决办推广：结构容器（list/、grp/、fix/、modal/ 等）里可见的无名
+      // 简单图形同样按设计内联画出（顶部导航竖分隔线、条款弹窗装饰线）——不再限
+      // 按钮宿主。例外：祖先链上有【页内】节点已整颗栅格化导出（img/ 切片、
+      // button-artwork 位图按钮）时，外观已由那颗 PNG 承载，不内联也不算丢内容。
+      // 组件集自身的整集 asset 是变体底图后备，不代表变体内部原语已被栅格化——
+      // 变体脸内容仍由原语画出（issue #240），不能拿它当豁免。
+      if (owner.role === 'ind' || owner.role === 'btn') return true;
+      if ((item.ancestorIds ?? []).some((aid) => assets.has(aid) && !String(nodes.find((entry) => entry.id === aid)?.scope ?? '').startsWith('component-set:'))) return false;
+      return true;
     };
     const collectChildren = (owner, pool = owner.__pool || nodes) => {
       const out = [];
@@ -559,8 +787,41 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         if (item.parentId !== owner.id || item.scope !== owner.scope) continue;
         if (available(item)) out.push(item);
         else if ((item.status === 'skipped' || item.status === 'unknown') && item.visible !== false && (!item.langs?.length || item.langs.includes(baseLanguage))) {
-          if (visualOnly(item, owner, pool)) out.push(item);
-          else out.push(...collectChildren(item, pool));
+          // 宿主按钮/容器整颗栅格化（button-artwork 已在素材包里），内部原语不再内联
+          if (item.role || assets.has(owner.id)) { /* 外观由宿主 PNG 承载 */ }
+          // 无名 IMAGE 填充形状：抽取期已登记整框切图并进 C1 素材包，位图内
+          // 容按原样光栅渲染（真稿左阶段底图）。先于 visualOnly 判定——IMAGE
+          // 填充永远走不进矢量内联路径。
+          else if (assets.has(item.id)) {
+            // 生成层最后防线（复审收口）：混合模式与效果不允许借切图路径豁
+            // 免显式失败——抽取期登记已拦截，此处防清单被修补/手写后绕过。
+            const style = item.style ?? {};
+            const badFillBlend = (style.fills ?? []).some((fill) => fill && fill.visible !== false
+              && fill.blendMode && fill.blendMode !== 'NORMAL' && fill.blendMode !== 'PASS_THROUGH');
+            const badNodeBlend = Boolean(style.blendMode && style.blendMode !== 'NORMAL' && style.blendMode !== 'PASS_THROUGH');
+            const badEffects = (style.effects ?? []).filter((effect) => effect && effect.visible !== false).map((effect) => effect.type);
+            if (badFillBlend || badNodeBlend || badEffects.length) throw new Error('C2 位图切图节点含不支持的混合模式/效果，不允许静默丢弃：' + end + ' / ' + item.id
+              + '（' + [badFillBlend ? 'fill-blend' : '', badNodeBlend ? 'node-blend:' + style.blendMode : '', badEffects.length ? 'effects:' + badEffects.join('+') : ''].filter(Boolean).join(' ') + '）');
+            out.push(item);
+          }
+          // 切图零件（fixed-asset-child / slice-child 等已决意随父图栅格化的子层）不参与
+          // 原语渲染也不走失败判定——它们随父节点整框切图，不是丢内容（issue #240 边界）。
+          else if (visualOnly(item, owner, pool)) {
+            out.push(item);
+            // visualOnly 节点自身画出来了，但它的子层（例如布尔运算里的描边矩形）
+            // 仍是独立原语，继续递归收录（issue #236：勾选框白描边在 Union 内部）。
+            out.push(...collectChildren(item, pool));
+          }
+          else if (item.why === 'fixed-asset-child' || item.why === 'slice-child' || item.why === 'ref' || item.why === 'invisible') {
+            // 跳过即可，不递归内联（它们的可见内容已由父切图承载）
+          } else {
+            // 有可见填充的未命名矢量若渲染不出来（不支持的填充/变换/效果），
+            // 显式失败不静默丢弃（issue #231 决办 A 附则）。
+            const unrenderable = vectorUnrenderable(item);
+            if (unrenderable) throw new Error('C2 未命名矢量无法内联渲染，不允许静默丢弃：' + end + ' / ' + item.id
+              + '（填充类型 ' + unrenderable + '，仅支持 SOLID 与线性/径向渐变）');
+            out.push(...collectChildren(item, pool));
+          }
         }
       }
       return out;
@@ -585,6 +846,8 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     for (const node of productNodes.filter(available)) {
       if (node.bindings?.state) need(node, node.bindings.state.mapping.property, Object.values(node.bindings.state.mapping.values));
       if (node.action?.type === 'set-state') for (const target of node.action.targets ?? [node.action.target]) need(byRef.get(ref(target)), node.action.property, [node.action.value]);
+      // toggle-state 不带固定 value：同一轴上的所有状态都要画出来才能循环轮转。
+      if (node.action?.type === 'toggle-state') for (const target of node.action.targets ?? [node.action.target]) need(byRef.get(ref(target)), node.action.property, []);
     }
     for (const host of stateHosts.filter((item) => item.end === end)) {
       const node = byRef.get(ref(host.hostRef));
@@ -684,10 +947,21 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         if (result.has(target.id)) return;
         result.set(target.id, wrap(source));
       };
-      if (ref(sourceVariant(owner)) === ref(root)) {
+      // 画的不一定是实例初始变体：dropmenu 初始 off、展开画 on。只要所画变体
+      // 与实例变体同属一个组件集，展平后代尾段就有同构对应（issue #231 D13）。
+      const usedVariant = sourceVariant(owner);
+      const sameSet = usedVariant && root && usedVariant.componentSetId && root.scope === 'component-set:' + usedVariant.componentSetId;
+      if (ref(usedVariant) === ref(root) || sameSet) {
+        // 展平实例后代 → 组件集节点：去掉 'I{owner};' 前缀后的尾段即组件树内部路径。
+        // 变体定义侧嵌套实例保留内层 'I' 前缀，两种写法都试；仅靠 roles/fieldKey
+        // 宽松兜底的旧规则在深包装链（skipped 分组 > Frame > btn）下对不上号，
+        // 会导致 trace 缺 sourceNodeId、D13 language-action 无法定位（issue #231）。
         const definitions = Map.groupBy(pool, (node) => node.id.replace(/^I/, ''));
+        const stem = 'I' + String(owner.id).replace(/^I/, '') + ';';
         for (const source of candidates) {
-          const matches = definitions.get(descendantId(owner, source));
+          const flattened = String(source.id).startsWith(stem) ? String(source.id).slice(stem.length) : descendantId(owner, source);
+          const matches = flattened == null ? undefined : (definitions.get(flattened)
+            ?? definitions.get(flattened.replace(/^I/, '')) ?? definitions.get('I' + flattened.replace(/^I/, '')));
           if (matches?.length !== 1) continue;
           requireAssets(!result.has(matches[0].id), '实例后代接收器不唯一：' + owner.id + ' / ' + source.id);
           remember(matches[0], source);
@@ -772,16 +1046,39 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const emptyParent = { ...variantRoot, layout: node.layout, dataBinding: node.dataBinding };
       return render(root, emptyParent, 0, section, '-empty', null, null, null, fixUnit, chain);
     }
+    const artUseCount = new Map();
+    const artIndex = (node) => {
+      const count = artUseCount.get(node.id) ?? 0;
+      artUseCount.set(node.id, count + 1);
+      return count ? 'x' + count : '';
+    };
     function render(node, parent, index, section, projection = '', tabCtx = null, placement = null, drawnVariant = null, inheritedFix = false, chain = new Set()) {
       let traceHero = null;
       let traceBottom = false;
       if (skipClose.has(node.id)) return '';
       if (!available(node)) {
-        const painting = vectorArt(node);
+        const raster = assets.get(node.id);
+        if (raster) {
+          // 无名 IMAGE 填充形状（左阶段底图修复）：位图内容按 C1 导出素材原样渲染，
+          // 定位/层级与内联 shapeArt 同一套原语机制（-art 后缀 id + rule 原语分支）。
+          const visualId = slug(end, node) + projection + '-art';
+          layouts[end].push(rule(node, parent, visualId, index, null, null, false, [], {}, false, false, undefined, true));
+          layouts[end].push('.' + visualId + '>.raster-art{width:100%;height:100%;object-fit:fill;display:block}\n');
+          nodesTrace.push({ end, scope: node.scope, nodeId: node.id, role: null, module: section?.id ?? null, domId: visualId,
+            rasterPrimitive: true, asset: raster.path ?? null, text: null, designBox: node.pageBox ?? null, ancestors: node.ancestorIds ?? [] });
+          return '<span id="' + visualId + '" class="module ' + visualId + '" aria-hidden="true"><img class="raster-art" alt="" draggable="false"'
+            + attr('width', raster.width) + attr('height', raster.height) + ' data-src="' + escape(raster.path) + '"><noscript><img class="raster-art" alt="" src="' + escape(raster.path) + '"></noscript></span>';
+        }
+        const painting = shapeArt(node, end + artIndex(node));
         if (!painting) return '';
         const visualId = slug(end, node) + projection + '-art';
-        layouts[end].push(rule(node, parent, visualId, index, null, null));
-        return '<span class="module ' + visualId + '" aria-hidden="true">' + painting + '</span>';
+        layouts[end].push(rule(node, parent, visualId, index, null, null, false, [], {}, false, false, undefined, true));
+        // issue #245：内联原语也进 trace——覆盖核验按 paintedSet 判定「画过了」，
+        // C3 可以按 shapeArt 行核验 DOM 存在性与几何。不计入 contentChecks 常规行
+        // （无 asset/text 断言对象）。
+        nodesTrace.push({ end, scope: node.scope, nodeId: node.id, role: null, module: section?.id ?? null, domId: visualId,
+          shapeArt: true, asset: null, text: null, designBox: node.pageBox ?? null, ancestors: node.ancestorIds ?? [] });
+        return '<span id="' + visualId + '" class="module ' + visualId + '" aria-hidden="true">' + painting + '</span>';
       }
       const componentInput = componentInputs.find((item) => item.end === end && item.nodeId === node.id);
       requireAssets(node.bindings?.field?.target !== 'component-input' || componentInput, 'H25 缺组件输入接收器：' + end + ' / ' + node.id + ' / ' + node.bindings?.field?.raw);
@@ -789,22 +1086,41 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const id = slug(end, node) + projection;
       const targeted = (target) => renderRef(target) + (projection && target.scope === node.scope ? projection : '');
       const sectionIndex = sections.indexOf(section);
-      const family = node.text && faces.get(node.text.fontFamily + '/' + (node.text.fontWeight ?? 400));
+      const w = node.text?.fontWeight ?? 400;
+      const family = node.text && (faces.get(node.text.fontFamily + '/' + w)
+        ?? varFaces.find((vf) => vf.family === node.text.fontFamily && w >= vf.min && w <= vf.max)?.alias);
       if (node.text?.characters?.trim() && !asset?.fontExportText) requireAssets(family, 'C1 缺本语正文核验字体：' + node.text.fontFamily);
       const children = collectChildren(node);
+      // issue #243：hot/ 热区上画了可见实心/渐变填充或描边时，外观按设计画出来
+      // （点击语义不变——它是 svg.art 背景，播放器/内容照常盖在上面）；完全透明的
+      // hot/ 不画任何东西（仍是隐形点击区）；图片填充等渲不出来的显式失败，不静默丢。
+      let hotArt = '';
+      if (node.role === 'hot' && !asset) {
+        const unrenderable = vectorUnrenderable(node);
+        if (unrenderable) throw new Error('C2 hot/ 热区外观无法内联渲染，不允许静默丢弃：' + end + ' / ' + node.id
+          + '（填充类型 ' + unrenderable + '，仅支持 SOLID 与线性/径向渐变）');
+        hotArt = shapeArt(node, end + artIndex(node));
+      }
       const ownTab = tabBindings.find((item) => item.end === end && ref(item.tab) === ref(node));
       const childTabCtx = ownTab ? { bindings: tabGroupMaps.get(ref(ownTab.switch)) ?? [] }
         : (node.role === 'tab' || tabCtx) ? tabCtx : null;
       const kvDecision = section && node.role === 'kv' ? heroKvCover(node, section, collectChildren(section).map((item) => ({ ...item, viewportRail: item.parentId === section.id ? viewportRail(item, section) : null })), sectionIndex, nodes.filter((item) => item.scope === node.scope && (item.ancestorIds ?? []).includes(node.id))) : false;
       const cover = node.role === 'bg' || kvDecision?.mode === 'full' ? true : kvDecision?.mode === 'below-rail' ? 'below' : false;
       if (cover && node.role === 'kv') traceHero = cover;
-      const hasInteractiveSubtree = (item) => Boolean(item.action || item.role === 'btn' || item.role === 'tab' || item.role === 'dropmenu' || item.role === 'scroll'
-        || item.bindings?.field?.target === 'link' || collectChildren(item).some(hasInteractiveSubtree));
-      // 装饰判定必须计入义务合同推出的交互：下滑箭头这类稿上 img/ 没有节点级动作，
-      // 它的 next-section 交互来自义务合同。漏算会给按钮刷 pointer-events:none，
-      // 点在固定条里却打不中（D07/D08 六屏全灭）。
+      // issue #238 决办：Figma 里容器的透明区域不挡任何东西，网页上满幅容器默认会接收点击。
+      // 自身及子孙都没有交互的结构容器（grp/时间 满幅盖住 list/社媒按钮导致点不到）输出
+      // pointer-events:none。实测 Chrome：none 会让整个子树都点不到（含内部 button），
+      // 所以可交互的元素必须显式 pointer-events:auto 恢复。弹层 overlay/menu 与分屏 sec
+      // 保持原命中语义，不参与。义务合同推出的交互（下滑箭头等稿上 img/ 的 next-section）
+      // 同样算交互，漏算会给按钮刷 pointer-events:none，点在固定条里却打不中（#233 ⑤）。
+      const INTERACTIVE_ROLES = new Set(['btn', 'hot', 'tab', 'dropmenu', 'scroll', 'switch']);
+      const selfInteractive = (item) => Boolean(item.action || INTERACTIVE_ROLES.has(item.role)
+        || item.bindings?.field?.target === 'link' || item.input?.kind || item.pagination
+        || item.bindings?.state || item.implicitClick);
+      const hasInteractiveSubtree = (item) => Boolean(selfInteractive(item) || collectChildren(item).some(hasInteractiveSubtree));
       const obligationInteractive = Boolean(confirmed('next-section', node)
         || confirmed('external-link', node) || confirmed('language-action', node));
+      const passive = !['sec', 'modal'].includes(node.role) && !hasInteractiveSubtree(node) && !obligationInteractive;
       const decorativeImg = node.role === 'img' && !node.action && !ownTab && !obligationInteractive && !hasInteractiveSubtree(node);
       const navOwner = parent?.action?.type === 'go-section' ? navArt(parent) : null;
       if (navOwner?.authored && descendantId(parent,node) === navOwner.layer.id) {
@@ -812,7 +1128,8 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       }
       const hostFix = !projection && parent?.role === 'sec' && end === 'pc' && (sideFix(node, section, children) || viewportRail(node, section) === 'top');
       const fixUnit = Boolean(inheritedFix || hostFix);
-      layouts[end].push(rule(node, parent, id, index, family, asset, cover, children, (section ?? parent)?.box ?? {}, decorativeImg, fixUnit));
+      layouts[end].push(rule(node, parent, id, index, family, asset, cover, children, (section ?? parent)?.box ?? {}, decorativeImg, fixUnit,
+        passive ? 'none' : null));
       if (!projection && end === 'mobile' && parent?.role === 'sec' && node.parentBox && node.part !== 'foreground' && !['bg','kv','fix'].includes(node.role)) {
         const railH = collectChildren(parent).find((item) => viewportRail(item, parent) === 'bottom')?.parentBox?.h ?? 0;
         const decision = bottomAnchorCandidate(node.parentBox, parent.box, railH);
@@ -854,8 +1171,19 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       }
       const trace = { end, scope: node.scope, nodeId: node.id, role: node.role ?? null, part: node.part ?? null, module: section?.id ?? null, domId: id,
         heroCover: typeof traceHero === 'string' || traceHero === true ? traceHero : null, bottomAnchor: traceBottom,
-        asset: asset?.path ?? null, text: node.text?.characters ?? null, designBox: node.pageBox ?? null, ancestors: node.ancestorIds ?? [] };
+        asset: asset?.path ?? null, text: node.text?.characters ?? null, designBox: node.pageBox ?? null, ancestors: node.ancestorIds ?? [],
+        // issue #243：hot/ 设计外观事实——有可见填充/描边记 painted，供 C3 核验 DOM 里真有这颗 art
+        ...(node.role === 'hot' ? { hotPaint: hotArt ? 'painted' : 'transparent' } : {}) };
       if (railEdge) trace.viewportRail = railEdge;
+      // fix 缩放上下文：像素核验按节点所在 rail/fix 的真实 CSS 缩放（nav-unit 顶条 /
+      // social-unit 侧栏 / rem 正文）推导期望几何，不能用单一 min 缩放套全部（issue #231-3）。
+      if (node.role === 'fix' && fixUnit) {
+        trace.fixScale = sideFix(node, section, children) ? 'social-unit' : 'nav-unit';
+        trace.fixConstraints = {
+          horizontal: node.layout?.constraints?.horizontal ?? 'LEFT',
+          vertical: node.layout?.constraints?.vertical ?? 'TOP',
+        };
+      }
       if (placement && node.box?.w > 0 && node.box?.h > 0) {
         trace.pageDesignBox = instancePageBox(node, placement.root, placement.owner, originOf);
         if (placement.overlay) trace.hiddenOverlay = placement.overlay;
@@ -873,10 +1201,10 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const cornerClose = fullOverlay ? soleCornerClose(children, node, collectChildren) : null;
       const centeredDialog = Boolean(cornerClose && panelIsCentered(children.filter((child) => child !== cornerClose.child && child.role !== 'bg'), node));
       if (cornerClose && cornerClose.child.parentId !== node.id) skipClose.add(cornerClose.child.id);
-      const scrim = fullOverlay && !visibleBackdrop(node, children, stageBox);
+      // issue #237 决办：遮罩是流程的一部分，所有弹窗打开时统一 60% 黑色遮罩（CSS .overlay），
+      // 不依赖设计稿（本稿遮罩画在 ref/ 不出页）；稿上全屏遮罩层被跳过渲染，不重复叠加。
       if (fullOverlay) trace.fullscreen = true;
       if (centeredDialog) trace.centeredDialog = true;
-      if (scrim) trace.scrim = true;
       nodesTrace.push(trace);
       let tag = node.role === 'sec' ? 'section' : node.role === 'nav' ? 'nav' : node.text ? 'p' : 'div';
       let attrs = attr('id', id) + attr('class', [node.role === 'sec' ? 'screen' : 'module', id,
@@ -887,7 +1215,6 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       if (side) { trace.side = side; attrs += attr('data-viewport-side', side); }
       if (fixUnit && parent && (node.role === 'dropmenu' || node.pagination?.kind === 'panels') && (parent.role === 'fix' ? sideFix(parent, section, collectChildren(parent)) : false)) { trace.sidePopover = true; attrs += ' data-side-popover'; }
       if (railBleed) attrs += attr('data-rail-bleed','1');
-      if (scrim) attrs += ' data-overlay-scrim';
       attrs += attr('data-nav-copy',navCopies.get(ref(node)));
       let tab = tabBindings.find((item) => item.end === end && ref(item.tab) === ref(node));
       const variantOwner = placement?.owner ?? drawnVariant?.owner;
@@ -949,6 +1276,16 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         const confirmedTarget = type === 'go-section' && confirmed('navigation-target',actionNode)?.target;
         const rawTargets = confirmedTarget ? [confirmedTarget] : targets ?? (target ? [target] : []);
         config.actions[id] = { type, value, property, targets: rawTargets.map(variantAction?.target ? renderRef : targeted) };
+        // open-modal 语言分流：langTargets 映射页面语言→targets 内弹层，
+        // 运行时按 config.language 选目标；语言未命中即该语言无动作（issue #231 决办）。
+        if (type === 'open-modal' && action.langTargets) {
+          const langMap = {};
+          for (const [lang, target] of Object.entries(action.langTargets)) langMap[lang] = targeted(target);
+          config.actions[id].langTargets = langMap;
+        }
+        if (action.validateInputs || (type === 'open-modal' && /预约确认|預約確認/.test(String(actionNode.name || actionNode.label || node.name || '')))) {
+          config.actions[id].validateInputs = true;
+        }
         if (type === 'open-link') {
           if (url != null) {
             let address;
@@ -1204,7 +1541,67 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         + ' data-src="' + escape(asset.path) + '"><noscript><img class="' + (cover ? 'cover' : 'art') + '"' + imageAlt + ' src="' + escape(asset.path) + '"></noscript>'
         : node.bindings?.field?.target === 'image' ? '<img class="art" alt="" draggable="false" data-src="">'
           : node.role === 'ind' || (node.role === 'btn' && String(node.scope).startsWith('modal:')) ? vectorArt(node) : '';
-      const renderChildren = (items) => items.map((child) => render(child, node, children.indexOf(child), section, projection, childTabCtx, placement, drawnVariant, fixUnit, chain)).join('');
+      // #231-1 auto-layout 精确还原：实例被 resize 或子节点跳过层展平后，子节点
+      // 真实 parentBox 链位置与 flex 排布（自然宽 + itemSpacing + flex-shrink 压缩）
+      // 不一致。有效位置按 parentBox 沿跳过层累加还原；与朴素 flex 预测偏差
+      // 超过 0.5px 时，为该行输出逐项 margin/flex-shrink:0/align-items:flex-start
+      // 覆盖，主轴与交叉轴都按设计坐标落位，禁止压缩。
+      const autoLayoutMode = ['HORIZONTAL', 'VERTICAL'].includes(node.layout?.layoutMode) ? node.layout.layoutMode : null;
+      const exactRow = (items) => {
+        if (!autoLayoutMode || items.length < 1) return;
+        if (node.layout?.layoutWrap === 'WRAP') return;
+        const horizontal = autoLayoutMode === 'HORIZONTAL';
+        const box = node.parentBox ?? node.box;
+        if (!(box?.w > 0 && box?.h > 0)) return;
+        const padStart = (horizontal ? node.layout.paddingLeft : node.layout.paddingTop) ?? 0;
+        const spacing = node.layout.itemSpacing ?? 0;
+        const rows = [];
+        for (const child of items) {
+          if (!child.parentBox || child.part === 'foreground' || child.layout?.layoutPositioning === 'ABSOLUTE') return;
+          // 累加 parentBox 链直到容器本体（穿过被跳过的中间层）；这就是子节点相对
+          // 容器的设计坐标（Figma parentBox 语义），无论直子还是跨层展平。
+          let x = 0, y = 0, hit = false, hops = 0;
+          const seenChain = new Set();
+          for (let cur = child; cur && hops < 24; cur = byRef.get(ref({ id: cur.parentId, scope: child.scope })), hops++) {
+            if (!cur?.parentBox || seenChain.has(cur.id)) return;
+            seenChain.add(cur.id);
+            if (ref(cur) === ref(node)) { hit = true; break; }
+            x += cur.parentBox.x;
+            y += cur.parentBox.y;
+          }
+          if (!hit) return;
+          rows.push({ child, flat: child.parentId !== node.id,
+            main: horizontal ? x : y, cross: horizontal ? y : x, size: horizontal ? child.parentBox.w : child.parentBox.h });
+        }
+        if (!rows.length) return;
+        // 偏差判定：跨层展平的恒按精确还原；直子与朴素 flex（自然序 + itemSpacing）一致时不动。
+        let naive = padStart;
+        let deviated = rows.some((row) => row.flat);
+        if (!deviated) for (const row of rows) {
+          if (Math.abs(row.main - naive) > 0.5) { deviated = true; break; }
+          naive += row.size + spacing;
+        }
+        if (!deviated) return;
+        // 与朴素 flex 不符：整行改为按设计坐标绝对定位（脱离文档流，不受
+        // DOM 顺序 / flex-shrink / itemSpacing 影响）。容器本身有显式宽高。
+        const unit = (value) => fixUnit ? 'calc(' + value / 200 + ' * var(--fix-unit))' : value / 200 + 'rem';
+        const decls = [];
+        for (const row of rows) {
+          // 被跳过的形状原语在 DOM 里的元素 id 带 '-art' 后缀（render 的 !available 分支）；
+          // 选择器不带后缀就是空规则——真稿里导航竖分隔线因此留在 flex 流起点，
+          // 跑进了「进入官网」按钮重叠区（真实稿 C3 修复）。
+          const childId = slug(end, row.child) + projection + (available(row.child) ? '' : '-art');
+          // 跨层展平的孩子 rule() 已按 pageBox 相对容器定位坐标系，两者一致时
+          // 直接用还原坐标；直子坐标本来就是容器坐标。
+          decls.push('.' + id + '>.' + childId + '{position:absolute;left:' + unit(horizontal ? row.main : row.cross)
+            + ';top:' + unit(horizontal ? row.cross : row.main) + ';margin:0;flex-shrink:0}');
+        }
+        layouts[end].push(decls.join('\n') + '\n');
+      };
+      const renderChildren = (items) => {
+        exactRow(items);
+        return items.map((child) => render(child, node, children.indexOf(child), section, projection, childTabCtx, placement, drawnVariant, fixUnit, chain)).join('');
+      };
       const variantPanels = !projection && node.pagination?.kind === 'panels'
         ? (node.pagination.panels ?? []).map((panel) => resolveNode(panel)).filter(isVariantPanel)
         : [];
@@ -1283,9 +1680,15 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           : renderChildren(children.filter((child) => child !== cornerClose?.child && !(fullOverlay && child.role === 'bg') && (!tab?.selectedArt || ref(child) !== ref(tab.selectedArt))));
       const selection = selectedArt ? '<img class="art" data-selected-art alt="" data-src="' + escape(selectedArt.path) + '">'
         : tab?.selection === 'sliding-indicator' ? '<span class="tab-indicator" data-selected-art aria-hidden="true"></span>' : '';
-      let copy = escape(node.text?.characters ?? (tag === 'button' && !inside && !img && !['next-page','previous-page'].includes(action?.type) ? node.label : '') ?? '');
+      // hot/ 热区是透明点击区，说明文字不可见但必须读屏可读（issue #236 决办）。
+      const rawCopy = node.text?.characters ?? (tag === 'button' && !inside && !img && !['next-page','previous-page'].includes(action?.type) ? node.label : '') ?? '';
+      let copy = node.role === 'hot' && rawCopy ? '<span class="sr-only">' + escape(rawCopy) + '</span>' : escape(rawCopy);
       if (asset?.fontExportText) copy = '';
       else if (node === heading && sectionIndex === 0) copy = '<span data-slogan-ink>' + copy + '</span>';
+      // 输入模拟（issue #231 决办 B）：答卡绑定 input 的 copy 节点渲染为可输入控件，
+      // 稿上原文作为 placeholder，字体/字号/颜色沿用 copy 的排版样式；提交前校验
+      // 由运行时按 action.validateInput 门控（compile/render 共同衔接）。
+
       let navigationSelection = '';
       if (highlight && !highlight.authored) {
         const { layer } = highlight;
@@ -1297,7 +1700,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           + 'rem;width:' + box.w/200 + 'rem;height:' + box.h/200 + 'rem}\n');
       }
       const disabledDrawing = disabledArt ? '<img class="art disabled-arrow-art" alt="" draggable="false" data-src="' + escape(disabledArt.path) + '">' : '';
-      let inner = img + navigationSelection + selection + copy + inside + disabledDrawing + (node.role === 'switch' ? designedEmpty(node, section, chain, fixUnit) : '');
+      let inner = img + hotArt + navigationSelection + selection + copy + inside + disabledDrawing + (node.role === 'switch' ? designedEmpty(node, section, chain, fixUnit) : '');
       if (node.role === 'sec') {
         const hasBg = children.some((child) => child.role === 'bg');
         const described = children.map((item) => ({ ...item, viewportRail: viewportRail(item, node) }));
@@ -1390,8 +1793,11 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           const sources = root ? instanceSources(node,root,variant.nodes) : new Map();
           const nextChain = new Set(chain);
           if (variantSet) nextChain.add(variantSet);
+          // 弹层里的 dropmenu（如预约弹窗的地区下拉）没有 section 上下文，但展平后代
+          // 映射与来源追溯不依赖 section；缺 placement 会让 trace 丢 sourceNodeId，
+          // D13 language-action/variant-action 无法定位（issue #231）。
           const body = vChildren.map((item, order) => render(item, root, order, section, suffix, null,
-            root && node.pageBox && section ? { root, owner:node, overlay, sources, panel: placement?.panel } : null, {root,owner:node}, fixUnit, nextChain)).join('');
+            root && node.pageBox ? { root, owner:node, overlay, sources, panel: placement?.panel } : null, {root,owner:node}, fixUnit, nextChain)).join('');
           requireAssets(body || art, '组件变体缺可发布素材或内容：' + end + ' / ' + node.id + ' / ' + variant.id);
           return (art ? '<img class="art" alt="" data-src="' + escape(art.path) + '">' : '') + body;
         };
@@ -1463,7 +1869,14 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
               + '<div class="overlay-content" data-overlay-content><div class="overlay-layout">' + inner + '</div></div>';
             if (close) skipClose.delete(close.id);
           }
-        } else inner = '<div class="overlay-content" data-overlay-content>' + inner + '</div>';
+        } else {
+          // issue #236 决办：弹窗内容必须按 modal 帧设计尺寸布局，缺了尺寸容器时
+          // grid 收缩到内容宽，整体居中偏移（PC 播放弹窗曾右移 212.5px、手机 6.5px）。
+          if (Number.isFinite(node.box?.w) && Number.isFinite(node.box?.h)) {
+            layouts[end].push('.' + id + '{--overlay-width:' + node.box.w/200 + 'rem;--overlay-height:' + node.box.h/200 + 'rem;}\n');
+          }
+          inner = '<div class="overlay-content" data-overlay-content><div class="overlay-layout">' + inner + '</div></div>';
+        }
       } else if (node.role === 'ind' && children.some((child) => !available(child))) {
         const picked = selectedIndicator(children);
         if (picked) {
@@ -1481,6 +1894,13 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         const rendered = '<' + tag + attrs + '>' + inner + '</' + tag + '>';
         return '<template data-item-template>' + rendered + '</template>' + rendered;
       }
+      // 输入模拟（issue #231 决办 B）：答卡绑定 input 的 copy 节点整节点渲染为 <input> 控件，
+      // 稿上原文作 placeholder，节点排版样式（字体/字号/颜色/位置）沿容器类选择器不变。
+      if (node.input?.kind && tag === 'p') {
+        return '<input' + attrs + attr('data-input-kind', node.input.kind) + ' type="text"'
+          + attr('inputmode', node.input.kind === 'phone' ? 'tel' : 'email') + attr('placeholder', node.text?.characters ?? '')
+          + attr('aria-label', node.text?.characters ?? '') + ' autocomplete="off" spellcheck="false">';
+      }
       return '<' + tag + attrs + '>' + inner + '</' + tag + '>';
     }
     const screens = sections.map((section, index) => {
@@ -1493,9 +1913,51 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     for (const row of nodesTrace.filter((trace) => trace.end === end && trace.panelState?.initial)) {
       Object.assign(row.panelState.tabOpeners,externalTabOpeners.get(row.panelState.owner));
     }
+    // 设备根直渲：modal/fix/nav 等独立浮层与固定件，以及画布根上的孤儿节点。
+    // 孤儿无定位上下文，rule() 对 parent=null 一律绝对定位脱离文档流
+    // （issue #231-2），不推挤 sec；D02 追溯仍按 inventory 全量核对。
     const fixed = productNodes.filter((node) => node.role !== 'sec' && available(node)
       && !(node.ancestorIds ?? []).some((aid) => available(byRef.get(ref({ id: aid, scope: node.scope }))))
     ).map((node, index) => render(node, null, index, null)).join('');
+    // issue #245 覆盖核验：渲染结束后全量核对——可见的无名形状/绘制容器一个都不许
+    // 静默丢。准入条件：skipped/unknown 状态、可见、不是 ref/invisible/随父切图覆盖
+    // （slice-child/fixed-asset-child 的外观由父图承载）、不在已栅格化宿主（asset）
+    // 的祖先链下、且自身带可见填充/描边。未画出的必须在生成期炸出来，不再靠人眼发现。
+    const paintedSet = new Set(nodesTrace.filter((row) => row.end === end).map((row) => row.nodeId));
+    // 实例投影 id（Ixxx;yyy）的栅格化宿主覆盖其组件内部 id（yyy）：位图按钮内部的
+    // 社媒纹理等，祖先链记的是组件内 bare id，也要认得出来。
+    const coveredAssetIds = new Set();
+    for (const key of assets.keys()) {
+      coveredAssetIds.add(key);
+      const semi = key.indexOf(';');
+      if (semi >= 0) coveredAssetIds.add(key.slice(semi + 1));
+    }
+    const coverageMisses = [];
+    for (const node of nodes) {
+      if (!['skipped','unknown'].includes(node.status) || node.visible === false) continue;
+      if (['ref','invisible','slice-child','fixed-asset-child'].includes(node.why)) continue;
+      if (node.role) continue;
+      // 组件集定义内部节点不参与页面覆盖：它们的渲染由页上实例的变体展开承载，
+      // 未被实例引用的组件内容本来不在页面上，不是丢内容。
+      if (String(node.scope ?? '').startsWith('component-set:')) continue;
+      // 页根框（cn_pc/cn_mobile）自身不是页面内容，其填充/描边由页面底色体系承载。
+      if (!node.parentId) continue;
+      // Figma 对空/退化布尔运算等返回 null bounds：稿上占零面积、没有可见像素，
+      // 不是丢内容（韩文条款区的 Union 残留即此类）。
+      const box = node.parentBox ?? node.box;
+      if (!(box?.w > 0) || !(box?.h > 0)) continue;
+      if (paintedSet.has(node.id)) continue;
+      // 豁免只认页内栅格化宿主；组件集整集 asset 是变体底图后备，不代表内部原语已覆盖。
+      if ((node.ancestorIds ?? []).some((aid) => coveredAssetIds.has(aid) && !String(nodes.find((entry) => entry.id === aid)?.scope ?? '').startsWith('component-set:'))) continue;
+      const style = node.style ?? {};
+      const hasFill = (style.fills ?? []).some((fill) => fill.visible !== false && (fill.opacity ?? fill.color?.a ?? 1) > 0.01);
+      const hasStroke = style.strokeWeight > 0 && Boolean(rgb(style.strokeColor));
+      if (!hasFill && !hasStroke) continue;
+      coverageMisses.push(node.id + ' ' + (node.name ?? node.type) + '（' + node.type + '，'
+        + (hasFill ? '填充 ' + ((style.fills ?? []).find((fill) => fill.visible !== false)?.type ?? '?') : '')
+        + (hasStroke ? (hasFill ? '+' : '') + '描边' : '') + '）');
+    }
+    if (coverageMisses.length) throw new Error('C2 覆盖核验失败：可见但未渲染的节点 ' + end + '：\n  ' + coverageMisses.join('\n  '));
     return '<div class="device" data-device="' + end + '">' + fixed + screens + '</div>';
   }).join('\n');
   const fontVariables = [...fontVariableValues].map(([alias, value]) => '--' + alias + ':' + value + ';').join('');
@@ -1515,10 +1977,11 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
   const styles = basisCss + '\n' + [...fontCss].join('\n') + ':root{' + fontVariables + '}\n'
     + '.no-js img:not([src]){visibility:hidden}\n'
     + (dual ? '[data-device="mobile"]{display:none}\n' : '') + layouts.pc.join('');
-  const mobile = 'html[data-page-platform="mobile"]{font-size:calc(100vw / 3.75)}@media (min-aspect-ratio:750/1430){html[data-page-platform="mobile"]{font-size:calc(100vh / 7.15);font-size:calc(100dvh / 7.15)}}\n'
-    + '@media (max-width:1024px){:root:not([data-page-platform="pc"]){font-size:calc(100vw / 3.75)}'
+  const mobileBasis = stageMetrics(inventories.mobile?.nodes?.find((node) => node.role === 'sec')?.box);
+  const mobile = 'html[data-page-platform="mobile"]{font-size:calc(100vw / ' + mobileBasis.unitW + ')}@media (min-aspect-ratio:' + mobileBasis.ratio + '){html[data-page-platform="mobile"]{font-size:calc(100vh / ' + mobileBasis.unitH + ');font-size:calc(100dvh / ' + mobileBasis.unitH + ')}}\n'
+    + '@media (max-width:1024px){:root:not([data-page-platform="pc"]){font-size:calc(100vw / ' + mobileBasis.unitW + ')}'
     + (dual ? '[data-device="pc"]{display:none}[data-device="mobile"]{display:block}' : '') + '}\n'
-    + '@media (max-width:1024px) and (min-aspect-ratio:750/1430){:root:not([data-page-platform="pc"]){font-size:calc(100vh / 7.15);font-size:calc(100dvh / 7.15)}}\n' + layouts.mobile.join('');
+    + '@media (max-width:1024px) and (min-aspect-ratio:' + mobileBasis.ratio + '){:root:not([data-page-platform="pc"]){font-size:calc(100vh / ' + mobileBasis.unitH + ');font-size:calc(100dvh / ' + mobileBasis.unitH + ')}}\n' + layouts.mobile.join('');
   return { files: { [base[0]]: html, [base[1]]: styles, [base[2]]: mobile, [base[3]]: '/* Base-language overrides */\n',
     [base[4]]: 'window.OnePageConfig = JSON.parse(' + JSON.stringify(JSON.stringify(config)) + ');\n',
     [base[5]]: '(' + runtime.toString() + ')();\n', [base[6]]: '# One-page\n\nServe this directory as static files. Configure developer integrations in js/config.js.\n' },

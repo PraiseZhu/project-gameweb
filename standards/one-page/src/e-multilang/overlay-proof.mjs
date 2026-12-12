@@ -1,0 +1,157 @@
+// issue #251 后续批：外语分流弹窗像素核验的 E 段消费。
+// C3 在基础语言页只做结构核验（开层/懒加载/几何）并移交 deferred 义务；E 制作外语页后，
+// 外语文字具备真实字体与文案语境，这里在同一锁定口径下补齐像素核验：
+// 静态服务外语页（?qa=1 审计入口）→ openOverlay 真实开层 → 懒加载等齐 → 几何核验 →
+// compositeOverlayReference 合成期望图（底层实测量乘 0.4 / 全屏实底）→ liveTextProof
+// 墨迹遮罩（字体已加载，走正常路径，绝不走 font-deferred）→ compareOnePage 逐像素比对
+//（阈值/参数与 C3 capture 同口径）。任何一步不达标即该条 fail，由 runEBuild 收口 throw。
+
+import { createHash } from 'node:crypto';
+import { createSafeStaticServer } from '../../../stop1-figma-pixel/tool/src/safe-server.mjs';
+import { compareOnePage } from '../../../stop1-figma-pixel/tool/src/one-page-pixel.mjs';
+import { sha256Hex } from '../canonical.mjs';
+import { byteDigest } from '../handoff-check.mjs';
+import { compositeOverlayReference, overlayPlacement } from '../c-check/overlay-reference.mjs';
+import { liveTextProof } from '../c-check/browser-audit.mjs';
+import { need } from './e-check.mjs';
+
+export const OVERLAY_PROOF_RULE = 'onepage-e-overlay-proof/v1';
+
+// 与 C3 auditOverlayReference 同一 in-page 逻辑（懒加载等齐）：弹层内所有可见 img
+// 必须 complete 且解码成功，绝不在未就绪的截屏上量几何/做比对。
+const lazyProbe = async (id) => {
+  const host = document.getElementById(id);
+  if (!host) return { missing: true };
+  const visible = (node) => node.checkVisibility({ visibilityProperty: true }) && node.getBoundingClientRect().width > 0;
+  const images = [...host.querySelectorAll('img')].filter(visible);
+  const pendingSrc = images.filter((image) => image.hasAttribute('data-src')).length;
+  await document.fonts.ready;
+  const unfinished = [];
+  await Promise.race([
+    Promise.all(images.map((image) => Promise.race([
+      (image.complete && image.naturalWidth > 0 ? Promise.resolve() : image.decode()).catch(() => 'decode-error')
+        .then((result) => { if (result === 'decode-error' || !image.complete || !image.naturalWidth) unfinished.push(image.getAttribute('src') ?? image.dataset.src ?? '(no-src)'); }),
+      new Promise((resolve) => setTimeout(resolve, 8000)).then(() => {
+        if (!image.complete || !image.naturalWidth) unfinished.push('timeout:' + (image.getAttribute('src') ?? image.dataset.src ?? '(no-src)'));
+      }),
+    ]))),
+    new Promise((resolve) => setTimeout(resolve, 10000)),
+  ]);
+  return { total: images.length, pendingSrc, unfinished };
+};
+
+// 与 C3 同口径的 overlay-layout 几何读取。
+const geometryProbe = (node) => {
+  const layout = node.querySelector('.overlay-layout');
+  const box = layout?.getBoundingClientRect();
+  return box ? { x: box.x, y: box.y, width: box.width, height: box.height,
+    fullscreen: node.classList.contains('overlay-fullscreen'), viewport: { width: innerWidth, height: innerHeight } } : null;
+};
+
+// 几何容差与 C3 auditOverlayReference 完全同口径。
+export function judgeOverlayGeometry(geometry, expectedW, expectedH, viewport) {
+  return Math.abs(geometry.width - expectedW) <= 1 && Math.abs(geometry.height - expectedH) <= 1
+    && Math.abs(geometry.x - Math.max(0, (viewport.width - expectedW) / 2)) <= 2
+    && (!geometry.fullscreen ? Math.abs(geometry.y - Math.max(0, (viewport.height - expectedH) / 2)) <= 2
+      : geometry.y >= -2 && geometry.y <= 2);
+}
+
+/**
+ * 单个外语弹窗义务的像素核验。entry 是 C3 报告 deferredOverlayProofs 行附加参考图 bytes：
+ * { overlayId, end, nodeId, languages, viewport, figmaReferenceSha256, reference(bytes) }。
+ * 返回 { overlayId, status, detail, artifacts }：artifacts 为 reference/actual/diff 三张 PNG
+ * bytes（compareOnePage 产物），status 只有 pass/fail——任何核验断点都折成 fail，由上层收口。
+ */
+async function proveOneOverlay({ browser, origin, lang, entry, meta, write }) {
+  const detail = { overlayId: entry.overlayId, end: entry.end, nodeId: entry.nodeId, languages: entry.languages,
+    viewport: entry.viewport, figmaReferenceSha256: entry.figmaReferenceSha256 };
+  const fail = (reason, extra = {}) => ({ overlayId: entry.overlayId, status: 'fail', detail: { ...detail, reason, ...extra }, artifacts: null });
+  const context = await browser.newContext({ viewport: entry.viewport, deviceScaleFactor: 1, reducedMotion: 'reduce', serviceWorkers: 'block' });
+  try {
+    await context.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+    const page = await context.newPage();
+    page.setDefaultTimeout(8000);
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error.message));
+    await page.goto(origin + '/' + lang + '.html?qa=1', { waitUntil: 'load' });
+    await page.waitForFunction(() => document.fonts.status === 'loaded');
+    // 开层前整视口截图：非全屏弹窗合成的唯一实测底（与 C3 同口径）。
+    const baseScreenshot = await page.screenshot({ animations: 'allow', scale: 'css' });
+    await page.evaluate((id) => window.dispatchEvent(new CustomEvent('onepage-audit-open-overlay', { detail: id })), entry.overlayId);
+    const overlayLocator = page.locator('#' + entry.overlayId);
+    await overlayLocator.waitFor({ state: 'visible', timeout: 3000 }).catch(() => {});
+    if (!await overlayLocator.isVisible()) return fail('openOverlay 后弹层仍不可见');
+    await page.waitForTimeout(200);
+    const lazy = await page.evaluate(lazyProbe, entry.overlayId);
+    detail.lazy = lazy;
+    if (lazy.missing) return fail('弹层节点不在页面 DOM 中');
+    if (lazy.pendingSrc || lazy.unfinished.length) return fail('弹窗图片懒加载未完成');
+    await page.waitForTimeout(150);
+    const geometry = await overlayLocator.evaluate(geometryProbe);
+    if (!geometry) return fail('弹层缺 overlay-layout 尺寸容器');
+    const expectedW = entry.viewport.width;
+    const expectedH = entry.viewport.height;
+    detail.geometry = { x: geometry.x, y: geometry.y, width: geometry.width, height: geometry.height, fullscreen: geometry.fullscreen };
+    detail.geometryOk = judgeOverlayGeometry(geometry, expectedW, expectedH, entry.viewport);
+    if (!detail.geometryOk) return fail('弹层几何与设计不符', { expected: { width: expectedW, height: expectedH } });
+    const overlayScreenshot = await page.screenshot({ animations: 'allow', scale: 'css' });
+    const placement = overlayPlacement({ frameWidth: expectedW, frameHeight: expectedH,
+      viewport: entry.viewport, fullscreen: geometry.fullscreen });
+    const composite = compositeOverlayReference({ baseScreenshot: geometry.fullscreen ? null : baseScreenshot,
+      overlayPng: entry.reference, placement, viewport: entry.viewport, fullscreen: geometry.fullscreen });
+    // 外语页字体已加载，liveTextProof 走正常墨迹遮罩路径——回落即炸，绝不放宽。
+    const liveText = await liveTextProof(page, context, { end: entry.end, nodeId: null, overlayNodeId: entry.nodeId, textMasks: [] }, meta);
+    detail.liveText = liveText.length;
+    const compositeSha = createHash('sha256').update(composite).digest('hex');
+    detail.compositeSha256 = compositeSha;
+    detail.baseScreenshotSha256 = geometry.fullscreen ? null : byteDigest(baseScreenshot);
+    detail.placement = placement;
+    detail.fullscreen = geometry.fullscreen;
+    // 绑定囊括义务身份与实测输入，遮罩证据与像素指纹均锚定同一绑定（与 C3 机器可核同型）。
+    const binding = sha256Hex({ rule: OVERLAY_PROOF_RULE, lang, overlayId: entry.overlayId, end: entry.end,
+      nodeId: entry.nodeId, figmaReferenceSha256: entry.figmaReferenceSha256, viewport: entry.viewport,
+      compositeSha256: compositeSha, placement, fullscreen: geometry.fullscreen });
+    const textMasks = liveText.map((proof) => ({ rect: proof.rect,
+      evidence: { binding, kind: 'live-text', result: 'pass', domId: proof.domId, digest: sha256Hex(proof) } }));
+    // 弹窗后代 live 文本同为「区域自身文字」（与 C3 弹窗整帧复比同口径），不计外来遮罩面积上限。
+    const overlayHost = meta.nodes.find((row) => row.domId === entry.overlayId && row.end === entry.end);
+    const ownTextDomIds = overlayHost
+      ? meta.nodes.filter((row) => row.end === entry.end && row.text?.trim() && (row.ancestors ?? []).includes(overlayHost.nodeId)).map((row) => row.domId)
+      : [];
+    try {
+      const outcome = await compareOnePage({ reference: composite, screenshot: overlayScreenshot, region: null,
+        referenceSha256: compositeSha, viewport: entry.viewport, binding, ownTextDomIds, textMasks,
+        write: (name, bytes) => write(entry, name, bytes) });
+      detail.differingPixels = outcome.differingPixels;
+      detail.effectivePixels = outcome.effectivePixels;
+      detail.fingerprint = outcome.fingerprint;
+      detail.screenshotSha256 = outcome.screenshotSha256;
+      detail.binding = binding;
+      if (errors.length) detail.pageErrors = errors;
+      return { overlayId: entry.overlayId, status: outcome.status, detail,
+        artifacts: { referenceSha256: compositeSha, actualSha256: outcome.screenshotSha256 } };
+    } catch (error) {
+      if (errors.length) detail.pageErrors = errors;
+      return fail('像素比对无法完成：' + error.message);
+    }
+  } finally { await context.close(); }
+}
+
+/**
+ * 消费某语言的全部 deferred 弹窗义务。deferredEntries 中的每条必须已附加 reference
+ * （参考 PNG bytes，由 runEBuild 从 references.json 校验载入）。返回按 overlayId 排序的结论行。
+ */
+export async function measureOverlayProofs({ browser, pageRoot, lang, deferredEntries, meta, write }) {
+  if (!deferredEntries?.length) return [];
+  const server = createSafeStaticServer(pageRoot);
+  const origin = await server.listen();
+  try {
+    const rows = [];
+    for (const entry of deferredEntries) {
+      rows.push(await proveOneOverlay({ browser, origin, lang, entry, meta, write }));
+    }
+    rows.sort((left, right) => left.overlayId.localeCompare(right.overlayId));
+    need(!server.requestedPaths().some(({ status }) => status >= 400), '外语弹窗核验缺本地资源');
+    return rows;
+  } finally { await server.close(); }
+}

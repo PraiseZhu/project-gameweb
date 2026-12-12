@@ -23,6 +23,24 @@ export function verifyBrowserEvidence(root, targets, meta) {
   need(index.rule === E_BROWSER_RULE && index.reportSha256 === byteDigest(reportBytes)
     && equal(Object.keys(report).sort(), [...targets].sort()) && Array.isArray(index.screenshots)
     && index.screenshots.length === targets.length * meta.ends.length, 'E 浏览器规则、报告或截图索引缺损');
+  // 外语弹窗核验观测（C3 deferred 义务）：条目存在时必须逐条合式、pass 结论、
+  // 三图工件齐备且尺寸与视口一致；覆盖完整性由 checkEEntry 闭环闸核验。
+  for (const proof of index.overlayProofs ?? []) {
+    need(proof && targets.includes(proof.lang) && typeof proof.overlayId === 'string'
+      && proof.status === 'pass' && isDigest(proof.figmaReferenceSha256) && isDigest(proof.compositeSha256)
+      && isDigest(proof.fingerprint) && proof.detail?.status !== 'fail'
+      && meta.nodes.some((node) => node.end === proof.end && node.nodeId === proof.nodeId && node.domId === proof.overlayId),
+      'E 外语弹窗核验观测不合式或未通过：' + (proof?.overlayId ?? 'unknown'));
+    const viewport = proof.detail?.viewport;
+    need([viewport?.width, viewport?.height].every((value) => Number.isSafeInteger(value) && value > 0), 'E 外语弹窗核验缺整数视口');
+    for (const role of ['reference', 'actual', 'diff']) {
+      const path = proof.artifacts?.[role];
+      need(typeof path === 'string' && path.startsWith('browser-screenshots/'), 'E 外语弹窗核验缺三图工件：' + proof.overlayId);
+      const png = readRegular(root, path);
+      need(png.length >= 33 && png.subarray(0, 8).toString('hex') === '89504e470d0a1a0a' && png.toString('ascii', 12, 16) === 'IHDR'
+        && png.readUInt32BE(16) === viewport.width && png.readUInt32BE(20) === viewport.height, 'E 外语弹窗核验工件尺寸或格式不符');
+    }
+  }
   for (const lang of targets) for (const end of meta.ends) {
     const [width,height] = end === 'pc' ? [1280,720] : [320,568];
     const shot = index.screenshots.find((row) => row.lang === lang && row.end === end);
@@ -43,7 +61,7 @@ export function inspectF(options) {
   const { meta, targets, inputs } = upstream;
   if (!targets.length) return { status:'skipped', reason:'D 已确认的范围没有目标外语' };
   need(options.eRecord, '缺 E 阶段记录');
-  const checked = checkEEntry(options.eRecord,{ expectedStage:'E',expectedOutputVersion:options.eVersion,scopeVersion:options.scopeVersion });
+  const checked = checkEEntry(options.eRecord,{ expectedStage:'E',expectedOutputVersion:options.eVersion,scopeVersion:options.scopeVersion, check:options.check, targets });
   need(checked.ok,checked.reason);
   const { manifest, record } = checked;
   const root = dirname(options.eRecord);

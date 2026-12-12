@@ -1,5 +1,10 @@
 import { resolveNodeElements } from '../foreground-layout.mjs';
 
+export const REFERENCE_VIEWPORTS = Object.freeze({
+  pc: Object.freeze({ width: 1920, height: 1080, scale: '0.5' }),
+  mobile: Object.freeze({ width: 750, height: 1624, scale: '1' }),
+});
+
 export function pixelScope(meta) {
   if (meta.nodes.some((node) => node.panelState || node.capturePrecondition)) return instancePixelScope(meta);
   const screens = meta.nodes.filter((node) => node.role === 'sec');
@@ -61,7 +66,81 @@ export function panelGeometry(state, viewport) {
   panelSize:{ width:Math.round(box.w * scale), height:Math.round(box.h * scale) } };
 }
 
-export const viewportScale = (screen,{ width,height }) => screen.end === 'pc' ? Math.min(width / 3840, height / 2160) : Math.min(width / 750, height / 1430);
+export const viewportScale = (screen,{ width,height }) => { const box = screen?.designBox ?? screen?.box; return (box?.w > 0 && box?.h > 0) ? Math.min(width / box.w, height / box.h) : (screen.end === 'pc' ? Math.min(width / 3840, height / 2160) : Math.min(width / 750, height / 1430)); };
+
+/**
+ * #231-3 按节点所在 rail/fix 的真实 CSS 缩放推导期望几何：
+ * - 正文/屏内节点：整页 rem，均匀缩放 s = min(width/box.w, height/box.h)，且屏级元素
+ *   相对视口按宽高比居中信箱（letterbox）。
+ * - fix 顶/底条（nav-unit）：css 尺寸走 var(--fix-unit)。宽屏（aspect >= 设计宽高比
+ *   且 width >= 1025）下 fix-unit=nav-unit=min(100vw/unitW, 1.08rem)；否则退 1rem。
+ *   x 锚定按约束 LEFT/RIGHT/CENTER 分式，y 顶/底锚，不做居中信箱。
+ * - fix 侧栏（social-unit）：min(100vw/unitW, (100dvh - safe) / railDesignHeight) 的高度封顶缩放。
+ * 参考视口宽高比与设计一致时三者恰好重合，公式退化为原单一缩放；宽于设计时才分化。
+ */
+function scaleUnits(screen, viewport) {
+  const box = screen?.designBox ?? screen?.box;
+  const sRem = viewportScale(screen, viewport);
+  const unitW = box?.w > 0 ? box.w / 200 : 19.2;
+  const unitH = box?.h > 0 ? box.h / 200 : 10.8;
+  const remPx = box?.w > 0 && box?.h > 0 ? Math.min(200 * viewport.width / box.w, 200 * viewport.height / box.h) : 100;
+  const navCap = viewport.width >= 1025 && box?.w > 0 && box?.h > 0 && viewport.width * box.h >= viewport.height * box.w;
+  const navUnit = navCap ? Math.min(viewport.width / unitW, 1.08 * remPx) : remPx;
+  return { sRem, unitW, unitH, remPx, navUnit, designBox: box };
+}
+
+function fixScaleContext(meta, target, screen) {
+  const ids = target.ancestors ?? [];
+  let owner = null;
+  for (const id of ids) {
+    const row = meta.nodes.find((node) => node.end === target.end && node.nodeId === id && node.role === 'fix' && node.fixScale);
+    if (row) owner = row;
+  }
+  if (!owner) return null;
+  return { owner, kind: owner.fixScale, constraints: owner.fixConstraints ?? { horizontal: 'LEFT', vertical: 'TOP' }, railBox: owner.designBox };
+}
+
+function scaledRect(meta, screen, target, viewport) {
+  const { width, height } = viewport;
+  const screenBox = screen.designBox;
+  const box = target.pageDesignBox ?? target.designBox;
+  const units = scaleUnits(screen, viewport);
+  const rel = { x: box.x - screenBox.x, y: box.y - screenBox.y, w: box.w, h: box.h };
+  const context = fixScaleContext(meta, target, screen);
+  if (!context) {
+    const scale = units.sRem;
+    return {
+      x: (width - screenBox.w * scale) / 2 + rel.x * scale,
+      y: (height - screenBox.h * scale) / 2 + rel.y * scale,
+      w: rel.w * scale,
+      h: rel.h * scale,
+    };
+  }
+  const railRelX = context.railBox ? rel.x - (context.railBox.x - screenBox.x) : rel.x;
+  const railRelY = context.railBox ? rel.y - (context.railBox.y - screenBox.y) : rel.y;
+  const railW = context.railBox?.w ?? screenBox.w;
+  const railH = context.railBox?.h ?? 0;
+  let unit;
+  if (context.kind === 'social-unit') {
+    unit = Math.min(viewport.width / units.unitW, railH > 0 ? viewport.height / (railH / 200) : Infinity) / 200;
+  } else {
+    unit = units.navUnit / 200;
+  }
+  const designW = screenBox.w;
+  const horizontal = context.constraints.horizontal;
+  let x;
+  // fix rail 是 position:fixed 的视口锚点容器：LEFT/CENTER（居中容器 width:100vw，
+  // 子节点坐标仍相对容器左缘）按左缘、RIGHT 按视口右缘回溯设计边距。
+  if (horizontal === 'RIGHT') x = width - (designW - rel.x - rel.w) * unit - rel.w * unit;
+  else x = rel.x * unit;
+  const vertical = context.constraints.vertical;
+  const railTopRel = context.railBox ? context.railBox.y - screenBox.y : 0;
+  let y;
+  if (vertical === 'BOTTOM') y = height - railH * unit + (rel.y - railTopRel) * unit;
+  else if (vertical === 'CENTER') y = (height - railH * unit) / 2 + railRelY * unit;
+  else y = rel.y * unit;
+  return { x, y, w: rel.w * unit, h: rel.h * unit };
+}
 
 export function caseTargetRegion(meta, state, target, viewport) {
   if (state.evidenceType !== 'variant-panel') return visibleTargetRegion(meta, state.screen, target, viewport);
@@ -86,10 +165,10 @@ export function targetRegion(meta, screen, target, viewport) {
   const screenBox = screen.designBox;
   const box = target.pageDesignBox ?? target.designBox;
   if (![width, height].every((size) => Number.isSafeInteger(size) && size > 0) || !screenBox || !box) throw new Error('缺绑定的局部设计框');
-  const scale = screen.end === 'pc' ? Math.min(width / 3840, height / 2160) : Math.min(width / 750, height / 1430);
-  const x = (width - screenBox.w * scale) / 2 + (box.x - screenBox.x) * scale;
-  const y = (height - screenBox.h * scale) / 2 + (box.y - screenBox.y) * scale;
-  const edges = [x, y, x + box.w * scale, y + box.h * scale];
+  const rect = scaledRect(meta, screen, target, viewport);
+  const x = rect.x;
+  const y = rect.y;
+  const edges = [x, y, x + rect.w, y + rect.h];
   if (!edges.every(Number.isFinite) || box.w <= 0 || box.h <= 0 || edges[0] < -1e-6 || edges[1] < -1e-6
       || edges[2] > width + 1e-6 || edges[3] > height + 1e-6) throw new Error('局部设计框越出参考视口');
   const left = Math.floor(edges[0] + 1e-6);
@@ -112,23 +191,23 @@ export function visibleTargetRegion(meta, screen, target, viewport) {
   const screenBox = screen.designBox;
   const box = target.pageDesignBox ?? target.designBox;
   if (![width, height].every((size) => Number.isSafeInteger(size) && size > 0) || !screenBox || !box) throw new Error('缺绑定的局部设计框');
-  const scale = screen.end === 'pc' ? Math.min(width / 3840, height / 2160) : Math.min(width / 750, height / 1430);
-  const x = (width - screenBox.w * scale) / 2 + (box.x - screenBox.x) * scale;
-  const y = (height - screenBox.h * scale) / 2 + (box.y - screenBox.y) * scale;
-  const rawEdges = [x, y, x + box.w * scale, y + box.h * scale];
-  if (!rawEdges.every(Number.isFinite) || box.w <= 0 || box.h <= 0) throw new Error('缺绑定的局部设计框');
+  const rect = scaledRect(meta, screen, target, viewport);
+  const x = rect.x;
+  const y = rect.y;
+  const rawEdges = [x, y, x + rect.w, y + rect.h];
+  if (!rawEdges.every(Number.isFinite) || rect.w <= 0 || rect.h <= 0) throw new Error('缺绑定的局部设计框');
   const left = Math.max(0, Math.min(width, Math.floor(Math.max(x, 0) + 1e-6)));
   const top = Math.max(0, Math.min(height, Math.floor(Math.max(y, 0) + 1e-6)));
-  const right = Math.max(0, Math.min(width, Math.ceil(Math.min(x + box.w * scale, width) - 1e-6)));
-  const bottom = Math.max(0, Math.min(height, Math.ceil(Math.min(y + box.h * scale, height) - 1e-6)));
+  const right = Math.max(0, Math.min(width, Math.ceil(Math.min(x + rect.w, width) - 1e-6)));
+  const bottom = Math.max(0, Math.min(height, Math.ceil(Math.min(y + rect.h, height) - 1e-6)));
   if (right <= left || bottom <= top) return null;
   const edges = [
     Math.max(0, Math.min(width, x)),
     Math.max(0, Math.min(height, y)),
-    Math.max(0, Math.min(width, x + box.w * scale)),
-    Math.max(0, Math.min(height, y + box.h * scale)),
+    Math.max(0, Math.min(width, x + rect.w)),
+    Math.max(0, Math.min(height, y + rect.h)),
   ];
-  const clipped = x < -1e-6 || y < -1e-6 || x + box.w * scale > width + 1e-6 || y + box.h * scale > height + 1e-6;
+  const clipped = x < -1e-6 || y < -1e-6 || x + rect.w > width + 1e-6 || y + rect.h > height + 1e-6;
   return { edges, region: [left, top, right - left, bottom - top], clipped };
 }
 
@@ -151,6 +230,60 @@ export function affectedDomIds(page, delta, material) {
     for (const target of targets) if (target.role !== 'sec') ids.add(target.domId);
   }
   return [...ids].sort();
+}
+
+/**
+ * issue #251：可打开弹窗（modal）的像素必验清单。
+ * 来源是 C2 集中配置里真实声明的 open-modal/open-menu 动作 targets 与 langTargets，
+ * 只认 meta 里确实存在、role='modal' 的节点；菜单面板（data-menu）不是全屏弹窗，
+ * 由 D08 菜单实测覆盖，不在本清单。
+ * 返回 { end, overlayId(domId), nodeId, languages, verifyIn }：
+ * - languages：langTargets 里哪些语言命中该弹层（含通过 targets[0] 直连的 'direct'）；
+ * - verifyIn：当前页面语言 langTargets 命中时 'current-language'，
+ *   否则 'any-page'（弹层 DOM 与素材不随页面语言变化，基础语言页可实测全部分流目标，
+ *   E/F 多语言页复核交互入口；绝不允许「不在当前语言开放」就跳过不验）。
+ */
+export function overlayCases(meta, config) {
+  if (!Array.isArray(meta?.nodes) || !config?.actions) return [];
+  const modals = new Map(meta.nodes.filter((node) => node.role === 'modal').map((node) => [node.domId, node]));
+  const rows = new Map();
+  for (const action of Object.values(config.actions)) {
+    if (!['open-modal', 'open-menu'].includes(action?.type)) continue;
+    const targets = new Map();
+    for (const domId of action.targets ?? []) {
+      if (modals.has(domId)) targets.set(domId, (targets.get(domId) ?? new Set()).add('direct'));
+    }
+    for (const [lang, domId] of Object.entries(action.langTargets ?? {})) {
+      if (modals.has(domId)) targets.set(domId, (targets.get(domId) ?? new Set()).add(lang));
+    }
+    for (const [domId, languages] of targets) {
+      const existing = rows.get(domId) ?? { languages: new Set() };
+      for (const lang of languages) existing.languages.add(lang);
+      rows.set(domId, existing);
+    }
+  }
+  const cases = [];
+  for (const [domId, row] of rows) {
+    const node = modals.get(domId);
+    if (!(node.designBox?.w > 0) || !(node.designBox?.h > 0)) continue;
+    const languages = [...row.languages].sort();
+    cases.push({ end: node.end, overlayId: domId, nodeId: node.nodeId, designBox: node.designBox,
+      languages, direct: row.languages.has('direct'),
+      verifyIn: row.languages.has(config.language) || row.languages.has('direct') ? 'current-or-direct' : 'foreign-target' });
+  }
+  cases.sort((a, b) => a.end.localeCompare(b.end) || a.overlayId.localeCompare(b.overlayId));
+  return cases;
+}
+
+/**
+ * 弹窗参考视口：与屏参考同一套口径（viewportFor）——视口高度取设计高按宽缩放，
+ * 保证页面 rem 换算恰好落在参考像素尺寸上，合成对齐是整数像素。
+ */
+export function overlayViewport(caseRow, referenceViewports) {
+  const base = referenceViewports[caseRow.end];
+  if (!base) throw new Error('未知端别：' + caseRow.end);
+  const scale = base.width / caseRow.designBox.w;
+  return { width: base.width, height: Math.round(caseRow.designBox.h * scale) };
 }
 
 export const hasHiddenPaginationEvidence = (rows, { end, screen, caseId }, actionId, action) =>

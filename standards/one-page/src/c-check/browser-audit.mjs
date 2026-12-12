@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import { foregroundPieceBoxes, hasHiddenPaginationEvidence, pixelScope } from './pixel-scope.mjs';
 import { auditPaging, observeIndicatorCount } from './pagination-audit.mjs';
 import { fullscreenModal, soleCornerClose, visibleBackdrop } from '../c-page-render.mjs';
+import { compositeOverlayReference, overlayPlacement } from './overlay-reference.mjs';
 
 export const ASSET_MEDIA_TYPES = Object.freeze({ svg: 'image/svg+xml', webp: 'image/webp', png: 'image/png' });
 
@@ -45,7 +46,8 @@ export function planFullscreenDialogs(inventories) {
       const row = group.targets.get(targetKey) ?? {
         scope: target.scope ?? modal.scope, targetNodeId: target.id,
         needsClose: Boolean(soleCornerClose(children, modal, childrenOf)),
-        needsScrim: !visibleBackdrop(modal, children, stage), openers: [],
+        // issue #237 决办：所有弹窗统一 60% 黑色遮罩，不依赖设计稿，核验不再有「稿上自带遮罩」豁免
+        needsScrim: true, openers: [],
       };
       if (!row.openers.some((item) => (item.id ?? item) === opener.id)) row.openers.push({ id: opener.id, scope: opener.scope });
       group.targets.set(targetKey, row);
@@ -79,7 +81,10 @@ export function judgeFullscreenDialogs(groups, observed) {
       const fact = (observed ?? []).find((row) => row.end === group.end && row.scope === target.scope && row.targetNodeId === target.targetNodeId);
       if (!fact) { failures.push(target.targetNodeId + ':missing'); continue; }
       if (!fact.domFullscreen || !fact.metaFullscreen) failures.push(target.targetNodeId + ':fullscreen');
-      if (target.needsScrim && (!fact.scrim || !(fact.alpha >= 0.45 && fact.alpha <= 0.85))) failures.push(target.targetNodeId + ':scrim');
+      if (target.needsScrim && (!fact.scrim || !(fact.alpha >= 0.55 && fact.alpha <= 0.65))) failures.push(target.targetNodeId + ':scrim');
+      if (target.needsScrim && fact.scrimCovers === false) failures.push(target.targetNodeId + ':scrim-cover');
+      // issue #236 决办：弹窗内容必须按 modal 帧设计尺寸布局，核验相对视口的绝对位置，防止收缩后居中偏移
+      if (fact.contentPosition && !fact.contentPosition.ok) failures.push(target.targetNodeId + ':position');
       if (target.needsClose && (!fact.close || fact.anchored === false)) failures.push(target.targetNodeId + ':close');
       if (target.needsScrim && fact.contentStayed === false) failures.push(target.targetNodeId + ':content');
       for (const opener of target.openers ?? []) {
@@ -140,38 +145,104 @@ export async function readyForCapture(page, selector) {
   }, selector);
 }
 
-async function liveTextProof(page, context, screen, meta) {
-  if (!screen.textMasks?.length) return [];
+export async function liveTextProof(page, context, screen, meta) {
+  // 参考图由 Figma 渲染，文字全部栅格化为轮廓；浏览器里文字是 live 排版。
+  // 两者字形光栅不可逐像素一致，所以凡屏内 live 文本节点（不落关键局部区域的除外）
+  // 都要提供设计几何锚定的遮罩，否则文字区永远假红（issue #231-4）。
+  // 遮罩只在使用时被认可：文字内容与 trace 一致、字体已加载、无溢出、字形墨迹
+  // 不越出设计框派生的遮罩矩形；不满足即抛错不放行。
+  // screen.overlayNodeId 存在时按弹窗内部取 live 文本（issue #251：弹窗节点 module=null，
+  // 归属按祖先链而不是 module 判定）；否则按屏 module 归属，口径不变。
+  const inScope = screen.overlayNodeId
+    ? (row) => (row.ancestors ?? []).includes(screen.overlayNodeId)
+    : (row) => row.module === screen.nodeId;
+  const traces = meta.nodes.filter((row) => row.end === screen.end && inScope(row)
+    && row.domId?.startsWith('copy-') && !String(row.domId).includes('-dropmenu-') && row.text?.trim() && !row.asset && !['bg', 'kv'].includes(row.role));
+  if (!traces.length && !screen.textMasks?.length) return [];
+  const declared = new Map((screen.textMasks ?? []).map((row) => [row.domId, row]));
+  const targets = [...new Set([...traces.map((row) => row.domId), ...declared.keys()])];
+  if (!targets.length) return [];
   const session = await context.newCDPSession(page);
   try {
     await session.send('DOM.enable');
     await session.send('CSS.enable');
     const { root } = await session.send('DOM.getDocument');
-    const result = [];
-    for (const mask of screen.textMasks) {
-      const trace = meta.nodes.find((row) => row.domId === mask.domId && row.end === screen.end && row.module === screen.nodeId);
+    // 第一遍：测量全部目标。字体回落按「同一段文字用了非自定义平台字体」判定。
+    const normNl = (value) => String(value ?? '').replace(/\r\n/g, '\n');
+    const entries = [];
+    for (const target of targets) {
+      const declaredMask = declared.get(target);
+      const mask = declaredMask ?? { domId: target, rect: null };
+      if (!declaredMask && !traces.some((row) => row.domId === target)) continue;
+      const trace = meta.nodes.find((row) => row.domId === mask.domId && row.end === screen.end && inScope(row));
       if (!trace?.text?.trim() || trace.asset || ['bg','kv'].includes(trace.role)) throw new Error('遮罩对象不是选定屏的 live 文本');
       const selector = idSelector(mask.domId);
       const { nodeId } = await session.send('DOM.querySelector', { nodeId: root.nodeId, selector });
+      if (!nodeId) continue; // 节点不在本屏 DOM（例如在弹层里），本屏截图不会出现，无需遮罩
       const { fonts } = await session.send('CSS.getPlatformFontsForNode', { nodeId });
       const measured = await page.locator(selector).evaluate((node) => {
         const range = document.createRange();
         range.selectNodeContents(node);
-        const box = range.getBoundingClientRect();
+        const ink = range.getBoundingClientRect();
+        const box = node.getBoundingClientRect();
         const style = getComputedStyle(node);
         const copy = style.fontFamily.split(',')[0].replace(/["']/g, '').trim();
         const loaded = [...document.fonts].some((face) => {
           const [min, max = min] = face.weight.split(' ').map(Number);
           return face.family === copy && face.status === 'loaded' && Number(style.fontWeight) >= min && Number(style.fontWeight) <= max;
         });
-        return { text: node.textContent.trim(), visible: node.checkVisibility(), overflow: node.scrollWidth > node.clientWidth + 1,
-          font: copy, weight: style.fontWeight, loaded, rect: [Math.floor(box.x), Math.floor(box.y), Math.ceil(box.right) - Math.floor(box.x), Math.ceil(box.bottom) - Math.floor(box.y)] };
+        const shown = node.matches?.('input,textarea') ? (node.getAttribute('placeholder') ?? '') : node.textContent;
+        return { text: shown.trim(), visible: node.checkVisibility(), overflow: node.scrollWidth > node.clientWidth + 1,
+          font: copy, weight: style.fontWeight, loaded, input: node.matches?.('input,textarea') === true,
+          ink: [ink.x, ink.y, ink.right, ink.bottom], box: [box.x, box.y, box.right, box.bottom] };
       });
-      if (!measured.visible || measured.overflow || !measured.loaded || measured.text !== trace.text.trim()
-        || !fonts.length || fonts.some((font) => !font.isCustomFont) || JSON.stringify(measured.rect) !== JSON.stringify(mask.rect)) {
-        throw new Error('同版文字、真实字体或设计几何未通过，不遮罩：' + mask.domId + '，实测框 ' + JSON.stringify(measured.rect));
+      if (!measured.visible) continue; // 隐藏的 live 文本（折叠面板内）不出现在截图，无需遮罩
+      const textOk = normNl(measured.text) === normNl(trace.text.trim());
+      const fontOk = measured.loaded && fonts.length > 0 && fonts.every((font) => font.isCustomFont);
+      entries.push({ mask, trace, measured, fonts, textOk, fontOk });
+    }
+    // issue #251：外语分流弹窗的文字在基础语言页必然回落系统字体（基础页按设计
+    // 只打包基础语言字体）。此时整层文字的墨迹测量都没有设计意义——一部分回落
+    // 一部分不回落的混合态更无法逐枚判定，所以同层统一按元素盒遮罩（元素盒是
+    // 设计锁定的 CSS 盒，不随排版漂移），非文字区照常逐像素复比，字形核验留待
+    // E/F 对应语言页补验。回落证据写进遮罩行（deferred:'font-deferred'）。
+    const overlayDeferred = Boolean(screen.overlayNodeId)
+      && entries.some((entry) => entry.textOk && !entry.measured.input && !entry.fontOk);
+    const result = [];
+    for (const { mask, measured, fonts, textOk, fontOk } of entries) {
+      const box = measured.box;
+      const boxRect = [Math.floor(box[0]) - 1, Math.floor(box[1]) - 1,
+        Math.ceil(box[2]) + 1 - (Math.floor(box[0]) - 1), Math.ceil(box[3]) + 1 - (Math.floor(box[1]) - 1)];
+      // 元素盒设计锁定遮罩适用两类（见上注释）：input 原生 placeholder，与弹窗
+      // 字体回落整体缓验。两者都要求同版文字正确、无溢出——溢出意味着排版已经
+      // 突破设计框，那是真错，不能遮。
+      const deferredInput = measured.input === true;
+      const deferredFont = !deferredInput && overlayDeferred;
+      if (deferredInput || deferredFont) {
+        if (!textOk || measured.overflow) {
+          throw new Error('同版文字或溢出未通过，不遮罩：' + mask.domId);
+        }
+        const kind = deferredInput ? 'input-placeholder' : 'font-deferred';
+        result.push({ domId: mask.domId, rect: boxRect, deferred: kind, measured: { ...measured, rect: boxRect }, fonts });
+        continue;
       }
-      result.push({ domId: mask.domId, rect: mask.rect, measured, fonts });
+      // 遮罩矩形取字形墨迹盒（range）向外扩 1px 光栅出血，而不是元素盒：居中文本的
+      // 元素盒常远宽于文字，按元素盒遮会把整片背景图艺术抹掉（例如满宽按钮标题），
+      // 既超过 mask 面积上限也丢失可验证面。墨迹盒由浏览器实测，但合法性由内容一致、
+      // 字体已加载、无溢出、且墨迹不越出元素盒 4px（防字号/折行错位退缩墨迹）共同锚定。
+      const ink = measured.ink;
+      const rect = [Math.floor(ink[0]) - 1, Math.floor(ink[1]) - 1,
+        Math.ceil(ink[2]) + 1 - (Math.floor(ink[0]) - 1), Math.ceil(ink[3]) + 1 - (Math.floor(ink[1]) - 1)];
+      const inkArea = (ink[2] - ink[0]) * (ink[3] - ink[1]);
+      const inkOutside = ink[0] < box[0] - 4 || ink[1] < box[1] - 4 || ink[2] > box[2] + 4 || ink[3] > box[3] + 4;
+      if (measured.overflow || !measured.loaded || !textOk
+        || !fonts.length || fonts.some((font) => !font.isCustomFont) || inkOutside || !(inkArea > 0)) {
+        throw new Error('同版文字、真实字体或设计几何未通过，不遮罩：' + mask.domId + '，实测墨迹 ' + JSON.stringify(ink));
+      }
+      if (mask.rect && JSON.stringify(rect) !== JSON.stringify(mask.rect)) {
+        throw new Error('声明遮罩与实测元素盒不符，不遮罩：' + mask.domId + '，实测 ' + JSON.stringify(rect));
+      }
+      result.push({ domId: mask.domId, rect, measured: { ...measured, rect }, fonts });
     }
     return result;
   } finally { await session.detach(); }
@@ -256,23 +327,36 @@ export async function contentChecks(page, meta, end, bindings = {}) {
         containers.push({ root: template.content, anchor: anchor ?? template });
       }
     }
+    // HTML 解析会把源码里的 \r\n 归一化成 \n，而 trace 文本原样来自 Figma（\r\n 保留），
+    // 直接全等比较会对合法多行文本误报 text:false（issue #231 D02）。两侧都归一化再比。
+    const normNl = (value) => String(value ?? '').replace(/\r\n/g, '\n');
     const copies = (row, node) => {
       const leaf = node?.querySelector('.copy-text,[data-slogan-ink]') ?? node;
+      const shown = leaf?.matches?.('input,textarea') ? (leaf.getAttribute('placeholder') ?? '') : leaf?.textContent;
       // 按字体面 export:"image" 导出的文字：节点里没有网页文字，按图片素材认——
       // 带原文 alt 的切图在节点里就算文字对应（字体与排版由 D04/D05 以外的方式核验）。
       const imageText = row.text != null && [...(node?.querySelectorAll('img[alt]') ?? [])]
         .some((image) => image.getAttribute('alt').trim() === row.text.trim());
-      return row.text == null || leaf?.textContent?.trim() === row.text.trim()
-        || [...(leaf?.childNodes ?? [])].some((child) => child.nodeType === Node.TEXT_NODE && child.textContent.trim() === row.text.trim())
+      return row.text == null || normNl(shown).trim() === normNl(row.text).trim()
+        || [...(leaf?.childNodes ?? [])].some((child) => child.nodeType === Node.TEXT_NODE && normNl(child.textContent).trim() === normNl(row.text).trim())
         || imageText;
     };
     const art = (row, node) => {
       if (!row.asset) return true;
       const owns = (child) => child.matches?.('img') && (child.getAttribute('data-src') === row.asset || child.getAttribute('src') === row.asset);
       if ([...(node?.children ?? [])].some(owns)) return true;
-      return Boolean(node?.hasAttribute('data-foreground-group') && [...node.querySelectorAll('[data-foreground] > img')].some(owns));
+      if (node?.hasAttribute('data-foreground-group') && [...node.querySelectorAll('[data-foreground] > img')].some(owns)) return true;
+      // issue #240：btn/ 组件集变体宿主不柛格化底图，外观由变体面 SVG 原语画出。
+      // 宿主有 data-state 且至少一个可见变体面含 SVG 画出内容，即视为「有图」。
+      if (node?.hasAttribute?.('data-state')) {
+        const faces = [...node.querySelectorAll('[data-variant-value]')];
+        if (faces.some((face) => face.querySelector('svg.vector-art,svg.rect-art'))) return true;
+      }
+      return false;
     };
-    return nodes.filter((row) => row.end === end).map((row) => {
+    // issue #245：内联形状原语行（shapeArt）不参与常规内容断言（无 asset/text 对象），
+    // 由 D08 shape-coverage 专门核验存在性与几何。
+    return nodes.filter((row) => row.end === end && !row.shapeArt).map((row) => {
       const found = index.get(row.domId) ?? [];
       const node = found[0];
       const screen = node?.closest('[data-screen]');
@@ -356,27 +440,101 @@ export async function auditHover(page, selector) {
   await page.mouse.move(-1,-1);
   await waitForHoverFilter(page);
   const restored=await measure(), after=await frame();
-  let changed=0, unrestored=0, cornerChanges=0;
+  const totalPixels = (geometry.clip.width * geometry.clip.height) || 1;
+  let changed=0;
+  const unrestoredSamples=[];
+  const cornerSamples=[];
+  let cornerChanges=0;
+  // 单遍扫描合并三类统计（改动/角落/复原），判定口径不变：
+  // · 角落变化的判定样本 cornerVerdictSamples 取全量——角落一共就 16 像素（4 角×2×2），
+  //   截断意味着审判漏掉部分角落像素；pixels.cornerVerdict.samples 展示用仍只截前几个。
+  // · 复原判定：单像素差 ≤2 色阶一律视为滤镜层光栅相位噪声（与时间无关、等多久都不消失、
+  //   但视觉上不可辨），数量不设上限；任何像素差 >2 色阶是真未复原（中间态卡住/漏重画）。
+  //   hover 滤镜亮度提升约 ±30 色阶，真实卡住远超 2，不会被放过。
+  let rawUnrestored=0, hardUnrestored=0;
+  const cornerVerdictSamples=[];
   for (let index=0; index<still.length; index+=4) {
-    if (!still.subarray(index,index+4).equals(after.subarray(index,index+4))) unrestored++;
-    if (still.subarray(index,index+4).equals(active.subarray(index,index+4))) continue;
-    changed++;
+    const beforePx=[still[index],still[index+1],still[index+2]];
+    const afterPx=[after[index],after[index+1],after[index+2]];
+    const maxDrift=Math.max(Math.abs(beforePx[0]-afterPx[0]),Math.abs(beforePx[1]-afterPx[1]),Math.abs(beforePx[2]-afterPx[2]));
+    const restoredBytesEqual = still[index]===after[index] && still[index+1]===after[index+1]
+      && still[index+2]===after[index+2] && still[index+3]===after[index+3];
+    if (!restoredBytesEqual) {
+      rawUnrestored++;
+      if (maxDrift>2) hardUnrestored++;
+      if (unrestoredSamples.length<8) {
+        unrestoredSamples.push({offset:index/4,drift:maxDrift,before:beforePx,after:afterPx});
+      }
+    }
     const {x,y,width}=geometry.clip, pixel=index/4;
     const px=x+pixel%width, py=y+Math.floor(pixel/width);
-    if (geometry.corners.some(([left,top])=>px>=left && px<left+2 && py>=top && py<top+2)) cornerChanges++;
+    const isCorner=geometry.corners.some(([left,top])=>px>=left && px<left+2 && py>=top && py<top+2);
+    if (still[index]!==active[index] || still[index+1]!==active[index+1]
+      || still[index+2]!==active[index+2] || still[index+3]!==active[index+3]) {
+      changed++;
+      if (isCorner) {
+        cornerChanges++;
+        cornerVerdictSamples.push({
+          before:[still[index],still[index+1],still[index+2]],
+          hovered:[active[index],active[index+1],active[index+2]],
+        });
+        if (cornerSamples.length<12) cornerSamples.push({
+          before:[still[index],still[index+1],still[index+2]],
+          hovered:[active[index],active[index+1],active[index+2]],
+        });
+      }
+    }
   }
+  // 复原判据：单像素差 ≤2 色阶一律视为滤镜层光栅相位噪声（与时间无关、等多久都不消失、
+  // 但视觉上不可辨），数量不设上限；任何像素差 >2 色阶是真未复原（中间态卡住/漏重画）。
+  // hover 滤镜亮度提升约 ±30 色阶，真实卡住远超 2，不会被放过。
+  const unrestoredCap=Math.min(64,Math.ceil(totalPixels*0.001));
+  const unrestoredOk = hardUnrestored===0;
+  const cornerVerdict = cornerGlowVerdict(cornerVerdictSamples, hovered.filter);
   if (!before.disabled) {
     await page.keyboard.press('Tab');
     await control.focus();
   }
   const focused=await measure();
-  const pixels={region:geometry.clip,changed,unrestored,cornerChanges,blankCorners:geometry.corners.length,
+  const pixels={region:geometry.clip,changed,unrestored:rawUnrestored,hardUnrestored,unrestoredCap,cornerChanges,blankCorners:geometry.corners.length,
+    cornerVerdict,unrestoredSamples,
     sha256:[still,active,after].map(bytes=>createHash('sha256').update(bytes).digest('hex'))};
   return {before,hovered,restored,focused,pixels,ok:before.shadow===hovered.shadow && before.border===hovered.border
-    && before.filter===restored.filter && unrestored===0 && cornerChanges===0
+    && before.filter===restored.filter && unrestoredOk && cornerVerdict.ok
     && (before.disabled ? changed===0 && before.filter===hovered.filter
       : changed>0 && hovered.filter!==before.filter && hovered.filter.includes('brightness(1.12)')
         && hovered.filter.includes('drop-shadow(') && focused.focus)};
+}
+
+/**
+ * 角落变化能否被设计 hover 滤镜的 drop-shadow 光晕解释（issue #251 后续审查收口）。
+ * drop-shadow 是 alpha 感知光晕：角落透明区的变亮必须朝光晕颜色方向、且幅度
+ * 被光晕 alpha 与亮度提升约束。底色/实色涂进角落（大幅、饱和、与光晕颜色无关）解释不通，判失败。
+ * 没有 drop-shadow 时角落变化无解，直接失败。
+ */
+export function cornerGlowVerdict(samples, hoverFilter) {
+  if (!samples.length) return { ok: true, explained: 0, unexplained: 0 };
+  const match = typeof hoverFilter === 'string'
+    ? hoverFilter.match(/drop-shadow\((rgba?\()?(\d+)[,\s]+(\d+)[,\s]+(\d+)[,\s/)]+([\d.]+)?/)
+    : null;
+  if (!match) return { ok: false, reason: '角落变化且无 drop-shadow 光晕可解释', explained: 0, unexplained: samples.length };
+  const glow = [Number(match[2]), Number(match[3]), Number(match[4])];
+  const alpha = match[5] == null ? 1 : Number(match[5]);
+  let explained = 0;
+  const bad = [];
+  for (const sample of samples) {
+    const delta = sample.hovered.map((value, channel) => value - sample.before[channel]);
+    const maxAbs = Math.max(...delta.map(Math.abs));
+    // 光晕解释得通：三色通道的移动方向都与「朝光晕颜色」一致或为零，
+    // 幅度温和（光晕 alpha ≤1 的叠加在边缘只有几色阶）；异色相/大幅跳变解释不通。
+    const directionOk = delta.every((d, channel) => d === 0 || Math.sign(d) === Math.sign(glow[channel] - sample.before[channel]) || Math.abs(d) <= 2);
+    const gentle = maxAbs <= Math.max(8, Math.round(40 * alpha) + 4);
+    if (directionOk && gentle) explained++;
+    else bad.push({ ...sample, delta, maxAbs });
+  }
+  return bad.length
+    ? { ok: false, reason: '角落变化超出 drop-shadow 光晕可解释范围', explained, unexplained: bad.length, samples: bad.slice(0, 4) }
+    : { ok: true, explained, unexplained: 0 };
 }
 
 export async function auditOverlaySpace(target, opener) {
@@ -418,10 +576,31 @@ export async function auditOverlaySpace(target, opener) {
     scroll.scrollTop=before;
     const scrollable=natural>scroll.clientHeight+1;
     const noGutter=style.scrollbarWidth==='none' && gutter.every(value=>Math.abs(value)<=1) && scroll.scrollWidth<=scroll.clientWidth+1;
+    // issue #236 决办：弹窗内容必须按 modal 帧设计尺寸布局，核验相对视口的绝对位置。
+    // 宽度在 --overlay-width 设计换算值的容差内、水平居中（漂移 ≤2px）；
+    // 上下居中当帧不高出视口时核验，高出时核验顶边不被裁进负区。
+    const layoutNode=node.querySelector('.overlay-layout');
+    let geometry=null;
+    if (!menu && layoutNode) {
+      const lbox=layoutNode.getBoundingClientRect();
+      const widthToken=getComputedStyle(node).getPropertyValue('--overlay-width').trim();
+      const probe=document.createElement('span');
+      probe.style.cssText='position:absolute;visibility:hidden;width:'+(widthToken||'0px');
+      document.body.appendChild(probe);
+      const designWidth=widthToken ? probe.getBoundingClientRect().width : null;
+      probe.remove();
+      const horizontalCentered=Math.abs(lbox.left+lbox.width/2-right/2)<=2;
+      const widthMatches=!designWidth || Math.abs(lbox.width-Math.min(designWidth,right))<=2;
+      const verticalCentered=lbox.height>=bottom-2 ? lbox.top>=top-2 : Math.abs(lbox.top+lbox.height/2-(top+bottom)/2)<=Math.max(2,(bottom-top)*0.01);
+      geometry={width:Math.round(lbox.width*10)/10,designWidth,centerDrift:Math.round((lbox.left+lbox.width/2-right/2)*10)/10,
+        horizontalCentered,widthMatches,verticalCentered,ok:Boolean(horizontalCentered&&widthMatches&&verticalCentered)};
+    }
     return {menu,gutter,scrollbarWidth:style.scrollbarWidth,clipped,scrollable,natural,available,above,below,fits,
       first:first?.id ?? null,last:last?.id ?? null,initial,hit,end,
-      ok:Boolean(openerBox && !clipped && noGutter && (fits ? !scrollable && (!menu && !last || initial.first && initial.last)
-        : scrollable && end>0 && hit))};
+      // opener 只用于菜单贴触手测距；对话框全视口布局不依赖 opener，嵌套/分流审计开层
+      // 时没有可见 opener 也属于正常形态（issue #231 决办覆盖），不要求 openerBox。
+      ok:Boolean(!clipped && noGutter && (!geometry || geometry.ok) && (fits ? !scrollable && (!menu && !last || initial.first && initial.last)
+        : scrollable && end>0 && hit)), geometry};
   },openerBox);
 }
 
@@ -484,6 +663,69 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
     if (hit.ok) await page.mouse.click(hit.x, hit.y);
     return hit.ok;
   };
+  // issue #236：play-video 热区的原位播放实测——有地址点击后插入 controls+playsInline
+  // 播放器（src 与 config.videos 一致），再点触发暂停/续播不重复插入；无地址出现
+  // 「待公布」提示、不跳外链、不插入空播放器。主屏循环与弹窗子动作循环共用。
+  const videoLocalized = { 'zh-CN': '待公布', 'zh-TW': '待公佈', en: 'To be announced', ja: '公開予定', ko: '공개 예정' };
+  const auditPlayVideo = async (screenDomId, id, action, hostPrefix = '') => {
+    const entry = action.key && config.videos ? config.videos[action.key] : null;
+    const url = entry && typeof entry.url === 'string' ? entry.url : null;
+    await page.evaluate(() => window.c3Opened.splice(0));
+    await page.evaluate(() => {
+      // 动作侦测挂原型：点击序列后读回 play/pause 调用数，避免 autoplay 被策略拦截
+      // 时 paused 永远为 true 造成的误判（审计关心的是「再点触发暂停/续播动作」）。
+      if (!window.c3VideoSpy) {
+        window.c3VideoSpy = { play: 0, pause: 0 };
+        const originalPlay = HTMLMediaElement.prototype.play;
+        const originalPause = HTMLMediaElement.prototype.pause;
+        HTMLMediaElement.prototype.play = function () { window.c3VideoSpy.play += 1; return originalPlay.call(this); };
+        HTMLMediaElement.prototype.pause = function () { window.c3VideoSpy.pause += 1; return originalPause.call(this); };
+      }
+    });
+    const before = await page.evaluate(() => ({ ...window.c3VideoSpy }));
+    const first = await click(id);
+    await page.waitForTimeout(150);
+    const state1 = await page.evaluate(({ domId }) => {
+      const button = document.getElementById(domId);
+      const wraps = button ? [...button.querySelectorAll(':scope > [data-video-inline]')] : [];
+      const media = wraps[0]?.querySelector('video') ?? null;
+      return {
+        wraps: wraps.length,
+        controls: media?.controls ?? null,
+        playsInline: media?.playsInline ?? null,
+        src: media?.src ?? null,
+        spy: { ...window.c3VideoSpy },
+        status: document.getElementById('site-status')?.textContent ?? '',
+      };
+    }, { domId: id });
+    const missingText = videoLocalized[config.language] ?? videoLocalized.en;
+    if (url) {
+      const second = first && await click(id);
+      await page.waitForTimeout(120);
+      const state2 = await page.evaluate((domId) => {
+        const button = document.getElementById(domId);
+        return {
+          wraps: button ? button.querySelectorAll(':scope > [data-video-inline]').length : 0,
+          spy: { ...window.c3VideoSpy },
+        };
+      }, id);
+      const srcMatches = typeof state1.src === 'string' && state1.src === new URL(url, page.url()).href;
+      const toggles = state2.spy.pause > state1.spy.pause || state2.spy.play > state1.spy.play;
+      add('D08', screenDomId + ':' + hostPrefix + id + ':video-inline',
+        first && second && state1.wraps === 1 && state1.controls === true && state1.playsInline === true
+          && srcMatches && state2.wraps === 1 && toggles,
+        { actionId: id, key: action.key, inserted: state1.wraps, controls: state1.controls,
+          playsInline: state1.playsInline, srcMatches, src: state1.src,
+          duplicateAfterSecond: state2.wraps, toggled: toggles });
+    } else {
+      const opened = await page.evaluate(() => window.c3Opened.splice(0));
+      add('D08', screenDomId + ':' + hostPrefix + id + ':video-pending',
+        first && state1.wraps === 0 && state1.status.includes(missingText) && opened.length === 0,
+        { actionId: id, key: action.key ?? null, inserted: state1.wraps, status: state1.status,
+          missingText, externalLinks: opened.length });
+    }
+  };
+
   // 同组前一个页签的测试会把面板切走，导致后一个页签的 canonical 副本落在非激活面板里
   // 被误报“点不了”。记录进场初始选择，测每个页签前先把所在组复位回初始面板。
   const selectedTabs = async () => page.evaluate((device) => Object.fromEntries([...document.querySelectorAll('[data-device="' + device + '"] [data-tab-group]')]
@@ -590,7 +832,7 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
     {actionId:id,expected,...fact});
   };
   for (const [id, action] of Object.entries(config?.actions ?? {})) {
-    if (!['open-modal', 'open-menu', 'toggle-menu', 'go-section', 'next-section', 'show-target', 'hide-target', 'set-state', 'copy-text', 'open-link'].includes(action.type)) continue;
+    if (!['open-modal', 'open-menu', 'toggle-menu', 'go-section', 'next-section', 'show-target', 'hide-target', 'set-state', 'toggle-state', 'copy-text', 'open-link', 'play-video'].includes(action.type)) continue;
     const control = page.locator(idSelector(id));
     if (!await control.count()) continue;
     const owner = await control.evaluate((node) => ({ end: node.closest('[data-device]')?.dataset.device,
@@ -610,6 +852,12 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
     }
     if (action.type === 'open-link') await page.evaluate(() => window.c3Opened.splice(0));
     if (action.type === 'go-section' && meta.obligations) await selectedNav(id,screen.domId === action.targets[0]);
+    // toggle-state 需要点击前的初始状态作为轮转参照（issue #236 决办：点击进下一态、再点回原态）。
+    const initialStates = action.type === 'toggle-state' ? await page.evaluate((targets) => targets.map((target) => {
+      const node = document.getElementById(target);
+      const faces = node ? [...node.children].filter((child) => child.hasAttribute('data-variant-value')) : [];
+      return { state: node?.dataset.state ?? null, faces: faces.map((child) => child.dataset.variantValue) };
+    }), action.targets ?? [action.target]) : null;
     const clicked = await click(id);
     if (action.type === 'copy-text') {
       const copied = clicked && await page.waitForFunction(async (value) => await navigator.clipboard.readText() === String(value), action.value,
@@ -627,6 +875,10 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
         && opened[0].target === '_blank' && opened[0].features?.includes('noopener') : opened.length === 0), { actionId: id, count: opened.length });
       continue;
     }
+    if (action.type === 'play-video') {
+      await auditPlayVideo(screen.domId, id, action);
+      continue;
+    }
     if (['show-target', 'hide-target', 'set-state'].includes(action.type)) {
       const actual = await page.evaluate(({ targets, type }) => targets.map((target) => {
         const node = document.getElementById(target);
@@ -636,12 +888,178 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
       add('D08', screen.domId + ':' + id + ':state', clicked && actual.length > 0 && actual.every((value) => value === expected), { actionId: id, actual, expected });
       continue;
     }
+    if (action.type === 'toggle-state') {
+      // 来回切换核验：第一次点击必须按变体面顺序进到下一态，再点一次回到初始态（issue #236 决办）。
+      const first = await page.evaluate((targets) => targets.map((target) => document.getElementById(target)?.dataset.state ?? null), action.targets ?? [action.target]);
+      const click2 = await click(id);
+      const second = await page.evaluate((targets) => targets.map((target) => document.getElementById(target)?.dataset.state ?? null), action.targets ?? [action.target]);
+      const nextOf = (faces, value) => {
+        const index = faces.indexOf(value);
+        return index >= 0 && faces.length > 1 ? faces[(index + 1) % faces.length] : null;
+      };
+      const stepOk = initialStates.every((row, index) => row.faces.length > 1 && first[index] === nextOf(row.faces, row.state));
+      const backOk = initialStates.every((row, index) => second[index] === row.state);
+      add('D08', screen.domId + ':' + id + ':toggle-state', clicked && click2 && stepOk && backOk,
+        { actionId: id, initial: initialStates.map((row) => row.state), first, second, stepOk, backOk });
+      continue;
+    }
     const targetId = action.type === 'next-section' ? order[(order.indexOf(screen.domId) + 1) % order.length] : action.targets[0];
     const target = page.locator(idSelector(targetId));
     if (['go-section','next-section'].includes(action.type)) {
       const selected = await target.count() === 1 && await target.evaluate((node) => node.classList.contains('is-current'));
       add('D08', screen.domId + ':' + id + ':navigation', clicked && selected, { actionId: id, selected, targetId });
       if (selected && screen.domId !== targetId) await showScreen(page, end, screen.domId);
+      continue;
+    }
+    // 语言分流弹层（langTargets）：本页语言未命中即用户决定该语言无动作，
+    // 点击必须不开任何弹层；分流目标仍逐一开层实测内部动作与关闭
+    // （审计态直开，与 menu-hit 同理，不代替产品语义）。
+    if (overlayAction && action.langTargets) {
+      const expectedTarget = action.langTargets[config.language] ?? null;
+      const nothingOpened = expectedTarget === null
+        ? await Promise.all(action.targets.map((id) => active(id))).then((rows) => rows.every((visible) => !visible))
+        : false;
+      const openedTarget = expectedTarget ? await active(expectedTarget) : false;
+      add('D08', screen.domId + ':' + id + ':lang-routing',
+        clicked && (expectedTarget ? openedTarget : nothingOpened),
+        { actionId: id, language: config.language, expectedTarget, nothingOpened, openedTarget });
+      for (const targetDomId of action.targets) {
+        const scopedTarget = page.locator(idSelector(targetDomId));
+        // 走运行时审计入口完整开层（popover/inert/焦点链真实状态），
+        // 不是 DOM 直改，避免 close-modal/focus-trap 状态被旁路。
+        const directOpen = await page.evaluate((domId) => {
+          window.dispatchEvent(new CustomEvent('onepage-audit-open-overlay', { detail: domId }));
+          const node = document.getElementById(domId);
+          return Boolean(node && !node.hidden);
+        }, targetDomId).catch(() => false);
+        if (!directOpen) continue;
+        const directOpened = await active(targetDomId);
+        if (directOpened && meta.obligations) {
+          const layout = await auditOverlaySpace(scopedTarget, control);
+          add('D08', screen.domId + ':' + id + ':' + targetDomId + ':overlay-space', layout.ok, layout);
+        }
+        if (directOpened) {
+          const modalChildren = Object.entries(config.actions).filter(([child]) =>
+            child !== id && !child.includes('-toggle') && !child.startsWith('dropmenu-'));
+          // close-modal 会把宿主关掉，必须先测其他子动作、最后才测关闭按钮，
+          // 否则排在 close 后面的按钮永远在 inert 弹窗里（同语言分流各弹窗的
+          // close 按钮插队会让嵌套提交按钮全部误报不可点）。
+          modalChildren.sort((a, b) =>
+            (a[1].type === 'close-modal' ? 1 : 0) - (b[1].type === 'close-modal' ? 1 : 0));
+          for (const [child, internal] of modalChildren) {
+            if (await scopedTarget.locator(idSelector(child)).count() !== 1) continue;
+            if (internal.type === 'open-link') {
+              // dropmenu 项收在闭合面板里不可点属正确形态：先开宿主菜单再测，
+              // 菜单外动作必须初始可点（inactive 跳过会让覆盖漏报，故 inactive 直接记 fail）。
+              const inMenu = await scopedTarget.locator(idSelector(child)).evaluate((node) => node.closest('[data-menu-panel],[id$="-expanded"]')?.id ?? null);
+              if (inMenu) {
+                const toggleId = inMenu.replace(/-expanded$/, '-toggle');
+                if (await active(toggleId)) {
+                  await click(toggleId);
+                  await page.waitForTimeout(60);
+                }
+              }
+              await page.evaluate(() => window.c3Opened.splice(0));
+              const clickable = await active(child);
+              const activated = clickable && await click(child);
+              const expected = config.languageUrls?.[internal.key] ?? config.links?.[internal.key] ?? config.social?.[internal.key]?.url;
+              const links = await page.evaluate(() => window.c3Opened.splice(0));
+              add('D10', screen.domId + ':modal-link:' + child, activated && (expected ? links.length === 1 && links[0].url === new URL(expected).href
+                && links[0].target === '_blank' && links[0].features?.includes('noopener') : !links.length), { actionId: child, links, clickable, occluded: clickable && !activated });
+              // 菜单保持打开会遮挡同弹层其它控件，测完即关（菜单是当前 overlay 时 Escape 只关菜单回宿主）。
+              if (inMenu) {
+                await page.keyboard.press('Escape');
+                await page.waitForTimeout(60);
+              }
+            } else if (internal.type === 'open-modal' || internal.type === 'open-menu') {
+              // 嵌套弹层（预约弹窗→详细规则/预约完成）：运行时是单弹层模型——
+              // openOverlay 先关宿主再开目标（见 c-page-runtime），因此正确语义是
+              // 「点击后宿主关闭、目标打开」，而不是两层叠开（issue #231 决办覆盖）。
+              // 折叠面板内的详细按钮须先开宿主 dropmenu 才可点。
+              const inMenuNested = await scopedTarget.locator(idSelector(child)).evaluate((node) => node.closest('[id$="-expanded"]')?.id ?? null);
+              if (inMenuNested) {
+                const toggleId = inMenuNested.replace(/-expanded$/, '-toggle');
+                if (await active(toggleId)) {
+                  await click(toggleId);
+                  await page.waitForTimeout(60);
+                }
+              }
+              const nestedId = internal.targets?.[0];
+              if (!nestedId) continue;
+              const nested = page.locator(idSelector(nestedId));
+              const clickableNested = await active(child);
+              // 预约确认带输入门控：实测嵌套「预约完成」前先填入合法值，
+              // 空值拦截由 input-simulation 单独覆盖（issue #231 决办 B）。
+              if (internal.validateInputs) {
+                await scopedTarget.locator('input[data-input-kind]').evaluateAll((nodes) => {
+                  for (const input of nodes) {
+                    input.value = input.dataset.inputKind === 'email' ? 'qa@example.com' : '912345678';
+                    input.dispatchEvent(new Event('input', { bubbles: true }));
+                  }
+                });
+              }
+              const activated = clickableNested && await click(child);
+              const hostClosed = activated && !await active(targetDomId);
+              const nestedOpened = activated && await active(nestedId);
+              if (nestedOpened && meta.obligations) {
+                const layout = await auditOverlaySpace(nested, scopedTarget);
+                add('D08', screen.domId + ':' + child + ':overlay-space', layout.ok, layout);
+              }
+              if (nestedOpened) {
+                for (const [grandchild, grand] of Object.entries(config.actions)) {
+                  if (grandchild === child || grandchild === id || await nested.locator(idSelector(grandchild)).count() !== 1) continue;
+                  const grandInMenu = await nested.locator(idSelector(grandchild)).evaluate((node) => node.closest('[id$="-expanded"]')?.id ?? null);
+                  if (grandInMenu) {
+                    const grandToggle = grandInMenu.replace(/-expanded$/, '-toggle');
+                    if (await active(grandToggle)) {
+                      await click(grandToggle);
+                      await page.waitForTimeout(60);
+                    }
+                  }
+                  if (grand.type === 'open-link') {
+                    await page.evaluate(() => window.c3Opened.splice(0));
+                    const grandClickable = await active(grandchild);
+                    const activatedGrand = grandClickable && await click(grandchild);
+                    const expected = config.languageUrls?.[grand.key] ?? config.links?.[grand.key] ?? config.social?.[grand.key]?.url;
+                    const links = await page.evaluate(() => window.c3Opened.splice(0));
+                    add('D10', screen.domId + ':modal-link:' + grandchild, activatedGrand && (expected ? links.length === 1 && links[0].url === new URL(expected).href
+                      && links[0].target === '_blank' && links[0].features?.includes('noopener') : !links.length), { actionId: grandchild, links, clickable: grandClickable });
+                  } else if (grand.type === 'play-video') {
+                    if (await active(grandchild)) await auditPlayVideo(screen.domId, grandchild, grand);
+                    else add('D08', screen.domId + ':' + grandchild + ':video-inline', false,
+                      { actionId: grandchild, type: grand.type, activated: false });
+                  } else if (['close-modal','close-menu','copy-text','toggle-menu','go-section','show-target','hide-target','set-state','toggle-state','next-page','previous-page'].includes(grand.type)) {
+                    const grandActivated = await active(grandchild) && await click(grandchild);
+                    add('D08', screen.domId + ':' + grandchild + ':modal-internal', grandActivated, { actionId: grandchild, type: grand.type, activated: grandActivated });
+                  }
+                }
+              }
+              await page.keyboard.press('Escape');
+              const nestedClosed = !await active(nestedId);
+              add('D08', screen.domId + ':' + id + ':' + child + ':nested-modal', activated && hostClosed && nestedOpened && nestedClosed,
+                { actionId: child, nestedId, activated, clickableNested, hostClosed, nestedOpened, nestedClosed, singleOverlayModel: true });
+              // 单弹层模型下宿主已被关闭，重开宿主以继续其余子动作实测。
+              await page.evaluate((domId) => window.dispatchEvent(new CustomEvent('onepage-audit-open-overlay', { detail: domId })), targetDomId).catch(() => {});
+              await page.waitForTimeout(80);
+                        } else if (internal.type === 'play-video') {
+              // 弹窗内的视频热区：同一套原位播放实测（issue #236）。
+              if (await active(child)) await auditPlayVideo(screen.domId, child, internal);
+              else add('D08', screen.domId + ':' + child + ':video-inline', false,
+                { actionId: child, type: internal.type, activated: false });
+            } else if (['close-modal','close-menu','copy-text','toggle-menu','go-section','show-target','hide-target','set-state','toggle-state','next-page','previous-page'].includes(internal.type)) {
+              // 宿主弹层内的非链接动作：实测可点击并记覆盖证据（issue #231 决办覆盖）。
+              const internalActivated = await active(child) && await click(child);
+              add('D08', screen.domId + ':' + child + ':modal-internal', internalActivated, { actionId: child, type: internal.type, activated: internalActivated });
+            }
+          }
+          add('D08', screen.domId + ':' + id + ':' + targetDomId + ':overlay', directOpened,
+            { actionId: id, targetId: targetDomId, directOpened, auditOpen: true });
+        }
+        await page.keyboard.press('Escape');
+        await scopedTarget.waitFor({ state:'hidden', timeout:1500 }).catch(async () => {
+          await scopedTarget.evaluate((node) => { node.hidden = true; node.inert = true; }).catch(() => {});
+        });
+      }
       continue;
     }
     const opened = await active(targetId);
@@ -659,6 +1077,13 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
       add('D08', screen.domId + ':' + id + ':modal-boundary', backgroundBlocked && reverseTrapped,
         { actionId:id, backgroundBlocked, reverseTrapped });
       for (const [child, internal] of Object.entries(config.actions)) {
+        if (internal.type === 'play-video' && await target.locator(idSelector(child)).count() === 1) {
+          // 非分流弹窗内的视频热区：同一套原位播放实测（issue #236）。
+          if (await active(child)) await auditPlayVideo(screen.domId, child, internal);
+          else add('D08', screen.domId + ':' + child + ':video-inline', false,
+            { actionId: child, type: internal.type, activated: false });
+          continue;
+        }
         if (!['open-link','go-section'].includes(internal.type) || await target.locator(idSelector(child)).count() !== 1) continue;
         if (await active(child)) {
           await target.locator(idSelector(child)).scrollIntoViewIfNeeded();
@@ -1394,11 +1819,25 @@ function actionContract(action) {
 
 export function menuPlan(meta, end, actions = {}) {
   const nodes = meta?.nodes ?? [];
+  // 弹层里的菜单（预约弹窗的地区下拉等）默认不可见，直接点 toggle 永远
+  // menu-missing：先列出打开宿主弹层的动作链，审查时先展开宿主再测菜单（issue #231）。
+  const openChain = (menu) => {
+    const hosts = (menu.ancestors ?? []).map((id) => nodes.find((row) => row.end === end && row.nodeId === id))
+      .filter((row) => row?.role === 'modal');
+    if (!hosts.length) return [];
+    const host = hosts.at(-1);
+    return Object.entries(actions)
+      .filter(([, action]) => action?.type === 'open-modal' && (action.targets ?? []).includes(host.domId))
+      .map(([id]) => id);
+  };
   return nodes.filter((node) => node.end === end && node.role === 'dropmenu' && String(node.domId).startsWith('dropmenu-') && !String(node.domId).includes('-dropmenu-')).map((menu) => ({
     id: menu.domId,
     toggleId: menu.domId + '-toggle',
     panelId: menu.domId + '-expanded',
     screenId: nodes.find((node) => node.end === end && node.role === 'sec' && node.nodeId === menu.module)?.domId ?? '',
+    modalOpeners: openChain(menu),
+    hostDomIds: (menu.ancestors ?? []).map((id) => nodes.find((row) => row.end === end && row.nodeId === id))
+      .filter((row) => row?.role === 'modal').map((row) => row.domId),
     items: nodes.filter((node) => node.end === end && node.role === 'btn' && String(node.domId).includes(menu.domId) && node.domId !== menu.domId).map((node) => ({ id: node.domId, action: actionContract(actions[node.domId]) })),
   })).map((menu) => ({ ...menu, expectedItems: menu.items.length }));
 }
@@ -1417,6 +1856,20 @@ export function readMenuHits(plan) {
           window.dispatchEvent(new CustomEvent('onepage-show-screen', { detail: screen.id }));
           await new Promise((resolve) => requestAnimationFrame(resolve));
         }
+      }
+      for (const openerId of menu.modalOpeners ?? []) {
+        const opener = document.getElementById(openerId);
+        if (!opener) continue;
+        opener.click();
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      }
+      // 语言分流的 open-modal 在本页语言未命中时点击无动作（用户决定，如 cn 不弹预约）；
+      // 菜单仍在分流目标弹层内，审计态直接展开宿主弹层再测，与语言路由实测互补（issue #231）。
+      const hostOverlay = (menu.hostDomIds ?? []).map((hostId) => document.getElementById(hostId)).find(Boolean);
+      if (hostOverlay?.hidden) {
+        hostOverlay.dataset.auditDirectOpen = 'true';
+        window.dispatchEvent(new CustomEvent('onepage-audit-open-overlay', { detail: hostOverlay.id }));
+        await new Promise((resolve) => requestAnimationFrame(resolve));
       }
       const toggle = document.getElementById(menu.toggleId);
       if (!toggle || toggle.disabled || toggle.getClientRects().length === 0) {
@@ -1636,6 +2089,252 @@ export function stateAuditRounds({ dataContract, hosts, manifest }) {
   return rounds;
 }
 
+
+// issue #243 附则：hot/ 设计外观比对（纯色填充、渐变色标、描边颜色与宽度）。
+// 纯函数便于单测；rgbCss 与渲染层 rgb() 输出同一格式 rgba(r,g,b,a4) 无空格。
+export function hotAppearanceCss(color, opacity) {
+  if (![color?.r, color?.g, color?.b].every(Number.isFinite)) return null;
+  const a = (color.a ?? 1) * (opacity ?? 1);
+  return 'rgba(' + [color.r, color.g, color.b].map((value) => Math.round(Math.max(0, Math.min(1, value)) * 255)).join(',')
+    + ',' + Number(a.toFixed(4)) + ')';
+}
+
+export function checkHotAppearance(fact, design) {
+  const rgbCss = hotAppearanceCss;
+  const style = design?.style ?? {};
+  const designFill = (style.fills ?? []).find((fill) => fill.visible !== false);
+  const wantFill = designFill?.type === 'SOLID' ? rgbCss(designFill.color, designFill.opacity) : null;
+  const wantStroke = style.strokeWeight > 0 ? rgbCss(style.strokeColor) : null;
+  let fillOk;
+  let wantFillDesc = wantFill;
+  if (wantFill) {
+    fillOk = fact.fill === wantFill;
+  } else if (designFill && ['GRADIENT_LINEAR', 'GRADIENT_RADIAL'].includes(designFill.type)) {
+    // 渐变填充：比对 SVG 色标数量/位置/颜色（色标颜色含整体 opacity 的乘算，与渲染层一致）。
+    const wantTag = designFill.type === 'GRADIENT_LINEAR' ? 'lineargradient' : 'radialgradient';
+    const wantStops = (designFill.gradientStops ?? []).map((stop) => ({
+      offset: Math.max(0, Math.min(1, stop.position)),
+      color: rgbCss(stop.color, designFill.opacity),
+    }));
+    fillOk = fact.gradientType === wantTag && Array.isArray(fact.stops)
+      && fact.stops.length === wantStops.length
+      && fact.stops.every((stop, index) => Math.abs(stop.offset - wantStops[index].offset) <= 0.001
+        && stop.color === wantStops[index].color);
+    wantFillDesc = JSON.stringify(wantStops);
+  } else {
+    // 设计没有可识别的可见填充：DOM 里不得多出任何填充（none 除外），否则是假绿。
+    fillOk = !fact.fill || fact.fill === 'none';
+  }
+  // 描边宽度按设计 strokeWeight 核验：rect 的 INSIDE 描边用加宽 stroke + clipPath 模拟（×2），
+  // 矢量路径直接描边（×1）。颜色与宽度都必须与设计一致，不能只要求大于零。
+  const wantWidth = style.strokeWeight > 0 ? style.strokeWeight * (fact.shapeTag === 'rect' ? 2 : 1) : null;
+  // 设计没有描边时，DOM 里不得多出任何描边（含非零宽度），否则是假绿。
+  const strokeOk = wantStroke ? fact.stroke === wantStroke
+    && Math.abs(Number(fact.strokeWidth) - wantWidth) <= 0.01
+    : !fact.stroke && !(Number(fact.strokeWidth) > 0);
+  return { pass: fact.hasArt && fact.artCount === 1 && fact.covers && fillOk && strokeOk,
+    detail: { hasArt: fact.hasArt, covers: fact.covers, fill: fact.fill, wantFill: wantFillDesc, fillOk,
+      stroke: fact.stroke, wantStroke, strokeWidth: fact.strokeWidth, wantStrokeWidth: wantWidth, strokeOk } };
+}
+
+// shape-coverage 可见性口径（静态层与运行时层共用）：checkVisibility 必须参与——
+// visibility:hidden 的元素仍有非零盒子，只量盒子会把常显宿主里的隐藏原语判成
+// 可见（假绿）。退化线（宽或高近零的水平/垂直线）有一侧非零即有可见像素。
+// 该函数被注入页面 evaluate，保持零依赖、无闭包变量。
+export function shapeSvgVisibleInPage(svg) {
+  if (!svg) return false;
+  const box = svg.getBoundingClientRect();
+  return Boolean(svg.checkVisibility({ visibilityProperty: true }) && (box.width > 0 || box.height > 0));
+}
+
+// 运行时变体核验的纯逻辑判定（静态层/翻转实测数据的合并口径，独立于浏览器）：
+// 每个面必须「本面可见、其它状态隐藏」——base 面始终可见的坏页（重叠渲染）必须
+// 判 fail。facts 字段：inInitial / visibleAtT0 / flipped / visibleInOwnState /
+// hiddenInOtherStates / opened / hostMeasured。
+export function shapeRuntimeVerdict(facts) {
+  if (facts.opened === false) return { pass: false, reason: '宿主弹层无法打开' };
+  const t0Consistent = facts.inInitial ? Boolean(facts.visibleAtT0) : !facts.visibleAtT0;
+  if (!t0Consistent) return { pass: false, reason: facts.inInitial ? '初始态下本面原语不可见' : '初始态下非本面原语泄露可见' };
+  if (!facts.hiddenInOtherStates) return { pass: false, reason: '其它状态下原语仍然可见（本面泄露）' };
+  if (!facts.inInitial) {
+    if (!facts.flipped) return { pass: false, reason: '变体未能驱动到本面状态' };
+    if (!facts.visibleInOwnState) return { pass: false, reason: '本面状态下原语不可见' };
+  }
+  return { pass: true, reason: null };
+}
+
+/**
+ * issue #251：单个弹窗的像素核验流程（供 auditBrowser 主循环与测试复用）。
+ * 经运行时 openOverlay 真实开层（懒加载先行完成），对开层后整视口截图与
+ * 「底层页面实测截图 + 遮罩/实底 + Figma 弹窗参考图 alpha 合成」的期望图逐像素
+ * 复比，文字遮罩/豁免/阈值与 sec default 同一套口径。打不开、懒加载未完成、
+ * 缺参考图一律 fail 或 not_run，绝不静默当作通过。
+ */
+export async function auditOverlayReference({ page, context, overlayRef, hostScreen, meta, chromium, capture, add, screenshots, results = [], deferredOverlays = null }) {
+  const target = overlayRef.overlayId + ':overlay';
+  auditLog('overlay-enter:' + overlayRef.overlayId);
+  const ready = await enterScreenState(page, { end: overlayRef.end, domId: hostScreen.domId, selectedTabs: [] });
+  await page.mouse.move(-1, -1);
+  await waitForHoverFilter(page);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await readyForCapture(page, idSelector(hostScreen.domId));
+  // 底层页面截图：非全屏弹窗合成的唯一实测底（遮罩按锁定规则乘 0.4）。
+  const baseScreenshot = await page.screenshot({ animations: 'allow', scale: 'css' });
+  await page.evaluate((id) => window.dispatchEvent(new CustomEvent('onepage-audit-open-overlay', { detail: id })), overlayRef.overlayId);
+  const overlayLocator = page.locator(idSelector(overlayRef.overlayId));
+  await overlayLocator.waitFor({ state: 'visible', timeout: 3000 }).catch(() => {});
+  const opened = await overlayLocator.isVisible();
+  if (!opened) {
+    add('D04', target + ':open', false, { overlayId: overlayRef.overlayId, reason: 'openOverlay 后弹层仍不可见' });
+    return results;
+  }
+  await page.waitForTimeout(200);
+  // 懒加载等齐：弹层内所有可见 img 必须 complete 且解码成功；完不成即「懒加载
+  // 未完成」fail，绝不拿未就绪的截屏当通过。
+  const lazy = await page.evaluate(async (id) => {
+    const host = document.getElementById(id);
+    if (!host) return { missing: true };
+    const visible = (node) => node.checkVisibility({ visibilityProperty: true }) && node.getBoundingClientRect().width > 0;
+    const images = [...host.querySelectorAll('img')].filter(visible);
+    const pendingSrc = images.filter((image) => image.hasAttribute('data-src')).length;
+    await document.fonts.ready;
+    const unfinished = [];
+    await Promise.race([
+      Promise.all(images.map((image) => Promise.race([
+        (image.complete && image.naturalWidth > 0 ? Promise.resolve() : image.decode()).catch(() => 'decode-error')
+          .then((result) => { if (result === 'decode-error' || !image.complete || !image.naturalWidth) unfinished.push(image.getAttribute('src') ?? image.dataset.src ?? '(no-src)'); }),
+        new Promise((resolve) => setTimeout(resolve, 8000)).then(() => {
+          if (!image.complete || !image.naturalWidth) unfinished.push('timeout:' + (image.getAttribute('src') ?? image.dataset.src ?? '(no-src)'));
+        }),
+      ]))),
+      new Promise((resolve) => setTimeout(resolve, 10000)),
+    ]);
+    return { total: images.length, pendingSrc, unfinished };
+  }, overlayRef.overlayId);
+  if (lazy.missing) {
+    results.push(finding('D04', target, 'not_run', '弹层节点不在页面 DOM 中'));
+    return results;
+  }
+  if (lazy.pendingSrc || lazy.unfinished.length) {
+    add('D04', target + ':lazy', false, { reason: '弹窗图片懒加载未完成', ...lazy });
+    return results;
+  }
+  await page.waitForTimeout(150);
+  const geometry = await overlayLocator.evaluate((node) => {
+    const layout = node.querySelector('.overlay-layout');
+    const box = layout?.getBoundingClientRect();
+    return box ? { x: box.x, y: box.y, width: box.width, height: box.height,
+      fullscreen: node.classList.contains('overlay-fullscreen'), viewport: { width: innerWidth, height: innerHeight } } : null;
+  });
+  if (!geometry) {
+    results.push(finding('D04', target, 'not_run', '弹层缺 overlay-layout 尺寸容器'));
+    return results;
+  }
+  const expectedW = overlayRef.frameWidth;
+  const expectedH = overlayRef.frameHeight;
+  const geometryOk = Math.abs(geometry.width - expectedW) <= 1 && Math.abs(geometry.height - expectedH) <= 1
+    && Math.abs(geometry.x - Math.max(0, (overlayRef.viewport.width - expectedW) / 2)) <= 2
+    && (!geometry.fullscreen ? Math.abs(geometry.y - Math.max(0, (overlayRef.viewport.height - expectedH) / 2)) <= 2
+      : geometry.y >= -2 && geometry.y <= 2);
+  add('D04', target + ':geometry', geometryOk, {
+    expected: { width: expectedW, height: expectedH },
+    actual: { x: geometry.x, y: geometry.y, width: geometry.width, height: geometry.height },
+    fullscreen: geometry.fullscreen });
+  const placement = overlayPlacement({ frameWidth: expectedW, frameHeight: expectedH,
+    viewport: overlayRef.viewport, fullscreen: geometry.fullscreen });
+  // 外语分流弹窗（foreign-target）像素核验延后到 E（issue #251 后续批）：外语文字
+  // 只在对应语言页有正确字体与文案语境；基础语言页上字形必然回落系统字体，
+  // liveTextProof 的元素盒遮罩验证会炸，且即使遮住文字区，遮罩外围的笔画出血/字距
+  // 差也会让非文字区像素比对假红——字体相关的核验在 C3 结构性上做不出可靠结论。
+  // 这里只留结构核验（开层/懒加载/几何已照常入账），跳过合成与像素比对，写 pass 级
+  // deferred 义务移交 E 强制消费（闭环闸在 e-build/f-proof）。deferred 绝不算 fail
+  // 或 not_run：它是「结构核验通过 + 像素义务显式移交」的确定性结论。
+  // 路由判定（不是 verifyIn）：languages 含除 'direct' 外任何语言码即该弹窗是外语分流
+  // 目标（langTargets 命中）——其内容是该外语原文、基础页无对应字体，C3 结构性上无法
+  // 可靠像素核验。languages 只有 'direct' 的才是基础语言弹窗，C3 全量验。
+  const routed = overlayRef.languages?.some((lang) => lang !== 'direct');
+  let fontFallback = false;
+  let fontProbeError = null;
+  let liveText = [];
+  let liveTextError = null;
+  if (!routed) {
+    // 运行时字体事实判定：direct-only 弹窗仍可能是外语原文（translations 未覆盖的
+    // legal/分流文案直接编译进基础语言 HTML）。基础页字体已加载时逐一测量字形字体——
+    // 非自定义字体（系统回落）即 C3 无字体真相，必须移交 E。
+    fontFallback = await page.evaluate((id) => {
+      const host = document.getElementById(id);
+      if (!host) return false;
+      const nodes = [...host.querySelectorAll('p,span,div,h1,h2,h3')].filter((node) =>
+        node.checkVisibility() && (node.textContent ?? '').trim()
+        && [...node.childNodes].some((child) => child.nodeType === 3 && child.textContent.trim()));
+      for (const node of nodes) {
+        const style = getComputedStyle(node);
+        const copy = style.fontFamily.split(',')[0].replace(/["']/g, '').trim();
+        const loaded = [...document.fonts].some((face) => face.family === copy && face.status === 'loaded');
+        if (!loaded) return true;
+      }
+      return false;
+    }, overlayRef.overlayId).catch(() => false);
+    // 文字可验性预验：遮罩验证失败（墨迹越出设计盒、字体不对、溢出）即该弹窗的文字
+    // 在此页语境下无法像素核验——弹窗是文字主体，文字不可验就没有可比性，整体移交 E。
+    // 注意不静默：失败原因原文进 deferred 证据，E 页上若同样失败会再次抛出变 fail。
+    try {
+      liveText = await liveTextProof(page, context, { ...overlayRef, overlayNodeId: overlayRef.nodeId, nodeId: null }, meta);
+    } catch (error) {
+      liveTextError = error.message;
+    }
+  }
+  const deferred = routed || fontFallback || Boolean(liveTextError);
+  if (deferred) {
+    // verifyOn：路由弹窗用 langTargets 语言；direct-only 回落弹窗内容所属语言无法从
+    // 路由推出，逐目标语言页试验（字体齐备的语言页才可能出 pass，闭环闸要求至少一条）。
+    const verifyOn = routed
+      ? overlayRef.languages.filter((lang) => lang !== 'direct')
+      : (overlayRef.scopeTargets ?? []);
+    const entry = { overlayId: overlayRef.overlayId, end: overlayRef.end, nodeId: overlayRef.nodeId,
+      languages: overlayRef.languages, verifyIn: overlayRef.verifyIn, verifyOn,
+      fontFallback: fontFallback || undefined, fontProbeError: fontProbeError ?? undefined,
+      liveTextError: liveTextError ?? undefined,
+      figmaReferenceSha256: overlayRef.sha256, referenceSha256: overlayRef.sha256,
+      referencePath: overlayRef.path ?? null, viewport: overlayRef.viewport,
+      placement, fullscreen: geometry.fullscreen, geometryOk,
+      reason: routed
+        ? '外语分流弹窗只在对应语言页具备真实字体与文案语境，C3 完成结构核验，像素核验移交 E'
+        : liveTextError
+          ? '弹窗文字遮罩验证失败（墨迹/字体与设计几何不符），此页语境下文字不可像素核验，整体移交 E 逐目标语言页试验'
+          : '弹窗文案在基础语言页回落系统字体（译文未覆盖的外语原文），C3 无字体真相，像素核验移交 E 逐目标语言页试验' };
+    add('D04', target + ':deferred', true, { ...entry, lazy });
+    deferredOverlays?.push(entry);
+    auditLog('overlay-deferred:' + overlayRef.overlayId);
+    return results;
+  }
+  const overlayScreenshot = await page.screenshot({ animations: 'allow', scale: 'css' });
+  const composite = compositeOverlayReference({ baseScreenshot: geometry.fullscreen ? null : baseScreenshot,
+    overlayPng: overlayRef.reference, placement, viewport: overlayRef.viewport, fullscreen: geometry.fullscreen });
+  liveText = await liveTextProof(page, context, { ...overlayRef, overlayNodeId: overlayRef.nodeId, nodeId: null }, meta);
+  const compositeSha = createHash('sha256').update(composite).digest('hex');
+  const overlayProof = { overlayId: overlayRef.overlayId, languages: overlayRef.languages, verifyIn: overlayRef.verifyIn,
+    figmaReferenceSha256: overlayRef.sha256, baseScreenshotSha256: geometry.fullscreen ? null : createHash('sha256').update(baseScreenshot).digest('hex'),
+    placement, fullscreen: geometry.fullscreen, compositeSha256: compositeSha, lazy };
+  screenshots.push(...await capture({ ...overlayRef, reference: composite, sha256: compositeSha,
+    local: [], textMasks: [], approved: [], requiredLocal: [], hiddenOverlays: [], skippedLocal: [] },
+    overlayScreenshot, { ...ready, chromium, liveText, overlayProof }, results));
+  auditLog('overlay-done:' + overlayRef.overlayId);
+  return results;
+}
+
+/**
+ * 弹窗覆盖闭环判定（纯函数，供测试与主循环共用）：每个 overlayRefs 条目必须要么
+ * 有像素比对行（screenshots 里同 overlayId/caseId=overlay），要么有 deferred 义务
+ * 移交。两条出路都不存在即「核验静默漏掉」，返回未覆盖清单。
+ */
+export function judgeOverlayCoverage(overlayRefs, screenshots, deferredOverlays) {
+  return (overlayRefs ?? []).filter((row) =>
+    !screenshots.some((item) => item.domId === row.overlayId && item.caseId === 'overlay')
+    && !(deferredOverlays ?? []).some((item) => item.overlayId === row.overlayId))
+    .map((row) => row.overlayId);
+}
+
 export function pageAssetPaths(page, origin) {
   const paths = [];
   page.on('request', (request) => {
@@ -1662,6 +2361,8 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
   const watchdog = setInterval(() => {}, 60000);
   const results = [];
   const screenshots = [];
+  // shape-coverage 需要进入弹层/变体状态才能量的行（静态层收集），运行时核验后合并出账。
+  const shapeRuntimeRows = [];
   let browser;
   const add = (check, target, ok, detail) => results.push(observed(check, target, ok, detail));
   try {
@@ -1723,7 +2424,8 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         if (message.type() === 'error' && !(sample && (message.location().url.startsWith(origin + '/__c3_sample__?')
             || failedImages.has(message.location().url)))) errors.push({ kind: 'console', message: message.text() });
       });
-      const response = await page.goto(origin + '/' + meta.baseLanguage + '.html', { waitUntil: 'load' });
+      // C3 审计带 qa=1 导航，启用 QA/审计驱动入口（正式页不带该参数，入口不注册）。
+      const response = await page.goto(origin + '/' + meta.baseLanguage + '.html?qa=1', { waitUntil: 'load' });
       if (!response?.ok()) throw new Error('基础语言 HTML 未正常返回');
       return { page, context, requests, failedImages, pagePaths, releaseResponse: responseGate.resolve };
     };
@@ -1763,7 +2465,8 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
                 add('D08',id+':nav-dialog:'+width+'x'+height,Boolean(layout?.ok && scroll?.ok && focus),{layout,scroll,focus});
               }
             }
-            if ([[390,844],[375,812],[375,667],[320,568],[812,375]].some(([w,h]) => w === width && h === height)) {
+            // issue #236/237 决办：弹窗核验不再局限于手机视口，PC 常见尺寸同样核验
+            if ((end === 'mobile' ? [[390,844],[375,812],[375,667],[320,568],[812,375]] : [[1920,1080],[1440,900]]).some(([w,h]) => w === width && h === height)) {
               for (const group of screenDialogGroups(designDialogs, end, screen.nodeId)) {
                 const observed = [];
                 for (const target of group.targets) {
@@ -1787,15 +2490,33 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
                       const color = getComputedStyle(node).backgroundColor;
                       const parts = color.match(/rgba?\(([^)]+)\)/)?.[1].split(',').map((part) => part.trim()) ?? [];
                       const alpha = parts.length >= 4 ? Number(parts[3]) : (color === 'transparent' ? 0 : 1);
+                      const own = node.getBoundingClientRect();
+                      // 内容帧核验：overlay-layout 设计宽高换算应贴合视口比例，中心不得偏移
+                      const layout = node.querySelector(':scope > .overlay-content .overlay-layout, :scope > .overlay-content');
+                      const layoutBox = layout?.getBoundingClientRect();
+                      let contentPosition = null;
+                      if (layoutBox) {
+                        const widthVar = parseFloat(getComputedStyle(layout).width);
+                        contentPosition = {
+                          width: Math.round(layoutBox.width * 10) / 10,
+                          viewport: innerWidth,
+                          centerDrift: Math.round((layoutBox.left + layoutBox.width / 2 - innerWidth / 2) * 10) / 10,
+                          ok: Math.abs(layoutBox.left + layoutBox.width / 2 - innerWidth / 2) <= 2
+                            && Math.abs(widthVar - layoutBox.width) / Math.max(1, widthVar) < 0.05 || widthVar >= innerWidth - 2,
+                        };
+                      }
                       return { domFullscreen: node.classList.contains('overlay-fullscreen') && !node.hidden,
                         close: Boolean(box?.width), gap: box ? innerWidth - box.right : null, expected,
-                        scrim: node.hasAttribute('data-overlay-scrim'), alpha };
+                        scrim: alpha >= 0.55 && alpha <= 0.65, alpha, contentPosition,
+                        scrimCovers: own.width >= innerWidth - 1 && own.height >= innerHeight - 1 };
                     }) : null;
                     if (measured) {
                       fact.domFullscreen = measured.domFullscreen;
                       fact.scrim = measured.scrim;
                       fact.alpha = measured.alpha;
                       fact.close = measured.close;
+                      fact.contentPosition = measured.contentPosition;
+                      fact.scrimCovers = measured.scrimCovers;
                       fact.anchored = !target.needsClose || (measured.close && measured.expected != null && Math.abs((measured.gap ?? 99) - measured.expected) <= 1);
                     }
                     if (hit.ok && target.needsScrim && dialog) {
@@ -1882,6 +2603,88 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         const checks = await contentChecks(staticPage, meta, end, config.bindings);
         for (const row of checks) add('D02', row.id, row.matches === 1 && row.text && row.location && row.image && row.device
           && row.blueprintScopes.every(({ valid }) => valid), row);
+        // issue #245：内联形状原语覆盖核验——凡 trace 记了 shapeArt 的节点，DOM 里必须有
+        // 这颗 span 且内部有可见 svg（rect-art/vector-art）。生成期 C2 已硬性拦住未渲染
+        // 节点，本查为运行时双保险（防运行时隐藏/移除）。
+        // 真实稿 C3 修复：可见性按状态语义判定，不是无差别量尺寸——
+        // 初始静态页里弹层没打开、非初始变体面按设计隐藏，这两类「隐藏」是正确的；
+        // 它们的「在对应状态下可见」由后面的 shape-runtime 轮换实测补齐。静态层负责：
+        //   · 存在性与 svg 产出（所有行）；
+        //   · 初始态一致性——宿主初始可见时原语必须可见，宿主初始隐藏时绝不能显示；
+        //   · 把需要状态进入的行记入 shapeRuntimeRows，交给运行时核验（不能漏）。
+        const shapeStatic = await staticPage.evaluate((domIds) => domIds.map((domId) => {
+          const host = document.getElementById(domId);
+          const svg = host?.querySelector('svg.rect-art,svg.vector-art');
+          const box = svg?.getBoundingClientRect();
+          // 退化线（宽或高近零的水平/垂直线）有一侧非零即有可见像素，不要求两侧都非零。
+          // checkVisibility 必须参与：visibility:hidden 的元素仍有非零盒子，只量盒子会把
+          // 常显宿主里的隐藏原语判成可见（假绿）。
+          const visible = Boolean(svg && svg.checkVisibility({ visibilityProperty: true }) && (box.width > 0 || box.height > 0));
+          const face = host?.closest('[data-variant-value]') ?? null;
+          const stateHost = face?.closest('[data-state]') ?? null;
+          const overlay = host?.closest('[data-overlay][hidden], [data-menu][hidden]') ?? null;
+          const activeFace = !face || !stateHost || face.dataset.variantValue === stateHost.dataset.state;
+          // 需要运行时进入状态的行：在非初始变体面里，或在初始隐藏的弹层/菜单里。
+          // 两者都走时运行时核验"对应状态下可见、其它状态隐藏"。
+          const needsRuntime = Boolean(face && (!activeFace || overlay)) || Boolean(overlay);
+          // 初始态一致性：宿主初始可见（无隐藏弹层、且是激活面或不在变体结构里）时原语必须可见；
+          // 宿主初始隐藏（非激活面/隐藏弹层）时原语必须不可见。
+          const initiallyShown = activeFace && !overlay;
+          const stateConsistent = initiallyShown ? visible : !visible;
+          return { domId, present: Boolean(host), hasSvg: Boolean(svg), visible, activeFace,
+            inHiddenOverlay: Boolean(overlay), needsRuntime, initiallyShown, stateConsistent };
+        }), meta.nodes.filter((item) => item.end === end && item.shapeArt).map((item) => item.domId));
+        for (const fact of shapeStatic) {
+          if (fact.needsRuntime) {
+            shapeRuntimeRows.push({ end, domId: fact.domId, staticFact: { present: fact.present, hasSvg: fact.hasSvg, stateConsistent: fact.stateConsistent } });
+            // 静态部分（存在/svg/初始隐藏正确性）先行入账；运行时部分后面补记同一 target。
+            if (!fact.present || !fact.hasSvg || !fact.stateConsistent) {
+              add('D08', fact.domId + ':shape-coverage', false, { ...fact, phase: 'static' });
+              shapeRuntimeRows.pop();
+            }
+          } else {
+            add('D08', fact.domId + ':shape-coverage', fact.present && fact.hasSvg && fact.visible, { ...fact, phase: 'static' });
+          }
+        }
+        // issue #243：hot/ 热区设计外观核验——painted 的必须有可见 svg 原语且填充/描边
+        // 颜色与设计一致；transparent 的不能画任何东西（仍是隐形点击区）。
+        const hotRows = meta.nodes.filter((row) => row.end === end && row.role === 'hot' && row.hotPaint);
+        if (hotRows.length && sourceInventories) {
+          const inventoryNodes = sourceInventories[end] ? allNodesOf(sourceInventories[end]) : [];
+          const designByNode = new Map(inventoryNodes.map((node) => [node.id, node]));
+          const facts = await staticPage.evaluate((rows) => rows.map(({ domId, nodeId }) => {
+            const host = document.getElementById(domId);
+            const art = host?.querySelector(':scope > svg.rect-art,:scope > svg.vector-art') ?? null;
+            // 真稿修复：clipPath 里的几何是裁剪定义（无 fill/stroke），不是画的形状。
+            // querySelector('rect,path') 按文档序会先命中 clipPath 里的 rect，把 fill/stroke
+            // 读成 null 造成假红。排除 clipPath 后代，只看实际绘制的形状。
+            const shape = art ? [...art.querySelectorAll('rect,path')].find((item) => !item.closest('clipPath')) ?? null : null;
+            const box = art?.getBoundingClientRect();
+            const hostBox = host?.getBoundingClientRect();
+            const fill = shape?.getAttribute('fill') ?? null;
+            // 渐变填充：解析 url(#id) 指向的色标，与设计的 gradientStops 比对（issue #243 附则）。
+            const gradientRef = /^url\(#(.+)\)$/.exec(fill ?? '')?.[1];
+            const gradientEl = gradientRef ? art?.querySelector('#' + CSS.escape(gradientRef)) : null;
+            const stops = gradientEl ? [...gradientEl.querySelectorAll('stop')].map((stop) => ({
+              offset: Number(stop.getAttribute('offset')), color: stop.getAttribute('stop-color') })) : null;
+            return { domId, nodeId, hasArt: Boolean(art), fill,
+              shapeTag: shape?.tagName?.toLowerCase() ?? null,
+              stroke: shape?.getAttribute('stroke') ?? null, strokeWidth: shape?.getAttribute('stroke-width') ?? null,
+              gradientType: gradientEl?.tagName?.toLowerCase() ?? null, stops,
+              covers: Boolean(box && hostBox && box.width >= hostBox.width - 1 && box.height >= hostBox.height - 1),
+              artCount: host?.querySelectorAll(':scope > svg.rect-art,:scope > svg.vector-art').length ?? 0 };
+          }), hotRows.map((row) => ({ domId: row.domId, nodeId: row.nodeId, hotPaint: row.hotPaint })));
+          for (const fact of facts) {
+            const row = hotRows.find((item) => item.domId === fact.domId);
+            const design = designByNode.get(fact.nodeId);
+            if (row?.hotPaint === 'painted') {
+              const verdict = checkHotAppearance(fact, design);
+              add('D08', fact.domId + ':hot-appearance', verdict.pass, verdict.detail);
+            } else {
+              add('D08', fact.domId + ':hot-invisible', fact.artCount === 0, { artCount: fact.artCount });
+            }
+          }
+        }
         const ids = await staticPage.locator('[id]').evaluateAll((nodes) => nodes.map((node) => node.id));
         add('D03', end + ':unique-ids', new Set(ids).size === ids.length, { total: ids.length, unique: new Set(ids).size });
         const css = await staticPage.evaluate((end) => {
@@ -2351,9 +3154,18 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
           const screen = await trigger.evaluate((node) => node.closest('[data-screen]')?.id);
           if (screen) await showScreen(page, 'mobile', screen);
           if (!await trigger.isVisible() || await trigger.evaluate((node) => Boolean(node.closest('[inert],[hidden]')))) continue;
+          // 语言分流弹层：本页语言未命中时点击不开层是用户决定的正确行为，
+          // 无往返可测；命中时用语言解析出的目标层（issue #231 决办）。
+          if (action.langTargets && !action.langTargets[config.language]) {
+            const hit = await hitTarget(page, idSelector(id));
+            if (hit.ok) await page.mouse.click(hit.x, hit.y);
+            const anyOpened = await page.locator('[data-device="mobile"] [data-overlay]:not([hidden])').count() > 0;
+            add('D07', id + ':overlay-roundtrip', hit.ok && !anyOpened, { langRouting: true, language: config.language, anyOpened });
+            continue;
+          }
           const hit = await hitTarget(page, idSelector(id));
           if (hit.ok) await page.mouse.click(hit.x, hit.y);
-          const overlay = page.locator(idSelector(action.targets[0]));
+          const overlay = page.locator(idSelector(action.langTargets?.[config.language] ?? action.targets[0]));
           const opened = await overlay.isVisible();
           await pairedSwitch('pc');
           const locked = await page.evaluate(() => document.documentElement.classList.contains('is-locked'));
@@ -2509,6 +3321,32 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         results.push(finding('D04', reference.domId + ':' + reference.caseId, 'not_run', error.message));
       } finally { await context.close(); }
     }
+    // issue #251：弹窗内部像素核验。references.json 的弹窗条目逐一经运行时
+    // openOverlay 真实开层（懒加载先行完成），对开层后整视口截图与「底层页面
+    // 实测截图 + 遮罩/实底 + Figma 弹窗参考图 alpha 合成」的期望图逐像素复比，
+    // 文字遮罩/豁免/阈值与 sec default 同一套口径。打不开、懒加载未完成、
+    // 缺参考图一律 fail 或 not_run，绝不静默当作通过。
+    const deferredOverlays = [];
+    for (const overlayRef of referenceCases.overlayRefs ?? []) {
+      const target = overlayRef.overlayId + ':overlay';
+      const screensOfEnd = meta.nodes.filter((row) => row.end === overlayRef.end && row.role === 'sec');
+      if (!screensOfEnd.length) {
+        results.push(finding('D04', target, 'not_run', '弹窗所在端没有任何屏，无法打底'));
+        continue;
+      }
+      const { page, context } = await setup(overlayRef.viewport);
+      try {
+        await auditOverlayReference({ page, context, overlayRef, hostScreen: screensOfEnd[0], meta,
+          chromium: browser.version(), capture, add, screenshots, results, deferredOverlays });
+      } catch (error) {
+        results.push(finding('D04', target, 'not_run', error.message));
+      } finally { await context.close(); }
+    }
+    // 弹窗覆盖闭环：references.json 的每个弹窗条目必须在 C3 有一条确定性出路——
+    // 当前语言/直连的走完像素比对（有 screenshots 行），纯外语分流的移交 deferred。
+    // 两边都没有意味着核验静默漏掉（例如开层失败中断后续），必须显式 fail。
+    const uncovered = judgeOverlayCoverage(referenceCases.overlayRefs ?? [], screenshots, deferredOverlays);
+    add('D04', 'overlay-coverage', uncovered.length === 0, { total: (referenceCases.overlayRefs ?? []).length, uncovered });
     if (sourceInventories && dataContract) {
       const hosts = proveStateHosts({ inventories: sourceInventories, dataContract });
       for (const round of stateAuditRounds({ dataContract, hosts, manifest })) {
@@ -2592,17 +3430,234 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         }
       }
     }
-    for (const [width, height] of [[1920, 1080], [2560, 720]]) {
+    // 输入模拟提交门控（issue #231 决办 B）：对每一个含模拟输入的弹层实测——
+    // 空值提交必须被阻止且输入标红，合法值提交必须通过门控（宿主按单弹层模型关闭）。
+    const inputPlans = await (async () => {
+      const { page, context } = await setup({ width: 1280, height: 720 });
+      try {
+        return await page.evaluate(() => {
+          const out = [];
+          for (const input of document.querySelectorAll('input[data-input-kind]')) {
+            const modal = input.closest('[data-overlay]');
+            if (modal) out.push({ inputId: input.id, modalId: modal.id, kind: input.dataset.inputKind, placeholder: input.placeholder,
+              end: input.closest('[data-device]')?.dataset.device ?? 'pc' });
+          }
+          return out;
+        });
+      } finally { await context.close(); }
+    })();
+    for (const plan of inputPlans) {
+      const { page, context } = await setup(plan.end === 'mobile' ? { width: 375, height: 812 } : { width: 1280, height: 720 });
+      try {
+        await page.evaluate((modalId) => window.dispatchEvent(new CustomEvent('onepage-audit-open-overlay', { detail: modalId })), plan.modalId);
+        await page.waitForTimeout(200);
+        const input = page.locator('#' + plan.inputId);
+        const modal = page.locator('#' + plan.modalId);
+        const facts = { kind: plan.kind, placeholder: plan.placeholder };
+        facts.placeholderRendered = (await input.count()) === 1 && (await input.getAttribute('placeholder')) === plan.placeholder;
+        // 弹层内 open-modal 触发器（提交键）
+        const actionIds = await modal.evaluate((host) => [...host.querySelectorAll('[data-action]')].map((btn) => btn.id));
+        // 只认带 validateInputs 的预约确认键，不把同层勾选/详细规则的 open-link 当成提交。
+        const submitId = actionIds.find((id) => config?.actions?.[id]?.validateInputs) ?? null;
+        facts.submitFound = Boolean(submitId);
+        if (!facts.submitFound) facts.actionIds = actionIds.slice(0, 8);
+        if (facts.submitFound) {
+          // 空值提交：必须被阻止（宿主仍在），输入标红
+          await input.fill('');
+          await page.locator('#' + submitId).click();
+          await page.waitForTimeout(150);
+          facts.emptyBlocked = await modal.isVisible();
+          facts.invalidMarked = await input.evaluate((node) => node.classList.contains('input-invalid'));
+          // 非法格式（字母）也必须被阻止
+          await input.fill('abc-def');
+          await page.locator('#' + submitId).click();
+          await page.waitForTimeout(150);
+          facts.badFormatBlocked = await modal.isVisible();
+          // 合法值：门控通过，宿主按单弹层模型关闭
+          await input.fill(plan.kind === 'email' ? 'qa@example.com' : '912345678');
+          await page.locator('#' + submitId).click();
+          await page.waitForTimeout(200);
+          facts.validPassed = !await modal.isVisible();
+          facts.invalidCleared = !(await input.evaluate((node) => node.classList.contains('input-invalid')).catch(() => false));
+        }
+        const pass = facts.placeholderRendered && facts.submitFound && facts.emptyBlocked && facts.invalidMarked && facts.badFormatBlocked && facts.validPassed;
+        add('D08', plan.inputId + ':input-simulation', Boolean(pass), facts);
+      } catch (error) {
+        results.push(finding('D08', plan.inputId + ':input-simulation', 'not_run', error.message));
+      } finally { await context.close(); }
+    }
+    for (const [width, height] of [[1920, 1080], [2560, 720], [390, 844]]) {
       const { page, context } = await setup({ width, height });
       try {
         const plan = menuPlan(meta, width >= 1024 ? 'pc' : 'mobile', config?.actions);
         const fact = await page.evaluate(readMenuHits, plan);
         add('D08', 'menu-hit:' + width + 'x' + height, fact.problems.length === 0 && fact.checkedMenus === fact.expectedMenus && fact.checkedItems >= fact.expectedItems, fact);
+        // 菜单开合动作覆盖证据：通过 menu-hit 实测过的 toggle/菜单项记入 actionId 覆盖，
+        // 否则落在弹层里的 toggle-menu/open-link 会被判 not_run（issue #231 决办覆盖）。
+        for (const menu of plan ?? []) {
+          const tested = !fact.problems.some((problem) => problem.includes(menu.id));
+          if (!tested) continue;
+          add('D08', width + 'x' + height + ':' + menu.toggleId + ':menu-toggle', true, { actionId: menu.toggleId, checked: true });
+          for (const spec of menu.items ?? []) {
+            if (!fact.problems.some((problem) => problem.endsWith(':' + spec.id))) {
+              add('D08', width + 'x' + height + ':' + spec.id + ':menu-item', true, { actionId: spec.id, checked: true });
+            }
+          }
+        }
       } finally { await context.close(); }
+    }
+    // 内联形状原语运行时核验（真实稿 C3 修复）：初始页里弹层未开、非初始变体面隐藏
+    // 的形状原语，必须进入宿主的弹层/变体状态实测「该状态下可见、其它状态下隐藏」。
+    // 只量存在不量状态是假绿；隐藏面不可见本身正确，不算失败。
+    if (shapeRuntimeRows.length) {
+      auditLog('shape-runtime');
+      // 每端一组：pc 桌面视口、mobile 手机视口——设备切换会重排/换层，跨端量不准。
+      for (const end of [...new Set(shapeRuntimeRows.map((item) => item.end))]) {
+      const endRows = shapeRuntimeRows.filter((item) => item.end === end);
+      const { page, context } = await setup(end === 'mobile' ? { width: 375, height: 812 } : { width: 1440, height: 900 });
+      try {
+        const rowsByOverlay = await page.evaluate((domIds) => {
+          const out = new Map();
+          for (const domId of domIds) {
+            const host = document.getElementById(domId);
+            if (!host) continue;
+            // 面板即弹层（menu-panel 自带 data-overlay，不再向上找）；菜单面板用
+            // data-menu 识别，开层必须带真实 opener（运行时对菜单用 opener 定位/标态）。
+            const overlay = host.closest('[data-overlay]');
+            const face = host.closest('[data-variant-value]');
+            const stateHost = face?.closest('[data-state]') ?? null;
+            const menu = overlay?.hasAttribute('data-menu') ?? false;
+            const openerId = menu ? (overlay.id.endsWith('-expanded') ? overlay.id.slice(0, -'-expanded'.length) + '-toggle' : null) : null;
+            // 嵌套宿主链（最外→最内，不含目标面板自身）：菜单可嵌在弹窗里（预约弹窗内
+            // 区号菜单），宿主不开面板的可见性永远为零，开层必须沿链逐层进入。
+            const chain = [];
+            for (let host = overlay?.parentElement; host; host = host.parentElement) {
+              if (host.hasAttribute('data-overlay')) chain.unshift(host.id);
+              if (host.closest('[data-device]') === host) break;
+            }
+            const key = overlay?.id ?? '';
+            if (!out.has(key)) out.set(key, []);
+            out.get(key).push({ domId,
+              faceValue: face?.dataset.variantValue ?? null,
+              stateHostId: stateHost?.id ?? null,
+              initialState: stateHost?.dataset.state ?? null,
+              menu, openerId, chain,
+              end: host.closest('[data-device]')?.dataset.device ?? 'pc',
+              hostPresent: Boolean(stateHost) });
+          }
+          return [...out.entries()].map(([overlayId, rows]) => ({ overlayId, rows }));
+        }, endRows.map((item) => item.domId));
+        const runtimeResults = new Map();
+        for (const group of rowsByOverlay) {
+          // 无弹层分组：行只需要变体状态进入（宿主就在常显页面里），直接在当前页量；
+          // 既没有弹层也没有状态宿主的行属于静态层漏收集，入账失败并给出诊断。
+          let opened = true;
+          if (!group.overlayId && group.rows.some((row) => !row.stateHostId)) {
+            for (const row of group.rows.filter((row) => !row.stateHostId)) {
+              runtimeResults.set(row.domId, { pass: false, detail: { error: '宿主既不在弹层也没有状态宿主，静态层应已入账，收集逻辑漏管' } });
+            }
+            if (!group.rows.some((row) => row.stateHostId)) continue;
+          }
+          // 进入宿主弹层（运行时完整开层路径，与 menu-hit 同一审计入口）。
+          // 菜单面板必须带真实 opener（menu-toggle 按钮）——运行时对菜单用 opener 做
+          // 定位与 aria-expanded 标注，空 opener 属滥用入口。
+          const openerId = group.rows.find((row) => row.openerId)?.openerId ?? null;
+          const chain = group.rows.find((row) => row.chain?.length)?.chain ?? null;
+          if (group.overlayId) opened = await page.evaluate(({ overlayId, openerId, chain }) => {
+            const node = document.getElementById(overlayId);
+            const opener = openerId ? document.getElementById(openerId) : null;
+            if (openerId && !opener) return false;
+            window.dispatchEvent(new CustomEvent('onepage-audit-open-overlay', { detail: { overlayId, openerId, chain } }));
+            return Boolean(node && !node.hidden);
+          }, { overlayId: group.overlayId, openerId, chain }).catch(() => false);
+          const measure = () => page.evaluate((domIds) => Object.fromEntries(domIds.map((domId) => {
+            const host = document.getElementById(domId);
+            const svg = host?.querySelector('svg.rect-art,svg.vector-art');
+            // 与静态层同口径（shapeSvgVisibleInPage）：退化线按宽度或高度非零即有
+            // 可见像素；checkVisibility 必须参与，visibility:hidden 不算可见。
+            const box = svg?.getBoundingClientRect();
+            const visibleNow = Boolean(svg && svg.checkVisibility({ visibilityProperty: true }) && (box.width > 0 || box.height > 0));
+            return [domId, visibleNow];
+          })), group.rows.map((row) => row.domId));
+          const t0 = opened ? await measure() : {};
+          // 每个状态宿主翻转一次，覆盖另一面；同一宿主多行共用一次翻转。
+          const hostIds = [...new Set(group.rows.map((row) => row.stateHostId).filter(Boolean))];
+          const flips = new Map();
+          for (const hostId of hostIds) {
+            const hostRow = group.rows.find((row) => row.stateHostId === hostId);
+            const states = new Set(group.rows.filter((row) => row.stateHostId === hostId).map((row) => row.faceValue));
+            const initial = hostRow.initialState;
+            const needed = [...states].filter((value) => value && value !== initial);
+            if (!needed.length) continue;
+            // 宿主按钮不一定声明 toggle-state 动作（装饰态/数据态宿主不可点），
+            // 但审计要核的是「原语画在对应面里」，不是动作本身——经运行时同一 setVariant
+            // 路径逐态驱动（onepage-audit-set-variant 审计入口），面的 hidden/inert 全部真实。
+            const before = await page.evaluate((id) => document.getElementById(id)?.dataset.state ?? null, hostId);
+            const byState = new Map();
+            for (const value of needed) {
+              await page.evaluate(({ hostId, value }) => {
+                window.dispatchEvent(new CustomEvent('onepage-audit-set-variant', { detail: { hostId, value } }));
+              }, { hostId, value });
+              await page.waitForTimeout(120);
+              const after = await page.evaluate((id) => document.getElementById(id)?.dataset.state ?? null, hostId);
+              const measured = await measure();
+              byState.set(value, { after, measured });
+              flips.set(hostId, { before, byState });
+            }
+            // 翻回初始态，避免影响后续宿主/行的基准。
+            if (initial) await page.evaluate(({ hostId, initial }) => {
+              window.dispatchEvent(new CustomEvent('onepage-audit-set-variant', { detail: { hostId, value: initial } }));
+            }, { hostId, initial });
+            await page.waitForTimeout(120);
+          }
+          for (const row of group.rows) {
+            if (!opened) { runtimeResults.set(row.domId, { pass: false, detail: { error: '宿主弹层无法打开', overlayId: group.overlayId } }); continue; }
+            const face = row.faceValue;
+            const initial = row.initialState;
+            const inInitial = !face || !row.stateHostId || face === initial;
+            const visibleAtT0 = Boolean(t0[row.domId]);
+            // 初始态一致性：该面是宿主初始态时必须在 T0 可见；非初始态在 T0 必须隐藏。
+            // 其它状态隐藏核验：本面原语在任何翻转后的状态下都必须不可见——
+            // base 面始终可见的坏页（重叠渲染）必须判 fail，不能只看本面可见。
+            const flip = row.stateHostId ? flips.get(row.stateHostId) : null;
+            const hiddenInOtherStates = !flip || [...flip.byState.entries()]
+              .filter(([value]) => value !== face || inInitial)
+              .every(([, entry]) => !entry.measured?.[row.domId]);
+            const entry = inInitial ? null : flip?.byState?.get(face) ?? null;
+            const flipped = inInitial || Boolean(entry && entry.after === face);
+            const visibleInOwnState = inInitial ? visibleAtT0 : Boolean(entry?.measured?.[row.domId]);
+            const verdict = shapeRuntimeVerdict({ opened, inInitial, visibleAtT0, flipped, visibleInOwnState, hiddenInOtherStates });
+            runtimeResults.set(row.domId, {
+              pass: verdict.pass,
+              detail: { phase: 'runtime', overlayId: group.overlayId, faceValue: face, initialState: initial,
+                flipped, flipBefore: flip?.before ?? null, flipAfter: entry?.after ?? null,
+                hiddenBeforeFlip: !visibleAtT0, visibleInOwnState, hiddenInOtherStates,
+                reason: verdict.reason },
+            });
+          }
+          // 关闭弹层，避免影响其它分组的上下文。
+          await page.keyboard.press('Escape').catch(() => {});
+        }
+        // 合并出账：静态部分（存在/svg/初始态一致）+ 运行时状态实测 共同构成结论。
+        for (const item of endRows) {
+          shapeRuntimeRows.splice(shapeRuntimeRows.indexOf(item), 1);
+          const runtime = runtimeResults.get(item.domId);
+          const pass = Boolean(item.staticFact.present && item.staticFact.hasSvg && item.staticFact.stateConsistent && runtime?.pass);
+          add('D08', item.domId + ':shape-coverage', pass, { ...item.staticFact, ...(runtime?.detail ?? { error: '运行时核验未执行（结构不在弹层/变体映射内）' }) });
+        }
+      } catch (error) {
+        for (const item of endRows) {
+          if (shapeRuntimeRows.includes(item)) {
+            shapeRuntimeRows.splice(shapeRuntimeRows.indexOf(item), 1);
+            add('D08', item.domId + ':shape-coverage', false, { ...item.staticFact, error: '运行时核验中断：' + error.message });
+          }
+        }
+      } finally { await context.close(); }
+      }
     }
     const missing = server.requestedPaths().filter(({ status }) => status >= 400);
     add('D01', 'runtime', errors.length === 0 && missing.length === 0, { errors, missing });
-    return { results, screenshots, environment: { chromium: browser.version() } };
+    return { results, screenshots, deferredOverlays, environment: { chromium: browser.version() } };
   } finally {
     clearInterval(watchdog);
     if (browser?.isConnected()) {

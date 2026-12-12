@@ -18,6 +18,7 @@ const names = ['target','live','deployConfirmation','receipt','confirmation'];
 
 function approvalBody(source, round, evidence) {
   const { target,live,deployConfirmation,receipt,confirmation } = Object.fromEntries(names.map((key) => [key,evidence[key].value]));
+  need(round.manifest.monolingualPreview !== true, '单语预览轮不能作为终审交付：仅供简中阶段给人看，多语言交付必须先完成 E/F 验包');
   need(equal(round.manifest.binding,source.binding),'部署轮次不绑定当前原成品');
   const plan = buildPlan(round,target,live,deployConfirmation);
   const deployment = checkDeployment(plan,receipt);
@@ -90,7 +91,7 @@ export function approveXdsite(options) {
   } finally { rmSync(scratch,{ recursive:true,force:true }); }
 }
 
-const inputs = 'approval approval-version page-pack page-version check check-version scope-version handoff-pack handoff-version consumer-contract assets-pack assets-version assets-sha256 e-record e-version f-record f-version strip-record strip-version';
+const inputs = 'p-record p-version python approval approval-version page-pack page-version check check-version scope-version handoff-pack handoff-version consumer-contract assets-pack assets-version assets-sha256 e-record e-version f-record f-version strip-record strip-version monolingual-preview';
 const deploy = 'round-dir manifest-sha256 target target-sha256 live live-sha256 confirmation confirmation-sha256';
 const flags = { build:inputs + ' output',deploy,triage:'round-dir manifest-sha256 comments decisions',
   approve:inputs + ' ' + deploy + ' deploy-confirmation deploy-confirmation-sha256 receipt receipt-sha256 output' };

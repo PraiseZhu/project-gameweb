@@ -99,6 +99,16 @@ input[type="range"] { width: 116px; accent-color: var(--acc); }
 .pop-body label { display: block; margin-bottom: 5px; color: var(--dim); }
 .pop-body select { width: 100%; }
 #simulation { padding: 4px 16px; background: #ff9b36; color: #201102; font-weight: 600; }
+#waiver-banner { padding: 8px 16px; background: #b91c1c; color: #fff; font-weight: 700; line-height: 1.5; }
+#waiver-banner details { font-weight: 400; margin-top: 4px; }
+#waiver-banner summary { cursor: pointer; font-weight: 600; }
+#waiver-banner li { margin: 4px 0; }
+#waiver-banner code { background: rgba(255,255,255,.15); padding: 0 4px; border-radius: 3px; }
+/* 已人工复核的豁免：不占醒目位，低调可查记录（A-v1.24 A16） */
+#waiver-reviewed-note { padding: 4px 16px; background: #3f3f46; color: #d4d4d8; font-size: 13px; line-height: 1.5; }
+#waiver-reviewed-note summary { cursor: pointer; font-weight: 600; }
+#waiver-reviewed-note li { margin: 2px 0; }
+#waiver-reviewed-note code { background: rgba(255,255,255,.12); padding: 0 4px; border-radius: 3px; }
 #review { position: relative; flex: 1; width: 100%; min-height: 0; min-width: 0; }
 #stage { height: 100%; min-height: 0; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); }
 #stage.is-tiled { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; padding: 12px; }

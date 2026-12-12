@@ -1,0 +1,353 @@
+// P 预览压缩（issue #250）：D 验收之后、E 之前，只为 XD Site 预览产出旁路压缩副本。
+// 主链（D/F/E/G/H）继续消费未压缩成品；G 交付包仍是完整字库与 q90/无损 WebP（H19/H22）。
+// 压缩只作用在副本上：有损 WebP（默认 quality 70、保留 alpha 通道）、字体子集
+// （全部目标语言文案 + ASCII，输出 woff2），引用原地改写，体积预算默认 15,000,000 字节。
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, resolve, sep } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { sha256Hex } from '../canonical.mjs';
+import { byteDigest, isDigest } from '../handoff-check.mjs';
+import { checkDesignApproved } from '../d-proof.mjs';
+import { buildStageRecord } from '../stage-record-builder.mjs';
+import { ASSET_MANIFEST } from '../assets-manifest.mjs';
+
+export const P_KIND = 'p-preview-compress';
+export const P_REPORT = 'compression-report.json';
+export const P_STAGE = 'stage-record.json';
+export const P_SCHEMA = 'onepage-p-preview-compress/v1';
+export const P_DEFAULTS = Object.freeze({ quality: 70, method: 6, budgetBytes: 15_000_000, maxMeanError: 24 });
+const IMAGE = /\.(png|webp)$/i;
+const FONT = /\.(ttf|otf|woff|woff2)$/i;
+const TEXTLIKE = /\.(html|css|js|json|txt|md|svg)$/i;
+const helper = fileURLToPath(new URL('./p-compress-helper.py', import.meta.url));
+
+export function requireP(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+function pythonRun(args, python = 'python3') {
+  const result = spawnSync(python, ['-B', helper, ...args], { encoding: 'utf8', timeout: 300_000, maxBuffer: 64 * 1024 * 1024 });
+  if (result.error?.code === 'ENOENT' || result.status === 3) {
+    throw new Error('P 需要现有 Python 3、Pillow（含 WebP）与 fontTools（含 brotli），未发布压缩副本。');
+  }
+  requireP(result.status === 0, '压缩或字体子集核验失败：' + String(result.stderr || result.stdout || '').slice(0, 400));
+  return JSON.parse(result.stdout);
+}
+
+function walk(root, prefix = '') {
+  const paths = [];
+  for (const name of readdirSync(join(root, prefix)).sort()) {
+    const path = prefix ? prefix + '/' + name : name;
+    const stat = lstatSync(join(root, path));
+    requireP(!stat.isSymbolicLink(), '副本不允许符号链接');
+    if (stat.isDirectory()) paths.push(...walk(root, path));
+    else if (stat.isFile()) paths.push(path);
+  }
+  return paths;
+}
+
+const ASCII = [...Array(95)].map((_, index) => String.fromCharCode(32 + index)).join('');
+
+/** 递归收集 JSON 里所有字符串的字符（translations 形状不固化为合同，P 只取字不取义）。 */
+// 不需要字形的字符不进子集/覆盖核验：C0/C1 控制符与 DEL（含 \r\n 等换行——
+// 翻译文案里的换行是排版指令不是可绘制字符，字体的 cmap 通常不映射它们）、
+// 零宽不可见格式符（软连字符、ZWSP/ZWNJ/ZWJ、word joiner、BOM）。
+// 这些字符即使出现在文案里也不产生墨迹，字体缺少它们的 cmap 条目不是缺陷；
+// 真实可见字符缺字照样 fail（覆盖核验语义不变）。
+export const GLYPHLESS = new Set([0x00ad, 0x200b, 0x200c, 0x200d, 0x2060, 0xfeff]);
+export function needsGlyph(char) {
+  const cp = char.codePointAt(0);
+  if (cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f)) return false;
+  return !GLYPHLESS.has(cp);
+}
+
+export function collectChars(value, into = new Set()) {
+  if (typeof value === 'string') for (const char of value) { if (needsGlyph(char)) into.add(char); }
+  else if (Array.isArray(value)) for (const item of value) collectChars(item, into);
+  else if (value && typeof value === 'object') for (const item of Object.values(value)) collectChars(item, into);
+  return into;
+}
+
+/** 子集文字来源 = 全部目标语言文案（translations.json 全文字符）+ ASCII。 */
+export function subsetChars(translationsJson) {
+  const chars = collectChars(typeof translationsJson === 'string' ? JSON.parse(translationsJson) : translationsJson);
+  for (const char of ASCII) chars.add(char);
+  return [...chars].sort().join('');
+}
+
+/** 在副本内压缩：返回 { mapping, images, fonts, referencesRewritten }。纯函数式，可复用于 xdsite 重压。 */
+export function compressTree(root, { quality = P_DEFAULTS.quality, chars, python = 'python3', maxMeanError = P_DEFAULTS.maxMeanError }) {
+  requireP(typeof chars === 'string' && chars.trim(), '缺字体子集文字来源');
+  const files = walk(root);
+  const mapping = {};
+  const images = [];
+  const fonts = [];
+  const renames = [];
+  const charsFile = join(root, '.p-chars.txt');
+  writeFileSync(charsFile, chars);
+
+  for (const path of files) {
+    if (!IMAGE.test(path)) continue;
+    const source = join(root, path);
+    const target = path.replace(IMAGE, '.webp');
+    const before = statSync(source).size;
+    try {
+      let facts;
+      try {
+        facts = pythonRun(['webp', source, join(root, target) + '.tmp', String(quality)], python);
+      } catch (cause) {
+        throw new Error(path + '：' + cause.message);
+      }
+      const after = statSync(join(root, target) + '.tmp').size;
+      if (after >= before) {
+        rmSync(join(root, target) + '.tmp', { force: true });
+        images.push({ path, action: 'kept', bytesBefore: before });
+        continue;
+      }
+      requireP(facts.meanAbsoluteError.every((v) => v <= maxMeanError), `有损画质超出阈值：${path} mean=${facts.meanAbsoluteError.map((v) => v.toFixed(1)).join(',')}`);
+      renameSync(join(root, target) + '.tmp', join(root, target));
+      // 原地压缩（C1 素材本身就是 webp，from===to）：源即产物，不删源；
+      // 仍登记进 renames/mapping（from===to），验包据此识别「已压缩」而非「残留源文件」。
+      if (target !== path) rmSync(source);
+      renames.push([path, target]);
+      const bytes = readFileSync(join(root, target));
+      images.push({ path: target, from: path, action: 'compressed', bytesBefore: before, bytes: after,
+        quality, meanError: facts.meanAbsoluteError.map((v) => Math.round(v * 100) / 100), sha256: byteDigest(bytes) });
+    } catch (error) {
+      rmSync(join(root, target) + '.tmp', { force: true });
+      throw error;
+    }
+  }
+
+  const fontJobs = [];
+  for (const path of walk(root)) {
+    if (!FONT.test(path) || path.endsWith('.pack.woff2') || path.endsWith('.license.txt')) continue;
+    fontJobs.push(path);
+  }
+  for (const path of fontJobs) {
+    const target = path.replace(FONT, '') + '.pack.woff2';
+    let facts;
+    try {
+      facts = pythonRun(['subset', join(root, path), join(root, target), charsFile], python);
+    } catch (cause) {
+      throw new Error(path + '：' + cause.message);
+    }
+    rmSync(join(root, path));
+    renames.push([path, target]);
+    const bytes = readFileSync(join(root, target));
+    fonts.push({ path: target, from: path, family: facts.after.family, weightClass: facts.after.weightClass,
+      glyphs: facts.after.glyphs, bytes: bytes.length, sha256: byteDigest(bytes) });
+  }
+  rmSync(charsFile, { force: true });
+
+  // 引用原地改写：旧 basename（png/sha 命名）在文本文件中全量替换为新名。
+  if (renames.length) {
+    for (const path of walk(root)) {
+      if (!TEXTLIKE.test(path)) continue;
+      const file = join(root, path);
+      let text = readFileSync(file, 'utf8');
+      let changed = false;
+      for (const [from, to] of renames) {
+        // 引用形态不定（相对 css/、绝对 /、裸 basename）；basename 是 sha 唯一名，按名替换最稳。
+        const pair = [[from, to], [basename(from), basename(to)]];
+        for (const [needle, replacement] of pair) {
+          if (text.includes(needle)) { text = text.split(needle).join(replacement); changed = true; }
+        }
+      }
+      if (changed) writeFileSync(file, text);
+    }
+  }
+
+  // 素材清单同步：路径/字节/SHA 以压缩后为准，并记录 P 来源（不冒充 C1 口径）。
+  const manifestPath = join(root, ASSET_MANIFEST);
+  if (existsSync(manifestPath)) {
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    const renameOf = new Map(renames);
+    const rewrite = (item) => {
+      if (!item || typeof item.path !== 'string') return item;
+      const moved = renameOf.get(item.path);
+      if (!moved) return item;
+      const bytes = readFileSync(join(root, moved));
+      return { ...item, path: moved, bytes: bytes.length, sha256: byteDigest(bytes),
+        ...(moved.endsWith('.pack.woff2') ? { format: 'woff2' } : moved.endsWith('.webp') ? { format: 'webp' } : {}),
+        pCompressed: true };
+    };
+    manifest.assets = (manifest.assets ?? []).map(rewrite);
+    manifest.fonts = (manifest.fonts ?? []).map(rewrite);
+    delete manifest.version;
+    manifest.pCompressed = { quality, budgetBytes: P_DEFAULTS.budgetBytes };
+    manifest.version = sha256Hex(manifest);
+    writeFileSync(manifestPath, JSON.stringify(manifest));
+  }
+
+  for (const [from, to] of renames) mapping[from] = to;
+  return { mapping, images, fonts };
+}
+
+/** 字体无缺字核验：子集文字必须被子集后字体族联合覆盖。 */
+export function verifyCoverage(root, chars, fonts, python = 'python3') {
+  const charsFile = join(root, '.p-coverage-chars.txt');
+  writeFileSync(charsFile, chars);
+  try {
+    const facts = pythonRun(['coverage', charsFile, ...fonts.map((font) => join(root, font.path))], python);
+    requireP(facts.missing === 0, `字体子集缺字：缺 ${facts.missing} 字（如 ${(facts.missingSample ?? []).slice(0, 5).join(' ')}）`);
+    return facts;
+  } finally { rmSync(charsFile, { force: true }); }
+}
+
+export function directoryBytes(root) {
+  return walk(root).reduce((sum, path) => sum + statSync(join(root, path)).size, 0);
+}
+
+function recordJson(value) {
+  return Buffer.from(JSON.stringify(value, null, 2) + '\n');
+}
+
+export function runPCompress(options) {
+  const { approval, approvalVersion, output, translations } = options;
+  requireP(typeof output === 'string' && output, '缺 P 副本输出目录');
+  requireP(!existsSync(output) || lstatSync(output).isDirectory(), 'P 输出必须是未占用目录');
+  const checked = checkDesignApproved(approval, { ...options, expectedStage: 'D', expectedOutputKind: 'd-design-approved', expectedOutputVersion: approvalVersion });
+  requireP(checked.ok, checked.reason);
+  const binding = checked.manifest.binding;
+  requireP(typeof translations === 'string' && translations, '缺 B3 翻译表路径（--translations）');
+  const translationsBytes = readFileSync(translations);
+  const chars = subsetChars(translationsBytes.toString('utf8'));
+  const quality = options.quality == null ? P_DEFAULTS.quality : Number(options.quality);
+  requireP(Number.isInteger(quality) && quality >= 1 && quality <= 100, 'quality 必须是 1-100 整数');
+  const budgetBytes = options.budgetBytes == null ? P_DEFAULTS.budgetBytes : Number(options.budgetBytes);
+  requireP(Number.isSafeInteger(budgetBytes) && budgetBytes > 0, '预算必须是正整数');
+
+  // 主链字节不变：先取指纹，全程只读原成品，压缩完再复核。
+  const sourceRoot = resolve(options.pagePack);
+  const fingerprintBefore = Object.fromEntries(Object.entries(binding.files).map(([path, hash]) => [path, hash.sha256]));
+
+  const parent = dirname(resolve(output));
+  requireP(lstatSync(parent).isDirectory(), 'P 输出父路径必须是普通目录');
+  requireP(realpathSync(parent) !== realpathSync(sourceRoot) && !resolve(output).startsWith(realpathSync(sourceRoot) + sep), 'P 副本不能落在主链成品内');
+  const scratch = mkdtempSync(join(parent, '.p-writing-'));
+  try {
+    for (const [path, hash] of Object.entries(binding.files)) {
+      const rel = path.slice('page/'.length);
+      const source = join(sourceRoot, path);
+      const bytes = readFileSync(source);
+      requireP(byteDigest(bytes) === hash.sha256 && bytes.length === hash.bytes, '原成品 SHA 漂移：' + path);
+      const target = join(scratch, rel);
+      mkdirSync(dirname(target), { recursive: true });
+      writeFileSync(target, bytes);
+    }
+    const compressed = compressTree(scratch, { quality, chars, python: options.python });
+    const coverage = verifyCoverage(scratch, chars, compressed.fonts, options.python);
+
+    // 全语言预估（简中阶段）：图片含 C1 已导出的全部变体（单包内），字体子集已按全语言
+    // 文案计算；副本按单语言成品复制，故预估 = 实测字节 ×（1 + 其他语言页文本余量系数）。
+    // 余量系数取保守固定值 1 + 0.05 × (目标语言数 - 1)；语言数来自翻译表 targetLanguages。
+    let targetLanguages = [];
+    try { targetLanguages = JSON.parse(translationsBytes).targetLanguages ?? []; } catch { /* 形状非法时按单语 */ }
+    const actualBytes = directoryBytes(scratch);
+    const estimateBytes = Math.round(actualBytes * (1 + 0.05 * Math.max(0, targetLanguages.length - 1)));
+    const overBudget = estimateBytes > budgetBytes;
+    const breakdown = {
+      images: compressed.images.reduce((sum, item) => sum + (item.bytes ?? 0), 0),
+      fonts: compressed.fonts.reduce((sum, item) => sum + item.bytes, 0),
+      other: actualBytes - compressed.images.reduce((sum, item) => sum + (item.bytes ?? 0), 0) - compressed.fonts.reduce((sum, item) => sum + item.bytes, 0),
+    };
+
+    const reportBody = {
+      schema: P_SCHEMA,
+      binding: { approvalVersion, pageVersion: binding.pageVersion, checkDigest: binding.checkDigest, scopeVersion: binding.scopeVersion },
+      parameters: { quality, method: P_DEFAULTS.method, budgetBytes, maxMeanError: P_DEFAULTS.maxMeanError,
+        subsetTextSource: { translationsSha256: byteDigest(translationsBytes), chars: chars.length, targetLanguages } },
+      result: { actualBytes, estimateBytes, overBudget, breakdown, languages: targetLanguages.length || 1 },
+      subsetText: chars,
+      images: compressed.images,
+      fonts: compressed.fonts,
+      mapping: compressed.mapping,
+      coverage: { missing: coverage.missing, required: coverage.required },
+      sourceFiles: Object.fromEntries(Object.entries(binding.files).map(([path, hash]) => [path, hash.sha256])),
+    };
+    const version = sha256Hex({ ...reportBody, subsetText: undefined }) ;
+    const report = { ...reportBody, version };
+    const reportBytes = recordJson(report);
+    const record = buildStageRecord({
+      stage: 'P', round: 1, result: overBudget ? 'fail' : 'pass',
+      inputs: [{ kind: 'd-design-approved', version: approvalVersion, digest: checked.record.output.digest, scopeVersion: binding.scopeVersion }],
+      problems: overBudget ? [{ type: 'budget-exceeded', stage: 'P', detail: `预估 ${estimateBytes} 超过预算 ${budgetBytes}，请调 quality 或按语言拆目录` }] : [],
+      output: { kind: P_KIND, version, path: P_REPORT, digest: byteDigest(reportBytes) },
+    });
+    // 证据放在副本目录之外：evidence 目录与副本同级输出（--evidence），默认 parent/p-evidence。
+    const evidenceDir = resolve(options.evidence ?? join(parent, 'p-evidence'));
+    requireP(!existsSync(evidenceDir), 'P 证据目录已存在');
+    mkdirSync(evidenceDir, { recursive: true });
+    writeFileSync(join(evidenceDir, P_REPORT), reportBytes, { flag: 'wx' });
+    writeFileSync(join(evidenceDir, P_STAGE), recordJson(record), { flag: 'wx' });
+    writeFileSync(join(evidenceDir, 'size-evidence.json'), recordJson({
+      files: walk(scratch).map((path) => ({ path, bytes: statSync(join(scratch, path)).size, sha256: byteDigest(readFileSync(join(scratch, path))) })),
+      totalBytes: actualBytes,
+    }), { flag: 'wx' });
+
+    renameSync(scratch, resolve(output));
+
+    // 主链字节不变复核
+    for (const [path, sha] of Object.entries(fingerprintBefore)) {
+      const bytes = readFileSync(join(sourceRoot, path));
+      requireP(byteDigest(bytes) === sha, '主链成品被改动：' + path);
+    }
+    if (!overBudget) {
+      const verified = checkPEntry(join(evidenceDir, P_STAGE), { ...options, expectedOutputVersion: version, copyDir: resolve(output) });
+      requireP(verified.ok, verified.reason);
+    }
+    return { status: overBudget ? 'fail' : 'pass', version, copyDir: resolve(output), evidenceDir,
+      stagePath: join(evidenceDir, P_STAGE), actualBytes, estimateBytes, budgetBytes,
+      ...(overBudget ? { reason: '预估体积超过预算，停下等人处理' } : {}) };
+  } finally { rmSync(scratch, { recursive: true, force: true }); }
+}
+
+/** xdsite:build 重压：按 P 记录参数对 product/ 副本原地重压，返回实际字节。 */
+export function recompressWithParams(root, record, { python } = {}) {
+  const { parameters, subsetText } = record;
+  requireP(parameters && typeof subsetText === 'string', 'P 记录缺参数或子集文字');
+  compressTree(root, { quality: parameters.quality, chars: subsetText, python, maxMeanError: parameters.maxMeanError });
+  return directoryBytes(root);
+}
+
+export function checkPEntry(recordPath, options = {}) {
+  try {
+    requireP(isDigest(options.expectedOutputVersion), '必须外传 P 版本');
+    const root = dirname(resolve(recordPath));
+    const record = JSON.parse(readFileSync(join(root, P_STAGE), 'utf8'));
+    const { version: recordVersion, ...stageBody } = record;
+    requireP(recordVersion === sha256Hex(stageBody) && record.stage === 'P' && record.result === 'pass', 'P 环节记录损坏或未通过');
+    const reportBytes = readFileSync(join(root, P_REPORT));
+    const report = JSON.parse(reportBytes);
+    const { version, subsetText, ...reportBody } = report;
+    requireP(version === options.expectedOutputVersion && version === sha256Hex({ ...reportBody, subsetText: undefined })
+      && record.output.kind === P_KIND && record.output.version === version && record.output.digest === byteDigest(reportBytes),
+      'P 压缩报告与环节记录不一致');
+    requireP(report.schema === P_SCHEMA && report.result.overBudget === false, 'P 报告超预算或未通过');
+    if (options.copyDir) {
+      const copyRoot = resolve(options.copyDir);
+      requireP(realpathSync(copyRoot) === copyRoot && lstatSync(copyRoot).isDirectory(), 'P 副本目录不合法');
+      // 副本不许残留未压缩原图/原字体：所有压缩映射目标存在，源文件已移除。
+      // 原地压缩（from===to，C1 素材本身是 webp）时源即产物，不要求源缺席。
+      for (const [from, to] of Object.entries(report.mapping)) {
+        if (from !== to) requireP(!existsSync(join(copyRoot, from)), '副本残留未压缩源文件：' + from);
+        requireP(existsSync(join(copyRoot, to)), '副本缺压缩产物：' + to);
+      }
+      for (const font of report.fonts) {
+        const bytes = readFileSync(join(copyRoot, font.path));
+        requireP(byteDigest(bytes) === font.sha256, '副本字体 SHA 漂移：' + font.path);
+      }
+      // 压缩产物字节级复核：原地压缩项也必须与报告 SHA 一致（webp 原地压缩后字节已变）。
+      for (const image of report.images) {
+        if (image.action !== 'compressed' || !image.sha256) continue;
+        const bytes = readFileSync(join(copyRoot, image.path));
+        requireP(byteDigest(bytes) === image.sha256, '副本图片 SHA 漂移：' + image.path);
+      }
+    }
+    return { ok: true, record, report };
+  } catch (error) {
+    return { ok: false, reason: 'P 验包失败：' + error.message };
+  }
+}

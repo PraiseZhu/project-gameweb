@@ -90,14 +90,58 @@ function applyButtonAction(config, card, value, style, inventories) {
     } else if (choice === 'next-section') {
       config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'next-section' } };
     } else if (choice === 'open-modal') {
-      if (!value.modal) throw new StoppedError('answer-invalid', `${card.id} 需要 modal`);
-      config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'open-modal', target: value.modal } };
+      // 语言分流弹层：value.modal 可传对象 {target, langTargets}
+      // （同一按钮按页面语言打开不同弹层；语言未命中即该语言无动作，issue #231 决办）。
+      const modal = typeof value.modal === 'object' && value.modal ? value.modal.target : value.modal;
+      if (!modal) throw new StoppedError('answer-invalid', `${card.id} 需要 modal`);
+      const action = { type: 'open-modal', target: modal };
+      if (typeof value.modal === 'object' && value.modal?.langTargets) {
+        const langTargets = value.modal.langTargets;
+        if (Object.prototype.hasOwnProperty.call(langTargets, modal)) {
+          throw new StoppedError('answer-invalid', `${card.id} modal 需要引用键，不是语言码`);
+        }
+        const targets = [...new Set([modal, ...Object.values(langTargets)])];
+        action.targets = targets;
+        delete action.target;
+        action.langTargets = { ...langTargets };
+      }
+      config.bindings[ref] = { ...(config.bindings[ref] || {}), action };
     } else if (choice === 'next-page' || choice === 'previous-page') {
       if (!value.switch) throw new StoppedError('answer-invalid', `${card.id} 需要 switch`);
       config.bindings[ref] = {
         ...(config.bindings[ref] || {}),
         action: { type: choice, target: value.switch },
       };
+    } else if (choice === 'close-modal') {
+      // issue #236 决办：关闭按钮是标准弹窗交互，target 指向所在弹窗
+      if (!value.modal) throw new StoppedError('answer-invalid', `${card.id} 需要 modal（所在弹窗）`);
+      config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'close-modal', target: value.modal } };
+    } else if (choice === 'set-state') {
+      // issue #236 决办：把目标设为固定状态值，目标/属性/值必须显式回答。
+      // 来回切换（勾选框）不走 set-state，用 toggle-state。
+      if (!value.target || typeof value.property !== 'string' || !value.property || typeof value.value !== 'string' || !value.value) {
+        throw new StoppedError('answer-invalid', `${card.id} 需要 target、property、value`);
+      }
+      config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'set-state', target: value.target, property: value.property, value: value.value } };
+    } else if (choice === 'toggle-state') {
+      // issue #236 决办：勾选框来回切换——显式 toggle 语义，不带固定 value；
+      // 每次点击按变体轴顺序进到下一态，最后一态回到第一态。
+      if (!value.target || typeof value.property !== 'string' || !value.property) {
+        throw new StoppedError('answer-invalid', `${card.id} 需要 target、property`);
+      }
+      if (Object.hasOwn(value, 'value')) {
+        throw new StoppedError('answer-invalid', `${card.id} toggle-state 不带 value；要固定目标值请用 set-state`);
+      }
+      config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'toggle-state', target: value.target, property: value.property } };
+    } else if (choice === 'play-video') {
+      // issue #236 决办：弹窗内播放视频，地址走集中配置 config.videos；null 为缺值占位
+      const key = value.videoKey;
+      if (typeof key !== 'string' || !key.trim()) throw new StoppedError('answer-invalid', `${card.id} 需要 videoKey`);
+      if (!config.videos) config.videos = {};
+      const url = Object.hasOwn(value, 'url') ? value.url : null;
+      if (isTestUrl(url)) throw new StoppedError('answer-invalid', '视频地址不能使用测试地址');
+      config.videos[key] = { url };
+      config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'play-video', key } };
     } else if (choice === 'copy-text') {
       if (typeof value.value !== 'string') throw new StoppedError('answer-invalid', `${card.id} 需要 value`);
       config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'copy-text', value: value.value } };

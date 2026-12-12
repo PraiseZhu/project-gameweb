@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { compareOnePage } from '../../../stop1-figma-pixel/tool/src/one-page-pixel.mjs';
 import { endFile, byteDigest, checkHandoff, PACK_FILES } from '../handoff-check.mjs';
-import { sha256Hex } from '../canonical.mjs';
+import { sha256Hex, strictIsoTime } from '../canonical.mjs';
 import { checkPage } from '../c-page-check.mjs';
 import { buildStageRecord } from '../stage-record.mjs';
 import { auditStatic, finding, usesData } from './static-audit.mjs';
@@ -26,9 +26,68 @@ import { verifyInstanceReferences } from '../c-references.mjs';
 
 const json = (value) => Buffer.from(JSON.stringify(value, null, 2) + '\n');
 
+const REQUIRED_WAIVER_KEYS = ['target', 'reason', 'decidedBy', 'decidedAt'];
+
+export function applyWaiver(waiver, findings, pixels) {
+  if (!waiver || typeof waiver !== 'object' || Array.isArray(waiver)) throw new Error('豁免必须是对象');
+  for (const key of REQUIRED_WAIVER_KEYS) {
+    if (typeof waiver[key] !== 'string' || !waiver[key].trim()) throw new Error('豁免缺必填字段：' + key);
+  }
+  if (!strictIsoTime(waiver.decidedAt)) {
+    throw new Error('豁免 decidedAt 必须是严格 ISO 时间（带时区、字段不得被归一）');
+  }
+  // 三点证明缺一不可（用户决办原文要件）。
+  if (waiver.geometryAligned !== true || !Number.isFinite(waiver.geometryMaxErrorPx) || waiver.geometryMaxErrorPx > 0.5) {
+    throw new Error('豁免缺几何对齐证明（geometryAligned + geometryMaxErrorPx ≤ 0.5）：' + waiver.target);
+  }
+  if (waiver.rasterizationDifference !== true) throw new Error('豁免缺光栅差异来源证明：' + waiver.target);
+  if (waiver.previewFlagRequired !== true) throw new Error('豁免缺预览页显著标注承诺：' + waiver.target);
+  // reason 必须实质说明三点，不接受空套话。
+  const reason = String(waiver.reason);
+  if (reason.length < 40 || !/光栅|Figma|Chrome/.test(reason) || !/用户|人/.test(reason)) {
+    throw new Error('豁免 reason 必须说明几何对齐、光栅差异来源与用户确认：' + waiver.target);
+  }
+  const id = 'D04:' + waiver.target;
+  const target = findings.find((row) => row.id === id);
+  if (!target) throw new Error('豁免目标不存在：' + id);
+  if (target.status !== 'fail') throw new Error('豁免目标不是 fail，不需要豁免：' + id + '（' + target.status + '）');
+  const geometryKey = 'D04:' + waiver.target + ':geometry';
+  if (findings.some((row) => row.id === geometryKey && row.status === 'fail')) {
+    throw new Error('豁免目标几何核验失败，不允许豁免：' + id);
+  }
+  // 已人工复核状态（A-v1.24 A16）：reviewedBy/reviewedAt 成对可选，
+  // 标明差异已被人在 QA 预览页核过。两者缺其一即拒绝，时间不合法同样拒绝；
+  // 未复核豁免照旧显示醒目红色横幅，复核不能靠缺省偷偷发生。
+  const hasReviewedBy = typeof waiver.reviewedBy === 'string' && waiver.reviewedBy.trim();
+  const hasReviewedAt = typeof waiver.reviewedAt === 'string' && waiver.reviewedAt.trim();
+  if (Boolean(hasReviewedBy) !== Boolean(hasReviewedAt)) {
+    throw new Error('豁免复核标记 reviewedBy/reviewedAt 必须成对出现：' + waiver.target);
+  }
+  if (hasReviewedAt && !strictIsoTime(waiver.reviewedAt)) {
+    throw new Error('豁免 reviewedAt 必须是严格 ISO 时间（带时区、字段不得被归一）');
+  }
+  const marker = {
+    kind: 'manual-waiver-with-reason',
+    reason,
+    decidedBy: waiver.decidedBy.trim(),
+    decidedAt: waiver.decidedAt.trim(),
+    geometryMaxErrorPx: waiver.geometryMaxErrorPx,
+    previewFlagRequired: true,
+    originalStatus: 'fail',
+    ...(hasReviewedBy ? { reviewedBy: waiver.reviewedBy.trim(), reviewedAt: waiver.reviewedAt.trim() } : {}),
+    artifacts: target.detail && typeof target.detail === 'object' ? { ...target.detail } : undefined,
+  };
+  const [screenId, caseId, domId] = waiver.target.split(':');
+  const pixel = pixels.find((item) => item.screenId === screenId && item.caseId === caseId && item.domId === domId);
+  if (!pixel) throw new Error('豁免目标缺像素报告：' + id);
+  pixel.status = 'pass';
+  pixel.waiver = { ...marker };
+  target.status = 'pass';
+  target.detail = { ...(typeof target.detail === 'object' && target.detail ? target.detail : {}), waiver: { ...marker } };
+}
+
 export const notRunOf = (findings) => CHECKS.filter((check) => findings.some((row) => row.check === check && row.status === 'not_run'))
   .map((check) => ({ check, targets: [...new Set(findings.filter((row) => row.check === check && row.status === 'not_run').map((row) => row.target.split(':').slice(0, 2).join(':')))].slice(0, 8) }));
-
 async function auditRound(options, round) {
   const { pack, scopeVersion, expectVersion, out } = options;
   const product = checkPage({ pack, scopeVersion, expectVersion });
@@ -91,7 +150,7 @@ async function auditRound(options, round) {
     } else findings.push(finding('D02', 'handoff', 'not_run', checked.message ?? 'B3 不属于这份 C2'));
   } else findings.push(finding('D02', 'handoff', 'not_run', '需要同版 B3 清单独立对账，不能仅凭 C2 追溯自证'));
   let references = [];
-  try { references = checkedReferences(options.references, options.referencesSha256, meta, pack, findings, tweaks, fileVersion, config, referenceInventories, JSON.parse(obligationBytes ?? 'null')); }
+  try { references = checkedReferences(options.references, options.referencesSha256, meta, pack, findings, tweaks, fileVersion, config, referenceInventories, JSON.parse(obligationBytes ?? 'null'), referenceHandoff?.payloads?.has(PACK_FILES.translations) ? JSON.parse(referenceHandoff.payloads.get(PACK_FILES.translations)) : null); }
   catch (error) { findings.push(finding('D04', 'references', 'not_run', error.message)); }
   let navigationSelection;
   const navigationCases=references.filter(item=>item.navigationSelection);
@@ -176,12 +235,32 @@ async function auditRound(options, round) {
         if (indicator) assertNavigationRegions(indicator.plans,[...ready.liveText.map(row=>row.rect),...item.approved.map(row=>row.rect)]);
         if (nav) assertNavigationRegions(nav.plans,[...ready.liveText.map(row=>row.rect),...item.approved.map(row=>row.rect)]);
         const binding = sha256Hex({ page: meta.version, index: options.referencesSha256, scopeVersion, screen: item.domId, state: item.caseId, target: target.domId, ready });
-        const textMasks = target.region || item.panelSize ? [] : ready.liveText.map((proof) => ({ rect: proof.rect,
+        // live 文本遮罩同时适用于整屏和关键局部复比：参考图是 Figma 轮廓文字，
+        // 浏览器是 live 排版，两者光栅不可逐像素一致（issue #231-4）。遮罩矩形
+        // 为整屏坐标，compareOnePage 在局部复比时平移进裁剪框并拒绝跨区域遮罩。
+        const textMasks = item.panelSize ? [] : ready.liveText.map((proof) => ({ rect: proof.rect,
           evidence: { binding, kind: 'live-text', result: 'pass', domId: proof.domId, digest: sha256Hex(proof) } }));
+        // ownTextDomIds：区域目标自身后代 live 文本——结构上不可逐像素比较，不计外来遮罩
+        // 面积上限（issue #231-4；满文字小按钮本就无法做文字像素核验，责任由 D02/字体承接）。
+        const targetMeta = target.domId !== item.domId
+          ? meta.nodes.find((row) => row.domId === target.domId && row.end === item.end) : null;
+        // issue #251：弹窗整帧复比时，弹窗后代的 live 文本同为「区域自身文字」——
+        // 弹窗本来就以文字为主（预约条款/表单），按外来遮罩计 40% 上限会把合法
+        // 文字对话框整块打成 not_run。责任承接与区域复比相同：liveTextProof 验证
+        // + 元素盒几何核验 + D02/字体。
+        const overlayHost = item.overlayId
+          ? meta.nodes.find((row) => row.domId === item.overlayId && row.end === item.end) : null;
+        const ownTextDomIds = targetMeta
+          ? meta.nodes.filter((row) => row.end === item.end && row.text?.trim() && (row.ancestors ?? []).includes(targetMeta.nodeId))
+              .map((row) => row.domId)
+          : overlayHost
+            ? meta.nodes.filter((row) => row.end === item.end && row.text?.trim() && (row.ancestors ?? []).includes(overlayHost.nodeId))
+                .map((row) => row.domId)
+            : [];
         const designMasks = target.region || item.panelSize ? [] : item.approved.map(({ domId, rect, digest }) => ({ rect,
           evidence:{ binding, kind:'designer-confirmed', domId, digest } }));
         return { ...await compareOnePage({ reference: item.reference, screenshot, region: target.region,
-          referenceSha256: item.sha256, viewport: item.viewport, imageSize:item.panelSize, textMasks, designMasks, binding,
+          referenceSha256: item.sha256, viewport: item.viewport, imageSize:item.panelSize, textMasks, designMasks, binding, ownTextDomIds,
           write: (name, bytes) => write('pixels/' + item.domId + '/' + item.caseId + '/' + target.domId + '/' + name, bytes) }),
         domId: target.domId, caseId: item.caseId, screenId: item.domId, viewport: item.viewport, region: target.region, ready,
           ...(item.evidenceType ? { evidenceType:item.evidenceType } : {}) };
@@ -209,11 +288,19 @@ async function auditRound(options, round) {
   }
   for (const [id, action] of Object.entries(config?.actions ?? {})) {
     const supported = ['go-section', 'next-section', 'open-modal', 'open-menu', 'toggle-menu', 'close-modal', 'close-menu',
-      'next-page', 'previous-page', 'open-link', 'show-target', 'hide-target', 'set-state', 'copy-text'];
+      'next-page', 'previous-page', 'open-link', 'show-target', 'hide-target', 'set-state', 'toggle-state', 'copy-text', 'play-video'];
     const covered = ['next-page','previous-page'].includes(action.type) ? expectedPaging.some((row) => row.actionId === id)
       : findings.some((row) => row.detail?.actionId === id);
     if (!supported.includes(action.type) || !covered) {
-      findings.push(finding('D08', id + ':action', 'not_run', '未能进入并实测已声明动作：' + action.type));
+      const domId = id.endsWith('-toggle') ? id.slice(0, -'-toggle'.length) : id;
+      const node = (meta.nodes ?? []).find((row) => row.domId === domId);
+      const host = (node?.ancestors ?? []).map((nodeId) => (meta.nodes ?? []).find((row) => row.end === node?.end && row.nodeId === nodeId && row.role === 'modal')).filter(Boolean).at(-1);
+      const opensHost = (item) => item?.type === 'open-modal' && ((item.targets ?? []).includes(host?.domId)
+        || Object.values(item.langTargets ?? {}).includes(host?.domId));
+      const reachable = !host || Object.values(config.actions).some(opensHost);
+      findings.push(reachable
+        ? finding('D08', id + ':action', 'not_run', '未能进入并实测已声明动作：' + action.type)
+        : finding('D08', id + ':action', 'n_a', '所在弹层没有打开它的动作，控件不可达：' + host.domId));
     }
   }
   for (const { owner,sampleId } of requiredTouchPaging(meta,config,samples)) {
@@ -243,6 +330,22 @@ async function auditRound(options, round) {
   } else {
     findings.push(finding('D13','obligations','not_run','缺已核验 B3 的独立义务清单'));
   }
+  // manual-waiver-with-reason 官方通道（issue #231 决办）：豁免必须逐条绑定 D04 像素
+  // fail 目标，三点证明齐——几何误差 ≤0.5px（geometryAligned）、差异来源为
+  // Figma 与 Chrome 光栅差异（rasterizationDifference）、预览页显著标注由人复核
+  // （previewFlagRequired）——且用户确认（decidedBy/decidedAt）。豁免不改变实测量，
+  // 只改判定；详情保留 originalStatus 与 diff 图路径供复核。
+  let waiverEvidence;
+  if (options.waivers?.length) {
+    // 同一 target 重复行直接拒绝（写入端与验收端同口径，A16 复审加固）：
+    // 重复意味着复核状态可能冲突，不能静默只生效一行。
+    const targets = options.waivers.map((row) => row?.target);
+    if (new Set(targets).size !== targets.length) throw new Error('豁免清单存在重复 target，拒绝写入');
+    for (const waiver of options.waivers) {
+      applyWaiver(waiver, findings, browser.screenshots);
+    }
+    waiverEvidence = { source: write('waivers.json', json(options.waivers)) };
+  }
   for (const check of CHECKS.slice(0, -1)) if (!findings.some((row) => row.check === check)) findings.push(finding(check, 'coverage', 'not_run', '缺适用场景或实跑证据'));
   const problems = findings.filter((row) => !['pass', 'n_a'].includes(row.status));
   findings.push(finding('D13', 'coverage', problems.length ? 'fail' : 'pass', { unresolved: problems.map((row) => row.id) }));
@@ -251,8 +354,14 @@ async function auditRound(options, round) {
   const current = checkPage({ pack, scopeVersion, expectVersion });
   if (!current.ok) throw new Error('检查期间成品改变：' + current.reason);
   const notRun = notRunOf(findings);
+  // 外语分流弹窗核验义务（issue #251 后续批）：C3 已完成开层/懒加载/几何结构核验，
+  // 像素核验因基础语言页缺外语真实字形而移交 E。机器可核清单进报告体，
+  // E 的 runEBuild/闭环闸必须逐条消费，缺一条即 build 失败，绝不允许静默跳过。
+  const deferredOverlayProofs = browser.deferredOverlays ?? [];
   const body = { schema: 'onepage-c-single-page/v1', status: problems.length ? 'fail' : 'pass', notRun, round,
-    pageVersion: meta.version, scopeVersion, files: meta.files, findings, ...(obligations ? {obligations} : {}), ...(navigationSelection ? {navigationSelection} : {}), ...(indicatorEvidence ? {indicatorEvidence} : {}), pagingSamples, motionSkipped, coverage: summarizeChecks(findings), evidence: { ...evidence }, pixels: browser.screenshots };
+    ...(waiverEvidence ? { waivers: waiverEvidence } : {}),
+    pageVersion: meta.version, scopeVersion, files: meta.files, findings, ...(obligations ? {obligations} : {}), ...(navigationSelection ? {navigationSelection} : {}), ...(indicatorEvidence ? {indicatorEvidence} : {}), pagingSamples, motionSkipped, coverage: summarizeChecks(findings), evidence: { ...evidence }, pixels: browser.screenshots,
+    ...(deferredOverlayProofs.length ? { deferredOverlayProofs } : {}) };
   const version = sha256Hex(body);
   write(REPORT, json({ ...body, version }));
   const stage = json(buildStageRecord({ stage: 'C', round: round + 1, inputs: inputBinding(meta),

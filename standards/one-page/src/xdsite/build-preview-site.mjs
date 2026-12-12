@@ -9,6 +9,7 @@ import { isolatedOutputRoot } from '../e-multilang/e-build.mjs';
 import { checkFApproved } from '../f-proof.mjs';
 import { byteDigest, endFile, HANDOFF_CONSUMER, PACK_FILES } from '../handoff-check.mjs';
 import { buildDebugUi, compactContract } from '../debug-data.mjs';
+import { recompressWithParams, P_REPORT, P_DEFAULTS } from '../p-compress/p-compress.mjs';
 
 export const SITE_MANIFEST = 'xdsite-manifest.json';
 const preview = new URL('../../xdsite/',import.meta.url);
@@ -36,14 +37,19 @@ export function inspectSiteSource(options) {
     const path = plainPath(options[key]);
     need(!path.split('/').some((part) => /^xdsite-deploy\.r\d+$/.test(part)), '不能消费 xdsite 副本');
   }
-  const { meta,targets,b3,inputs } = checkInputs(options);
+  const { meta,targets,b3,inputs,overlayObligations } = checkInputs(options);
   const base = inspectAcceptance(options);
+  // 单语预览轮：用户定「简中做完 → P 压缩 → 部署 xdsite 给人看 → 再做多语言」。
+  // 显式传 monolingualPreview 才允许绕过 E/F：只消费 D 凭证 + 基础语言成品，
+  // manifest 明确标记 monolingualPreview 并随带未消化的外语义务清单——
+  // 终审签发（approveXdsite）拒绝此类轮次，deferred 义务不因走过此路而消掉。
+  const monolingual = options.monolingualPreview === true || (typeof options.monolingualPreview === 'string' && options.monolingualPreview !== '' && options.monolingualPreview !== 'false');
   let root = options.pagePack;
   let approval = inputs[0];
   let files = base.binding.files;
   let languages = [meta.baseLanguage];
   let guide;
-  if (targets.length) {
+  if (targets.length && !monolingual) {
     const checked = checkFApproved(options.fRecord,{ ...options,expectedStage:'F',expectedOutputVersion:options.fVersion });
     need(checked.ok,checked.reason);
     ({ files,languages } = checked.manifest.binding);
@@ -54,6 +60,7 @@ export function inspectSiteSource(options) {
     approval = { kind,version,digest,scopeVersion:options.scopeVersion };
   } else {
     need(!['eRecord','eVersion','fRecord','fVersion','stripRecord','stripVersion'].some((key) => options[key] !== undefined), '单语不能消费 E/F');
+    if (monolingual) need(languages.length === 1, '单语预览轮只含基础语言');
   }
   const actual = fileHashes(join(root,'page'));
   need(equal(files,Object.fromEntries(Object.entries(actual).map(([path,hash]) => ['page/' + path,hash]))), '原成品文件集合或 SHA 漂移');
@@ -71,7 +78,18 @@ export function inspectSiteSource(options) {
     ...(guide ? { languages,guide } : {}) };
   const sources = paths.filter((key) => options[key]).map((key) => ['approval','check','eRecord','fRecord','stripRecord'].includes(key)
     ? dirname(resolve(options[key])) : resolve(options[key]));
-  return { binding,fingerprint,config,samples,root,sources };
+  let compression;
+  if (options.pRecord) {
+    const pRoot = plainPath(options.pRecord);
+    const report = JSON.parse(readRegular(pRoot,P_REPORT));
+    const { version,subsetText } = report;
+    need(version === options.pVersion && report.schema === 'onepage-p-preview-compress/v1' && report.result?.overBudget === false
+      && typeof subsetText === 'string' && subsetText.length > 0,'P 压缩报告版本或内容不符');
+    need(report.binding?.pageVersion === binding.pageVersion,'P 报告不绑定当前成品版本');
+    compression = { parameters:report.parameters,subsetText,estimateBytes:report.result.estimateBytes,budgetBytes:report.parameters?.budgetBytes ?? P_DEFAULTS.budgetBytes };
+  }
+  return { binding,fingerprint,config,samples,root,sources,...(compression ? { compression } : {}),
+    ...(monolingual ? { monolingualPreview:true,deferredForeignObligations:overlayObligations ?? [] } : {}) };
 }
 
 export function inspectRound(directory) {
@@ -84,7 +102,15 @@ export function inspectRound(directory) {
   delete files[SITE_MANIFEST];
   need(manifest.schema === 'onepage-xdsite-preview/v1' && manifest.round === Number(match[1])
     && sha256Hex(manifest.binding) === manifest.fingerprint && equal(files,manifest.files), '预览清单或文件集合/SHA 漂移');
-  need(equal(Object.fromEntries(Object.entries(files).filter(([key]) => key.startsWith('assets/product/'))
+  if (manifest.monolingualPreview === true) {
+    need(manifest.binding.languages.length === 1, '单语预览轮语言集合不合法');
+    need(Array.isArray(manifest.deferredForeignObligations), '单语预览轮缺外语义务清单');
+  }
+  if (manifest.compression) {
+    need(manifest.compression.actualBytes <= manifest.compression.estimateBytes && manifest.compression.actualBytes <= manifest.compression.budgetBytes,
+      '压缩副本超出 P 预估或预算');
+    need(Object.entries(files).some(([key]) => key.startsWith('assets/product/')),'压缩副本缺成品文件');
+  } else need(equal(Object.fromEntries(Object.entries(files).filter(([key]) => key.startsWith('assets/product/'))
     .map(([path,value]) => ['page/' + path.slice('assets/product/'.length),value])),manifest.binding.files), '副本与已验原成品不一致');
   return { roundDir,manifest,manifestSha256:byteDigest(bytes) };
 }
@@ -111,9 +137,28 @@ export function buildPreviewSite(options) {
         need(hash.bytes === bytes.length && hash.sha256 === byteDigest(bytes),'复制期间原成品漂移：' + file);
         put('assets/product/' + file.slice(5),bytes);
       }
+      let compressionEvidence;
+      if (source.compression) {
+        const productDir = join(scratch,'assets/product');
+        recompressWithParams(productDir,{ parameters:source.compression.parameters,subsetText:source.compression.subsetText },{ python:options.python });
+        const measure = (dir,prefix='') => {
+          let total = 0;
+          for (const name of readdirSync(dir)) {
+            const stat = lstatSync(join(dir,name));
+            total += stat.isDirectory() ? measure(join(dir,name)) : stat.size;
+          }
+          return total;
+        };
+        const actualBytes = measure(productDir);
+        need(actualBytes <= source.compression.estimateBytes && actualBytes <= source.compression.budgetBytes,
+          'XD Site 重压结果超出 P 预估或预算：实际 ' + actualBytes + '，预估 ' + source.compression.estimateBytes + '，预算 ' + source.compression.budgetBytes);
+        compressionEvidence = { estimateBytes:source.compression.estimateBytes,budgetBytes:source.compression.budgetBytes,actualBytes,parameters:source.compression.parameters };
+      }
       for (const [file,bytes] of previewShellFiles({ ...source.config,siteRound:round },source.samples)) put('assets/qa-preview/' + file,bytes);
       put('worker-template.js',readFileSync(new URL('worker-template.js',preview)));
-      const manifest = { schema:'onepage-xdsite-preview/v1',round,binding:source.binding,fingerprint:source.fingerprint,files:fileHashes(scratch) };
+      const manifest = { schema:'onepage-xdsite-preview/v1',round,binding:source.binding,fingerprint:source.fingerprint,
+        ...(source.monolingualPreview ? { monolingualPreview:true,deferredForeignObligations:source.deferredForeignObligations } : {}),
+        ...(compressionEvidence ? { compression:compressionEvidence } : {}),files:fileHashes(scratch) };
       const bytes = json(manifest);
       put(SITE_MANIFEST,bytes);
       need(inspectSiteSource(options).fingerprint === source.fingerprint,'构建期间原验收凭证漂移');

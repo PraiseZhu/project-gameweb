@@ -1725,7 +1725,7 @@ test('G5 C3 到 D/C4 的双端实例面板贯通，含 W2 单页禁用与变体�
           node(p+'5','tab/乙@for=switch/比赛',x+170,110,110,60)];
         const optionB=index?[]:[
           node('70:1','bg/底图',0,0,3840,2160,[]),
-          node('70:7','状态@field=badge',1000,900,100,40,[],{type:'TEXT',characters:'首页',style:{fontFamily:'One Page Fixture',fontWeight:400}}),
+          node('70:7','状态@field=badge',1000,900,100,40,[],{type:'TEXT',characters:'首页',style:{fontFamily:'One Page Fixture',fontWeight:400,fontSize:32,lineHeightPx:38}}),
           node('70:2','switch/单页',600,600,120,80,[node('70:3','grp/内容',600,600,80,60)]),
           node('70:4','btn/后页',800,800,8,8,[node('70:5','img/箭头',800,800,8,8,
             [node('70:6','shape',800,800,8,8,[],{type:'VECTOR',fills:[{type:'SOLID'}]})])]),
@@ -1735,7 +1735,7 @@ test('G5 C3 到 D/C4 的双端实例面板贯通，含 W2 单页禁用与变体�
           const left=x+40+i*470;
           const art=i===1&&!index?[node('10:3','img/矢量',left+10,810,8,8,[
             node('10:4','shape',left+10,810,8,8,[],{type:'VECTOR',fills:[{type:'SOLID'}]})]),
-            node('70:8','变体标记@field=badge',left+30,820,40,20,[],{type:'TEXT',characters:'',style:{fontFamily:'One Page Fixture',fontWeight:400}})]:[];
+            node('70:8','变体标记@field=badge',left+30,820,40,20,[],{type:'TEXT',characters:'',style:{fontFamily:'One Page Fixture',fontWeight:400,fontSize:16,lineHeightPx:19}})]:[];
           return node(s+(i+1),'State='+value,left,800,400,340,art,{type:'COMPONENT'});
         });
         return [page,node(s+'0','switch/比赛',x+30,790,900,375,variants,

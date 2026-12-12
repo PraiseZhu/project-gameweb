@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {deriveObligations,diffObligations,obligationCards,isTestUrl} from '../src/obligations.mjs';
+import {deriveObligations,diffObligations,obligationCards,isTestUrl,languageLinkKey} from '../src/obligations.mjs';
 import {applyAnswers} from '../src/apply-answers.mjs';
 import {generateSamples} from '../src/data-contract.mjs';
 const scope = {scopeVersion:'a'.repeat(64),fileVersion:'123',languages:['cn','en']};
@@ -121,11 +121,18 @@ test('语言菜单的组件变体使用已确认的独立语言键', () => {
   const cards = obligationCards(derive(nodes,scopeRelations,{},attachments)).filter(card => card.object === 'language-action');
   const languages = new Map([['first','cn'],['second','en']]);
   assert.equal(cards.length,2);
+  // 语言行链接键唯一合法值是渲染散列键（A-v1.24 A9-6）：写键校验拒绝业务键，
+  // 这里按义务主体（本卡 evidence.subject 就是回放用的同一主体）算散列键作答。
+  const canonicalKeyOf = (card) => languageLinkKey(card.evidence.subject);
+  assert.ok(canonicalKeyOf(cards[0]).startsWith('language-'));
   const config = applyAnswers({questions:cards,answers:cards.map(card => {
     const lang = languages.get(card.locations[0].nodeId);
-    return {id:card.id,fingerprint:card.fingerprint,value:{key:'locale-'+lang,identity:lang,url:null}};
+    return {id:card.id,fingerprint:card.fingerprint,value:{key:canonicalKeyOf(card),identity:lang,url:null}};
   })});
   const rows = derive(nodes,scopeRelations,config,attachments).obligations.filter(row => row.kind === 'variant-action');
   assert.equal(rows.length,2);
-  assert.ok(rows.every(row => row.status === 'determined' && row.contract.action.key === 'locale-'+languages.get(row.subject.id)));
+  // 不同语言行落出不同散列键（先前列一行的业务键会在写键阶段被拒绝）
+  const keys = new Set(rows.map(row => row.contract.action.key));
+  assert.ok(rows.every(row => row.status === 'determined' && row.contract.action.key?.startsWith('language-')));
+  assert.equal(keys.size, 2, '两行语言入口各自独立键');
 });

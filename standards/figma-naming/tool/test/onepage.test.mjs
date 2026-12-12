@@ -100,6 +100,29 @@ test('next是可见屏相对动作，数字sec目标和冲突受校验',()=>{
   assert(has(compile([node('bad','btn/未知@action=missing')]),'ACTION_CONFIG'));
   assert(has(compile([node('bad','btn/脚本@action=x')],{actions:{x:{type:'eval',value:'evil'}}}),'ACTION_TYPE'));
 });
+test('toggle-state 编译链：目标解析、状态轴校验、禁带 value',()=>{
+  // 变体目标：组件集带 selected 轴（normal/highlight），实例勾选框为切换对象
+  const variantOn=node('v-on','selected=highlight',[],{type:'COMPONENT'});
+  const variantOff=node('v-off','selected=normal',[],{type:'COMPONENT'});
+  const set=node('set','btn/勾选按钮',[variantOn,variantOff],{type:'COMPONENT_SET',componentPropertyDefinitions:{selected:{type:'VARIANT',variantOptions:['highlight','normal']}}});
+  const check=node('chk','btn/勾选框',[],{type:'INSTANCE',componentId:'v-on'});
+  const mk=()=>node('shelf','货架',[page([check]),set]);
+  const configFor=(action)=>({bindings:{'node:chk':{action}}});
+  // 正例：合法目标+存在的状态轴，编译通过且规范化 targets
+  const inv=compileOnePage(mk(),{requestedNodeId:'page',config:configFor({type:'toggle-state',target:'btn/勾选框',property:'selected'})});
+  good(inv);
+  assert.equal(get(inv,'chk').action.type,'toggle-state');
+  assert.equal(get(inv,'chk').action.targets.length,1);
+  // 反例：带 value 必须拒（toggle 不带固定目标值）
+  const withValue=compileOnePage(mk(),{requestedNodeId:'page',config:configFor({type:'toggle-state',target:'btn/勾选框',property:'selected',value:'highlight'})});
+  assert(has(withValue,'ACTION_PARAMETER'));
+  // 反例：property 不存在于目标状态轴
+  const badProp=compileOnePage(mk(),{requestedNodeId:'page',config:configFor({type:'toggle-state',target:'btn/勾选框',property:'missing-axis'})});
+  assert(has(badProp,'ACTION_STATE'));
+  // 反例：语言/开合轴不得被 toggle 绕过
+  const badLang=compileOnePage(mk(),{requestedNodeId:'page',config:configFor({type:'toggle-state',target:'btn/勾选框',property:'lang'})});
+  assert(has(badLang,'ACTION_STATE'));
+});
 test('bindings 支持 component/node 身份键；找不到对象不报 TARGET',()=>{
   const claim=node('comp-claim','领取',[],{type:'COMPONENT'});
   const set=node('set','grp/领取组件',[claim],{type:'COMPONENT_SET'});
@@ -443,4 +466,67 @@ test('title 允许组件实例/母版；组件母版定义不误报页面落位�
   assert.equal(social.action.url, null);
   assert.equal(social.action.identity, undefined);
   assert.equal(has(badInv, 'ACTION_MISSING'), false);
+});
+test('open-modal 语言分流：langTargets 解析为 targets 内弹层，非法键/非弹层/未声明被拒（issue #231 决办）', () => {
+  const tw = node('modal-tw', 'modal/tw弹窗');
+  const kr = node('modal-kr', 'modal/kr弹窗');
+  const en = node('modal-en', 'modal/en弹窗');
+  const button = node('btn-book', 'btn/预约');
+  const pack = [tw, kr, en, button];
+  const config = { bindings: { 'node:btn-book': { action: {
+    type: 'open-modal',
+    targets: ['modal/tw弹窗', 'modal/kr弹窗', 'modal/en弹窗'],
+    langTargets: { tw: 'modal/tw弹窗', kr: 'modal/kr弹窗', en: 'modal/en弹窗' },
+  } } } };
+  const inv = compile(pack, config);
+  good(inv);
+  const action = get(inv, 'btn-book').action;
+  assert.equal(action.type, 'open-modal');
+  assert.equal(action.targets.length, 3);
+  assert.equal(action.langTargets.tw.id, 'modal-tw');
+  assert.equal(action.langTargets.kr.id, 'modal-kr');
+  assert.equal(action.langTargets.en.id, 'modal-en');
+  // cn 未命中即用户决定该语言无动作，langTargets 不含 cn 是合法形态
+  assert.equal(action.langTargets.cn, undefined);
+
+  // 非 open-modal 带 langTargets 被拒
+  assert(has(compile([node('b2', 'btn/其它@action=x')], { actions: { x: { type: 'next-section', langTargets: { tw: 'modal/tw弹窗' } } } }), 'ACTION_LANG_TARGETS'));
+  // langTargets 必须引用 targets 内的弹层：kr 弹层存在但未列入 targets → ACTION_LANG_TARGETS
+  const badTarget = compile([tw, kr, button], { bindings: { 'node:btn-book': { action: {
+    type: 'open-modal', targets: ['modal/tw弹窗'], langTargets: { tw: 'modal/tw弹窗', kr: 'modal/kr弹窗' },
+  } } } });
+  assert(has(badTarget, 'ACTION_LANG_TARGETS'));
+  // 引用的弹层在稿上不存在 → TARGET
+  const missingTarget = compile([tw, button], { bindings: { 'node:btn-book': { action: {
+    type: 'open-modal', targets: ['modal/tw弹窗'], langTargets: { kr: 'modal/kr弹窗' },
+  } } } });
+  assert(has(missingTarget, 'TARGET'));
+  // 语言码非法被拒
+  const badLang = compile([tw, button], { bindings: { 'node:btn-book': { action: {
+    type: 'open-modal', targets: ['modal/tw弹窗'], langTargets: { xx: 'modal/tw弹窗' },
+  } } } });
+  assert(has(badLang, 'ACTION_LANG_TARGETS'));
+  // langTargets 指向非 modal 被拒（resolve roles 限定 modal）
+  const notModal = compile([node('grp1', 'grp/面板'), button], { bindings: { 'node:btn-book': { action: {
+    type: 'open-modal', targets: ['grp/面板'], langTargets: { tw: 'grp/面板' },
+  } } } });
+  assert(has(notModal, 'TARGET'));
+});
+
+test('input 输入模拟绑定：只允许 copy 节点 + phone/email 类型（issue #231 决办 B）', () => {
+  const copy = node('copy-input', '请输入手机号', [], { type: 'TEXT' });
+  copy.text = { characters: '请输入手机号' };
+  const inv = compile([copy], { bindings: { 'node:copy-input': { input: { kind: 'phone' } } } });
+  good(inv);
+  assert.equal(get(inv, 'copy-input').input?.kind, 'phone');
+  // email 合法
+  const copy2 = node('copy-input2', '请输入邮箱', [], { type: 'TEXT' });
+  copy2.text = { characters: '请输入邮箱' };
+  assert.equal(get(compile([copy2], { bindings: { 'node:copy-input2': { input: { kind: 'email' } } } }), 'copy-input2')?.input?.kind, 'email');
+  // 非 copy 节点拒绝
+  assert(has(compile([node('btn-x', 'btn/按钮')], { bindings: { 'node:btn-x': { input: { kind: 'phone' } } } }), 'INPUT_BINDING'));
+  // 非法类型拒绝
+  assert(has(compile([copy], { bindings: { 'node:copy-input': { input: { kind: 'text' } } } }), 'INPUT_BINDING'));
+  // 非对象形态拒绝
+  assert(has(compile([copy], { bindings: { 'node:copy-input': { input: 'phone' } } }), 'INPUT_BINDING'));
 });

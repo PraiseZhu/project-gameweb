@@ -22,6 +22,7 @@
     "d:accept": "node bin/d-accept.mjs accept",
     "d:preview": "node bin/d-accept.mjs preview",
     "d:approve": "node bin/d-accept.mjs approve",
+    "p:compress": "node bin/p-compress.mjs",
     "e:build": "node bin/e-build.mjs",
     "f:accept": "node bin/f-accept.mjs accept",
     "f:preview": "node bin/f-accept.mjs preview",

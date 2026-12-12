@@ -24,6 +24,10 @@ export function runtime() {
   let overlay;
   let trigger;
   let overlayOutside = [];
+  // 嵌套菜单（弹层内的 dropmenu）开起时宿主弹层保持可见，overlay 指向菜单；
+  // 宿主身份与宿主外 inert 链暂存这里，菜单关闭后恢复宿主为当前弹层（issue #231）。
+  let menuHost = null;
+  let menuHostOutside = [];
   let transition = 0;
   let transitionTimer;
   let statusTimer;
@@ -268,7 +272,14 @@ export function runtime() {
     for (const node of overlayOutside) node.inert = false;
     overlayOutside = [];
     overlay = null;
-    root.classList.remove('is-locked');
+    if (menuHost) {
+      // 嵌套菜单关闭：回到宿主弹层，恢复宿主的 inert 链（宿主菜单链可同时并存多级时按最近一级恢复）。
+      overlay = menuHost;
+      overlayOutside = menuHostOutside;
+      menuHost = null;
+      menuHostOutside = [];
+    }
+    if (!overlay) root.classList.remove('is-locked');
     if (restore && visible(trigger)) trigger.focus({ preventScroll: true });
     trigger = null;
   }
@@ -325,7 +336,13 @@ export function runtime() {
   function openOverlay(node, opener) {
     if (!node || !node.closest('[data-device]') || node.closest('[data-device]') !== device) return;
     if (overlay === node) return;
-    closeOverlay(false);
+    // 菜单嵌在已开弹层内（预约弹窗里的区号菜单）：宿主弹层保持打开，菜单叠加在其上。
+    // 单弹层语义只对「弹层→另一个独立弹层」成立——后者不在当前弹层内才先关宿主（issue #231）。
+    const nestedMenu = node.hasAttribute('data-menu') && overlay && overlay.contains(node);
+    if (nestedMenu) {
+      // 记住宿主，但不关宿主、不解其 inert 链；菜单关闭时在 closeOverlay 恢复。
+      if (!menuHost) { menuHost = overlay; menuHostOutside = overlayOutside; overlayOutside = []; }
+    } else closeOverlay(false);
     overlay = node;
     trigger = opener;
     const menu = overlay.hasAttribute('data-menu');
@@ -785,7 +802,32 @@ export function runtime() {
       }
       case 'next-section': step(1, true); break;
       case 'next-page': case 'previous-page': targets.forEach((target) => carousel(target, action.type === 'next-page' ? 1 : -1)); break;
-      case 'open-modal': case 'open-menu': openOverlay(targets[0], button); break;
+      case 'open-modal': case 'open-menu': {
+        // 语言分流弹层：langTargets 命中当前页面语言才开对应弹层；
+        // 未命中（用户决定该语言无此动作）即无操作，不开 targets[0]（issue #231）。
+        const langTarget = action.langTargets ? get(own(action.langTargets, config.language)) : null;
+        const destination = action.langTargets ? langTarget : targets[0];
+        // 输入模拟提交门控（issue #231 决办 B）：从含模拟输入的弹层里点 open-modal
+        // 视为提交动作，先校验该弹层内全部模拟输入（phone 为 5-15 位数字，
+        // email 含 @ 与域内点），校验失败标红并阻止提交；输入过程自动清除标红。
+        if (destination && overlay && action.validateInputs) {
+          const inputs = [...overlay.querySelectorAll('input[data-input-kind]')];
+          if (inputs.length) {
+            let valid = true;
+            for (const input of inputs) {
+              const value = input.value.trim();
+              const ok = input.dataset.inputKind === 'email'
+                ? /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(value)
+                : /^[0-9+][0-9]{4,14}$/.test(value);
+              input.classList.toggle('input-invalid', !ok);
+              if (!ok) valid = false;
+            }
+            if (!valid) break;
+          }
+        }
+        openOverlay(destination, button);
+        break;
+      }
       case 'close-modal': case 'close-menu': if (targets.includes(overlay)) closeOverlay(); break;
       case 'toggle-menu': if (targets.includes(overlay)) closeOverlay(); else openOverlay(targets[0], button); break;
       case 'open-link':
@@ -793,9 +835,46 @@ export function runtime() {
         openLink(actionAddress(action.key), true);
         break;
       case 'copy-text': navigator.clipboard?.writeText(action.value).then(() => announce(messages[1]), () => {}); break;
+      case 'play-video': {
+        // issue #236 决办：视频热区在弹窗内原位播放，地址走集中配置 config.videos；
+        // 缺值（null/未配）即占位提示，不跳外链、不静默无反应。
+        const entry = own(config.videos, action.key);
+        const url = entry && typeof entry.url === 'string' ? http(entry.url) : null;
+        const existing = button.querySelector(':scope > [data-video-inline]');
+        if (existing) {
+          const media = existing.querySelector('video');
+          if (media?.paused) media.play().catch(() => {}); else media?.pause();
+          break;
+        }
+        if (!url) { announce(button.dataset.missingVideo || messages[0]); break; }
+        const wrap = document.createElement('span');
+        wrap.setAttribute('data-video-inline', '');
+        const media = document.createElement('video');
+        media.controls = true;
+        media.playsInline = true;
+        media.preload = 'metadata';
+        media.src = url.href;
+        wrap.appendChild(media);
+        button.appendChild(wrap);
+        media.play().catch(() => {});
+        break;
+      }
       case 'show-target': case 'hide-target': targets.forEach((target) => hide(target, action.type === 'hide-target')); images(device); break;
       case 'set-state': targets.forEach((target) => setVariant(target, action.value)); break;
+      case 'toggle-state': targets.forEach((target) => {
+        // issue #236 决办：勾选框的来回切换是显式的 toggle-state——点一次进下一态，再点回上一态。
+        // 循环顺序取宿主上画出的变体面顺序（design 变体轴的声明顺序经
+        // variantPlan 映射，同一轴上的两态/多态都按此循环）。与 set-state 严格区分：
+        // set-state 只负责把状态设为配置 value（State=win 这类固定目标），不轮转。
+        const faces = [...target.children].filter((child) => child.hasAttribute('data-variant-value'));
+        if (!faces.length) return;
+        const index = faces.findIndex((child) => child.dataset.variantValue === target.dataset.state);
+        setVariant(target, faces[(index + 1) % faces.length].dataset.variantValue);
+      }); break;
     }
+  }, true);
+  document.addEventListener('input', (event) => {
+    if (event.target?.matches?.('input[data-input-kind].input-invalid')) event.target.classList.remove('input-invalid');
   }, true);
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') { if (overlay) closeOverlay(); else if (footerOpen) moveFooter(false); return; }
@@ -1021,18 +1100,55 @@ export function runtime() {
   root.classList.remove('no-js');
   root.classList.add('is-enhanced');
   align();
+  // QA / 审计入口闸门（复审收口）：以下事件全部是 QA 壳与 C3 审计的驱动口，
+  // 不属于产品交互。正式产品页（顶层打开、URL 不带 qa 参数）加载后 dispatch
+  // 它们必须是无操作——审计事件能强制开弹层/切变体，无条件注册等于把页面
+  // 状态机对任意脚本敞开。判定：QA 壳 iframe 嵌入（self !== top），或 C3 审
+  // 计导航带 ?qa=1。这些入口历史上无条件注册（onepage-show-screen/tab/
+  // load-images 同源问题），本批一并收紧。
+  const qaDrive = (() => {
+    try { if (window.self !== window.top) return true; } catch { return true; }
+    return new URLSearchParams(window.location.search).has('qa');
+  })();
   window.addEventListener('resize', () => align(true));
-  window.addEventListener('onepage-show-screen', (event) => {
+  if (qaDrive) window.addEventListener('onepage-show-screen', (event) => {
     const screen = typeof event.detail === 'string' ? document.getElementById(event.detail) : null;
     if (screen) present(screen);
   });
-  window.addEventListener('onepage-load-images', () => images(device));
+  if (qaDrive) window.addEventListener('onepage-load-images', () => images(device));
+  // 审计专用入口：语言分流弹层等分流目标无法通过点击 opener 逐个实测
+  // （一个点击只开一个语言命中层），审查脚本经此事件按运行时完整路径开层
+  // （popover/inert/焦点/关闭链全部真实），与产品语义无涉（issue #231 决办覆盖）。
+  if (qaDrive) window.addEventListener('onepage-audit-open-overlay', (event) => {
+    // detail 兼收字符串与对象：菜单面板的运行时开层需要真实 opener（定位/标态），
+    // 纯字符串调用不传 opener 仅在非菜单弹层上合法。
+    const detail = typeof event.detail === 'object' && event.detail ? event.detail : { overlayId: event.detail };
+    // 嵌套弹层链（最外→最内）：审计目标在原点的闭合宿主里时，需要先开宿主再开目标——
+    // 运行时单弹层模型下嵌套宿主保持打开，跳过外层直接开内层只会落在 inert 树里。
+    if (Array.isArray(detail.chain)) {
+      for (const id of detail.chain) {
+        const hostNode = typeof id === 'string' ? get(id) : null;
+        if (hostNode && !hostNode.hasAttribute('data-menu')) openOverlay(hostNode, null);
+      }
+    }
+    const node = typeof detail.overlayId === 'string' ? get(detail.overlayId) : null;
+    const opener = typeof detail.openerId === 'string' ? document.getElementById(detail.openerId) : null;
+    if (node && (!node.hasAttribute('data-menu') || opener)) openOverlay(node, opener);
+  });
+  // 审计专用入口（issue #245 真实稿修复）：形状原语的变体面覆盖核验需要驱动宿主进
+  // 非初始态量可见性。经同一 setVariant 运行时路径切态（面的 hidden/inert 全部真实），
+  // 与产品语义无涉——宿主按钮不一定声明 toggle-state 动作（装饰态/数据态宿主不可点）。
+  if (qaDrive) window.addEventListener('onepage-audit-set-variant', (event) => {
+    const { hostId, value } = typeof event.detail === 'object' && event.detail ? event.detail : {};
+    const node = typeof hostId === 'string' ? document.getElementById(hostId) : null;
+    if (node && typeof value === 'string') setVariant(node, value);
+  });
   window.addEventListener('onepage-show-carousel', (event) => {
     const owner = document.getElementById(event.detail?.owner ?? '');
     const page = event.detail?.page;
     if (owner && Number.isInteger(page)) carousel(owner, 0, page);
   });
-  window.addEventListener('onepage-show-tab', (event) => {
+  if (qaDrive) window.addEventListener('onepage-show-tab', (event) => {
     const panel = typeof event.detail === 'string' ? document.getElementById(event.detail) : null;
     if (!panel) return;
     const buttons = [...device.querySelectorAll('[data-tab-target="' + panel.id + '"]')];
