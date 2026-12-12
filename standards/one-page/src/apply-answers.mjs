@@ -4,7 +4,7 @@ import { StoppedError } from './stopped.mjs';
 import { componentInputValid, sameC2Scope, tabSelectionValid } from './c2-contract.mjs';
 import { suggestLinkKey, linkKeyStyle, linkKeysInInventories, nodeById, ancestorsOf } from './inventory-walk.mjs';
 import { basename } from 'node:path';
-import { assignLibraryFont, faceKey, FONT_CONTEXT, rejectionKey, verifyCandidate, verifyManualFont } from './fonts-b2.mjs';
+import { assignLibraryFont, faceKey, FONT_CONTEXT, FONT_IMAGE_EXPORT_REASON, rejectionKey, verifyCandidate, verifyManualFont } from './fonts-b2.mjs';
 import { confirmedLicenseText, copyProjectFont, registerFonts } from './font-library.mjs';
 import { DYNAMIC_NAMING_CARD } from './b-dynamic-naming.mjs';
 import { parseDataPath } from '../../figma-naming/tool/src/onepage/paths.mjs';
@@ -189,6 +189,24 @@ function putFontResource(config, resourceId, spec, cardId) {
   }
   if (spec.licenseReview != null) existing.licenseReview = spec.licenseReview;
   if (spec.licenseConfirmed != null) existing.licenseConfirmed = spec.licenseConfirmed;
+}
+
+function applyFontImageExport(config, card, value) {
+  const chosen = value?.export === 'image' || value?.choice === 'export-image';
+  if (!chosen) return null;
+  if (value.resourceId || (value.mappings && typeof value.mappings === 'object')) {
+    throw new StoppedError('answer-invalid', `${card.id} 按图片导出不能同时提交字体文件`);
+  }
+  const reason = Object.hasOwn(value, 'reason') ? value.reason : FONT_IMAGE_EXPORT_REASON;
+  if (typeof reason !== 'string' || !reason.trim()) {
+    throw new StoppedError('answer-invalid', `${card.id} 按图片导出需要原因`);
+  }
+  const key = card.object || faceKey(value.family || card.family, value.weight || card.weight);
+  if (!config.fontSubstitutions || typeof config.fontSubstitutions !== 'object' || Array.isArray(config.fontSubstitutions)) {
+    config.fontSubstitutions = {};
+  }
+  config.fontSubstitutions[key] = { reason, export: 'image' };
+  return { reason, export: 'image' };
 }
 
 function applyFont(config, card, value) {
@@ -378,10 +396,15 @@ export function applyAnswers({ config, questions, answers, inventories, now }) {
       applyC2Declaration(next, card, value);
       remember(next.meta, card, value, at);
     } else if (card.type === 'font-map') {
-      applyFont(next, card, value);
-      try { registerManual(next, card, value, fontApprovals); }
-      catch (error) { throw fontError(error.message); }
-      remember(next.meta, card, value, at);
+      const image = applyFontImageExport(next, card, value);
+      if (image) {
+        remember(next.meta, card, image, at);
+      } else {
+        applyFont(next, card, value);
+        try { registerManual(next, card, value, fontApprovals); }
+        catch (error) { throw fontError(error.message); }
+        remember(next.meta, card, value, at);
+      }
     } else if (card.type === 'font-candidates') {
       try { applyCandidates(next, card, value, fontApprovals); }
       catch (error) { throw fontError(error.message); }

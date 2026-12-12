@@ -407,10 +407,31 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
       const action = indicator.action;
       const mode = indicator.indicatorMode ?? indicator.params?.indicator ?? (action ? 'interactive' : null);
       const definition = String(indicator.scope).startsWith('component-set:');
-      const candidates = definition ? page.filter(node => node.pagination?.kind === 'panels'
+      const setId = definition ? String(indicator.scope).slice('component-set:'.length) : '';
+      const inSet = (node) => {
+        if (!setId || !node?.componentId) return false;
+        if (variant(node)?.componentSetId === setId) return true;
+        const set = variantSets.get(setId);
+        if (!set) return false;
+        return (set.variants || []).some((item) => item.id === node.componentId)
+          || (set.nodes || []).some((item) => item.id === node.componentId && item.type === 'COMPONENT');
+      };
+      const paginationCandidates = definition ? page.filter(node => node.pagination?.kind === 'panels'
         && node.pagination.panels.some(panel => panel.scope === indicator.scope && indicator.ancestorIds?.includes(panel.id))
         && variant(node)?.scope === indicator.scope)
         : page.filter(node => node.pagination && sourceSection(node)?.id === sourceSection(indicator)?.id);
+      const seen = new Set();
+      const candidates = [];
+      for (const node of paginationCandidates) {
+        if (!node?.id || seen.has(node.id)) continue;
+        seen.add(node.id);
+        candidates.push(node);
+      }
+      if (definition) for (const node of page) {
+        if (!inSet(node) || seen.has(node.id)) continue;
+        seen.add(node.id);
+        candidates.push(node);
+      }
       add('indicator',indicator,owner?.pagination && mode ? 'determined' : 'needs_b2',
         {owner:ownerRef ?? null,mode,owners:candidates.map(ref)},
         owner?.pagination && mode ? {owner:ownerRef,mode} : null);

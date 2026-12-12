@@ -136,9 +136,18 @@ export function collectDataFields(inventories, { languages = [] } = {}) {
   }));
 }
 
+function referencedMasterId(nodeId) {
+  if (typeof nodeId !== 'string' || !nodeId.startsWith('I')) return null;
+  const parts = nodeId.split(';');
+  if (parts.length < 2) return null;
+  const masterId = parts.at(-1);
+  return masterId || null;
+}
+
 export function designHints(inventories) {
   const pager = [];
   const nested = [];
+  const surfaceIds = [];
   for (const end of ['pc', 'mobile']) {
     const inv = inventories?.[end];
     if (!inv) continue;
@@ -153,10 +162,15 @@ export function designHints(inventories) {
     for (const node of nodes) {
       if (['btn', 'hot'].includes(node.role) && insideButton(node)) nested.push({ end, nodeId: node.id, name: node.name || '' });
     }
+    for (const node of [...(inv.nodes || []), ...(inv.attachments?.modals || []).flatMap((item) => item.nodes || [])]) {
+      if (node?.id) surfaceIds.push(node.id);
+    }
   }
+  const referenced = new Set(surfaceIds.map(referencedMasterId).filter(Boolean));
+  const nestedLocations = nested.filter((row) => !referenced.has(row.nodeId));
   return [
     pager.length ? { kind: 'pager-field', blocking: false, message: '页码由轮播自动计算，建议设计去掉这个 @field 标签', locations: pager } : null,
-    nested.length ? { kind: 'nested-button', blocking: false, message: '按钮里的图形已并进外层，点击沿用外层按钮', locations: nested } : null,
+    nestedLocations.length ? { kind: 'nested-button', blocking: false, message: '按钮里的图形已并进外层，点击沿用外层按钮', locations: nestedLocations } : null,
   ].filter(Boolean);
 }
 
