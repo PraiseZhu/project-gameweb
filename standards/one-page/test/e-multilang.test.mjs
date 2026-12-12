@@ -27,7 +27,8 @@ import { projectStrip } from '../src/f-strip-lang.mjs';
 import { targetRegion } from '../src/c-check/pixel-scope.mjs';
 import { verifyXdsiteChain } from './fixtures/xdsite-chain.mjs';
 import { runAutoOnePage } from '../src/orchestrator/auto-onepage.mjs';
-import { inspectRound, inspectSiteSource } from '../src/xdsite/build-preview-site.mjs';
+import { buildPreviewSite, inspectRound, inspectSiteSource } from '../src/xdsite/build-preview-site.mjs';
+import { approveXdsite } from '../src/xdsite/xdsite-record.mjs';
 import { runAScope } from '../src/a-scope.mjs';
 import { runBExtract } from '../src/b-extract.mjs';
 import { runBAnswer } from '../src/b-answer.mjs';
@@ -638,6 +639,30 @@ test('E/F Chromium：同版 A→D 合成凭证、独立页验收、锁区迁移�
     const approved = approve({ ...approvalInput, output:join(approvalRoot,'approved'), confirmation, confirmationSha256:byteDigest(confirmationBytes) });
     const eInputs = { ...approvalInput, ...assets, approval:approved.record, approvalVersion:approved.version, handoffPack:b3.pack, handoffVersion:b3.version,
       consumerContract:HANDOFF_CONSUMER, runDir:join(root,'e') };
+
+    // —— 单语预览轮（范围有外语但简中先行交付给人看）：不走 E/F，清单必须显式标单语、外语义务必须随行 ——
+    {
+      const monoInputs = { ...approvalInput, ...assets, approval:approved.record, approvalVersion:approved.version,
+        handoffPack:b3.pack, handoffVersion:b3.version, consumerContract:HANDOFF_CONSUMER };
+      const noFlagOut = join(root,'mono-noflag');
+      mkdirSync(noFlagOut);
+      assert.throws(() => buildPreviewSite({ ...monoInputs,output:noFlagOut }),/缺 E 阶段记录/);
+      const monoOut = join(root,'mono-preview');
+      mkdirSync(monoOut);
+      const built = buildPreviewSite({ ...monoInputs,monolingualPreview:true,output:monoOut });
+      const monoRound = inspectRound(built.roundDir);
+      assert.equal(monoRound.manifest.monolingualPreview,true);
+      assert.deepEqual(monoRound.manifest.binding.languages,['cn']);
+      assert.ok(Array.isArray(monoRound.manifest.deferredForeignObligations),'外语义务必须随行登记');
+      // 单语轮不能被签发为终审交付
+      const blank = join(root,'blank-evidence.json');
+      writeFileSync(blank,'{}');
+      const blankSha = byteDigest(Buffer.from('{}'));
+      const monoEvidence = Object.fromEntries(['target','live','confirmation','deployConfirmation','receipt']
+        .flatMap((key) => [[key,blank],[key + 'Sha256',blankSha]]));
+      assert.throws(() => approveXdsite({ ...monoInputs,roundDir:built.roundDir,manifestSha256:monoRound.manifestSha256,...monoEvidence,
+        output:join(root,'mono-approval') }),/单语预览轮不能作为终审交付/);
+    }
     const approvalDir = dirname(approved.record);
     const checkDir = dirname(approvalInput.check);
     const forbiddenAlias = join(root,'c2-alias');

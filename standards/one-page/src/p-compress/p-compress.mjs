@@ -93,7 +93,12 @@ export function compressTree(root, { quality = P_DEFAULTS.quality, chars, python
     const target = path.replace(IMAGE, '.webp');
     const before = statSync(source).size;
     try {
-      const facts = pythonRun(['webp', source, join(root, target) + '.tmp', String(quality)], python);
+      let facts;
+      try {
+        facts = pythonRun(['webp', source, join(root, target) + '.tmp', String(quality)], python);
+      } catch (cause) {
+        throw new Error(path + '：' + cause.message);
+      }
       const after = statSync(join(root, target) + '.tmp').size;
       if (after >= before) {
         rmSync(join(root, target) + '.tmp', { force: true });
@@ -102,6 +107,8 @@ export function compressTree(root, { quality = P_DEFAULTS.quality, chars, python
       }
       requireP(facts.meanAbsoluteError.every((v) => v <= maxMeanError), `有损画质超出阈值：${path} mean=${facts.meanAbsoluteError.map((v) => v.toFixed(1)).join(',')}`);
       renameSync(join(root, target) + '.tmp', join(root, target));
+      // 原地压缩（C1 素材本身就是 webp，from===to）：源即产物，不删源；
+      // 仍登记进 renames/mapping（from===to），验包据此识别「已压缩」而非「残留源文件」。
       if (target !== path) rmSync(source);
       renames.push([path, target]);
       const bytes = readFileSync(join(root, target));
@@ -120,7 +127,12 @@ export function compressTree(root, { quality = P_DEFAULTS.quality, chars, python
   }
   for (const path of fontJobs) {
     const target = path.replace(FONT, '') + '.pack.woff2';
-    const facts = pythonRun(['subset', join(root, path), join(root, target), charsFile], python);
+    let facts;
+    try {
+      facts = pythonRun(['subset', join(root, path), join(root, target), charsFile], python);
+    } catch (cause) {
+      throw new Error(path + '：' + cause.message);
+    }
     rmSync(join(root, path));
     renames.push([path, target]);
     const bytes = readFileSync(join(root, target));
@@ -318,13 +330,20 @@ export function checkPEntry(recordPath, options = {}) {
       const copyRoot = resolve(options.copyDir);
       requireP(realpathSync(copyRoot) === copyRoot && lstatSync(copyRoot).isDirectory(), 'P 副本目录不合法');
       // 副本不许残留未压缩原图/原字体：所有压缩映射目标存在，源文件已移除。
+      // 原地压缩（from===to，C1 素材本身是 webp）时源即产物，不要求源缺席。
       for (const [from, to] of Object.entries(report.mapping)) {
-        requireP(!existsSync(join(copyRoot, from)), '副本残留未压缩源文件：' + from);
+        if (from !== to) requireP(!existsSync(join(copyRoot, from)), '副本残留未压缩源文件：' + from);
         requireP(existsSync(join(copyRoot, to)), '副本缺压缩产物：' + to);
       }
       for (const font of report.fonts) {
         const bytes = readFileSync(join(copyRoot, font.path));
         requireP(byteDigest(bytes) === font.sha256, '副本字体 SHA 漂移：' + font.path);
+      }
+      // 压缩产物字节级复核：原地压缩项也必须与报告 SHA 一致（webp 原地压缩后字节已变）。
+      for (const image of report.images) {
+        if (image.action !== 'compressed' || !image.sha256) continue;
+        const bytes = readFileSync(join(copyRoot, image.path));
+        requireP(byteDigest(bytes) === image.sha256, '副本图片 SHA 漂移：' + image.path);
       }
     }
     return { ok: true, record, report };

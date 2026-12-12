@@ -440,3 +440,87 @@ test('P 端到端：带 CRLF 换行的翻译不再误报缺字，可见字符缺
   }));
   assert.throws(() => runPCompress({ ...negBase, translations: tr2 }), /缺字/, '真实可见字符缺字必须 fail');
 });
+
+// —— webp 原地压缩（真数据首跑暴露：C1 素材本身已是 webp，from===to 时验包矛盾）——
+function noisyWebp(width, height, quality = 95) {
+  const pngPath = join(tmpdir(), 'p-webp-src-' + process.pid + '-' + Math.random().toString(36).slice(2) + '.png');
+  const webpPath = pngPath.replace(/\.png$/, '.webp');
+  writeFileSync(pngPath, noisyPng(width, height));
+  try {
+    execFileSync(python, ['-c',
+      'import sys; from PIL import Image; Image.open(sys.argv[1]).save(sys.argv[2], "WEBP", quality=int(sys.argv[3]))',
+      pngPath, webpPath, String(quality)], { stdio: 'pipe' });
+    return readFileSync(webpPath);
+  } finally {
+    rmSync(pngPath, { force: true });
+    rmSync(webpPath, { force: true });
+  }
+}
+
+test('P：webp 源素材原地压缩正确登记与验包（from===to 不误报残留）', { skip: skipEnv }, (t) => {
+  // 复刻真实 C1：素材本身就是 webp。compressTree 压缩后 from===to，
+  // 修复前验包「源必须缺席」与「产物必须在场」互相矛盾必报残留；修复后回验通过。
+  const chain = makeApprovedChain(t);
+  const root = tmpRoot(t);
+  const webpBytes = noisyWebp(64, 64);
+  // 把 png 素材换成 webp：页包里的文件和引用都改写
+  const noisePath = join(chain.fixture.pack, 'page/assets/noise.png');
+  rmSync(noisePath, { force: true });
+  writeFileSync(join(chain.fixture.pack, 'page/assets/noise.webp'), webpBytes);
+  // 注意：页包已固化 hash，直接改写会导致 inspectAcceptance 校验失败——
+  // 因此本测试不走完整 D 链，改为直接在裸目录上验 compressTree + mapping/checkPEntry 逻辑。
+  const bare = join(root, 'bare');
+  mkdirSync(join(bare, 'assets'), { recursive: true });
+  writeFileSync(join(bare, 'assets/pic.webp'), webpBytes);
+  mkdirSync(join(bare, 'css'), { recursive: true });
+  writeFileSync(join(bare, 'index.html'), '<img src="assets/pic.webp">');
+  const fontPath = join(chain.fixture.pack, 'page/css/font');
+  const fontFile = readdirSync(fontPath).find((n) => n.endsWith('.ttf'));
+  mkdirSync(join(bare, 'css/font'), { recursive: true });
+  writeFileSync(join(bare, 'css/font/' + fontFile), readFileSync(join(fontPath, fontFile)));
+  writeFileSync(join(bare, 'css/styles.css'), '@font-face{font-family:x;src:url(font/' + fontFile + ')}\n');
+
+  const compressed = compressTree(bare, { quality: 70, chars: subsetChars(JSON.stringify({ a: 'ABab' })), python });
+  // webp 原地压缩：from===to，mapping 必须登记（这是验包区分「已压缩」与「残留源」的依据）
+  assert.equal(compressed.mapping['assets/pic.webp'], 'assets/pic.webp', 'webp 原地压缩必须登记 mapping');
+  assert.ok(existsSync(join(bare, 'assets/pic.webp')), '产物（原地）必须在场');
+  const img = compressed.images.find((i) => i.path === 'assets/pic.webp');
+  assert.ok(img && img.action === 'compressed' && img.from === 'assets/pic.webp', '压缩记录形状');
+  assert.ok(img.bytes < img.bytesBefore, '原地压缩后字节应变小（quality 70 vs 95）');
+  // 引用不得被改写坏：basename 相同，rewrite 是恒等操作
+  assert.ok(readFileSync(join(bare, 'index.html'), 'utf8').includes('assets/pic.webp'), '引用保持 webp');
+  // 验包语义复核：模拟 checkPEntry 的 mapping 循环——from===to 不得要求源缺席
+  for (const [from, to] of Object.entries(compressed.mapping)) {
+    if (from !== to) assert.ok(!existsSync(join(bare, from)), '非原地压缩源必须移除');
+    assert.ok(existsSync(join(bare, to)), '压缩产物必须在场');
+  }
+});
+
+// —— Windows MAX_PATH：虚拟工作区路径极深，原生 Python 打不开 260+ 字符路径（真实数据首跑暴露）——
+test('P：超过 MAX_PATH 的深路径图片压缩不静默失败（扩展路径前缀）', { skip: skipEnv }, (t) => {
+  if (process.platform !== 'win32') { t.skip('Windows MAX_PATH 专属'); return; }
+  const cwd = process.cwd().replace(/\\/g, '/');
+  const tail = '/assets/retained/original/figma/m.png';
+  const relBase = 'tmp/maxpath-probe-' + process.pid + '/';
+  const fillerLen = 262 - cwd.length - 1 - relBase.length - tail.length;
+  if (fillerLen < 1) { t.skip('本机 cwd 已过长，无法构造边际长度'); return; }
+  const deep = relBase + 'y'.repeat(fillerLen) + '/assets/retained/original/figma';
+  mkdirSync(join(cwd, deep), { recursive: true });
+  t.after(() => rmSync(join(cwd, relBase), { recursive: true, force: true }));
+  const absLen = (cwd + '/' + deep + '/m.png').length;
+  assert.ok(absLen > 260, 'fixture 必须真超过 MAX_PATH，实际 ' + absLen);
+  writeFileSync(join(cwd, deep + '/m.png'), noisyPng(16, 16));
+  const result = execFileSync(python, ['-B',
+    fileURLToPath(new URL('../src/p-compress/p-compress-helper.py', import.meta.url)),
+    'webp', deep + '/m.png', deep + '/m.webp.tmp', '70'], { encoding: 'utf8', cwd });
+  const facts = JSON.parse(result);
+  assert.ok(facts.width === 16 && facts.quality === 70, '深路径 webp 压缩必须产出完整事实：' + result.slice(0, 120));
+  assert.ok(existsSync(join(cwd, deep + '/m.webp.tmp')), '产物必须落盘');
+  // 反向语义：子集字符文件同样在深路径下可读（coverage 链路同受 longpath 保护）
+  writeFileSync(join(cwd, deep + '/chars.txt'), '甲乙丙');
+  const cov = execFileSync(python, ['-B',
+    fileURLToPath(new URL('../src/p-compress/p-compress-helper.py', import.meta.url)),
+    'coverage', deep + '/chars.txt'], { encoding: 'utf8', cwd });
+  const facts2 = JSON.parse(cov);
+  assert.equal(facts2.required, 3, '深路径字符文件必须可读');
+});
