@@ -3,6 +3,7 @@ export { collectB2DynamicNaming } from './b-dynamic-naming.mjs';
 import { dynamicNamingRound } from './b-dynamic-naming.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { compileOnePage } from '../../figma-naming/tool/src/onepage/compile.mjs';
+import { allNodesOf } from '../../figma-naming/tool/src/inventory.mjs';
 import { assertDesignSets } from './design-sets.mjs';
 import { pairEnds } from './same-modules.mjs';
 import { problemsFromInventories, problem } from './problems.mjs';
@@ -270,12 +271,20 @@ export function recompile(snapshot, config, platform) {
   return { design, inventories, pairing, problems: problemsFromInventories(inventories, pairing) };
 }
 
+function liveNodes(inv) {
+  return allNodesOf(inv || {});
+}
+
 function findLiveNode(inventories, nodeId) {
   for (const inv of Object.values(inventories || {})) {
-    const hit = (inv?.nodes || []).find((node) => node.id === nodeId);
+    const hit = liveNodes(inv).find((node) => node.id === nodeId);
     if (hit) return hit;
   }
   return null;
+}
+
+function collapsedName(value) {
+  return String(value || '').replace(/\s+/g, ' ');
 }
 
 function answerIdentityChanged(row, inventories) {
@@ -284,17 +293,17 @@ function answerIdentityChanged(row, inventories) {
     const node = findLiveNode(inventories, loc.nodeId);
     if (!node) continue;
     if (loc.characters != null && textCharacters(node) !== loc.characters) return true;
-    const liveName = String(node.name || '').split('@')[0];
-    const storedName = String(loc.name || '').split('@')[0];
+    const liveName = collapsedName(String(node.name || '').split('@')[0]);
+    const storedName = collapsedName(String(loc.name || '').split('@')[0]);
     if (storedName && liveName && storedName !== liveName) return true;
   }
   return false;
 }
 
-function markStaleAnswers(meta, inventories) {
+export function markStaleAnswers(meta, inventories) {
   const live = new Set();
   for (const inv of Object.values(inventories || {})) {
-    for (const node of inv?.nodes || []) {
+    for (const node of liveNodes(inv)) {
       if (node?.id) live.add(node.id);
     }
   }
@@ -306,18 +315,17 @@ function markStaleAnswers(meta, inventories) {
     const ids = (row.locations || []).map((item) => item.nodeId).filter(Boolean);
     if (!ids.length) continue;
     const gone = ids.every((id) => !live.has(id));
-    if (gone || answerIdentityChanged(row, inventories)) {
-      answers[key] = { ...row, status: 'stale' };
-      stale.push({ key, object: row.object ?? key });
-      for (const loc of row.locations || []) {
-        if (loc.ref) {
-          delete staticCopy[loc.ref];
-          delete dynamicNeeded[loc.ref];
-        }
-        if (loc.nodeId) {
-          delete staticCopy[loc.nodeId];
-          delete dynamicNeeded[loc.nodeId];
-        }
+    if (!(gone || answerIdentityChanged(row, inventories) || row.status === 'stale')) continue;
+    answers[key] = { ...row, status: 'stale' };
+    stale.push({ key, object: row.object ?? key });
+    for (const loc of row.locations || []) {
+      if (loc.ref) {
+        delete staticCopy[loc.ref];
+        delete dynamicNeeded[loc.ref];
+      }
+      if (loc.nodeId) {
+        delete staticCopy[loc.nodeId];
+        delete dynamicNeeded[loc.nodeId];
       }
     }
   }

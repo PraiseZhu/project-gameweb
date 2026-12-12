@@ -22,6 +22,7 @@ import { copyProjectFont, licenseRisk, projectFontPath, readFontAsset, readFontL
 import { scanFonts, scanLicense } from './font-scanner.mjs';
 
 export const FONT_CONTEXT = Symbol('font-discovery-context');
+export const FONT_IMAGE_EXPORT_REASON = '用户选择按图片导出';
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const libraryId = (sha) => 'library-' + sha;
 const managedFont = (ref) => typeof ref === 'string' && /^library-[a-f0-9]{64}$/.test(ref);
@@ -270,7 +271,10 @@ export function buildFontQuestions(inventories, {
       object: key,
       componentKey: key,
       locations: face.locations,
-      options: missingLangs.map((lang) => ({ id: lang, label: lang })),
+      options: [
+        ...missingLangs.map((lang) => ({ id: lang, label: lang })),
+        { id: 'export-image', label: '按图片导出', reason: FONT_IMAGE_EXPORT_REASON },
+      ],
       suggested: null,
       prompt: missingLangs.includes(baseLanguage || 'cn')
         ? `中文字体 ${face.family} ${face.weight} 对应网页字体文件。请按语言填写资源文件、字重、来源和授权。`
