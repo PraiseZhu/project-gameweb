@@ -334,6 +334,62 @@ test('D 验包小元素硬门：合法豁免放行，无豁免拒绝，伪造残
   // 6c. finding 豁免标记残缺（kind 伪造）仍然拒绝
   assert.throws(() => verifyPixels(makeReport(legitWaiver, { ...legitWaiver, kind: 'self-declared' }), root), /小元素差异不在图形边缘|整数像素错位|差异率/);
 
+  // —— vacuousOwnText 行内形状守卫（非指纹字段伪造面）——
+  {
+    // 真数据形状：合法 vacuous 行 = diff=0 + eff=1 + 全 live-text/pass 证据遮罩铺满区域 + 无 designMasks。
+    // 此处用合成数据：60×60 全屏行，单条遮罩铺满全屏。
+    const vacEvidence = { binding, kind: 'live-text', result: 'pass', domId: 'copy-test', digest: 'f'.repeat(64) };
+    const fullMask = { rect: [0, 0, 60, 60], evidence: vacEvidence };
+    // 构造一个「文本铺满」的对比：reference 与 actual 完全一致（diff=0），
+    // 由 compareOnePage 产出合法的指纹与证据，再叠加 vacuous 形态字段。
+    const vacRoot = mkdtempSync(join(realpathSync.native(fileURLToPath(new URL('../../..', import.meta.url))), '_tmp', 'd-vac-'));
+    context.after(() => rmSync(vacRoot, { recursive: true, force: true }));
+    const vacEvidenceMap = {};
+    const makeWriter = (sub) => {
+      mkdirSync(join(vacRoot, sub), { recursive: true });
+      return (name, png) => {
+        writeFileSync(join(vacRoot, sub, name), png);
+        vacEvidenceMap[sub + '/' + name] = { sha256: byteDigest(png), bytes: png.length };
+        return sub + '/' + name;
+      };
+    };
+    const vacWrite = makeWriter('full');
+    const halfWrite = makeWriter('half');
+    // compareOnePage 自行校验遮罩：evidence.binding 必须等于该行 binding、digest 必须 64 位 hex。
+    // 用满屏遮罩产出 effectivePixels=0 → C3 口径抬成 1；这里直接调 compareOnePage 拿合法行。
+    const vacRow = await compareOnePage({ reference: ref, screenshot: ref, viewport: smallViewport,
+      referenceSha256: byteDigest(ref), binding, textMasks: [fullMask], ownTextDomIds: ['copy-test'], write: vacWrite });
+    assert.equal(vacRow.vacuousOwnText, true, '预置：合成行应为 vacuous（compareOnePage 同口径）');
+    const vacRep = { pixels: [{ ...vacRow, viewport: smallViewport }], evidence: { ...vacEvidenceMap }, findings: [] };
+    // 正：合法 vacuous 行 verifyPixels 通过（跳过小元素硬门；comparePngs 对满遮罩必 false，恰好证明跳过生效）
+    verifyPixels(vacRep, vacRoot);
+    // 反 1：形状篡改 effectivePixels=2 → 形状不符走硬门 → 满遮罩 comparePngs 必拒
+    const bad1 = JSON.parse(JSON.stringify(vacRep));
+    bad1.pixels[0].effectivePixels = 2;
+    assert.throws(() => verifyPixels(bad1, vacRoot), /小元素差异不在图形边缘|整数像素错位/);
+    // 反 2：把 evidence.result 改成 fail —— evidence 是指纹输入，指纹不符先拒（纵深：行内守卫也在）
+    const bad2 = JSON.parse(JSON.stringify(vacRep));
+    bad2.pixels[0].textMasks[0].evidence.result = 'fail';
+    assert.throws(() => verifyPixels(bad2, vacRoot), /规则或指纹|小元素/);
+    // 反 3：遮罩只盖一半（重算指纹不可能——遮罩是指纹输入，这里直接验证守卫逻辑：
+    // 用 compareOnePage 合法产出半遮罩行，它不会记 vacuous，effectivePixels 是真实值；
+    // 攻击者只能改 vacuousOwnText/diff/eff 三个非指纹字段，形状永远凑不齐）
+    const halfMask = { rect: [0, 0, 60, 30], evidence: vacEvidence };
+    const halfRow = await compareOnePage({ reference: ref, screenshot: ref, viewport: smallViewport,
+      referenceSha256: byteDigest(ref), binding, textMasks: [halfMask], ownTextDomIds: ['copy-test'], write: halfWrite });
+    assert.notEqual(halfRow.vacuousOwnText, true, '预置：半遮罩行不应是 vacuous');
+    const bad3row = { ...halfRow, viewport: smallViewport, vacuousOwnText: true, differingPixels: 0, effectivePixels: 1 };
+    const bad3 = { pixels: [bad3row], evidence: { ...vacEvidenceMap }, findings: [] };
+    // 行内守卫的覆盖率校验必须拒绝：半遮罩行被伪造成 vacuous 形状时，
+    // 覆盖率 1800 < 3600，唯一拦截点就是覆盖率守卫（diff=0 时硬门本会放行）。
+    // 旁证：硬门对「满遮罩面积」本身也有上限口径（mask 超 40% 拒），
+    // 但伪造者借 vacuous 跳过的是这道门——守卫必须在更前面挡住。
+    assert.throws(() => verifyPixels(bad3, vacRoot), /小元素差异不在图形边缘|整数像素错位|规则或指纹/);
+    // 反 4：guard 逻辑的旁证——同一份行但 vacuousOwnText=false（不伪造形状）时
+    // 覆盖率守卫不适用、走硬门：半遮罩超 40% 上限，硬门同样拒。两道口都立着。
+    assert.throws(() => verifyPixels({ pixels: [{ ...bad3row, vacuousOwnText: false }], evidence: { ...vacEvidenceMap }, findings: [] }, vacRoot), /小元素差异不在图形边缘|整数像素错位/);
+  }
+
   // validWaiverMarker 单元校验
   assert.equal(validWaiverMarker(legitWaiver), true);
   assert.equal(validWaiverMarker(null), false);

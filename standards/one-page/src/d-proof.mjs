@@ -73,8 +73,47 @@ export function verifyPixels(report, root) {
         && byteDigest(bytes) === report.evidence[pixel.artifacts[role]].sha256, '缺当前版非空三图或截图尺寸不符');
       if (!region && role !== 'diff') requireD(byteDigest(bytes) === (role === 'reference' ? referenceSha256 : screenshotSha256), '整屏图与像素输入不符');
     }
+    // vacuousOwnText 行跳过依据必须与 C3 记 vacuous 的证据同一份：遮罩矩形是
+    // pixel.fingerprint 的输入之一（引擎/参数/binding/viewport/region/三图 sha/textMasks）
+    // 而 fingerprint 已在上方逐字核验——所以遮罩矩形不可编辑（编辑即指纹不符拒收）。
+    // 剩余可自由篡改的只有 vacuousOwnText/differingPixels/effectivePixels/status 这几个
+    // 非指纹输入字段，因此行内形状必须独立收紧，三者缺一不可：
+    // 1. 数值形态：diff=0、effectivePixels=1（C3 把 total=0 抬成 1 的唯一形态）；
+    // 2. 每条遮罩都带同版 live-text/pass 证据（binding 必须等于本行 binding、
+    //    kind=live-text、result=pass、domId 非空、digest 是 64 位 hex——与
+    //    compareOnePage 遮罩校验同口径），且没有任何 designMasks
+    //    （设计确认遮罩存在即非「全自有文字」形态，C3 不会记 vacuous）；
+    // 3. 遮盖并集必须实际铺满比对区域（region 尺寸；整屏行为 viewport/imageSize
+    //    尺寸）——否则 C3 必有有效像素，total 不会为 0，vacuous 无从谈起。
+    //    伪造者拿不掉真实差异：真实 PNG 内容本身指纹绑定，硬门跳过与否不改变
+    //    上游 C3 的生产语义；此处收紧只防「虚假 vacuous 行」借道。
+    const regionSize = pixel.region ? pixel.region.slice(2)
+      : [(pixel.imageSize ?? pixel.viewport)?.width ?? 0, (pixel.imageSize ?? pixel.viewport)?.height ?? 0];
+    const coveredArea = (() => {
+      if (!Array.isArray(pixel.textMasks) || !pixel.textMasks.length) return 0;
+      // 遮罩是整屏坐标，region 复比时先平移进裁剪框（与 compareOnePage 同口径）。
+      const [rx, ry] = pixel.region ?? [0, 0];
+      const [rw, rh] = regionSize;
+      const bitmap = new Uint8Array(Math.max(0, rw * rh));
+      let covered = 0;
+      for (const { rect } of pixel.textMasks) {
+        if (!Array.isArray(rect)) continue;
+        const x0 = Math.max(0, Math.floor(rect[0] - rx)), y0 = Math.max(0, Math.floor(rect[1] - ry));
+        const x1 = Math.min(rw, Math.ceil(rect[0] - rx + rect[2])), y1 = Math.min(rh, Math.ceil(rect[1] - ry + rect[3]));
+        for (let y = y0; y < y1; y += 1) for (let x = x0; x < x1; x += 1) {
+          const index = y * rw + x;
+          if (!bitmap[index]) { bitmap[index] = 1; covered += 1; }
+        }
+      }
+      return covered;
+    })();
     const vacuousOwnText = pixel.vacuousOwnText === true && pixel.differingPixels === 0 && pixel.effectivePixels === 1
-      && Array.isArray(pixel.textMasks) && pixel.textMasks.length > 0;
+      && Array.isArray(pixel.textMasks) && pixel.textMasks.length > 0
+      && !(pixel.designMasks ?? []).length
+      && pixel.textMasks.every(({ evidence }) => evidence?.binding === binding && evidence?.kind === 'live-text'
+        && evidence?.result === 'pass' && typeof evidence?.domId === 'string' && evidence.domId.length > 0
+        && isDigest(evidence?.digest))
+      && coveredArea >= regionSize[0] * regionSize[1];
     let waiverValid = false;
     if (validWaiverMarker(pixel.waiver)) {
       const finding = report.findings?.find((item) => item.id === 'D04:' + [pixel.screenId, pixel.caseId, pixel.domId].join(':'));
