@@ -1,6 +1,6 @@
 # one-page 整体方案（当前有效版）
 
-更新日期：2026-11-30（方案口径定于 2026-11-20）。A～H 各阶段方案均已获用户确认（见讨论记录 R034/R036、R181、R199、R212、R217、R220），并按 R221～R224 的解耦修订更新；各环节职责见 [stage-responsibilities.md](stage-responsibilities.md)。本文件汇总当前有效口径与实施状态，各阶段实现命令见 [README.md](README.md) 与 [SKILL.md](SKILL.md)。
+更新日期：2026-12-12（方案口径定于 2026-11-20）。A～H 各阶段方案均已获用户确认（见讨论记录 R034/R036、R181、R199、R212、R217、R220），并按 R221～R224 的解耦修订更新；各环节职责见 [stage-responsibilities.md](stage-responsibilities.md)。本文件汇总当前有效口径与实施状态，各阶段实现命令见 [README.md](README.md) 与 [SKILL.md](SKILL.md)。
 
 ## 1. 目标
 
@@ -45,13 +45,13 @@ A 范围确认 → B 输入整理与交接包 → C 单语言完整页面 → D 
 - 优先复用已有出清单、交接包和像素门能力，增量改造，不另建一套。
 - QA 工具、清单、交接包、测试数据和检查产物都不进最终包。
 
-## 6. 现状（2026-11-30）
+## 6. 现状（2026-12-12）
 
 - 已有可复用的基础：`standards/figma-naming`（出清单、交接包）、`standards/stop1-figma-pixel`（像素门）、`standards/design-policy`、`standards/skill-shared`、`standards/workflow-runner`。
 - one-page 的 A～H 全链 13 个代码切片及 `auto-onepage` 编排已全部合入 `main`（至 PR #198），各环节命令与契约见 [README.md](README.md) 与 [SKILL.md](SKILL.md)。
-- 当前已通过的测试与双验均基于合成夹具与本地门禁，尚未用全新干净真稿端到端跑通 A→H。
+- 2026-12-12：真稿 `FMGPo4jD` 节点 `1429-3019` 已首次单语跑通 A→H（E 按单语跳过），H 的 ZIP、隔离解压核对与 dev-todos 首次实跑通过；当前状态与已知问题以 [README.md](README.md#当前状态与下一步) 为准。
 - 像素门改造清单（[pixel-gate-optimization-plan.md](pixel-gate-optimization-plan.md)）仍作后续技术参考，最终像素阈值留待真稿终验校准。
 
 ## 7. 下一步
 
-在总 Issue `#151` 下准备按最终命名标准整理的全新干净真稿，端到端跑通单语与多语完整 A→H 链路并验收通过后关闭 `#151`。
+总 Issue `#151` 已于 2026-12-09（真稿收口 PR #218 合入后）按用户确认关闭。后续：多语交付包从 A 到 H 的完整验收，以及 README「已知问题」两项的合并修复；像素阈值继续以真稿结果校准。
