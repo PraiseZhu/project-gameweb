@@ -12,6 +12,7 @@ import { sha256Hex } from '../src/canonical.mjs';
 import { byteDigest } from '../src/handoff-check.mjs';
 import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
 import { browserCaseMs } from './browser-test-budget.mjs';
+import { skipWithoutPlaywright } from './helpers/env.mjs';
 
 const target = { project:'fixture:1:2',siteId:'fixture',slug:'internal-preview',url:'https://internal-preview.workers.xd.team/',
   exposure:'internal',accessMode:'acl',acl:['synthetic-team'] };
@@ -264,7 +265,7 @@ test('xdsite QA 壳白名单对账：所有被 import / 被 index.html 引用的
   assert.ok(seen.has('qa-waivers.mjs'),'模块图闭包必须覆盖 qa-waivers.mjs（否则本测试抓不到这类回归）');
 });
 
-test('xdsite QA 壳 boot：本机起渲染后 worker，/qa-preview/ 设备下拉有内容、画布加载、壳模块无 404',{ timeout:browserCaseMs },async () => {
+test('xdsite QA 壳 boot：本机起渲染后 worker，/qa-preview/ 设备下拉有内容、画布加载、壳模块无 404',{ skip:skipWithoutPlaywright(),timeout:browserCaseMs },async () => {
   // 复刻线上事故的端到端门禁：真实 previewShellFiles 产物 + 渲染后 worker，本机 HTTP + Chromium。
   // 事故形态是「模块图静默全灭」——设备下拉空、画布黑、无任何报错显示——只有真浏览器能抓住。
   const sample = { testData:true,state:'success',data:[] };
