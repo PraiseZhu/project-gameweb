@@ -6,6 +6,7 @@ import { launchChromium, resolveModule } from '../../../stop1-figma-pixel/tool/s
 import { observed, finding, usesData } from './static-audit.mjs';
 import { auditDataPresentation, auditIndicators, auditTouchPages, dataValue } from './data-presentation.mjs';
 import { allNodesOf } from '../../../figma-naming/tool/src/inventory.mjs';
+import { scaledRect } from './pixel-scope.mjs';
 import { viewportRail } from '../viewport-layout.mjs';
 import { readRgba } from '../foreground-bitmap.mjs';
 import { bitmapToDesign, bottomAnchorCandidate, bottomAnchorHits, canSplitForeground, designScale, foregroundAnchor, heroKvCover, opaquePixelBox, pieceGridStable, sameAnchor, sideFix, splitTransparentIslands } from '../foreground-layout.mjs';
@@ -373,8 +374,16 @@ export async function contentChecks(page, meta, end, bindings = {}) {
       for (const list of listsWithoutBlueprint) {
         if (node && list.contains(node)) blueprintScopes.push({ item: list.id, matches: 0, valid: false });
       }
+      // 位置量测（D02 坐标断言用）：display:contents/隐藏/零尺寸元素 skip——
+      // 流内元素位置由内容度量决定不可预测，服务端只对几何模型可解的行做严格比对。
+      const measured = (() => {
+        if (!node || typeof node.getBoundingClientRect !== 'function') return null;
+        const rect = node.getBoundingClientRect();
+        const style = node.ownerDocument.defaultView.getComputedStyle(node);
+        return { x: rect.x, y: rect.y, w: rect.width, h: rect.height, position: style.position, display: style.display };
+      })();
       return { id: row.domId, matches: found.length, text: copies(row, node), location: !module || screen?.id === module.domId,
-        image: art(row, node), device: node?.closest('[data-device]')?.dataset.device === end, blueprintScopes };
+        image: art(row, node), device: node?.closest('[data-device]')?.dataset.device === end, blueprintScopes, measured };
     });
   }, { nodes: meta.nodes, end, listIds: Object.entries(bindings).filter(([, binding]) => binding.data?.kind === 'list').map(([id]) => id) });
 }
@@ -1317,6 +1326,27 @@ export async function auditTabMotion(page, screen, end, reduced) {
       return [{id:trigger.id,panel:panel.id,ok,reduced,duration:duration ?? 0,frames,final}];
     });
   },reduced);
+}
+
+// D02 位置断言：几何模型（scaledRect，与 D04 同一套）算出期望位置，与实测
+// getBoundingClientRect 比对。判定设计为「错过半」：交集面积不足期望框 50% 才算红——
+// 抓「在屏内但位置全错」（真稿 1 阶段联动标题偏 338px/日期条 x 应为 485 实为 0），
+// 不为字体度量/亚像素/滚动偏移等厘米级差异误报（D04 像素闸继续管精排）。
+// 只对几何可解的行判定：display:contents/隐藏/零尺寸/无设计框的跳过。
+export function positionConsistent(expected, measured) {
+  if (!expected || !measured || !(measured.w > 0) || !(measured.h > 0)) return { verdict: null };
+  if (measured.display === 'contents' || measured.display === 'none') return { verdict: null };
+  const ex = expected.w / 2 + 1e-9, ey = expected.h / 2 + 1e-9;
+  const mx = measured.w / 2, my = measured.h / 2;
+  const interX = Math.max(0, Math.min(expected.x + expected.w, measured.x + measured.w) - Math.max(expected.x, measured.x));
+  const interY = Math.max(0, Math.min(expected.y + expected.h, measured.y + measured.h) - Math.max(expected.y, measured.y));
+  const overlap = interX * interY;
+  const area = expected.w * expected.h;
+  const pass = overlap >= area * 0.5;
+  return { verdict: pass ? true : false,
+    detail: { expected: { x: Math.round(expected.x * 10) / 10, y: Math.round(expected.y * 10) / 10, w: Math.round(expected.w * 10) / 10, h: Math.round(expected.h * 10) / 10 },
+      measured: { x: Math.round(measured.x * 10) / 10, y: Math.round(measured.y * 10) / 10, w: Math.round(measured.w * 10) / 10, h: Math.round(measured.h * 10) / 10 },
+      overlapRatio: Math.round(overlap / area * 100) / 100 } };
 }
 
 export function designFixUnit(viewport, stage, box, kind) {
@@ -2603,8 +2633,35 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         add('D01', end + ':no-js', fact.length > 0 && fact.every((screen) => screen.screenVisible
           && screen.images.every((image) => image.source ? image.loaded : !image.visible)), fact);
         const checks = await contentChecks(staticPage, meta, end, config.bindings);
-        for (const row of checks) add('D02', row.id, row.matches === 1 && row.text && row.location && row.image && row.device
-          && row.blueprintScopes.every(({ valid }) => valid), row);
+        // D02 位置断言：元素必须在正确屏内（row.location）且几何上不能错得离谱。
+        // 用与 D04 相同的 scaledRect 模型在参考视口算期望框——渲染几何确定性部分
+        // （absolute/exactRow/fix）由此覆盖；错过半（交集 < 期望面积 50%）才判红，
+        // 真稿回归要求：1 阶段联动标题错位 338px / 日期条 x 差 485px 必红，
+        // 而厘米级的字体度量/对齐差异不误报（真数据两阶段回放对账）。
+        const traceByDom = new Map((meta.nodes ?? []).filter((node) => node.end === end).map((node) => [node.domId, node]));
+        const screenByNode = new Map((meta.nodes ?? []).filter((node) => node.end === end && node.role === 'sec').map((node) => [node.nodeId, node]));
+        const secOrder = new Map((meta.nodes ?? []).filter((node) => node.end === end && node.role === 'sec').map((node, index) => [node.nodeId, index]));
+        // scaledRect 是「屏内相对视口」几何：只对首屏在视口内的元素、以及 fix 视口锚定
+        // 元素可解——后续屏在文档流里位于视口外（量测被裁掉），不可比，跳过不判。
+        for (const row of checks) {
+          let position = null;
+          const trace = traceByDom.get(row.id);
+          const screen = trace?.module ? screenByNode.get(trace.module) : null;
+          const firstScreen = screen && (secOrder.get(trace.module) ?? 99) === 0;
+          const fixAnchored = Boolean(trace?.fixScale || trace?.role === 'fix' || (trace?.ancestors ?? []).some((a) => {
+            const owner = (meta.nodes ?? []).find((n) => n.end === end && n.nodeId === a);
+            return owner?.fixScale;
+          }));
+          if (row.measured && screen && (firstScreen || fixAnchored) && (trace.designBox || trace.pageDesignBox)) {
+            try {
+              const expected = scaledRect(meta, screen, trace, { width, height });
+              position = positionConsistent(expected, row.measured);
+            } catch { position = null; }
+          }
+          const positionPass = !position || position.verdict !== false;
+          add('D02', row.id, row.matches === 1 && row.text && row.location && row.image && row.device && positionPass
+            && row.blueprintScopes.every(({ valid }) => valid), position?.verdict === false ? { ...row, positionMismatch: position.detail } : row);
+        }
         // issue #245：内联形状原语覆盖核验——凡 trace 记了 shapeArt 的节点，DOM 里必须有
         // 这颗 span 且内部有可见 svg（rect-art/vector-art）。生成期 C2 已硬性拦住未渲染
         // 节点，本查为运行时双保险（防运行时隐藏/移除）。

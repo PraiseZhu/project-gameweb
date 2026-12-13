@@ -1561,7 +1561,12 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         const spacing = node.layout.itemSpacing ?? 0;
         const rows = [];
         for (const child of items) {
-          if (!child.parentBox || child.part === 'foreground' || child.layout?.layoutPositioning === 'ABSOLUTE') return;
+          // ABSOLUTE / foreground 孩子不占 flex 流位（Figma 语义），且 rule() 已按设计坐标
+          // 绝对定位——它们不该参与纠偏判定，但更不能因此让整行放弃纠偏。真稿事故：
+          // auto-layout sec 里混着 ABSOLUTE 直子（导航/按钮列/面板），旧逻辑第一个
+          // ABSOLUTE 孩子就 return，in-flow 孩子全部留在流起点（联动标题/日期条错位）。
+          if (child.part === 'foreground' || child.layout?.layoutPositioning === 'ABSOLUTE') continue;
+          if (!child.parentBox) return;
           // 累加 parentBox 链直到容器本体（穿过被跳过的中间层）；这就是子节点相对
           // 容器的设计坐标（Figma parentBox 语义），无论直子还是跨层展平。
           let x = 0, y = 0, hit = false, hops = 0;
@@ -1581,8 +1586,23 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         // 偏差判定：跨层展平的恒按精确还原；直子与朴素 flex（自然序 + itemSpacing）一致时不动。
         let naive = padStart;
         let deviated = rows.some((row) => row.flat);
+        // 交叉轴也要核对：主轴一致不代表整行按稿摆放。真稿事故：VERTICAL auto-layout
+        // 容器未配 counterAxis 对齐时孩子挤在 x=0（联动标题应居中、日期条 x≈714），
+        // 只看主轴永远判定不出偏差。交叉轴朴素预测按 counterAxisAlignItems 求：
+        // MIN/未设=padding 起点，CENTER=扣掉双端 padding 居中，MAX=扣右/底 padding 尾对齐。
+        const crossAlign = node.layout?.counterAxisAlignItems;
+        const padCrossStart = (horizontal ? node.layout.paddingTop : node.layout.paddingLeft) ?? 0;
+        const padCrossEnd = (horizontal ? node.layout.paddingBottom : node.layout.paddingRight) ?? 0;
+        const crossExtent = (horizontal ? box.h : box.w) - padCrossStart - padCrossEnd;
         if (!deviated) for (const row of rows) {
-          if (Math.abs(row.main - naive) > 0.5) { deviated = true; break; }
+          const crossSize = horizontal ? row.child.parentBox.h : row.child.parentBox.w;
+          let naiveCross;
+          if (crossAlign === 'CENTER') naiveCross = padCrossStart + (crossExtent - crossSize) / 2;
+          else if (crossAlign === 'MAX') naiveCross = padCrossStart + crossExtent - crossSize;
+          else naiveCross = padCrossStart;
+          // SPACE_BETWEEN / BASELINE 交叉轴没有逐元素确定解——只要主轴贴合就信任流排布。
+          const crossKnowable = !crossAlign || ['MIN','CENTER','MAX'].includes(crossAlign);
+          if (Math.abs(row.main - naive) > 0.5 || (crossKnowable && Math.abs(row.cross - naiveCross) > 0.5)) { deviated = true; break; }
           naive += row.size + spacing;
         }
         if (!deviated) return;
@@ -1597,7 +1617,11 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           const childId = slug(end, row.child) + projection + (available(row.child) ? '' : '-art');
           // 跨层展平的孩子 rule() 已按 pageBox 相对容器定位坐标系，两者一致时
           // 直接用还原坐标；直子坐标本来就是容器坐标。
-          decls.push('.' + id + '>.' + childId + '{position:absolute;left:' + unit(horizontal ? row.main : row.cross)
+          // sec 的孩子经 .screen-content 包装层进 DOM（非 sec 直子），选择器必须穿过包装层，
+          // 否则规则永不命中——真稿里联动标题/日期条因此留在 (0,0)。包装层铺满舞台
+          // 与容器同坐标系，设计坐标直接可用。
+          const parentSel = node.role === 'sec' ? '.' + id + '>.screen-content>.' : '.' + id + '>.';
+          decls.push(parentSel + childId + '{position:absolute;left:' + unit(horizontal ? row.main : row.cross)
             + ';top:' + unit(horizontal ? row.cross : row.main) + ';margin:0;flex-shrink:0}');
         }
         layouts[end].push(decls.join('\n') + '\n');
@@ -1714,6 +1738,11 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           return mode === 'full' || mode === 'below-rail';
         };
         const isForeground = (child) => child.part === 'foreground';
+        // sec 的孩子不走 renderChildren（screen-content 包装分支），#231-1 纠偏必须显式调用——
+        // 真稿事故：1阶段首屏 sec 开了 VERTICAL auto-layout，in-flow 的联动标题/日期条
+        // （经跳过的 slogan 层展平上来）从没经过 exactRow，落在 flex 流起点全错位。
+        // cover 盖层铺满全屏（与流排布无关），不参与纠偏；其余孩子照常送审。
+        exactRow(children.filter((child) => !isCoverChild(child)));
         const bottomRail = children.find((child) => viewportRail(child, node) === 'bottom');
         const foregroundPieces = (child, ownerZ) => {
           const asset = assets.get(child.id);

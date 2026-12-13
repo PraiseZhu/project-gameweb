@@ -67,6 +67,62 @@ test('#231-1 auto-layout 子节点真实 parentBox 链位置与朴素 flex 不�
   assert.match(css, /flex-shrink:0/, '禁止压缩');
 });
 
+
+test('#231-1b 真稿回归：auto-layout sec 的 in-flow 展平孩子按设计坐标绝对定位（1阶段联动标题/日期条）', () => {
+  // 复刻 1 阶段 sec/1（1944:12224）：VERTICAL auto-layout，直子大多 ABSOLUTE（导航/按钮列），
+  // slogan 跳过层展平后 in-flow 的 img/LOGO 与 grp/时间 落到流起点全错位。三重 bug 叠加：
+  // (1) ABSOLUTE 孩子让 exactRow 整行 return；(2) sec 孩子走 screen-content 分支从不调用 exactRow；
+  // (3) 纠偏选择器没穿过 .screen-content 包装层。三层缺一都复现不了错位修复。
+  const secNode = { id: 'sec-al', scope, role: 'sec', label: '1', name: 'sec/1', status: 'determined',
+    box: box(0, 0, 3840, 2140), parentBox: box(0, 0, 3840, 2140), pageBox: box(0, 0, 3840, 2140), ancestorIds: [],
+    layout: { constraints: { vertical: 'TOP', horizontal: 'LEFT' }, layoutMode: 'VERTICAL', itemSpacing: 10, layoutWrap: 'NO_WRAP' } };
+  // ABSOLUTE 直子（导航）——它曾经让 exactRow 整行放弃
+  const nav = { id: 'nav-1', scope, role: 'fix', type: 'FRAME', status: 'determined', parentId: 'sec-al',
+    ancestorIds: ['sec-al'], label: '顶部导航栏', box: box(0, 0, 3840, 229), parentBox: box(0, 0, 3840, 229), pageBox: box(0, 0, 3840, 229),
+    layout: { constraints: { vertical: 'TOP', horizontal: 'LEFT' }, layoutPositioning: 'ABSOLUTE' } };
+  // slogan 跳过层 + in-flow 展平孩子（真实坐标复刻）
+  const slogan = { id: 'slg-1', scope, type: 'FRAME', status: 'skipped', parentId: 'sec-al',
+    ancestorIds: ['sec-al'], parentBox: box(0, 458, 3840, 1100),
+    layout: { constraints: { vertical: 'TOP', horizontal: 'LEFT' }, layoutPositioning: 'ABSOLUTE' } };
+  const logo = { id: 'logo-1', scope, role: 'img', type: 'FRAME', status: 'determined', parentId: 'slg-1',
+    ancestorIds: ['sec-al', 'slg-1'], label: 'LOGO', box: box(522, 458, 2800, 910), parentBox: box(522, 0, 2800, 910), pageBox: box(522, 458, 2800, 910) };
+  const date = { id: 'date-1', scope, role: 'grp', type: 'FRAME', status: 'determined', parentId: 'slg-1',
+    ancestorIds: ['sec-al', 'slg-1'], label: '时间', box: box(970, 1269, 1900, 198), parentBox: box(970, 811, 1900, 198), pageBox: box(970, 1269, 1900, 198) };
+  const inventory = { nodes: [secNode, nav, slogan, logo, date], relations: [] };
+  const page = build(inventory);
+  const css = page.files['css/styles.css'];
+  const secTrace = page.trace.nodes.find((node) => node.nodeId === 'sec-al');
+  const logoDom = page.trace.nodes.find((node) => node.nodeId === 'logo-1').domId;
+  const dateDom = page.trace.nodes.find((node) => node.nodeId === 'date-1').domId;
+  // 设计坐标（链累加）：logo x=522+0,y=0+458 → 2.61/2.29rem；date x=970,y=811+458=1269 → 4.85/6.345rem
+  // 选择器必须穿过 .screen-content 包装层（sec 孩子的真实 DOM 父级）
+  assert.match(css, new RegExp('\\.' + secTrace.domId + '\\>\\.screen-content\\>\\.' + logoDom + '\\{position:absolute;left:2\\.61rem;top:2\\.29rem;margin:0;flex-shrink:0\\}'),
+    'logo 必须按链累加设计坐标绝对定位，且选择器穿过 screen-content');
+  assert.match(css, new RegExp('\\.' + secTrace.domId + '\\>\\.screen-content\\>\\.' + dateDom + '\\{position:absolute;left:4\\.85rem;top:6\\.345rem;margin:0;flex-shrink:0\\}'),
+    '日期条必须按链累加设计坐标绝对定位');
+});
+
+test('#231-1c ABSOLUTE 孩子不再拖累整行纠偏（普通容器）', () => {
+  // 回归 (1)：auto-layout 容器混排 ABSOLUTE 与 in-flow 直子时，in-flow 孩子的偏差
+  // 仍必须被纠偏——旧逻辑遇第一个 ABSOLUTE 孩子就整行 return。
+  const list = { id: 'list-mixed', scope, role: 'list', type: 'FRAME', status: 'determined', parentId: 'screen',
+    ancestorIds: ['screen'], label: '混排', box: box(100, 100, 2000, 400), parentBox: box(100, 100, 2000, 400), pageBox: box(100, 100, 2000, 400),
+    layout: { constraints: { vertical: 'TOP', horizontal: 'LEFT' }, layoutMode: 'HORIZONTAL', itemSpacing: 0 } };
+  const absChild = { id: 'abs-1', scope, role: 'img', type: 'FRAME', status: 'determined', parentId: 'list-mixed',
+    ancestorIds: ['screen', 'list-mixed'], label: '装饰', box: box(1500, 0, 200, 200), parentBox: box(1500, 0, 200, 200), pageBox: box(1600, 100, 200, 200),
+    layout: { constraints: { vertical: 'TOP', horizontal: 'LEFT' }, layoutPositioning: 'ABSOLUTE' } };
+  // in-flow 孩子：朴素 flex 预测 x=0，实际 x=40 → 偏差，应纠偏
+  const flowChild = { id: 'flow-1', scope, role: 'btn', type: 'FRAME', status: 'determined', parentId: 'list-mixed',
+    ancestorIds: ['screen', 'list-mixed'], label: '按钮', box: box(40, 10, 300, 80), parentBox: box(40, 10, 300, 80), pageBox: box(140, 110, 300, 80) };
+  const inventory = baseInventory([list, absChild, flowChild]);
+  const page = build(inventory);
+  const css = page.files['css/styles.css'];
+  const listTrace = page.trace.nodes.find((node) => node.nodeId === 'list-mixed');
+  const flowDom = page.trace.nodes.find((node) => node.nodeId === 'flow-1').domId;
+  assert.match(css, new RegExp('\\.' + listTrace.domId + '\\>\\.' + flowDom + '\\{position:absolute;left:0\\.2rem;top:0\\.05rem'),
+    '混排容器里 in-flow 孩子的偏差必须纠偏（x=40/200、y=10/200）');
+});
+
 test('#231-1 与朴素 flex 一致的行不做绝对定位改写', () => {
   const list = { id: 'list-1', scope, role: 'list', type: 'FRAME', status: 'determined', parentId: 'fix-1',
     ancestorIds: ['screen', 'fix-1'], box: box(100, 20, 568, 117), parentBox: box(100, 20, 568, 117), pageBox: box(100, 20, 568, 117),

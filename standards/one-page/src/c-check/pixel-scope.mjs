@@ -109,7 +109,7 @@ function fixScaleContext(meta, target, screen) {
   return { owner, kind: owner.fixScale, constraints: owner.fixConstraints ?? { horizontal: 'LEFT', vertical: 'TOP' }, railBox: owner.designBox };
 }
 
-function scaledRect(meta, screen, target, viewport) {
+export function scaledRect(meta, screen, target, viewport) {
   const { width, height } = viewport;
   const screenBox = screen.designBox;
   const box = target.pageDesignBox ?? target.designBox;
