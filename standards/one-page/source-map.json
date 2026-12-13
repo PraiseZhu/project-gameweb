@@ -23,7 +23,7 @@
     {
       "id": "fixed",
       "path": "docs/web-page-spec/html-standard-checklist.md",
-      "sha256": "38493007bd5282d1159f7135cc48ca163dc02953522c2b6b21113300ebad91cf",
+      "sha256": "d53b3882468a88798e6dee00cf9b608a40e277c1410935c8f08c472b7504cd52",
       "selectionHeading": null,
       "category": "已定成品要求；暂定建议及历史状态按原标注",
       "units": [
@@ -112,8 +112,8 @@
           "title": "5. 布局与适配数据",
           "startLine": 103,
           "endLine": 123,
-          "sourceSha256": "d48780cfc9121cf5ccde8401cd530ccf2b0d1ad4db9b8cc53ec0ec4df94c836a",
-          "renderedSha256": "efb8f2a4e98a0cf7f915a00d609b748649da886539877d222613e14d07dad224"
+          "sourceSha256": "08faf90606c00e43d715482dd8270a5b3bb6eae9476946bc40d26c69a7fd521c",
+          "renderedSha256": "762f15a9dc941571db5487d15225dfa3017bb77d6e5aa13fed3ead6f888948e8"
         },
         {
           "id": "fixed-012",

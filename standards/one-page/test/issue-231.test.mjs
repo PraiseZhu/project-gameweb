@@ -144,9 +144,11 @@ test('#231 D13 深包装链实例后代按展平尾段映射回组件集节点�
   assert.equal(btnTrace.sourceScope, scope);
 });
 
-test('#231-3 fix 顶条后代按 nav-unit 缩放、正文按 rem 均匀缩放，宽屏下分化', () => {
-  // 3840x2160 设计，宽于设计宽高比的视口（2560x1080）：正文 letterbox 居中，
-  // nav-unit 顶条按 min(100vw/unitW, 1.08rem) 封顶缩放且不做信箱居中。
+test('#231-3 + 2026-12-13 cover 裁切模型：宽屏下舞台宽恒等视口宽、正文/顶条等比按宽缩放', () => {
+  // 3840x2160 设计（宽高比 1.778），2560x1080（2.37）更扁：宽度缩放 s=2560/3840=2/3，
+  // 舞台宽恒等于视口宽（无暗边/无横向信箱），纵向舞台 1440 > 1080 超高——
+  // 首屏（这是 meta 里唯一屏，index 0）居顶裁切 y0=0。nav-unit 的 1.08rem 封顶在
+  // 宽度缩放下恒不触发：顶条与正文等比按宽缩放（规范 7.3 封顶随 2026-12-13 废止）。
   const viewport = { width: 2560, height: 1080 };
   const screen = { end: 'pc', role: 'sec', nodeId: 'screen', domId: 'screen', designBox: box(0, 0, 3840, 2160) };
   const rail = { end: 'pc', role: 'fix', nodeId: 'rail', domId: 'rail', module: 'screen',
@@ -157,22 +159,41 @@ test('#231-3 fix 顶条后代按 nav-unit 缩放、正文按 rem 均匀缩放，
   const body = { end: 'pc', role: 'btn', nodeId: 'body-btn', domId: 'body-btn', module: 'screen',
     designBox: box(1000, 1000, 200, 100), ancestors: ['screen'] };
   const meta = { ends: ['pc'], nodes: [screen, rail, child, body] };
-  // 正文：s = min(2560/3840, 1080/2160) = 0.5 → 居中
-  const bodyRegion = targetRegion(meta, screen, body, viewport);
-  assert.ok(Math.abs(bodyRegion.edges[0] - ((2560 - 1920) / 2 + 500)) < 0.5, '正文 x 按 rem+居中：' + bodyRegion.edges[0]);
-  assert.ok(Math.abs(bodyRegion.edges[2] - bodyRegion.edges[0] - 100) < 0.5, '正文宽按 rem');
-  // 顶条右锚：nav-unit = min(2560/19.2, 1.08 * min(2560/19.2,1080/10.8)*1... 即 min(133.3, 108) = 108 css px/unit
-  // unit = 108/200 = 0.54 css px / 设计像素；右边距 = (3840-3165.6-568)*0.54 ≈ 57.46
+  const scale = 2560 / 3840;
+  // 正文：x 无横向信箱（舞台宽==视口宽），y 首屏居顶裁切 y0=0（裁切超出视口的部分
+  // 由 visibleTargetRegion 裁剪，targetRegion 仅算几何）
+  const bodyRegion = visibleTargetRegion(meta, screen, body, viewport);
+  assert.ok(Math.abs(bodyRegion.edges[0] - 1000 * scale) < 0.5, '正文 x 按宽度缩放、无信箱：' + bodyRegion.edges[0]);
+  assert.ok(Math.abs(bodyRegion.edges[2] - bodyRegion.edges[0] - 200 * scale) < 0.5, '正文宽按宽度缩放');
+  assert.ok(Math.abs(bodyRegion.edges[1] - 1000 * scale) < 0.5, '正文 y 首屏居顶（无纵向居中偏移）：' + bodyRegion.edges[1]);
+  // 顶条右锚：unit = remPx/200 = width/3840，右边距 = (3840-3165.6-568)*scale
   const navRegion = targetRegion(meta, screen, child, viewport);
   const rightGap = 2560 - navRegion.edges[2];
-  assert.ok(Math.abs(rightGap - (3840 - 3165.61328125 - 568) * 0.54) < 0.5, '右锚右边距按 nav-unit：' + rightGap);
-  assert.ok(Math.abs(navRegion.edges[2] - navRegion.edges[0] - 568 * 0.54) < 0.5, '宽度按 nav-unit 缩放');
-  // 同宽高比视口（1920x1080）下两种缩放重合，与旧行为一致
+  assert.ok(Math.abs(rightGap - (3840 - 3165.61328125 - 568) * scale) < 0.5, '右锚右边距按宽度缩放、与正文同比：' + rightGap);
+  assert.ok(Math.abs(navRegion.edges[2] - navRegion.edges[0] - 568 * scale) < 0.5, '宽度按宽度缩放');
+  // 参考视口（1920x1080）下新旧模型渲染一致——真实数据回放零差异的根基
   const viewportFit = { width: 1920, height: 1080 };
   const navFit = targetRegion(meta, screen, child, viewportFit);
   const bodyFit = targetRegion(meta, screen, body, viewportFit);
-  assert.ok(Math.abs((navFit.edges[2] - navFit.edges[0]) - 284) < 0.5, '等比视口 nav 宽 568*0.5');
-  assert.ok(Math.abs((bodyFit.edges[0]) - 500) < 0.5, '等比视口正文 x=500');
+  assert.ok(Math.abs((navFit.edges[2] - navFit.edges[0]) - 284) < 0.5, '参考视口 nav 宽 568*0.5');
+  assert.ok(Math.abs((bodyFit.edges[0]) - 500) < 0.5, '参考视口正文 x=500');
+});
+
+test('2026-12-13 cover 裁切模型：3440x1440（更扁）与 1440x900（窄高）的几何分化', () => {
+  const screen = { end: 'pc', role: 'sec', nodeId: 'screen', domId: 'screen', designBox: box(0, 0, 3840, 2160) };
+  const body = { end: 'pc', role: 'btn', nodeId: 'body-btn', domId: 'body-btn', module: 'screen',
+    designBox: box(1000, 1000, 200, 100), ancestors: ['screen'] };
+  const meta = { ends: ['pc'], nodes: [screen, body] };
+  // 3440x1440（2.39）：舞台 3440x1932 超高裁切，宽恒等视口——无暗边
+  const flat = visibleTargetRegion(meta, screen, body, { width: 3440, height: 1440 });
+  const scaleF = 3440 / 3840;
+  assert.ok(Math.abs(flat.edges[0] - 1000 * scaleF) < 0.5, '3440 扁屏 x 无信箱');
+  assert.ok(Math.abs(flat.edges[1] - 1000 * scaleF) < 0.5, '3440 扁屏 y 居顶');
+  // 1440x900（1.6 < 1.778）：舞台 1440x810 < 900 信箱居中，y0 = (900-810)/2 = 45
+  const tall = visibleTargetRegion(meta, screen, body, { width: 1440, height: 900 });
+  const scaleT = 1440 / 3840;
+  assert.ok(Math.abs(tall.edges[1] - (45 + 1000 * scaleT)) < 0.5, '1440x900 窄高信箱居中 y：' + tall.edges[1]);
+  assert.ok(Math.abs(tall.edges[0] - 1000 * scaleT) < 0.5, '1440x900 x 无横向信箱');
 });
 
 test('#231-3 visibleTargetRegion 对 fix 后代同样按视口锚点裁剪', () => {
@@ -186,8 +207,10 @@ test('#231-3 visibleTargetRegion 对 fix 后代同样按视口锚点裁剪', () 
   const meta = { ends: ['pc'], nodes: [screen, rail, child] };
   const region = visibleTargetRegion(meta, screen, child, viewport);
   assert.ok(region, '视口内有交集');
-  assert.ok(Math.abs(region.edges[0] - 100 * 0.54) < 0.5, 'LEFT 锚定 x 按 nav-unit');
-  assert.ok(Math.abs(region.edges[1] - 20 * 0.54) < 0.5, 'TOP 锚定 y 按 nav-unit');
+  // 2026-12-13 cover 裁切模型：2560x1080 下 unit = 2560/3840/200*200 比例即 2/3，
+  // nav-unit 封顶不再触发，fix 后代与正文等比按宽缩放。
+  assert.ok(Math.abs(region.edges[0] - 100 * (2560 / 3840)) < 0.5, 'LEFT 锚定 x 按宽度缩放');
+  assert.ok(Math.abs(region.edges[1] - 20 * (2560 / 3840)) < 0.5, 'TOP 锚定 y 按宽度缩放');
 });
 
 test('manual-waiver-with-reason：三点证明齐才豁免，缺证/几何失败/非fail目标全部拒绝（issue #231 决办2）', async () => {

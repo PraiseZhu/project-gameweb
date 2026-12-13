@@ -463,7 +463,10 @@ export function resolveTabBindings(inventories, declarations = [], baseLanguage,
 const common = [
   '/* Global */',
   ':root{--screen-duration:400ms;--panel-duration:200ms;--hero-duration:1300ms;--slide-duration:320ms;--footer-duration:450ms;--title-duration:560ms;--content-duration:560ms;--cards-duration:650ms;--foreground-duration:720ms;--intro-duration:600ms;--stagger:60ms;--foreground-stagger:120ms;--focus-color:currentColor;--nav-unit:min(calc(100vw / 19.2),1.08rem);--social-unit:calc(100vw / 19.2);--fix-unit:1rem;--safe-bottom:env(safe-area-inset-bottom,0px);--overlay-layer:10000;--status-layer:10001;--status-color:#fff;font-size:calc(100vw / 19.2)}',
-  '@media (min-aspect-ratio:16/9){:root{font-size:calc(100vh / 10.8);font-size:calc(100dvh / 10.8)}}',
+  // 2026-12-13 用户决定：PC 宽屏 cover 裁切模型——根字号始终按宽度缩放（100vw / unitW），
+  // 不再在比设计宽高比更扁时切换高度缩放。舞台宽恒等于视口宽：首屏主视觉随之铺满
+  // 视口宽（无暗边），扁视口纵向居首裁切；贴边悬浮元素（社媒/视频）随舞台自动锚定
+  // 视口左右边缘。规范同步修订见 items/07-layout-adapt.md 7.2、items/03-page-skeleton.md 3.2。
   '@media (min-width:1025px) and (min-aspect-ratio:16/9){:root{--fix-unit:var(--nav-unit)}}@media (min-width:1025px) and (min-aspect-ratio:8/3){[data-viewport-side="right"] :is(.menu-panel,[data-side-popover],[data-overlay-inline]){left:auto;right:100%}[data-viewport-side="left"] :is(.menu-panel,[data-side-popover],[data-overlay-inline]){right:auto;left:100%}}',
   '@media (max-width:1024px) and (min-aspect-ratio:750/1600){html[data-page-platform="mobile"] .screen-content,html[data-page-platform="dual"] [data-device="mobile"] .screen-content{height:min(var(--stage-height),100vh);height:min(var(--stage-height),100dvh)}}',
   '*,*::before,*::after{box-sizing:border-box}[data-action],[data-tab-group],[data-carousel-page],[data-dynamic-link],input[data-input-kind]{pointer-events:auto}body{margin:0;font-size:.16rem;user-select:none;background:#0a0b10;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}input,textarea,[contenteditable],[data-copy]{user-select:text}button{margin:0;padding:0;border:0;background:none;color:inherit;font:inherit;cursor:pointer;-webkit-font-smoothing:auto;-moz-osx-font-smoothing:auto}img{display:block;max-width:100%;-webkit-user-drag:none}button:focus-visible,a:focus-visible{outline:.03rem solid var(--focus-color);outline-offset:.05rem}[hidden]{display:none!important}',
@@ -1209,6 +1212,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       let tag = node.role === 'sec' ? 'section' : node.role === 'nav' ? 'nav' : node.text ? 'p' : 'div';
       let attrs = attr('id', id) + attr('class', [node.role === 'sec' ? 'screen' : 'module', id,
         node.text ? 'copy' : '', overlay ? 'overlay' : '', fullOverlay ? 'overlay-fullscreen' : '', fullOverlay && centeredDialog ? 'overlay-centered' : '',
+        node.role === 'sec' && sectionIndex === 0 ? 'screen-first' : '',
         parent?.role === 'modal' && node.role === 'bg' ? 'overlay-backdrop' : ''].filter(Boolean).join(' '));
       if (railEdge) attrs += attr('data-viewport-rail',railEdge);
       const side = parent?.role === 'sec' ? sideFix(node, section, children) : null;
@@ -1973,7 +1977,14 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     + markup + '<div id="page-footer" class="page-footer-mount" tabindex="-1" inert aria-hidden="true" aria-label="' + escape(footer) + '" hidden></div></main>'
     + '<output class="status" id="site-status" role="status" aria-live="polite"></output></body></html>\n';
   const pcBasis = stageMetrics(inventories.pc?.nodes?.find((node) => node.role === 'sec')?.box);
-  const basisCss = common.replaceAll('100vw / 19.2', '100vw / ' + pcBasis.unitW).replaceAll('100vh / 10.8', '100vh / ' + pcBasis.unitH).replaceAll('100dvh / 10.8', '100dvh / ' + pcBasis.unitH).replaceAll('min-aspect-ratio:16/9', 'min-aspect-ratio:' + pcBasis.ratio);
+  const basisCss = common.replaceAll('100vw / 19.2', '100vw / ' + pcBasis.unitW).replaceAll('100vh / 10.8', '100vh / ' + pcBasis.unitH).replaceAll('100dvh / 10.8', '100dvh / ' + pcBasis.unitH).replaceAll('min-aspect-ratio:16/9', 'min-aspect-ratio:' + pcBasis.ratio)
+    // 2026-12-13 用户决定（cover 裁切模型）：比设计宽高比更扁的视口下，宽度缩放的舞台
+    // 高于视口——首屏（screen-first，KV 主视觉所在）内容居顶裁切底部（ews 已确认
+    // data-content-align=start 口径），其余屏维持居中；PC 盖层艺术与内联视频纵向
+    // 居顶对齐，与舞台裁切方向一致。参考视口（1920×1080）下舞台不超高，对齐方式
+    // 不影响渲染，真数据回放不产生差异。
+    + '@media (min-aspect-ratio:' + pcBasis.ratio + '){[data-device="pc"] .screen-first{align-items:start}}\n'
+    + '[data-device="pc"] .cover,[data-device="pc"] .hero-video video{object-position:center top}\n';
   const styles = basisCss + '\n' + [...fontCss].join('\n') + ':root{' + fontVariables + '}\n'
     + '.no-js img:not([src]){visibility:hidden}\n'
     + (dual ? '[data-device="mobile"]{display:none}\n' : '') + layouts.pc.join('');

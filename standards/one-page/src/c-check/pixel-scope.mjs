@@ -61,12 +61,19 @@ export function panelGeometry(state, viewport) {
   if (!box) throw new Error('缺同版面板实例坐标');
   const scale = viewportScale(screen, viewport);
   const screenBox = screen.designBox;
+  // 参考生成只取 REFERENCE_VIEWPORTS（1920×1080 / 750×1624），宽屏裁切分支不会
+  // 触发，居顶/居中分歧只在扁视口出现——这里保持居中即可；裁切核验走
+  // visibleTargetRegion。
   return { expectedScreenBox: [(viewport.width - screenBox.w * scale) / 2 + (box.x - screenBox.x) * scale,
     (viewport.height - screenBox.h * scale) / 2 + (box.y - screenBox.y) * scale, box.w * scale, box.h * scale],
   panelSize:{ width:Math.round(box.w * scale), height:Math.round(box.h * scale) } };
 }
 
-export const viewportScale = (screen,{ width,height }) => { const box = screen?.designBox ?? screen?.box; return (box?.w > 0 && box?.h > 0) ? Math.min(width / box.w, height / box.h) : (screen.end === 'pc' ? Math.min(width / 3840, height / 2160) : Math.min(width / 750, height / 1430)); };
+// 2026-12-13 用户决定：PC 宽屏 cover 裁切模型——根字号始终按宽度缩放（100vw/unitW），
+// 不再在扁视口切高度。几何模型必须与实际 CSS 一致：PC 缩放系数 = width/box.w，
+// 舞台宽恒等于视口宽；纵向扁时裁切、窄高时信箱。mobile 端维持原 min 模型（本期
+// 决定只针对 PC 窗口，手机横屏适配不在范围）。
+export const viewportScale = (screen,{ width,height }) => { const box = screen?.designBox ?? screen?.box; return (box?.w > 0 && box?.h > 0) ? (screen.end === 'pc' ? width / box.w : Math.min(width / box.w, height / box.h)) : (screen.end === 'pc' ? width / 3840 : Math.min(width / 750, height / 1430)); };
 
 /**
  * #231-3 按节点所在 rail/fix 的真实 CSS 缩放推导期望几何：
@@ -83,8 +90,10 @@ function scaleUnits(screen, viewport) {
   const sRem = viewportScale(screen, viewport);
   const unitW = box?.w > 0 ? box.w / 200 : 19.2;
   const unitH = box?.h > 0 ? box.h / 200 : 10.8;
-  const remPx = box?.w > 0 && box?.h > 0 ? Math.min(200 * viewport.width / box.w, 200 * viewport.height / box.h) : 100;
-  const navCap = viewport.width >= 1025 && box?.w > 0 && box?.h > 0 && viewport.width * box.h >= viewport.height * box.w;
+  const remPx = box?.w > 0 && box?.h > 0 ? (screen.end === 'pc' ? 200 * viewport.width / box.w : Math.min(200 * viewport.width / box.w, 200 * viewport.height / box.h)) : 100;
+  // 2026-12-13：PC rem 恒按宽度缩放后，100vw/unitW 恒等于 rem——nav-unit 的 1.08rem
+  // 封顶在 cover 模型下不再触发，fix 顶条与正文等比缩放（规范 7.3 封顶已废止）。
+  const navCap = viewport.width >= 1025 && box?.w > 0 && box?.h > 0 && screen.end !== 'pc' && viewport.width * box.h >= viewport.height * box.w;
   const navUnit = navCap ? Math.min(viewport.width / unitW, 1.08 * remPx) : remPx;
   return { sRem, unitW, unitH, remPx, navUnit, designBox: box };
 }
@@ -109,9 +118,17 @@ function scaledRect(meta, screen, target, viewport) {
   const context = fixScaleContext(meta, target, screen);
   if (!context) {
     const scale = units.sRem;
+    // 2026-12-13 cover 裁切模型：PC 首屏（screen-first）在扁视口居顶裁切
+    // （align-items:start），其余屏与信箱方向一律居中。stage 超高时 y0<0 为
+    // 有意裁切，visibleTargetRegion 已支持按视口交集裁剪。
+    // 扁视口 = 视口宽高比 ≥ 设计宽高比（与 CSS min-aspect-ratio 同义），用乘法避免除法：
+    // width/height ≥ W/H ⟺ width·H ≥ height·W。
+    const pcFirstCrop = screen.end === 'pc' && screenIndex(meta, screen) === 0
+      && screenBox.w > 0 && screenBox.h > 0 && width * screenBox.h >= height * screenBox.w;
+    const y0 = pcFirstCrop ? 0 : (height - screenBox.h * scale) / 2;
     return {
       x: (width - screenBox.w * scale) / 2 + rel.x * scale,
-      y: (height - screenBox.h * scale) / 2 + rel.y * scale,
+      y: y0 + rel.y * scale,
       w: rel.w * scale,
       h: rel.h * scale,
     };
@@ -140,6 +157,14 @@ function scaledRect(meta, screen, target, viewport) {
   else if (vertical === 'CENTER') y = (height - railH * unit) / 2 + railRelY * unit;
   else y = rel.y * unit;
   return { x, y, w: rel.w * unit, h: rel.h * unit };
+}
+
+function screenIndex(meta, screen) {
+  const secs = (meta?.nodes ?? []).filter((node) => node.end === screen.end && node.role === 'sec');
+  const index = secs.indexOf(screen);
+  if (index >= 0) return index;
+  const byId = secs.findIndex((node) => node.nodeId === screen.nodeId);
+  return byId >= 0 ? byId : 0;
 }
 
 export function caseTargetRegion(meta, state, target, viewport) {
