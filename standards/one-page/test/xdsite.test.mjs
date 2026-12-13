@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServer } from 'node:http';
+import { spawnSync } from 'node:child_process';
 import worker from '../xdsite/worker-template.js';
 import { buildPlan, checkDeployment } from '../src/xdsite/deploy-xdsite.mjs';
-import { inspectRound, previewShellFiles } from '../src/xdsite/build-preview-site.mjs';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { inspectRound, pEvidenceRoot, previewShellFiles } from '../src/xdsite/build-preview-site.mjs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { sha256Hex } from '../src/canonical.mjs';
 import { byteDigest } from '../src/handoff-check.mjs';
 import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
@@ -161,4 +163,53 @@ test('xdsite 单语预览轮清单契约：单语集合与外语义务缺一拒�
   assert.throws(() => inspectRound(roundDir),/单语预览轮语言集合不合法/);
   write_manifest({ monolingualPreview:true,compression });
   assert.throws(() => inspectRound(roundDir),/单语预览轮缺外语义务清单/);
+});
+
+test('pEvidenceRoot：--p-record 传 stage-record.json 文件路径或目录同口径定位证据目录',(t) => {
+  const root = mkdtempSync(join(tmpdir(),'p-evidence-root-'));
+  t.after(() => rmSync(root,{ recursive:true,force:true }));
+  mkdirSync(join(root,'evidence'),{ recursive:true });
+  writeFileSync(join(root,'evidence','stage-record.json'),'{}');
+  assert.equal(pEvidenceRoot(join(root,'evidence','stage-record.json')),join(root,'evidence'),'文件路径必须 dirname 到证据目录');
+  assert.equal(pEvidenceRoot(join(root,'evidence')),join(root,'evidence'),'目录路径保持原样');
+  assert.throws(() => pEvidenceRoot(join(root,'不存在')),'缺失路径必须拒绝');
+});
+
+test('bin/xdsite-build.mjs：--p-record 传文件路径不再报「证据路径不合法」（真工件）',() => {
+  // 直接 spawn bin 复刻用户真实调用：--p-record 指向 stage-record.json 文件（不是目录）。
+  // 修复前 plainPath 拿到文件路径后 readRegular(<文件>, 'compression-report.json') 必炸；
+  // 修复后 dirname 归位，正常走完构建。真工件为左阶段验收链，缺失时跳过。
+  const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
+  const worktree = join(repoRoot,'../../.cindy-worktrees/upbeat-lovelace/runs/2026-12-11-FMGPo4jD-1943-609-2b5ebf7b');
+  const need_paths = [
+    join(repoRoot,'tmp/mono-test/left/d-approved/stage-record.json'),
+    join(repoRoot,'tmp/p-real-left2/p-evidence/stage-record.json'),
+    join(repoRoot,'tmp/replay/consumer-contract.json'),
+    join(worktree,'c2.r3/c2-build-meta.json'), join(worktree,'c2-check.r4'),
+    join(worktree,'b3.r2/manifest.json'), join(worktree,'c1.r3/stage-record.json'),
+  ];
+  if (need_paths.some((p) => !existsSync(p))) return;
+  const approval = join(repoRoot,'tmp/mono-test/left/d-approved/stage-record.json');
+  const approvalVersion = JSON.parse(readFileSync(approval,'utf8')).output.version;
+  const pEvidenceFile = join(repoRoot,'tmp/p-real-left2/p-evidence/stage-record.json');
+  const pVersion = JSON.parse(readFileSync(pEvidenceFile,'utf8')).output.version;
+  const c1Record = JSON.parse(readFileSync(join(worktree,'c1.r3/stage-record.json'),'utf8'));
+  const output = mkdtempSync(join(tmpdir(),'xdsite-bin-file-precord-'));
+  const args = [
+    'standards/one-page/bin/xdsite-build.mjs',
+    '--monolingual-preview','true',
+    '--approval',approval,'--approval-version',approvalVersion,
+    '--page-pack',join(worktree,'c2.r3'),'--page-version','6d0e7313fd0c427c253ff692c9a5367cc69bb4343ffa4f3b6bf2c5640d7bf56f',
+    '--check',join(worktree,'c2-check.r4/c3-check-cruk6Q/stage-record.json'),'--check-version','212253134623cbfed7fcac18ffd6e7be6d05530c3b1cbf24e5486525cb8f7a5a',
+    '--scope-version','899dcbae9d15bf0edbdd3c40fe38f3b75af1e75614c8a97ca441262fe5c91dde',
+    '--handoff-pack',join(worktree,'b3.r2'),'--handoff-version','dd84cf14c2e4983353cf1b24bc68a1a490a1912cc5c49ac4ae0dc3c406f8d5be',
+    '--consumer-contract',join(repoRoot,'tmp/replay/consumer-contract.json'),
+    '--assets-pack',join(worktree,'c1.r3'),'--assets-version',c1Record.output.version,'--assets-sha256',c1Record.output.digest,
+    '--p-record',pEvidenceFile,'--p-version',pVersion,
+    '--output',output,
+  ];
+  const result = spawnSync(process.execPath,args,{ encoding:'utf8',cwd:repoRoot,timeout:600_000 });
+  assert.equal(result.status,0,'bin 必须以文件形态 --p-record 成功构建：' + (result.stderr||'').slice(0,300) + (result.stdout||'').slice(-200));
+  assert.ok(existsSync(join(output,'xdsite-deploy.r1','xdsite-manifest.json')),'轮次目录必须产出');
+  rmSync(output,{ recursive:true,force:true });
 });

@@ -29,6 +29,13 @@ export function plainPath(value) {
   return path;
 }
 
+// P 证据目录定位：--p-record 允许传 stage-record.json 文件路径或目录本身，
+// 与 eRecord/fRecord/stripRecord 一贯的消费口径一致——CL1 用户手填的多半是文件。
+export function pEvidenceRoot(pRecord) {
+  const pPath = plainPath(pRecord);
+  return lstatSync(pPath).isFile() ? dirname(pPath) : pPath;
+}
+
 export function inspectSiteSource(options) {
   const paths = ['approval','pagePack','check','handoffPack','assetsPack','eRecord','fRecord','stripRecord'];
   if (typeof options.consumerContract === 'string') paths.push('consumerContract');
@@ -80,7 +87,8 @@ export function inspectSiteSource(options) {
     ? dirname(resolve(options[key])) : resolve(options[key]));
   let compression;
   if (options.pRecord) {
-    const pRoot = plainPath(options.pRecord);
+    // pRecord 允许传 stage-record.json 文件路径（与 eRecord/fRecord 同口径）或证据目录。
+    const pRoot = pEvidenceRoot(options.pRecord);
     const report = JSON.parse(readRegular(pRoot,P_REPORT));
     const { version,subsetText } = report;
     need(version === options.pVersion && report.schema === 'onepage-p-preview-compress/v1' && report.result?.overBudget === false
