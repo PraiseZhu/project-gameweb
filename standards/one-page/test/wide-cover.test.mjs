@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { buildPage } from '../src/c-page-render.mjs';
 import { targetRegion, visibleTargetRegion, viewportScale } from '../src/c-check/pixel-scope.mjs';
+import { adaptiveExpected, designFixUnit } from '../src/c-check/browser-audit.mjs';
 import { compileOnePage } from '../../figma-naming/tool/src/onepage/compile.mjs';
 import { skipWithoutPlaywright } from './helpers/env.mjs';
 
@@ -143,4 +144,54 @@ test('2026-12-13：合成页浏览器实测——舞台宽恒等视口宽、无�
       }
     } finally { await browser.close(); }
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('2026-12-13 审计同步：D08 fix-unit 期望按新宽度缩放模型（真数据回归口径）', () => {
+  // 真数据回归：火炬右阶段设计框 3840×2140、fix/顶部导航栏 3840×229。
+  // 新模型：unit = width/19.2，期望高 = 229/200×unit。2560×1080 → 152.67px
+  // （真页面实测 153px ✔）；旧高度模型期望 ≈140.8px 导致 D08 fix-unit 全红。
+  const stage = { w: 3840, h: 2140 };
+  const railBox = { x: 0, y: 0, w: 3840, h: 229 };
+  for (const [width, height] of [[2560, 1080], [2560, 961], [2560, 960], [2560, 720], [2560, 400], [1440, 560], [1920, 1080], [3440, 1440]]) {
+    const unit = designFixUnit({ width, height }, stage, railBox, 'top');
+    const scale = width / 3840;
+    assert.ok(Math.abs(unit - 200 * scale) < 1e-6,
+      width + 'x' + height + '：顶条 unit 按宽度缩放 ' + unit + ' vs ' + 200 * scale);
+    const expectedHeight = 229 / 200 * unit;
+    assert.ok(Math.abs(expectedHeight - 229 * scale) < 0.01, '期望高与实测渲染一致（等比按宽）');
+  }
+  // 关键反例：旧模型的 1.08 封顶已废止——2560×1080 若封顶残留会得 ~140.8
+  const unitFlat = designFixUnit({ width: 2560, height: 1080 }, stage, railBox, 'top');
+  assert.ok(Math.abs(229 / 200 * unitFlat - 152.666) < 0.5, '2560×1080 期望高 ≈152.7（真页面实测 153px）');
+  assert.ok(Math.abs(229 / 200 * unitFlat - 140.8) > 2, '不得回落到旧高度模型封顶值 ~140.8');
+});
+
+test('2026-12-13 审计同步：adaptiveExpected 产出的 fix 期望与渲染模型一致', () => {
+  // 端到端路径：adaptiveExpected（browser-audit）→ judgeAdaptiveViewport 比对。
+  // 构造 fix/顶部导航栏 + 侧栏节点，验证 pc 多视口下期望尺寸 = 设计尺寸 × width/3840。
+  const screen = { id: 's', role: 'sec', scope: 'page', label: '1', box: { w: 3840, h: 2140 } };
+  const nav = { id: 'nav', role: 'fix', scope: 'page', parentId: 's', parentBox: { x: 0, y: 0, w: 3840, h: 229 },
+    fixConstraints: { horizontal: 'CENTER', vertical: 'TOP' } };
+  // viewportRail 判定依赖子节点/几何；直接造满足 viewportRail 'top' 语义的节点难，
+  // 改用 designFixUnit 已覆盖的单元路径 + adaptiveExpected 对侧栏（sideFix）路径。
+  const side = { id: 'rail', role: 'fix', scope: 'page', parentId: 's', parentBox: { x: 3755, y: 700, w: 85, h: 600 } };
+  const socialBtns = [0, 1, 2].map((i) => ({ id: 'sb' + i, role: 'btn', scope: 'page', parentId: 'rail',
+    parentBox: { x: 3755, y: 700 + i * 200, w: 85, h: 150 }, action: { type: 'open-link', key: 'k' + i, url: null } }));
+  const source = { nodes: [screen, nav, side, ...socialBtns], ids: [], assets: [] };
+  for (const [width, height] of [[2560, 1080], [1440, 900], [1920, 1080]]) {
+    const expected = adaptiveExpected(source, 'pc', { width, height });
+    const scale = width / 3840;
+    const topFix = expected.fixes.find((f) => f.kind === 'top');
+    const sideFixRow = expected.fixes.find((f) => f.kind === 'side');
+    if (topFix) {
+      assert.ok(Math.abs(topFix.expectedHeight - 229 * scale) < 0.5,
+        width + 'x' + height + '：顶条期望高按宽缩放 ' + topFix.expectedHeight + ' vs ' + 229 * scale);
+    }
+    if (sideFixRow) {
+      // 侧栏：min(宽度缩放, 高度封顶)——2560x1080 高度封顶多松，宽度缩放胜出
+      const heightCap = height / (600 / 200);
+      const expectW = Math.min(200 * scale, heightCap) / 200 * 85;
+      assert.ok(Math.abs(sideFixRow.expectedWidth - expectW) < 0.5, '侧栏宽按 min(宽缩放,高封顶)');
+    }
+  }
 });

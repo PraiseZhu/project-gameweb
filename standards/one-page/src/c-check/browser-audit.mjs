@@ -1320,13 +1320,15 @@ export async function auditTabMotion(page, screen, end, reduced) {
 }
 
 export function designFixUnit(viewport, stage, box, kind) {
+  // 2026-12-13 cover 裁切模型：PC 根字号恒按宽度缩放（100vw/unitW），扁视口不再
+  // 切高度；nav-unit 的 1.08rem 封顶随之废止（min(100vw/unitW, 1.08rem) 在宽度
+  // 缩放下恒等于前者）。fix 顶条与正文等比按宽缩放——本函数的唯一调用点就在
+  // end==='pc' 分支内，移动端另有高度模型、不经由此处。side 侧栏仍保留高度
+  // 封顶：栏高不得超过视口高度。
   const stageW = stage?.w > 0 ? stage.w : 3840;
   const stageH = stage?.h > 0 ? stage.h : 2160;
-  const wide = viewport.width / viewport.height >= stageW / stageH;
-  const font = wide ? viewport.height / (stageH / 200) : viewport.width / (stageW / 200);
-  const social = viewport.width / (stageW / 200);
-  if (kind === 'side') return Math.min(social, viewport.height / Math.max((box?.h ?? stageH) / 200, 0.01));
-  if (kind === 'top' && wide && viewport.width > 1024) return Math.min(social, font * 1.08);
+  const font = viewport.width / (stageW / 200);
+  if (kind === 'side') return Math.min(font, viewport.height / Math.max((box?.h ?? stageH) / 200, 0.01));
   return font;
 }
 

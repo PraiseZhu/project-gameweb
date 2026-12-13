@@ -23,7 +23,7 @@
     {
       "id": "fixed",
       "path": "docs/web-page-spec/html-standard-checklist.md",
-      "sha256": "d53b3882468a88798e6dee00cf9b608a40e277c1410935c8f08c472b7504cd52",
+      "sha256": "ce3dcf794b9d674472fea3b3a511460e73217277cef3524220b9d09db0f85fa3",
       "selectionHeading": null,
       "category": "已定成品要求；暂定建议及历史状态按原标注",
       "units": [
@@ -120,8 +120,8 @@
           "title": "5.1 固定数值补全与适用范围",
           "startLine": 124,
           "endLine": 131,
-          "sourceSha256": "cdb8f3a67cac6a008305b03198e46a1a2bfc3356d41c90e43d23aef6a7680f3a",
-          "renderedSha256": "694f074527e1699a058c5b068b597f3033a853d47d2ed88677ec21fa6409cd46"
+          "sourceSha256": "1b9f358ae291c0a54b8b0a5faf62dcc8583dc9fe91d0418b0bc69d12ca262afe",
+          "renderedSha256": "ac639527aaad44b6662f7c93674eaa1598e82889e93d9936a83937f5f557ecfe"
         },
         {
           "id": "fixed-013",
