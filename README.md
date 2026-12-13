@@ -6,7 +6,7 @@
 
 本仓只接收已规范设计稿。旧未规范稿入口 project-unnamed-inventory 在本机不存在（2026-10-19 核验）；当前未确认替代入口，请先完成命名规范再使用本仓流程。
 
-独立分组：[one-page标准流程](standards/one-page/README.md)。以已定 HTML v1 为目标的独立制作与交付链路：截至 2026-11-30，A～H 全链与 `auto-onepage` 编排代码已合入 `main`（合成夹具与本地门禁通过；全新真稿端到端终验仍在总 Issue `#151` 待完成）。下述链路仍指现有游戏项目。
+独立分组：[one-page标准流程](standards/one-page/README.md)。以已定 HTML v1 为目标的独立制作与交付链路：截至 2026-12-12，A～H 全链与 `auto-onepage` 编排已在 `main`，真稿单语 A→H 已首次跑通（总 Issue `#151` 已关闭；多语交付包的完整验收与正式上线未验证）。下述链路仍指现有游戏项目。
 
 ## 链路
 
