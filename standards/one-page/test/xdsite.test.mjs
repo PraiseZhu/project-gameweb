@@ -2,13 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createServer } from 'node:http';
 import { spawnSync } from 'node:child_process';
-import worker from '../xdsite/worker-template.js';
 import { buildPlan, checkDeployment } from '../src/xdsite/deploy-xdsite.mjs';
-import { inspectRound, pEvidenceRoot, previewShellFiles } from '../src/xdsite/build-preview-site.mjs';
+import { inspectRound, pEvidenceRoot, previewShellFiles, renderWorkerTemplate } from '../src/xdsite/build-preview-site.mjs';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { sha256Hex } from '../src/canonical.mjs';
 import { byteDigest } from '../src/handoff-check.mjs';
 import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
@@ -21,6 +20,15 @@ const round = { manifestSha256,manifest:{ binding:{ project:target.project },rou
 const site = { schema:'onepage-xdsite-project-target/v1',...target };
 const live = { schema:'onepage-xdsite-plugin-readback/v1',...target,deploymentId:'prior' };
 const confirmation = { schema:'onepage-xdsite-deploy-confirmation/v1',target,manifestSha256,previousDeploymentId:'prior',basis:'仅用于隔离测试' };
+
+// worker-template.js 的 qaFiles 白名单由 build 按实际产出文件派生（占位符替换）；
+// 测试必须消费「渲染后」的 worker——原始模板的白名单占位是故意不完整的。
+async function renderedWorker(shellNames) {
+  const dir = mkdtempSync(join(tmpdir(),'xdsite-worker-'));
+  const file = join(dir,'worker.mjs');
+  writeFileSync(file,renderWorkerTemplate(shellNames ?? previewShellFiles({ entry:'cn.html',language:'cn',fingerprint:manifestSha256,siteRound:1,nodes:[],cases:[],states:[] },[]).keys()));
+  return (await import(pathToFileURL(file))).default;
+}
 
 test('xdsite：固定项目、可信目标读回、SSO 和部署基线缺一拒绝',() => {
   const plan = buildPlan(round,site,live,confirmation);
@@ -41,6 +49,7 @@ test('xdsite：固定项目、可信目标读回、SSO 和部署基线缺一拒�
 });
 
 test('xdsite Worker：隔离真实与模拟配置，保留样例 HTTP 状态，不开放写入',async () => {
+  const worker = await renderedWorker();
   const samples = [{ testData:true,state:'missing' },{ testData:true,state:'404' },{ testData:true,state:'failure' },
     { testData:true,state:'success',data:[] },{ testData:true,state:'success',data:[{ name:'one' },{ name:'two' }] }];
   const config = 'window.OnePageConfig = {dataUrl:"/real.json"};';
@@ -77,6 +86,7 @@ test('xdsite Worker：隔离真实与模拟配置，保留样例 HTTP 状态，�
 
 test('xdsite Chromium：同源预览、二级模拟菜单、分享参数、正文保护和编辑例外',
   { skip:process.env.ONEPAGE_XDSITE_BROWSER !== '1',timeout:browserCaseMs },async () => {
+    const worker = await renderedWorker();
     const sample = { testData:true,state:'success',data:[] };
     const config = { entry:'cn.html',language:'cn',fingerprint:manifestSha256,siteRound:1,
       nodes:[{ end:'pc',role:'sec',domId:'first',nodeId:'1:2',module:'1:2' },
@@ -212,4 +222,88 @@ test('bin/xdsite-build.mjs：--p-record 传文件路径不再报「证据路径�
   assert.equal(result.status,0,'bin 必须以文件形态 --p-record 成功构建：' + (result.stderr||'').slice(0,300) + (result.stdout||'').slice(-200));
   assert.ok(existsSync(join(output,'xdsite-deploy.r1','xdsite-manifest.json')),'轮次目录必须产出');
   rmSync(output,{ recursive:true,force:true });
+});
+
+test('xdsite QA 壳白名单对账：所有被 import / 被 index.html 引用的壳文件都在产物清单与 worker 白名单内',() => {
+  // 线上事故回归：xdsite-toolbar.mjs 静态 import ./qa-waivers.mjs（A16 豁免横幅），
+  // 但 worker-template.js 的 qaFiles 手抄清单漏了它 → 线上 404 → 整个模块图加载失败，
+  // QA 壳全空（设备下拉空、画布黑、无报错显示）。此后白名单由 build 按产物清单派生，
+  // 本测试双锁：(a) 模块图与 index.html 引用的文件必须全部在产物清单内（防 import 打错字）；
+  // (b) 产物清单必须原样进渲染后 worker 白名单（防派生链断掉）。
+  const shellDir = fileURLToPath(new URL('../qa-shell/',import.meta.url));
+  const shell = previewShellFiles({ entry:'cn.html',language:'cn',fingerprint:manifestSha256,siteRound:1,nodes:[],cases:[],states:[] },[]);
+  const emitted = new Set(shell.keys());
+  // (b) 白名单派生：渲染后的 worker 必须覆盖全部产物文件
+  const rendered = renderWorkerTemplate(shell.keys()).toString('utf8');
+  const whitelist = /const qaFiles = new Set\(\[([^\]]*)\]\)/.exec(rendered)?.[1] ?? '';
+  const whitelisted = new Set([...whitelist.matchAll(/"([^"]+)"/g)].map((m) => m[1]));
+  for (const name of emitted) assert.ok(whitelisted.has(name),'worker 白名单缺产物文件：' + name);
+  assert.ok(rendered.includes('"qa-waivers.mjs"'),'qa-waivers.mjs 必须在白名单（2026-12-13 线上事故）');
+  assert.ok(!rendered.includes('/*QA_FILES*/'),'占位符必须被替换');
+  // (a) 模块图闭包 + index.html 引用 ⊆ 产物清单
+  const queue = ['xdsite-toolbar.mjs','index.html'];
+  const seen = new Set();
+  const imports = /(?:^|\n)\s*import\s[^'"]*['"]\.\/([\w.-]+)['"]/g;
+  while (queue.length) {
+    const name = queue.pop();
+    if (seen.has(name)) continue;
+    seen.add(name);
+    const disk = name === 'xdsite-toolbar.mjs' ? 'qa-toolbar.mjs' : name;
+    let source;
+    try { source = readFileSync(join(shellDir,disk),'utf8'); } catch { assert.fail('产物清单引用了不存在的壳文件：' + name); }
+    assert.ok(emitted.has(name) || name === 'index.html','被引用的壳文件不在产物清单：' + name);
+    if (name === 'index.html') {
+      for (const m of source.matchAll(/(?:src|href)="(?!https?:|{{)([\w.-]+\.(?:mjs|js|css|json))"/g)) {
+        if (emitted.has(m[1])) queue.push(m[1]);
+        else assert.fail('index.html 引用未产出的文件：' + m[1]);
+      }
+    } else {
+      for (const m of source.matchAll(imports)) queue.push(m[1]);
+    }
+  }
+  assert.ok(seen.has('qa-waivers.mjs'),'模块图闭包必须覆盖 qa-waivers.mjs（否则本测试抓不到这类回归）');
+});
+
+test('xdsite QA 壳 boot：本机起渲染后 worker，/qa-preview/ 设备下拉有内容、画布加载、壳模块无 404',{ timeout:browserCaseMs },async () => {
+  // 复刻线上事故的端到端门禁：真实 previewShellFiles 产物 + 渲染后 worker，本机 HTTP + Chromium。
+  // 事故形态是「模块图静默全灭」——设备下拉空、画布黑、无任何报错显示——只有真浏览器能抓住。
+  const sample = { testData:true,state:'success',data:[] };
+  const config = { entry:'cn.html',language:'cn',fingerprint:manifestSha256,siteRound:1,
+    nodes:[{ end:'pc',role:'sec',domId:'first',nodeId:'1:2',module:'1:2' }],cases:[],
+    states:[{ id:'real',label:'真实配置' },{ id:'sample-0',label:'空态' }] };
+  const files = new Map([...previewShellFiles(config,[sample])].map(([name,data]) => ['/qa-preview/' + name,data]));
+  files.set('/product/cn.html','<!doctype html><html lang="zh-CN"><title>boot 合成</title><div data-device="pc"><section id="first" class="is-current" data-screen="1">boot</section></div>');
+  const types = { html:'text/html',css:'text/css',mjs:'text/javascript',js:'text/javascript',json:'application/json' };
+  const ASSETS = { fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (!files.has(path)) return new Response(null,{ status:404 });
+    return new Response(files.get(path),{ headers:{ 'Content-Type':types[path.split('.').at(-1)] } });
+  } };
+  const worker = await renderedWorker();
+  const server = createServer(async (request,response) => {
+    try {
+      const result = await worker.fetch(new Request('http://127.0.0.1:' + server.address().port + request.url),{ ASSETS });
+      response.writeHead(result.status,Object.fromEntries(result.headers)).end(Buffer.from(await result.arrayBuffer()));
+    } catch { response.writeHead(500).end(); }
+  });
+  await new Promise((resolve) => server.listen(0,'127.0.0.1',resolve));
+  let browser;
+  try {
+    ({ browser } = await launchChromium());
+    const page = await browser.newPage({ viewport:{ width:1450,height:900 } });
+    const qaMisses = [];
+    page.on('response',(res) => { if (res.url().includes('/qa-preview/') && res.status() >= 400) qaMisses.push(res.status() + ' ' + res.url().split('/qa-preview/')[1]); });
+    const pageErrors = [];
+    page.on('pageerror',(err) => pageErrors.push(String(err).slice(0,120)));
+    await page.goto('http://127.0.0.1:' + server.address().port + '/qa-preview/?v=' + manifestSha256.slice(0,12));
+    // 事故形态1：设备下拉空——qa-devices.json 或模块图加载失败时 options 永远为空
+    await page.waitForFunction(() => document.getElementById('devices')?.options.length > 0,null,{ timeout:20000 });
+    // 事故形态2：画布黑——产品 iframe 必须真正加载出页面内容
+    await page.frameLocator('#product').locator('#first').waitFor({ timeout:20000 });
+    // 事故形态3：无报错显示——壳资源不得有 4xx（这正是 qa-waivers.mjs 404 的形态）
+    assert.deepEqual(qaMisses,[],'qa-preview 壳资源有 4xx/5xx（模块图会静默全灭）：' + qaMisses.join(','));
+    assert.deepEqual(pageErrors,[],'页面级 JS 异常：' + pageErrors.join(' | '));
+  } finally {
+    try { await browser?.close(); } finally { await new Promise((resolve) => server.close(resolve)); }
+  }
 });

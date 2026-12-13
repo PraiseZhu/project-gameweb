@@ -22,6 +22,20 @@ export function previewShellFiles(config,samples) {
   return files;
 }
 
+// worker-template.js 的 qaFiles 白名单占位符按本轮实际产出的 qa-preview 文件清单替换——
+// 手抄清单曾漏 qa-waivers.mjs（xdsite-toolbar.mjs 静态 import），线上模块图 404、QA 壳全空。
+// 此后新增壳文件不需要再记得到 worker 模板里补名字。
+export function renderWorkerTemplate(shellFileNames, templateBytes) {
+  const template = Buffer.isBuffer(templateBytes) ? templateBytes.toString('utf8')
+    : templateBytes ?? readFileSync(new URL('worker-template.js',preview),'utf8');
+  const names = [...new Set(shellFileNames)].sort();
+  need(names.every((name) => /^[\w.-]+$/.test(name)), 'qa-preview 文件名含意外字符，不能注入 worker 白名单');
+  const list = names.map((name) => JSON.stringify(name)).join(',');
+  const rendered = template.replace('/*QA_FILES*/', list + ',');
+  need(rendered !== template, 'worker-template.js 缺 QA_FILES 占位符');
+  return Buffer.from(rendered);
+}
+
 export function plainPath(value) {
   need(typeof value === 'string' && value, '缺工作路径');
   const path = resolve(value);
@@ -162,8 +176,9 @@ export function buildPreviewSite(options) {
           'XD Site 重压结果超出 P 预估或预算：实际 ' + actualBytes + '，预估 ' + source.compression.estimateBytes + '，预算 ' + source.compression.budgetBytes);
         compressionEvidence = { estimateBytes:source.compression.estimateBytes,budgetBytes:source.compression.budgetBytes,actualBytes,parameters:source.compression.parameters };
       }
-      for (const [file,bytes] of previewShellFiles({ ...source.config,siteRound:round },source.samples)) put('assets/qa-preview/' + file,bytes);
-      put('worker-template.js',readFileSync(new URL('worker-template.js',preview)));
+      const shell = previewShellFiles({ ...source.config,siteRound:round },source.samples);
+      for (const [file,bytes] of shell) put('assets/qa-preview/' + file,bytes);
+      put('worker-template.js',renderWorkerTemplate(shell.keys()));
       const manifest = { schema:'onepage-xdsite-preview/v1',round,binding:source.binding,fingerprint:source.fingerprint,
         ...(source.monolingualPreview ? { monolingualPreview:true,deferredForeignObligations:source.deferredForeignObligations } : {}),
         ...(compressionEvidence ? { compression:compressionEvidence } : {}),files:fileHashes(scratch) };
