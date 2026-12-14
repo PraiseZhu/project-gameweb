@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{title}}</title>
-<link rel="stylesheet" href="qa.css">
+{{preload}}<link rel="stylesheet" href="qa.css">
 <header class="bar">
   <div class="row">
     <strong class="title"><b>{{title}}</b></strong>
@@ -49,7 +49,7 @@
   <div id="stage">
     <section class="qa-primary card" aria-label="主画布">
       <h2 class="card-h"></h2>
-      <div class="card-body"><div class="stage-wrap"><span class="chip"></span><span class="end-badge"></span><div id="canvas" class="qa-canvas"><iframe title="待验收产品" id="product" sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox" allow="clipboard-write"></iframe><button id="picker" type="button" aria-label="选取页面意见位置" hidden></button></div></div></div>
+      <div class="card-body"><div class="stage-wrap"><span class="chip"></span><span class="end-badge"></span><div id="canvas" class="qa-canvas"><iframe title="待验收产品" id="product"{{initialSrc}} sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox" allow="clipboard-write"></iframe><button id="picker" type="button" aria-label="选取页面意见位置" hidden></button></div></div></div>
     </section>
   </div>
   <template id="compare-template"><section class="qa-view card" aria-label="对比画布"><h2 class="card-h"></h2><div class="card-body"><div class="stage-wrap"><span class="chip"></span><span class="end-badge"></span><div class="qa-canvas"><iframe title="对比产品" sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox" allow="clipboard-write"></iframe><button class="qa-picker" type="button" aria-label="选取对比视口意见位置" hidden></button></div></div></div></section></template>

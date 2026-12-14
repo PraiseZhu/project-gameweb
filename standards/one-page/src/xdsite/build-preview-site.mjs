@@ -16,7 +16,8 @@ const preview = new URL('../../xdsite/',import.meta.url);
 export const json = (value) => Buffer.from(JSON.stringify(value,null,2) + '\n');
 
 export function previewShellFiles(config,samples) {
-  const files = shellFiles({remote:true});
+  // entry 进壳 HTML：产品 iframe 初始 src 与 config.json 预取（xdsite-first-load 去串行链）。
+  const files = shellFiles({remote:true,entry:config?.entry});
   files.set('config.json',json(config));
   files.set('samples.json',json(samples));
   return files;
@@ -34,6 +35,52 @@ export function renderWorkerTemplate(shellFileNames, templateBytes) {
   const rendered = template.replace('/*QA_FILES*/', list + ',');
   need(rendered !== template, 'worker-template.js 缺 QA_FILES 占位符');
   return Buffer.from(rendered);
+}
+
+// 预览死资产裁剪（见 buildPreviewSite 调用点注释）。返回裁剪清单供测试/审计核对。
+export function pruneDeadAssets(productDir) {
+  const dropped = [];
+  const walk = (dir, prefix = '') => {
+    const out = [];
+    for (const name of readdirSync(dir).sort()) {
+      const rel = prefix ? prefix + '/' + name : name;
+      const stat = lstatSync(join(dir, name));
+      if (stat.isDirectory()) out.push(...walk(join(dir, name), rel));
+      else if (stat.isFile()) out.push(rel);
+    }
+    return out;
+  };
+  const files = walk(productDir);
+  const textTypes = /\.(html|css|js|json|svg|txt)$/i;
+  const corpus = files
+    .filter((file) => textTypes.test(file) && file !== 'assets/manifest.json' && file !== 'README.md')
+    .map((file) => readFileSync(join(productDir, file), 'utf8'))
+    .join('\n');
+  for (const file of files) {
+    if (!file.startsWith('assets/')) continue;
+    if (file === 'assets/manifest.json') continue;
+    // 字体许可文件不裁：体积小但承担再分发合规义务，预览包同样内嵌字体。
+    if (file.endsWith('.license.txt')) continue;
+    const isRetained = file.startsWith('assets/retained/');
+    const referenced = corpus.includes(basename(file));
+    if (isRetained || !referenced) {
+      rmSync(join(productDir, file));
+      dropped.push({ path: file, reason: isRetained ? 'retained-source' : 'unreferenced' });
+    }
+  }
+  // 裁空目录——产物不允许空目录存在。
+  const sweep = (dir) => {
+    for (const name of readdirSync(dir)) {
+      const sub = join(dir, name);
+      if (lstatSync(sub).isDirectory() && sweep(sub)) rmdirSync(sub);
+    }
+    return readdirSync(dir).length === 0;
+  };
+  for (const name of readdirSync(productDir)) {
+    const sub = join(productDir, name);
+    if (lstatSync(sub).isDirectory() && sweep(sub)) rmdirSync(sub);
+  }
+  return dropped;
 }
 
 export function plainPath(value) {
@@ -159,6 +206,14 @@ export function buildPreviewSite(options) {
         need(hash.bytes === bytes.length && hash.sha256 === byteDigest(bytes),'复制期间原成品漂移：' + file);
         put('assets/product/' + file.slice(5),bytes);
       }
+      // 预览死资产裁剪（xdsite-first-load）：只影响部署包，不动原成品与验收凭证。
+      // 1) assets/retained/** 是 C1 溯源原件（Figma PNG 原图等），页面/配置/样例/运行时
+      //    均不引用——纯部署体积；预览包不应背它。
+      // 2) 其余资产按「basename 是否出现在任一静态文本（html/css/js/json/svg，
+      //    manifest.json 除外——它登记全部资产，扫它等于白名单）」判定；运行时不拼接
+      //    本地资产路径（动态图只走 http 外链），未命中即死资产。覆盖多语言 html——
+      //    各语言 html 引用的 lang 变体图按各自语言页命中，不受伤。
+      pruneDeadAssets(join(scratch,'assets/product'));
       let compressionEvidence;
       if (source.compression) {
         const productDir = join(scratch,'assets/product');
