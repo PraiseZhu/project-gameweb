@@ -45,3 +45,62 @@ test('整格完全匹配优先于拆行（行为不变）', () => {
   assert.equal(out.matched.length, 1);
   assert.ok(out.matched[0].byLang.en.includes('\n'), 'whole-cell keeps multiline translation');
 });
+
+// 标题+日期成对拆分（2026-12-14 Lead 裁定第二轮）：稿面把行拆成标题/日期两个相邻节点。
+// 简中行连续空白切两段且分别等于相邻节点时，外语行按分隔冒号（前字符非数字者，唯一）切两段。
+
+const pairTexts = [
+  { characters: '赛季前瞻', nodeId: 'p-t1', end: 'pc', section: 1 },
+  { characters: '1月8日  20:00', nodeId: 'p-d1', end: 'pc', section: 1 },
+  { characters: '赛季开启', nodeId: 'p-t2', end: 'pc', section: 1 },
+  { characters: '1月15日  10:00', nodeId: 'p-d2', end: 'pc', section: 1 },
+];
+const runPair = (vals, txts = pairTexts) => matchTranslations({ values: vals, columns, batches: [], selectedBatchIds: null, texts: txts, targetLanguages: ['en', 'tw', 'kr'] });
+
+test('成对拆分：标题节点拿冒号前段，日期节点拿冒号后段', () => {
+  const out = runPair(values);
+  const byId = Object.fromEntries(out.matched.map((m) => [m.nodeId, m.byLang]));
+  assert.equal(byId['p-t1'].en, 'WATCH THE PREVIEW');
+  assert.equal(byId['p-d1'].en, 'Jan 8, 9 AM PST');
+  assert.equal(byId['p-t2'].kr, '시즌 오픈 시간');
+  assert.equal(byId['p-d2'].kr, '1월15일 11:00');
+  assert.equal(byId['p-t1'].tw, '賽季前瞻發佈會');
+  assert.equal(byId['p-d1'].tw, '1月8日 20:00');
+});
+
+test('成对拆分：时间里的冒号（digit 相邻）不算分隔', () => {
+  // en 行 PST 时间无 digit:colon 形态也能命中；kr 行 1월8일 21:00 尾部含时间冒号不干扰
+  const out = runPair(values);
+  assert.equal(out.matched.length, 4);
+});
+
+test('成对拆分：外语行无分隔冒号 → 拦下报错', () => {
+  const bad = JSON.parse(JSON.stringify(values));
+  bad[1][1] = 'WATCH THE PREVIEW Jan 8\nNEW SEASON LAUNCH Jan 14';
+  assert.throws(() => runPair(bad), /分隔冒号缺失或不唯一/);
+});
+
+test('成对拆分：多个分隔候选冒号 → 拦下报错不猜', () => {
+  const bad = JSON.parse(JSON.stringify(values));
+  bad[1][1] = 'WATCH: THE PREVIEW: Jan 8\nNEW SEASON LAUNCH: Jan 14, 6 PM PST';
+  assert.throws(() => runPair(bad), /分隔冒号缺失或不唯一/);
+});
+
+test('成对拆分：日期对不上相邻节点 → 保持 pending 不报错', () => {
+  const txts = [
+    { characters: '赛季前瞻', nodeId: 'q-t1', end: 'pc', section: 1 },
+    { characters: '1月9日 20:00', nodeId: 'q-d1', end: 'pc', section: 1 },
+  ];
+  const out = runPair(values, txts);
+  assert.equal(out.matched.length, 0);
+  assert.equal(out.pending.length, 2);
+});
+
+test('成对拆分：不同端/不同屏不成对', () => {
+  const txts = [
+    { characters: '赛季前瞻', nodeId: 'x-t1', end: 'pc', section: 1 },
+    { characters: '1月8日  20:00', nodeId: 'x-d1', end: 'mobile', section: 1 },
+  ];
+  const out = runPair(values, txts);
+  assert.equal(out.matched.length, 0);
+});

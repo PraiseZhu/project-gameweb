@@ -725,6 +725,99 @@ function applyClassified(item, hit, targetLanguages, matched, pending) {
   return classified;
 }
 
+// 标题+日期成对拆分（2026-12-14 Lead 裁定，回 report pcd9f0cj8o4f49d8eoqmpqg8）：
+// 稿面把多行格的行拆成「标题」「日期」两个相邻节点（pc 1944:12236~40 / mobile
+// 1944:13331~35 实证），行级匹配永远命不中。确定性规则：
+// 简中行按连续空白切成正好两段、且两段分别等于稿上相邻两个节点文字（规范化比较，
+// 忽略空白）时，外语同序号行按第一个冒号（: 或 ：）切成正好两段、去首尾空白，
+// 前段给标题节点、后段给日期节点。外语日期写法（PST / 1월8일 等）照抄原文，
+// 不要求与简中节点同形态。有一处对不上就拦下报错，不猜：外语行没有冒号、或有多个
+// 冒号切法不唯一、或简中侧不是两段、或对不上相邻节点。
+
+function splitCnPairLine(line) {
+  // 简中行按 2+ 连续空白切；必须正好两段
+  const parts = String(line).split(/\s{2,}/).map((p) => p.trim()).filter(Boolean);
+  return parts.length === 2 ? parts : null;
+}
+
+function splitForeignPairLine(line) {
+  // 外语行标题/日期分隔冒号的唯一性判定（2026-12-14 Lead 裁定细化）：
+  // 时间本身含冒号（20:00 / 6:00 PM）， digit 前后的冒号是时间不是分隔。
+  // 分隔候选 = 前一个字符不是数字的半/全角冒号。必须正好一个候选，否则拦（不猜）。
+  const s = String(line);
+  const candidates = [];
+  for (let i = 0; i < s.length; i += 1) {
+    if (s[i] !== ':' && s[i] !== '：') continue;
+    if (i > 0 && /\d/.test(s[i - 1])) continue;
+    candidates.push(i);
+  }
+  if (candidates.length !== 1) return null;
+  const idx = candidates[0];
+  const head = s.slice(0, idx).trim();
+  const tail = s.slice(idx + 1).trim();
+  if (!head || !tail) return null;
+  // 尾部必须含数字（日期/时间）；标题段不含时间形态
+  if (!/\d/.test(tail)) return null;
+  if (/\d\s*[:：]\s*\d/.test(head)) return null;
+  return [head, tail];
+}
+
+/**
+ * 在多行格行集合里为「标题+日期」相邻节点对找译文碎片。
+ * @returns {null|{byLangPair:Map<string,{title:string,date:string}>,rows:number[],basis:string}}
+ *   唯一命中返回映射；无命中 null；数据不自洽抛错（外语行冒号缺失/不唯一、行数不符）。
+ */
+function findPairFragments(titleText, dateText, rows, cnIndex, columns, targets, segments) {
+  const cnCol = segments ? null : columns.find((col) => col.lang === 'cn');
+  const useIndex = segments ? null : cnIndex;
+  const matches = [];
+  for (const row of rows) {
+    const candidates = segments
+      ? rowTranslationHits(row, segments, (seg) => seg.columns.find((col) => col.lang === 'cn'), targets)
+      : [{
+          cnText: rowText(row.cells, useIndex),
+          byLang: Object.fromEntries(columns
+            .filter((col) => col.lang !== 'cn' && targets.has(col.lang))
+            .map((col) => {
+              let text = rowText(row.cells, col.index);
+              if (!text.trim() && Number.isInteger(col.fallbackIndex)) text = rowText(row.cells, col.fallbackIndex);
+              return [col.lang, text];
+            }).filter(([, text]) => String(text).trim())),
+        }];
+    for (const candidate of candidates) {
+      const cnText = candidate.cnText;
+      if (!cnText.includes('\n')) continue;
+      const cnLines = cnText.split('\n').map((l) => l.trim()).filter(Boolean);
+      if (cnLines.length < 2) continue;
+      cnLines.forEach((line, lineIndex) => {
+        const cnPair = splitCnPairLine(line);
+        if (!cnPair) return;
+        if (!sentenceMatchBasis(titleText, cnPair[0]) || !sentenceMatchBasis(dateText, cnPair[1])) return;
+        const byLangPair = {};
+        for (const [lang, cell] of Object.entries(candidate.byLang)) {
+          const langLines = String(cell).split('\n').map((l) => l.trim()).filter(Boolean);
+          if (langLines.length !== cnLines.length) {
+            throw new Error('多行格译文行数与简中不一致，无法按行对应（' + lang + ' ' + langLines.length + ' 行 vs 简中 ' + cnLines.length + ' 行）');
+          }
+          const foreign = splitForeignPairLine(langLines[lineIndex]);
+          if (!foreign) {
+            throw new Error('成对拆分外行分隔冒号缺失或不唯一，无法拆出标题/日期（' + lang + ' 行：' + String(langLines[lineIndex]).slice(0, 40) + '）');
+          }
+          byLangPair[lang] = { title: foreign[0], date: foreign[1] };
+        }
+        matches.push({ row: row.row, lineIndex, byLangPair, basis: 'pair-split' });
+      });
+    }
+  }
+  if (!matches.length) return null;
+  // 多行命中同一句：译文碎片必须完全一致，否则是表内歧义，拦下报错不猜
+  const first = canonicalJson(matches[0].byLangPair);
+  if (!matches.every((m) => canonicalJson(m.byLangPair) === first)) {
+    throw new Error('成对拆分多行命中但译文不一致（rows ' + matches.map((m) => m.row).join('/') + '），请人工核对翻译表');
+  }
+  return { byLangPair: matches[0].byLangPair, rows: matches.map((m) => m.row), basis: 'pair-split' };
+}
+
 export function matchTranslations({
   values,
   columns,
@@ -747,7 +840,37 @@ export function matchTranslations({
   const matched = [];
   const pending = [];
   const choices = [];
+  // 成对拆分预扫描：相邻（texts 顺序相连、同端同屏）标题+日期节点对，先整体解出碎片译文。
+  // 命中后两个节点各自按碎片命中，不再走单行匹配。
+  const pairByNode = new Map();
+  for (let i = 0; i + 1 < texts.length; i += 1) {
+    const a = texts[i];
+    const b = texts[i + 1];
+    if (pairByNode.has(a.nodeId) || a.end !== b.end || a.section !== b.section) continue;
+    if (!a.characters || !b.characters) continue;
+    let found = null;
+    try {
+      found = findPairFragments(a.characters, b.characters, rows, cnCol.index, columns, new Set(targets), lookupSegments);
+    } catch (err) {
+      err.message = '成对拆分拦截（' + a.nodeId + '/' + b.nodeId + '）：' + err.message;
+      throw err;
+    }
+    if (!found) continue;
+    const forTitle = {};
+    const forDate = {};
+    for (const [lang, pair] of Object.entries(found.byLangPair)) {
+      forTitle[lang] = pair.title;
+      forDate[lang] = pair.date;
+    }
+    pairByNode.set(a.nodeId, { byLang: forTitle, rows: found.rows, basis: found.basis, part: 'title' });
+    pairByNode.set(b.nodeId, { byLang: forDate, rows: found.rows, basis: found.basis, part: 'date' });
+  }
   for (const item of texts) {
+    const pairHit = pairByNode.get(item.nodeId);
+    if (pairHit) {
+      applyClassified(item, { byLang: pairHit.byLang, basis: pairHit.basis, rows: pairHit.rows }, targets, matched, pending);
+      continue;
+    }
     const hits = translationsForSource(item.characters, rows, columns, cnCol.index, targets, lookupSegments, values);
     const pool = [...hits.exact, ...hits.normalized];
     if (!pool.length) {
