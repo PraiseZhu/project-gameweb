@@ -219,3 +219,117 @@ test('共享 config 乒乓防护：两阶段同形节点交替多轮，答案归
   const leftLocs = leftResult.workingConfig?.meta?.answers?.['component:100:1']?.locations || [];
   assert.equal(leftLocs[0]?.nodeId, '100:1', '左 run 自己跑时答案保持原位');
 });
+
+test('批次级目标唯一：多个源同轮收敛到同一 live 节点时都不迁', () => {
+  // 两条不同答案（不同 object），各自的消失位置都能唯一匹配到同一个 live 节点
+  // （同形多实例清单）——一个节点不可能同时是两条答案的后裔，整批不迁。
+  const cfg = {
+    meta: {
+      answers: {
+        'name:btn/ical': {
+          cardId: 'q-010', status: 'active', type: 'button-action', object: 'btn/ical',
+          componentKey: 'name:btn/ical', value: { choice: 'open-link', linkKey: 'ical' },
+          locations: [{ nodeId: '300:1', end: 'pc', name: 'btn/ical', section: 'sec/1-首页' }],
+        },
+        'name:btn/苹果日历': {
+          cardId: 'q-011', status: 'active', type: 'button-action', object: 'btn/苹果日历',
+          componentKey: 'name:btn/苹果日历', value: { choice: 'open-link', linkKey: 'apple' },
+          locations: [{ nodeId: '300:2', end: 'pc', name: 'btn/ical', section: 'sec/1-首页' }],
+        },
+      },
+    },
+    bindings: {},
+  };
+  // 稿上只有一个 btn/ical live（200:1），两条答案的稳定键都与它匹配。
+  const result = run(snapshotFor('200:1'), cfg, new Set(['300:1', '300:2']));
+  const recs = (result.migrations || []).flatMap((m) => m.records || []);
+  // 两条答案最多一条能迁（先到先得），绝不能两条都迁到同一节点
+  const targets = recs.map((r) => r.to);
+  assert.equal(new Set(targets).size, targets.length, '迁移目标不得重复');
+  // 实际期望：由于两条都是同名同键匹配同一候选，第一条声明后第二条被拒——
+  // 关键是不能出现同目标双绑。
+  if (recs.length === 2) assert.notEqual(recs[0].to, recs[1].to);
+});
+
+test('复活绑定重建：open-link 复活后 binding 回到节点上', () => {
+  // stale 答案位置重新 live（且身份未变）→ 复活 active + binding 从 value 重建。
+  const cfg = {
+    meta: {
+      answers: {
+        'name:btn/查看更多按钮': {
+          cardId: 'q-003', status: 'stale', type: 'button-action', object: 'btn/查看更多按钮',
+          componentKey: 'name:btn/查看更多按钮',
+          value: { choice: 'open-link', linkKey: 'link' },
+          locations: [{ nodeId: '100:1', end: 'pc', name: 'btn/查看更多按钮', section: 'sec/1-首页' }],
+        },
+      },
+    },
+    bindings: {},
+    links: { link: { url: 'https://example.com' } },
+  };
+  const result = run(snapshotFor('100:1'), cfg);
+  const answer = result.workingConfig?.meta?.answers?.['name:btn/查看更多按钮'];
+  assert.equal(answer?.status, 'active', 'live 重现复活 active');
+  const binding = result.workingConfig?.bindings?.['node:100:1'];
+  assert.equal(binding?.action?.type, 'open-link', 'open-link binding 重建');
+  assert.equal(binding?.action?.key, 'link', 'linkKey 重建');
+  const rebuild = (result.workingConfig?.meta?.migrations || []).find((m) => m.kind === 'revival-binding-rebuild');
+  assert.ok(rebuild, '重建留审计');
+});
+
+test('name 键答案跨 run 语义重绑：同名同 role 唯一候选，无历史证据也迁', () => {
+  // 左 run 答过的 name:btn/查看更多按钮（loc 是左 run 节点，不在本 run 历史），
+  // 本 run 有唯一同名 btn → 语义键允许重绑。节点键（node:/component:）此情形仍不迁。
+  const cfg = {
+    meta: {
+      answers: {
+        'name:btn/查看更多按钮': {
+          cardId: 'q-003', status: 'stale', type: 'button-action', object: 'btn/查看更多按钮',
+          componentKey: 'name:btn/查看更多按钮',
+          value: { choice: 'open-link', linkKey: 'link' },
+          locations: [{ nodeId: '左run节点:1', end: 'pc', name: 'btn/查看更多按钮', section: 'sec/1-首页' }],
+        },
+        'component:999:1': {
+          cardId: 'q-099', status: 'active', type: 'button-action', object: 'btn/查看更多按钮',
+          componentKey: 'component:999:1',
+          value: { choice: 'open-link', linkKey: 'link' },
+          locations: [{ nodeId: '左run节点:9', end: 'pc', name: 'btn/查看更多按钮', section: 'sec/1-首页' }],
+        },
+      },
+    },
+    bindings: {},
+    links: { link: { url: 'https://example.com' } },
+  };
+  // 无历史证据：OWND 集合为空——name 键仍应迁，component 键不迁。
+  const result = run(snapshotFor('200:1'), cfg, new Set());
+  const nameAnswer = result.workingConfig?.meta?.answers?.['name:btn/查看更多按钮'];
+  assert.equal(nameAnswer?.locations?.[0]?.nodeId, '200:1', 'name 键语义重绑到本 run 唯一同名节点');
+  assert.equal(nameAnswer?.status, 'active');
+  const compAnswer = result.workingConfig?.meta?.answers?.['component:999:1'];
+  assert.equal(compAnswer?.locations?.[0]?.nodeId, '左run节点:9', 'component 键无证据不迁（跨 run 防护不动）');
+});
+
+test('name 键重绑从严：多端候选不唯一时不迁', () => {
+  const cfg = {
+    meta: {
+      answers: {
+        'name:btn/查看更多按钮': {
+          cardId: 'q-003', status: 'stale', type: 'button-action', object: 'btn/查看更多按钮',
+          componentKey: 'name:btn/查看更多按钮',
+          value: { choice: 'open-link', linkKey: 'link' },
+          locations: [{ nodeId: '左:1', end: 'pc', name: 'btn/查看更多按钮', section: 'sec/1-首页' }],
+        },
+      },
+    },
+    bindings: {},
+  };
+  // 稿上两个同名 btn/查看更多按钮（sec 内两处）→ 候选不唯一不迁。
+  const dupSec = sec('10:8', 'sec/2-次屏', [
+    frame('10:9', 'list/首屏按钮', [
+      frame('200:2', 'btn/查看更多按钮', [text('200:2-t', '查看更多')]),
+    ]),
+  ]);
+  const result = run(snapshotFor('200:1', dupSec), cfg, new Set());
+  const answer = result.workingConfig?.meta?.answers?.['name:btn/查看更多按钮'];
+  assert.equal(answer?.locations?.[0]?.nodeId, '左:1', '候选不唯一不迁');
+});

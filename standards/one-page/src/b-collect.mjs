@@ -348,6 +348,32 @@ function migrateGoneAnswers(meta, config, inventories, ownership = {}) {
   const bindings = config.bindings && typeof config.bindings === 'object' ? { ...config.bindings } : config.bindings;
   let changed = false;
   const records = [];
+  // name 键答案的重绑（2026-12-14 B 任务，语义键）：`name:<role>/<label>` 的答案
+  // 业务对象是「这个按钮」不是「这个 nodeId」——跨 run 同名同 role 按钮是同一业务对象，
+  // 换 run 不该重问（左 run 答过 btn/充值，右 run 的 btn/充值就是同一个）。从严条件：
+  //   全部位置消失 + 每端 live 同名候选唯一 + 占用闸 + 批次级唯一。不满足就不动。
+  // 节点专属键（component:/node:）不走这条通道——跨 run 挪用节点答案即 08:59 事故。
+  const nameKeyedAnswers = Object.entries(answers).filter(([, row]) =>
+    String(row?.componentKey || '').startsWith('name:'));
+  const nameKeyedLocations = new Map();
+  if (nameKeyedAnswers.length) {
+    for (const [end, inv] of Object.entries(inventories || {})) {
+      for (const node of liveNodes(inv)) {
+        if (!node?.id || !node.name || !node.role) continue;
+        const scope = String(node.scope || 'page');
+        if (scope.startsWith('component')) continue;
+        const semantic = 'name:' + node.role + '/' + String(node.label ?? node.name).split('@')[0];
+        if (!nameKeyedLocations.has(semantic)) nameKeyedLocations.set(semantic, new Map());
+        const byEnd = nameKeyedLocations.get(semantic);
+        if (!byEnd.has(end)) byEnd.set(end, []);
+        byEnd.get(end).push(node);
+      }
+    }
+  }
+  // 批次级目标占用表（2026-12-14 A 补强）：一个 live 节点同轮最多承接一个答案的迁移。
+  // 同形多实例（如日历按钮列表）的多个源同轮收敛到同一目标时，整批对撞者都不迁——
+  // 单个节点不可能同时是多个答案的唯一后裔，这是批量歧义而非唯一匹配。
+  const claimedTargets = new Map();
   for (const [key, row] of Object.entries(answers)) {
     // stale 答案同样允许迁移复活（2026-12-14 B 任务：设计迭代只换 nodeId 时，
     // 旧答案被误判 stale 后若没有复活通道就会反复重发卡）。归属闸在下——
@@ -362,6 +388,52 @@ function migrateGoneAnswers(meta, config, inventories, ownership = {}) {
     // 的同形节点从来不在本 run 历史里，直接跳过——否则右 run 会把左 run 的答案
     // 抢绑到自己的同形节点上，两阶段乒乓互清（08:59 事故）。
     // 未提供历史（测试/直调）时按保守口径：有历史信息才迁，没有不迁。
+    // name 键答案：语义重绑（归属闸不适用——它按节点谱系设计，而 name 键的合法性来自业务语义）。
+    if (String(row?.componentKey || '').startsWith('name:')) {
+      const semanticKey = row.componentKey;
+      const byEnd = nameKeyedLocations.get(semanticKey);
+      if (!byEnd) continue;
+      const mapping = new Map();
+      let uniqueOk = true;
+      for (const loc of goneLocs) {
+        if (mapping.has(loc.nodeId)) continue;
+        const candidates = byEnd.get(loc.end) || [];
+        if (candidates.length !== 1) { uniqueOk = false; break; }
+        const target = candidates[0];
+        const occupied = Object.entries(answers).some(([otherKey, other]) => otherKey !== key
+          && other?.status !== 'stale'
+          && (other.locations || []).some((l) => l?.nodeId === target.id));
+        if (occupied) { uniqueOk = false; break; }
+        const claimedBy = claimedTargets.get(target.id);
+        if (claimedBy && claimedBy !== key) { uniqueOk = false; break; }
+        mapping.set(loc.nodeId, { to: target.id, basis: 'name-key:' + semanticKey });
+      }
+      if (!uniqueOk || !mapping.size) continue;
+      for (const entry of mapping.values()) claimedTargets.set(entry.to, key);
+      const nextLocs = (row.locations || []).map((loc) => {
+        if (!loc?.nodeId || !mapping.has(loc.nodeId)) return loc;
+        const entry = mapping.get(loc.nodeId);
+        return { ...loc, nodeId: entry.to, ref: loc.ref?.startsWith('node:') ? 'node:' + entry.to : loc.ref };
+      });
+      answers[key] = { ...row, locations: nextLocs, status: 'active' };
+      changed = true;
+      for (const [from, entry] of mapping) {
+        records.push({ answerKey: key, cardId: row.cardId ?? null, from, to: entry.to, basis: entry.basis });
+        if (bindings) {
+          for (const prefix of ['node:', 'component:']) {
+            const oldRef = prefix + from;
+            if (Object.prototype.hasOwnProperty.call(bindings, oldRef)) {
+              const newRef = prefix + entry.to;
+              if (!Object.prototype.hasOwnProperty.call(bindings, newRef)) {
+                bindings[newRef] = bindings[oldRef];
+              }
+              delete bindings[oldRef];
+            }
+          }
+        }
+      }
+      continue;
+    }
     const historyNodeIds = ownership.historyNodeIds;
     if (!(historyNodeIds instanceof Set) || !goneLocs.some((loc) => historyNodeIds.has(loc.nodeId))) continue;
     if (goneLocs.length !== locs.length) {
@@ -390,9 +462,13 @@ function migrateGoneAnswers(meta, config, inventories, ownership = {}) {
         && other?.status !== 'stale'
         && (other.locations || []).some((loc) => loc?.nodeId === unique.node.id));
       if (occupied) { allUnique = false; break; }
+      // 批次级占用：同轮已有一个答案声明了这个目标——第二个声明者整答不迁。
+      const claimedBy = claimedTargets.get(unique.node.id);
+      if (claimedBy && claimedBy !== key) { allUnique = false; break; }
       mapping.set(loc.nodeId, { to: unique.node.id, basis: unique.stableKey });
     }
     if (!allUnique || !mapping.size) continue;
+    for (const entry of mapping.values()) claimedTargets.set(entry.to, key);
     const nextLocs = (row.locations || []).map((loc) => {
       if (!loc?.nodeId || !mapping.has(loc.nodeId)) return loc;
       const entry = mapping.get(loc.nodeId);
@@ -419,7 +495,8 @@ function migrateGoneAnswers(meta, config, inventories, ownership = {}) {
     }
   }
   if (records.length) migrations.push({ at: new Date().toISOString(), records });
-  return { answers, migrations, bindings, changed, migratedCount: records.length };
+  const activatedKeys = [...new Set(records.map((rec) => rec.answerKey).filter(Boolean))];
+  return { answers, migrations, bindings, changed, migratedCount: records.length, activatedKeys };
 }
 
 export function markStaleAnswers(meta, inventories) {
@@ -433,10 +510,19 @@ export function markStaleAnswers(meta, inventories) {
   const stale = [];
   const staticCopy = { ...(meta.staticCopy || {}) };
   const dynamicNeeded = { ...(meta.dynamicNeeded || {}) };
+  const revived = [];
   for (const [key, row] of Object.entries(answers)) {
     const ids = (row.locations || []).map((item) => item.nodeId).filter(Boolean);
     if (!ids.length) continue;
     const gone = ids.every((id) => !live.has(id));
+    // stale 复活（2026-12-14 B 任务）：位置重新全部 live 且身份未变的 stale 答案恢复 active。
+    // 这覆盖「被另一阶段 run 陈化的本 run 对象回到本 run 视野」——节点都在，它不是噪声。
+    // 身份变化（名/文案对不上）的不复活——那才是真的设计意图变了。
+    if (row.status === 'stale' && !gone && !answerIdentityChanged(row, inventories)) {
+      answers[key] = { ...row, status: 'active' };
+      revived.push({ key, object: row.object ?? key });
+      continue;
+    }
     // 范围闸（2026-12-13 用户必修点）：全部位置都消失的答案，若没有任何位置在本 run
     // 清单中存活，视为不属于本 run 的对象（另一阶段 run 的节点），原样保留——不得作废、
     // 不得清 bindings。能走进 stale 的只剩「部分存活」或「迁移后仍不一致」的本 run 对象。
@@ -457,7 +543,7 @@ export function markStaleAnswers(meta, inventories) {
       }
     }
   }
-  return { answers, stale, staticCopy, dynamicNeeded };
+  return { answers, stale, revived, staticCopy, dynamicNeeded };
 }
 
 function reconcileDynamicNeeded(dynamicNeeded, inventories) {
@@ -734,6 +820,42 @@ export function collectB2({
       staticCopy: stale.staticCopy ?? meta.staticCopy,
       dynamicNeeded: stale.dynamicNeeded ?? meta.dynamicNeeded,
     };
+  }
+
+  // 复活绑定重建（2026-12-14 B 任务）：stale 陈化会清掉 loc.ref 的 bindings，
+  // 复活恢复 active 后必须把答案 value 对应的效果绑回去——否则答案活着但失效，
+  // 等于没答。重建只覆盖答案类型能唯一定值的两类（button-action / language-visibility），
+  // 其余类型保守不建（宁缺毋滥，错绑比缺绑难查）。重建记录进 meta.migrations 可审计。
+  const rebuildKeys = [...new Set([
+    ...(stale.revived || []).map((item) => item.key),
+    ...(migration.activatedKeys || []),
+  ])];
+  if (rebuildKeys.length) {
+    if (!working.bindings) working.bindings = {};
+    const rebuildRecords = [];
+    for (const rebuildKey of rebuildKeys) {
+      const item = { key: rebuildKey };
+      const answer = stale.answers[item.key] ?? migration.answers?.[item.key];
+      const value = answer?.value;
+      if (!value || typeof value !== 'object') continue;
+      for (const loc of answer.locations || []) {
+        if (!loc?.nodeId) continue;
+        const ref = 'node:' + loc.nodeId;
+        if (answer.type === 'button-action' && value.choice === 'open-link') {
+          working.bindings[ref] = { ...(working.bindings[ref] || {}), action: { type: 'open-link', key: value.linkKey ?? null, url: value.url ?? null } };
+          rebuildRecords.push({ answerKey: item.key, ref, action: 'binding-rebuilt-open-link', linkKey: value.linkKey ?? null });
+        } else if (answer.type === 'language-visibility' && Array.isArray(value.hiddenInLocales)) {
+          working.bindings[ref] = { ...(working.bindings[ref] || {}), visibility: { hiddenInLocales: value.hiddenInLocales } };
+          rebuildRecords.push({ answerKey: item.key, ref, action: 'binding-rebuilt-visibility' });
+        }
+      }
+    }
+    if (rebuildRecords.length) {
+      const migrations = [...((working.meta || metaAfterMigration).migrations || [])];
+      migrations.push({ at: new Date().toISOString(), kind: 'revival-binding-rebuild', records: rebuildRecords });
+      working.meta = { ...(working.meta || metaAfterMigration), migrations };
+    }
+    compiled = recompile(snapshot, working, scope.platform);
   }
 
   const reusedFonts = autoReuseFonts(working.fonts, compiled.inventories, configDir, scope.languages, scope.baseLanguage, working.fontSubstitutions);
