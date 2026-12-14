@@ -195,10 +195,13 @@ export async function liveTextProof(page, context, screen, meta) {
         const shown = node.matches?.('input,textarea') ? (node.getAttribute('placeholder') ?? '') : node.textContent;
         return { text: shown.trim(), visible: node.checkVisibility(), overflow: node.scrollWidth > node.clientWidth + 1,
           font: copy, weight: style.fontWeight, loaded, input: node.matches?.('input,textarea') === true,
+          untranslated: node.hasAttribute?.('data-untranslated') === true,
           ink: [ink.x, ink.y, ink.right, ink.bottom], box: [box.x, box.y, box.right, box.bottom] };
       });
       if (!measured.visible) continue; // 隐藏的 live 文本（折叠面板内）不出现在截图，无需遮罩
       const textOk = normNl(measured.text) === normNl(trace.text.trim());
+      // 未翻译占位（data-untranslated，E 明示的翻译缺口）按元素盒遮罩即可：字形比对
+      // 对占位符没有设计意义，缺口本身由 E 的 missingTranslations 清单收口，不得在此炸核验。
       const fontOk = measured.loaded && fonts.length > 0 && fonts.every((font) => font.isCustomFont);
       entries.push({ mask, trace, measured, fonts, textOk, fontOk });
     }
@@ -208,22 +211,28 @@ export async function liveTextProof(page, context, screen, meta) {
     // 设计锁定的 CSS 盒，不随排版漂移），非文字区照常逐像素复比，字形核验留待
     // E/F 对应语言页补验。回落证据写进遮罩行（deferred:'font-deferred'）。
     const overlayDeferred = Boolean(screen.overlayNodeId)
-      && entries.some((entry) => entry.textOk && !entry.measured.input && !entry.fontOk);
+      && entries.some((entry) => (entry.textOk || entry.measured.untranslated) && !entry.measured.input && !entry.fontOk);
     const result = [];
     for (const { mask, measured, fonts, textOk, fontOk } of entries) {
       const box = measured.box;
-      const boxRect = [Math.floor(box[0]) - 1, Math.floor(box[1]) - 1,
-        Math.ceil(box[2]) + 1 - (Math.floor(box[0]) - 1), Math.ceil(box[3]) + 1 - (Math.floor(box[1]) - 1)];
+      // 元素盒贴视口左缘（x=0，如横屏全宽输入框）时 floor(x)-1 = -1 会产出非法遮罩矩形，
+      // compareOnePage 校验 rect[0] >= 0 直接拒。遮罩语义是覆盖元素盒，出血只允许向内裁：
+      // 左/上贴边的边不扩（0 起），右/下出血照算。
+      const maskX = Math.max(0, Math.floor(box[0]) - 1);
+      const maskY = Math.max(0, Math.floor(box[1]) - 1);
+      const boxRect = [maskX, maskY,
+        Math.ceil(box[2]) + 1 - maskX, Math.ceil(box[3]) + 1 - maskY];
       // 元素盒设计锁定遮罩适用两类（见上注释）：input 原生 placeholder，与弹窗
       // 字体回落整体缓验。两者都要求同版文字正确、无溢出——溢出意味着排版已经
       // 突破设计框，那是真错，不能遮。
       const deferredInput = measured.input === true;
-      const deferredFont = !deferredInput && overlayDeferred;
-      if (deferredInput || deferredFont) {
-        if (!textOk || measured.overflow) {
+      const deferredUntranslated = measured.untranslated === true;
+      const deferredFont = !deferredInput && !deferredUntranslated && overlayDeferred;
+      if (deferredInput || deferredFont || deferredUntranslated) {
+        if ((!textOk && !measured.untranslated) || measured.overflow) {
           throw new Error('同版文字或溢出未通过，不遮罩：' + mask.domId);
         }
-        const kind = deferredInput ? 'input-placeholder' : 'font-deferred';
+        const kind = deferredInput ? 'input-placeholder' : deferredUntranslated ? 'untranslated-placeholder' : 'font-deferred';
         result.push({ domId: mask.domId, rect: boxRect, deferred: kind, measured: { ...measured, rect: boxRect }, fonts });
         continue;
       }
@@ -238,7 +247,7 @@ export async function liveTextProof(page, context, screen, meta) {
       const inkOutside = ink[0] < box[0] - 4 || ink[1] < box[1] - 4 || ink[2] > box[2] + 4 || ink[3] > box[3] + 4;
       if (measured.overflow || !measured.loaded || !textOk
         || !fonts.length || fonts.some((font) => !font.isCustomFont) || inkOutside || !(inkArea > 0)) {
-        throw new Error('同版文字、真实字体或设计几何未通过，不遮罩：' + mask.domId + '，实测墨迹 ' + JSON.stringify(ink));
+            throw new Error('同版文字、真实字体或设计几何未通过，不遮罩：' + mask.domId + '，实测墨迹 ' + JSON.stringify(ink));
       }
       if (mask.rect && JSON.stringify(rect) !== JSON.stringify(mask.rect)) {
         throw new Error('声明遮罩与实测元素盒不符，不遮罩：' + mask.domId + '，实测 ' + JSON.stringify(rect));

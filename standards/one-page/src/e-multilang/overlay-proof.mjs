@@ -86,6 +86,30 @@ async function proveOneOverlay({ browser, origin, lang, entry, meta, write }) {
     detail.lazy = lazy;
     if (lazy.missing) return fail('弹层节点不在页面 DOM 中');
     if (lazy.pendingSrc || lazy.unfinished.length) return fail('弹窗图片懒加载未完成');
+    // 整页图片沉降（2026-12-13 修复）：fullscreen 弹窗的合成参照是「设计底页 + scrim」，
+    // 底页图片没加载完时 scrim 透出纯黑，与参照的暗化稿图必然全屏假红。弹窗自身图片
+    // 沉降（上）只覆盖弹层内部，底页可见图片也必须 decode 完成。未完成的视为破坏。
+    const pageSettle = await page.evaluate(async (overlayId) => {
+      const host = document.getElementById(overlayId);
+      const images = [...document.querySelectorAll('img')].filter((image) =>
+        (!host || !host.contains(image)) && image.checkVisibility({ visibilityProperty: true }));
+      const pendingSrc = images.filter((image) => image.hasAttribute('data-src')).map((image) => image.dataset.src);
+      const unfinished = [];
+      await Promise.race([
+        Promise.all(images.map((image) => Promise.race([
+          (image.complete && image.naturalWidth > 0 ? Promise.resolve() : image.decode()).catch(() => 'decode-error')
+            .then((result) => { if (result === 'decode-error' || !image.complete || !image.naturalWidth) unfinished.push(image.getAttribute('src') ?? '(no-src)'); }),
+          new Promise((resolve) => setTimeout(resolve, 8000)).then(() => {
+            if (!image.complete || !image.naturalWidth) unfinished.push('timeout:' + (image.getAttribute('src') ?? '(no-src)'));
+          }),
+        ]))),
+        new Promise((resolve) => setTimeout(resolve, 10000)),
+      ]);
+      return { total: images.length, pendingSrc, unfinished };
+    }, entry.overlayId);
+    detail.pageSettle = { total: pageSettle.total, unfinished: pageSettle.unfinished.length };
+    if (pageSettle.pendingSrc.length) return fail('底页图片未水合（data-src 仍在）');
+    if (pageSettle.unfinished.length) return fail('底页图片懒加载未完成');
     await page.waitForTimeout(150);
     const geometry = await overlayLocator.evaluate(geometryProbe);
     if (!geometry) return fail('弹层缺 overlay-layout 尺寸容器');

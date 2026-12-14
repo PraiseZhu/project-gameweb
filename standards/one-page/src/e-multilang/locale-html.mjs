@@ -2,7 +2,7 @@ import { allNodesOf } from '../../../figma-naming/tool/src/inventory.mjs';
 import { endFile, PACK_FILES } from '../handoff-check.mjs';
 import { auditCopy, checkedLocale, translationIndex } from './locale-copy-audit.mjs';
 import { missingGlyphs } from '../cmap.mjs';
-import { localeSelector, readLocaleLocks } from './locale-css-fit.mjs';
+import { localeSelector, readLocaleLocks, boxCeiling } from './locale-css-fit.mjs';
 import { need } from './e-check.mjs';
 import { fontWeightDescriptor } from '../c-page-render.mjs';
 
@@ -96,6 +96,7 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
         role:trace.role, box:node.parentBox, fontSize:node.text.fontSize });
       continue;
     }
+    const ceiling = boxCeiling(node, byEnd[trace.end]);
     const face = faceByLocation.get(key);
     const resource = fonts.resources[face?.langs?.[lang]?.resource];
     const font = resource && b3.payloads.get(resource.path);
@@ -103,15 +104,27 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     if (untranslated) lists.missingTranslations.push(anchor);
     if (warnings.length) lists.translationWarnings.push({ ...anchor, warnings });
     const selector = localeSelector(tag, trace.domId);
-    if (untranslated) rules.add(selector + '[data-untranslated]{font-family:system-ui,sans-serif}');
-    else {
-      const weight = Number(face.key.split('/').at(-1));
-      need(Number.isInteger(weight) && weight > 0 && weight <= 1000, '字体字重无效：' + key);
-      const family = addFont(resource, weight);
-      rules.add(selector + '{font-family:' + family + ',sans-serif}');
+    // 无字体分配的未翻译行回落到第一个覆盖目标语言的 face：保证外语原文字形可渲染，
+    // 否则按历史 system-ui 口径渲染成方框（字形核验彻底失真）。有 face 的正常行不受影响。
+    need(face || untranslated, '译文行缺字体分配：' + key);
+    const effectiveFace = face ?? fonts.faces.find((candidate) => candidate.langs?.[lang]?.resource);
+    if (!effectiveFace && untranslated) rules.add(selector + '[data-untranslated]{font-family:system-ui,sans-serif}');
+    if (effectiveFace) {
+      const effectiveResource = fonts.resources[effectiveFace.langs?.[lang]?.resource];
+      const effectiveFontBytes = effectiveResource && b3.payloads.get(effectiveResource.path);
+      if (effectiveFontBytes) {
+        const weight = Number(effectiveFace.key.split('/').at(-1));
+        need(Number.isInteger(weight) && weight > 0 && weight <= 1000, '字体字重无效：' + key);
+        const family = addFont(effectiveResource, weight);
+        rules.add(selector + '{font-family:' + family + ',sans-serif}');
+      }
     }
+    // 未翻译文案也按目标语字体排版（2026-12-13 修复）：原稿本身就是外语的文字
+    //（韩文隐私说明等）在对应语言页不该被 system-ui 替换字体——系统字体未必有
+    // 该字形会渲染成「—」方框，导致后续核验拿不到真实字体与墨迹。未翻译的
+    // 中文底字落到外语字形会缺字，那是翻译缺口本身要拦的表现，不该靠换字体掩盖。
     rows.push({ ...anchor, source:trace.text, text, untranslated, parent:node.parentId,
-      role:trace.role, box:node.parentBox, fontSize:node.text.fontSize });
+      role:trace.role, box:node.parentBox, fontSize:node.text.fontSize, fontSource:node.text.fontSize, ...(ceiling ? { ceiling } : {}) });
   }
   const messageList = new RegExp("(?:^|[,{]\\s*)" + (tag === 'en' || tag === 'ja' || tag === 'ko' ? tag : "'" + tag + "'") + ":\\s*\\['([^']*)','([^']*)'\\]").exec(runtimeSource);
   need(messageList && messageList[1] && messageList[2], '无法定位当前运行时的提示文案：' + tag);

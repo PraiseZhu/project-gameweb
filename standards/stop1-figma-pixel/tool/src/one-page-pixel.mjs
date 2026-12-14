@@ -154,7 +154,9 @@ export async function compareOnePage({ reference, screenshot, viewport, imageSiz
       || rect[0] < 0 || rect[1] < 0 || rect[2] <= 0 || rect[3] <= 0
       || rect[0] + rect[2] > (region ? region[2] : width) || rect[1] + rect[3] > (region ? region[3] : height)
       || evidence?.binding !== binding || evidence?.kind !== 'live-text' || evidence?.result !== 'pass'
-      || !evidence.domId || !validDigest(evidence.digest)) throw new Error('遮罩缺同版文字、字体及几何证据');
+      || !evidence.domId || !validDigest(evidence.digest)) {
+            throw new Error('遮罩缺同版文字、字体及几何证据');
+      }
     return rect;
   });
   for (const { rect, evidence } of localDesignMasks) {

@@ -18,7 +18,7 @@ import { isolatedOutputRoot, planAdjustments, runEBuild, verifyLocaleImage } fro
 import { fileHashes, languageFilterCases, measureLocale } from '../src/e-multilang/e-check.mjs';
 import { indexVisualFingerprints } from '../src/visual-fingerprint.mjs';
 import { auditCopy, checkedLocale, translationIndex } from '../src/e-multilang/locale-copy-audit.mjs';
-import { fitGroup, fitGroups, localeSelector, readLocaleLocks } from '../src/e-multilang/locale-css-fit.mjs';
+import { fitGroup, fitGroups, localeSelector, readLocaleLocks, boxCeiling } from '../src/e-multilang/locale-css-fit.mjs';
 import { localeConfig, localeHtml, localeRuntime, regionalActions } from '../src/e-multilang/locale-html.mjs';
 import { browserCaseMs, measureStage } from './browser-test-budget.mjs';
 import { approveF, previewF, routeEdit, stripF } from '../src/f-accept.mjs';
@@ -48,7 +48,13 @@ test('E：译文、缺字、占位符、RTL 和独立排版组失败闭锁', asy
   assert.deepEqual(fitGroup(grouped[0]).map(({ scale }) => scale), [.8,.8]);
   assert.deepEqual(fitGroup(grouped[1]), []);
   assert.throws(() => fitGroup([{ ...row, locked:true }]), /锁定/);
-  assert.throws(() => fitGroup([{ ...row, fontPx:11 }]), /底线/);
+  // 字号底线（2026-12-13 用户决定）：设计 ≥12px 的正文保持旧口径（12/13=.923>1 缩不动即停）；
+  // 设计本身 <12px 的小字 caption 绝对底线降为 10px——11px 可缩到 10px（floor .909<1 不抛）；
+  // 设计 12px 的行旧口径下就缩不动（floor 12/12=1），新口径同样停下。
+  // 8px 缩到 10px 还不够（floor 1.25>1）仍停下来报人。
+  assert.throws(() => fitGroup([{ ...row, fontPx:12 }]), /底线/);
+  assert.deepEqual(fitGroup([{ ...row, fontPx:11 }]).map(({ scale }) => scale), [10/11]);
+  assert.throws(() => fitGroup([{ ...row, fontPx:8 }]), /底线/);
   assert.equal(localeSelector('zh-TW','copy-1'), 'html:lang(zh-TW) #copy-1');
   assert.throws(() => localeSelector('en','broken input'), /锚点/);
   const translation = { end:'pc', nodeId:'1', characters:'首页', byLang:{ en:'A' } };
@@ -358,7 +364,76 @@ test('E：素材尺寸、人工锁、地区动作及 H31 路径边界', () => {
     assert.equal(locale.rules.size,0);
     assert.deepEqual(locale.lists.adjustments,[]);
   }
-  assert.throws(() => planAdjustments(locale,[{ rows:[row] }],2), /两轮/);
+  assert.throws(() => planAdjustments(locale,[{ rows:[row] }],4), /四步用尽/);
+  // 适配链顺序（2026-12-13 用户决定）：box-grow → semantic-wrap → letter-spacing → font-scale。
+  {
+    const chain = { tag:'en',rules:new Set(),lists:{ adjustments:[] } };
+    const target = { id:'copy', end:'pc', screen:'one', parent:'block', role:'text', fontPx:16,fontLoaded:true,overflow:true, box:{ w:100,h:30 } };
+    chain.rows = [target];
+    const states = (extra = {}) => [{ rows:[{ ...target, ...extra }] }];
+    // 无 ceiling：跳过第 0 步，直接 semantic-wrap。
+    assert.ok(planAdjustments(chain, states(), 0).length);
+    assert.equal(chain.lists.adjustments.at(-1).kind, 'semantic-wrap');
+    // 第 1 步后仍溢出 → letter-spacing -0.02em。
+    assert.ok(planAdjustments(chain, states(), 1).length);
+    assert.equal(chain.lists.adjustments.at(-1).kind, 'letter-spacing');
+    assert.ok([...chain.rules].some((rule) => rule.includes('letter-spacing') && rule.includes('-0.02')));
+    // 第 2 步后仍溢出 → font-scale（fontPx 16 → 底线 max(.75, 12/16)=.75）。
+    assert.ok(planAdjustments(chain, states(), 2).length);
+    assert.equal(chain.lists.adjustments.at(-1).kind, 'font-scale');
+    assert.equal(chain.lists.adjustments.at(-1).scale, 0.75);
+    assert.ok([...chain.rules].some((rule) => rule.includes('font-size:calc(var(--font-size) * 0.75)')));
+  }
+  {
+    // 有 ceiling（设计上限）：第 0 步先按上限撑大，行打 grown 标记。
+    const chain = { tag:'en',rules:new Set(),lists:{ adjustments:[] } };
+    const target = { id:'copy', end:'pc', screen:'one', parent:'block', role:'text', fontPx:16,fontLoaded:true,overflow:true,
+      box:{ w:100,h:30 }, ceiling:{ w:140,h:48 } };
+    chain.rows = [target];
+    const states = () => [{ rows:[{ ...target }] }];
+    assert.ok(planAdjustments(chain, states(), 0).length);
+    assert.equal(chain.lists.adjustments.at(-1).kind, 'box-grow');
+    assert.equal(target.grown, true);
+    const growRule = [...chain.rules].find((rule) => rule.includes('width:calc(var(--width)'));
+    assert.ok(growRule && growRule.includes('* 1.4'), '按 ceiling/box 比例撑大');
+    assert.ok(growRule.includes('height:calc(var(--height) * 1.6'));
+    // 撑大后仍溢出（测量照 ceiling 阈值仍超）→ 进入 semantic-wrap。
+    assert.ok(planAdjustments(chain, states(), 1).length);
+    assert.equal(chain.lists.adjustments.at(-1).kind, 'semantic-wrap');
+  }
+  {
+    // 四步全部用尽（有 ceiling 的行走完 0~3 四步）：round=4 停下来报人。
+    const chain = { tag:'en',rules:new Set(),lists:{ adjustments:[] } };
+    const target = { id:'copy', end:'pc', screen:'one', parent:'block', role:'text', fontPx:16,fontLoaded:true,overflow:true,
+      box:{ w:100,h:30 }, ceiling:{ w:140 } };
+    chain.rows = [target];
+    const kinds = [];
+    for (const round of [0,1,2,3]) {
+      assert.ok(planAdjustments(chain, [{ rows:[{ ...target }] }], round).length);
+      kinds.push(chain.lists.adjustments.at(-1).kind);
+    }
+    assert.deepEqual(kinds, ['box-grow','semantic-wrap','letter-spacing','font-scale']);
+    assert.throws(() => planAdjustments(chain, [{ rows:[{ ...target }] }], 4), /四步用尽/);
+  }
+  {
+    // 无 ceiling 的行跳过第 0 步，链条提前用尽：round=3 即报人（语义正确——每行走完自己可用的全部步骤）。
+    const chain = { tag:'en',rules:new Set(),lists:{ adjustments:[] } };
+    const target = { id:'copy', end:'pc', screen:'one', parent:'block', role:'text', fontPx:16,fontLoaded:true,overflow:true, box:{ w:100,h:30 } };
+    chain.rows = [target];
+    for (const round of [0,1,2]) assert.ok(planAdjustments(chain, [{ rows:[{ ...target }] }], round).length);
+    assert.throws(() => planAdjustments(chain, [{ rows:[{ ...target }] }], 3), /四步用尽/);
+  }
+  {
+    // boxCeiling：节点自身/祖先 layout.maxWidth/maxHeight，就近取层；小于设计盒的上限忽略。
+    const ancestor = { id:'anc', layout:{ maxWidth:200 }, box:{ w:180,h:40 } };
+    const node = { box:{ w:100,h:30 }, layout:{}, ancestorIds:['anc'] };
+    assert.deepEqual(boxCeiling(node, new Map([['anc', ancestor]])), { w:200 });
+    const nodeBoth = { box:{ w:100,h:30 }, layout:{ maxWidth:150, maxHeight:45 }, ancestorIds:['anc'] };
+    assert.deepEqual(boxCeiling(nodeBoth, new Map([['anc', ancestor]])), { w:150, h:45 });
+    assert.equal(boxCeiling({ box:{ w:100,h:30 }, layout:{}, ancestorIds:[] }, new Map()), null);
+    const smaller = { box:{ w:100,h:30 }, layout:{ maxWidth:80 }, ancestorIds:[] };
+    assert.equal(boxCeiling(smaller, new Map()), null);
+  }
   const config = { actions:{ social:{ type:'open-link',key:'we' },ordinary:{ type:'open-link',key:'plain' } },
     social:{ we:{ platform:'wechat',regions:['zh-CN'] } } };
   assert.deepEqual(regionalActions(configScript(config),'en'),['social']);

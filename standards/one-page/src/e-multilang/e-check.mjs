@@ -82,7 +82,8 @@ export function assertOverlayProofCoverage({ obligations, targets, overlayProofs
       const proof = proofs.find((item) => item.overlayId === row.overlayId && item.lang === lang);
       need(proof, '外语弹窗核验义务未覆盖：' + row.overlayId + ' / ' + lang);
       need(proof.status === 'pass', '外语弹窗像素核验未通过：' + row.overlayId + ' / ' + lang
-        + (proof.detail?.reason ? '（' + proof.detail.reason + '）' : ''));
+        + (proof.detail?.reason ? '（' + proof.detail.reason + '）' : '')
+        + (proof.detail?.differingPixels != null ? '（diff ' + proof.detail.differingPixels + ' / ' + proof.detail.effectivePixels + ' px）' : ''));
     }
   }
 }
@@ -281,10 +282,20 @@ export async function measureLocale(browser, root, locale, meta, capture) {
                 }
               })();
               const fontPx = Number.parseFloat(style.fontSize);
-              const unit = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) / 200;
+              const rootPx = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
+              const unit = rootPx / 200;
+              // 设计字号（设计 px）：CSS 变量 --font-size 用 rem 表示设计单位字号，
+              // 乘当前视口 rootPx 即设计单位字面大小——与 vw 缩放解耦。fallback 用实测换算。
+              const remFont = Number.parseFloat((style.getPropertyValue('--font-size') || '').replace('rem','')) || null;
+              // rem = 设计坐标字号 / 100（10vw 基准），乘 100 即设计单位字号——与视口宽度无关。
+              const designFontPx = remFont != null && Number.isFinite(remFont) ? remFont * 100 : null;
               const fontLoaded = row.untranslated || [...document.fonts].some((face) => style.fontFamily.includes(face.family) && face.status === 'loaded');
-              return [{ ...row, fontPx, fontLoaded, occluded, overflow:ink.width > (row.box?.w ?? Infinity) * unit + 1
-                || ink.height > (row.box?.h ?? Infinity) * unit + 1 || item.scrollWidth > item.clientWidth + 1
+              // 适配链 box-grow 生效的行，溢出阈值按设计上限（ceiling）量，不按原设计盒
+              //（2026-12-13 用户决定：上限内撑大是设计稿明示空间）。未撑的行仍按设计盒。
+              const limitW = (row.grown && row.ceiling?.w != null ? row.ceiling.w : row.box?.w) ?? Infinity;
+              const limitH = (row.grown && row.ceiling?.h != null ? row.ceiling.h : row.box?.h) ?? Infinity;
+              return [{ ...row, fontPx, unit, designFontPx, fontLoaded, occluded, overflow:ink.width > limitW * unit + 1
+                || ink.height > limitH * unit + 1 || item.scrollWidth > item.clientWidth + 1
                 || ink.left < -1 || ink.right > innerWidth + 1 || box.x < -1 || box.right > innerWidth + 1 }];
             });
           }, locale.rows.filter((row) => row.end === end));

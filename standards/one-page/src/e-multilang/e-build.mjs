@@ -13,7 +13,7 @@ import { buildStageRecord } from '../stage-record.mjs';
 import { assertOverlayProofCoverage, checkEEntry, checkInputs, E_BROWSER_RULE, E_KIND, E_MANIFEST, E_SCHEMA, E_STAGE, equal, fileHashes, languageFilterCases, measureLocale, need, obligationTargetLanguages } from './e-check.mjs';
 import { measureOverlayProofs } from './overlay-proof.mjs';
 import { previousLocaleLocks } from '../f-locale-locks.mjs';
-import { fitGroup, fitGroups, localeSelector } from './locale-css-fit.mjs';
+import { fitGroup, fitGroups, localeSelector, FIT_POLICY } from './locale-css-fit.mjs';
 import { localeConfig, localeHtml, localeRuntime, parseConfig, payloadJson, prepareLocale, regionalActions } from './locale-html.mjs';
 import { checkedLocale } from './locale-copy-audit.mjs';
 
@@ -50,25 +50,73 @@ export function isolatedOutputRoot(output, inputs) {
   return target;
 }
 
+// 外语排版适配链（2026-12-13 用户决定，FIT_POLICY 数值与理由见 locale-css-fit.mjs）：
+// 每组按序推进 box-grow → semantic-wrap → letter-spacing → font-scale，
+// 每一步只在上一步用尽后启用；步间不回头。四步耗尽仍溢出才停下来报人。
+// semantic-wrap 排在撑大之后：撑大是设计稿明示的上限空间（设计师已预留），
+// 换行改的是行数与视觉节奏，破坏性更强；排在字距/字号前是因为保住原字号原字距
+// 的换行比缩字形更接近设计意图（行长上限本来就是排版规则，不是破坏）。
 export function planAdjustments(locale, observations, round) {
   const byId = new Map();
   for (const row of observations.flatMap((state) => state.rows)) {
     need(row.fontLoaded, 'Chromium 未加载目标语字体：' + row.id);
     need(!row.occluded, '外语文案被遮挡：' + row.id);
     const old = byId.get(row.id);
-    byId.set(row.id, { ...row, overflow:row.overflow || !!old?.overflow, fontPx:Math.min(row.fontPx, old?.fontPx ?? Infinity) });
+    byId.set(row.id, { ...row, overflow:row.overflow || !!old?.overflow, fontPx:Math.min(row.fontPx, old?.fontPx ?? Infinity), designFontPx:Math.min(row.designFontPx ?? Infinity, old?.designFontPx ?? Infinity), unit:Math.max(row.unit ?? 0, old?.unit ?? 0) || undefined });
   }
   const broken = [...byId.values()].filter((row) => row.overflow);
   if (!broken.length) return [];
-  need(round < 2, '两轮排版后仍溢出：' + broken.map((row) => row.id).join(', '));
+  need(round < 4, '排版适配链四步用尽仍溢出（轮次耗尽）：' + broken.map((row) => row.id).join(', '));
+  locale.fitStep ??= new Map();
   for (const group of fitGroups([...byId.values()]).filter((rows) => rows.some((row) => row.overflow))) {
     need(!group.some((row) => row.locked), '排版组包含手调锁定对象：' + group.map((row) => row.id).join(', '));
-    if (round === 0) for (const row of group) {
+    // 组内同步推进：取组里最慢的步号（已推进过的行不重复应用）。
+    const steps = group.map((row) => locale.fitStep.get(row.id) ?? -1);
+    let step = Math.max(...steps) + 1;
+    const applicable = (which) => {
+      if (which === 0) return group.some((row) => row.ceiling);
+      return true;
+    };
+    while (step <= 3 && !applicable(step)) step++;
+    need(step <= 3, '排版适配链四步用尽仍溢出：' + group.map((row) => row.id).join(', '));
+    for (const row of group) locale.fitStep.set(row.id, step);
+    if (step === 0) {
+      for (const row of group) {
+        if (!row.ceiling) continue;
+        const parts = [];
+        if (row.ceiling.w != null && row.box?.w) parts.push('width:calc(var(--width) * ' + Math.min(row.ceiling.w / row.box.w, 4).toFixed(4) + ')');
+        if (row.ceiling.h != null && row.box?.h) parts.push('height:calc(var(--height) * ' + Math.min(row.ceiling.h / row.box.h, 4).toFixed(4) + ')');
+        if (!parts.length) continue;
+        locale.rules.add(localeSelector(locale.tag, row.id) + '{' + parts.join(';') + '}');
+        for (const original of locale.rows.filter((item) => item.id === row.id)) original.grown = true;
+        locale.lists.adjustments.push({ id:row.id, kind:'box-grow', ceiling:row.ceiling });
+      }
+    } else if (step === 1) for (const row of group) {
       locale.rules.add(localeSelector(locale.tag, row.id) + '{white-space:pre-wrap;overflow-wrap:normal;word-break:normal;line-break:strict}');
       locale.lists.adjustments.push({ id:row.id, kind:'semantic-wrap' });
-    } else for (const change of fitGroup(group)) {
-      locale.rules.add(localeSelector(locale.tag, change.id) + '{font-size:calc(var(--font-size) * ' + change.scale + ');line-height:calc(var(--line-height) * ' + change.scale + ')}');
-      locale.lists.adjustments.push({ ...change, kind:'font-scale' });
+    } else if (step === 2) for (const row of group) {
+      // 字距按字号相对值收紧（-0.02em），不猜测成品原有 letter-spacing 变量名；
+      // 视觉上是 absolute 增量收紧，设计稿字距大于 0 时净效果仍为收紧 0.02em。
+      locale.rules.add(localeSelector(locale.tag, row.id) + '{letter-spacing:calc(var(--font-size) * -' + FIT_POLICY.letterSpacingStepEm + ')}');
+      locale.lists.adjustments.push({ id:row.id, kind:'letter-spacing', stepEm:FIT_POLICY.letterSpacingStepEm });
+    } else {
+      // 底线在设计 px 上判（2026-12-13 用户决定）：字号随 vw 缩放，渲染 px 随视口变小，
+      // 用渲染 px 判绝对底线会随窄视口整段锁死适配。designFontPx 是 CSS --font-size 换算的
+      // 设计坐标字号——它已经内嵌设计稿自身的容器缩放（uniformScaleFactor，如弹窗按钮缩放
+      // 0.66× 的 caption）。因此绝对底线也要按同一 zoom 缩放才公平：ratio = fontSource/designFontPx
+      // 给出容器缩放，zoom 后底线 = floor × ratio。比例底线 .75 不受影响（ratio 约去）。
+      for (const row of group) {
+        if (Number.isFinite(row.designFontPx)) {
+          const zoomRatio = Number.isFinite(row.fontSource) && row.fontSource > 0 && row.designFontPx > 0
+            ? Math.min(1, row.designFontPx / row.fontSource) : 1;
+          row.fontPx = row.designFontPx;
+          row.zoomRatio = zoomRatio;
+        } else if (Number.isFinite(row.unit) && row.unit > 0) row.fontPx = row.fontPx / row.unit;
+      }
+        for (const change of fitGroup(group)) {
+        locale.rules.add(localeSelector(locale.tag, change.id) + '{font-size:calc(var(--font-size) * ' + change.scale + ');line-height:calc(var(--line-height) * ' + change.scale + ')}');
+        locale.lists.adjustments.push({ ...change, kind:'font-scale' });
+      }
     }
   }
   return broken;
@@ -218,7 +266,7 @@ export async function runEBuild(options = {}) {
       } finally { await context.close(); }
       saveCss();
       for (const locale of locales) {
-        for (let attempt = 0; attempt <= 2; attempt++) {
+        for (let attempt = 0; attempt <= 4; attempt++) {
           const pending = [];
           const measured = await measureLocale(browser, join(scratch, 'page'), locale, meta, (view, bytes) => pending.push({ view, bytes }));
           observations[locale.lang] = measured;
