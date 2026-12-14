@@ -195,7 +195,12 @@ export function validateSegments(values, segments) {
         seenCols.add(index);
       }
       const first = headerRow[col.indices[0]];
-      if (headerLang(first) !== col.lang) {
+      // 2026-12-14 Lead 决定（用户授权全权推进）：组首列表头格为空时放宽——segments 只可能
+      // 来自人工确认（segmentsFromConfirmed 消费 l10n-columns 卡片/修订通道的答案），列号本身
+      // 就是人明确指定的，空格不代表未指定。表头格写了别的语言名的照旧拒收；自动发现路径
+      // （autoSegments）不经此函数，不受影响。
+      const firstEmpty = first == null || String(first).trim() === '';
+      if (!firstEmpty && headerLang(first) !== col.lang) {
         return { ok: false, reason: `表头格不是对应语言名：${seg.row} 行 ${col.indices[0]} 列（${JSON.stringify(first)}）` };
       }
       for (const extra of col.indices.slice(1)) {
