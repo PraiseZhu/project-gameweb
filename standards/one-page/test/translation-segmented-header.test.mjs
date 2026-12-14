@@ -205,3 +205,83 @@ test('第一段表头不在第 0 行（第 1 行是需求说明）也必须出�
   assert.equal(matched.matched.length, 1);
   assert.equal(matched.matched[0].byLang.kr, '제목');
 });
+
+test('空表头且人工指定：组首列接受（2026-12-14 Lead 决定）', () => {
+  // 真表形状：第二段表头行 cn 组首列（index 2）是空格，合并单元格结构；人通过
+  // l10n-columns 明确指定 cn=(2,4) 等列号。segments 只可能来自人工确认，空格即视为合法。
+  const values = [
+    ['简中', '英语'],
+    ['阶段一正文', 'Stage One'],
+    ['阶段二', null],
+    ['页面顺序', null, null, '简中', null, '素材说明', '繁中', null, '英语', null, '韩语', null],
+    ['', '', '', '', '', '', '', '', '', '', '', ''],
+    [null, null, '联动赛季', null, '进入官网', null, '全新賽季', '進入官網', 'Taratrus', 'Official Website', '신규 시즌', '홈페이지로 이동하기'],
+  ];
+  const confirmed = { columns: [
+    { row: 0, index: 0, lang: 'cn' },
+    { row: 0, index: 1, lang: 'en' },
+    { row: 3, index: 2, lang: 'cn' },  // 组首列：表头格为空（index 2 在表头行是 '·' 之外的真空格）
+    { row: 3, index: 4, lang: 'cn' },
+    { row: 3, index: 6, lang: 'tw' },
+    { row: 3, index: 7, lang: 'tw' },
+    { row: 3, index: 8, lang: 'en' },
+    { row: 3, index: 9, lang: 'en' },
+    { row: 3, index: 10, lang: 'kr' },
+    { row: 3, index: 11, lang: 'kr' },
+  ] };
+  const segments = segmentsFromConfirmed(values, confirmed.columns);
+  const validated = validateSegments(values, segments);
+  assert.equal(validated.ok, true, validated.reason ?? '');
+  const identified = identifyLanguageColumns(values, confirmed);
+  assert.equal(identified.ok, true, identified.reason ?? '');
+  // 槽位配对：cn 槽0=index2（联动赛季）→ tw 槽0=index6（全新賽季）/en 槽0=Taratrus；
+  // cn 槽1=index4（进入官网）→ en 槽1=index9（Official Website）
+  const matched = matchTranslations({
+    values,
+    columns: identified.columns,
+    segments: identified.segments,
+    batches: [{ id: 'batch-1', title: '全文', start: 1, end: values.length - 1 }],
+    selectedBatchIds: [],
+    texts: simpleTexts(['进入官网', '联动赛季']),
+  });
+  const enter = matched.matched.find((row) => row.characters === '进入官网');
+  assert.ok(enter, '进入官网应命中');
+  assert.equal(enter.byLang.en, 'Official Website');
+  assert.equal(enter.byLang.tw, '進入官網');
+  const season = matched.matched.find((row) => row.characters === '联动赛季');
+  assert.ok(season, '联动赛季应命中');
+  assert.equal(season.byLang.en, 'Taratrus');
+});
+
+test('空表头且没有人工指定：照旧出卡不静默通过', () => {
+  // 表头行组首列是空格、人没确认时：autoSegments 的 expandPairs 只认领表头语言格，
+  // 空格列进不了自动结构；表必须出 l10n-columns 卡由人确认，不静默猜列。
+  const values = [
+    ['需求说明', null, null, null],
+    ['·', '·', '', '简中', '·', '繁中'],
+    [null, null, '联动赛季', '进入官网', null, '進入官網'],
+  ];
+  const identified = identifyLanguageColumns(values);
+  assert.equal(identified.ok, false);
+  assert.equal(identified.need, 'l10n-columns');
+});
+
+test('表头格写了别的语言名：人工指定也照旧拒收', () => {
+  // 人把 cn 组首列指到写着「简中」但语义错位、或指着「英语」格标 cn——非空表头必须
+  // 是对应语言名，这一条不放宽。
+  const values = [
+    ['简中', '英语'],
+    ['阶段二', null],
+    ['', '', '简中', '英语'],
+    [null, null, '进入官网', 'Official Website'],
+  ];
+  const bad = { columns: [
+    { row: 0, index: 0, lang: 'cn' },
+    { row: 0, index: 1, lang: 'en' },
+    { row: 2, index: 3, lang: 'cn' }, // index 3 写的是「英语」，标成 cn 必须拒
+    { row: 2, index: 2, lang: 'en' }, // 同理反向
+  ] };
+  const validated = validateSegments(values, segmentsFromConfirmed(values, bad.columns));
+  assert.equal(validated.ok, false);
+  assert.match(validated.reason, /表头格不是对应语言名/);
+});
