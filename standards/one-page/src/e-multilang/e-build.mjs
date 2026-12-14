@@ -16,6 +16,7 @@ import { previousLocaleLocks } from '../f-locale-locks.mjs';
 import { fitGroup, fitGroups, localeSelector, FIT_POLICY } from './locale-css-fit.mjs';
 import { localeConfig, localeHtml, localeRuntime, parseConfig, payloadJson, prepareLocale, regionalActions } from './locale-html.mjs';
 import { checkedLocale } from './locale-copy-audit.mjs';
+import { aspectDeviation, imageScaleMode, matchesBasePixels, pruneSupersededMasters, resampleLocaleImage } from './locale-image-resample.mjs';
 
 const json = (value) => JSON.stringify(value, null, 2) + '\n';
 function write(root, path, bytes, flag = 'wx') {
@@ -239,11 +240,32 @@ export async function runEBuild(options = {}) {
       .map(({ plan }) => [JSON.stringify([plan.end, plan.nodeId]), plan])).values()];
     const exports = selected.length ? await exportSelectedAssets({ scope:b3.manifest.scope, plans:selected,
       nodes:locales[0].byEnd, root:join(scratch, 'page'), options }) : [];
+    // 外语变体图重采样（2026-12-14 Lead 裁定）：母版与简中像素不同但偏差 ≤1% 时，
+    // 按稿上 scaleMode 重采样到简中成品像素宽高后再过 verifyLocaleImage；偏差 >1% 原样拦下。
+    // 同一（end, nodeId）母版在 pc / mobile 可能服务不同批准尺寸，各自独立重采样、内容寻址去重。
+    const resampleCache = new Map();
     for (const { images } of locales) for (const image of images.filter(({ plan }) => plan)) {
       const base = baseAssets.assets.find((asset) => asset.path === image.asset);
       const next = exports.find((asset) => asset.end === image.plan.end && asset.nodeId === image.plan.nodeId);
+      if (next && !matchesBasePixels(base, next)) {
+        const key = [next.end, next.nodeId, base?.width, base?.height].join('|');
+        if (!resampleCache.has(key)) {
+          const scaleMode = imageScaleMode(locales[0].byEnd[image.plan.end]?.get(image.plan.nodeId));
+          resampleCache.set(key, resampleLocaleImage({ root: join(scratch, 'page'), base, next, scaleMode, options }));
+        }
+        const outcome = resampleCache.get(key);
+        if (outcome.resampled) {
+          next.resampled = next.resampled ?? outcome.resampled;
+          if (next.resampled.path !== outcome.resampled.path) next.resampledAlternates = [...new Set([...(next.resampledAlternates ?? []), outcome.resampled.path])];
+          need(outcome.resampled.width === base.width && outcome.resampled.height === base.height, '外语图重采样产物尺寸与已批准布局不符：' + image.id);
+          need(Number.isFinite(base.box?.w) && Number.isFinite(base.box?.h) && base.box.w > 0 && base.box.h > 0, '外语图缺失已批准布局尺寸：' + image.id);
+          image.replacement = outcome.resampled.path;
+          continue;
+        }
+      }
       image.replacement = verifyLocaleImage(base, next, image.id);
     }
+    pruneSupersededMasters({ root: join(scratch, 'page'), exports });
     const originalHtml = readRegular(scratch, 'page/' + meta.baseLanguage + '.html').toString();
     const originalConfig = readRegular(scratch, 'page/js/config.js').toString();
     const { fields } = payloadJson(b3, PACK_FILES.dataContract);
