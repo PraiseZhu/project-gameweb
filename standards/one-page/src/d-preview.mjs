@@ -77,7 +77,14 @@ function readBody(request, response, limit) {
     request.on('error', () => { if (!settled) reject(Object.assign(new Error('broken'), { status: 400 })); });
   });
 }
-const shell = shellFiles();
+// 本地预览同样吃 entry 注入：产品与壳并行加载（xdsite-first-load）。
+// shellFiles 按 entry 变体产出，不能直接模块级共享一份。
+const shellCache = new Map();
+function shellFor(entry) {
+  const key = entry ?? '';
+  if (!shellCache.has(key)) shellCache.set(key, shellFiles({ entry }));
+  return shellCache.get(key);
+}
 const types = new Map(Object.entries({ html:'text/html; charset=utf-8', mjs:'text/javascript; charset=utf-8', js:'text/javascript; charset=utf-8',
   json:'application/json; charset=utf-8', css:'text/css; charset=utf-8', svg:'image/svg+xml', png:'image/png', jpg:'image/jpeg', jpeg:'image/jpeg',
   webp:'image/webp', gif:'image/gif', mp4:'video/mp4', webm:'video/webm', woff:'font/woff', woff2:'font/woff2', otf:'font/otf', ttf:'font/ttf' }));
@@ -205,6 +212,7 @@ export async function servePreview(options, accepted) {
       if (pathname === '/qa-preview/samples.json' && !search) return send(200, JSON.stringify(samples), types.get('json'));
       if (pathname.startsWith('/qa-preview/') && !search) {
         const file = pathname.slice('/qa-preview/'.length) || 'index.html';
+        const shell = shellFor(entry);
         if (shell.has(file)) return send(200, shell.get(file), types.get(file.split('.').at(-1)));
       }
       const match = /^\/product\/(real|sample-\d+|debug)\/(.+)$/.exec(pathname);

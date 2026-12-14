@@ -230,9 +230,25 @@ export function bootQaChrome(config, presets) {
     const state = debugRoute || fields.states.value === 'debug' ? 'debug' : fields.states.value;
     return '/product/' + state + '/' + entry;
   }
+  // 首访性能（xdsite-first-load）：壳 HTML 已写入与初始 load() 相同的 iframe src，
+  // 产品在 config.json/设备列表下载期间就已开始加载。此处重新赋值同 URL 会触发整页重载，
+  // 把并行化收益清零——仅在地址真的变化时才写 src。
+  function navigate(target, url) {
+    try {
+      if (new URL(url, location.href).href === new URL(target.src || 'about:blank', location.href).href) return;
+    } catch { /* 地址解析失败按变化处理 */ }
+    target.src = url;
+  }
   function useDebugRoute(active) { debugRoute = active; }
+  // 首访性能（xdsite-first-load）：壳 HTML 预写产品 iframe src 后，iframe 可能先于壳脚本
+  // 完成加载——load 事件已错过。已完成的 iframe 直接同步补触发，否则壳永远停在 hidden。
+  function onViewLoad(view, handler) {
+    view.addEventListener('load', handler);
+    const doc = view.contentDocument;
+    if (view.src && doc && doc.readyState === 'complete') queueMicrotask(handler);
+  }
   function installView(view, overlay) {
-    view.addEventListener('load',() => {
+    onViewLoad(view, () => {
       const doc = view.contentDocument;
       doc?.addEventListener('pointerdown',() => activate(view));
       doc?.addEventListener('error', (event) => {
@@ -297,7 +313,7 @@ export function bootQaChrome(config, presets) {
       peer.name = 'peer';
       visual?.watch(peer, 'peer');
       debug.syncCommitted?.();
-      peer.src = productUrl();
+      navigate(peer, productUrl());
     }
     size();
   }
@@ -438,10 +454,10 @@ export function bootQaChrome(config, presets) {
     frame.style.visibility = 'hidden';
     size();
     activate(frame);
-    frame.src = productUrl();
+    navigate(frame, productUrl());
     if (comparison) {
       comparison.pending = snapshot;
-      comparison.peer.src = productUrl();
+      navigate(comparison.peer, productUrl());
     }
   }
   function changeScreen(key) {
@@ -459,7 +475,7 @@ export function bootQaChrome(config, presets) {
     if (!fromProduct) escapeProduct(activeFrame, 'Escape');
     focusProduct();
   }
-  frame.addEventListener('load', async () => {
+  onViewLoad(frame, async () => {
     productFocus = undefined;
     frame.contentDocument?.addEventListener('focusin', (event) => { productFocus = event.target; });
     frame.contentDocument?.addEventListener('keydown', (event) => {

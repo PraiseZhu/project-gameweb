@@ -2386,11 +2386,17 @@ export function pageAssetPaths(page, origin) {
       if (path) paths.push(path);
     } catch { /* 非法 URL 不计入当前页 */ }
   });
+  // 首次 load 事件完成前的请求才算「首屏网络」（xdsite-first-load）：
+  // load 后的空闲预取/交互加载不阻塞首屏渲染，不是 premature；
+  // 挂listener在 goto 之前，事件序严格对应请求序（数组下标即序位）。
+  paths.loadBoundary = null;
+  page.once('load', () => { if (paths.loadBoundary === null) paths.loadBoundary = paths.length; });
   return paths;
 }
 
 export function prematureAssets(paths, later) {
-  return paths.filter((path) => later.includes(path));
+  const boundary = paths.loadBoundary ?? paths.length;
+  return paths.slice(0, boundary).filter((path) => later.includes(path));
 }
 
 export function offlineImageProbeOk({ rendered, attempts, prior = 0 }) {

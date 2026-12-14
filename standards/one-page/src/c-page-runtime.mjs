@@ -1097,6 +1097,34 @@ export function runtime() {
       root.dataset.dataState = 'ready';
     } catch { root.dataset.dataState = 'unavailable'; }
   }
+  // 空闲预取弹窗资源（xdsite-first-load）：隐藏弹层里的 img 只在开层瞬间才赋值 src，
+  // 首访点击大弹窗会空洞数秒。首屏图片加载完成后，用 requestIdleCallback 分批把
+  // 弹层静态图提前拉进缓存；开层时 images() 走同一路径，已缓存则瞬时呈现。
+  // 只处理 data-src（静态路径），不碰 data-remote-src（外链动态图，失败回调依赖首载时机）。
+  // 不动 src 属性直接预取：用 fetch 低优先级拉取，避免提前触发 decoding/layout。
+  function prefetchOverlayImages() {
+    const idle = window.requestIdleCallback ?? ((work) => setTimeout(() => work({ timeRemaining: () => 0, didTimeout: true }), 200));
+    const queue = [];
+    for (const host of query('[data-overlay]')) {
+      for (const image of host.querySelectorAll('img[data-src]')) {
+        const src = image.dataset.src;
+        if (src && !image.src) queue.push(src);
+      }
+    }
+    const unique = [...new Set(queue)];
+    const step = (deadline) => {
+      while (unique.length && (deadline.timeRemaining() > 4 || deadline.didTimeout)) {
+        const src = unique.shift();
+        const preloader = new Image();
+        preloader.decoding = 'async';
+        preloader.src = src;
+      }
+      if (unique.length) idle(step);
+    };
+    if (unique.length) idle(step);
+  }
+  if (document.readyState === 'complete') prefetchOverlayImages();
+  else window.addEventListener('load', () => prefetchOverlayImages(), { once: true });
   root.classList.remove('no-js');
   root.classList.add('is-enhanced');
   align();
