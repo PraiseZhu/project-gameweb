@@ -34,6 +34,7 @@ export const PACK_FILES = Object.freeze({
   dataCheck: 'validation/data-check.json',
   sources: 'evidence/sources.json',
   todos: 'evidence/todos.json',
+  localeGate: 'production/locale-gate.json',
 });
 
 export const byteDigest = (bytes) => createHash('sha256').update(bytes).digest('hex');

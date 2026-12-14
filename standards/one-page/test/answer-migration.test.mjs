@@ -333,3 +333,64 @@ test('name 键重绑从严：多端候选不唯一时不迁', () => {
   const answer = result.workingConfig?.meta?.answers?.['name:btn/查看更多按钮'];
   assert.equal(answer?.locations?.[0]?.nodeId, '左:1', '候选不唯一不迁');
 });
+
+test('迁移时 staticCopy/dynamicNeeded 的 ref 键同步重映射（任务2）', () => {
+  const cfg = {
+    meta: {
+      answers: {
+        'component:100:1': {
+          cardId: 'q-002', status: 'active', type: 'data-static-or-dynamic', object: '时间文字',
+          componentKey: 'component:100:1',
+          value: { choice: 'static' },
+          locations: [{ nodeId: '100:1', end: 'pc', name: 'btn/查看更多按钮', section: 'sec/1-首页', characters: '1月8日 20:00' }],
+        },
+      },
+      staticCopy: { 'node:100:1': { at: '2026-12-01', cardId: 'q-002', characters: '1月8日 20:00' } },
+      dynamicNeeded: {},
+    },
+    bindings: {},
+  };
+  const result = run(snapshotFor('200:1'), cfg, OWNED(['100:1']));
+  const sc = result.workingConfig?.meta?.staticCopy || {};
+  assert.ok(sc['node:200:1'], 'staticCopy 键迁到新节点');
+  assert.ok(!sc['node:100:1'], '旧键不留');
+  assert.equal(sc['node:200:1']?.characters, '1月8日 20:00', '内容保留');
+});
+
+test('复活时 data-static-or-dynamic 答案重建 staticCopy（任务2）', () => {
+  // 时间卡对象是文本节点：loc.characters 与节点文字一致才算身份未变——
+  // fixture 里 100:1 改成文本节点快照。
+  const cfg = {
+    meta: {
+      answers: {
+        'name:btn/查看更多按钮': {
+          cardId: 'q-002', status: 'stale', type: 'data-static-or-dynamic', object: '时间文字',
+          componentKey: 'name:btn/查看更多按钮',
+          value: { choice: 'static' },
+          locations: [{ nodeId: '100:1', end: 'pc', name: 'btn/查看更多按钮', section: 'sec/1-首页', characters: '1月8日 20:00' }],
+        },
+      },
+      staticCopy: {},
+      dynamicNeeded: {},
+    },
+    bindings: {},
+  };
+  const result = run(snapshotFor('100:1'), {
+    ...cfg,
+    meta: {
+      ...cfg.meta,
+      answers: {
+        'name:btn/查看更多按钮': {
+          ...cfg.meta.answers['name:btn/查看更多按钮'],
+          locations: [{ nodeId: '100:1-t', end: 'pc', name: '查看更多', section: 'sec/1-首页', characters: '查看更多' }],
+        },
+      },
+    },
+  });
+  const sc = result.workingConfig?.meta?.staticCopy || {};
+  assert.ok(sc['node:100:1-t'], '复活重建 staticCopy');
+  assert.equal(sc['node:100:1-t']?.characters, '查看更多');
+  const audit = (result.workingConfig?.meta?.migrations || []).find((m) => m.kind === 'revival-binding-rebuild');
+  assert.ok(audit, '重建留审计');
+  assert.ok((audit.records || []).some((r) => r.action === 'static-copy-rebuilt'), '审计含 static-copy-rebuilt');
+});

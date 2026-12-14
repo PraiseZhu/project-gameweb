@@ -100,6 +100,8 @@ Agent 用已连接的 XD Feishu 账号只读需求方页签，把原始表格与
 翻译表按段识别表头：Agent 通读整表，判断有几段、每段表头在哪一行、每种语言占哪些列（一种语言占两列时两列都列上，第一列必须是表头语言格、其后为成对列），认不出的列标 `skip: true` 跳过（不出现在 columns 里也可）。判断结果写进 `l10n-columns` 确认卡由人确认，代码只做硬校验：表头格确实是对应语言名、延续列表头格为空、列号在表内、各段行区间递增不重叠。答案 `value.columns` 每项 `{ row, index, lang }`（row 为所属段表头行号，单段表可省略）——不按固定行号猜，认不出就出卡问人，不报错卡死也不静默猜。
 行号口径（2026-12-14 D 任务）：内部字段（`row` / `start` / `end`）一律是 values 数组 0-based 索引；卡片 label/prompt 里给人类看的行号一律是飞书表格 1-based 行号（0-based + 1）。写答题文件、改 config 用内部口径；对照飞书表格时用显示口径。l10n-columns 答案合法后要修订（如加 fallback 补充列），用保留卡 id `l10n-columns` + 指纹 `l10n-columns-revision` 走修订通道，修订记录留在 `meta.l10n.columnRevisions`。
 
+外语闸分流（2026-12-14）：B 阶段外语字形问题（FONT_GLYPH / FONT_FILE）与外语 img/ 变体缺失（LANG_VARIANT_MISSING）不拦简中链——收集进 B3 包 `production/locale-gate.json`，E 多语言入口硬拦（`LOCALE_GATE`），绝不静默放过。简中（baseLanguage）问题照常拦 B。槽位配对（2026-12-14 bug 修复）：多列组 cn 第 k 个槽严格配外语第 k 个槽（indices 数组位次），空槽即缺译不压缩递补；外语 fallback 只在该外语 primary 整行无文案时回退。字体映射修订通道：font-map 答过后要改映射（换字重/换语言字体），用保留卡 id `font-map-revision` + 指纹 `font-map-revision`，`value.mappings` 形状 `{ "<family>/<weight>": { "<lang>": spec } }`（spec 同 font-map 卡，含 file/weights/format/source/license/digest），审计留在 `meta.fontMapRevisions`。
+
 Cindy 卡片按 `b2.rN/questions.json` 展示：类型、对象名、出现位置、选项、建议写法。用户确认后：
 
 ```bash

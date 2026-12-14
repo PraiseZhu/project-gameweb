@@ -161,6 +161,16 @@ export function loadOverlayReferences({ options, meta, obligations }) {
 
 const isDigestLike = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 
+// E 入口外语闸（纯函数，可单测）：B 阶段移交的外语问题不为空即硬拦。
+export function assertLocaleGate(items) {
+  if (!Array.isArray(items) || !items.length) return;
+  const lines = items.slice(0, 6).map((item) => `  - [${item.code}] ${item.object}${item.lang ? ' (' + item.lang + ')' : ''}：${item.missing}`).join('\n');
+  throw Object.assign(
+    new Error(`E 入口外语闸未过：B 阶段移交了 ${items.length} 项外语问题，须先回 B 阶段解决（修字体映射/补语言变体）并重新出 B3 包。\n${lines}`),
+    { code: 'LOCALE_GATE', items },
+  );
+}
+
 export async function runEBuild(options = {}) {
   let scratch;
   let lock;
@@ -168,6 +178,14 @@ export async function runEBuild(options = {}) {
   try {
     const { meta, targets, b3, inputs, overlayObligations = [] } = checkInputs(options);
     if (!targets.length) return { ok:true, result:'skipped', reason:'D 已确认的范围没有目标外语' };
+    // 外语闸（2026-12-14 追加任务1）：B 阶段外语字形/变体问题不拦简中链，移交进 B3 包的
+    // locale-gate 快照；E 是多语言阶段的入口，必须在这里硬拦——绝不能悄悄放过。
+    const gateBytes = b3?.payloads?.get?.('production/locale-gate.json');
+    let localeGateItems = [];
+    if (gateBytes) {
+      try { const parsed = JSON.parse(gateBytes.toString('utf8')); if (Array.isArray(parsed)) localeGateItems = parsed; } catch { /* 解析失败按无快照处理——checkHandoff 已验 SHA */ }
+    }
+    assertLocaleGate(localeGateItems);
     // 外语弹窗核验义务（C3 deferred）：按语言分组并校验参考图——后续测量与闭环闸共用。
     const overlayRefs = loadOverlayReferences({ options, meta, obligations: overlayObligations });
     // 排期按 verifyOn 展开（与闭环闸 obligationTargetLanguages 同一口径）：路由义务在分流

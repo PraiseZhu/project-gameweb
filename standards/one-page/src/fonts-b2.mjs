@@ -970,14 +970,43 @@ export function missingLangVariants(inventories, languages) {
         if (!sets.has(id)) sets.set(id, { node, langs: new Set(), locations: [] });
       }
     }
+    // 变体→集映射：attachments.componentSets 的 variants 表（2026-12-14 任务2）——
+    // componentId 指向集内单个变体，不是集本身。
+    const variantToSet = new Map();
+    const setOffers = new Map();
+    for (const set of inv.attachments?.componentSets || []) {
+      const offered = new Set();
+      for (const variant of set.variants || []) {
+        variantToSet.set(variant.id, set.id);
+        const props = variant.componentProperties || {};
+        let langValue = '';
+        for (const [key, raw] of Object.entries(props)) {
+          if (String(key).replace(/#[^#]+$/, '').trim().toLowerCase() === 'lang') langValue = String(raw?.value ?? raw?.defaultValue ?? raw ?? '');
+        }
+        if (!langValue) {
+          const pair = String(variant.name || '').split(',').map((part) => part.split('=')).find((kv) => kv.length === 2 && kv[0].trim().toLowerCase() === 'lang');
+          if (pair) langValue = String(pair[1] ?? '').trim();
+        }
+        if (LANG_CODES.includes(langValue)) offered.add(langValue);
+      }
+      setOffers.set(set.id, offered);
+    }
     for (const node of productNodes(inv)) {
       if (node.role !== 'img') continue;
       const langs = node.langs || [];
       if (!langs.length) continue;
-      const setId = node.componentId || node.id;
+      const setId = variantToSet.get(node.componentId) || node.componentId || node.id;
       if (!sets.has(setId)) sets.set(setId, { node, langs: new Set(), locations: [] });
       const row = sets.get(setId);
-      for (const lang of langs) row.langs.add(lang);
+      // 语言口径以「组件集提供的合法变体」为准：实例所选只是当前语言，其余兄弟变体
+      // 仍算提供；集没有 lang 轴（<2 个合法变体）时整集不算跟语言，跳过不报。
+      const offered = setOffers.get(setId);
+      if (offered) {
+        if (offered.size < 2) continue;
+        for (const lang of offered) row.langs.add(lang);
+      } else {
+        for (const lang of langs) row.langs.add(lang);
+      }
       row.locations.push({
         end,
         section: sectionNumberOf(node, byId),

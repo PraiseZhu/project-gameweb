@@ -20,6 +20,7 @@ export const QUESTION_TYPES = Object.freeze([
   'carousel',
   'tab',
   'font-map',
+  'font-map-revision',
   'font-candidates',
   'l10n-columns',
   'l10n-batches',

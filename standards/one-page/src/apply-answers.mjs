@@ -392,6 +392,21 @@ export function applyAnswers({ config, questions, answers, inventories, now }) {
           fingerprint: 'l10n-columns-revision',
           revision: true,
         };
+      } else if (row.id === 'font-map-revision' && typeof (row.value ?? row).mappings === 'object') {
+        // font-map 修订通道（2026-12-14 追加任务3）：已答字体映射要修订（kr 换 Noto Serif KR
+        // 等），跟 l10n-columns 同一机制——保留 id `font-map-revision`，指纹固定
+        // "font-map-revision"，value.mappings 形状 { '<family>/<weight>': { '<lang>': spec } }，
+        // spec 同 font-map 卡（resourceId + 资源元数据）。审计进 meta.fontMapRevisions。
+        card = {
+          id: 'font-map-revision',
+          type: 'font-map-revision',
+          object: '字体映射修订',
+          componentKey: 'font-map-revision',
+          locations: [],
+          options: [],
+          fingerprint: 'font-map-revision',
+          revision: true,
+        };
       } else {
         throw new StoppedError('answer-invalid', `没有这张卡片：${row.id}`);
       }
@@ -487,6 +502,27 @@ export function applyAnswers({ config, questions, answers, inventories, now }) {
         catch (error) { throw fontError(error.message); }
         remember(next.meta, card, value, at);
       }
+    } else if (card.type === 'font-map-revision') {
+      if (!next.fonts) next.fonts = { faces: {}, resources: {} };
+      if (!next.fonts.faces) next.fonts.faces = {};
+      if (!next.fonts.resources) next.fonts.resources = {};
+      const entries = [];
+      for (const [key, langMap] of Object.entries(value.mappings)) {
+        if (!/^[^/]+\/\d+$/.test(key)) throw new StoppedError('answer-invalid', `${card.id} 的键必须是 family/weight 形状：${key}`);
+        if (!langMap || typeof langMap !== 'object') throw new StoppedError('answer-invalid', `${card.id} 的 ${key} 必须是语言映射对象`);
+        for (const [lang, spec] of Object.entries(langMap)) {
+          const resourceId = spec?.resourceId;
+          if (!resourceId) throw new StoppedError('answer-invalid', `${card.id} 的 ${key}.${lang} 缺 resourceId`);
+          if (!next.fonts.faces[key]) next.fonts.faces[key] = {};
+          entries.push({ key, lang, before: next.fonts.faces[key][lang] ?? null, after: resourceId });
+          next.fonts.faces[key][lang] = resourceId;
+          putFontResource(next, resourceId, spec, card.id);
+        }
+      }
+      if (!entries.length) throw new StoppedError('answer-invalid', `${card.id} 没有有效的修订项`);
+      if (!next.meta.fontMapRevisions) next.meta.fontMapRevisions = [];
+      next.meta.fontMapRevisions.push({ at, entries });
+      remember(next.meta, card, value, at);
     } else if (card.type === 'font-candidates') {
       try { applyCandidates(next, card, value, fontApprovals); }
       catch (error) { throw fontError(error.message); }

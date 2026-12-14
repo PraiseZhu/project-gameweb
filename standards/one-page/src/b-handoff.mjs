@@ -213,6 +213,9 @@ function createContents({ scope, snapshot, artifacts, collected, upstream, fontB
     config, obligations:deriveObligations({ inventories, scope, config, upstream }), pairing: collected.pairing, translations: { matched, pending, targetLanguages, selectedBatchIds, source: sheetSource },
     dataContract, assets: assetPlan(inventories), guide: blackboxGuide(scope.scopeVersion, ends), fonts,
     samples, dataCheck, sources: upstream, todos: artifacts.todos,
+    // 外语闸移交（2026-12-14 追加任务1）：B 阶段收集的外语字形/变体问题快照进包，
+    // E 入口硬闸消费——简中链不被外语问题拦，但 E 必须拦，绝不悄悄放过。
+    localeGate: collected.localeGatePending ?? [],
   };
   for (const [key, path] of Object.entries(PACK_FILES)) files.set(path, json(contents[key]));
   files.set('README.md', Buffer.from('# One-page B3 交接包\n\n先按外部约定核对包版本、范围和消费能力，再读取 production/ 和 resources/fonts/。素材只有来源与导出计划。validation/ 只用于同版本 QA，不得随成品发布。evidence/ 为追溯和开发待办；原始 Figma / 飞书快照仍留在 B。\n'));
