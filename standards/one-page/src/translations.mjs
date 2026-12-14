@@ -629,21 +629,45 @@ function translationsForSource(source, rows, columns, cnIndex, targetLanguages, 
   const exact = [];
   const normalized = [];
   const targets = new Set(targetLanguages || []);
+  // 多行格拆行匹配（2026-12-14 Lead 裁定）：表格一格内多行文案（\n 分隔），稿上拆成
+  // 多个节点时，节点文字等于某格某一行（按规范化比较：空白、标点、大小写不计）即命中，
+  // 取外语格同序号那一行。行数不一致是数据损坏，显式拦下报错，不静默退回整格。
+  const recordHits = (candidate, rowNumber, batchId) => {
+    const whole = sentenceMatchBasis(source, candidate.cnText);
+    if (whole) {
+      const hit = { row: rowNumber, batchId, basis: whole, byLang: candidate.byLang, source: candidate.cnText };
+      (whole === 'exact' ? exact : normalized).push(hit);
+      return;
+    }
+    if (!candidate.cnText.includes('\n')) return;
+    const cnLines = candidate.cnText.split('\n').map((line) => line.trim()).filter(Boolean);
+    if (cnLines.length < 2) return;
+    cnLines.forEach((line, lineIndex) => {
+      const basis = sentenceMatchBasis(source, line);
+      if (!basis) return;
+      const byLang = {};
+      for (const [lang, cell] of Object.entries(candidate.byLang)) {
+        const langLines = String(cell).split('\n').map((item) => item.trim()).filter(Boolean);
+        if (langLines.length !== cnLines.length) {
+          throw new Error('多行格译文行数与简中不一致，无法按行对应（' + lang + ' ' + langLines.length + ' 行 vs 简中 ' + cnLines.length + ' 行，源：' + line.slice(0, 20) + '）');
+        }
+        if (langLines[lineIndex]) byLang[lang] = langLines[lineIndex];
+      }
+      const hit = { row: rowNumber, batchId, basis, byLang, source: line };
+      (basis === 'exact' ? exact : normalized).push(hit);
+    });
+  };
   if (!segments) {
     for (const row of rows) {
       const cn = rowText(row.cells, cnIndex);
-      const basis = sentenceMatchBasis(source, cn);
-      if (!basis) continue;
-      const byLang = {};
+      const byLangPre = {};
       for (const col of columns) {
         if (col.lang === 'cn' || !targets.has(col.lang)) continue;
         let text = rowText(row.cells, col.index);
         if (!text.trim() && Number.isInteger(col.fallbackIndex)) text = rowText(row.cells, col.fallbackIndex);
-        if (text.trim()) byLang[col.lang] = text;
+        if (text.trim()) byLangPre[col.lang] = text;
       }
-      const hit = { row: row.row, batchId: row.batchId, basis, byLang, source: cn };
-      if (basis === 'exact') exact.push(hit);
-      else normalized.push(hit);
+      recordHits({ cnText: cn, byLang: byLangPre }, row.row, row.batchId);
     }
     return { exact, normalized };
   }
@@ -651,11 +675,7 @@ function translationsForSource(source, rows, columns, cnIndex, targetLanguages, 
   for (const row of rows) {
     const candidates = rowTranslationHits(row, segments, cnColOf, targets);
     for (const candidate of candidates) {
-      const basis = sentenceMatchBasis(source, candidate.cnText);
-      if (!basis) continue;
-      const hit = { row: row.row, batchId: row.batchId, basis, byLang: candidate.byLang, source: candidate.cnText };
-      if (basis === 'exact') exact.push(hit);
-      else normalized.push(hit);
+      recordHits(candidate, row.row, row.batchId);
     }
   }
   return { exact, normalized };

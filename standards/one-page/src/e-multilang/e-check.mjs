@@ -294,9 +294,10 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               //（2026-12-13 用户决定：上限内撑大是设计稿明示空间）。未撑的行仍按设计盒。
               const limitW = (row.grown && row.ceiling?.w != null ? row.ceiling.w : row.box?.w) ?? Infinity;
               const limitH = (row.grown && row.ceiling?.h != null ? row.ceiling.h : row.box?.h) ?? Infinity;
-              return [{ ...row, fontPx, unit, designFontPx, fontLoaded, occluded, overflow:ink.width > limitW * unit + 1
-                || ink.height > limitH * unit + 1 || item.scrollWidth > item.clientWidth + 1
-                || ink.left < -1 || ink.right > innerWidth + 1 || box.x < -1 || box.right > innerWidth + 1 }];
+              const overflowW = ink.width > limitW * unit + 1 || item.scrollWidth > item.clientWidth + 1
+                || ink.left < -1 || ink.right > innerWidth + 1 || box.x < -1 || box.right > innerWidth + 1;
+              const overflowH = ink.height > limitH * unit + 1;
+              return [{ ...row, fontPx, unit, designFontPx, fontLoaded, occluded, overflowW, overflowH, overflow:overflowW || overflowH }];
             });
           }, locale.rows.filter((row) => row.end === end));
           results.push({ end, width, height, state, rows:facts });

@@ -63,7 +63,10 @@ export function planAdjustments(locale, observations, round) {
     need(row.fontLoaded, 'Chromium 未加载目标语字体：' + row.id);
     need(!row.occluded, '外语文案被遮挡：' + row.id);
     const old = byId.get(row.id);
-    byId.set(row.id, { ...row, overflow:row.overflow || !!old?.overflow, fontPx:Math.min(row.fontPx, old?.fontPx ?? Infinity), designFontPx:Math.min(row.designFontPx ?? Infinity, old?.designFontPx ?? Infinity), unit:Math.max(row.unit ?? 0, old?.unit ?? 0) || undefined });
+    byId.set(row.id, { ...row, overflow:row.overflow || !!old?.overflow,
+      currentOverflowW:row.overflowW ?? row.overflow, currentOverflowH:row.overflowH ?? row.overflow,
+      overflowW:(row.overflowW ?? row.overflow) || !!old?.overflowW, overflowH:(row.overflowH ?? false) || !!old?.overflowH,
+      fontPx:Math.min(row.fontPx, old?.fontPx ?? Infinity), designFontPx:Math.min(row.designFontPx ?? Infinity, old?.designFontPx ?? Infinity), unit:Math.max(row.unit ?? 0, old?.unit ?? 0) || undefined });
   }
   const broken = [...byId.values()].filter((row) => row.overflow);
   if (!broken.length) return [];
@@ -93,6 +96,11 @@ export function planAdjustments(locale, observations, round) {
         locale.lists.adjustments.push({ id:row.id, kind:'box-grow', ceiling:row.ceiling });
       }
     } else if (step === 1) for (const row of group) {
+      // semantic-wrap 只对「宽度装不下」的行启用（2026-12-14 修复）：单行盒宽已够
+      //（box-grow 后变体框容得下墨迹）时强转 pre-wrap 会把单行折成两行，高度撑爆
+      // 单行盒上限——真数据「Official Website」en：宽 335 够、高 60 单行盒，换行后
+      // 两行 80px 溢出。纯高度溢出的行不归换行管，交给字距/字号。
+      if (row.overflowH && !row.currentOverflowW) continue;
       locale.rules.add(localeSelector(locale.tag, row.id) + '{white-space:pre-wrap;overflow-wrap:normal;word-break:normal;line-break:strict}');
       locale.lists.adjustments.push({ id:row.id, kind:'semantic-wrap' });
     } else if (step === 2) for (const row of group) {
@@ -115,7 +123,7 @@ export function planAdjustments(locale, observations, round) {
         } else if (Number.isFinite(row.unit) && row.unit > 0) row.fontPx = row.fontPx / row.unit;
       }
         for (const change of fitGroup(group)) {
-        locale.rules.add(localeSelector(locale.tag, change.id) + '{font-size:calc(var(--font-size) * ' + change.scale + ');line-height:calc(var(--line-height) * ' + change.scale + ')}');
+        locale.rules.add(localeSelector(locale.tag, change.id) + '{font-size:calc(var(--font-size) * ' + change.scale + ')}');
         locale.lists.adjustments.push({ ...change, kind:'font-scale' });
       }
     }
