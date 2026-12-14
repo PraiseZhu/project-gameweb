@@ -49,6 +49,22 @@ function stripAllWhitespace(text) {
   return normalizeSentence(text).replace(/\s+/g, '').replace(/^["'“”‘’]+|["'“”‘’]+$/g, '');
 }
 
+// 稿面错别字一次性容忍清单（2026-12-15 Lead 裁定，回 report so8mnvyu291og6dw7gp7clxu）：
+// mobile 1944:12854 稿上「订间」是错别字，与表格同行「订阅」是同一句。只有这一对
+// 允许规范化后整句相差恰好一个字符；Lead 已记录并转告用户，简中页不改。
+// 新增条目必须有 Lead 裁定记录，不得因「看起来也像错别字」自行扩充。
+const TYPO_TOLERANCE = [
+  // 大小写敏感：normalizeSentence 只折标点与空白、不改大小写，登记须与稿/表实际大小写一致。
+  ['如Apple日历订间失败', '如Apple日历订阅失败'],
+].map(([typo, correct]) => [stripAllWhitespace(typo), stripAllWhitespace(correct)]);
+
+function differByExactlyOneChar(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) diff++;
+  return diff === 1;
+}
+
 export function sameSentence(a, b) {
   const na = normalizeSentence(a);
   if (!na) return false;
@@ -58,7 +74,16 @@ export function sameSentence(a, b) {
   if (flattenWhitespace(a) === flattenWhitespace(b) && flattenWhitespace(a) !== '') return true;
   // 再退一步：中文文案里的空白基本没有语义，稿上换行在表里可能连空格都不留
   // （适龄长文实证：稿上 "产品。\n2、" 表里 "产品。2、"）——空白全剥再比。
-  return stripAllWhitespace(a) === stripAllWhitespace(b) && stripAllWhitespace(a) !== '';
+  if (stripAllWhitespace(a) === stripAllWhitespace(b) && stripAllWhitespace(a) !== '') return true;
+  // 错别字一次性容忍：仅容忍清单内的字对，且整句必须恰好只差这一个字。
+  const sa = stripAllWhitespace(a);
+  const sb = stripAllWhitespace(b);
+  if (sa && sb && differByExactlyOneChar(sa, sb)) {
+    for (const [typo, correct] of TYPO_TOLERANCE) {
+      if ((sa.includes(typo) && sb.includes(correct)) || (sb.includes(typo) && sa.includes(correct))) return true;
+    }
+  }
+  return false;
 }
 
 export function sentenceMatchBasis(source, cell) {
@@ -656,6 +681,28 @@ function translationsForSource(source, rows, columns, cnIndex, targetLanguages, 
       const hit = { row: rowNumber, batchId, basis, byLang, source: line };
       (basis === 'exact' ? exact : normalized).push(hit);
     });
+    // 连续行拼接匹配（2026-12-15 Lead 裁定，回 report so8mnvyu291og6dw7gp7clxu）：
+    // 稿面把同一多行格里连续几行并成一个节点（pc 1944:12358 实证：第 2、3 行合一，
+    // 节点文字带 \r\n 换行）。节点文字规范化后等于连续若干行的拼接时，外语取
+    // 同序号同范围的几行、用换行拼接写回。行数对不上仍是数据损坏，拦下不猜。
+    for (let span = 2; span <= cnLines.length; span++) {
+      for (let start = 0; start + span <= cnLines.length; start++) {
+        const concat = cnLines.slice(start, start + span).join('\n');
+        const basis = sentenceMatchBasis(source, concat);
+        if (!basis) continue;
+        const byLang = {};
+        for (const [lang, cell] of Object.entries(candidate.byLang)) {
+          const langLines = String(cell).split('\n').map((item) => item.trim()).filter(Boolean);
+          if (langLines.length !== cnLines.length) {
+            throw new Error('多行格译文行数与简中不一致，无法按行对应（' + lang + ' ' + langLines.length + ' 行 vs 简中 ' + cnLines.length + ' 行，源：' + concat.slice(0, 20) + '）');
+          }
+          const picked = langLines.slice(start, start + span).filter(Boolean);
+          if (picked.length === span) byLang[lang] = picked.join('\n');
+        }
+        const hit = { row: rowNumber, batchId, basis, byLang, source: concat };
+        (basis === 'exact' ? exact : normalized).push(hit);
+      }
+    }
   };
   if (!segments) {
     for (const row of rows) {
