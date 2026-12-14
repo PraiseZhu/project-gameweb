@@ -328,7 +328,7 @@ export function buildStableIndex(inventories) {
   return index;
 }
 
-function migrateGoneAnswers(meta, config, inventories) {
+function migrateGoneAnswers(meta, config, inventories, ownership = {}) {
   // 双阶段共享 config（同一 Figma 文件的不同 run 共用 projects/<file>-<node>/config.json）
   // 与设计迭代同构：旧答案绑的 nodeId 在本 run 清单中不存在。处理方式按稳定性分三类：
   // 1. 唯一稳定匹配 → 迁移：答案 locations 与 config.bindings 的 ref 换成新 nodeId，
@@ -349,14 +349,21 @@ function migrateGoneAnswers(meta, config, inventories) {
   let changed = false;
   const records = [];
   for (const [key, row] of Object.entries(answers)) {
-    if (row?.status === 'stale') {
-      // 已作废的答案不迁移：迁移只救活跃答案，避免把历史噪声再激活。
-      continue;
-    }
+    // stale 答案同样允许迁移复活（2026-12-14 B 任务：设计迭代只换 nodeId 时，
+    // 旧答案被误判 stale 后若没有复活通道就会反复重发卡）。归属闸在下——
+    // 跨 run 的 stale 对象没有历史证据，永远到不了迁移一步，不存在乒乓激活。
     const locs = (row.locations || []).filter((loc) => loc?.nodeId);
     if (!locs.length) continue;
     const goneLocs = locs.filter((loc) => !live.has(loc.nodeId));
     if (!goneLocs.length) continue;
+    // 归属闸（2026-12-14 数据损坏修复，必修）：迁移的源必须证明属于本 run——
+    // 消失位置的 nodeId 至少一个出现在本 run 历史的 inventory 里（设计迭代是
+    // 同 run 内 v1→v2，旧 id 必然在更早轮次的清单中）。共享 config 的另一阶段 run
+    // 的同形节点从来不在本 run 历史里，直接跳过——否则右 run 会把左 run 的答案
+    // 抢绑到自己的同形节点上，两阶段乒乓互清（08:59 事故）。
+    // 未提供历史（测试/直调）时按保守口径：有历史信息才迁，没有不迁。
+    const historyNodeIds = ownership.historyNodeIds;
+    if (!(historyNodeIds instanceof Set) || !goneLocs.some((loc) => historyNodeIds.has(loc.nodeId))) continue;
     if (goneLocs.length !== locs.length) {
       // 部分存活部分消失：同一答案跨端/跨实例，消失端按同一逻辑单独尝试迁移。
     }
@@ -377,6 +384,12 @@ function migrateGoneAnswers(meta, config, inventories) {
       }
       const unique = candidates.length === 1 ? candidates[0] : null;
       if (!unique) { allUnique = false; break; }
+      // 占用闸：迁移目标已被另一条有效答案的位置占用时，迁入会让两条答案同时
+      // 指向同一节点，归属歧义化——不准迁（跨 run 同形节点的乒乓防护）。
+      const occupied = Object.entries(answers).some(([otherKey, other]) => otherKey !== key
+        && other?.status !== 'stale'
+        && (other.locations || []).some((loc) => loc?.nodeId === unique.node.id));
+      if (occupied) { allUnique = false; break; }
       mapping.set(loc.nodeId, { to: unique.node.id, basis: unique.stableKey });
     }
     if (!allUnique || !mapping.size) continue;
@@ -657,6 +670,7 @@ export function collectB2({
   l10nSnapshot = null,
   configDir = null,
   fontDiscovery,
+  priorNodeIds = null,
 } = {}) {
   const working = structuredClone(config || {});
   if (working.bindings) {
@@ -685,7 +699,7 @@ export function collectB2({
   const meta = metaOf(working);
   // 节点变化后的答案迁移（2026-12-13 用户决定）：先于 stale 判定执行——能唯一迁的
   // 直接换绑新 nodeId（含 bindings 改写与审计记录），迁不动的全消失位置由范围闸原样保留。
-  const migration = migrateGoneAnswers(meta, working, compiled.inventories);
+  const migration = migrateGoneAnswers(meta, working, compiled.inventories, { historyNodeIds: priorNodeIds });
   if (migration.changed) {
     working.meta = { ...meta, answers: migration.answers, migrations: migration.migrations };
     if (migration.bindings) working.bindings = migration.bindings;
@@ -729,6 +743,7 @@ export function collectB2({
   const splitKeys = new Set(meta.splitKeys || []);
   const liveMeta = working.meta || {};
   const button = buildButtonQuestions(compiled.inventories, {
+    answeredKeys: answeredKeysFromMeta(liveMeta, 'button-action'),
     splitKeys,
     crossEnd: meta.crossEnd || {},
   });
@@ -850,7 +865,19 @@ export function collectB2({
   }));
   const langVariants = missingLangVariants(compiled.inventories, scope.languages);
 
-  const visibility = buildVisibilityQuestions(compiled.inventories, { baseLanguage: scope.baseLanguage });
+  // 已答不再发卡（2026-12-14 B 任务）：active 的 language-visibility 答案，
+  // 其 locations 的 ref 键集合传给 answeredRefs。跨 run 的对象在右 run 清单里
+  // 对不上节点，不影响本 run 的判定。
+  const visibilityAnsweredRefs = new Set();
+  for (const row of Object.values(liveMeta.answers || {})) {
+    if (row?.status === 'stale') continue;
+    if (row.type !== 'language-visibility') continue;
+    for (const loc of row.locations || []) {
+      if (loc?.nodeId) visibilityAnsweredRefs.add('node:' + loc.nodeId);
+      if (loc?.ref) visibilityAnsweredRefs.add(loc.ref);
+    }
+  }
+  const visibility = buildVisibilityQuestions(compiled.inventories, { baseLanguage: scope.baseLanguage, answeredRefs: visibilityAnsweredRefs });
   const rawQuestions = sortQuestions([
     ...visibility.questions,
     ...obligationCards(obligations),

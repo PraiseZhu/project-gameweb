@@ -30,13 +30,16 @@ function snapshotFor(btnId, extraSec = null) {
     },
   };
 }
-function run(snapshot, config = {}) {
+function run(snapshot, config = {}, priorNodeIds = null) {
   return collectB2({
     snapshot,
     scope: { platform: 'pc', languages: ['cn'], baseLanguage: 'cn' },
     config,
+    priorNodeIds,
   });
 }
+// 归属证据：本 run 早前清单里出现过该 id（设计迭代 v1→v2 同 run 迁移的合法情形）。
+const OWNED = (ids) => new Set(ids);
 // 旧答：弹窗可见性（visibility）卡在旧 nodeId 上。
 function oldConfig(btnId) {
   return {
@@ -64,7 +67,7 @@ test('stableNodeKey：@注解剔除与祖先链参与', () => {
 test('答案迁移：改版换 nodeId 后旧答自动迁移不重问', () => {
   // 第一版：答卡落在旧 id
   // 第二版：nodeId 换了，config 带旧答
-  const second = run(snapshotFor('200:1'), oldConfig('100:1'));
+  const second = run(snapshotFor('200:1'), oldConfig('100:1'), OWNED(['100:1']));
   const question = (second.questions || []).find((q) => q.fallbackOf === 'q-002' || q.cardId === 'q-002');
   assert.equal(question, undefined, '迁移成功不得重问');
   // 迁移审计
@@ -93,7 +96,7 @@ test('答案迁移：多个同键匹配歧义不迁移，重问人', () => {
       ])],
     },
   };
-  const second = run(snap, oldConfig('100:1'));
+  const second = run(snap, oldConfig('100:1'), OWNED(['100:1']));
   const keys = Object.keys(second.workingConfig?.bindings || {});
   assert.ok(!keys.includes('component:100:1') || true);
   assert.equal((second.migrations || []).flatMap((m) => m.records || []).some((r) => r.cardId === 'q-002'), false, '歧义必须不迁移');
@@ -143,4 +146,76 @@ test('共享 config：两阶段交替跑，answers 互相不干扰', () => {
   const out2 = round2.workingConfig;
   assert.equal(out2?.meta?.answers?.['component:999:1']?.status, 'active', '第二轮仍必须原样保留');
   assert.ok(out2?.bindings?.['component:999:1'], '第二轮绑定仍在');
+});
+
+test('迁移归属闸：无本 run 历史证据时不迁（跨 run 抢答案防护）', () => {
+  // 同形节点存在、唯一匹配，但旧 id 不在本 run 历史清单里——这正是右 run 抢左 run
+  // 答案的 08:59 事故形态：必须不迁，答案原样保留。
+  const second = run(snapshotFor('200:1'), oldConfig('100:1'), OWNED(['其他节点']));
+  const records = (second.migrations || []).flatMap((m) => m.records || []);
+  assert.equal(records.some((r) => r.from === '100:1'), false, '无归属证据不得迁移');
+  const locs = second.workingConfig?.meta?.answers?.['component:100:1']?.locations || [];
+  assert.equal(locs[0]?.nodeId, '100:1', '答案位置必须保持原样不被改绑');
+  const keys = Object.keys(second.workingConfig?.bindings || {});
+  assert.ok(!keys.includes('component:200:1'), '不得把绑定写到本 run 节点上');
+});
+
+test('迁移归属闸：完全无历史信息（undefined）时不迁', () => {
+  const second = run(snapshotFor('200:1'), oldConfig('100:1'), null);
+  const records = (second.migrations || []).flatMap((m) => m.records || []);
+  assert.equal(records.some((r) => r.from === '100:1'), false, '无历史信息按保守口径不迁');
+});
+
+test('迁移占用闸：目标已被另一条有效答案占用时不迁', () => {
+  const cfg = {
+    meta: {
+      answers: {
+        ['component:100:1']: {
+          cardId: 'q-002', status: 'active', value: '同一节点',
+          question: '弹窗可见性',
+          locations: [{ nodeId: '100:1', end: 'pc', name: 'btn/查看更多按钮', section: 'sec/1-首页', characters: '查看更多' }],
+        },
+        ['component:900:1']: {
+          cardId: 'q-900', status: 'active', value: '别的答案',
+          question: '别的问题',
+          locations: [{ nodeId: '200:1', end: 'pc', name: 'btn/查看更多按钮', section: 'sec/1-首页', characters: '查看更多' }],
+        },
+      },
+    },
+    bindings: {},
+  };
+  const second = run(snapshotFor('200:1'), cfg, OWNED(['100:1']));
+  const records = (second.migrations || []).flatMap((m) => m.records || []);
+  assert.equal(records.some((r) => r.from === '100:1'), false, '目标被占用不得迁入');
+});
+
+test('共享 config 乒乓防护：两阶段同形节点交替多轮，答案归属不变', () => {
+  // 阶段一 run 的稿用 100:1，阶段二 run 的稿用 200:1（同形）。左 run 的答案归左 run——
+  // 右 run 跑多少轮都不得改绑，反过来也一样。
+  const leftCfg = {
+    meta: {
+      answers: {
+        ['component:100:1']: {
+          cardId: 'q-002', status: 'active', value: '同一节点',
+          question: '弹窗可见性',
+          locations: [{ nodeId: '100:1', end: 'pc', name: 'btn/查看更多按钮', section: 'sec/1-首页', characters: '查看更多' }],
+        },
+      },
+    },
+    bindings: { ['component:100:1']: { visibility: { q002: true } } },
+  };
+  // 右 run 视角：稿上是 200:1，历史只有 200 系列——100:1 无归属证据。
+  let cfg = leftCfg;
+  for (let round = 0; round < 3; round++) {
+    const result = run(snapshotFor('200:1'), cfg, OWNED(['200:1', '199:9']));
+    cfg = result.workingConfig;
+    const locs = cfg?.meta?.answers?.['component:100:1']?.locations || [];
+    assert.equal(locs[0]?.nodeId, '100:1', '第 ' + (round + 1) + ' 轮答案归属必须不变');
+    assert.ok(cfg?.bindings?.['component:100:1'], '第 ' + (round + 1) + ' 轮绑定必须保留在原节点');
+    assert.ok(!cfg?.bindings?.['component:200:1'], '第 ' + (round + 1) + ' 轮不得改绑到本 run 节点');
+  }
+  // 左 run 视角：稿上是 100:1，历史有 100:1——它的答案本来就该在原位，不重问不迁移。
+  const leftResult = run(snapshotFor('100:1'), cfg, OWNED(['100:1']));
+  const leftLocs = leftResult.workingConfig?.meta?.answers?.['component:100:1']?.locations || [];
+  assert.equal(leftLocs[0]?.nodeId, '100:1', '左 run 自己跑时答案保持原位');
 });
