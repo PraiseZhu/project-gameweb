@@ -8,6 +8,7 @@ import { pairEnds } from './same-modules.mjs';
 import { problemsFromInventories, problem } from './problems.mjs';
 import {
   buildButtonQuestions,
+  buildVisibilityQuestions,
   buildCarouselQuestions,
   buildTabQuestions,
   numberCards,
@@ -718,7 +719,9 @@ export function collectB2({
   }));
   const langVariants = missingLangVariants(compiled.inventories, scope.languages);
 
+  const visibility = buildVisibilityQuestions(compiled.inventories, { baseLanguage: scope.baseLanguage });
   const rawQuestions = sortQuestions([
+    ...visibility.questions,
     ...obligationCards(obligations),
     ...l10n.questions,
     ...button.questions,

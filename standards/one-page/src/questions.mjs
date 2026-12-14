@@ -28,6 +28,7 @@ export const QUESTION_TYPES = Object.freeze([
   'dynamic-naming',
   'data-contract-exception',
   'obligation',
+  'language-visibility',
 ]);
 
 function locationOf(end, node, byId) {
@@ -395,6 +396,45 @@ export function buildTabQuestions(inventories, { answeredKeys = new Set() } = {}
     }
   }
   return { questions: out, designProblems };
+}
+
+// 语言可见性卡（issue #253）：稿上带 @lang= 语言声明的运行时节点，问人它在哪些
+// 语言不出现。@lang 本身只是语言声明，不自动等于隐藏——必须人确认；答案写进
+// config.bindings 的 visibility.hiddenInLocales，E 多语言制作按它排除节点与弹层。
+export function buildVisibilityQuestions(inventories, { answeredRefs = new Set(), baseLanguage = 'cn' } = {}) {
+  const out = [];
+  const seen = new Set();
+  for (const end of ['pc', 'mobile']) {
+    const inv = inventories[end];
+    if (!inv) continue;
+    const byId = nodeById(inv);
+    for (const node of clickNodes(inv)) {
+      // 候选口径：语言声明覆盖基础语言的非 img 节点（如适龄徽章 @lang=cn）。
+      // langs 不含基础语言的是「外语专属」节点——它们根本不进入简中成品，
+      // 外语页天然没有它，不存在可见性问题，不发卡。
+      if (!node.langs?.length || !node.langs.includes(baseLanguage) || !node.role || node.role === 'img') continue;
+      if (!node.id || seen.has(node.id)) continue;
+      const scope = String(node.scope || 'page');
+      if (scope.startsWith('component')) continue;
+      if (answeredRefs.has('node:' + node.id)) continue;
+      seen.add(node.id);
+      // 建议答案从声明直读：langs 声明的就是它出现的语言，其余语言隐藏。
+      const hidden = ['cn','tw','en','jp','kr'].filter((lang) => !node.langs.includes(lang) && lang !== baseLanguage);
+      out.push(card({
+        type: 'language-visibility',
+        object: node.name || `${node.role}/${node.label}`,
+        componentKey: 'node:' + node.id,
+        locations: [locationOf(end, node, byId)],
+        options: [
+          { id: 'visible-everywhere', label: '所有语言都显示' },
+          { id: 'hide-in-locales', label: '在部分语言隐藏', extra: ['hiddenInLocales'] },
+        ],
+        suggested: hidden.length ? `hide-in-locales: ${hidden.join(',')}` : 'visible-everywhere',
+        prompt: '这个节点带语言声明，它在哪些语言不出现？（简中页不受影响；隐藏会连它打开的弹窗一起隐藏）',
+      }));
+    }
+  }
+  return { questions: out };
 }
 
 export function numberCards(questions) {

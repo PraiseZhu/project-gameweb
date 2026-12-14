@@ -17,7 +17,7 @@ const runtimeProduct = n => product(n) && !isDefinitionScope(n);
 const TITLE_CONTAINER_TYPES = new Set(['FRAME', 'INSTANCE', 'COMPONENT', 'COMPONENT_SET']);
 const refOf = n => ({ id: n.id, scope: n.scope });
 const keyOf = n => `${n.role}/${n.label}`;
-const BINDING_KEYS = ['state', 'fieldTarget', 'slotMapping', 'missing', 'layout', 'pagination', 'motionRequired', 'motion', 'for', 'action', 'functionContract', 'indicator', 'input'];
+const BINDING_KEYS = ['state', 'fieldTarget', 'slotMapping', 'missing', 'layout', 'pagination', 'motionRequired', 'motion', 'for', 'action', 'functionContract', 'indicator', 'input', 'visibility'];
 const LANG_CODE_SET = new Set(LANG_CODES);
 const FONT_RESOURCE_KEYS = [...FONT_RESOURCE_REQUIRED, 'axes', 'licenseReview', 'licenseConfirmed'];
 const LICENSE_REVIEW_KEYS = ['status', 'evidence', 'note'];
@@ -387,6 +387,16 @@ function compileData({ inv, nodes, byId, raw, ancestors, children, cfg, merge, f
     contexts.set(n.id, incoming);
     if (!runtimeProduct(n)) continue;
     const p = n.params || {}, c = cfg(n);
+    // 语言可见性标注（B2 人确认通道，issue #253）：visibility.hiddenInLocales 按短语言码
+    // 列出该节点不出现的语言。只投影进清单——C2 渲染不看它（简中页字节不变），
+    // 由 E 多语言制作按语言排除节点与其打开的弹层，外语核验按「不该出现」验。
+    if (c.visibility != null) {
+      const hidden = c.visibility?.hiddenInLocales;
+      if (!object(c.visibility) || !Array.isArray(hidden) || !hidden.length
+        || new Set(hidden).size !== hidden.length || hidden.some((lang) => !LANG_CODE_SET.has(lang))) {
+        fail('VISIBILITY_CONFIG', n, 'visibility.hiddenInLocales 必须是不重复的合法语言码非空数组');
+      } else n.hiddenInLocales = [...hidden];
+    }
     let context = incoming;
     const path = (value, base) => { try { return joinDataPath(base, parseDataPath(value)); } catch (e) { fail('DATA_PATH', n, e.message); return null; } };
     if (p.data) {

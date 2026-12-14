@@ -150,7 +150,7 @@ D 签发之后、E 之前运行，只为 XD Site 预览产出旁路压缩副本�
 
     npm --prefix standards/one-page run e:build -- --approval <D阶段记录> --approval-version <D版本> --check <C检查阶段记录> --check-version <C检查版本> --page-pack <单页包> --page-version <单页版本> --scope-version <A范围版本> --handoff-pack <B3包> --handoff-version <B3版本> --consumer-contract <当前消费契约JSON> --assets-pack <C1包> --assets-version <C1版本> --assets-sha256 <C1清单SHA256> --run-dir <独立运行目录>
 
-E 只读上述凭证；无外语返回 `skipped`，不创建页面。生成成功时在独立 `e.rN/page` 写基础页和每个目标语言的独立 HTML，并保留共用样式和脚本。阶段记录及 `locale-guide.json`、`locale-adjustments.json` 和浏览器证据在成品目录外。使用 E 阶段记录、期望成果版本及范围版本可独立回验清单与文件摘要。仅在外语图存在明确导出计划时复用 C1 的只读版本化导出；未匹配则不按名称或顺序猜。
+E 只读上述凭证；无外语返回 `skipped`，不创建页面。语言可见性（issue #253）：B2 卡片确认某节点在哪些语言不出现（写 `config.bindings` 的 `visibility.hiddenInLocales`，短语言码数组），编译投影进清单节点 `hiddenInLocales`。E 在这些语言页排除该节点（hidden+inert），其 open-modal 触发器全部隐藏的弹层连带隐藏；隐藏节点内的文案与图片不做外语制作、不计缺译缺图，外语核验按「不该出现」验——隐藏失效（成品里未 hidden+inert）即失败。简中页不受影响：渲染层不看标注，成品字节不变；标注含基础语言或范围外语言按数据矛盾拒绝。生成成功时在独立 `e.rN/page` 写基础页和每个目标语言的独立 HTML，并保留共用样式和脚本。阶段记录及 `locale-guide.json`、`locale-adjustments.json` 和浏览器证据在成品目录外。使用 E 阶段记录、期望成果版本及范围版本可独立回验清单与文件摘要。仅在外语图存在明确导出计划时复用 C1 的只读版本化导出；未匹配则不按名称或顺序猜。
 
 本地 Chromium 定向验证使用 `ONEPAGE_E_BROWSER=1`。检查失败不发布 E 目录；缺译标记、字体、排版锁和数据过滤失败应依据输出的对象定位核对，不可手工改通过记录。
 

@@ -125,6 +125,117 @@ test('E Chromium：\r\n 与裸 \r 多行文案按 HTML 归一规则比对与写�
     } finally { await browser.close(); }
   });
 
+// issue #253：语言可见性标注（B2 人确认 → config.bindings visibility → 清单投影 →
+// E 按语言排除节点与连带弹层，外语核验按「不该出现」验）。合成覆盖 open-modal 节点、
+// 静态节点、弹层跟随隐藏、全触发器口径、编译层校验。
+test('E：语言可见性归并——open-modal 节点、静态节点、弹层跟随与全触发器口径', async () => {
+  const { localeHiddenNodes } = await import('../src/e-multilang/locale-html.mjs');
+  const mk = (id, props = {}) => ({ id, role:'btn', scope:'page', ...props });
+  // open-modal 徽章按钮（真数据 btn/年龄 形状）+ 静态 copy 节点 + 弹层与内文。
+  const badge = mk('btn1', { hiddenInLocales:['tw','en','kr'], action:{ type:'open-modal', targets:[{ id:'modal1', scope:'page' }] } });
+  const staticCopy = mk('copy1', { role:'copy', hiddenInLocales:['en'] });
+  const modal = { id:'modal1', role:'modal', scope:'modal:modal1' };
+  const modalCopy = { id:'copy2', role:'copy', parentId:'modal1', ancestorIds:['modal1'] };
+  // 第二触发器：同一弹层别处还能开时，弹层不跟藏。
+  const opener = mk('btn2', { action:{ type:'open-modal', targets:[{ id:'modal2', scope:'page' }] } });
+  const opener2 = mk('btn3', { action:{ type:'open-modal', targets:[{ id:'modal2', scope:'page' }] } });
+  const modal2 = { id:'modal2', role:'modal', scope:'modal:modal2' };
+  const nodes = [badge, staticCopy, modal, modalCopy, opener, opener2, modal2];
+  const byEnd = { pc:new Map(nodes.map((node) => [node.id, node])) };
+  const meta = { ends:['pc'], baseLanguage:'cn' };
+  const scopeLanguages = ['cn','tw','en','kr'];
+  const tw = localeHiddenNodes({ byEnd, meta, lang:'tw', scopeLanguages });
+  assert.ok(tw.hiddenNodes.has('pc:btn1'), '标注按钮在 tw 隐藏');
+  assert.ok(tw.hiddenNodes.has('pc:modal1'), '唯一触发器隐藏的弹层连带隐藏');
+  assert.ok(!tw.hiddenNodes.has('pc:copy1'), 'copy1 只标 en，tw 不藏');
+  assert.ok(!tw.hiddenNodes.has('pc:modal2'), '另一触发器仍在，弹层不藏');
+  const en = localeHiddenNodes({ byEnd, meta, lang:'en', scopeLanguages });
+  assert.ok(en.hiddenNodes.has('pc:copy1'), '静态节点按标注隐藏');
+  assert.ok(en.hiddenNodes.has('pc:modal1'), 'en 也藏 badge，弹层跟藏');
+  // 触发器藏在弹层内的连锁隐藏。
+  const chain = [mk('outer-btn', { hiddenInLocales:['tw'], action:{ type:'open-modal', targets:[{ id:'outer', scope:'page' }] } }),
+    { id:'outer', role:'modal', scope:'modal:outer' },
+    mk('inner-btn', { parentId:'outer', ancestorIds:['outer'], action:{ type:'open-modal', targets:[{ id:'inner', scope:'page' }] } }),
+    { id:'inner', role:'modal', scope:'modal:inner' }];
+  const chained = localeHiddenNodes({ byEnd:{ pc:new Map(chain.map((node) => [node.id, node])) }, meta, lang:'tw', scopeLanguages });
+  assert.ok(chained.hiddenNodes.has('pc:inner'), '弹层内触发器跟藏后连锁藏内层弹层');
+  // 数据矛盾：含基础语言 / 范围外语言必须拒。
+  const bad = [mk('x', { hiddenInLocales:['cn'] })];
+  assert.throws(() => localeHiddenNodes({ byEnd:{ pc:new Map(bad.map((n) => [n.id, n])) }, meta, lang:'tw', scopeLanguages }), /基础语言/);
+  const bad2 = [mk('x', { hiddenInLocales:['jp'] })];
+  assert.throws(() => localeHiddenNodes({ byEnd:{ pc:new Map(bad2.map((n) => [n.id, n])) }, meta, lang:'tw', scopeLanguages }), /范围语言/);
+});
+
+test('E Chromium：语言可见性排除的节点在成品里 hidden+inert，简中骨架不变',
+  { skip:process.env.ONEPAGE_E_BROWSER !== '1', timeout:browserCaseMs }, async () => {
+    const { browser } = await launchChromium();
+    try {
+      const context = await browser.newContext({ serviceWorkers:'block' });
+      await context.route('**/*', (route) => route.abort());
+      const page = await context.newPage();
+      const source = '<!doctype html><html lang="zh-CN"><head><script src="js/config.js" defer></script></head>'
+        + '<body><button id="badge">适龄</button><p id="legal">适龄提示文本</p>'
+        + '<template><div id="modal-root"><p id="modal-copy">弹窗内容</p></div></template></body></html>';
+      const html = await localeHtml(page, source,
+        { lang:'tw', tag:'zh-TW', images:[], rows:[], excluded:['badge','legal','modal-root'] }, 'zh-CN');
+      await page.setContent(html);
+      // 排除节点与弹层根都 hidden+inert——「不该出现」的成品形态。
+      for (const sel of ['#badge', '#legal']) {
+        assert.equal(await page.locator(sel).evaluate((node) => node.hidden && node.inert), true, sel);
+      }
+      assert.equal(await page.locator('template').evaluate((node) => {
+        const el = node.content.querySelector('#modal-root');
+        return el.hidden && el.inert;
+      }), true, 'template 内弹层根');
+      // 内容仍在 DOM（保留原文），只是隐藏——不是删除。
+      assert.equal(await page.locator('#badge').textContent(), '适龄');
+      // 未排除语言不传 excluded 时骨架不变。
+      const cn = await localeHtml(page, source, { lang:'cn', tag:'zh-CN', images:[], rows:[], excluded:[] }, 'zh-CN');
+      assert.ok(!cn.includes('inert'), '简中页不出现 inert');
+    } finally { await browser.close(); }
+  });
+
+test('B2 语言可见性卡与 binding 投影：卡片作答写 bindings，compile 投影进清单并拒非法值', async () => {
+  const { compileOnePage } = await import('../../figma-naming/tool/src/onepage/compile.mjs');
+  const { applyAnswers } = await import('../src/apply-answers.mjs');
+  const { buildVisibilityQuestions } = await import('../src/questions.mjs');
+  // 卡片生成：稿上带 langs 声明的运行时节点出卡。
+  const invNode = { id:'n1', role:'btn', label:'年龄', scope:'page', langs:['cn'], status:'determined',
+    name:'btn/年龄@go=modal/x@lang=cn' };
+  const { questions } = buildVisibilityQuestions({ pc:{ nodes:[invNode], relations:[] } });
+  assert.equal(questions.length, 1);
+  assert.equal(questions[0].type, 'language-visibility');
+  // 答题：hide-in-locales 写 node 级 visibility 绑定。
+  const config = applyAnswers({ questions, answers:[{ id:questions[0].id, fingerprint:questions[0].fingerprint,
+    value:{ hiddenInLocales:['tw','en','kr'] } }] });
+  assert.deepEqual(config.bindings['node:n1'].visibility, { hiddenInLocales:['tw','en','kr'] });
+  // 空数组 = 所有语言显示，不写绑定。
+  const empty = applyAnswers({ questions, answers:[{ id:questions[0].id, fingerprint:questions[0].fingerprint,
+    value:{ hiddenInLocales:[] } }] });
+  assert.equal(empty.bindings?.['node:n1'], undefined);
+  // 非法值拒。
+  assert.throws(() => applyAnswers({ questions, answers:[{ id:questions[0].id, fingerprint:questions[0].fingerprint,
+    value:{ hiddenInLocales:['TW'] } }] }), /hiddenInLocales/);
+  assert.throws(() => applyAnswers({ questions, answers:[{ id:questions[0].id, fingerprint:questions[0].fingerprint,
+    value:{ hiddenInLocales:['tw','tw'] } }] }), /hiddenInLocales/);
+  // compile 投影：visibility binding 进清单 hiddenInLocales；非法形状被 BINDING 校验拒。
+  const fx = (id, name, children) => ({ id, name, type:'FRAME', children,
+    absoluteBoundingBox:{ x:0,y:0,width:100,height:100 } });
+  const document = fx('1:1','cn_pc',[fx('1:2','sec/1-首页',[fx('1:3','btn/年龄@go=modal/提示',[])]),
+    fx('1:9','modal/提示',[])]);
+  const inv = compileOnePage(document, { requestedNodeId:'1:1',
+    config:{ bindings:{ 'node:1:3':{ visibility:{ hiddenInLocales:['tw','en','kr'] } } } } });
+  assert.equal(inv.ok, true, JSON.stringify(inv.issues));
+  const node = inv.nodes.find((item) => item.id === '1:3');
+  assert.deepEqual(node.hiddenInLocales, ['tw','en','kr']);
+  const bad = compileOnePage(document, { requestedNodeId:'1:1',
+    config:{ bindings:{ 'node:1:3':{ visibility:{ hiddenInLocales:['xx'] } } } } });
+  assert.ok(bad.issues?.some((issue) => /VISIBILITY_CONFIG/.test(issue.code || issue.message || '')), JSON.stringify(bad.issues));
+  const badShape = compileOnePage(document, { requestedNodeId:'1:1',
+    config:{ bindings:{ 'node:1:3':{ visibility:'yes' } } } });
+  assert.ok(badShape.issues?.some((issue) => /VISIBILITY_CONFIG/.test(issue.code || issue.message || '')), JSON.stringify(badShape.issues));
+});
+
 const frame = (id, name, width, height, children, extra) => ({ id, name, type:'FRAME', children,
   absoluteBoundingBox:{ x:0,y:0,width,height }, ...extra });
 const jsonFile = (path) => JSON.parse(readFileSync(path));

@@ -128,6 +128,7 @@ export async function runEBuild(options = {}) {
     const overlayJobs = new Map(targets.map((lang) => [lang, overlayObligations
       .filter((row) => obligationTargetLanguages(row, targets).includes(lang))
       .map((row) => overlayRefs.get(row.overlayId))]));
+    // overlayJobs 的语言可见性过滤在 locales 归并后执行（见下），先占位声明。
     const locks = previousLocaleLocks(options, { meta, targets, inputs });
     need(typeof options.runDir === 'string' && options.runDir, '必须指定独立 E 运行目录');
     const root = isolatedOutputRoot(options.runDir,
@@ -150,7 +151,22 @@ export async function runEBuild(options = {}) {
     }
     const runtimeSource = readRegular(scratch, 'page/js/main.js').toString();
     const originalCss = locks(readRegular(scratch, 'page/css/locales.css').toString());
-    const locales = targets.map((lang) => prepareLocale({ b3, meta, lang, runtimeSource, originalCss }));
+    const scopeLanguages = b3.manifest.scope.languages;
+    const locales = targets.map((lang) => prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scopeLanguages }));
+    // 语言可见性（issue #253）：弹层在本语言被连带隐藏时，其外语核验义务对应该语言失效
+    // （「不该出现」语义由 measureLocale 的隐藏核验承接）；全语言都藏的义务整条移出闭环闸。
+    const visibilityFilteredObligations = overlayObligations.filter((row) => {
+      const activeLangs = obligationTargetLanguages(row, targets).filter((lang) => {
+        const locale = locales.find((item) => item.lang === lang);
+        return !locale?.hiddenDomIds.includes(row.overlayId);
+      });
+      row.__verifyLangs = activeLangs;
+      return activeLangs.length > 0;
+    });
+    for (const [lang, jobs] of overlayJobs) {
+      const locale = locales.find((item) => item.lang === lang);
+      overlayJobs.set(lang, jobs.filter((ref) => !locale?.hiddenDomIds.includes(ref?.overlayId)));
+    }
     for (const locale of locales) guide[locale.lang] = locale.lists;
     const baseAssets = JSON.parse(readRegular(scratch, 'page/' + ASSET_MANIFEST));
     const selected = [...new Map(locales.flatMap(({ images }) => images).filter(({ plan }) => plan)
@@ -180,7 +196,9 @@ export async function runEBuild(options = {}) {
         const page = await context.newPage();
         const written = new Map();
         for (const locale of locales) {
-          locale.excluded = regionalActions(originalConfig, locale.tag);
+          // 语言可见性标注（issue #253）：hiddenInLocales 归并出的 domId（含连带隐藏弹层）
+          // 与既有 social 地区按钮排除合并——两通道同一隐藏机制、同一「不该出现」核验。
+          locale.excluded = [...new Set([...regionalActions(originalConfig, locale.tag), ...locale.hiddenDomIds])];
           const localizedRuntime = localeRuntime(runtimeSource, locale.filterCases);
           if (localizedRuntime) {
             write(scratch, 'page/js/main-' + locale.lang + '.js', localizedRuntime);
@@ -238,7 +256,7 @@ export async function runEBuild(options = {}) {
         }
       }
       // 闭环闸：属于本批 targets 的每条义务必须已有 pass 结论，缺一条即 build 失败。
-      assertOverlayProofCoverage({ obligations: overlayObligations, targets, overlayProofs });
+      assertOverlayProofCoverage({ obligations: visibilityFilteredObligations, targets, overlayProofs });
     } finally { await browser.close(); }
     const current = checkInputs(options);
     need(equal(current.inputs, inputs) && equal(current.meta.files, meta.files), '上游在制作中发生变化');

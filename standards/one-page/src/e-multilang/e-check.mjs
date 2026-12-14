@@ -78,7 +78,7 @@ export function deferredOverlayObligations(check) {
 export function assertOverlayProofCoverage({ obligations, targets, overlayProofs }) {
   const proofs = overlayProofs ?? [];
   for (const row of obligations) {
-    for (const lang of obligationTargetLanguages(row, targets)) {
+    for (const lang of (row.__verifyLangs ?? obligationTargetLanguages(row, targets))) {
       const proof = proofs.find((item) => item.overlayId === row.overlayId && item.lang === lang);
       need(proof, '外语弹窗核验义务未覆盖：' + row.overlayId + ' / ' + lang);
       need(proof.status === 'pass', '外语弹窗像素核验未通过：' + row.overlayId + ' / ' + lang
@@ -225,6 +225,18 @@ export async function measureLocale(browser, root, locale, meta, capture) {
         const active = device.locator('.screen.is-current');
         await active.waitFor({ state:'visible' });
         need(await page.locator('html').getAttribute('lang') === locale.tag, '运行时语言错误');
+        // 语言可见性（issue #253）：本语言排除的节点必须真的 hidden+inert 出现在成品里，
+        // 核验语义是「不该出现」——隐藏失效（漏写/被运行时剥掉）就是破坏，要拦。
+        const absentFacts = await page.evaluate((ids) => {
+          const scopes = [document, ...[...document.querySelectorAll('template')].map((t) => t.content)];
+          return ids.map((id) => {
+            const el = scopes.flatMap((scope) => [...scope.querySelectorAll('#' + CSS.escape(id))])[0] ?? null;
+            return { id, found:Boolean(el), hidden:Boolean(el?.hidden), inert:Boolean(el?.inert) };
+          });
+        }, locale.excluded ?? []);
+        for (const fact of absentFacts) {
+          need(!fact.found || (fact.hidden && fact.inert), '外语隐藏失效（应按「不该出现」验）：' + fact.id);
+        }
         const measure = async (state) => {
           await page.evaluate(() => document.fonts.ready.then(() => undefined));
           const facts = await page.evaluate((rows) => {

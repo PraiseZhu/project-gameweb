@@ -409,6 +409,25 @@ export function applyAnswers({ config, questions, answers, inventories, now }) {
             action: { type: 'open-link', key: decision.key, url: null } };
         }
       }
+    } else if (card.type === 'language-visibility') {
+      // issue #253：语言可见性人确认。hiddenInLocales 为空数组=所有语言显示（显式确认，
+      // 不写绑定）；非空则写 node 级 visibility 绑定，compile 校验语言码并投影进清单。
+      const hidden = value.hiddenInLocales;
+      if (!Array.isArray(hidden) || new Set(hidden).size !== hidden.length
+        || hidden.some((lang) => typeof lang !== 'string' || !/^[a-z]{2}$/.test(lang))) {
+        throw new StoppedError('answer-invalid', `${card.id} hiddenInLocales 必须是不重复的小写五码（cn/tw/en/jp/kr）数组，可为空数组`);
+      }
+      if (hidden.length) {
+        const loc = (card.locations || []).find((item) => item.nodeId);
+        if (!loc) throw new StoppedError('answer-invalid', `${card.id} 需要节点位置`);
+        next.bindings ??= {};
+        const key = 'node:' + loc.nodeId;
+        if (next.bindings[key]?.visibility && JSON.stringify(next.bindings[key].visibility.hiddenInLocales) !== JSON.stringify(hidden)) {
+          throw new StoppedError('answer-invalid', `${card.id} 与已绑定可见性冲突`);
+        }
+        next.bindings[key] = { ...(next.bindings[key] || {}), visibility: { hiddenInLocales: hidden } };
+      }
+      remember(next.meta, card, { hiddenInLocales: hidden }, at);
     } else if (card.type === 'button-action') {
       applyButtonAction(next, card, value, style, inventories);
       remember(next.meta, card, value, at);

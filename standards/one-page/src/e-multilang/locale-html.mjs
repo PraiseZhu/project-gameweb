@@ -10,7 +10,54 @@ export const payloadJson = (b3, name) => JSON.parse(b3.payloads.get(name));
 const keyOf = (end, id) => JSON.stringify([end, id]);
 const formatName = (format) => ({ otf:'opentype', ttf:'truetype' })[format] ?? format;
 
-export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss }) {
+// 语言可见性标注（issue #253，B2 人确认通道）：inventory 节点 hiddenInLocales 命中
+// 当前语言即该语言不出现。归并规则：
+// 1) 标注节点隐藏；2) open-modal 触发器全隐藏的弹层连带隐藏（任一仍在的触发器能开它就不藏）；
+// 3) 隐藏节点/弹层内的内容（文案/图片）不做外语制作也不计缺译文缺图——外语核验按「不该出现」验。
+// 简中字节不变：标注含基础语言或范围外语言都是数据矛盾，直接拒。
+export function localeHiddenNodes({ byEnd, meta, lang, scopeLanguages }) {
+  const targets = scopeLanguages ?? null;
+  const hiddenNodes = new Set();
+  const triggers = new Map(); // modalNodeKey -> [triggerNode]
+  for (const end of meta.ends) {
+    for (const node of byEnd[end].values()) {
+      if (Array.isArray(node.hiddenInLocales) && node.hiddenInLocales.length) {
+        if (node.hiddenInLocales.includes(meta.baseLanguage)) throw new Error('语言可见性标注包含基础语言（数据矛盾）：' + end + ' / ' + node.id);
+        if (targets && node.hiddenInLocales.some((l) => !targets.includes(l))) throw new Error('语言可见性标注超出范围语言（数据矛盾）：' + end + ' / ' + node.id);
+        if (node.hiddenInLocales.includes(lang)) hiddenNodes.add(end + ':' + node.id);
+      }
+      const action = node.action;
+      if (action?.type === 'open-modal') {
+        for (const target of [...(action.targets ?? []), ...(action.target ? [action.target] : []), ...Object.values(action.langTargets ?? {})]) {
+          if (!target?.id) continue;
+          const key = end + ':' + target.id;
+          if (!triggers.has(key)) triggers.set(key, []);
+          triggers.get(key).push(node);
+        }
+      }
+    }
+  }
+  // 内容继承：祖先链含隐藏节点即隐藏（弹层内 copy/img 跟着豁免）。
+  const isHidden = (end, node) => hiddenNodes.has(end + ':' + node.id)
+    || (node.ancestorIds ?? []).some((aid) => hiddenNodes.has(end + ':' + aid));
+  // 弹层传递隐藏，迭代到收敛（弹层内触发器被藏会连锁藏它开的弹层）。
+  for (;;) {
+    let changed = false;
+    for (const end of meta.ends) {
+      const modals = [...byEnd[end].values()].filter((node) => node.role === 'modal');
+      for (const modal of modals) {
+        const key = end + ':' + modal.id;
+        if (hiddenNodes.has(key)) continue;
+        const owners = triggers.get(key) ?? [];
+        if (owners.length && owners.every((trigger) => isHidden(end, trigger))) { hiddenNodes.add(key); changed = true; }
+      }
+    }
+    if (!changed) break;
+  }
+  return { hiddenNodes, isHidden };
+}
+
+export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scopeLanguages }) {
   const tag = checkedLocale(lang);
   const translations = translationIndex(payloadJson(b3, PACK_FILES.translations), lang);
   const fonts = payloadJson(b3, PACK_FILES.fonts);
@@ -21,6 +68,10 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss }) {
     faceByLocation.set(key, face);
   }
   const byEnd = Object.fromEntries(meta.ends.map((end) => [end, new Map(allNodesOf(payloadJson(b3, endFile(end)).inventory).map((node) => [node.id, node]))]));
+  const hidden = localeHiddenNodes({ byEnd, meta, lang, scopeLanguages });
+  const hiddenNodeKeys = hidden.hiddenNodes;
+  const isHiddenKey = (end, nodeId) => hiddenNodeKeys.has(end + ':' + nodeId)
+    || (byEnd[end].get(nodeId)?.ancestorIds ?? []).some((aid) => hiddenNodeKeys.has(end + ':' + aid));
   const files = new Map();
   const rules = new Set();
   const addFont = (resource, weight) => {
@@ -38,11 +89,17 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss }) {
     const node = byEnd[trace.end].get(trace.nodeId);
     const source = translations.get(key);
     need(node?.text && (!source || source.source === trace.text), '成品文案与 B3 译文来源不同，须先补齐当前版：' + key);
+    const anchor = { end:trace.end, screen:trace.module, nodeId:trace.nodeId, id:trace.domId };
+    if (isHiddenKey(trace.end, trace.nodeId)) {
+      // 该语言不出现的节点：不做外语制作（保留原文）、不计缺译文、不分配外语字体。
+      rows.push({ ...anchor, source:trace.text, text:trace.text, untranslated:false, hidden:true, parent:node.parentId,
+        role:trace.role, box:node.parentBox, fontSize:node.text.fontSize });
+      continue;
+    }
     const face = faceByLocation.get(key);
     const resource = fonts.resources[face?.langs?.[lang]?.resource];
     const font = resource && b3.payloads.get(resource.path);
     const { text, untranslated, warnings } = auditCopy({ source:trace.text, translation:source?.translation, font, target:key });
-    const anchor = { end:trace.end, screen:trace.module, nodeId:trace.nodeId, id:trace.domId };
     if (untranslated) lists.missingTranslations.push(anchor);
     if (warnings.length) lists.translationWarnings.push({ ...anchor, warnings });
     const selector = localeSelector(tag, trace.domId);
@@ -68,6 +125,7 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss }) {
   const images = [];
   const assets = payloadJson(b3, PACK_FILES.assets);
   for (const trace of meta.nodes.filter((item) => item.asset)) {
+    if (isHiddenKey(trace.end, trace.nodeId)) continue;
     const node = byEnd[trace.end].get(trace.nodeId);
     if (!node?.langs?.includes(meta.baseLanguage) || node.langs.includes(lang)) continue;
     const siblings = [...byEnd[trace.end].values()].filter((item) => item.parentId === node.parentId && item.scope === node.scope
@@ -79,7 +137,14 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss }) {
     images.push({ id:trace.domId, asset:trace.asset, plan:plans[0] });
     if (!plans.length) lists.missingImages.push({ end:trace.end, screen:trace.module, nodeId:trace.nodeId, id:trace.domId });
   }
-  return { lang, tag, rows, rules, files, lists, images, locked, byEnd };
+  // domId 归并：隐藏的清单节点映射到成品 domId（含连带隐藏的弹层根）。
+  const hiddenDomIds = [];
+  for (const key of hiddenNodeKeys) {
+    const [end, nodeId] = key.split(':');
+    const trace = meta.nodes.find((item) => item.end === end && item.nodeId === nodeId);
+    if (trace?.domId) hiddenDomIds.push(trace.domId);
+  }
+  return { lang, tag, rows, rules, files, lists, images, locked, byEnd, hiddenNodeKeys, hiddenDomIds };
 }
 
 export function parseConfig(source) {
