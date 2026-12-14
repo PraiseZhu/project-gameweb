@@ -3,6 +3,7 @@ export { collectB2DynamicNaming } from './b-dynamic-naming.mjs';
 import { dynamicNamingRound } from './b-dynamic-naming.mjs';
 import { isDeepStrictEqual } from 'node:util';
 import { compileOnePage } from '../../figma-naming/tool/src/onepage/compile.mjs';
+import { allNodesOf } from '../../figma-naming/tool/src/inventory.mjs';
 import { assertDesignSets } from './design-sets.mjs';
 import { pairEnds } from './same-modules.mjs';
 import { problemsFromInventories, problem } from './problems.mjs';
@@ -271,12 +272,20 @@ export function recompile(snapshot, config, platform) {
   return { design, inventories, pairing, problems: problemsFromInventories(inventories, pairing) };
 }
 
+function liveNodes(inv) {
+  return allNodesOf(inv || {});
+}
+
 function findLiveNode(inventories, nodeId) {
   for (const inv of Object.values(inventories || {})) {
-    const hit = (inv?.nodes || []).find((node) => node.id === nodeId);
+    const hit = liveNodes(inv).find((node) => node.id === nodeId);
     if (hit) return hit;
   }
   return null;
+}
+
+function collapsedName(value) {
+  return String(value || '').replace(/\s+/g, ' ');
 }
 
 function answerIdentityChanged(row, inventories) {
@@ -285,8 +294,8 @@ function answerIdentityChanged(row, inventories) {
     const node = findLiveNode(inventories, loc.nodeId);
     if (!node) continue;
     if (loc.characters != null && textCharacters(node) !== loc.characters) return true;
-    const liveName = String(node.name || '').split('@')[0];
-    const storedName = String(loc.name || '').split('@')[0];
+    const liveName = collapsedName(String(node.name || '').split('@')[0]);
+    const storedName = collapsedName(String(loc.name || '').split('@')[0]);
     if (storedName && liveName && storedName !== liveName) return true;
   }
   return false;
@@ -296,8 +305,8 @@ function answerIdentityChanged(row, inventories) {
 // 不稳定（移动/重建即换 id），但「图层名（去 @ 标注）+ role + 祖先路径 + 端」是
 // 设计意图的稳定投影；文本节点的 characters 再加一层。迁移只允许唯一匹配。
 export function stableNodeKey(node, end) {
-  const baseName = String(node.name || '').split('@')[0];
-  const ancestors = (node.ancestorNames || []).slice(1).map((name) => String(name).split('@')[0]);
+  const baseName = collapsedName(String(node.name || '').split('@')[0]);
+  const ancestors = (node.ancestorNames || []).slice(1).map((name) => collapsedName(String(name).split('@')[0]));
   return JSON.stringify([end, node.role ?? null, baseName, ancestors, node.text?.characters ?? null]);
 }
 
@@ -306,10 +315,10 @@ function stableLocationKey(loc, end) {
 }
 
 export function buildStableIndex(inventories) {
-  // stableKey → 候选节点数组（跨端分开：end 参与键）
+  // stableKey → 候选节点数组（跨端分开：end 参与键）；与 markStale 同口径走 liveNodes。
   const index = new Map();
   for (const [end, inv] of Object.entries(inventories || {})) {
-    for (const node of inv?.nodes || []) {
+    for (const node of liveNodes(inv)) {
       if (!node?.id || !node.name) continue;
       const key = stableNodeKey(node, end);
       if (!index.has(key)) index.set(key, []);
@@ -330,7 +339,7 @@ function migrateGoneAnswers(meta, config, inventories) {
   const answers = { ...(meta.answers || {}) };
   const live = new Set();
   for (const inv of Object.values(inventories || {})) {
-    for (const node of inv?.nodes || []) {
+    for (const node of liveNodes(inv)) {
       if (node?.id) live.add(node.id);
     }
   }
@@ -359,7 +368,7 @@ function migrateGoneAnswers(meta, config, inventories) {
       for (const [stableKey, nodes] of stable.entries()) {
         const [end, , name, , characters] = JSON.parse(stableKey);
         if (end !== loc.end) continue;
-        if (name !== String(loc.name || '').split('@')[0]) continue;
+        if (name !== collapsedName(String(loc.name || '').split('@')[0])) continue;
         // 文本位置用 characters 加固匹配（无 characters 的位置只靠名字+祖先路径）。
         // characters 只在双方都有值时参与相等性：卡上 locations 常带展示性文案，
         // 而对象级节点（btn//modal/）在清单里没有 characters 字段，强制相等会永远匹配不上。
@@ -400,10 +409,10 @@ function migrateGoneAnswers(meta, config, inventories) {
   return { answers, migrations, bindings, changed, migratedCount: records.length };
 }
 
-function markStaleAnswers(meta, inventories) {
+export function markStaleAnswers(meta, inventories) {
   const live = new Set();
   for (const inv of Object.values(inventories || {})) {
-    for (const node of inv?.nodes || []) {
+    for (const node of liveNodes(inv)) {
       if (node?.id) live.add(node.id);
     }
   }
@@ -418,19 +427,20 @@ function markStaleAnswers(meta, inventories) {
     // 范围闸（2026-12-13 用户必修点）：全部位置都消失的答案，若没有任何位置在本 run
     // 清单中存活，视为不属于本 run 的对象（另一阶段 run 的节点），原样保留——不得作废、
     // 不得清 bindings。能走进 stale 的只剩「部分存活」或「迁移后仍不一致」的本 run 对象。
-    if (gone) continue;
-    if (gone || answerIdentityChanged(row, inventories)) {
-      answers[key] = { ...row, status: 'stale' };
-      stale.push({ key, object: row.object ?? key });
-      for (const loc of row.locations || []) {
-        if (loc.ref) {
-          delete staticCopy[loc.ref];
-          delete dynamicNeeded[loc.ref];
-        }
-        if (loc.nodeId) {
-          delete staticCopy[loc.nodeId];
-          delete dynamicNeeded[loc.nodeId];
-        }
+    // 已 stale 的卡（main 语义）即便全消失也保持 stale 不变——它已经被陈化过，与本 run
+    // 的对象身份无关，不属于范围闸要保护的「active 被误伤」情形。
+    if (gone && row.status !== 'stale') continue;
+    if (!(gone || answerIdentityChanged(row, inventories) || row.status === 'stale')) continue;
+    answers[key] = { ...row, status: 'stale' };
+    stale.push({ key, object: row.object ?? key });
+    for (const loc of row.locations || []) {
+      if (loc.ref) {
+        delete staticCopy[loc.ref];
+        delete dynamicNeeded[loc.ref];
+      }
+      if (loc.nodeId) {
+        delete staticCopy[loc.nodeId];
+        delete dynamicNeeded[loc.nodeId];
       }
     }
   }

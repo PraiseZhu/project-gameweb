@@ -10,10 +10,14 @@ import { exactFile } from './case-sensitive-refs.mjs';
 const tags = { cn:'zh-CN',tw:'zh-TW',en:'en',jp:'ja',kr:'ko' };
 export const G_BROWSER_RULE = 'onepage-g-browser/v1';
 
+export function postPackAuditRequest(root,meta,config,manifest,source) {
+  return { root,meta,config,manifest,samples:source.samples,referenceCases:[],obligations:source.obligations };
+}
+
 export async function postPackVerify(root,meta,source) {
   const config = parseConfig(readRegular(root,'js/config.js').toString('utf8'));
   const manifest = JSON.parse(readRegular(root,'assets/manifest.json'));
-  const audit = await auditBrowser({ root,meta,config,manifest,samples:source.samples,referenceCases:[] });
+  const audit = await auditBrowser(postPackAuditRequest(root,meta,config,manifest,source));
   const localeSelectors = source.binding.languages.filter((lang) => lang !== meta.baseLanguage).map((lang) => 'html:lang(' + tags[lang] + ') #');
   const findings = audit.results.map((row) => {
     const detail = row.detail;
