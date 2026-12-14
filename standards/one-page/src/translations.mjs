@@ -12,19 +12,53 @@ const HEADER_ALIASES = [
 
 const LEADING_MARKS = /^[\s"'“”‘’·•※＊*【】\[\]（）()「」『』—\-–~～]+/;
 
-export function normalizeSentence(text) {
-  return String(text ?? '')
+export // 全半角标点归一表（2026-12-14 任务3）：设计稿与翻译表常一边半角一边全角
+// （mobile 稿「?」表里「？」）。比较时统一折成半角；写回永远用表格原文，不动译文。
+const PUNCT_FOLD = new Map(Object.entries({
+  '？': '?', '！': '!', '：': ':', '；': ';', '，': ',', '。': '.',
+  '（': '(', '）': ')', '【': '[', '】': ']', '“': '"', '”': '"', '‘': "'", '’': "'",
+  '、': ',', '…': '...', '—': '-', '－': '-', '～': '~', '·': '.',
+  '　': ' ',
+}));
+function foldPunctuation(text) {
+  let out = '';
+  for (const ch of String(text)) out += PUNCT_FOLD.get(ch) ?? ch;
+  return out;
+}
+
+function normalizeSentence(text) {
+  // 顺序：先剥前导标记（含 ·），再折全半角标点——· 在折叠表里映射成 '.'，
+  // 先折后剥会让前导 · 变成 '.' 而逃过剥离（测试实证）。
+  return foldPunctuation(String(text ?? '')
     .replace(/\r\n?/g, '\n')
     .split('\n')
     .map((line) => line.replace(/\s+/g, ' ').trim())
     .join('\n')
-    .replace(LEADING_MARKS, '')
+    .replace(LEADING_MARKS, ''))
     .replace(/\s+/g, ' ')
     .trim();
 }
 
+function flattenWhitespace(text) {
+  return normalizeSentence(text).replace(/\s+/g, ' ').trim();
+}
+
+function stripAllWhitespace(text) {
+  // 空白全剥 + 首尾孤立引号/引号残留剥离（2026-12-14 实证：表格导出单元格尾部
+  // 常多一个无配对的直引号，是复制/导出口音不是文案内容）。只在比较层剥，写回永远原文。
+  return normalizeSentence(text).replace(/\s+/g, '').replace(/^["'“”‘’]+|["'“”‘’]+$/g, '');
+}
+
 export function sameSentence(a, b) {
-  return normalizeSentence(a) === normalizeSentence(b) && normalizeSentence(a) !== '';
+  const na = normalizeSentence(a);
+  if (!na) return false;
+  if (na === normalizeSentence(b)) return true;
+  // 换行差异归一（2026-12-14 回放实证）：设计稿手动换行、表格整句不换行是同一句文案。
+  // 行结构归一仍不相等时，全扁平（所有空白含换行折成单空格）再比一次。
+  if (flattenWhitespace(a) === flattenWhitespace(b) && flattenWhitespace(a) !== '') return true;
+  // 再退一步：中文文案里的空白基本没有语义，稿上换行在表里可能连空格都不留
+  // （适龄长文实证：稿上 "产品。\n2、" 表里 "产品。2、"）——空白全剥再比。
+  return stripAllWhitespace(a) === stripAllWhitespace(b) && stripAllWhitespace(a) !== '';
 }
 
 export function sentenceMatchBasis(source, cell) {
@@ -263,20 +297,37 @@ function rowTranslationHits(row, segments, cnColOf, targetLanguages) {
   const targets = new Set(targetLanguages || []);
   const hits = [];
   for (let rank = 0; rank < cnCells.length; rank += 1) {
+    const cnCell = cnCells[rank];
+    // 槽位配对（2026-12-14 bug 修复，报告 e2o8wmn04wnzjql0kwaflvi6）：cn 第 k 个槽
+    // 严格对应外语第 k 个槽（indices 数组下标），空槽就算缺译。旧实现各侧按「非空
+    // 排名」压缩取格，任何一侧有空格就错位串行（真表 55–122 行 39 处实证）。
+    const slotOf = (indices, colIndex) => {
+      const pos = indices.indexOf(colIndex);
+      return pos >= 0 ? pos : -1;
+    };
+    const slot = slotOf(cn.indices, cnCell.index);
+    // cn fallback 列（1.5 列）不在 primary indices 里——槽位按 fallback 数组内的位次。
+    const fbSlot = slot < 0 && Array.isArray(cn.fallback) ? cn.fallback.indexOf(cnCell.index) : -1;
     const byLang = {};
     for (const col of seg.columns) {
       if (col.lang === 'cn' || !targets.has(col.lang)) continue;
-      const texts = textsForLang(row.cells, col);
-      // primary 优先：primary 该位序有文案就用 primary；只有 primary 整行无文案，
-      // 才按同位序回退到 fallback 补充列（2026-12-13 用户决定：补充列是该阶段专有文案）。
-      const pickFrom = (list) => list.length ? list[Math.min(rank, list.length - 1)] : '';
-      let picked = pickFrom(texts);
-      if (!picked.trim() && Array.isArray(col.fallback) && col.fallback.length) {
-        picked = pickFrom(fallbackTextsForLang(row.cells, col));
+      // primary 槽位：cn primary 槽 k → 外语 primary 槽 k；cn fallback 槽 j → 外语 fallback 槽 j。
+      // primary 整行无文案时才回退 fallback（2026-12-13 用户决定：补充列是该阶段专有文案）。
+      const slotText = (indices) => {
+        const pos = slot >= 0 ? slot : fbSlot;
+        if (pos < 0) return '';
+        const idx = indices[pos];
+        if (idx == null) return '';
+        return String(row.cells?.[idx] ?? '');
+      };
+      let picked = slotText(col.indices);
+      const primaryRowEmpty = (col.indices || []).every((idx) => !String(row.cells?.[idx] ?? '').trim());
+      if (!picked.trim() && primaryRowEmpty && Array.isArray(col.fallback) && col.fallback.length) {
+        picked = slotText(col.fallback);
       }
       if (picked.trim()) byLang[col.lang] = picked;
     }
-    hits.push({ cnText: cnCells[rank].text, byLang, pickIndex: rank });
+    hits.push({ cnText: cnCell.text, byLang, pickIndex: rank });
   }
   // cn 组多格文本相同（镜像列）时去重，避免同文同译变成“多种译法”。
   const seen = new Set();
@@ -505,6 +556,19 @@ export function rowsForSelectedBatches(values, batches, selectedIds) {
   if (!selected.length) {
     for (let i = 1; i < values.length; i += 1) pushRow(i, 'batch-1');
     return rows;
+  }
+  // 隐式首段（2026-12-14 必修）：第一个被选中标题行之前的数据行参与匹配——
+  // 首屏导航/按钮/下载/适龄提示的译文常在这一区（第 2–23 行在第 24 行首个标题之前）。
+  // 表头行（语言名行）不是数据行，必须排除，否则「简中/英语」会被当文案匹配。
+  const firstTitleRow = titleBatches.length
+    ? Math.min(...titleBatches.map((batch) => batch.row))
+    : null;
+  if (Number.isInteger(firstTitleRow)) {
+    const headerRows = new Set(detectHeaderRows(values));
+    for (let row = 1; row < firstTitleRow; row += 1) {
+      if (headerRows.has(row)) continue;
+      pushRow(row, 'batch-head-implicit');
+    }
   }
   for (const batch of selected) {
     const from = batch.row + 1;

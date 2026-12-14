@@ -328,6 +328,25 @@ export function buildStableIndex(inventories) {
   return index;
 }
 
+
+function remapRefKeys(table, from, to) {
+  // node:/component: 前缀键的 from→to 搬移（staticCopy/dynamicNeeded 用 node: 前缀）。
+  if (!table || typeof table !== 'object') return false;
+  let changed = false;
+  for (const prefix of ['node:', 'component:']) {
+    const oldKey = prefix + from;
+    if (Object.prototype.hasOwnProperty.call(table, oldKey)) {
+      const newKey = prefix + to;
+      if (!Object.prototype.hasOwnProperty.call(table, newKey)) {
+        table[newKey] = table[oldKey];
+      }
+      delete table[oldKey];
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 function migrateGoneAnswers(meta, config, inventories, ownership = {}) {
   // 双阶段共享 config（同一 Figma 文件的不同 run 共用 projects/<file>-<node>/config.json）
   // 与设计迭代同构：旧答案绑的 nodeId 在本 run 清单中不存在。处理方式按稳定性分三类：
@@ -346,6 +365,10 @@ function migrateGoneAnswers(meta, config, inventories, ownership = {}) {
   const stable = buildStableIndex(inventories);
   const migrations = [...(meta.migrations || [])];
   const bindings = config.bindings && typeof config.bindings === 'object' ? { ...config.bindings } : config.bindings;
+  // 任务2（2026-12-14）：staticCopy/dynamicNeeded 的 ref 键与 bindings 同步重映射——
+  // 否则时间卡（data-static-or-dynamic）迁移后 key 还指旧节点，确认记录失效重新出卡。
+  const staticCopyRemap = { ...(meta.staticCopy || {}) };
+  const dynamicNeededRemap = { ...(meta.dynamicNeeded || {}) };
   let changed = false;
   const records = [];
   // name 键答案的重绑（2026-12-14 B 任务，语义键）：`name:<role>/<label>` 的答案
@@ -431,6 +454,8 @@ function migrateGoneAnswers(meta, config, inventories, ownership = {}) {
             }
           }
         }
+        remapRefKeys(staticCopyRemap, from, entry.to);
+        remapRefKeys(dynamicNeededRemap, from, entry.to);
       }
       continue;
     }
@@ -492,11 +517,13 @@ function migrateGoneAnswers(meta, config, inventories, ownership = {}) {
           }
         }
       }
+      remapRefKeys(staticCopyRemap, from, entry.to);
+      remapRefKeys(dynamicNeededRemap, from, entry.to);
     }
   }
   if (records.length) migrations.push({ at: new Date().toISOString(), records });
   const activatedKeys = [...new Set(records.map((rec) => rec.answerKey).filter(Boolean))];
-  return { answers, migrations, bindings, changed, migratedCount: records.length, activatedKeys };
+  return { answers, migrations, bindings, staticCopyRemap, dynamicNeededRemap, changed, migratedCount: records.length, activatedKeys };
 }
 
 export function markStaleAnswers(meta, inventories) {
@@ -791,7 +818,13 @@ export function collectB2({
   // 直接换绑新 nodeId（含 bindings 改写与审计记录），迁不动的全消失位置由范围闸原样保留。
   const migration = migrateGoneAnswers(meta, working, compiled.inventories, { historyNodeIds: priorNodeIds });
   if (migration.changed) {
-    working.meta = { ...meta, answers: migration.answers, migrations: migration.migrations };
+    working.meta = {
+      ...meta,
+      answers: migration.answers,
+      migrations: migration.migrations,
+      staticCopy: migration.staticCopyRemap ?? meta.staticCopy,
+      dynamicNeeded: migration.dynamicNeededRemap ?? meta.dynamicNeeded,
+    };
     if (migration.bindings) working.bindings = migration.bindings;
     compiled = recompile(snapshot, working, scope.platform);
   }
@@ -841,6 +874,28 @@ export function collectB2({
       for (const loc of answer.locations || []) {
         if (!loc?.nodeId) continue;
         const ref = 'node:' + loc.nodeId;
+        // 任务2（2026-12-14）：时间卡类答案的 staticCopy/dynamicNeeded 同步重建——
+        // stale 陈化把这些 key 删了，只复活 status 等于答案活着但确认记录没了，
+        // 时间卡会重新出卡（打包 worker 实跑发现）。
+        if (answer.type === 'data-static-or-dynamic') {
+          if (!working.meta.staticCopy) working.meta.staticCopy = {};
+          if (!working.meta.dynamicNeeded) working.meta.dynamicNeeded = {};
+          if (value.choice === 'static' && loc.characters != null && !Object.prototype.hasOwnProperty.call(working.meta.staticCopy, ref)) {
+            working.meta.staticCopy[ref] = { at: new Date().toISOString(), cardId: answer.cardId ?? null, characters: loc.characters };
+            rebuildRecords.push({ answerKey: item.key, ref, action: 'static-copy-rebuilt' });
+          } else if (value.choice === 'dynamic' && !Object.prototype.hasOwnProperty.call(working.meta.dynamicNeeded, ref)) {
+            working.meta.dynamicNeeded[ref] = {
+              at: new Date().toISOString(),
+              cardId: answer.cardId ?? null,
+              end: loc.end ?? null,
+              section: loc.section ?? null,
+              nodeId: loc.nodeId,
+              object: answer.object ?? null,
+              missing: '会变的数据须在稿上补 @field 声明，不能用配置代替',
+            };
+            rebuildRecords.push({ answerKey: item.key, ref, action: 'dynamic-needed-rebuilt' });
+          }
+        }
         if (answer.type === 'button-action' && value.choice === 'open-link') {
           working.bindings[ref] = { ...(working.bindings[ref] || {}), action: { type: 'open-link', key: value.linkKey ?? null, url: value.url ?? null } };
           rebuildRecords.push({ answerKey: item.key, ref, action: 'binding-rebuilt-open-link', linkKey: value.linkKey ?? null });
@@ -967,10 +1022,20 @@ export function collectB2({
     c2: c2.contract,
     obligations,
   });
-  const fontBlockers = [...fontCheck.blockers.map((item) => {
+  // 外语闸分流（2026-12-14 追加任务1）：FONT_GLYPH/FONT_FILE 等外语字形问题与
+  // LANG_VARIANT_MISSING 外语变体问题不拦简中链——它们只在 E 多语言阶段才是硬闸。
+  // lang 为 baseLanguage（或没有 lang 字段的结构性问题）留在 B；带外语 lang 的分流进
+  // working.meta.localeGatePending，E 入口统一拦。绝不静默丢弃：E 入口没消费到就报错。
+  const fontBlockersAll = [...fontCheck.blockers.map((item) => {
     const missing = item.code === 'FONT_UNSET' && discovery.missing.find((row) => row.key === item.object && row.lang === item.lang);
     return missing ? { ...item, ...missing, missing: formatFontGap(missing) } : item;
   }), ...discovery.blockers];
+  const isLocaleGateItem = (item) => {
+    if (!item.lang) return false;
+    return item.lang !== (scope.baseLanguage || 'cn');
+  };
+  const localeGatePending = fontBlockersAll.filter(isLocaleGateItem);
+  const fontBlockers = fontBlockersAll.filter((item) => !isLocaleGateItem(item));
   const fontDesign = fontBlockers.filter((item) => item.returnTo === '设计稿').map((item) => problem({
     end: item.locations?.[0]?.end ?? null,
     section: item.locations?.[0]?.section ?? null,
@@ -989,7 +1054,11 @@ export function collectB2({
     code: item.code,
     returnTo: 'B2',
   }));
-  const langVariants = missingLangVariants(compiled.inventories, scope.languages);
+  const langVariantsAll = missingLangVariants(compiled.inventories, scope.languages);
+  // 外语变体缺失同样分流：missing 全部是非基础语言时进 E 闸，含 cn 的留 B（不太可能但防御）。
+  const baseLang = scope.baseLanguage || 'cn';
+  const langVariants = langVariantsAll.filter((item) => (item.missing || '').includes(baseLang));
+  const langVariantsDeferred = langVariantsAll.filter((item) => !(item.missing || '').includes(baseLang));
 
   // 已答不再发卡（2026-12-14 B 任务）：active 的 language-visibility 答案，
   // 其 locations 的 ref 键集合传给 answeredRefs。跨 run 的对象在右 run 清单里
@@ -1160,6 +1229,10 @@ export function collectB2({
     migrations: migration.migrations,
     fontBlockers,
     fontInputs: fontCheck.fontInputs,
+    localeGatePending: [
+      ...localeGatePending.map((item) => ({ kind: 'font', code: item.code, lang: item.lang, object: item.object, missing: item.missing, locations: item.locations })),
+      ...langVariantsDeferred.map((item) => ({ kind: 'lang-variant', code: 'LANG_VARIANT_MISSING', object: item.object, missing: item.missing, locations: item.locations })),
+    ],
     designProblems,
     fontAudit: buildFontAudit({
       scope,
