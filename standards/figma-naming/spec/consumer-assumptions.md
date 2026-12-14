@@ -127,7 +127,7 @@ TEXT 节点**默认**即可配置文案，不需要前缀声明——无前缀�
 5. `mix/` 子树里无自己前缀、打开了裁切、且子层或自身相对父层横向溢出的 FRAME/GROUP，升为 `determined` `scroll/`（`via=structure`）。这是滑动视口，不是整块切图。
 6. `BOOLEAN_OPERATION` 的 `btn/` 保持 click，同时写 `sliceExport`；子层是 `slice-child`。导按钮合成形，不要给 Subtract 零件加 `img/`。
 7. 页上用到的 `ind/` 组件集，每个变体 `COMPONENT` 根保持 indicator，同时写 `sliceExport`；零件是 `slice-child`。导变体合成形，不要给小钻石加 `img/`，不要用 CSS 菱形。做页按实例 `componentId` 消费对应变体 PNG。
-8. 页上用到的 `img/` 组件集，仅当变体属性名是 `lang`、且至少有两个不同的精确小写 `cn` / `tw` / `en` / `jp` / `kr` 变体时，这些合法变体 `COMPONENT` 根保持 slice，同时写 `sliceExport`；零件是 `slice-child`。导的是该语言合成形。没有 `lang` 轴、只有一个变体、`CN` / `xx` 这类非精确小写五码、`Property 1=cn` 旧写法当普通图，不跟页面语言。未画的语言不做出清单失败条件；做页切到缺变体时 fail-visible，不回落 `cn` 图。页面语言 key 仍是 `zh-CN` / `zh-TW` / `en` / `ja` / `ko`，映射到上述五码；`region=cn` 是国服。
+8. 页上用到的 `img/` 组件集，仅当变体属性名是 `lang`、且至少有两个不同的精确小写 `cn` / `tw` / `en` / `jp` / `kr` 变体时，这些合法变体 `COMPONENT` 根保持 slice，同时写 `sliceExport`；零件是 `slice-child`。导的是该语言合成形。没有 `lang` 轴、只有一个变体、`CN` / `xx` 这类非精确小写五码、`Property 1=cn` 旧写法当普通图，不跟页面语言。未画的语言不做出清单失败条件；做页切到缺变体时 fail-visible，不回落 `cn` 图。页面语言 key 仍是 `zh-CN` / `zh-TW` / `en` / `ja` / `ko`，映射到上述五码；`region=cn` 是国服。**（2026-12-13 用户口径补强）`img/` 前缀命名本身就是切图标记——「合法变体根必须带切图」的意思是流程必须给这些变体根出切图，不是要求设计在 Figma 里勾 Export；`exportSettings` 有没有都不是条件，流程任何地方都不得把它当出图前提。compile 必须给合法 lang 变体根打 `langs` 标注、页实例继承所选变体的语言；外语页替换时，有 lang 变体体系却拿不到目标语言图（变体不存在或导出计划缺失）必须进 `missingImages` 显式报缺失，不能悄悄沿用中文图。**
 
 ## A9 · dropmenu 开合消费
 

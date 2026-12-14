@@ -6,7 +6,7 @@ import { localeOfSelfName } from './language-selfnames.mjs';
 import { nameListHit, socialLinkKey, CLOSE_TERMS, SOCIAL_TERMS } from './name-list.mjs';
 import { CONTRACT_VERSION, INVENTORY_SCHEMA, CAPABILITIES, ACTION_TYPES, ROLE_BEHAVIOR, diagnostic, nodeSectionNumber, CONFIG_KEYS, FONT_RESOURCE_REQUIRED, LANG_CODES, PAGINATION_ENDS } from '../../../spec/onepage.mjs';
 import { foregroundWarnings } from '../foreground-diagnostic.mjs';
-import { variantPropertyPairs, variantPropertyRaw } from '../lang-axis.mjs';
+import { variantPropertyPairs, variantPropertyRaw, langValueOfVariant, hasLangVariantAxis } from '../lang-axis.mjs';
 
 const own = (obj, key) => obj != null && Object.hasOwn(obj, key) ? obj[key] : undefined;
 const object = x => x != null && typeof x === 'object' && !Array.isArray(x);
@@ -817,6 +817,59 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
       && !marked.some((entry) => entry.variant.id === row.id))) {
       fail('EMPTY_VARIANT_UNMARKED', null,
         `${set.id}（${set.name ?? ''}）的变体 ${unmarked.id}（${unmarked.name ?? ''}）名称落在空态词表但内部没有 @part=empty，请在变体内标记或改名`);
+    }
+  }
+  // img/ 组件集 lang 轴变体的语言标注（2026-12-13 用户口径修正）：img/ 命名本身就是
+  // 切图标记，合法 lang 变体根由清单带上 langs 与切图计划，不依赖 exportSettings——
+  // 有没有 exportSettings 都不是条件。页实例（runtimeProduct 且 componentId 指向合法
+  // lang 变体）继承所选变体的语言，E 的外语图替换靠这两条命中兄弟变体；缺标注时 E
+  // 连替换循环都进不去，外语页悄悄沿用中文图且不报缺失（slogan 实测案例）。
+  {
+    const setsById = new Map();
+    for (const set of inv.attachments?.componentSets ?? []) {
+      const prefix = String(set.name || '').split('@')[0].split('/')[0];
+      if (prefix !== 'img') continue;
+      if (!hasLangVariantAxis({ ...set, variants: (set.variants ?? []).map((v) => ({ ...v, type: v.type ?? 'COMPONENT' })) })) continue;
+      setsById.set(set.id, set);
+    }
+    if (setsById.size) {
+      const variantLang = new Map();
+      const variantSet = new Map();
+      for (const set of setsById.values()) {
+        for (const variant of set.variants ?? []) {
+          const lang = langValueOfVariant(variant);
+          if (!LANG_CODE_SET.has(lang)) continue;
+          variantLang.set(variant.id, lang);
+          variantSet.set(variant.id, set.id);
+        }
+      }
+      // 变体根本身标注 langs（清单里的 variant 节点本体与其 nodes 树在 compile 的 nodes
+      // 里——scope 是 component-set:）。
+      for (const n of nodes) {
+        if (!n.scope || !String(n.scope).startsWith('component-set:')) continue;
+        // scope 是 component-set:<setId>，setId 本身带冒号——必须整串比对，不能 split(':')。
+        const setId = String(n.scope).slice('component-set:'.length);
+        if (!setsById.has(setId)) continue;
+        // 变体根：id 直接在 variantLang 里。
+        const lang = variantLang.get(n.id);
+        if (lang && n.status === 'determined' && n.role === 'img') {
+          if (!n.langs) n.langs = [lang];
+        }
+      }
+      // 页实例继承所选变体的语言：只标 runtimeProduct 实例，不动定义域。
+      for (const n of nodes) {
+        if (!runtimeProduct(n)) continue;
+        if (n.type !== 'INSTANCE' || !n.componentId) continue;
+        const lang = variantLang.get(n.componentId);
+        if (!lang) continue;
+        if (n.langs?.length) continue; // 人写 @lang 优先，不覆盖
+        n.langs = [lang];
+        // 组件集替换键：img+lang 组件集实例即使没有 [replaceable] 标记也按整集可替换——
+        // lang 轴本身就是换图契约（spec consumer-assumptions 第 8 条）。assetKey 缺省用
+        // 集合级合成键，保持与 [replaceable] 路径同一形状。
+        if (!n.assetKey) n.assetKey = 'img-lang-set:' + variantSet.get(n.componentId);
+        n.replaceable = true;
+      }
     }
   }
   inv.relations = relations;

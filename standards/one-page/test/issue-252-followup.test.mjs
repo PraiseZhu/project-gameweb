@@ -48,7 +48,9 @@ test('答案过期按图层是否还在、文字是否变化重判，名字只�
     ['comp', row('obligation', loc('comp', 'copy/comp', '原文')), false],
     ['space', row('data-pc-2', loc('space', '11/07 - 11/08', '11/07 - 11/08')), false],
     ['gap', row('text', loc('gap', 'copy/gap', 'a  b')), true],
-    ['gone', row('gone', loc('missing', 'copy/gone', '旧')), true],
+    // 范围闸（2026-12-13 用户决定）：active 且整体消失的答案不标失效、原样保留——
+    // 双阶段共享 config 下无法与「属于另一阶段 run」区分。
+    ['gone', row('gone', loc('missing', 'copy/gone', '旧')), false],
     ['edited', row('text', loc('edited', 'copy/edited', '旧文字')), true],
     ['renamed', row('text', loc('renamed', '11/07 - 11/08', '同样')), true],
     ['kept', row('kept', loc('back', 'copy/back', '还在'), 'stale'), true],
@@ -61,7 +63,7 @@ test('答案过期按图层是否还在、文字是否变化重判，名字只�
   }, inventories);
   assert.deepEqual(cases.filter(([, , stale]) => stale).map(([key]) => key), result.stale.map((item) => item.key));
   assert.equal(result.answers.kept.status, 'stale');
-  assert.equal(result.answers.gone.status, 'stale');
+  assert.equal(result.answers.gone.status ?? 'active', 'active');
   assert.equal(result.answers.still.status, 'stale');
 });
 

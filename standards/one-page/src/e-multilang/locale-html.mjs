@@ -57,6 +57,38 @@ export function localeHiddenNodes({ byEnd, meta, lang, scopeLanguages }) {
   return { hiddenNodes, isHidden };
 }
 
+/**
+ * 外语图替换目标判定（可测单元，2026-12-13 用户口径）：
+ * - 常规路径：同 parent 同 scope 的兄弟节点带 assetKey 一致 + 目标语言标注。
+ * - img/ 组件集 lang 轴路径：页实例选了合法 lang 变体时，外语图是同组件集
+ *   （component-set: scope）里带目标语言标注的变体根——compile 已打 langs。
+ * 返回 { target, inLangSet }：inLangSet 表示实例属于 lang 轴集——拿不到目标语言图
+ * 时必须进 missingImages 闸，不能悄悄回落中文。
+ */
+export function resolveLocaleImageTarget({ node, nodes, lang, baseLanguage }) {
+  if (!node?.langs?.includes(baseLanguage) || node.langs.includes(lang)) return { target: null, inLangSet: false, skip: true };
+  const all = [...nodes.values()];
+  const siblings = all.filter((item) => item.parentId === node.parentId && item.scope === node.scope
+    && item.role === node.role && item.status === 'determined' && item.langs?.includes(lang));
+  const matching = siblings.filter((item) => node.assetKey && item.assetKey === node.assetKey);
+  if (matching.length) return { target: matching.length === 1 ? matching[0] : null, inLangSet: false, ambiguous: matching.length > 1 };
+  // 旧口径保持：同位兄弟存在但 assetKey 对不上 = 绑定断裂，显式失败不静默。
+  if (siblings.length) return { target: null, inLangSet: false, ambiguous: true };
+  if (node.componentId) {
+    const usedVariant = nodes.get(node.componentId);
+    if (usedVariant?.scope && String(usedVariant.scope).startsWith('component-set:')) {
+      const variants = all.filter((item) => item.scope === usedVariant.scope
+        && item.role === 'img' && item.status === 'determined' && item.langs?.includes(lang));
+      return {
+        target: variants.length === 1 ? variants[0] : null,
+        inLangSet: true,
+        ambiguous: variants.length > 1,
+      };
+    }
+  }
+  return { target: null, inLangSet: false };
+}
+
 export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scopeLanguages }) {
   const tag = checkedLocale(lang);
   const translations = translationIndex(payloadJson(b3, PACK_FILES.translations), lang);
@@ -140,15 +172,17 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
   for (const trace of meta.nodes.filter((item) => item.asset)) {
     if (isHiddenKey(trace.end, trace.nodeId)) continue;
     const node = byEnd[trace.end].get(trace.nodeId);
-    if (!node?.langs?.includes(meta.baseLanguage) || node.langs.includes(lang)) continue;
-    const siblings = [...byEnd[trace.end].values()].filter((item) => item.parentId === node.parentId && item.scope === node.scope
-      && item.role === node.role && item.status === 'determined' && item.langs?.includes(lang));
-    const matching = siblings.filter((item) => node.assetKey && item.assetKey === node.assetKey);
-    need(matching.length <= 1 && (!siblings.length || matching.length === 1), '缺唯一外语图绑定：' + keyOf(trace.end, trace.nodeId));
-    const plans = matching.length ? assets.filter((item) => item.end === trace.end && item.nodeId === matching[0].id) : [];
-    need(!matching.length || plans.length === 1, '缺外语图导出计划：' + keyOf(trace.end, trace.nodeId));
+    const resolved = resolveLocaleImageTarget({ node, nodes: byEnd[trace.end], lang, baseLanguage: meta.baseLanguage });
+    if (resolved.skip) continue;
+    need(!resolved.ambiguous, '缺唯一外语图绑定：' + keyOf(trace.end, trace.nodeId));
+    const target = resolved.target;
+    const plans = target ? assets.filter((item) => item.end === trace.end && item.nodeId === target.id) : [];
+    need(!target || plans.length === 1, '缺外语图导出计划：' + keyOf(trace.end, trace.nodeId));
     images.push({ id:trace.domId, asset:trace.asset, plan:plans[0] });
-    if (!plans.length) lists.missingImages.push({ end:trace.end, screen:trace.module, nodeId:trace.nodeId, id:trace.domId });
+    // 闸（2026-12-13 用户必修）：有 lang 变体体系（实例选了合法 lang 变体）却拿不到
+    // 目标语言的外语图——无论变体不存在还是变体存在但导出计划缺失——必须报
+    // missingImages，不能悄悄回落中文。
+    if (!plans.length && (target || resolved.inLangSet)) lists.missingImages.push({ end:trace.end, screen:trace.module, nodeId:trace.nodeId, id:trace.domId });
   }
   // domId 归并：隐藏的清单节点映射到成品 domId（含连带隐藏的弹层根）。
   const hiddenDomIds = [];
