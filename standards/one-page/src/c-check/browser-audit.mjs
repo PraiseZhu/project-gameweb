@@ -169,7 +169,7 @@ export async function liveTextProof(page, context, screen, meta) {
     await session.send('CSS.enable');
     const { root } = await session.send('DOM.getDocument');
     // 第一遍：测量全部目标。字体回落按「同一段文字用了非自定义平台字体」判定。
-    const normNl = (value) => String(value ?? '').replace(/\r\n/g, '\n');
+    const normNl = (value) => String(value ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
     const entries = [];
     for (const target of targets) {
       const declaredMask = declared.get(target);
@@ -330,14 +330,14 @@ export async function contentChecks(page, meta, end, bindings = {}) {
     }
     // HTML 解析会把源码里的 \r\n 归一化成 \n，而 trace 文本原样来自 Figma（\r\n 保留），
     // 直接全等比较会对合法多行文本误报 text:false（issue #231 D02）。两侧都归一化再比。
-    const normNl = (value) => String(value ?? '').replace(/\r\n/g, '\n');
+    const normNl = (value) => String(value ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
     const copies = (row, node) => {
       const leaf = node?.querySelector('.copy-text,[data-slogan-ink]') ?? node;
       const shown = leaf?.matches?.('input,textarea') ? (leaf.getAttribute('placeholder') ?? '') : leaf?.textContent;
       // 按字体面 export:"image" 导出的文字：节点里没有网页文字，按图片素材认——
       // 带原文 alt 的切图在节点里就算文字对应（字体与排版由 D04/D05 以外的方式核验）。
       const imageText = row.text != null && [...(node?.querySelectorAll('img[alt]') ?? [])]
-        .some((image) => image.getAttribute('alt').trim() === row.text.trim());
+        .some((image) => normNl(image.getAttribute('alt')).trim() === normNl(row.text).trim());
       return row.text == null || normNl(shown).trim() === normNl(row.text).trim()
         || [...(leaf?.childNodes ?? [])].some((child) => child.nodeType === Node.TEXT_NODE && normNl(child.textContent).trim() === normNl(row.text).trim())
         || imageText;

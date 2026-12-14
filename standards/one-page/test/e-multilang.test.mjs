@@ -83,6 +83,48 @@ test('E Chromium：独立 HTML 同源骨架、纯文案替换、模板与精确�
     } finally { await browser.close(); }
   });
 
+// issue 2026-12-14：Figma 多行文案带 \r\n，HTML 解析归一成 \n 后 E 阶段严格比较必炸
+// （真数据 copy-3cd457d4f7314656 日历订阅弹窗两行说明）。合成稿带 \r\n 与裸 \r 各过一遍。
+test('E Chromium：\r\n 与裸 \r 多行文案按 HTML 归一规则比对与写回',
+  { skip:process.env.ONEPAGE_E_BROWSER !== '1', timeout:browserCaseMs }, async () => {
+    const { browser } = await launchChromium();
+    try {
+      const context = await browser.newContext({ serviceWorkers:'block' });
+      await context.route('**/*', (route) => route.abort());
+      const page = await context.newPage();
+      // HTML 源码里可以合法出现裸 \r / \r\n；浏览器 parse 后 text node 一律是 \n。
+      const source = '<!doctype html><html lang="zh-CN"><head><title>订阅\r\n说明</title><script src="js/config.js" defer></script></head>'
+        + '<body><h1 id="title"><span data-slogan-ink>订阅\r\n说明</span></h1>'
+        + '<p id="multi">第一行\r\n第二行</p><p id="bare">甲\r乙</p>'
+        + '<p id="lfonly">第一行\n第二行</p>'
+        + '<input id="phonetic" data-input-kind="phone" type="text" placeholder="請輸入手機號碼" aria-label="請輸入手機號碼">'
+        + '<input id="phonecrlf" data-input-kind="phone" type="text" placeholder="輸入\r\n號碼" aria-label="輸入\r\n號碼"></body></html>';
+      const rows = [
+        { id:'title', source:'订阅\r\n说明', text:'Subscribe\nNotes' },
+        { id:'multi', source:'第一行\r\n第二行', text:'Line one\r\nLine two' },
+        { id:'bare', source:'甲\r乙', text:'A\rB' },
+        { id:'lfonly', source:'第一行\n第二行', text:'LF one\nLF two' },
+        { id:'phonetic', source:'請輸入手機號碼', text:'Enter phone number' },
+        { id:'phonecrlf', source:'輸入\r\n號碼', text:'Enter\nnumber' },
+      ];
+      const html = await localeHtml(page, source, { lang:'en', tag:'en', images:[], rows }, 'zh-CN');
+      await page.setContent(html);
+      // 全部替换成功（未报漂移）且写回译文按同规则归一：成品 DOM 里没有 \r。
+      assert.equal(await page.locator('#multi').evaluate((node) => node.textContent), 'Line one\nLine two');
+      assert.equal(await page.locator('#bare').evaluate((node) => node.textContent), 'A\nB');
+      assert.equal(await page.locator('#lfonly').evaluate((node) => node.textContent), 'LF one\nLF two');
+      assert.equal(await page.title(), 'Subscribe Notes');
+      assert.equal(await page.locator('#phonetic').getAttribute('placeholder'), 'Enter phone number');
+      assert.equal(await page.locator('#phonetic').getAttribute('aria-label'), 'Enter phone number');
+      assert.equal(await page.locator('#phonecrlf').getAttribute('placeholder'), 'Enter\nnumber');
+      assert.ok(!html.includes('\r'), 'serialized 外语 HTML 不残留裸 \r');
+      // 真漂移仍要拦：source 与成品不相干时报漂移。
+      const drifted = '<!doctype html><html lang="zh-CN"><head><script src="js/config.js" defer></script></head>'
+        + '<body><p id="multi">完全不同</p></body></html>';
+      await assert.rejects(localeHtml(page, drifted, { lang:'en', tag:'en', images:[], rows:[rows[1]] }, 'zh-CN'), /漂移/);
+    } finally { await browser.close(); }
+  });
+
 const frame = (id, name, width, height, children, extra) => ({ id, name, type:'FRAME', children,
   absoluteBoundingBox:{ x:0,y:0,width,height }, ...extra });
 const jsonFile = (path) => JSON.parse(readFileSync(path));

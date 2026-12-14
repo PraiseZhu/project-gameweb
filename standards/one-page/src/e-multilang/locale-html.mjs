@@ -152,11 +152,27 @@ export async function localeHtml(page, source, { tag, lang, rows, images, exclud
       if (!nodes.length) throw new Error('缺成品文案锚点：' + row.id);
       for (const node of nodes) {
         const target = node.querySelector(':scope > [data-slogan-ink]') ?? node;
+        // HTML 规范：解析时 \r\n 与裸 \r 统一归一成 \n（issue：E 阶段 copy-\r\n 文案
+        // 永远对不上成品 DOM）。比较前两側同归一；写回译文同样归一，保持一致。
+        const normNl = (value) => String(value ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+        // 输入模拟 copy（issue #231 决办 B 的 <input data-input-kind>）：稿上原文在 placeholder/aria-label
+        // 属性里而不在文本节点。属性值同样经 HTML 换行归一，比较与写回走 placeholder。
+        if (target.tagName === 'INPUT') {
+          const current = target.getAttribute('placeholder') ?? '';
+          if (normNl(current) !== normNl(row.source)) throw new Error('成品文字已漂移：' + row.id);
+          target.setAttribute('placeholder', normNl(row.text));
+          if (target.getAttribute('aria-label') === current) target.setAttribute('aria-label', normNl(row.text));
+          if (row.untranslated) node.setAttribute('data-untranslated', '');
+          continue;
+        }
         const copy = [...target.childNodes].filter((child) => child.nodeType === Node.TEXT_NODE && child.data.trim());
-        if (copy.length !== 1 || copy[0].data !== row.source) throw new Error('成品文字已漂移：' + row.id);
-        copy[0].data = row.text;
+        if (copy.length !== 1 || normNl(copy[0].data) !== normNl(row.source)) throw new Error('成品文字已漂移：' + row.id);
+        copy[0].data = normNl(row.text);
         if (row.untranslated) node.setAttribute('data-untranslated', '');
-        if (node.tagName === 'H1' && oldTitle === row.source && doc.title === oldTitle) doc.title = row.text;
+        // <title> 文本经 HTML 空白折叠规则处理（\r\n/\n/\t/连续空格→单个空格），
+        // 永远不含换行，不能与 body 文本同一规则比——按折叠后的空白语义比较与写回。
+        const collapsed = (value) => normNl(value).replace(/\s+/g, ' ').trim();
+        if (node.tagName === 'H1' && collapsed(oldTitle) === collapsed(row.source) && doc.title === oldTitle) doc.title = collapsed(row.text);
       }
     }
     for (const image of images) {

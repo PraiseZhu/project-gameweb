@@ -231,30 +231,49 @@ export async function measureLocale(browser, root, locale, meta, capture) {
             return rows.flatMap((row) => {
               const item = document.getElementById(row.id);
               if (!item || !item.getClientRects().length || item.closest('[hidden],[inert]')) return [];
+              // cover 裁切模型（2026-12-13 用户决定）：PC 恒宽缩放，扁视口下首屏底部按比例
+              // 出视口是版式刻意的裁切，不是文案排版问题。整盒出视口的行不参与量测
+              // （与 hidden/inert 同义：当前视口不可见不可交互）；部分出视口的行视口条款豁免，
+              // 文案自盒适配（ink vs box）照常计入。
+              const rect0 = item.getBoundingClientRect();
+              // 宽度缩放模型下元素水平位置与视口等比，横向出视口只会是破坏（非裁切），必须照常测量。
+              const whollyOutside = rect0.bottom < -1 || rect0.top > innerHeight + 1;
+              if (whollyOutside) return [];
               const style = getComputedStyle(item);
               const range = document.createRange();
               range.selectNodeContents(item.querySelector('[data-slogan-ink]') ?? item);
               const box = item.getBoundingClientRect();
               const ink = range.getBoundingClientRect();
-              const occluded = [...range.getClientRects()].some((rect) => {
-                const x = (rect.left + rect.right) / 2;
-                const y = (rect.top + rect.bottom) / 2;
-                if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return false;
-                for (const hit of document.elementsFromPoint(x,y)) {
-                  if (item.contains(hit) || hit.contains(item)) return false;
-                  const paint = getComputedStyle(hit);
-                  if (Number(paint.opacity) > 0 && (hit.matches('img,svg,video,canvas,button,input') || paint.backgroundImage !== 'none'
-                    || !['transparent','rgba(0, 0, 0, 0)'].includes(paint.backgroundColor))) return true;
+              // pointer-events:none 的 copy 永远不进 elementsFromPoint 命中栈（真数据 copy-982664fd9a9ce026
+              // 被误判遮挡）——与 C3 同型：探测前临时开命中，栈里命中元素自身即未被遮挡。
+              const occluded = (() => {
+                const pe = item.style.getPropertyValue('pointer-events');
+                const priority = item.style.getPropertyPriority('pointer-events');
+                item.style.setProperty('pointer-events', 'auto', 'important');
+                try {
+                  return [...range.getClientRects()].some((rect) => {
+                    const x = (rect.left + rect.right) / 2;
+                    const y = (rect.top + rect.bottom) / 2;
+                    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return false;
+                    for (const hit of document.elementsFromPoint(x,y)) {
+                      if (item.contains(hit) || hit.contains(item)) return false;
+                      const paint = getComputedStyle(hit);
+                      if (Number(paint.opacity) > 0 && (hit.matches('img,svg,video,canvas,button,input') || paint.backgroundImage !== 'none'
+                        || !['transparent','rgba(0, 0, 0, 0)'].includes(paint.backgroundColor))) return true;
+                    }
+                    return false;
+                  });
+                } finally {
+                  if (!pe && !priority) item.style.removeProperty('pointer-events');
+                  else item.style.setProperty('pointer-events', pe, priority);
                 }
-                return false;
-              });
+              })();
               const fontPx = Number.parseFloat(style.fontSize);
               const unit = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) / 200;
               const fontLoaded = row.untranslated || [...document.fonts].some((face) => style.fontFamily.includes(face.family) && face.status === 'loaded');
               return [{ ...row, fontPx, fontLoaded, occluded, overflow:ink.width > (row.box?.w ?? Infinity) * unit + 1
                 || ink.height > (row.box?.h ?? Infinity) * unit + 1 || item.scrollWidth > item.clientWidth + 1
-                || ink.left < -1 || ink.right > innerWidth + 1 || ink.top < -1 || ink.bottom > innerHeight + 1
-                || box.x < -1 || box.right > innerWidth + 1 || box.y < -1 || box.bottom > innerHeight + 1 }];
+                || ink.left < -1 || ink.right > innerWidth + 1 || box.x < -1 || box.right > innerWidth + 1 }];
             });
           }, locale.rows.filter((row) => row.end === end));
           results.push({ end, width, height, state, rows:facts });
@@ -270,7 +289,9 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               const action = window.OnePageConfig.actions[node.dataset.originalAction ?? node.id];
               // 语言分流弹层按 config.language 解析目标；未命中即该语言无动作（issue #231）。
               const target = action?.langTargets ? action.langTargets[window.OnePageConfig.language] ?? null : action?.targets?.[0];
-              return !node.closest('[hidden],[inert]') && node.getClientRects().length && ['open-modal','open-menu','toggle-menu'].includes(action?.type)
+              const bounds = node.getBoundingClientRect();
+              const cropped = bounds.bottom < -1 || bounds.top > innerHeight + 1 || bounds.right < -1 || bounds.left > innerWidth + 1;
+              return !cropped && !node.closest('[hidden],[inert]') && node.getClientRects().length && ['open-modal','open-menu','toggle-menu'].includes(action?.type)
                 ? [{ id:node.id, target }] : [];
             }));
             for (const action of actions) {
