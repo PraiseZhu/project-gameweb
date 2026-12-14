@@ -2009,7 +2009,10 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     + escape(titles[0] ?? inventories[ends[0]].page?.name ?? baseLanguage) + '</title><!-- js/tracking.js; js/tracking-boot.js; fx-bg-video: js/background-video.umd.js -->'
     + preloads.map((item)=>'<link rel="preload" as="image" fetchpriority="high"' + attr('href',item.path)
       + (dual ? attr('media',item.end==='mobile' ? '(max-width: 1024px)' : '(width > 1024px)') : '') + '>').join('')
-    + '<link rel="stylesheet" href="css/styles.css"><link rel="stylesheet" href="css/mobile.css"><link rel="stylesheet" href="css/locales.css">'
+    // mobile.css 加 media 属性（xdsite-first-load）：不匹配视口下浏览器降为低优先级、
+    // 不阻塞渲染，窄视口/移动端照旧。只对双端或纯 PC 页加——纯移动端页的
+    // data-page-platform="mobile" 规则在任何视口都需要（桌面查看手机页），不能加。
+    + '<link rel="stylesheet" href="css/styles.css"><link rel="stylesheet" href="css/mobile.css"' + (ends[0] === 'mobile' && !dual ? '' : ' media="(max-width: 1024px)"') + '><link rel="stylesheet" href="css/locales.css">'
     + '<script src="js/config.js" defer></script><script src="js/main.js" defer></script></head><body><main class="stage" data-stage>'
     + markup + '<div id="page-footer" class="page-footer-mount" tabindex="-1" inert aria-hidden="true" aria-label="' + escape(footer) + '" hidden></div></main>'
     + '<output class="status" id="site-status" role="status" aria-live="polite"></output></body></html>\n';

@@ -258,6 +258,24 @@ const qa = '/qa-preview/';
 const qaFiles = new Set(['',/*QA_FILES*/'index.html']);
 const hiddenQaFiles = new Set(['samples.json']);
 
+// 缓存口径（issue #253-perf / xdsite-first-load）：同事第一次打开链接就要快，回访更要秒开。
+// - 内容哈希文件名的产物资产（pc-<sha64>.webp 等）：内容永不变，immutable 一年，回访零请求。
+// - QA 壳文件：每次部署是整包替换、同站同路径不会换内容，同样 immutable——
+//   壳自身的 mjs 依赖链（5+ 个串行 import）在回访时整个不再走网络。
+// - 其余产品路径（html/css/js/config）：no-cache + 透传 ASSETS ETag，回访按 304 重验证，
+//   一个 RTT 换正确性，不再全量重下。
+// 注意：immutable 依赖「同 URL 内容永不变」。xd-sites 静态资产按内容寻址（etags 随内容变），
+// 但 URL 路径不变——若极端情况下平台原地覆盖同路径内容，immutable 会延后生效到 max-age 结束。
+// 部署以整轮替换为约定（xdsite-manifest 指纹绑定全部文件 SHA），接受这个前提。
+const IMMUTABLE = 'public, max-age=31536000, immutable';
+const hashedAssetName = (path) => /^assets\/(?:pc|mobile)-[a-f0-9]{64}\.webp$/.test(path);
+function cacheable(response, control) {
+  if (!response.ok) return response;
+  const headers = new Headers(response.headers);
+  headers.set('Cache-Control', control);
+  return new Response(response.body, { status: response.status, headers });
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -275,6 +293,7 @@ export default {
       response.headers.set('Content-Security-Policy',"default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'");
       response.headers.set('X-Content-Type-Options','nosniff');
       response.headers.set('Referrer-Policy','no-referrer');
+      if (upstream.ok) response.headers.set('Cache-Control', IMMUTABLE);
       return response;
     }
     const route = /^\/product\/(real|sample-(0|[1-9]\d*)|debug)\/(.+)$/.exec(url.pathname);
@@ -304,7 +323,14 @@ export default {
     headers.set('Content-Security-Policy',"frame-ancestors 'self'; object-src 'none'; base-uri 'none'");
     headers.set('Referrer-Policy','no-referrer');
     headers.set('X-Content-Type-Options','nosniff');
-    if (!response.ok || (!debugScript && !rewrite)) return new Response(response.body,{ status:response.status,headers });
+    if (!response.ok || (!debugScript && !rewrite)) {
+      // 直通路径：哈希资产 immutable；其余（html/css/js/config）no-cache 保留上游 ETag，回访 304。
+      headers.set('Cache-Control', hashedAssetName(path) ? IMMUTABLE : 'no-cache');
+      return new Response(response.body,{ status:response.status,headers });
+    }
+    // 重写路径（sample/debug 的 config.js）：响应体被改写，上游 ETag 不再代表内容，
+    // 继续删除 etag + no-store，避免错误的 304 让浏览器拿到对不上状态的内容。
+    // 真实配置（state=real）不走这里——它走上方直通路径的 no-cache+ETag，回访可 304。
     headers.delete('content-length');
     headers.delete('content-encoding');
     headers.delete('etag');
