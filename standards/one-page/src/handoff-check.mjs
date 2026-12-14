@@ -87,7 +87,14 @@ export function assetPlan(inventories, { legacy = false } = {}) {
     const byId = new Map(nodes.map((node) => [node.id,node]));
     const byParent = Map.groupBy(nodes,(node) => nodeKey({id:node.parentId,scope:node.scope}));
     return nodes.flatMap((node) => {
-      if (node.status !== 'determined') return [];
+      // 无名 IMAGE 填充形状（左阶段底图修复）：位图填充叶子由抽取期登记整框切图，
+      // 状态是 unknown/art-fragment 不是 determined——切图登记本身就是要导出的决定，
+      // 不能再用 determined 门槛把它们滤回去（无名 kv 同口径）。copy 例外：可改字不带切图。
+      if (node.status !== 'determined') {
+        if (!node.sliceExport || node.role === 'copy') return [];
+        return [{end,scope:node.scope,nodeId:node.id,fileKey:inventory.fileKey,visualFingerprint:node.visualFingerprint,
+          exportPolicy:null,sliceExport:node.sliceExport ?? null}];
+      }
       const exportPolicy = node.exportPolicy ?? (!legacy && !node.sliceExport ? buttonArtwork(node,byParent,byId) : null);
       if (!exportPolicy && !node.sliceExport) return [];
       return [{end,scope:node.scope,nodeId:node.id,fileKey:inventory.fileKey,visualFingerprint:node.visualFingerprint,
@@ -101,7 +108,26 @@ export function assetPlan(inventories, { legacy = false } = {}) {
 // identical node identities, visual fingerprints, and text-exclusion policy.
 export function c1AssetPlan(inventories, fonts, baseLanguage) {
   const views = Object.fromEntries(Object.entries(inventories).map(([end, inventory]) => [end, c2NodeView(inventory, baseLanguage)]));
-  const plans = assetPlan(inventories).filter(({ end, nodeId }) => views[end]?.visible(views[end].byId.get(nodeId)));
+  // 非 determined 的切图节点（无名 IMAGE 填充叶子/无名 kv）：c2NodeView.visible 只认
+  // determined，用它的等价口径会全部滤掉。切图节点的可见性按自身可见性 + 语言链判定，
+  // ref/invisible 链在抽取期已收口成 skipped 且不发 sliceExport，不在此重复。
+  const sliceVisible = (view, node) => {
+    if (!node || node.visible === false) return false;
+    const seen = new Set();
+    for (let current = node; current; current = view.byId.get(current.parentId)) {
+      if (seen.has(current.id)) return false;
+      seen.add(current.id);
+      if (current.langs?.length && !current.langs.includes(baseLanguage)) return false;
+    }
+    return true;
+  };
+  const plans = assetPlan(inventories).filter(({ end, nodeId }) => {
+    const view = views[end];
+    const node = view?.byId.get(nodeId);
+    if (!node) return false;
+    if (node.status === 'determined') return view.visible(node);
+    return sliceVisible(view, node);
+  });
   const plansByNode = new Map(plans.map((item) => [item.end + ':' + item.nodeId, item]));
   const exportedTexts = new Map();
   for (const face of fonts?.exports ?? []) for (const target of face.nodes ?? []) {

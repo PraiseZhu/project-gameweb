@@ -1,3 +1,39 @@
+// 外语排版适配链政策（2026-12-13 用户决定，规范见 ef-multilanguage-plan §2 与
+// 各 skill DESIGN.md localeFitPolicy）：
+// 第 0 步 设计上限撑大——容器链上有 maxWidth/maxHeight 的按上限撑，没有的保持设计盒；
+// 第 1 步 semantic-wrap 换行（仅折行空间有效的场景）；
+// 第 2 步 letter-spacing 收紧 0.02em（保守：拉丁 CJK 混排在 -0.02em 字形不粘连、
+//   11px 小字绝对值 -0.22px 仍可辨；上限 -0.06em 留给人工锁，自动链只用一档）；
+// 第 3 步字号缩放（沿用既有底线 max(.75, 12/fontPx)：12px 是中文正文可读经验下限，
+//   .75 防止大标题缩到失真）。四步耗尽仍溢出才停下来报人。
+export const FIT_POLICY = Object.freeze({
+  letterSpacingStepEm: 0.02,
+  letterSpacingMaxEm: 0.06,
+  fontScaleFloorPx: 12,
+  captionScaleFloorPx: 10,
+  fontScaleFloorRatio: 0.75,
+});
+
+// 盒子上限：节点自身与其祖先链 layout.maxWidth/maxHeight 中取最接近的一层
+// （就近原则：外层上限约束整框，内层直接约束文本盒）。只认比设计盒大的上限，
+// 比设计盒小的上限与设计稿矛盾，忽略并由溢出核验兜底。
+export function boxCeiling(node, byId) {
+  if (!node) return null;
+  const chain = [node, ...(node.ancestorIds ?? []).map((id) => byId?.get(id)).filter(Boolean)];
+  let maxW = null, maxH = null;
+  for (const entry of chain) {
+    if (maxW == null && Number.isFinite(entry.layout?.maxWidth)) maxW = entry.layout.maxWidth;
+    if (maxH == null && Number.isFinite(entry.layout?.maxHeight)) maxH = entry.layout.maxHeight;
+    if (maxW != null && maxH != null) break;
+  }
+  const w = node.box?.w;
+  const h = node.box?.h;
+  const out = {};
+  if (maxW != null && Number.isFinite(w) && maxW > w) out.w = maxW;
+  if (maxH != null && Number.isFinite(h) && maxH > h) out.h = maxH;
+  return Object.keys(out).length ? out : null;
+}
+
 export function localeSelector(tag, id) {
   if (!/^[a-zA-Z-]+$/.test(tag) || !/^[\w-]+$/.test(id)) throw new Error('非法本地化样式锚点');
   return 'html:lang(' + tag + ') #' + id;
@@ -16,7 +52,18 @@ export function fitGroups(rows) {
 
 export function minimumScale(row) {
   if (!Number.isFinite(row.fontPx) || row.fontPx <= 0) throw new Error('缺文字实测字号：' + row.id);
-  return Math.max(.75, 12 / row.fontPx);
+  // 字号底线（2026-12-13 用户决定）：正文与标题（设计字号 ≥12px）沿用绝对 12px 底线
+  // 与 .75 比例底线的较严者，行为与既有口径完全一致；设计稿本身就小于 12px 的
+  // 小字caption（真实稿子存在 11.4px 按钮小字）若沿用 12px 绝对底线将永远缩不动，
+  // 此类行绝对底线降为 10px——10px 是拉丁/CJK UI 小字的可读下限，且比例底线 .75
+  // 仍是主导约束（11.4px 设计最多缩到 10px，约 12% 余量）。三步用尽仍写不下才停。
+  // 绝对底线按容器缩放折回（zoomRatio = 成品字号/清单原字号；内嵌缩放的设计小字
+  // 若按全尺寸底线判会永远缩不动——真实稿弹窗按钮缩放 0.66×，其 caption 成品字号
+  // 9.34px，10px 全尺寸底线 = floor 1.07 锁死；折回后 floor = 10×0.66/9.34 = 0.707，
+  // 比例底线 .75 起主导作用，保留缩放余地）。
+  const zoomRatio = Number.isFinite(row.zoomRatio) && row.zoomRatio > 0 ? row.zoomRatio : 1;
+  const absoluteFloor = (row.fontPx / zoomRatio >= FIT_POLICY.fontScaleFloorPx ? FIT_POLICY.fontScaleFloorPx : FIT_POLICY.captionScaleFloorPx) * zoomRatio;
+  return Math.max(FIT_POLICY.fontScaleFloorRatio, absoluteFloor / row.fontPx);
 }
 
 export function fitGroup(group) {
@@ -24,7 +71,9 @@ export function fitGroup(group) {
   if (!broken.length) return [];
   if (group.some((row) => row.locked)) throw new Error('排版组包含手调锁定对象：' + group.map((row) => row.id).join(', '));
   const scale = Math.max(...group.map(minimumScale));
-  if (scale >= 1) throw new Error('排版组不能在字号底线内缩小：' + group.map((row) => row.id).join(', '));
+  if (scale >= 1) {
+    throw new Error('排版组不能在字号底线内缩小：' + group.map((row) => row.id).join(', '));
+  }
   return group.map(({ id, fontPx }) => ({ id, scale, originalPx:fontPx }));
 }
 

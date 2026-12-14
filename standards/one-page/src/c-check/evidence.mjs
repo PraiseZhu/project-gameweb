@@ -2,7 +2,7 @@ import { indicatorEvidenceFiles, verifyIndicatorEvidence } from './indicator-ref
 import { navigationEvidenceFiles, verifyNavigationEvidence } from './navigation-reference.mjs';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, sep } from 'node:path';
-import { canonicalJson, sha256Hex } from '../canonical.mjs';
+import { canonicalJson, sha256Hex, strictIsoTime } from '../canonical.mjs';
 import { checkPage, PAGE_KIND } from '../c-page-check.mjs';
 import { byteDigest, isDigest, safeRelative } from '../handoff-check.mjs';
 import { affectedDomIds, caseTargetRegion, criticalModules, hasHiddenPaginationEvidence, overlayExceptions, panelGeometry, pixelScope, targetRegion } from './pixel-scope.mjs';
@@ -132,8 +132,64 @@ export function checkSinglePageEntry(path, options) {
       }
       }
     }
+    // manual-waiver-with-reason 正式验收：豁免清单必须逐字绑定报告 waivers.json，
+    // 每条豁免三点证明齐、目标确为被豁免的 D04 fail 项，几何无 fail 证据（issue #231 决办）。
+    const waiverRows = report.waivers ? JSON.parse(readRegular(root, report.waivers.source)) : [];
+    if (report.waivers) files.push(report.waivers.source);
+    const waivedTargets = new Set();
+    for (const row of waiverRows) {
+      if (!row || typeof row.target !== 'string' || typeof row.reason !== 'string' || row.reason.length < 40
+        || !/光栅|Figma|Chrome/.test(row.reason) || !/用户|人/.test(row.reason)
+        || row.geometryAligned !== true || !Number.isFinite(row.geometryMaxErrorPx) || row.geometryMaxErrorPx > 0.5
+        || row.rasterizationDifference !== true || row.previewFlagRequired !== true
+        || typeof row.decidedBy !== 'string' || !row.decidedBy.trim()
+        || !strictIsoTime(row.decidedAt)) {
+        throw new Error('豁免记录缺三点证明或用户确认：' + (row?.target ?? 'unknown'));
+      }
+      // 复核标记与 C3 写入端同口径（A-v1.24 A16）：非空字符串 reviewer + ISO 时间成对，
+      // 缺一半、reviewer 不是非空字符串或时间不合法的记录不算有效复核，正式验收直接拒绝，
+      // 不能让残缺的复核状态混进证据链。
+      const validReviewedBy = typeof row.reviewedBy === 'string' && row.reviewedBy.trim().length > 0;
+      const validReviewedAt = typeof row.reviewedAt === 'string' && strictIsoTime(row.reviewedAt);
+      if (validReviewedBy !== validReviewedAt
+        || (row.reviewedBy !== undefined && !validReviewedBy)
+        || (row.reviewedAt !== undefined && !validReviewedAt)) {
+        throw new Error('豁免复核标记 reviewedBy/reviewedAt 必须成对且时间合法：' + row.target);
+      }
+      if (waivedTargets.has(row.target)) {
+        throw new Error('豁免清单存在重复 target，无法对账复核状态：' + row.target);
+      }
+      waivedTargets.add(row.target);
+    }
+    // 复核状态三处对账（A-v1.24 A16）：输入清单行、报告 finding 豁免标记、像素豁免标记
+    // 的 reviewedBy/reviewedAt 必须逐字一致——预览页按像素标记隐藏横幅，证据链任一处
+    // 漂移都会让「人核过」失去意义，宁可拒绝也不能让不同步的复核状态混进验收。
+    const reviewOf = (item) => ({ reviewedBy: item?.reviewedBy ?? null, reviewedAt: item?.reviewedAt ?? null });
+    const waiverInputRow = new Map(waiverRows.map((row) => [row.target, row]));
+    for (const target of waivedTargets) {
+      const id = 'D04:' + target;
+      const row = report.findings.find((item) => item.id === id);
+      if (!row || row.status !== 'pass' || row.detail?.waiver?.kind !== 'manual-waiver-with-reason'
+        || row.detail.waiver.originalStatus !== 'fail' || row.detail.waiver.previewFlagRequired !== true) {
+        throw new Error('豁免目标缺报告内豁免证据：' + target);
+      }
+      if (!same(reviewOf(waiverInputRow.get(target)), reviewOf(row.detail.waiver))) {
+        throw new Error('豁免复核标记与报告豁免标记不一致：' + target);
+      }
+      if (report.findings.some((item) => item.id === id + ':geometry' && item.status === 'fail')) {
+        throw new Error('豁免目标存在几何失败证据，正式验收不接受：' + target);
+      }
+    }
     for (const pixel of report.pixels) {
       if (pixel.status !== 'pass' || !isDigest(pixel.fingerprint)) throw new Error('D04 未通过');
+      const key = [pixel.screenId, pixel.caseId, pixel.domId].join(':');
+      if (pixel.waiver && !waivedTargets.has(key)) throw new Error('豁免未登记在豁免清单：' + key);
+      if (!pixel.waiver && waivedTargets.has(key)) throw new Error('豁免清单目标缺像素豁免标记：' + key);
+      if (pixel.waiver && (pixel.waiver.kind !== 'manual-waiver-with-reason' || pixel.waiver.originalStatus !== 'fail'
+        || !pixel.artifacts?.diff)) throw new Error('像素豁免缺原始失败与差异图证据：' + key);
+      if (pixel.waiver && waivedTargets.has(key) && !same(reviewOf(waiverInputRow.get(key)), reviewOf(pixel.waiver))) {
+        throw new Error('豁免复核标记与像素豁免标记不一致：' + key);
+      }
       files.push(...['reference', 'actual', 'diff'].map((role) => pixel.artifacts[role]));
     }
     if (!report.pixels.length || new Set(files).size !== files.length || files.length !== Object.keys(report.evidence).length) throw new Error('缺有效三图或存在重复证据');

@@ -87,6 +87,20 @@ localeFontFamily:
     body: Noto Sans HK
 localeInvariantFamilies:
   - Bebas Neue
+localeFitPolicy:
+  decision: 2026-12-13 用户决定
+  chain:
+    - box-grow
+    - semantic-wrap
+    - letter-spacing
+    - font-scale
+  boxGrowMaxRatio: 4
+  letterSpacingStepEm: 0.02
+  letterSpacingMaxEm: 0.06
+  fontScaleFloorRatio: 0.75
+  fontScaleFloorPx: 12
+  captionScaleFloorPx: 10
+
 ---
 
 # 火炬之光宣发页 DESIGN.md

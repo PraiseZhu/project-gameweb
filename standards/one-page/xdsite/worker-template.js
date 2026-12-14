@@ -252,8 +252,10 @@ function debugAdapterSource(contract, fingerprint) {
 }
 
 const qa = '/qa-preview/';
-const qaFiles = new Set(['','index.html','config.json','samples.json','qa-devices.json','qa.css','xdsite-toolbar.mjs',
-  'qa-chrome.mjs','qa-comments.mjs','locale-switcher.mjs','multilang-guide.mjs','qa-debug.mjs','qa-visual.mjs']);
+// 白名单由 xdsite:build 按本轮实际产出的 qa-preview 文件清单生成（占位符在构建时替换）。
+// 缺一个被 import 的模块（如 qa-waivers.mjs）就会让整个模块图 404、QA 壳全空——
+// 曾有手抄清单漏项的线上事故，故不再手抄维护。
+const qaFiles = new Set(['',/*QA_FILES*/'index.html']);
 const hiddenQaFiles = new Set(['samples.json']);
 
 export default {

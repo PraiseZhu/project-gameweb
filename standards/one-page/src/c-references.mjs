@@ -4,6 +4,8 @@ import { composeLayeredDisabledArrows, layeredDisabledArrowRule } from './c-chec
 import { arrowLayerPlan } from './c-check/reference-layers.mjs';
 import { authoredDisabledArrow } from './c2-contract.mjs';
 import { sha256Hex } from './canonical.mjs';
+import { createRequire } from 'node:module';
+import { resolveModule } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import pathModule, { basename, dirname, join, resolve } from 'node:path';
@@ -12,14 +14,12 @@ import { parseArgs } from 'node:util';
 import { prepareEnv } from './a-scope.mjs';
 import { fetchFigmaRenderBatch } from './figma-access.mjs';
 import { byteDigest, checkHandoff, endFile, HANDOFF_CONSUMER, isDigest, PACK_FILES, safeRelative } from './handoff-check.mjs';
-import { caseTargetRegion, criticalModules, initialPaginationPages, overlayExceptions, panelGeometry, pixelScope } from './c-check/pixel-scope.mjs';
+import { caseTargetRegion, criticalModules, initialPaginationPages, overlayCases, overlayExceptions, overlayViewport, panelGeometry, pixelScope, REFERENCE_VIEWPORTS } from './c-check/pixel-scope.mjs';
 import { allNodesOf } from '../../figma-naming/tool/src/inventory.mjs';
 
+export { REFERENCE_VIEWPORTS };
+
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-export const REFERENCE_VIEWPORTS = Object.freeze({
-  pc: Object.freeze({ width: 1920, height: 1080, scale: '0.5' }),
-  mobile: Object.freeze({ width: 750, height: 1624, scale: '1' }),
-});
 
 // worktree 中 .env 不入库：优先本仓 standards/figma-naming/tool/.env，
 // 逐级向上回退到主仓同名文件；显式 --env-file / envDir 优先，行为不变。
@@ -36,6 +36,41 @@ function fail(message, code = 'c-references-invalid') {
   const error = new Error(message);
   error.code = code;
   throw error;
+}
+
+// 弹窗参考图合成工具（ref/ 排除导出）：透明画布上原位 alpha-over 叠生产子层。
+// 输入 PNG 均为非预乘 alpha，与 compositeOverlayReference 同一合成口径。
+function loadPngCtor() {
+  const path = resolveModule('pngjs');
+  return createRequire(path)(path).PNG;
+}
+
+// 标准非预乘 source-over：outA = sA + dA(1-sA)，
+// outRGB = (sRGB·sA + dRGB·dA(1-sA)) / outA。两层半透明重叠处逐通道四舍五入，
+// 与浏览器 canvas 合成口径一致（差异 ≤1 色阶，源于浏览器内部的预乘取整路径）。
+export function alphaOver(canvas, layer, ox, oy) {
+  for (let row = 0; row < layer.height; row += 1) {
+    for (let column = 0; column < layer.width; column += 1) {
+      const source = (row * layer.width + column) * 4;
+      const sA = layer.data[source + 3] / 255;
+      if (sA === 0) continue;
+      const target = ((oy + row) * canvas.width + ox + column) * 4;
+      const dA = canvas.data[target + 3] / 255;
+      if (dA === 0 || sA === 1) {
+        canvas.data[target] = layer.data[source];
+        canvas.data[target + 1] = layer.data[source + 1];
+        canvas.data[target + 2] = layer.data[source + 2];
+        canvas.data[target + 3] = sA === 1 ? 255 : Math.max(canvas.data[target + 3], layer.data[source + 3]);
+        continue;
+      }
+      const outA = sA + dA * (1 - sA);
+      for (let channel = 0; channel < 3; channel += 1) {
+        canvas.data[target + channel] = Math.round(
+          (layer.data[source + channel] * sA + canvas.data[target + channel] * dA * (1 - sA)) / outA);
+      }
+      canvas.data[target + 3] = Math.min(255, Math.round(outA * 255));
+    }
+  }
 }
 
 function readJson(path, label) {
@@ -61,9 +96,13 @@ function assertManifestBinding(meta, handoff) {
   return handoff;
 }
 
-function viewportFor(end) {
+function viewportFor(end, designBox = null) {
   const viewport = REFERENCE_VIEWPORTS[end];
   if (!viewport) fail('未知端别：' + end);
+  if (designBox?.w > 0 && designBox?.h > 0) {
+    const scale = viewport.width / designBox.w;
+    return { width: viewport.width, height: Math.round(designBox.h * scale), scale: viewport.scale };
+  }
   return viewport;
 }
 
@@ -83,7 +122,7 @@ function referenceCases(meta, config = null) {
   const seen = new Set();
   return pixelScope(meta).map((entry) => {
     const { screen, caseId } = entry;
-    const viewport = viewportFor(screen.end);
+    const viewport = viewportFor(screen.end, screen.designBox ?? screen.box);
     if (seen.has(screen.domId + ':' + caseId)) fail('必验视觉状态重复：' + screen.domId + ':' + caseId);
     seen.add(screen.domId + ':' + caseId);
     const key = screen.end + '-' + screen.domId + '-' + caseId;
@@ -294,6 +333,13 @@ export async function runCReferences(options = {}) {
   const config = readPageConfig(packDir);
   verifyInstanceReferences(meta, handoff);
   const cases = referenceCases(meta, config);
+  // issue #251：可打开弹窗（open-modal 动作 targets/langTargets 命中的 modal）逐一出
+  // Figma 参考图，PC/手机各按自己的节点出图；语言分流弹层每个语言目标各一张
+  // （它们本来就是不同的 modal 节点）。弹层帧在稿上就是屏尺寸/对话尺寸的一帧，
+  // C3 用运行时 openOverlay 真开弹层后与之逐像素复比。截屏合成（遮罩、底层页面）
+  // 由 C3 按锁定规则完成，不在导出期预合成。
+  const overlayRows = overlayCases(meta, config ?? {}).map((row) => ({
+    ...row, viewport: overlayViewport(row, REFERENCE_VIEWPORTS), key: row.end + '-' + row.overlayId + '-overlay' }));
   const inventories = Object.fromEntries(handoff.ends.map(end => [end,JSON.parse(handoff.payloads.get(endFile(end))).inventory]));
   const scaleGroups = new Map();
   const addRender = (scale,nodeId,bounds = 'layout') => {
@@ -302,6 +348,19 @@ export async function runCReferences(options = {}) {
     scaleGroups.get(key).add(nodeId);
   };
   const obligations = JSON.parse(handoff.payloads.get(PACK_FILES.obligations) ?? 'null');
+  // ref/ 前缀子树是参考说明稿（spec：整个子树忽略，不交给前端做），绝不允许烘进
+  // 弹窗参考图——整帧导出会把 ref/ 说明底图一并烧进去，与浏览器真实渲染（无 ref/）
+  // 结构性不符。弹窗参考图改为逐个生产直接子层导出后在透明画布上原位 alpha 合成。
+  const overlayProductionChildren = new Map();
+  for (const row of overlayRows) {
+    const inventory = inventories[row.end];
+    const children = (inventory?.nodes ?? []).filter((node) => node.parentId === row.nodeId
+      && node.visible !== false && !/^ref\//i.test(node.name ?? '')
+      && node.box?.w > 0 && node.box?.h > 0);
+    if (!children.length) fail('弹窗缺可渲染的生产子层（全部直接子层都是 ref/ 参考稿或不可见）：' + row.overlayId);
+    overlayProductionChildren.set(row.nodeId, children);
+    for (const child of children) addRender(viewportFor(row.end).scale, child.id);
+  }
   for (const row of cases) {
     const {entry,item,arrows}=row;
     row.indicators=indicatorPlans({meta,state:entry,viewport:item.viewport,config,inventories,obligations});
@@ -408,6 +467,43 @@ export async function runCReferences(options = {}) {
       if (!safeRelative(rel) || !rel.startsWith('refs/')) fail('非法参考图路径：' + rel);
       writeFileSync(join(scratch, rel), bytes, { flag: 'wx' });
       screens.push({ ...item, ...(disabledArrows ? {disabledArrows} : {}), ...(navigationSelection ? {navigationSelection} : {}), ...(indicatorEvidence ? {indicatorEvidence} : {}), sha256: byteDigest(bytes) });
+    }
+    for (const row of overlayRows) {
+      const rel = 'refs/' + row.key + '.png';
+      // 弹窗参考图 = 透明视口画布 + 生产直接子层原位 alpha 合成（ref/ 说明层已排除）。
+      // 遮罩/底层页面不在导出期预合成，C3 按锁定规则在核验时合成。
+      const scale = viewportFor(row.end).scale;
+      const children = overlayProductionChildren.get(row.nodeId);
+      const PNGCtor = loadPngCtor();
+      const canvas = new PNGCtor({ width: row.viewport.width, height: row.viewport.height });
+      for (const child of children) {
+        const childBytes = rendered.get(scale + ':layout:' + child.id);
+        if (!childBytes?.length) fail('缺弹窗子层参考图：' + row.overlayId + '（' + child.id + '）');
+        const layer = PNGCtor.sync.read(childBytes);
+        // designBox 来自 C2 meta（pageBox 页面坐标），子层偏移必须用同一坐标系：
+        // inventory 子层 pageBox 与 designBox 同系，box 是画布绝对坐标，两者不可混用。
+        const childBox = child.pageBox ?? child.box;
+        const ox = Math.round((childBox.x - row.designBox.x) * scale);
+        const oy = Math.round((childBox.y - row.designBox.y) * scale);
+        const expectedW = Math.round(child.box.w * scale);
+        const expectedH = Math.round(child.box.h * scale);
+        if (Math.abs(layer.width - expectedW) > 1 || Math.abs(layer.height - expectedH) > 1) {
+          fail('弹窗生产子层导出尺寸与设计盒不符：' + row.overlayId + '（' + child.name
+            + '）期望 ' + expectedW + 'x' + expectedH + '，实际 ' + layer.width + 'x' + layer.height);
+        }
+        if (ox < 0 || oy < 0 || ox + layer.width > canvas.width || oy + layer.height > canvas.height) {
+          fail('弹窗生产子层越出视口：' + row.overlayId + '（' + child.name + '）'
+            + ' 落点 ' + ox + ',' + oy + ' 图层 ' + layer.width + 'x' + layer.height + ' 视口 ' + canvas.width + 'x' + canvas.height);
+        }
+        alphaOver(canvas, layer, ox, oy);
+      }
+      const bytes = PNGCtor.sync.write(canvas);
+      if (!safeRelative(rel)) fail('非法参考图路径：' + rel);
+      writeFileSync(join(scratch, rel), bytes, { flag: 'wx' });
+      screens.push({ end: row.end, nodeId: row.nodeId, overlayId: row.overlayId, path: rel,
+        viewport: row.viewport, caseId: 'overlay',
+        languages: row.languages, verifyIn: row.verifyIn, designBox: row.designBox,
+        sha256: byteDigest(bytes) });
     }
     if (compositionErrors.length) fail(compositionErrors.join('；'),'reference-layer-unreproducible');
     const index = {

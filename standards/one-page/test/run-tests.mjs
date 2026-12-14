@@ -8,7 +8,7 @@ const cwd = fileURLToPath(new URL('../',import.meta.url));
 const lightFiles = new Set([
   'a-scope','b-delta','b-extract','b-handoff','b-supplement','b2-input-completion','c-assets','cmap',
   'data-round2','document-links','font-autoreuse','font-diagnosis','font-discovery','font-fixes',
-  'font-round2','golden-round2','integration','motion-round2','translation-completeness',
+  'font-round2','golden-round2','integration','p-compress','motion-round2','translation-completeness',
 ].map((name) => name + '.test.mjs'));
 const files = readdirSync(new URL('./',import.meta.url),{ withFileTypes:true })
   .filter((entry) => entry.name.endsWith('.test.mjs')).map((entry) => {

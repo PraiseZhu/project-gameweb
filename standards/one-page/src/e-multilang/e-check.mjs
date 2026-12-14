@@ -7,7 +7,7 @@ import { readRegular } from '../c-check/evidence.mjs';
 import { canonicalJson, sha256Hex } from '../canonical.mjs';
 import { checkDesignApproved } from '../d-proof.mjs';
 import { byteDigest, checkHandoff, isDigest, safeRelative } from '../handoff-check.mjs';
-import { checkedLocale } from './locale-copy-audit.mjs';
+import { checkedLocale, localeTags } from './locale-copy-audit.mjs';
 
 export const E_KIND = 'e-multilang';
 export const E_SCHEMA = 'onepage-e-multilang/v1';
@@ -17,6 +17,76 @@ export const E_BROWSER_RULE = 'onepage-e-browser/v1';
 export const equal = (left, right) => canonicalJson(left) === canonicalJson(right);
 export const need = (condition, message) => { if (!condition) throw new Error(message); };
 export const readJson = (root, path) => JSON.parse(readRegular(root, path));
+
+// issue #251 后续批：外语分流弹窗像素核验义务的读取与校验。
+// C3 报告体 deferredOverlayProofs 是机器可核的义务清单（C3 已完成结构核验，像素核验移交 E）。
+// 老版 C3 报告没有该字段——向后兼容视为无义务；字段一旦存在必须逐行合式。
+export function readC3Report(check) {
+  need(typeof check === 'string' && basename(check) === 'stage-record.json', 'C3 验收入口必须是 stage-record.json');
+  return { report: JSON.parse(readRegular(dirname(check), 'check-report.json')), root: dirname(check) };
+}
+
+export function validateDeferredRow(row) {
+  return Boolean(row) && typeof row === 'object'
+    && typeof row.overlayId === 'string' && /^modal-[\w-]+$/.test(row.overlayId)
+    && typeof row.end === 'string' && typeof row.nodeId === 'string'
+    && Array.isArray(row.languages) && row.languages.every((lang) => typeof lang === 'string' && lang)
+    && isDigest(row.figmaReferenceSha256) && isDigest(row.referenceSha256)
+    && [row.viewport?.width, row.viewport?.height].every((value) => Number.isSafeInteger(value) && value > 0)
+    // verifyOn 存在时必须是非空合法语言码数组；旧版 C3 义务（无 verifyOn 字段）由
+    // obligationTargets 兜底展开为全 targets，不判不合式。
+    && (row.verifyOn === undefined || (Array.isArray(row.verifyOn) && row.verifyOn.length > 0
+      && row.verifyOn.every((lang) => lang === 'direct' || typeof lang === 'string' && Object.hasOwn(localeTags, lang))));
+}
+
+// 义务的验证语言展开：优先 verifyOn（路由义务=分流语言；回落义务=全 scope 目标），
+// verifyOn 缺失或为空时兜底全 targets。任何情况下绝不允许零次迭代——一条义务必须
+// 至少在某个外语页被核验，否则闭环闸变真空通过。languages 仅作窄化：verifyOn 里
+// 的语言码必须在 targets（本批要产出的语言）内才算数。
+export function obligationTargetLanguages(row, targets) {
+  const hasDeclared = Array.isArray(row.verifyOn) && row.verifyOn.length > 0;
+  // 篡改/错配闸：C3 写入 verifyOn 的规则是——路由义务=languages 去掉 'direct'（分流语言），
+  // 回落义务=全 scope 目标。verifyOn 声明了语言、却与义务自身分流语言（languages 去掉 direct）
+  // 零交集，说明义务行被改写或来源错误：拒绝，绝不让它走「scope 外跳过」的静默通道。
+  if (hasDeclared) {
+    const routing = new Set((row.languages ?? []).filter((lang) => lang !== 'direct'));
+    if (routing.size && !row.verifyOn.some((lang) => lang !== 'direct' && routing.has(lang))) {
+      throw new Error('外语弹窗核验义务 verifyOn 与分流语言不符（数据矛盾）：' + row.overlayId);
+    }
+  }
+  const declared = hasDeclared ? row.verifyOn : targets;
+  const expanded = [...new Set(declared.filter((lang) => lang !== 'direct' && targets.includes(lang)))];
+  // verifyOn 声明的语言一个都不在本批 targets：该义务验证所需语言未上架，本批无从验证，
+  // 不属于本批闭环范围（数据矛盾闸在 D 级：有义务而没有任何外语目标才拒绝）。
+  if (hasDeclared && !expanded.length) return [];
+  // 兜底：verifyOn 缺失/为空（旧版 C3）时绝不允许零迭代——按全 targets 展开。
+  return expanded.length ? expanded : [...targets];
+}
+
+export function deferredOverlayObligations(check) {
+  const { report } = readC3Report(check);
+  if (report.deferredOverlayProofs === undefined) return [];
+  need(Array.isArray(report.deferredOverlayProofs) && report.deferredOverlayProofs.every(validateDeferredRow),
+    'C3 外语弹窗核验义务清单不合式');
+  return report.deferredOverlayProofs;
+}
+
+/**
+ * 闭环闸：属于 targets 语言的每条 deferred 义务必须在 overlayProofs 观测里有 pass 结论。
+ * 缺一条或存在 fail 即拒绝——义务绝不允许静默跳过。
+ */
+export function assertOverlayProofCoverage({ obligations, targets, overlayProofs }) {
+  const proofs = overlayProofs ?? [];
+  for (const row of obligations) {
+    for (const lang of (row.__verifyLangs ?? obligationTargetLanguages(row, targets))) {
+      const proof = proofs.find((item) => item.overlayId === row.overlayId && item.lang === lang);
+      need(proof, '外语弹窗核验义务未覆盖：' + row.overlayId + ' / ' + lang);
+      need(proof.status === 'pass', '外语弹窗像素核验未通过：' + row.overlayId + ' / ' + lang
+        + (proof.detail?.reason ? '（' + proof.detail.reason + '）' : '')
+        + (proof.detail?.differingPixels != null ? '（diff ' + proof.detail.differingPixels + ' / ' + proof.detail.effectivePixels + ' px）' : ''));
+    }
+  }
+}
 
 export function checkInputs(options) {
   const { approval, approvalVersion, pagePack, pageVersion, check, checkVersion, scopeVersion, handoffPack,
@@ -38,9 +108,13 @@ export function checkInputs(options) {
     && equal(meta.ends, b3.ends) && equal(meta.files, approved.manifest.binding.files), 'D、B3、C1 未绑定同一成品、范围和基础语言');
   b3.manifest.scope.languages.forEach(checkedLocale);
   const targets = b3.manifest.scope.languages.filter((lang) => lang !== meta.baseLanguage);
+  // 数据矛盾闸：C3 移交了外语弹窗核验义务（langTargets 存在外语分流弹窗）
+  // 而范围却没有任何外语目标，义务永远无人消费——必须拒，不得静默漏验。
+  const obligations = deferredOverlayObligations(check);
+  need(!(obligations.length && !targets.length), '外语弹窗核验义务存在但范围无外语目标语言');
   const inputs = [approved.record.output, c1.stage.output, { kind:'b-handoff', version:b3.version, digest:b3.manifestSha256 }]
     .map(({ kind, version, digest }) => ({ kind, version, digest, scopeVersion }));
-  return { meta, targets, b3, inputs };
+  return { meta, targets, b3, inputs, overlayObligations: obligations };
 }
 
 export function fileHashes(root, prefix = '') {
@@ -62,7 +136,7 @@ export function fileHashes(root, prefix = '') {
   return Object.fromEntries(entries);
 }
 
-export function checkEEntry(recordPath, { expectedStage, expectedOutputVersion, scopeVersion, beforePublish } = {}) {
+export function checkEEntry(recordPath, { expectedStage, expectedOutputVersion, scopeVersion, beforePublish, check, targets: obligationTargets } = {}) {
   try {
     const root = dirname(recordPath);
     need(basename(recordPath) === E_STAGE && expectedStage === 'E' && isDigest(expectedOutputVersion) && isDigest(scopeVersion)
@@ -78,6 +152,17 @@ export function checkEEntry(recordPath, { expectedStage, expectedOutputVersion, 
       && recordVersion === sha256Hex(record) && record.result === 'pass' && record.stage === 'E'
       && equal(record.inputs, body.inputs)
       && equal(record.output, { kind:E_KIND, version, path:E_MANIFEST, digest:byteDigest(bytes) }), 'E 清单、文件 SHA-256 或阶段记录不一致');
+    // 闭环闸（issue #251 后续批）：调用方传入 C3 stage-record 且报告移交了外语弹窗
+    // 核验义务时，browser-screenshots.json 必须逐条有 pass 结论，缺/fail 即验包失败。
+    // 未传 check 或 C3 报告无 deferredOverlayProofs（旧版 C3）不校验，向后兼容。
+    if (check) {
+      const obligations = deferredOverlayObligations(check);
+      if (obligations.length) {
+        need(Array.isArray(obligationTargets) && obligationTargets.length, '校验外语弹窗义务必须提供目标语言清单');
+        const shots = readJson(root, 'browser-screenshots.json');
+        assertOverlayProofCoverage({ obligations, targets: obligationTargets, overlayProofs: shots.overlayProofs });
+      }
+    }
     return { ok:true, manifest:{ version, ...body }, record:{ version:recordVersion, ...record } };
   } catch (error) {
     return { ok:false, reason:'E 验包失败：' + error.message };
@@ -141,36 +226,77 @@ export async function measureLocale(browser, root, locale, meta, capture) {
         const active = device.locator('.screen.is-current');
         await active.waitFor({ state:'visible' });
         need(await page.locator('html').getAttribute('lang') === locale.tag, '运行时语言错误');
+        // 语言可见性（issue #253）：本语言排除的节点必须真的 hidden+inert 出现在成品里，
+        // 核验语义是「不该出现」——隐藏失效（漏写/被运行时剥掉）就是破坏，要拦。
+        const absentFacts = await page.evaluate((ids) => {
+          const scopes = [document, ...[...document.querySelectorAll('template')].map((t) => t.content)];
+          return ids.map((id) => {
+            const el = scopes.flatMap((scope) => [...scope.querySelectorAll('#' + CSS.escape(id))])[0] ?? null;
+            return { id, found:Boolean(el), hidden:Boolean(el?.hidden), inert:Boolean(el?.inert) };
+          });
+        }, locale.excluded ?? []);
+        for (const fact of absentFacts) {
+          need(!fact.found || (fact.hidden && fact.inert), '外语隐藏失效（应按「不该出现」验）：' + fact.id);
+        }
         const measure = async (state) => {
           await page.evaluate(() => document.fonts.ready.then(() => undefined));
           const facts = await page.evaluate((rows) => {
             return rows.flatMap((row) => {
               const item = document.getElementById(row.id);
               if (!item || !item.getClientRects().length || item.closest('[hidden],[inert]')) return [];
+              // cover 裁切模型（2026-12-13 用户决定）：PC 恒宽缩放，扁视口下首屏底部按比例
+              // 出视口是版式刻意的裁切，不是文案排版问题。整盒出视口的行不参与量测
+              // （与 hidden/inert 同义：当前视口不可见不可交互）；部分出视口的行视口条款豁免，
+              // 文案自盒适配（ink vs box）照常计入。
+              const rect0 = item.getBoundingClientRect();
+              // 宽度缩放模型下元素水平位置与视口等比，横向出视口只会是破坏（非裁切），必须照常测量。
+              const whollyOutside = rect0.bottom < -1 || rect0.top > innerHeight + 1;
+              if (whollyOutside) return [];
               const style = getComputedStyle(item);
               const range = document.createRange();
               range.selectNodeContents(item.querySelector('[data-slogan-ink]') ?? item);
               const box = item.getBoundingClientRect();
               const ink = range.getBoundingClientRect();
-              const occluded = [...range.getClientRects()].some((rect) => {
-                const x = (rect.left + rect.right) / 2;
-                const y = (rect.top + rect.bottom) / 2;
-                if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return false;
-                for (const hit of document.elementsFromPoint(x,y)) {
-                  if (item.contains(hit) || hit.contains(item)) return false;
-                  const paint = getComputedStyle(hit);
-                  if (Number(paint.opacity) > 0 && (hit.matches('img,svg,video,canvas,button,input') || paint.backgroundImage !== 'none'
-                    || !['transparent','rgba(0, 0, 0, 0)'].includes(paint.backgroundColor))) return true;
+              // pointer-events:none 的 copy 永远不进 elementsFromPoint 命中栈（真数据 copy-982664fd9a9ce026
+              // 被误判遮挡）——与 C3 同型：探测前临时开命中，栈里命中元素自身即未被遮挡。
+              const occluded = (() => {
+                const pe = item.style.getPropertyValue('pointer-events');
+                const priority = item.style.getPropertyPriority('pointer-events');
+                item.style.setProperty('pointer-events', 'auto', 'important');
+                try {
+                  return [...range.getClientRects()].some((rect) => {
+                    const x = (rect.left + rect.right) / 2;
+                    const y = (rect.top + rect.bottom) / 2;
+                    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return false;
+                    for (const hit of document.elementsFromPoint(x,y)) {
+                      if (item.contains(hit) || hit.contains(item)) return false;
+                      const paint = getComputedStyle(hit);
+                      if (Number(paint.opacity) > 0 && (hit.matches('img,svg,video,canvas,button,input') || paint.backgroundImage !== 'none'
+                        || !['transparent','rgba(0, 0, 0, 0)'].includes(paint.backgroundColor))) return true;
+                    }
+                    return false;
+                  });
+                } finally {
+                  if (!pe && !priority) item.style.removeProperty('pointer-events');
+                  else item.style.setProperty('pointer-events', pe, priority);
                 }
-                return false;
-              });
+              })();
               const fontPx = Number.parseFloat(style.fontSize);
-              const unit = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) / 200;
+              const rootPx = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
+              const unit = rootPx / 200;
+              // 设计字号（设计 px）：CSS 变量 --font-size 用 rem 表示设计单位字号，
+              // 乘当前视口 rootPx 即设计单位字面大小——与 vw 缩放解耦。fallback 用实测换算。
+              const remFont = Number.parseFloat((style.getPropertyValue('--font-size') || '').replace('rem','')) || null;
+              // rem = 设计坐标字号 / 100（10vw 基准），乘 100 即设计单位字号——与视口宽度无关。
+              const designFontPx = remFont != null && Number.isFinite(remFont) ? remFont * 100 : null;
               const fontLoaded = row.untranslated || [...document.fonts].some((face) => style.fontFamily.includes(face.family) && face.status === 'loaded');
-              return [{ ...row, fontPx, fontLoaded, occluded, overflow:ink.width > (row.box?.w ?? Infinity) * unit + 1
-                || ink.height > (row.box?.h ?? Infinity) * unit + 1 || item.scrollWidth > item.clientWidth + 1
-                || ink.left < -1 || ink.right > innerWidth + 1 || ink.top < -1 || ink.bottom > innerHeight + 1
-                || box.x < -1 || box.right > innerWidth + 1 || box.y < -1 || box.bottom > innerHeight + 1 }];
+              // 适配链 box-grow 生效的行，溢出阈值按设计上限（ceiling）量，不按原设计盒
+              //（2026-12-13 用户决定：上限内撑大是设计稿明示空间）。未撑的行仍按设计盒。
+              const limitW = (row.grown && row.ceiling?.w != null ? row.ceiling.w : row.box?.w) ?? Infinity;
+              const limitH = (row.grown && row.ceiling?.h != null ? row.ceiling.h : row.box?.h) ?? Infinity;
+              return [{ ...row, fontPx, unit, designFontPx, fontLoaded, occluded, overflow:ink.width > limitW * unit + 1
+                || ink.height > limitH * unit + 1 || item.scrollWidth > item.clientWidth + 1
+                || ink.left < -1 || ink.right > innerWidth + 1 || box.x < -1 || box.right > innerWidth + 1 }];
             });
           }, locale.rows.filter((row) => row.end === end));
           results.push({ end, width, height, state, rows:facts });
@@ -184,10 +310,22 @@ export async function measureLocale(browser, root, locale, meta, capture) {
             await measure(state);
             const actions = await device.locator('[data-action]').evaluateAll((nodes) => nodes.flatMap((node) => {
               const action = window.OnePageConfig.actions[node.dataset.originalAction ?? node.id];
-              return !node.closest('[hidden],[inert]') && node.getClientRects().length && ['open-modal','open-menu','toggle-menu'].includes(action?.type)
-                ? [{ id:node.id, target:action.targets[0] }] : [];
+              // 语言分流弹层按 config.language 解析目标；未命中即该语言无动作（issue #231）。
+              const target = action?.langTargets ? action.langTargets[window.OnePageConfig.language] ?? null : action?.targets?.[0];
+              const bounds = node.getBoundingClientRect();
+              const cropped = bounds.bottom < -1 || bounds.top > innerHeight + 1 || bounds.right < -1 || bounds.left > innerWidth + 1;
+              return !cropped && !node.closest('[hidden],[inert]') && node.getClientRects().length && ['open-modal','open-menu','toggle-menu'].includes(action?.type)
+                ? [{ id:node.id, target }] : [];
             }));
             for (const action of actions) {
+              if (!action.target) {
+                // 语言未命中：点击必须不开任何弹层（用户决定，如 cn 不弹预约）
+                await page.locator('#' + action.id).click();
+                await page.waitForTimeout(150);
+                const opened = await device.locator('.overlay:not([hidden])').count();
+                need(opened === 0, '语言未命中弹层却打开：' + action.id);
+                continue;
+              }
               await page.locator('#' + action.id).click();
               const target = page.locator('#' + action.target);
               await target.waitFor({ state:'visible' });

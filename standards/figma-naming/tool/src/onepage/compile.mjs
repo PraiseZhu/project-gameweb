@@ -6,7 +6,7 @@ import { localeOfSelfName } from './language-selfnames.mjs';
 import { nameListHit, socialLinkKey, CLOSE_TERMS, SOCIAL_TERMS } from './name-list.mjs';
 import { CONTRACT_VERSION, INVENTORY_SCHEMA, CAPABILITIES, ACTION_TYPES, ROLE_BEHAVIOR, diagnostic, nodeSectionNumber, CONFIG_KEYS, FONT_RESOURCE_REQUIRED, LANG_CODES, PAGINATION_ENDS } from '../../../spec/onepage.mjs';
 import { foregroundWarnings } from '../foreground-diagnostic.mjs';
-import { variantPropertyPairs, variantPropertyRaw } from '../lang-axis.mjs';
+import { variantPropertyPairs, variantPropertyRaw, langValueOfVariant, hasLangVariantAxis } from '../lang-axis.mjs';
 
 const own = (obj, key) => obj != null && Object.hasOwn(obj, key) ? obj[key] : undefined;
 const object = x => x != null && typeof x === 'object' && !Array.isArray(x);
@@ -17,7 +17,7 @@ const runtimeProduct = n => product(n) && !isDefinitionScope(n);
 const TITLE_CONTAINER_TYPES = new Set(['FRAME', 'INSTANCE', 'COMPONENT', 'COMPONENT_SET']);
 const refOf = n => ({ id: n.id, scope: n.scope });
 const keyOf = n => `${n.role}/${n.label}`;
-const BINDING_KEYS = ['state', 'fieldTarget', 'slotMapping', 'missing', 'layout', 'pagination', 'motionRequired', 'motion', 'for', 'action', 'functionContract', 'indicator'];
+const BINDING_KEYS = ['state', 'fieldTarget', 'slotMapping', 'missing', 'layout', 'pagination', 'motionRequired', 'motion', 'for', 'action', 'functionContract', 'indicator', 'input', 'visibility'];
 const LANG_CODE_SET = new Set(LANG_CODES);
 const FONT_RESOURCE_KEYS = [...FONT_RESOURCE_REQUIRED, 'axes', 'licenseReview', 'licenseConfirmed'];
 const LICENSE_REVIEW_KEYS = ['status', 'evidence', 'note'];
@@ -346,6 +346,18 @@ export function compileOnePage(document, options = {}) {
     if (c.fieldTarget && !n.params?.field) fail('FIELD_DECLARATION',n,'字段必须在设计稿声明');
     if ((c.slotMapping || c.missing) && n.dataBinding?.kind !== 'slots') fail('SLOT_DECLARATION',n,'槽位配置缺稿上 slots 声明');
     if (c.layout && n.dataBinding?.kind !== 'list') fail('LAYOUT_DECLARATION',n,'等价排布配置缺可变列表声明');
+    // 输入模拟（issue #231 决办 B）：答卡声明 copy 节点渲染为可输入控件。
+    // 只允许稿上真实存在的 copy 节点（即渲染出来的占位文字），输入类型限 phone/email，
+    // 渲染层不得擅自把任何 copy 改成输入框——必须以本绑定为唯一合法通道。
+    if (c.input !== undefined) {
+      if (!object(c.input) || !['phone', 'email'].includes(c.input.kind)) {
+        fail('INPUT_BINDING', n, 'input 对象配置必须是 { kind: "phone" | "email" }');
+      } else if (n.role !== 'copy') {
+        fail('INPUT_BINDING', n, 'input 对象配置只能绑在 copy 节点上（稿上真实存在的占位文字）');
+      } else {
+        n.input = { kind: c.input.kind };
+      }
+    }
     if (!n.pageBox || ![n.pageBox.x,n.pageBox.y,n.pageBox.w,n.pageBox.h].every(Number.isFinite)) fail('GEOMETRY',n,'缺实际页面几何数据');
   }
   for (const r of inv.relations) if (r.status !== 'determined') fail('COMPONENT_DEFINITION',byId.get(r.from?.id),'组件关系未闭合，不能交接');
@@ -375,6 +387,16 @@ function compileData({ inv, nodes, byId, raw, ancestors, children, cfg, merge, f
     contexts.set(n.id, incoming);
     if (!runtimeProduct(n)) continue;
     const p = n.params || {}, c = cfg(n);
+    // 语言可见性标注（B2 人确认通道，issue #253）：visibility.hiddenInLocales 按短语言码
+    // 列出该节点不出现的语言。只投影进清单——C2 渲染不看它（简中页字节不变），
+    // 由 E 多语言制作按语言排除节点与其打开的弹层，外语核验按「不该出现」验。
+    if (c.visibility != null) {
+      const hidden = c.visibility?.hiddenInLocales;
+      if (!object(c.visibility) || !Array.isArray(hidden) || !hidden.length
+        || new Set(hidden).size !== hidden.length || hidden.some((lang) => !LANG_CODE_SET.has(lang))) {
+        fail('VISIBILITY_CONFIG', n, 'visibility.hiddenInLocales 必须是不重复的合法语言码非空数组');
+      } else n.hiddenInLocales = [...hidden];
+    }
     let context = incoming;
     const path = (value, base) => { try { return joinDataPath(base, parseDataPath(value)); } catch (e) { fail('DATA_PATH', n, e.message); return null; } };
     if (p.data) {
@@ -549,10 +571,18 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
       const actionKeys = {
         'open-link':['key','url'], 'go-section':['section'], 'next-section':[],
         'copy-text':['value'], 'set-state':['target','targets','property','value'],
+        'toggle-state':['target','targets','property'],
+        'play-video':['key'],
       };
-      const allowed = ['type',...(actionKeys[a.type] || ['target','targets'])];
+      const allowed = ['type',...(actionKeys[a.type] || ['target','targets',...(a.type === 'open-modal' ? ['langTargets'] : [])])];
+      if (a.langTargets != null && a.type !== 'open-modal') fail('ACTION_LANG_TARGETS',n,'langTargets 只允许 open-modal');
+      if (a.type === 'open-modal' && a.langTargets != null
+        && (!object(a.langTargets) || !Object.keys(a.langTargets).length
+          || Object.keys(a.langTargets).some((lang) => !LANG_CODE_SET.has(lang)))) fail('ACTION_LANG_TARGETS',n,'langTargets 必须是非空语言映射且语言码合法');
       for (const k of Object.keys(a)) if (!allowed.includes(k)) fail('ACTION_PARAMETER',n,`动作不支持参数 ${k}`);
       const out = { ...a, source: p.link ? 'figma:name:@link' : p.action ? `config.actions:${p.action}` : p.go ? 'figma:name:@go' : c.action ? 'config.bindings:action' : 'figma:name' };
+      // 预约确认才门控模拟输入。同层「详细规则」也是 open-modal，不能被空输入拦住（issue #231 决办 B）。
+      if (a.type === 'open-modal' && /预约确认|預約確認/.test(String(n.name || n.label || ''))) out.validateInputs = true;
       if (a.type === 'go-section') {
         const targets = sectionNodes.filter(x => sectionNumber(x) === a.section);
         if (targets.length !== 1) fail('SECTION_TARGET',n,'分屏目标不存在/不唯一');
@@ -563,7 +593,19 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
         try { if (!['http:','https:'].includes(new URL(a.url).protocol)) throw new Error(); } catch { fail('LINK_URL',n,'open-link 需要 http(s) URL 或显式 null'); }
       }
       if (a.type === 'copy-text' && typeof a.value !== 'string') fail('ACTION_VALUE',n,'copy-text 缺文字值');
-      if (['open-modal','close-modal','set-state','next-page','previous-page','show-target','hide-target'].includes(a.type)) {
+      // 弹窗内播放视频（issue #236 决办）：视频地址走集中配置 config.videos，
+      // 动作只引用键；缺配置或值非法即阻断，不允许渲染层兜底硬编地址。
+      if (a.type === 'play-video') {
+        if (!nonempty(a.key)) fail('ACTION_VALUE', n, 'play-video 缺视频配置键 key');
+        else {
+          const video = own(config.videos, a.key);
+          if (!object(video) || !Object.hasOwn(video, 'url')) fail('VIDEO_CONFIG', n, `缺视频配置 ${a.key}`);
+          else if (video.url !== null && !(typeof video.url === 'string' && httpUrl(video.url))) {
+            fail('VIDEO_URL', n, 'play-video 需要 http(s) URL 或显式 null（缺值占位）');
+          }
+        }
+      }
+      if (['open-modal','close-modal','set-state','toggle-state','next-page','previous-page','show-target','hide-target'].includes(a.type)) {
         if (a.targets && a.target) fail('ACTION_TARGETS',n,'target 与 targets 不得同时声明');
         const refs = a.targets ?? [a.target ?? p.for ?? c.for];
         if (!Array.isArray(refs) || !refs.length || new Set(refs).size !== refs.length) fail('ACTION_TARGETS',n,'targets 必须是非空、无重复引用数组');
@@ -573,9 +615,30 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
             if (['show-target','hide-target'].includes(a.type) && ['modal','dropmenu','switch','sec'].includes(t.role)) fail('ACTION_CONTROL',n,'显隐动作不能绕过弹层、菜单、分页或切屏控制');
             if (['next-page','previous-page'].includes(a.type) && !cfg(t).pagination) fail('PAGINATION',n,'翻页目标未声明分页合同');
             if (a.type === 'set-state' && (!stateOptions(t,a.property).includes(a.value) || ['lang','language','open'].includes(a.property) || ['switch','modal','dropmenu'].includes(t.role))) fail('ACTION_STATE',n,'动作须引用已画出且不绕过语言/开合/分页控制的状态');
+            if (a.type === 'toggle-state' && (!stateOptions(t,a.property).length || ['lang','language','open'].includes(a.property) || ['switch','modal','dropmenu'].includes(t.role))) fail('ACTION_STATE',n,'动作须引用已画出且不绕过语言/开合/分页控制的状态');
+            if (a.type === 'toggle-state' && Object.hasOwn(a, 'value')) fail('ACTION_PARAMETER',n,'toggle-state 不带 value；要固定目标值请用 set-state');
             add(n,t,'action-target',out.source); return refOf(t);
           });
           delete out.target;
+          // open-modal 允许附 langTargets：按页面语言分流到 targets 里的不同弹层
+          // （一个按钮打开「当前语言的预约弹窗」）。语言键未命中即该语言无动作
+          // （用户决定 cn 不弹预约）。langTargets 的值必须解析为 targets 之一。
+          if (a.type === 'open-modal' && a.langTargets != null) {
+            const resolved = {};
+            for (const [lang, reference] of Object.entries(a.langTargets)) {
+              if (!nonempty(reference)) { fail('ACTION_LANG_TARGETS', n, 'langTargets 目标引用必须是非空字符串'); continue; }
+              const target = resolve(reference, n, ['modal']);
+              if (!target) continue; // resolve 已诊断 TARGET
+              if (!out.targets.some((item) => item.id === target.id && item.scope === target.scope)) {
+                fail('ACTION_LANG_TARGETS', n, 'langTargets 必须引用 targets 内的弹层：' + reference);
+                continue;
+              }
+              // 注：TARGET 与 ACTION_LANG_TARGETS 都属动作阻断，语言分流缺目标的语义错误用后者
+              resolved[lang] = refOf(target);
+            }
+            if (!Object.keys(resolved).length) fail('ACTION_LANG_TARGETS', n, 'langTargets 没有可用目标');
+            else out.langTargets = resolved;
+          }
         }
       }
       if (p.for || c.for) {
@@ -754,6 +817,59 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
       && !marked.some((entry) => entry.variant.id === row.id))) {
       fail('EMPTY_VARIANT_UNMARKED', null,
         `${set.id}（${set.name ?? ''}）的变体 ${unmarked.id}（${unmarked.name ?? ''}）名称落在空态词表但内部没有 @part=empty，请在变体内标记或改名`);
+    }
+  }
+  // img/ 组件集 lang 轴变体的语言标注（2026-12-13 用户口径修正）：img/ 命名本身就是
+  // 切图标记，合法 lang 变体根由清单带上 langs 与切图计划，不依赖 exportSettings——
+  // 有没有 exportSettings 都不是条件。页实例（runtimeProduct 且 componentId 指向合法
+  // lang 变体）继承所选变体的语言，E 的外语图替换靠这两条命中兄弟变体；缺标注时 E
+  // 连替换循环都进不去，外语页悄悄沿用中文图且不报缺失（slogan 实测案例）。
+  {
+    const setsById = new Map();
+    for (const set of inv.attachments?.componentSets ?? []) {
+      const prefix = String(set.name || '').split('@')[0].split('/')[0];
+      if (prefix !== 'img') continue;
+      if (!hasLangVariantAxis({ ...set, variants: (set.variants ?? []).map((v) => ({ ...v, type: v.type ?? 'COMPONENT' })) })) continue;
+      setsById.set(set.id, set);
+    }
+    if (setsById.size) {
+      const variantLang = new Map();
+      const variantSet = new Map();
+      for (const set of setsById.values()) {
+        for (const variant of set.variants ?? []) {
+          const lang = langValueOfVariant(variant);
+          if (!LANG_CODE_SET.has(lang)) continue;
+          variantLang.set(variant.id, lang);
+          variantSet.set(variant.id, set.id);
+        }
+      }
+      // 变体根本身标注 langs（清单里的 variant 节点本体与其 nodes 树在 compile 的 nodes
+      // 里——scope 是 component-set:）。
+      for (const n of nodes) {
+        if (!n.scope || !String(n.scope).startsWith('component-set:')) continue;
+        // scope 是 component-set:<setId>，setId 本身带冒号——必须整串比对，不能 split(':')。
+        const setId = String(n.scope).slice('component-set:'.length);
+        if (!setsById.has(setId)) continue;
+        // 变体根：id 直接在 variantLang 里。
+        const lang = variantLang.get(n.id);
+        if (lang && n.status === 'determined' && n.role === 'img') {
+          if (!n.langs) n.langs = [lang];
+        }
+      }
+      // 页实例继承所选变体的语言：只标 runtimeProduct 实例，不动定义域。
+      for (const n of nodes) {
+        if (!runtimeProduct(n)) continue;
+        if (n.type !== 'INSTANCE' || !n.componentId) continue;
+        const lang = variantLang.get(n.componentId);
+        if (!lang) continue;
+        if (n.langs?.length) continue; // 人写 @lang 优先，不覆盖
+        n.langs = [lang];
+        // 组件集替换键：img+lang 组件集实例即使没有 [replaceable] 标记也按整集可替换——
+        // lang 轴本身就是换图契约（spec consumer-assumptions 第 8 条）。assetKey 缺省用
+        // 集合级合成键，保持与 [replaceable] 路径同一形状。
+        if (!n.assetKey) n.assetKey = 'img-lang-set:' + variantSet.get(n.componentId);
+        n.replaceable = true;
+      }
     }
   }
   inv.relations = relations;

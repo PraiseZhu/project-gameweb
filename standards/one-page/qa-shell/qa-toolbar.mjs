@@ -1,4 +1,5 @@
 import { bootQaChrome } from './qa-chrome.mjs';
+import { renderWaiverBanner } from './qa-waivers.mjs';
 
 const remote = /\/xdsite-toolbar\.mjs$/.test(new URL(import.meta.url).pathname);
 if ((location.protocol === 'http:' && location.hostname === '127.0.0.1') || (remote && location.protocol === 'https:')) {
@@ -14,6 +15,10 @@ if ((location.protocol === 'http:' && location.hostname === '127.0.0.1') || (rem
         if (!event.target.closest?.('input,textarea,select,[contenteditable="true"]')) event.preventDefault();
       });
     }
+    // manual-waiver-with-reason：预览页必须显著标注被豁免像素项由人重点复核（issue #231 决办）。
+    // A-v1.24 A16：已人工复核（reviewedBy/reviewedAt 成对写入豁免记录）的不再占页面——
+    // 红色横幅只装未复核项，全复核完横幅整个消失；已复核项保留一条可查的静默记录。
+    renderWaiverBanner(config.waivers, document);
     bootQaChrome(config, presets);
   } catch (error) { status.textContent = error.message; }
 }

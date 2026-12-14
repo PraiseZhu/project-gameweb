@@ -10,7 +10,7 @@ import { checkHandoff, endFile } from '../src/handoff-check.mjs';
 import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
 import { bitmapToDesign, bottomAnchorCandidate, bottomAnchorHits, foregroundAnchor, heroKvCover, mobileFontSize, pieceArtOffset, pieceGridStable, sameAnchor, sideFix, splitTransparentIslands, stageMetrics } from '../src/foreground-layout.mjs';
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
-import { adaptiveExpected, designFixUnit, judgeAdaptive, judgeAdaptiveViewport, readAdaptiveInPage, readFlips } from '../src/c-check/browser-audit.mjs';
+import { adaptiveExpected, designFixUnit, judgeAdaptive, judgeAdaptiveViewport, positionConsistent, readAdaptiveInPage, readFlips } from '../src/c-check/browser-audit.mjs';
 import { compactContract, validateDraft, valueAt } from '../src/debug-data.mjs';
 import vm from 'node:vm';
 import { foregroundWarnings } from '../../figma-naming/tool/src/foreground-diagnostic.mjs';
@@ -111,6 +111,29 @@ test('多视口门禁按清单对账，删掉目标或只留 8:3 规则都不能
   const odd = designFixUnit({ width: 2000, height: 1000 }, { w: 2000, h: 1000 }, { w: 130, h: 650 }, 'side');
   assert.equal(Math.round(odd), 200);
   assert.notEqual(stageMetrics({ w: 2000, h: 1000 }).unitW, 19.2);
+});
+
+
+test('D02 位置断言 positionConsistent：错过半判红、厘米级偏差不误报（真稿 1 阶段回归口径）', () => {
+  // 真稿事故口径（1920×1080）：联动标题期望 x=261,y=229,w=1400,h=455，错位实测 x=0,y=0——
+  // 交集面积比 40% < 50% 必红；日期条期望 x=485,y=634.5,w=950,h=99，错位实测 x=0,y=713——10% 必红。
+  const box = (x, y, w, h) => ({ x, y, w, h, position: 'absolute', display: 'grid' });
+  const titleExpected = { x: 261, y: 229, w: 1400, h: 455 };
+  assert.equal(positionConsistent(titleExpected, box(0, 0, 1400, 455)).verdict, false, '标题错位（交集 40%）必红');
+  const dateExpected = { x: 485, y: 634.5, w: 950, h: 99 };
+  assert.equal(positionConsistent(dateExpected, box(0, 713, 950, 99)).verdict, false, '日期条错位（交集 10%）必红');
+  // 修复后的正确渲染（x/y 差 1px 内）必须绿
+  assert.equal(positionConsistent(titleExpected, box(261, 229, 1400, 455)).verdict, true);
+  assert.equal(positionConsistent(titleExpected, box(262, 230, 1400, 455)).verdict, true, '亚像素/1px 偏差不误报');
+  // 字体度量级的流内偏差（差 5px 高 2px）必须绿——不为厘米级差异误报
+  assert.equal(positionConsistent({ x: 500, y: 300, w: 200, h: 40 }, box(505, 302, 200, 40)).verdict, true);
+  // 完全出框（交集 0）必红
+  assert.equal(positionConsistent({ x: 100, y: 100, w: 100, h: 50 }, box(800, 800, 100, 50)).verdict, false);
+  // 不可判定形态跳过：零尺寸/contents/none/缺数据
+  assert.equal(positionConsistent({ x: 0, y: 0, w: 100, h: 50 }, { x: 0, y: 0, w: 0, h: 0, position: 'static', display: 'grid' }).verdict, null);
+  assert.equal(positionConsistent({ x: 0, y: 0, w: 100, h: 50 }, box(0, 0, 100, 50)).verdict, true);
+  assert.equal(positionConsistent({ x: 0, y: 0, w: 100, h: 50 }, { ...box(500, 500, 100, 50), display: 'contents' }).verdict, null);
+  assert.equal(positionConsistent({ x: 0, y: 0, w: 100, h: 50 }, { ...box(500, 500, 100, 50), display: 'none' }).verdict, null);
 });
 
 test('调试草稿不接受整包数据，重复槽和越界索引会被拒，索引槽按序补齐', () => {

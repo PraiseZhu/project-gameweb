@@ -28,6 +28,7 @@ export const QUESTION_TYPES = Object.freeze([
   'dynamic-naming',
   'data-contract-exception',
   'obligation',
+  'language-visibility',
 ]);
 
 function locationOf(end, node, byId) {
@@ -151,7 +152,12 @@ function buttonOptions(inventories, style) {
     { id: 'go-section', label: '跳到指定屏', suggested: '@sec=2', extra: ['section'], sections: [...sections].sort((a, b) => a - b) },
     { id: 'next-section', label: nextSectionOptions()[0].label, suggested: '@sec=next' },
     { id: 'open-modal', label: '打开弹窗', suggested: '@go=modal/名称', extra: ['modal'], modals: [...new Set(modals)] },
-    { id: 'close-modal', label: '关闭弹窗' },
+    // issue #236 决办：关闭弹窗与勾选切换是标准交互，不是外链；视频热区在弹窗内播放，地址走集中配置
+    { id: 'close-modal', label: '关闭所在弹窗', suggested: '@action=close-modal', extra: ['modal'], modals: [...new Set(modals)] },
+    { id: 'set-state', label: '设为指定状态', suggested: '@action=set-state', extra: ['target', 'property', 'value'] },
+    // issue #236 决办：勾选框来回切换是显式的 toggle-state，与固定目标值的 set-state 分开
+    { id: 'toggle-state', label: '切换选中状态（勾选框来回切换）', suggested: '@action=toggle-state', extra: ['target', 'property'] },
+    { id: 'play-video', label: '在弹窗内播放视频', suggested: '@action=play-video', extra: ['videoKey'] },
     { id: 'next-page', label: '轮播下一页', suggested: '@action=next-page', extra: ['switch'], switches: [...new Set(switches)] },
     { id: 'previous-page', label: '轮播上一页', suggested: '@action=previous-page', extra: ['switch'], switches: [...new Set(switches)] },
     { id: 'copy-text', label: '复制文字', suggested: '@action=copy', extra: ['value'] },
@@ -178,6 +184,9 @@ function suggestedButtonName(object, choice, style, extras = {}) {
   if (choice === 'next-section') return `${object}@sec=next`;
   if (choice === 'open-modal') return `${object}@go=${extras.modal || 'modal/名称'}`;
   if (choice === 'close-modal') return `${object}@action=close-modal`;
+  if (choice === 'set-state') return `${object}@action=set-state`;
+  if (choice === 'toggle-state') return `${object}@action=toggle-state`;
+  if (choice === 'play-video') return `${object}@action=play-video`;
   if (choice === 'next-page') return `${object}@action=next-page`;
   if (choice === 'previous-page') return `${object}@action=previous-page`;
   if (choice === 'copy-text') return `${object}@action=copy`;
@@ -387,6 +396,45 @@ export function buildTabQuestions(inventories, { answeredKeys = new Set() } = {}
     }
   }
   return { questions: out, designProblems };
+}
+
+// 语言可见性卡（issue #253）：稿上带 @lang= 语言声明的运行时节点，问人它在哪些
+// 语言不出现。@lang 本身只是语言声明，不自动等于隐藏——必须人确认；答案写进
+// config.bindings 的 visibility.hiddenInLocales，E 多语言制作按它排除节点与弹层。
+export function buildVisibilityQuestions(inventories, { answeredRefs = new Set(), baseLanguage = 'cn' } = {}) {
+  const out = [];
+  const seen = new Set();
+  for (const end of ['pc', 'mobile']) {
+    const inv = inventories[end];
+    if (!inv) continue;
+    const byId = nodeById(inv);
+    for (const node of clickNodes(inv)) {
+      // 候选口径：语言声明覆盖基础语言的非 img 节点（如适龄徽章 @lang=cn）。
+      // langs 不含基础语言的是「外语专属」节点——它们根本不进入简中成品，
+      // 外语页天然没有它，不存在可见性问题，不发卡。
+      if (!node.langs?.length || !node.langs.includes(baseLanguage) || !node.role || node.role === 'img') continue;
+      if (!node.id || seen.has(node.id)) continue;
+      const scope = String(node.scope || 'page');
+      if (scope.startsWith('component')) continue;
+      if (answeredRefs.has('node:' + node.id)) continue;
+      seen.add(node.id);
+      // 建议答案从声明直读：langs 声明的就是它出现的语言，其余语言隐藏。
+      const hidden = ['cn','tw','en','jp','kr'].filter((lang) => !node.langs.includes(lang) && lang !== baseLanguage);
+      out.push(card({
+        type: 'language-visibility',
+        object: node.name || `${node.role}/${node.label}`,
+        componentKey: 'node:' + node.id,
+        locations: [locationOf(end, node, byId)],
+        options: [
+          { id: 'visible-everywhere', label: '所有语言都显示' },
+          { id: 'hide-in-locales', label: '在部分语言隐藏', extra: ['hiddenInLocales'] },
+        ],
+        suggested: hidden.length ? `hide-in-locales: ${hidden.join(',')}` : 'visible-everywhere',
+        prompt: '这个节点带语言声明，它在哪些语言不出现？（简中页不受影响；隐藏会连它打开的弹窗一起隐藏）',
+      }));
+    }
+  }
+  return { questions: out };
 }
 
 export function numberCards(questions) {

@@ -135,6 +135,36 @@ test("rotated TEXT keeps Figma size as localSize, not AABB", () => {
   assert.notEqual(copy.localSize.h, copy.pageBox?.h);
 });
 
+
+test("stroke-only VECTOR keeps strokeGeometry alongside empty fillGeometry (#245 附则)", () => {
+  const tree = {
+    id: "r", name: "pc", type: "FRAME",
+    absoluteBoundingBox: { x: 0, y: 0, width: 228, height: 228 },
+    children: [{
+      id: "btn", name: "btn/勾选", type: "FRAME",
+      absoluteBoundingBox: { x: 0, y: 0, width: 46, height: 38 },
+      children: [{
+        id: "tick", name: "Vector 7", type: "VECTOR",
+        size: { x: 35.84, y: 24.93 },
+        relativeTransform: [[1, 0, 9.35], [0, 1, 1.32]],
+        fillGeometry: [],
+        strokeGeometry: [{
+          path: "M8.96041 24.9333L7.67449 26.2042L8.90571 27.45Z",
+          windingRule: "NONZERO",
+        }],
+        strokes: [{ type: "SOLID", color: { r: 0.94, g: 0.85, b: 0.8, a: 1 } }],
+        strokeWeight: 3.6,
+        absoluteBoundingBox: { x: 9, y: 1, width: 36, height: 25 },
+        children: [],
+      }],
+    }],
+  };
+  const inv = buildInventory(tree, { requestedNodeId: "r" });
+  const tick = inv.nodes.find((n) => n.id === "tick");
+  assert.equal(tick.strokeGeometry?.[0]?.path, "M8.96041 24.9333L7.67449 26.2042L8.90571 27.45Z");
+  assert.equal(tick.fillGeometry, undefined, "空 fillGeometry 不写键");
+});
+
 test("REGULAR_POLYGON art-fragment keeps fillGeometry and localSize", () => {
   const tree = {
     id: "r", name: "pc", type: "FRAME",

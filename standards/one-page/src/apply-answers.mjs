@@ -90,14 +90,58 @@ function applyButtonAction(config, card, value, style, inventories) {
     } else if (choice === 'next-section') {
       config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'next-section' } };
     } else if (choice === 'open-modal') {
-      if (!value.modal) throw new StoppedError('answer-invalid', `${card.id} 需要 modal`);
-      config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'open-modal', target: value.modal } };
+      // 语言分流弹层：value.modal 可传对象 {target, langTargets}
+      // （同一按钮按页面语言打开不同弹层；语言未命中即该语言无动作，issue #231 决办）。
+      const modal = typeof value.modal === 'object' && value.modal ? value.modal.target : value.modal;
+      if (!modal) throw new StoppedError('answer-invalid', `${card.id} 需要 modal`);
+      const action = { type: 'open-modal', target: modal };
+      if (typeof value.modal === 'object' && value.modal?.langTargets) {
+        const langTargets = value.modal.langTargets;
+        if (Object.prototype.hasOwnProperty.call(langTargets, modal)) {
+          throw new StoppedError('answer-invalid', `${card.id} modal 需要引用键，不是语言码`);
+        }
+        const targets = [...new Set([modal, ...Object.values(langTargets)])];
+        action.targets = targets;
+        delete action.target;
+        action.langTargets = { ...langTargets };
+      }
+      config.bindings[ref] = { ...(config.bindings[ref] || {}), action };
     } else if (choice === 'next-page' || choice === 'previous-page') {
       if (!value.switch) throw new StoppedError('answer-invalid', `${card.id} 需要 switch`);
       config.bindings[ref] = {
         ...(config.bindings[ref] || {}),
         action: { type: choice, target: value.switch },
       };
+    } else if (choice === 'close-modal') {
+      // issue #236 决办：关闭按钮是标准弹窗交互，target 指向所在弹窗
+      if (!value.modal) throw new StoppedError('answer-invalid', `${card.id} 需要 modal（所在弹窗）`);
+      config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'close-modal', target: value.modal } };
+    } else if (choice === 'set-state') {
+      // issue #236 决办：把目标设为固定状态值，目标/属性/值必须显式回答。
+      // 来回切换（勾选框）不走 set-state，用 toggle-state。
+      if (!value.target || typeof value.property !== 'string' || !value.property || typeof value.value !== 'string' || !value.value) {
+        throw new StoppedError('answer-invalid', `${card.id} 需要 target、property、value`);
+      }
+      config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'set-state', target: value.target, property: value.property, value: value.value } };
+    } else if (choice === 'toggle-state') {
+      // issue #236 决办：勾选框来回切换——显式 toggle 语义，不带固定 value；
+      // 每次点击按变体轴顺序进到下一态，最后一态回到第一态。
+      if (!value.target || typeof value.property !== 'string' || !value.property) {
+        throw new StoppedError('answer-invalid', `${card.id} 需要 target、property`);
+      }
+      if (Object.hasOwn(value, 'value')) {
+        throw new StoppedError('answer-invalid', `${card.id} toggle-state 不带 value；要固定目标值请用 set-state`);
+      }
+      config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'toggle-state', target: value.target, property: value.property } };
+    } else if (choice === 'play-video') {
+      // issue #236 决办：弹窗内播放视频，地址走集中配置 config.videos；null 为缺值占位
+      const key = value.videoKey;
+      if (typeof key !== 'string' || !key.trim()) throw new StoppedError('answer-invalid', `${card.id} 需要 videoKey`);
+      if (!config.videos) config.videos = {};
+      const url = Object.hasOwn(value, 'url') ? value.url : null;
+      if (isTestUrl(url)) throw new StoppedError('answer-invalid', '视频地址不能使用测试地址');
+      config.videos[key] = { url };
+      config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'play-video', key } };
     } else if (choice === 'copy-text') {
       if (typeof value.value !== 'string') throw new StoppedError('answer-invalid', `${card.id} 需要 value`);
       config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'copy-text', value: value.value } };
@@ -331,8 +375,27 @@ export function applyAnswers({ config, questions, answers, inventories, now }) {
     asObject(row, '答案');
     if (seenIds.has(row.id)) throw new StoppedError('answer-invalid', `答案 ${row.id} 重复`);
     seenIds.add(row.id);
-    const card = cardById(questions, row.id);
-    if (!card) throw new StoppedError('answer-invalid', `没有这张卡片：${row.id}`);
+    let card = cardById(questions, row.id);
+    if (!card) {
+      // l10n-columns 修订通道（2026-12-14 C 任务）：列答案合法后不再发卡，但人还要能
+      // 修订（例如加 fallback 补充列）。用保留 id `l10n-columns` 答：合成一张修订卡，
+      // 指纹固定为 "l10n-columns-revision"，答题文件照抄这个指纹即可。修订仍走
+      // validateSegments 全量校验——修订后非法等于卡回炉，b2 会重新发问。
+      if (row.id === 'l10n-columns' && Array.isArray((row.value ?? row).columns)) {
+        card = {
+          id: 'l10n-columns',
+          type: 'l10n-columns',
+          object: '翻译表语言列',
+          componentKey: 'l10n-columns',
+          locations: [],
+          options: [],
+          fingerprint: 'l10n-columns-revision',
+          revision: true,
+        };
+      } else {
+        throw new StoppedError('answer-invalid', `没有这张卡片：${row.id}`);
+      }
+    }
     if (row.fingerprint !== card.fingerprint) {
       throw new StoppedError('answer-stale', `卡片 ${row.id} 的内容指纹已过期，请用最新一轮卡片重新回答。`);
     }
@@ -383,6 +446,25 @@ export function applyAnswers({ config, questions, answers, inventories, now }) {
             action: { type: 'open-link', key: decision.key, url: null } };
         }
       }
+    } else if (card.type === 'language-visibility') {
+      // issue #253：语言可见性人确认。hiddenInLocales 为空数组=所有语言显示（显式确认，
+      // 不写绑定）；非空则写 node 级 visibility 绑定，compile 校验语言码并投影进清单。
+      const hidden = value.hiddenInLocales;
+      if (!Array.isArray(hidden) || new Set(hidden).size !== hidden.length
+        || hidden.some((lang) => typeof lang !== 'string' || !/^[a-z]{2}$/.test(lang))) {
+        throw new StoppedError('answer-invalid', `${card.id} hiddenInLocales 必须是不重复的小写五码（cn/tw/en/jp/kr）数组，可为空数组`);
+      }
+      if (hidden.length) {
+        const loc = (card.locations || []).find((item) => item.nodeId);
+        if (!loc) throw new StoppedError('answer-invalid', `${card.id} 需要节点位置`);
+        next.bindings ??= {};
+        const key = 'node:' + loc.nodeId;
+        if (next.bindings[key]?.visibility && JSON.stringify(next.bindings[key].visibility.hiddenInLocales) !== JSON.stringify(hidden)) {
+          throw new StoppedError('answer-invalid', `${card.id} 与已绑定可见性冲突`);
+        }
+        next.bindings[key] = { ...(next.bindings[key] || {}), visibility: { hiddenInLocales: hidden } };
+      }
+      remember(next.meta, card, { hiddenInLocales: hidden }, at);
     } else if (card.type === 'button-action') {
       applyButtonAction(next, card, value, style, inventories);
       remember(next.meta, card, value, at);
@@ -411,6 +493,14 @@ export function applyAnswers({ config, questions, answers, inventories, now }) {
       remember(next.meta, card, value, at);
     } else if (card.type === 'l10n-columns') {
       if (!Array.isArray(value.columns)) throw new StoppedError('answer-invalid', `${card.id} 需要 columns`);
+      if (card.revision) {
+        if (!next.meta.l10n.columnRevisions) next.meta.l10n.columnRevisions = [];
+        next.meta.l10n.columnRevisions.push({
+          at,
+          before: next.meta.l10n.columns ?? null,
+          after: value.columns,
+        });
+      }
       next.meta.l10n.columns = value.columns;
       remember(next.meta, card, value, at);
     } else if (card.type === 'l10n-batches') {

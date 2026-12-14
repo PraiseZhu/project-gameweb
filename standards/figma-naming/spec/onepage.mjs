@@ -22,7 +22,7 @@ export const NEW_PARAMS = Object.freeze(['part', 'show', 'data', 'field', 'state
 export const PARAM_NAMES = Object.freeze([...LEGACY_PARAMS, ...NEW_PARAMS]);
 export const FLAGS = Object.freeze(['x', 'y', 'template']);
 export const FIXED_ASSETS = Object.freeze(['bg', 'kv']);
-export const CONFIG_KEYS = Object.freeze(['bindings', 'actions', 'links', 'motions', 'fonts', 'meta', 'dataContract', 'pairing', 'fontSubstitutions']);
+export const CONFIG_KEYS = Object.freeze(['bindings', 'actions', 'links', 'videos', 'motions', 'fonts', 'meta', 'dataContract', 'pairing', 'fontSubstitutions']);
 export const FONT_RESOURCE_REQUIRED = Object.freeze(['file', 'weights', 'format', 'source', 'license', 'digest']);
 export const PAGINATION_ENDS = Object.freeze(['pc', 'mobile']);
 export { LANG_CODES };
@@ -37,7 +37,7 @@ export const CAPABILITIES = Object.freeze({
 
 export const ACTION_TYPES = Object.freeze([
   'open-link', 'go-section', 'next-section', 'open-modal', 'close-modal',
-  'set-state', 'next-page', 'previous-page', 'copy-text', 'show-target', 'hide-target',
+  'set-state', 'toggle-state', 'next-page', 'previous-page', 'copy-text', 'show-target', 'hide-target', 'play-video',
 ]);
 export const MOTION_STANDARDS = Object.freeze([
   '8.1', '8.2', '9.1', '9.2', '9.3',

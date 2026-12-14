@@ -494,6 +494,21 @@ test('评审二轮阻断 3 回归：同 key 多位置人工 locale——一致�
   const afterRows = languageRows(resolved).filter((row) => row.evidence?.manualLocale);
   assert.equal(afterRows.length, 1);
   assert.equal(afterRows[0].status, 'determined', '重答后落定');
+  assert.equal(afterRows[0].evidence.legacyKey, undefined, '散列键重答无需迁移，不留 legacyKey');
+  // 存量业务键重答：回放时按义务主体同一迁移，原键进 evidence.legacyKey 审计
+  //（与 add() 回放的迁移同一口径，冲突行通道不能丢掉原答案键的追溯）。
+  const legacyReanswer = { key: 'link', identity: 'kr', url: null };
+  const legacyResolved = derive(inventory, { dataContract: { obligations: {
+    ...conflictConfig.dataContract.obligations,
+    [langCard.obligationId]: { basis: langCard.basis, value: legacyReanswer },
+  } } });
+  const legacyRows = languageRows(legacyResolved).filter((row) => row.evidence?.manualLocale);
+  assert.equal(legacyRows.length, 1);
+  assert.equal(legacyRows[0].status, 'determined', '存量业务键重答也落定');
+  assert.equal(legacyRows[0].contract.key, languageLinkKey({ id: 'Idm1;row4', scope: 'page' }), '合同键归一为渲染散列键');
+  assert.equal(legacyRows[0].evidence.legacyKey, 'link', '原业务键进 evidence.legacyKey 审计');
+  assert.equal(legacyRows[0].contract.url, null, 'url 原样保留');
+  assert.equal(legacyRows[0].contract.language, 'kr', 'locale 原样保留');
 });
 
 test('按钮打开的弹窗里，不在自称表的行并入同文字的那张人工卡', () => {
@@ -534,4 +549,71 @@ test('按钮打开的弹窗里，不在自称表的行并入同文字的那张�
   assert.ok(!again.some((card) => card.object === 'language-action' && card.locations.some((loc) => loc.nodeId === 'mb')));
   const settled = derive(inventory, applied).obligations.find((row) => row.kind === 'language-action' && row.status === 'determined' && row.contract?.language === 'kr');
   assert.equal(settled.contract.key, key);
+});
+
+test('存量迁移：language-action 旧业务键 answer 在回放时规范化为渲染散列键', () => {
+  const { inventory } = dropmenuFixture();
+  // 真稿形状：binding 写的 open-link(key='link') 落在 dropmenu 展平行上（配置来源不是
+  // figma 命名），compile 后节点携带 action；因为没有 langs/implicitClick，classify 为
+  // language 且 semantic 空 → needs_b2 语言义务行。人答旧键 'link'（B2 当时接受）。
+  const flat = inventory.nodes.find((node) => node.id === 'Idm1;row0');
+  delete flat.implicitClick;
+  flat.action = { type: 'open-link', key: 'link', url: null, source: 'config.bindings:action' };
+  const first = derive(inventory);
+  const row = first.obligations.find((item) => item.kind === 'language-action'
+    && item.subject.id === 'Idm1;row0' && !item.evidence?.via);
+  assert.ok(row, 'binding 写的语言行进通用语言义务投影');
+  assert.equal(row.status, 'needs_b2', '无 langs 语义先出卡');
+  assert.equal(row.evidence.key, 'link', '事实保留原 compile 键');
+  // 存量答案：旧业务键 'link'，basis 匹配证明主体同一
+  const legacy = { key: 'link', identity: 'cn', url: null };
+  const migrated = derive(inventory, { dataContract: { obligations: {
+    [row.id]: { basis: row.basis, value: legacy },
+  } } });
+  const replayed = migrated.obligations.find((item) => item.id === row.id);
+  assert.equal(replayed.status, 'determined', '存量答案仍能落定');
+  const canonical = languageLinkKey({ id: 'Idm1;row0', scope: 'page' });
+  assert.ok(canonical.startsWith('language-'));
+  assert.equal(replayed.contract.key, canonical, '合同键规范化为渲染散列键，C2 键共享断言一致');
+  assert.equal(replayed.contract.identity, 'cn', 'identity 原样保留');
+  assert.equal(replayed.contract.url, null, 'url 原样保留');
+  assert.equal(replayed.evidence.legacyKey, 'link', '原键进 evidence.legacyKey 审计');
+});
+
+test('写键校验：language-action 卡答案必须是散列键，业务键与错别字拒绝', () => {
+  const { inventory } = dropmenuFixture();
+  const flat = inventory.nodes.find((node) => node.id === 'Idm1;row0');
+  delete flat.implicitClick;
+  flat.action = { type: 'open-link', key: 'link', url: null, source: 'config.bindings:action' };
+  const first = derive(inventory);
+  const row = first.obligations.find((item) => item.kind === 'language-action'
+    && item.subject.id === 'Idm1;row0' && !item.evidence?.via);
+  const card = obligationCards(first).find((c) => c.object === 'language-action' && c.obligationId === row.id);
+  assert.ok(card, '出语言卡');
+  const canonical = languageLinkKey({ id: 'Idm1;row0', scope: 'page' });
+  assert.equal(checkObligationAnswer(card, { key: 'link', identity: 'cn', url: null }, []), false,
+    '业务键 answer 写键阶段拒绝，不再进配置');
+  assert.equal(checkObligationAnswer(card, { key: 'language-typo', identity: 'cn', url: null }, []), false,
+    '错别字键拒绝');
+  assert.equal(checkObligationAnswer(card, { key: canonical, identity: 'cn', url: null }, []), true,
+    '散列键 answer 合法');
+  // 写入正确答案后回放：合同键就是散列键，不需要迁移
+  const settled = derive(inventory, { dataContract: { obligations: {
+    [row.id]: { basis: row.basis, value: { key: canonical, identity: 'cn', url: null } },
+  } } });
+  const replayed = settled.obligations.find((item) => item.id === row.id);
+  assert.equal(replayed.status, 'determined');
+  assert.equal(replayed.contract.key, canonical);
+  assert.equal(replayed.evidence.legacyKey, undefined, '正确键不触发迁移审计');
+});
+
+test('写键校验：switch-language 的 open-link 键必须是散列键', () => {
+  const { inventory } = dropmenuFixture();
+  const first = derive(inventory);
+  const card = obligationCards(first).find((c) => c.object === 'variant-action' && c.locations[0].nodeId === 'row4');
+  const option = card.options.find((item) => item.id === 'switch-language');
+  assert.equal(checkObligationAnswer(card, { ...option.value, key: 'link', locale: 'ko' }, []), false,
+    '手动覆盖为业务键拒绝');
+  assert.equal(checkObligationAnswer(card, { ...option.value, locale: 'ko' }, []), true,
+    '卡面预填散列键仍合法');
 });

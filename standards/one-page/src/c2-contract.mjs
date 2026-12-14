@@ -18,6 +18,11 @@ export function c2NodeView(inventory, baseLanguage) {
   const byId = new Map(nodes.map((node) => [node.id, node]));
   const visible = (node) => {
     if (node?.status !== 'determined') return false;
+    // img/ 组件集 lang 轴变体根在定义域（component-set: scope）——langs 标注是「这颗
+    // 变体属于哪个语言」的替换索引，不是页面可见性（2026-12-13 用户口径）：它从不直接
+    // 进基础语言页渲染，但所有合法语言变体都必须导出，供 E 外语页替换。若按页面可见性
+    // 链过滤，en/kr/tw 变体永不出图，missingImages 闸会变成永远拦死。
+    if (node.scope && String(node.scope).startsWith('component-set:')) return true;
     const seen = new Set();
     for (let current = node; current; current = byId.get(current.parentId)) {
       if (seen.has(current.id) || current.langs?.length && !current.langs.includes(baseLanguage)) return false;

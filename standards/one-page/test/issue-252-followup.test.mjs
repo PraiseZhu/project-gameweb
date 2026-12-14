@@ -27,7 +27,7 @@ test('嵌套按钮提示：页面或弹窗已引用的母版不再列出，没�
   assert.equal(ids.includes('only-master'), true);
 });
 
-test('答案过期按图层是否还在、文字是否变化重判，名字只折叠空白，已标过期的不自动恢复', () => {
+test('答案过期按图层是否还在、文字是否变化重判，名字只折叠空白，stale 位置重现且身份未变时复活（2026-12-14 B 任务）', () => {
   const text = (id, name, characters) => ({ id, name, text: { characters } });
   const inventories = { pc: { nodes: [
     text('space', '11/07    -      11/08@field=date', '11/07 - 11/08'),
@@ -48,7 +48,9 @@ test('答案过期按图层是否还在、文字是否变化重判，名字只�
     ['comp', row('obligation', loc('comp', 'copy/comp', '原文')), false],
     ['space', row('data-pc-2', loc('space', '11/07 - 11/08', '11/07 - 11/08')), false],
     ['gap', row('text', loc('gap', 'copy/gap', 'a  b')), true],
-    ['gone', row('gone', loc('missing', 'copy/gone', '旧')), true],
+    // 范围闸（2026-12-13 用户决定）：active 且整体消失的答案不标失效、原样保留——
+    // 双阶段共享 config 下无法与「属于另一阶段 run」区分。
+    ['gone', row('gone', loc('missing', 'copy/gone', '旧')), false],
     ['edited', row('text', loc('edited', 'copy/edited', '旧文字')), true],
     ['renamed', row('text', loc('renamed', '11/07 - 11/08', '同样')), true],
     ['kept', row('kept', loc('back', 'copy/back', '还在'), 'stale'), true],
@@ -59,10 +61,14 @@ test('答案过期按图层是否还在、文字是否变化重判，名字只�
     staticCopy: {},
     dynamicNeeded: {},
   }, inventories);
-  assert.deepEqual(cases.filter(([, , stale]) => stale).map(([key]) => key), result.stale.map((item) => item.key));
-  assert.equal(result.answers.kept.status, 'stale');
-  assert.equal(result.answers.gone.status, 'stale');
-  assert.equal(result.answers.still.status, 'stale');
+  // kept 在 2026-12-14 B 任务后复活：stale + 全部位置重新 live + 身份未变 → active。
+  // 它从 stale 名单里消失，不再是「已标过期的不自动恢复」——复活正是新语义要求。
+  const staleKeys = cases.filter(([key, , stale]) => stale && key !== 'kept').map(([key]) => key);
+  assert.deepEqual(staleKeys, result.stale.map((item) => item.key));
+  assert.equal(result.answers.kept.status, 'active', 'stale+live+身份未变复活（2026-12-14 B 任务）');
+  assert.ok((result.revived || []).some((item) => item.key === 'kept'), '复活进 revived 名单');
+  assert.equal(result.answers.gone.status ?? 'active', 'active');
+  assert.equal(result.answers.still.status, 'stale', 'stale+位置仍消失保持 stale');
 });
 
 test('组件集指示条能选页面上的同集实例，页面层候选不变，集外归属仍拒绝', () => {

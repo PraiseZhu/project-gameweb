@@ -9,6 +9,7 @@ import { pairEnds } from './same-modules.mjs';
 import { problemsFromInventories, problem } from './problems.mjs';
 import {
   buildButtonQuestions,
+  buildVisibilityQuestions,
   buildCarouselQuestions,
   buildTabQuestions,
   numberCards,
@@ -300,6 +301,204 @@ function answerIdentityChanged(row, inventories) {
   return false;
 }
 
+// 稳定特征键（2026-12-13 用户决定：节点变化后的答案迁移）：节点 id 在设计迭代间
+// 不稳定（移动/重建即换 id），但「图层名（去 @ 标注）+ role + 祖先路径 + 端」是
+// 设计意图的稳定投影；文本节点的 characters 再加一层。迁移只允许唯一匹配。
+export function stableNodeKey(node, end) {
+  const baseName = collapsedName(String(node.name || '').split('@')[0]);
+  const ancestors = (node.ancestorNames || []).slice(1).map((name) => collapsedName(String(name).split('@')[0]));
+  return JSON.stringify([end, node.role ?? null, baseName, ancestors, node.text?.characters ?? null]);
+}
+
+function stableLocationKey(loc, end) {
+  return JSON.stringify([end, null, String(loc.name || '').split('@')[0], null, loc.characters ?? null]);
+}
+
+export function buildStableIndex(inventories) {
+  // stableKey → 候选节点数组（跨端分开：end 参与键）；与 markStale 同口径走 liveNodes。
+  const index = new Map();
+  for (const [end, inv] of Object.entries(inventories || {})) {
+    for (const node of liveNodes(inv)) {
+      if (!node?.id || !node.name) continue;
+      const key = stableNodeKey(node, end);
+      if (!index.has(key)) index.set(key, []);
+      index.get(key).push(node);
+    }
+  }
+  return index;
+}
+
+function migrateGoneAnswers(meta, config, inventories, ownership = {}) {
+  // 双阶段共享 config（同一 Figma 文件的不同 run 共用 projects/<file>-<node>/config.json）
+  // 与设计迭代同构：旧答案绑的 nodeId 在本 run 清单中不存在。处理方式按稳定性分三类：
+  // 1. 唯一稳定匹配 → 迁移：答案 locations 与 config.bindings 的 ref 换成新 nodeId，
+  //    迁移记录写进 meta.migrations（可审计：旧 id → 新 id + 依据键）。
+  // 2. 无匹配或匹配不唯一 → 原样保留：不能判定属于本 run（很可能属于另一阶段的 run，
+  //    删除就是互相清空——2026-12-13 用户必修点），也避免误删真正消失的节点答案。
+  // 3. 一个答案内部分位置可迁移、部分不可 → 整体不动（半迁移状态无法审计）。
+  const answers = { ...(meta.answers || {}) };
+  const live = new Set();
+  for (const inv of Object.values(inventories || {})) {
+    for (const node of liveNodes(inv)) {
+      if (node?.id) live.add(node.id);
+    }
+  }
+  const stable = buildStableIndex(inventories);
+  const migrations = [...(meta.migrations || [])];
+  const bindings = config.bindings && typeof config.bindings === 'object' ? { ...config.bindings } : config.bindings;
+  let changed = false;
+  const records = [];
+  // name 键答案的重绑（2026-12-14 B 任务，语义键）：`name:<role>/<label>` 的答案
+  // 业务对象是「这个按钮」不是「这个 nodeId」——跨 run 同名同 role 按钮是同一业务对象，
+  // 换 run 不该重问（左 run 答过 btn/充值，右 run 的 btn/充值就是同一个）。从严条件：
+  //   全部位置消失 + 每端 live 同名候选唯一 + 占用闸 + 批次级唯一。不满足就不动。
+  // 节点专属键（component:/node:）不走这条通道——跨 run 挪用节点答案即 08:59 事故。
+  const nameKeyedAnswers = Object.entries(answers).filter(([, row]) =>
+    String(row?.componentKey || '').startsWith('name:'));
+  const nameKeyedLocations = new Map();
+  if (nameKeyedAnswers.length) {
+    for (const [end, inv] of Object.entries(inventories || {})) {
+      for (const node of liveNodes(inv)) {
+        if (!node?.id || !node.name || !node.role) continue;
+        const scope = String(node.scope || 'page');
+        if (scope.startsWith('component')) continue;
+        const semantic = 'name:' + node.role + '/' + String(node.label ?? node.name).split('@')[0];
+        if (!nameKeyedLocations.has(semantic)) nameKeyedLocations.set(semantic, new Map());
+        const byEnd = nameKeyedLocations.get(semantic);
+        if (!byEnd.has(end)) byEnd.set(end, []);
+        byEnd.get(end).push(node);
+      }
+    }
+  }
+  // 批次级目标占用表（2026-12-14 A 补强）：一个 live 节点同轮最多承接一个答案的迁移。
+  // 同形多实例（如日历按钮列表）的多个源同轮收敛到同一目标时，整批对撞者都不迁——
+  // 单个节点不可能同时是多个答案的唯一后裔，这是批量歧义而非唯一匹配。
+  const claimedTargets = new Map();
+  for (const [key, row] of Object.entries(answers)) {
+    // stale 答案同样允许迁移复活（2026-12-14 B 任务：设计迭代只换 nodeId 时，
+    // 旧答案被误判 stale 后若没有复活通道就会反复重发卡）。归属闸在下——
+    // 跨 run 的 stale 对象没有历史证据，永远到不了迁移一步，不存在乒乓激活。
+    const locs = (row.locations || []).filter((loc) => loc?.nodeId);
+    if (!locs.length) continue;
+    const goneLocs = locs.filter((loc) => !live.has(loc.nodeId));
+    if (!goneLocs.length) continue;
+    // 归属闸（2026-12-14 数据损坏修复，必修）：迁移的源必须证明属于本 run——
+    // 消失位置的 nodeId 至少一个出现在本 run 历史的 inventory 里（设计迭代是
+    // 同 run 内 v1→v2，旧 id 必然在更早轮次的清单中）。共享 config 的另一阶段 run
+    // 的同形节点从来不在本 run 历史里，直接跳过——否则右 run 会把左 run 的答案
+    // 抢绑到自己的同形节点上，两阶段乒乓互清（08:59 事故）。
+    // 未提供历史（测试/直调）时按保守口径：有历史信息才迁，没有不迁。
+    // name 键答案：语义重绑（归属闸不适用——它按节点谱系设计，而 name 键的合法性来自业务语义）。
+    if (String(row?.componentKey || '').startsWith('name:')) {
+      const semanticKey = row.componentKey;
+      const byEnd = nameKeyedLocations.get(semanticKey);
+      if (!byEnd) continue;
+      const mapping = new Map();
+      let uniqueOk = true;
+      for (const loc of goneLocs) {
+        if (mapping.has(loc.nodeId)) continue;
+        const candidates = byEnd.get(loc.end) || [];
+        if (candidates.length !== 1) { uniqueOk = false; break; }
+        const target = candidates[0];
+        const occupied = Object.entries(answers).some(([otherKey, other]) => otherKey !== key
+          && other?.status !== 'stale'
+          && (other.locations || []).some((l) => l?.nodeId === target.id));
+        if (occupied) { uniqueOk = false; break; }
+        const claimedBy = claimedTargets.get(target.id);
+        if (claimedBy && claimedBy !== key) { uniqueOk = false; break; }
+        mapping.set(loc.nodeId, { to: target.id, basis: 'name-key:' + semanticKey });
+      }
+      if (!uniqueOk || !mapping.size) continue;
+      for (const entry of mapping.values()) claimedTargets.set(entry.to, key);
+      const nextLocs = (row.locations || []).map((loc) => {
+        if (!loc?.nodeId || !mapping.has(loc.nodeId)) return loc;
+        const entry = mapping.get(loc.nodeId);
+        return { ...loc, nodeId: entry.to, ref: loc.ref?.startsWith('node:') ? 'node:' + entry.to : loc.ref };
+      });
+      answers[key] = { ...row, locations: nextLocs, status: 'active' };
+      changed = true;
+      for (const [from, entry] of mapping) {
+        records.push({ answerKey: key, cardId: row.cardId ?? null, from, to: entry.to, basis: entry.basis });
+        if (bindings) {
+          for (const prefix of ['node:', 'component:']) {
+            const oldRef = prefix + from;
+            if (Object.prototype.hasOwnProperty.call(bindings, oldRef)) {
+              const newRef = prefix + entry.to;
+              if (!Object.prototype.hasOwnProperty.call(bindings, newRef)) {
+                bindings[newRef] = bindings[oldRef];
+              }
+              delete bindings[oldRef];
+            }
+          }
+        }
+      }
+      continue;
+    }
+    const historyNodeIds = ownership.historyNodeIds;
+    if (!(historyNodeIds instanceof Set) || !goneLocs.some((loc) => historyNodeIds.has(loc.nodeId))) continue;
+    if (goneLocs.length !== locs.length) {
+      // 部分存活部分消失：同一答案跨端/跨实例，消失端按同一逻辑单独尝试迁移。
+    }
+    const mapping = new Map();
+    let allUnique = true;
+    for (const loc of goneLocs) {
+      if (mapping.has(loc.nodeId)) continue;
+      const candidates = [];
+      for (const [stableKey, nodes] of stable.entries()) {
+        const [end, , name, , characters] = JSON.parse(stableKey);
+        if (end !== loc.end) continue;
+        if (name !== collapsedName(String(loc.name || '').split('@')[0])) continue;
+        // 文本位置用 characters 加固匹配（无 characters 的位置只靠名字+祖先路径）。
+        // characters 只在双方都有值时参与相等性：卡上 locations 常带展示性文案，
+        // 而对象级节点（btn//modal/）在清单里没有 characters 字段，强制相等会永远匹配不上。
+        if (loc.characters != null && characters != null && characters !== loc.characters) continue;
+        for (const node of nodes) candidates.push({ node, stableKey });
+      }
+      const unique = candidates.length === 1 ? candidates[0] : null;
+      if (!unique) { allUnique = false; break; }
+      // 占用闸：迁移目标已被另一条有效答案的位置占用时，迁入会让两条答案同时
+      // 指向同一节点，归属歧义化——不准迁（跨 run 同形节点的乒乓防护）。
+      const occupied = Object.entries(answers).some(([otherKey, other]) => otherKey !== key
+        && other?.status !== 'stale'
+        && (other.locations || []).some((loc) => loc?.nodeId === unique.node.id));
+      if (occupied) { allUnique = false; break; }
+      // 批次级占用：同轮已有一个答案声明了这个目标——第二个声明者整答不迁。
+      const claimedBy = claimedTargets.get(unique.node.id);
+      if (claimedBy && claimedBy !== key) { allUnique = false; break; }
+      mapping.set(loc.nodeId, { to: unique.node.id, basis: unique.stableKey });
+    }
+    if (!allUnique || !mapping.size) continue;
+    for (const entry of mapping.values()) claimedTargets.set(entry.to, key);
+    const nextLocs = (row.locations || []).map((loc) => {
+      if (!loc?.nodeId || !mapping.has(loc.nodeId)) return loc;
+      const entry = mapping.get(loc.nodeId);
+      return { ...loc, nodeId: entry.to, ref: loc.ref?.startsWith('node:') ? 'node:' + entry.to : loc.ref };
+    });
+    // 迁移成功的答案恢复 active（以迁移为先：能唯一换绑即视为未删——2026-12-13 用户决定）。
+    answers[key] = { ...row, locations: nextLocs, status: 'active' };
+    changed = true;
+    for (const [from, entry] of mapping) {
+      records.push({ answerKey: key, cardId: row.cardId ?? null, from, to: entry.to, basis: entry.basis });
+      if (bindings) {
+        // node:/component: 两种键位都要迁（组件级绑定键用 component: 前缀）。
+        for (const prefix of ['node:', 'component:']) {
+          const oldRef = prefix + from;
+          if (Object.prototype.hasOwnProperty.call(bindings, oldRef)) {
+            const newRef = prefix + entry.to;
+            if (!Object.prototype.hasOwnProperty.call(bindings, newRef)) {
+              bindings[newRef] = bindings[oldRef];
+            }
+            delete bindings[oldRef];
+          }
+        }
+      }
+    }
+  }
+  if (records.length) migrations.push({ at: new Date().toISOString(), records });
+  const activatedKeys = [...new Set(records.map((rec) => rec.answerKey).filter(Boolean))];
+  return { answers, migrations, bindings, changed, migratedCount: records.length, activatedKeys };
+}
+
 export function markStaleAnswers(meta, inventories) {
   const live = new Set();
   for (const inv of Object.values(inventories || {})) {
@@ -311,10 +510,25 @@ export function markStaleAnswers(meta, inventories) {
   const stale = [];
   const staticCopy = { ...(meta.staticCopy || {}) };
   const dynamicNeeded = { ...(meta.dynamicNeeded || {}) };
+  const revived = [];
   for (const [key, row] of Object.entries(answers)) {
     const ids = (row.locations || []).map((item) => item.nodeId).filter(Boolean);
     if (!ids.length) continue;
     const gone = ids.every((id) => !live.has(id));
+    // stale 复活（2026-12-14 B 任务）：位置重新全部 live 且身份未变的 stale 答案恢复 active。
+    // 这覆盖「被另一阶段 run 陈化的本 run 对象回到本 run 视野」——节点都在，它不是噪声。
+    // 身份变化（名/文案对不上）的不复活——那才是真的设计意图变了。
+    if (row.status === 'stale' && !gone && !answerIdentityChanged(row, inventories)) {
+      answers[key] = { ...row, status: 'active' };
+      revived.push({ key, object: row.object ?? key });
+      continue;
+    }
+    // 范围闸（2026-12-13 用户必修点）：全部位置都消失的答案，若没有任何位置在本 run
+    // 清单中存活，视为不属于本 run 的对象（另一阶段 run 的节点），原样保留——不得作废、
+    // 不得清 bindings。能走进 stale 的只剩「部分存活」或「迁移后仍不一致」的本 run 对象。
+    // 已 stale 的卡（main 语义）即便全消失也保持 stale 不变——它已经被陈化过，与本 run
+    // 的对象身份无关，不属于范围闸要保护的「active 被误伤」情形。
+    if (gone && row.status !== 'stale') continue;
     if (!(gone || answerIdentityChanged(row, inventories) || row.status === 'stale')) continue;
     answers[key] = { ...row, status: 'stale' };
     stale.push({ key, object: row.object ?? key });
@@ -329,7 +543,7 @@ export function markStaleAnswers(meta, inventories) {
       }
     }
   }
-  return { answers, stale, staticCopy, dynamicNeeded };
+  return { answers, stale, revived, staticCopy, dynamicNeeded };
 }
 
 function reconcileDynamicNeeded(dynamicNeeded, inventories) {
@@ -393,26 +607,41 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
         returnTo: '工具',
       }));
     }
+    const headerRows = identified.autoSegments?.length
+      ? identified.autoSegments.map((seg) => seg.row)
+      : [0];
     questions.push({
       type: 'l10n-columns',
       object: '翻译表语言列',
       componentKey: 'l10n-columns',
       locations: [],
       options: [
-        ...identified.columns.map((col) => ({ id: `col-${col.index}`, lang: col.lang, header: col.header, index: col.index })),
-        ...identified.unknown.map((col) => ({ id: `col-${col.index}`, lang: null, header: col.header, index: col.index })),
+        ...(identified.autoSegments ?? []).flatMap((seg) => seg.columns.flatMap((col) => col.indices.map((index) => ({
+          id: `col-${seg.row}-${index}`,
+          lang: col.lang,
+          header: col.header,
+          index,
+          row: seg.row,
+          // sheetRow 是 1-based 飞书行号（row 是 0-based values 索引），卡片展示用。
+          sheetRow: seg.row + 1,
+        })))),
+        ...identified.columns.map((col) => ({ id: `col-0-${col.index}`, lang: col.lang, header: col.header, index: col.index, row: 0 })),
+        ...identified.unknown.map((col) => ({ id: `col-${col.row ?? 0}-${col.index}`, lang: null, header: col.header, index: col.index, row: col.row ?? 0 })),
         ...identified.duplicates.flatMap((row) => row.columns.map((col) => ({
-          id: `col-${col.index}`,
+          id: `col-0-${col.index}`,
           lang: row.lang,
           header: col.header,
           index: col.index,
+          row: 0,
           duplicate: true,
         }))),
       ],
       suggested: null,
-      prompt: '表头语言列无法唯一识别，请确认每列对应哪种语言（同一语言多列请勾选本次使用的列）。',
+      prompt: identified.segmented
+        ? '表头按段识别，无法唯一确认。请对每段表头标注各列语言（认不出的列标记 skip）；同一语言占两列的保留两列。'
+        : '表头语言列无法唯一识别，请确认每列对应哪种语言（同一语言多列请勾选本次使用的列）。',
       splitAllowed: false,
-      fingerprint: sha256Hex({ type: 'l10n-columns', headers: unwrapped.values[0] }),
+      fingerprint: sha256Hex({ type: 'l10n-columns', headers: headerRows.map((row) => unwrapped.values[row] ?? []) }),
     });
     return { questions, translations, problems };
   }
@@ -429,13 +658,15 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
       locations: [],
       options: titleBatches.map((batch) => ({
         id: batch.id,
-        label: batch.maybeBody ? `${batch.title}（也可能是未翻译的正文）` : batch.title,
+        // label 里行号用 1-based 表格行号（与飞书行号一致）：内部 start/end 是 0-based
+        // values 索引，差 1 行——2026-12-14 D 任务，空行被当成表头就是 0/1-based 看错。
+        label: `${batch.maybeBody ? `${batch.title}（也可能是未翻译的正文）` : batch.title}｜第 ${batch.row + 1} 行起`,
         start: batch.start,
         end: batch.end,
         maybeBody: Boolean(batch.maybeBody),
       })),
       suggested: null,
-      prompt: '请勾选本次用作段落标题的行。源列里只有一格字的行也可能是还没翻译的正文；没勾选的仍按正文对翻译。',
+      prompt: '请勾选本次用作段落标题的行（行号是飞书表格里的行号，从 1 开始）。源列里只有一格字的行也可能是还没翻译的正文；没勾选的仍按正文对翻译。',
       splitAllowed: false,
       fingerprint: batchFingerprint,
     });
@@ -447,6 +678,7 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
   const matched = matchTranslations({
     values: unwrapped.values,
     columns: identified.columns,
+    segments: identified.segments ?? null,
     batches,
     selectedBatchIds: selectedIds,
     texts,
@@ -528,6 +760,7 @@ export function collectB2({
   l10nSnapshot = null,
   configDir = null,
   fontDiscovery,
+  priorNodeIds = null,
 } = {}) {
   const working = structuredClone(config || {});
   if (working.bindings) {
@@ -554,10 +787,19 @@ export function collectB2({
 
   let compiled = recompile(snapshot, working, scope.platform);
   const meta = metaOf(working);
-  const stale = markStaleAnswers(meta, compiled.inventories);
+  // 节点变化后的答案迁移（2026-12-13 用户决定）：先于 stale 判定执行——能唯一迁的
+  // 直接换绑新 nodeId（含 bindings 改写与审计记录），迁不动的全消失位置由范围闸原样保留。
+  const migration = migrateGoneAnswers(meta, working, compiled.inventories, { historyNodeIds: priorNodeIds });
+  if (migration.changed) {
+    working.meta = { ...meta, answers: migration.answers, migrations: migration.migrations };
+    if (migration.bindings) working.bindings = migration.bindings;
+    compiled = recompile(snapshot, working, scope.platform);
+  }
+  const metaAfterMigration = metaOf(working);
+  const stale = markStaleAnswers(metaAfterMigration, compiled.inventories);
   if (stale.stale.length) {
     working.meta = {
-      ...meta,
+      ...metaAfterMigration,
       answers: stale.answers,
       staticCopy: stale.staticCopy,
       dynamicNeeded: stale.dynamicNeeded,
@@ -571,13 +813,49 @@ export function collectB2({
       }
     }
     compiled = recompile(snapshot, working, scope.platform);
-  } else if (Object.keys(meta).length) {
+  } else if (Object.keys(metaAfterMigration).length) {
     working.meta = {
-      ...meta,
+      ...metaAfterMigration,
       answers: stale.answers,
       staticCopy: stale.staticCopy ?? meta.staticCopy,
       dynamicNeeded: stale.dynamicNeeded ?? meta.dynamicNeeded,
     };
+  }
+
+  // 复活绑定重建（2026-12-14 B 任务）：stale 陈化会清掉 loc.ref 的 bindings，
+  // 复活恢复 active 后必须把答案 value 对应的效果绑回去——否则答案活着但失效，
+  // 等于没答。重建只覆盖答案类型能唯一定值的两类（button-action / language-visibility），
+  // 其余类型保守不建（宁缺毋滥，错绑比缺绑难查）。重建记录进 meta.migrations 可审计。
+  const rebuildKeys = [...new Set([
+    ...(stale.revived || []).map((item) => item.key),
+    ...(migration.activatedKeys || []),
+  ])];
+  if (rebuildKeys.length) {
+    if (!working.bindings) working.bindings = {};
+    const rebuildRecords = [];
+    for (const rebuildKey of rebuildKeys) {
+      const item = { key: rebuildKey };
+      const answer = stale.answers[item.key] ?? migration.answers?.[item.key];
+      const value = answer?.value;
+      if (!value || typeof value !== 'object') continue;
+      for (const loc of answer.locations || []) {
+        if (!loc?.nodeId) continue;
+        const ref = 'node:' + loc.nodeId;
+        if (answer.type === 'button-action' && value.choice === 'open-link') {
+          working.bindings[ref] = { ...(working.bindings[ref] || {}), action: { type: 'open-link', key: value.linkKey ?? null, url: value.url ?? null } };
+          rebuildRecords.push({ answerKey: item.key, ref, action: 'binding-rebuilt-open-link', linkKey: value.linkKey ?? null });
+        } else if (answer.type === 'language-visibility' && Array.isArray(value.hiddenInLocales)) {
+          working.bindings[ref] = { ...(working.bindings[ref] || {}), visibility: { hiddenInLocales: value.hiddenInLocales } };
+          rebuildRecords.push({ answerKey: item.key, ref, action: 'binding-rebuilt-visibility' });
+        }
+      }
+    }
+    if (rebuildRecords.length) {
+      const migrations = [...((working.meta || metaAfterMigration).migrations || [])];
+      migrations.push({ at: new Date().toISOString(), kind: 'revival-binding-rebuild', records: rebuildRecords });
+      working.meta = { ...(working.meta || metaAfterMigration), migrations };
+    }
+    compiled = recompile(snapshot, working, scope.platform);
   }
 
   const reusedFonts = autoReuseFonts(working.fonts, compiled.inventories, configDir, scope.languages, scope.baseLanguage, working.fontSubstitutions);
@@ -591,6 +869,7 @@ export function collectB2({
   const splitKeys = new Set(meta.splitKeys || []);
   const liveMeta = working.meta || {};
   const button = buildButtonQuestions(compiled.inventories, {
+    answeredKeys: answeredKeysFromMeta(liveMeta, 'button-action'),
     splitKeys,
     crossEnd: meta.crossEnd || {},
   });
@@ -712,7 +991,21 @@ export function collectB2({
   }));
   const langVariants = missingLangVariants(compiled.inventories, scope.languages);
 
+  // 已答不再发卡（2026-12-14 B 任务）：active 的 language-visibility 答案，
+  // 其 locations 的 ref 键集合传给 answeredRefs。跨 run 的对象在右 run 清单里
+  // 对不上节点，不影响本 run 的判定。
+  const visibilityAnsweredRefs = new Set();
+  for (const row of Object.values(liveMeta.answers || {})) {
+    if (row?.status === 'stale') continue;
+    if (row.type !== 'language-visibility') continue;
+    for (const loc of row.locations || []) {
+      if (loc?.nodeId) visibilityAnsweredRefs.add('node:' + loc.nodeId);
+      if (loc?.ref) visibilityAnsweredRefs.add(loc.ref);
+    }
+  }
+  const visibility = buildVisibilityQuestions(compiled.inventories, { baseLanguage: scope.baseLanguage, answeredRefs: visibilityAnsweredRefs });
   const rawQuestions = sortQuestions([
+    ...visibility.questions,
     ...obligationCards(obligations),
     ...l10n.questions,
     ...button.questions,
@@ -864,6 +1157,7 @@ export function collectB2({
     result,
     auto: { links: linkPatch.added, motions: motionPatch.applied },
     stale: stale.stale,
+    migrations: migration.migrations,
     fontBlockers,
     fontInputs: fontCheck.fontInputs,
     designProblems,

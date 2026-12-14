@@ -88,6 +88,47 @@ function loadB1Materials(b1) {
   return { snapshot, scope, extract: b1.extract, stagePath: b1.stagePath, record: b1.record };
 }
 
+function collectPriorNodeIds(dir, currentB1) {
+  const ids = new Set();
+  // 当前轮次目录名从成果路径推（b1.r<N>/inventory-pc.json），推不出就保守不排除——
+  // 消失位置本来就不在当前清单里，多扫一轮不改变结论，只是稍慢。
+  const currentRoundDir = (() => {
+    const sample = currentB1?.extract?.artifacts?.inventories?.pc?.path ?? currentB1?.extract?.artifacts?.inventories?.mobile?.path;
+    if (typeof sample !== 'string') return null;
+    const parts = sample.replace(/\\/g, '/').split('/');
+    const hit = parts.find((part) => /^b1\.r\d+$/.test(part));
+    return hit ?? null;
+  })();
+  let entries = [];
+  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return ids; }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !/^b1\.r\d+$/.test(entry.name)) continue;
+    if (currentRoundDir && entry.name === currentRoundDir) continue;
+    const roundPath = join(dir, entry.name);
+    for (const file of ['inventory-pc.json', 'inventory-mobile.json']) {
+      const filePath = join(roundPath, file);
+      if (!existsSync(filePath)) continue;
+      try {
+        const inv = JSON.parse(readFileSync(filePath, 'utf8'));
+        const payload = inv.inventory ?? inv;
+        const walkNodes = (list) => {
+          for (const node of list || []) {
+            if (node?.id) ids.add(node.id);
+          }
+        };
+        walkNodes(payload.nodes);
+        for (const group of Object.values(payload.attachments || {})) {
+          for (const item of group || []) {
+            walkNodes(item.nodes);
+            for (const variant of item.variants || []) walkNodes(variant.nodes);
+          }
+        }
+      } catch { /* 坏的历史清单不作证据，跳过 */ }
+    }
+  }
+  return ids;
+}
+
 function loadL10n(path) {
   if (!path) return null;
   if (!existsSync(path)) {
@@ -133,9 +174,13 @@ async function runBSupplementInner(options) {
     ? loadL10n(options.l10nSnapshot)
     : (existsSync(join(dir, 'l10n-snapshot.json')) ? loadL10n(join(dir, 'l10n-snapshot.json')) : null);
 
+  // 迁移归属证据（2026-12-14 数据损坏修复）：本 run 早前轮次的 b1 清单节点 id 集合。
+  // 当前轮清单里的 id 不算（消失位置当然不在）；跨轮目录名按 b1.r<数字> 排序。
+  const priorNodeIds = collectPriorNodeIds(dir, b1);
   const collected = collectB2({
     snapshot: materials.snapshot,
     scope: materials.scope,
+    priorNodeIds,
     config: options.dynamicNaming === true ? {
       ...loaded.config,
       meta: { ...loaded.config.meta, dynamicNaming: { ...loaded.config.meta?.dynamicNaming, enabled: true } },

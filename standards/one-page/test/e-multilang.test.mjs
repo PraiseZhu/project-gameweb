@@ -18,7 +18,7 @@ import { isolatedOutputRoot, planAdjustments, runEBuild, verifyLocaleImage } fro
 import { fileHashes, languageFilterCases, measureLocale } from '../src/e-multilang/e-check.mjs';
 import { indexVisualFingerprints } from '../src/visual-fingerprint.mjs';
 import { auditCopy, checkedLocale, translationIndex } from '../src/e-multilang/locale-copy-audit.mjs';
-import { fitGroup, fitGroups, localeSelector, readLocaleLocks } from '../src/e-multilang/locale-css-fit.mjs';
+import { fitGroup, fitGroups, localeSelector, readLocaleLocks, boxCeiling } from '../src/e-multilang/locale-css-fit.mjs';
 import { localeConfig, localeHtml, localeRuntime, regionalActions } from '../src/e-multilang/locale-html.mjs';
 import { browserCaseMs, measureStage } from './browser-test-budget.mjs';
 import { approveF, previewF, routeEdit, stripF } from '../src/f-accept.mjs';
@@ -27,7 +27,8 @@ import { projectStrip } from '../src/f-strip-lang.mjs';
 import { targetRegion } from '../src/c-check/pixel-scope.mjs';
 import { verifyXdsiteChain } from './fixtures/xdsite-chain.mjs';
 import { runAutoOnePage } from '../src/orchestrator/auto-onepage.mjs';
-import { inspectRound, inspectSiteSource } from '../src/xdsite/build-preview-site.mjs';
+import { buildPreviewSite, inspectRound, inspectSiteSource } from '../src/xdsite/build-preview-site.mjs';
+import { approveXdsite } from '../src/xdsite/xdsite-record.mjs';
 import { runAScope } from '../src/a-scope.mjs';
 import { runBExtract } from '../src/b-extract.mjs';
 import { runBAnswer } from '../src/b-answer.mjs';
@@ -47,7 +48,13 @@ test('E：译文、缺字、占位符、RTL 和独立排版组失败闭锁', asy
   assert.deepEqual(fitGroup(grouped[0]).map(({ scale }) => scale), [.8,.8]);
   assert.deepEqual(fitGroup(grouped[1]), []);
   assert.throws(() => fitGroup([{ ...row, locked:true }]), /锁定/);
-  assert.throws(() => fitGroup([{ ...row, fontPx:11 }]), /底线/);
+  // 字号底线（2026-12-13 用户决定）：设计 ≥12px 的正文保持旧口径（12/13=.923>1 缩不动即停）；
+  // 设计本身 <12px 的小字 caption 绝对底线降为 10px——11px 可缩到 10px（floor .909<1 不抛）；
+  // 设计 12px 的行旧口径下就缩不动（floor 12/12=1），新口径同样停下。
+  // 8px 缩到 10px 还不够（floor 1.25>1）仍停下来报人。
+  assert.throws(() => fitGroup([{ ...row, fontPx:12 }]), /底线/);
+  assert.deepEqual(fitGroup([{ ...row, fontPx:11 }]).map(({ scale }) => scale), [10/11]);
+  assert.throws(() => fitGroup([{ ...row, fontPx:8 }]), /底线/);
   assert.equal(localeSelector('zh-TW','copy-1'), 'html:lang(zh-TW) #copy-1');
   assert.throws(() => localeSelector('en','broken input'), /锚点/);
   const translation = { end:'pc', nodeId:'1', characters:'首页', byLang:{ en:'A' } };
@@ -81,6 +88,159 @@ test('E Chromium：独立 HTML 同源骨架、纯文案替换、模板与精确�
       await assert.rejects(localeHtml(page, source, { ...locale, rows:[{ ...locale.rows[0], source:'wrong' }] }, 'zh-CN'), /漂移/);
     } finally { await browser.close(); }
   });
+
+// issue 2026-12-14：Figma 多行文案带 \r\n，HTML 解析归一成 \n 后 E 阶段严格比较必炸
+// （真数据 copy-3cd457d4f7314656 日历订阅弹窗两行说明）。合成稿带 \r\n 与裸 \r 各过一遍。
+test('E Chromium：\r\n 与裸 \r 多行文案按 HTML 归一规则比对与写回',
+  { skip:process.env.ONEPAGE_E_BROWSER !== '1', timeout:browserCaseMs }, async () => {
+    const { browser } = await launchChromium();
+    try {
+      const context = await browser.newContext({ serviceWorkers:'block' });
+      await context.route('**/*', (route) => route.abort());
+      const page = await context.newPage();
+      // HTML 源码里可以合法出现裸 \r / \r\n；浏览器 parse 后 text node 一律是 \n。
+      const source = '<!doctype html><html lang="zh-CN"><head><title>订阅\r\n说明</title><script src="js/config.js" defer></script></head>'
+        + '<body><h1 id="title"><span data-slogan-ink>订阅\r\n说明</span></h1>'
+        + '<p id="multi">第一行\r\n第二行</p><p id="bare">甲\r乙</p>'
+        + '<p id="lfonly">第一行\n第二行</p>'
+        + '<input id="phonetic" data-input-kind="phone" type="text" placeholder="請輸入手機號碼" aria-label="請輸入手機號碼">'
+        + '<input id="phonecrlf" data-input-kind="phone" type="text" placeholder="輸入\r\n號碼" aria-label="輸入\r\n號碼"></body></html>';
+      const rows = [
+        { id:'title', source:'订阅\r\n说明', text:'Subscribe\nNotes' },
+        { id:'multi', source:'第一行\r\n第二行', text:'Line one\r\nLine two' },
+        { id:'bare', source:'甲\r乙', text:'A\rB' },
+        { id:'lfonly', source:'第一行\n第二行', text:'LF one\nLF two' },
+        { id:'phonetic', source:'請輸入手機號碼', text:'Enter phone number' },
+        { id:'phonecrlf', source:'輸入\r\n號碼', text:'Enter\nnumber' },
+      ];
+      const html = await localeHtml(page, source, { lang:'en', tag:'en', images:[], rows }, 'zh-CN');
+      await page.setContent(html);
+      // 全部替换成功（未报漂移）且写回译文按同规则归一：成品 DOM 里没有 \r。
+      assert.equal(await page.locator('#multi').evaluate((node) => node.textContent), 'Line one\nLine two');
+      assert.equal(await page.locator('#bare').evaluate((node) => node.textContent), 'A\nB');
+      assert.equal(await page.locator('#lfonly').evaluate((node) => node.textContent), 'LF one\nLF two');
+      assert.equal(await page.title(), 'Subscribe Notes');
+      assert.equal(await page.locator('#phonetic').getAttribute('placeholder'), 'Enter phone number');
+      assert.equal(await page.locator('#phonetic').getAttribute('aria-label'), 'Enter phone number');
+      assert.equal(await page.locator('#phonecrlf').getAttribute('placeholder'), 'Enter\nnumber');
+      assert.ok(!html.includes('\r'), 'serialized 外语 HTML 不残留裸 \r');
+      // 真漂移仍要拦：source 与成品不相干时报漂移。
+      const drifted = '<!doctype html><html lang="zh-CN"><head><script src="js/config.js" defer></script></head>'
+        + '<body><p id="multi">完全不同</p></body></html>';
+      await assert.rejects(localeHtml(page, drifted, { lang:'en', tag:'en', images:[], rows:[rows[1]] }, 'zh-CN'), /漂移/);
+    } finally { await browser.close(); }
+  });
+
+// issue #253：语言可见性标注（B2 人确认 → config.bindings visibility → 清单投影 →
+// E 按语言排除节点与连带弹层，外语核验按「不该出现」验）。合成覆盖 open-modal 节点、
+// 静态节点、弹层跟随隐藏、全触发器口径、编译层校验。
+test('E：语言可见性归并——open-modal 节点、静态节点、弹层跟随与全触发器口径', async () => {
+  const { localeHiddenNodes } = await import('../src/e-multilang/locale-html.mjs');
+  const mk = (id, props = {}) => ({ id, role:'btn', scope:'page', ...props });
+  // open-modal 徽章按钮（真数据 btn/年龄 形状）+ 静态 copy 节点 + 弹层与内文。
+  const badge = mk('btn1', { hiddenInLocales:['tw','en','kr'], action:{ type:'open-modal', targets:[{ id:'modal1', scope:'page' }] } });
+  const staticCopy = mk('copy1', { role:'copy', hiddenInLocales:['en'] });
+  const modal = { id:'modal1', role:'modal', scope:'modal:modal1' };
+  const modalCopy = { id:'copy2', role:'copy', parentId:'modal1', ancestorIds:['modal1'] };
+  // 第二触发器：同一弹层别处还能开时，弹层不跟藏。
+  const opener = mk('btn2', { action:{ type:'open-modal', targets:[{ id:'modal2', scope:'page' }] } });
+  const opener2 = mk('btn3', { action:{ type:'open-modal', targets:[{ id:'modal2', scope:'page' }] } });
+  const modal2 = { id:'modal2', role:'modal', scope:'modal:modal2' };
+  const nodes = [badge, staticCopy, modal, modalCopy, opener, opener2, modal2];
+  const byEnd = { pc:new Map(nodes.map((node) => [node.id, node])) };
+  const meta = { ends:['pc'], baseLanguage:'cn' };
+  const scopeLanguages = ['cn','tw','en','kr'];
+  const tw = localeHiddenNodes({ byEnd, meta, lang:'tw', scopeLanguages });
+  assert.ok(tw.hiddenNodes.has('pc:btn1'), '标注按钮在 tw 隐藏');
+  assert.ok(tw.hiddenNodes.has('pc:modal1'), '唯一触发器隐藏的弹层连带隐藏');
+  assert.ok(!tw.hiddenNodes.has('pc:copy1'), 'copy1 只标 en，tw 不藏');
+  assert.ok(!tw.hiddenNodes.has('pc:modal2'), '另一触发器仍在，弹层不藏');
+  const en = localeHiddenNodes({ byEnd, meta, lang:'en', scopeLanguages });
+  assert.ok(en.hiddenNodes.has('pc:copy1'), '静态节点按标注隐藏');
+  assert.ok(en.hiddenNodes.has('pc:modal1'), 'en 也藏 badge，弹层跟藏');
+  // 触发器藏在弹层内的连锁隐藏。
+  const chain = [mk('outer-btn', { hiddenInLocales:['tw'], action:{ type:'open-modal', targets:[{ id:'outer', scope:'page' }] } }),
+    { id:'outer', role:'modal', scope:'modal:outer' },
+    mk('inner-btn', { parentId:'outer', ancestorIds:['outer'], action:{ type:'open-modal', targets:[{ id:'inner', scope:'page' }] } }),
+    { id:'inner', role:'modal', scope:'modal:inner' }];
+  const chained = localeHiddenNodes({ byEnd:{ pc:new Map(chain.map((node) => [node.id, node])) }, meta, lang:'tw', scopeLanguages });
+  assert.ok(chained.hiddenNodes.has('pc:inner'), '弹层内触发器跟藏后连锁藏内层弹层');
+  // 数据矛盾：含基础语言 / 范围外语言必须拒。
+  const bad = [mk('x', { hiddenInLocales:['cn'] })];
+  assert.throws(() => localeHiddenNodes({ byEnd:{ pc:new Map(bad.map((n) => [n.id, n])) }, meta, lang:'tw', scopeLanguages }), /基础语言/);
+  const bad2 = [mk('x', { hiddenInLocales:['jp'] })];
+  assert.throws(() => localeHiddenNodes({ byEnd:{ pc:new Map(bad2.map((n) => [n.id, n])) }, meta, lang:'tw', scopeLanguages }), /范围语言/);
+});
+
+test('E Chromium：语言可见性排除的节点在成品里 hidden+inert，简中骨架不变',
+  { skip:process.env.ONEPAGE_E_BROWSER !== '1', timeout:browserCaseMs }, async () => {
+    const { browser } = await launchChromium();
+    try {
+      const context = await browser.newContext({ serviceWorkers:'block' });
+      await context.route('**/*', (route) => route.abort());
+      const page = await context.newPage();
+      const source = '<!doctype html><html lang="zh-CN"><head><script src="js/config.js" defer></script></head>'
+        + '<body><button id="badge">适龄</button><p id="legal">适龄提示文本</p>'
+        + '<template><div id="modal-root"><p id="modal-copy">弹窗内容</p></div></template></body></html>';
+      const html = await localeHtml(page, source,
+        { lang:'tw', tag:'zh-TW', images:[], rows:[], excluded:['badge','legal','modal-root'] }, 'zh-CN');
+      await page.setContent(html);
+      // 排除节点与弹层根都 hidden+inert——「不该出现」的成品形态。
+      for (const sel of ['#badge', '#legal']) {
+        assert.equal(await page.locator(sel).evaluate((node) => node.hidden && node.inert), true, sel);
+      }
+      assert.equal(await page.locator('template').evaluate((node) => {
+        const el = node.content.querySelector('#modal-root');
+        return el.hidden && el.inert;
+      }), true, 'template 内弹层根');
+      // 内容仍在 DOM（保留原文），只是隐藏——不是删除。
+      assert.equal(await page.locator('#badge').textContent(), '适龄');
+      // 未排除语言不传 excluded 时骨架不变。
+      const cn = await localeHtml(page, source, { lang:'cn', tag:'zh-CN', images:[], rows:[], excluded:[] }, 'zh-CN');
+      assert.ok(!cn.includes('inert'), '简中页不出现 inert');
+    } finally { await browser.close(); }
+  });
+
+test('B2 语言可见性卡与 binding 投影：卡片作答写 bindings，compile 投影进清单并拒非法值', async () => {
+  const { compileOnePage } = await import('../../figma-naming/tool/src/onepage/compile.mjs');
+  const { applyAnswers } = await import('../src/apply-answers.mjs');
+  const { buildVisibilityQuestions } = await import('../src/questions.mjs');
+  // 卡片生成：稿上带 langs 声明的运行时节点出卡。
+  const invNode = { id:'n1', role:'btn', label:'年龄', scope:'page', langs:['cn'], status:'determined',
+    name:'btn/年龄@go=modal/x@lang=cn' };
+  const { questions } = buildVisibilityQuestions({ pc:{ nodes:[invNode], relations:[] } });
+  assert.equal(questions.length, 1);
+  assert.equal(questions[0].type, 'language-visibility');
+  // 答题：hide-in-locales 写 node 级 visibility 绑定。
+  const config = applyAnswers({ questions, answers:[{ id:questions[0].id, fingerprint:questions[0].fingerprint,
+    value:{ hiddenInLocales:['tw','en','kr'] } }] });
+  assert.deepEqual(config.bindings['node:n1'].visibility, { hiddenInLocales:['tw','en','kr'] });
+  // 空数组 = 所有语言显示，不写绑定。
+  const empty = applyAnswers({ questions, answers:[{ id:questions[0].id, fingerprint:questions[0].fingerprint,
+    value:{ hiddenInLocales:[] } }] });
+  assert.equal(empty.bindings?.['node:n1'], undefined);
+  // 非法值拒。
+  assert.throws(() => applyAnswers({ questions, answers:[{ id:questions[0].id, fingerprint:questions[0].fingerprint,
+    value:{ hiddenInLocales:['TW'] } }] }), /hiddenInLocales/);
+  assert.throws(() => applyAnswers({ questions, answers:[{ id:questions[0].id, fingerprint:questions[0].fingerprint,
+    value:{ hiddenInLocales:['tw','tw'] } }] }), /hiddenInLocales/);
+  // compile 投影：visibility binding 进清单 hiddenInLocales；非法形状被 BINDING 校验拒。
+  const fx = (id, name, children) => ({ id, name, type:'FRAME', children,
+    absoluteBoundingBox:{ x:0,y:0,width:100,height:100 } });
+  const document = fx('1:1','cn_pc',[fx('1:2','sec/1-首页',[fx('1:3','btn/年龄@go=modal/提示',[])]),
+    fx('1:9','modal/提示',[])]);
+  const inv = compileOnePage(document, { requestedNodeId:'1:1',
+    config:{ bindings:{ 'node:1:3':{ visibility:{ hiddenInLocales:['tw','en','kr'] } } } } });
+  assert.equal(inv.ok, true, JSON.stringify(inv.issues));
+  const node = inv.nodes.find((item) => item.id === '1:3');
+  assert.deepEqual(node.hiddenInLocales, ['tw','en','kr']);
+  const bad = compileOnePage(document, { requestedNodeId:'1:1',
+    config:{ bindings:{ 'node:1:3':{ visibility:{ hiddenInLocales:['xx'] } } } } });
+  assert.ok(bad.issues?.some((issue) => /VISIBILITY_CONFIG/.test(issue.code || issue.message || '')), JSON.stringify(bad.issues));
+  const badShape = compileOnePage(document, { requestedNodeId:'1:1',
+    config:{ bindings:{ 'node:1:3':{ visibility:'yes' } } } });
+  assert.ok(badShape.issues?.some((issue) => /VISIBILITY_CONFIG/.test(issue.code || issue.message || '')), JSON.stringify(badShape.issues));
+});
 
 const frame = (id, name, width, height, children, extra) => ({ id, name, type:'FRAME', children,
   absoluteBoundingBox:{ x:0,y:0,width,height }, ...extra });
@@ -204,7 +364,76 @@ test('E：素材尺寸、人工锁、地区动作及 H31 路径边界', () => {
     assert.equal(locale.rules.size,0);
     assert.deepEqual(locale.lists.adjustments,[]);
   }
-  assert.throws(() => planAdjustments(locale,[{ rows:[row] }],2), /两轮/);
+  assert.throws(() => planAdjustments(locale,[{ rows:[row] }],4), /四步用尽/);
+  // 适配链顺序（2026-12-13 用户决定）：box-grow → semantic-wrap → letter-spacing → font-scale。
+  {
+    const chain = { tag:'en',rules:new Set(),lists:{ adjustments:[] } };
+    const target = { id:'copy', end:'pc', screen:'one', parent:'block', role:'text', fontPx:16,fontLoaded:true,overflow:true, box:{ w:100,h:30 } };
+    chain.rows = [target];
+    const states = (extra = {}) => [{ rows:[{ ...target, ...extra }] }];
+    // 无 ceiling：跳过第 0 步，直接 semantic-wrap。
+    assert.ok(planAdjustments(chain, states(), 0).length);
+    assert.equal(chain.lists.adjustments.at(-1).kind, 'semantic-wrap');
+    // 第 1 步后仍溢出 → letter-spacing -0.02em。
+    assert.ok(planAdjustments(chain, states(), 1).length);
+    assert.equal(chain.lists.adjustments.at(-1).kind, 'letter-spacing');
+    assert.ok([...chain.rules].some((rule) => rule.includes('letter-spacing') && rule.includes('-0.02')));
+    // 第 2 步后仍溢出 → font-scale（fontPx 16 → 底线 max(.75, 12/16)=.75）。
+    assert.ok(planAdjustments(chain, states(), 2).length);
+    assert.equal(chain.lists.adjustments.at(-1).kind, 'font-scale');
+    assert.equal(chain.lists.adjustments.at(-1).scale, 0.75);
+    assert.ok([...chain.rules].some((rule) => rule.includes('font-size:calc(var(--font-size) * 0.75)')));
+  }
+  {
+    // 有 ceiling（设计上限）：第 0 步先按上限撑大，行打 grown 标记。
+    const chain = { tag:'en',rules:new Set(),lists:{ adjustments:[] } };
+    const target = { id:'copy', end:'pc', screen:'one', parent:'block', role:'text', fontPx:16,fontLoaded:true,overflow:true,
+      box:{ w:100,h:30 }, ceiling:{ w:140,h:48 } };
+    chain.rows = [target];
+    const states = () => [{ rows:[{ ...target }] }];
+    assert.ok(planAdjustments(chain, states(), 0).length);
+    assert.equal(chain.lists.adjustments.at(-1).kind, 'box-grow');
+    assert.equal(target.grown, true);
+    const growRule = [...chain.rules].find((rule) => rule.includes('width:calc(var(--width)'));
+    assert.ok(growRule && growRule.includes('* 1.4'), '按 ceiling/box 比例撑大');
+    assert.ok(growRule.includes('height:calc(var(--height) * 1.6'));
+    // 撑大后仍溢出（测量照 ceiling 阈值仍超）→ 进入 semantic-wrap。
+    assert.ok(planAdjustments(chain, states(), 1).length);
+    assert.equal(chain.lists.adjustments.at(-1).kind, 'semantic-wrap');
+  }
+  {
+    // 四步全部用尽（有 ceiling 的行走完 0~3 四步）：round=4 停下来报人。
+    const chain = { tag:'en',rules:new Set(),lists:{ adjustments:[] } };
+    const target = { id:'copy', end:'pc', screen:'one', parent:'block', role:'text', fontPx:16,fontLoaded:true,overflow:true,
+      box:{ w:100,h:30 }, ceiling:{ w:140 } };
+    chain.rows = [target];
+    const kinds = [];
+    for (const round of [0,1,2,3]) {
+      assert.ok(planAdjustments(chain, [{ rows:[{ ...target }] }], round).length);
+      kinds.push(chain.lists.adjustments.at(-1).kind);
+    }
+    assert.deepEqual(kinds, ['box-grow','semantic-wrap','letter-spacing','font-scale']);
+    assert.throws(() => planAdjustments(chain, [{ rows:[{ ...target }] }], 4), /四步用尽/);
+  }
+  {
+    // 无 ceiling 的行跳过第 0 步，链条提前用尽：round=3 即报人（语义正确——每行走完自己可用的全部步骤）。
+    const chain = { tag:'en',rules:new Set(),lists:{ adjustments:[] } };
+    const target = { id:'copy', end:'pc', screen:'one', parent:'block', role:'text', fontPx:16,fontLoaded:true,overflow:true, box:{ w:100,h:30 } };
+    chain.rows = [target];
+    for (const round of [0,1,2]) assert.ok(planAdjustments(chain, [{ rows:[{ ...target }] }], round).length);
+    assert.throws(() => planAdjustments(chain, [{ rows:[{ ...target }] }], 3), /四步用尽/);
+  }
+  {
+    // boxCeiling：节点自身/祖先 layout.maxWidth/maxHeight，就近取层；小于设计盒的上限忽略。
+    const ancestor = { id:'anc', layout:{ maxWidth:200 }, box:{ w:180,h:40 } };
+    const node = { box:{ w:100,h:30 }, layout:{}, ancestorIds:['anc'] };
+    assert.deepEqual(boxCeiling(node, new Map([['anc', ancestor]])), { w:200 });
+    const nodeBoth = { box:{ w:100,h:30 }, layout:{ maxWidth:150, maxHeight:45 }, ancestorIds:['anc'] };
+    assert.deepEqual(boxCeiling(nodeBoth, new Map([['anc', ancestor]])), { w:150, h:45 });
+    assert.equal(boxCeiling({ box:{ w:100,h:30 }, layout:{}, ancestorIds:[] }, new Map()), null);
+    const smaller = { box:{ w:100,h:30 }, layout:{ maxWidth:80 }, ancestorIds:[] };
+    assert.equal(boxCeiling(smaller, new Map()), null);
+  }
   const config = { actions:{ social:{ type:'open-link',key:'we' },ordinary:{ type:'open-link',key:'plain' } },
     social:{ we:{ platform:'wechat',regions:['zh-CN'] } } };
   assert.deepEqual(regionalActions(configScript(config),'en'),['social']);
@@ -638,6 +867,30 @@ test('E/F Chromium：同版 A→D 合成凭证、独立页验收、锁区迁移�
     const approved = approve({ ...approvalInput, output:join(approvalRoot,'approved'), confirmation, confirmationSha256:byteDigest(confirmationBytes) });
     const eInputs = { ...approvalInput, ...assets, approval:approved.record, approvalVersion:approved.version, handoffPack:b3.pack, handoffVersion:b3.version,
       consumerContract:HANDOFF_CONSUMER, runDir:join(root,'e') };
+
+    // —— 单语预览轮（范围有外语但简中先行交付给人看）：不走 E/F，清单必须显式标单语、外语义务必须随行 ——
+    {
+      const monoInputs = { ...approvalInput, ...assets, approval:approved.record, approvalVersion:approved.version,
+        handoffPack:b3.pack, handoffVersion:b3.version, consumerContract:HANDOFF_CONSUMER };
+      const noFlagOut = join(root,'mono-noflag');
+      mkdirSync(noFlagOut);
+      assert.throws(() => buildPreviewSite({ ...monoInputs,output:noFlagOut }),/缺 E 阶段记录/);
+      const monoOut = join(root,'mono-preview');
+      mkdirSync(monoOut);
+      const built = buildPreviewSite({ ...monoInputs,monolingualPreview:true,output:monoOut });
+      const monoRound = inspectRound(built.roundDir);
+      assert.equal(monoRound.manifest.monolingualPreview,true);
+      assert.deepEqual(monoRound.manifest.binding.languages,['cn']);
+      assert.ok(Array.isArray(monoRound.manifest.deferredForeignObligations),'外语义务必须随行登记');
+      // 单语轮不能被签发为终审交付
+      const blank = join(root,'blank-evidence.json');
+      writeFileSync(blank,'{}');
+      const blankSha = byteDigest(Buffer.from('{}'));
+      const monoEvidence = Object.fromEntries(['target','live','confirmation','deployConfirmation','receipt']
+        .flatMap((key) => [[key,blank],[key + 'Sha256',blankSha]]));
+      assert.throws(() => approveXdsite({ ...monoInputs,roundDir:built.roundDir,manifestSha256:monoRound.manifestSha256,...monoEvidence,
+        output:join(root,'mono-approval') }),/单语预览轮不能作为终审交付/);
+    }
     const approvalDir = dirname(approved.record);
     const checkDir = dirname(approvalInput.check);
     const forbiddenAlias = join(root,'c2-alias');

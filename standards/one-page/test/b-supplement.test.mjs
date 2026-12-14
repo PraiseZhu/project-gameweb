@@ -558,7 +558,10 @@ test('过期卡片指纹的答案被拒', async () => {
   assert.equal(stale.code, 'answer-stale');
 });
 
-test('稿上已删对象的旧答案标失效', async () => {
+// 2026-12-13 语义变更（用户决定）：整体消失的答案不再标失效——双阶段共享 config 时
+// 「稿上删除」与「属于另一阶段 run」无法区分，用户选择保外不删（范围闸）。能唯一迁移的
+// 走迁移换绑；迁不动的原样保留。本测试改为锁定新语义。
+test('稿上消失对象的旧答案按范围闸原样保留（2026-12-13 语义）', async () => {
   const confirmed = await confirmA({ body: canvasBody([namedPc()]) });
   await runB1(confirmed);
   const first = await runBSupplement({ runRoot: tmp, runDir: confirmed.runDir, tokenValue: STUB });
@@ -572,7 +575,7 @@ test('稿上已删对象的旧答案标失效', async () => {
   assert.equal(b1b.ok, true, b1b.message);
   const again = await runBSupplement({ runRoot: tmp, runDir: confirmed.runDir, tokenValue: STUB });
   const todos = readJson(again.todosPath);
-  assert.equal(todos.some((row) => row.kind === 'stale-answer'), true, JSON.stringify(todos));
+  assert.equal(todos.some((row) => row.kind === 'stale-answer'), false, '范围闸：整体消失不标失效');
 });
 
 test('同输入同输出', async () => {

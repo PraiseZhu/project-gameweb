@@ -12,7 +12,7 @@ export const SPEC_VERSION = "v2.23 (2026-11-18)";
 export const SPEC_DOC = "spec/naming-spec.md";
 
 /** 下游消费假定（判定后果的前提），见 spec/consumer-assumptions.md */
-export const ASSUMPTIONS_VERSION = "A-v1.20 (2026-12-10)";
+export const ASSUMPTIONS_VERSION = "A-v1.25 (2026-12-12)";
 export const ASSUMPTIONS_DOC = "spec/consumer-assumptions.md";
 
 /**
@@ -34,7 +34,7 @@ export const PREFIXES = {
     group: "结构", desc: "视口固定悬浮层", params: ["from"], structural: true,
   },
   grp: {
-    group: "结构", desc: "有独立语义的通用模块容器", params: [], structural: true,
+    group: "结构", desc: "有独立语义的通用模块容器", params: ["lang"], structural: true,
   },
   list: {
     group: "复合", desc: "同类条目集合（需要 item/ 子项和排布声明）", params: [], structural: true,
@@ -220,7 +220,7 @@ export const DISPOSITIONS = ["must_fix", "must_answer", "confirm"];
 export const BASES = ["deterministic", "heuristic"];
 
 /** consumer-assumptions.md 里定义的假定编号 */
-export const ASSUMPTION_IDS = ["A0", "A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "A10", "A11", "A12"];
+export const ASSUMPTION_IDS = ["A0", "A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "A10", "A11", "A12", "A13", "A14", "A15", "A16"];
 
 /** A12：img/ 整图可替换标记。不是前缀、不是 @ 参数。 */
 export const REPLACEABLE_TOKEN = "[replaceable]";

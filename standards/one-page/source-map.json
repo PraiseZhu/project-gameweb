@@ -23,7 +23,7 @@
     {
       "id": "fixed",
       "path": "docs/web-page-spec/html-standard-checklist.md",
-      "sha256": "38493007bd5282d1159f7135cc48ca163dc02953522c2b6b21113300ebad91cf",
+      "sha256": "ce3dcf794b9d674472fea3b3a511460e73217277cef3524220b9d09db0f85fa3",
       "selectionHeading": null,
       "category": "已定成品要求；暂定建议及历史状态按原标注",
       "units": [
@@ -112,16 +112,16 @@
           "title": "5. 布局与适配数据",
           "startLine": 103,
           "endLine": 123,
-          "sourceSha256": "d48780cfc9121cf5ccde8401cd530ccf2b0d1ad4db9b8cc53ec0ec4df94c836a",
-          "renderedSha256": "efb8f2a4e98a0cf7f915a00d609b748649da886539877d222613e14d07dad224"
+          "sourceSha256": "08faf90606c00e43d715482dd8270a5b3bb6eae9476946bc40d26c69a7fd521c",
+          "renderedSha256": "762f15a9dc941571db5487d15225dfa3017bb77d6e5aa13fed3ead6f888948e8"
         },
         {
           "id": "fixed-012",
           "title": "5.1 固定数值补全与适用范围",
           "startLine": 124,
           "endLine": 131,
-          "sourceSha256": "cdb8f3a67cac6a008305b03198e46a1a2bfc3356d41c90e43d23aef6a7680f3a",
-          "renderedSha256": "694f074527e1699a058c5b068b597f3033a853d47d2ed88677ec21fa6409cd46"
+          "sourceSha256": "1b9f358ae291c0a54b8b0a5faf62dcc8583dc9fe91d0418b0bc69d12ca262afe",
+          "renderedSha256": "ac639527aaad44b6662f7c93674eaa1598e82889e93d9936a83937f5f557ecfe"
         },
         {
           "id": "fixed-013",

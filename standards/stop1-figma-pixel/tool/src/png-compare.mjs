@@ -76,7 +76,7 @@ function manualDiff(PNG, baseline, actual, mask, threshold = 0.01) {
   return { bad, diff };
 }
 
-export function comparePngs({ PNG, pixelmatch, baseline, actual, cssSize, masks = [], threshold = 0.005, maxMaskRatio = 0.40, minUnmaskedRatio = 0.5 }) {
+export function comparePngs({ PNG, pixelmatch, baseline, actual, cssSize, masks = [], threshold = 0.005, maxMaskRatio = 0.40, minUnmaskedRatio = 0.5, capMasks = null, uncountedMasks = null }) {
   if (baseline.width !== actual.width || baseline.height !== actual.height)
     return { status: 'ERROR', detail: `尺寸不一致:${baseline.width}x${baseline.height} vs ${actual.width}x${actual.height}` };
   const dpr = {
@@ -85,8 +85,18 @@ export function comparePngs({ PNG, pixelmatch, baseline, actual, cssSize, masks 
   };
   const mask = maskBitmap(baseline.width, baseline.height, cssSize, dpr, masks);
   const totalPixels = baseline.width * baseline.height;
-  if (mask.maskRatio > maxMaskRatio) return { status: 'ERROR', detail: `mask 面积 ${(mask.maskRatio * 100).toFixed(2)}% 超上限 ${(maxMaskRatio * 100).toFixed(2)}%`, masked: mask.masked, total: totalPixels };
-  if (mask.unmasked / totalPixels < minUnmaskedRatio) return { status: 'ERROR', detail: '未遮罩区域过少,像素比对无意义', masked: mask.masked, total: totalPixels };
+  // 面积上限默认按全部遮罩计；调用方可传 capMasks/uncountedMasks 拆分（live 文本
+  // 自有遮盖不计上限——它们结构上不可比、由 liveTextProof/D02 承接核验；
+  // 外来遮罩仍计上限）。两类矩形都实际参与遮盖，只是计数口径不同（issue #231-4）。
+  let effectiveMask = mask;
+  if (capMasks || uncountedMasks) {
+    const cap = maskBitmap(baseline.width, baseline.height, cssSize, dpr, capMasks ?? []);
+    if (cap.maskRatio > maxMaskRatio) return { status: 'ERROR', detail: `mask 面积 ${(cap.maskRatio * 100).toFixed(2)}% 超上限 ${(maxMaskRatio * 100).toFixed(2)}%（仅计外来遮罩）`, masked: mask.masked, total: totalPixels };
+    // 「未遮罩区域过少」同理只按外来遮罩计：自有文本遮盖的不是可像素验证的内容
+    // （live 文字与 Figma 轮廓字结构上不可比），真正的可验证面是外来遮罩之外的部分（issue #231-4）。
+    effectiveMask = cap;
+  } else if (mask.maskRatio > maxMaskRatio) return { status: 'ERROR', detail: `mask 面积 ${(mask.maskRatio * 100).toFixed(2)}% 超上限 ${(maxMaskRatio * 100).toFixed(2)}%`, masked: mask.masked, total: totalPixels };
+  if (effectiveMask.unmasked / totalPixels < minUnmaskedRatio) return { status: 'ERROR', detail: '未遮罩区域过少,像素比对无意义', masked: mask.masked, total: totalPixels };
   let bad;
   let diff;
   if (pixelmatch) {
@@ -163,7 +173,7 @@ function maskToIgnoreRegions(masks, dpr, width, height) {
   return regions;
 }
 
-async function comparePngsOdiff({ PNG, odiff, baselineRaw, actualRaw, cssSize, masks = [], threshold = 0.005, maxMaskRatio = 0.40, minUnmaskedRatio = 0.5 }) {
+async function comparePngsOdiff({ PNG, odiff, baselineRaw, actualRaw, cssSize, masks = [], threshold = 0.005, maxMaskRatio = 0.40, minUnmaskedRatio = 0.5, capMasks = null, uncountedMasks = null }) {
   const baseline = readPng(PNG, baselineRaw);
   const actual = readPng(PNG, actualRaw);
   if (baseline.width !== actual.width || baseline.height !== actual.height)
@@ -175,8 +185,18 @@ async function comparePngsOdiff({ PNG, odiff, baselineRaw, actualRaw, cssSize, m
   // 护栏与 pixelmatch 路径同一实现:mask 面积上限 / 未遮罩下限不过 → 直接 ERROR,不进引擎
   const mask = maskBitmap(baseline.width, baseline.height, cssSize, dpr, masks);
   const totalPixels = baseline.width * baseline.height;
-  if (mask.maskRatio > maxMaskRatio) return { status: 'ERROR', detail: `mask 面积 ${(mask.maskRatio * 100).toFixed(2)}% 超上限 ${(maxMaskRatio * 100).toFixed(2)}%`, masked: mask.masked, total: totalPixels };
-  if (mask.unmasked / totalPixels < minUnmaskedRatio) return { status: 'ERROR', detail: '未遮罩区域过少,像素比对无意义', masked: mask.masked, total: totalPixels };
+  // 面积上限默认按全部遮罩计；调用方可传 capMasks/uncountedMasks 拆分（live 文本
+  // 自有遮盖不计上限——它们结构上不可比、由 liveTextProof/D02 承接核验；
+  // 外来遮罩仍计上限）。两类矩形都实际参与遮盖，只是计数口径不同（issue #231-4）。
+  let effectiveMask = mask;
+  if (capMasks || uncountedMasks) {
+    const cap = maskBitmap(baseline.width, baseline.height, cssSize, dpr, capMasks ?? []);
+    if (cap.maskRatio > maxMaskRatio) return { status: 'ERROR', detail: `mask 面积 ${(cap.maskRatio * 100).toFixed(2)}% 超上限 ${(maxMaskRatio * 100).toFixed(2)}%（仅计外来遮罩）`, masked: mask.masked, total: totalPixels };
+    // 「未遮罩区域过少」同理只按外来遮罩计：自有文本遮盖的不是可像素验证的内容
+    // （live 文字与 Figma 轮廓字结构上不可比），真正的可验证面是外来遮罩之外的部分（issue #231-4）。
+    effectiveMask = cap;
+  } else if (mask.maskRatio > maxMaskRatio) return { status: 'ERROR', detail: `mask 面积 ${(mask.maskRatio * 100).toFixed(2)}% 超上限 ${(maxMaskRatio * 100).toFixed(2)}%`, masked: mask.masked, total: totalPixels };
+  if (effectiveMask.unmasked / totalPixels < minUnmaskedRatio) return { status: 'ERROR', detail: '未遮罩区域过少,像素比对无意义', masked: mask.masked, total: totalPixels };
 
   const tmp = mkdtempSync(join(tmpdir(), 'qa-hifi-odiff-'));
   const basePath = join(tmp, 'base.png');
