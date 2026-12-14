@@ -71,12 +71,18 @@ test('设计迭代只换 nodeId：stale 答案有归属证据时迁移复活、�
   assert.equal(answer?.locations?.[0]?.nodeId, '200:1', '位置迁移到新节点');
   const cards = (result.questions || []).filter((q) => q.type === 'button-action' && q.object === 'btn/查看更多按钮');
   assert.equal(cards.length, 0, '迁移复活的答案不得重发卡');
-  assert.equal(result.workingConfig?.bindings?.['node:200:1']?.action?.linkKey, 'link', '绑定随迁');
+  assert.equal(result.workingConfig?.bindings?.['node:200:1']?.action?.key, 'link', '绑定随迁（compile 形状 type/key/url）');
   assert.ok(!result.workingConfig?.bindings?.['node:100:1'], '旧键不留');
 });
 
-test('无归属证据的 stale 答案不复活（跨 run 防乒乓）', () => {
-  const result = run(snapshotFor('200:1'), answeredConfig('100:1', 'stale'), OWNED(['别的节点']));
-  const answer = result.workingConfig?.meta?.answers?.['name:btn/查看更多按钮'];
-  assert.equal(answer?.locations?.[0]?.nodeId, '100:1', '无证据不迁移');
+test('无归属证据的 stale 答案不复活（跨 run 防乒乓，component 键）', () => {
+  // 跨 run 防护针对节点专属键：component:/node: 键的答案是具体节点的答案，
+  // 无本 run 历史证据绝不迁移（08:59 事故形态）。name 键不在此列——它是语义键。
+  const cfg = answeredConfig('100:1', 'stale');
+  const row = cfg.meta.answers['name:btn/查看更多按钮'];
+  delete cfg.meta.answers['name:btn/查看更多按钮'];
+  cfg.meta.answers['component:900:1'] = { ...row, componentKey: 'component:900:1' };
+  const result = run(snapshotFor('200:1'), cfg, OWNED(['别的节点']));
+  const answer = result.workingConfig?.meta?.answers?.['component:900:1'];
+  assert.equal(answer?.locations?.[0]?.nodeId, '100:1', 'component 键无证据不迁移');
 });
