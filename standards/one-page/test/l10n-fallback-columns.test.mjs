@@ -106,11 +106,69 @@ test('l10n 补充列：fallback 列索引不存在被拒', () => {
   assert.ok((result.questions || []).some((q) => q.type === 'l10n-columns') || (result.problems || []).length, '索引不存在必须拦');
 });
 
-test('l10n 补充列：cn 不允许 fallback', () => {
-  const cnFallback = [
+test('l10n 补充列：cn 允许人工指定 fallback（2026-12-14 用户决办）且补充列简中可命中', () => {
+  // 表结构：cn primary（0）+ cn 补充列（2，1.5 阶段专有的简中原文）+ en primary（1）+ en 补充（3）
+  const cnSheet = {
+    values: [
+      ['简中', '英语', '简中1.5', '英语1.5'],
+      ['欢迎', 'Hello', '', ''],
+      ['日程', 'Schedule', '', ''],
+      ['', '', '新赛季前瞻', 'New Season Preview'],
+    ],
+  };
+  const cols = [
     { index: 0, lang: 'cn', fallback: [2] },
+    { index: 1, lang: 'en', fallback: [3] },
+  ];
+  // cn primary 无此行文案、补充列有——简中命中，en 也走自己的 fallback。
+  const result = run(['新赛季前瞻'], cnSheet, { meta: { l10n: { columns: cols } } });
+  assert.ok(!(result.questions || []).some((q) => q.type === 'l10n-columns'), 'cn fallback 合法不再拦');
+  const texts = result.workingConfig?.translations ?? result.translations;
+  const hit = (texts?.matched || []).find((row) => row.characters === '新赛季前瞻');
+  assert.ok(hit, '补充列简中必须能命中');
+  assert.equal(hit?.byLang?.en, 'New Season Preview', 'en 走自己的 fallback 列');
+});
+
+test('l10n-columns 修订通道：合法答案可经 l10n-columns-revision 追加 fallback，带审计', () => {
+  const sheet2 = {
+    values: [
+      ['简中', '英语', '英语1.5'],
+      ['欢迎', 'Hello', ''],
+      ['赛季前瞻', '', 'Season Preview'],
+    ],
+  };
+  const initial = [
+    { index: 0, lang: 'cn' },
     { index: 1, lang: 'en' },
   ];
-  const result = run(['欢迎'], sheet, { meta: { l10n: { columns: cnFallback } } });
-  assert.ok((result.questions || []).some((q) => q.type === 'l10n-columns') || (result.problems || []).length, 'cn fallback 必须拦');
+  const config = { meta: { l10n: { columns: initial } } };
+  // 修订：en 加 fallback 列 2。没有现成卡——用保留 id + 固定指纹走修订通道。
+  const revised = [
+    { index: 0, lang: 'cn' },
+    { index: 1, lang: 'en', fallback: [2] },
+  ];
+  const next = applyAnswers({
+    config,
+    questions: [],
+    answers: [{ id: 'l10n-columns', fingerprint: 'l10n-columns-revision', value: { columns: revised } }],
+    inventories: {},
+    now: '2026-12-14T10:00:00.000Z',
+  });
+  assert.deepEqual(next.meta.l10n.columns, revised, '修订后的列定义生效');
+  assert.equal(next.meta.l10n.columnRevisions.length, 1, '修订留审计记录');
+  assert.deepEqual(next.meta.l10n.columnRevisions[0].before, initial, '审计记录修订前状态');
+  // 修订后下一轮 collect 合法不重回发卡、fallback 命中
+  const result = run(['赛季前瞻'], sheet2, { meta: next.meta });
+  assert.ok(!(result.questions || []).some((q) => q.type === 'l10n-columns'), '修订后合法不重发卡');
+  const hit = (result.workingConfig?.translations?.matched ?? result.translations?.matched ?? []).find((row) => row.characters === '赛季前瞻');
+  assert.equal(hit?.byLang?.en, 'Season Preview', '修订的 fallback 列参与命中');
+});
+
+test('l10n-columns 修订通道：错指纹拒绝', () => {
+  assert.throws(() => applyAnswers({
+    config: { meta: { l10n: { columns: [{ index: 0, lang: 'cn' }] } } },
+    questions: [],
+    answers: [{ id: 'l10n-columns', fingerprint: 'wrong', value: { columns: [{ index: 0, lang: 'cn' }] } }],
+    inventories: {},
+  }), /指纹已过期/, '错指纹必须拒绝');
 });

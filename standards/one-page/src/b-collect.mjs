@@ -536,6 +536,8 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
           header: col.header,
           index,
           row: seg.row,
+          // sheetRow 是 1-based 飞书行号（row 是 0-based values 索引），卡片展示用。
+          sheetRow: seg.row + 1,
         })))),
         ...identified.columns.map((col) => ({ id: `col-0-${col.index}`, lang: col.lang, header: col.header, index: col.index, row: 0 })),
         ...identified.unknown.map((col) => ({ id: `col-${col.row ?? 0}-${col.index}`, lang: null, header: col.header, index: col.index, row: col.row ?? 0 })),
@@ -570,13 +572,15 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
       locations: [],
       options: titleBatches.map((batch) => ({
         id: batch.id,
-        label: batch.maybeBody ? `${batch.title}（也可能是未翻译的正文）` : batch.title,
+        // label 里行号用 1-based 表格行号（与飞书行号一致）：内部 start/end 是 0-based
+        // values 索引，差 1 行——2026-12-14 D 任务，空行被当成表头就是 0/1-based 看错。
+        label: `${batch.maybeBody ? `${batch.title}（也可能是未翻译的正文）` : batch.title}｜第 ${batch.row + 1} 行起`,
         start: batch.start,
         end: batch.end,
         maybeBody: Boolean(batch.maybeBody),
       })),
       suggested: null,
-      prompt: '请勾选本次用作段落标题的行。源列里只有一格字的行也可能是还没翻译的正文；没勾选的仍按正文对翻译。',
+      prompt: '请勾选本次用作段落标题的行（行号是飞书表格里的行号，从 1 开始）。源列里只有一格字的行也可能是还没翻译的正文；没勾选的仍按正文对翻译。',
       splitAllowed: false,
       fingerprint: batchFingerprint,
     });

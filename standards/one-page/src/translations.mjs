@@ -171,7 +171,8 @@ export function validateSegments(values, segments) {
         }
       }
       if (Array.isArray(col.fallback) && col.fallback.length) {
-        if (col.lang === 'cn') return { ok: false, reason: 'cn 源列不允许指定 fallback 补充列' };
+        // cn 与外语同一机制（2026-12-14 用户决办）：所有语言先看基准列、空时看人工指定的
+        // 补充列（如 1.5 列）。fallback 永远只来自人工指定，系统不猜。
         for (const index of col.fallback) {
           if (!Number.isInteger(index) || index < 0 || index >= headerRow.length) {
             return { ok: false, reason: `fallback 列索引不存在：${seg.row} 行 ${index} 列` };
@@ -243,10 +244,19 @@ function rowTranslationHits(row, segments, cnColOf, targetLanguages) {
   if (!seg) return [];
   const cn = cnColOf(seg);
   if (!cn) return [];
+  // cn 基准列优先：cn primary 有文案就用 primary；整行 primary 无文案时，
+  // 回退到人工指定的 cn 补充列（如 1.5 列）——与外语同一机制（2026-12-14 用户决办）。
+  // 没有 cn fallback 时行为与原来完全一致。
   const cnCells = [];
-  for (const index of cn.indices) {
-    const text = String(row.cells?.[index] ?? '');
-    if (text.trim()) cnCells.push({ index, text });
+  const pushCnCells = (indices, fromFallback) => {
+    for (const index of indices) {
+      const text = String(row.cells?.[index] ?? '');
+      if (text.trim()) cnCells.push({ index, text, fromFallback });
+    }
+  };
+  pushCnCells(cn.indices, false);
+  if (!cnCells.length && Array.isArray(cn.fallback) && cn.fallback.length) {
+    pushCnCells(cn.fallback, true);
   }
   if (!cnCells.length) return [];
   cnCells.sort((a, b) => a.index - b.index);
@@ -397,10 +407,34 @@ export function identifyLanguageColumns(values, confirmed = null) {
   return { ok: true, columns: detected, unknown: [], duplicates: [] };
 }
 
-function rowText(row, index) {
-  const cell = row?.[index];
+export function cellText(cell) {
+  // 飞书富文本单元格会导出成段数组（[{id,type:"embed-image"}]、[{type:"text",text:"..."}] 等）。
+  // String() 直接给 "[object Object]"（2026-12-14 D 任务事故：batch-4 标题格是图片段）。
+  // 规则：文本段拼接，非文本段（图片/链接等）按占位符 [图片] 记，保证标签可读不撞对象字面量。
   if (cell == null) return '';
+  if (Array.isArray(cell)) {
+    const parts = [];
+    for (const seg of cell) {
+      if (seg == null) continue;
+      if (typeof seg === 'string') { parts.push(seg); continue; }
+      if (typeof seg === 'object') {
+        if (typeof seg.text === 'string' && seg.text) parts.push(seg.text);
+        else if (seg.type && seg.type !== 'text') parts.push(`[${seg.type === 'embed-image' ? '图片' : seg.type}]`);
+        continue;
+      }
+      parts.push(String(seg));
+    }
+    return parts.join('');
+  }
+  if (typeof cell === 'object') {
+    if (typeof cell.text === 'string') return cell.text;
+    return '';
+  }
   return String(cell);
+}
+
+function rowText(row, index) {
+  return cellText(row?.[index]);
 }
 
 export function findBatchCandidates(values, languageColumns = []) {

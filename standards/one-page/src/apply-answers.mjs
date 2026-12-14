@@ -375,8 +375,27 @@ export function applyAnswers({ config, questions, answers, inventories, now }) {
     asObject(row, '答案');
     if (seenIds.has(row.id)) throw new StoppedError('answer-invalid', `答案 ${row.id} 重复`);
     seenIds.add(row.id);
-    const card = cardById(questions, row.id);
-    if (!card) throw new StoppedError('answer-invalid', `没有这张卡片：${row.id}`);
+    let card = cardById(questions, row.id);
+    if (!card) {
+      // l10n-columns 修订通道（2026-12-14 C 任务）：列答案合法后不再发卡，但人还要能
+      // 修订（例如加 fallback 补充列）。用保留 id `l10n-columns` 答：合成一张修订卡，
+      // 指纹固定为 "l10n-columns-revision"，答题文件照抄这个指纹即可。修订仍走
+      // validateSegments 全量校验——修订后非法等于卡回炉，b2 会重新发问。
+      if (row.id === 'l10n-columns' && Array.isArray((row.value ?? row).columns)) {
+        card = {
+          id: 'l10n-columns',
+          type: 'l10n-columns',
+          object: '翻译表语言列',
+          componentKey: 'l10n-columns',
+          locations: [],
+          options: [],
+          fingerprint: 'l10n-columns-revision',
+          revision: true,
+        };
+      } else {
+        throw new StoppedError('answer-invalid', `没有这张卡片：${row.id}`);
+      }
+    }
     if (row.fingerprint !== card.fingerprint) {
       throw new StoppedError('answer-stale', `卡片 ${row.id} 的内容指纹已过期，请用最新一轮卡片重新回答。`);
     }
@@ -474,6 +493,14 @@ export function applyAnswers({ config, questions, answers, inventories, now }) {
       remember(next.meta, card, value, at);
     } else if (card.type === 'l10n-columns') {
       if (!Array.isArray(value.columns)) throw new StoppedError('answer-invalid', `${card.id} 需要 columns`);
+      if (card.revision) {
+        if (!next.meta.l10n.columnRevisions) next.meta.l10n.columnRevisions = [];
+        next.meta.l10n.columnRevisions.push({
+          at,
+          before: next.meta.l10n.columns ?? null,
+          after: value.columns,
+        });
+      }
       next.meta.l10n.columns = value.columns;
       remember(next.meta, card, value, at);
     } else if (card.type === 'l10n-batches') {
