@@ -233,8 +233,8 @@ export function bootQaChrome(config, presets) {
   // 首访性能（xdsite-first-load）：壳 HTML 已写入与初始 load() 相同的 iframe src，
   // 产品在 config.json/设备列表下载期间就已开始加载。此处重新赋值同 URL 会触发整页重载，
   // 把并行化收益清零——仅在地址真的变化时才写 src。
-  function navigate(target, url) {
-    try {
+  function navigate(target, url, { force = false } = {}) {
+    if (!force) try {
       if (new URL(url, location.href).href === new URL(target.src || 'about:blank', location.href).href) return;
     } catch { /* 地址解析失败按变化处理 */ }
     target.src = url;
@@ -328,7 +328,7 @@ export function bootQaChrome(config, presets) {
     }
   }
   const comments = createQaComments({ fields, config, focus:focusProduct, getFrame:() => activeFrame });
-  const debug = createQaDebug({ fields, config, comments, reload:() => load(), useDebugRoute, attachImageEditor });
+  const debug = createQaDebug({ fields, config, comments, reload:() => load({ forceReload: true }), useDebugRoute, attachImageEditor });
   window.addEventListener('message', (event) => {
     if (event.origin !== location.origin || event.data?.type !== 'onepage-debug-image' || event.data.ok !== false) return;
     fields.status.textContent = event.data.reason || '上传图片已失效';
@@ -454,10 +454,12 @@ export function bootQaChrome(config, presets) {
     frame.style.visibility = 'hidden';
     size();
     activate(frame);
-    navigate(frame, productUrl());
+    // forceReload（xdsite-first-load）：debug 应用/回滚/重置靠同 URL 重载让产品重新
+    // 协商数据——这是语义性重载，不属于壳启动期的重复导航，必须强制执行。
+    navigate(frame, productUrl(), { force: Boolean(destination.forceReload) });
     if (comparison) {
       comparison.pending = snapshot;
-      navigate(comparison.peer, productUrl());
+      navigate(comparison.peer, productUrl(), { force: Boolean(destination.forceReload) });
     }
   }
   function changeScreen(key) {

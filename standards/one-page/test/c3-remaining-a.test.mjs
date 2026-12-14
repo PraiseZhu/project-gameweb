@@ -98,8 +98,16 @@ test('首屏计数只看当前页自己的请求', { skip: skipWithoutPlaywright
     const early = await open('http://page-a.invalid/assets/early.webp');
     const first = await open('http://page-b.invalid/cn.html');
     assert.deepEqual(prematureAssets(first.paths, ['assets/early.webp']), []);
+    // load 事件之后的请求不算 premature（xdsite-first-load）：空闲预取/后续导航
+    // 不阻塞首屏渲染，只有 load 前发出的非首屏资产才违反初始网络约束。
     await first.page.goto('http://page-b.invalid/assets/early.webp');
-    assert.deepEqual(prematureAssets(first.paths, ['assets/early.webp']), ['assets/early.webp']);
+    assert.deepEqual(prematureAssets(first.paths, ['assets/early.webp']), []);
+    // load 前发出的非首屏资产仍然拦截：直接构造带 loadBoundary 的序列验证边界逻辑。
+    const boundaryPaths = ['cn.html', 'assets/early.webp', 'assets/late.webp'];
+    boundaryPaths.loadBoundary = 2;
+    assert.deepEqual(prematureAssets(boundaryPaths, ['assets/early.webp', 'assets/late.webp']), ['assets/early.webp']);
+    boundaryPaths.loadBoundary = null;
+    assert.deepEqual(prematureAssets(boundaryPaths, ['assets/early.webp', 'assets/late.webp']), ['assets/early.webp', 'assets/late.webp']);
     await early.page.close();
     await first.page.close();
   } finally { await browser.close(); }
