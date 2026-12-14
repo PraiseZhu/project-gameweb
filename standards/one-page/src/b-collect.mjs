@@ -292,6 +292,114 @@ function answerIdentityChanged(row, inventories) {
   return false;
 }
 
+// 稳定特征键（2026-12-13 用户决定：节点变化后的答案迁移）：节点 id 在设计迭代间
+// 不稳定（移动/重建即换 id），但「图层名（去 @ 标注）+ role + 祖先路径 + 端」是
+// 设计意图的稳定投影；文本节点的 characters 再加一层。迁移只允许唯一匹配。
+export function stableNodeKey(node, end) {
+  const baseName = String(node.name || '').split('@')[0];
+  const ancestors = (node.ancestorNames || []).slice(1).map((name) => String(name).split('@')[0]);
+  return JSON.stringify([end, node.role ?? null, baseName, ancestors, node.text?.characters ?? null]);
+}
+
+function stableLocationKey(loc, end) {
+  return JSON.stringify([end, null, String(loc.name || '').split('@')[0], null, loc.characters ?? null]);
+}
+
+export function buildStableIndex(inventories) {
+  // stableKey → 候选节点数组（跨端分开：end 参与键）
+  const index = new Map();
+  for (const [end, inv] of Object.entries(inventories || {})) {
+    for (const node of inv?.nodes || []) {
+      if (!node?.id || !node.name) continue;
+      const key = stableNodeKey(node, end);
+      if (!index.has(key)) index.set(key, []);
+      index.get(key).push(node);
+    }
+  }
+  return index;
+}
+
+function migrateGoneAnswers(meta, config, inventories) {
+  // 双阶段共享 config（同一 Figma 文件的不同 run 共用 projects/<file>-<node>/config.json）
+  // 与设计迭代同构：旧答案绑的 nodeId 在本 run 清单中不存在。处理方式按稳定性分三类：
+  // 1. 唯一稳定匹配 → 迁移：答案 locations 与 config.bindings 的 ref 换成新 nodeId，
+  //    迁移记录写进 meta.migrations（可审计：旧 id → 新 id + 依据键）。
+  // 2. 无匹配或匹配不唯一 → 原样保留：不能判定属于本 run（很可能属于另一阶段的 run，
+  //    删除就是互相清空——2026-12-13 用户必修点），也避免误删真正消失的节点答案。
+  // 3. 一个答案内部分位置可迁移、部分不可 → 整体不动（半迁移状态无法审计）。
+  const answers = { ...(meta.answers || {}) };
+  const live = new Set();
+  for (const inv of Object.values(inventories || {})) {
+    for (const node of inv?.nodes || []) {
+      if (node?.id) live.add(node.id);
+    }
+  }
+  const stable = buildStableIndex(inventories);
+  const migrations = [...(meta.migrations || [])];
+  const bindings = config.bindings && typeof config.bindings === 'object' ? { ...config.bindings } : config.bindings;
+  let changed = false;
+  const records = [];
+  for (const [key, row] of Object.entries(answers)) {
+    if (row?.status === 'stale') {
+      // 已作废的答案不迁移：迁移只救活跃答案，避免把历史噪声再激活。
+      continue;
+    }
+    const locs = (row.locations || []).filter((loc) => loc?.nodeId);
+    if (!locs.length) continue;
+    const goneLocs = locs.filter((loc) => !live.has(loc.nodeId));
+    if (!goneLocs.length) continue;
+    if (goneLocs.length !== locs.length) {
+      // 部分存活部分消失：同一答案跨端/跨实例，消失端按同一逻辑单独尝试迁移。
+    }
+    const mapping = new Map();
+    let allUnique = true;
+    for (const loc of goneLocs) {
+      if (mapping.has(loc.nodeId)) continue;
+      const candidates = [];
+      for (const [stableKey, nodes] of stable.entries()) {
+        const [end, , name, , characters] = JSON.parse(stableKey);
+        if (end !== loc.end) continue;
+        if (name !== String(loc.name || '').split('@')[0]) continue;
+        // 文本位置用 characters 加固匹配（无 characters 的位置只靠名字+祖先路径）。
+        // characters 只在双方都有值时参与相等性：卡上 locations 常带展示性文案，
+        // 而对象级节点（btn//modal/）在清单里没有 characters 字段，强制相等会永远匹配不上。
+        if (loc.characters != null && characters != null && characters !== loc.characters) continue;
+        for (const node of nodes) candidates.push({ node, stableKey });
+      }
+      const unique = candidates.length === 1 ? candidates[0] : null;
+      if (!unique) { allUnique = false; break; }
+      mapping.set(loc.nodeId, { to: unique.node.id, basis: unique.stableKey });
+    }
+    if (!allUnique || !mapping.size) continue;
+    const nextLocs = (row.locations || []).map((loc) => {
+      if (!loc?.nodeId || !mapping.has(loc.nodeId)) return loc;
+      const entry = mapping.get(loc.nodeId);
+      return { ...loc, nodeId: entry.to, ref: loc.ref?.startsWith('node:') ? 'node:' + entry.to : loc.ref };
+    });
+    // 迁移成功的答案恢复 active（以迁移为先：能唯一换绑即视为未删——2026-12-13 用户决定）。
+    answers[key] = { ...row, locations: nextLocs, status: 'active' };
+    changed = true;
+    for (const [from, entry] of mapping) {
+      records.push({ answerKey: key, cardId: row.cardId ?? null, from, to: entry.to, basis: entry.basis });
+      if (bindings) {
+        // node:/component: 两种键位都要迁（组件级绑定键用 component: 前缀）。
+        for (const prefix of ['node:', 'component:']) {
+          const oldRef = prefix + from;
+          if (Object.prototype.hasOwnProperty.call(bindings, oldRef)) {
+            const newRef = prefix + entry.to;
+            if (!Object.prototype.hasOwnProperty.call(bindings, newRef)) {
+              bindings[newRef] = bindings[oldRef];
+            }
+            delete bindings[oldRef];
+          }
+        }
+      }
+    }
+  }
+  if (records.length) migrations.push({ at: new Date().toISOString(), records });
+  return { answers, migrations, bindings, changed, migratedCount: records.length };
+}
+
 function markStaleAnswers(meta, inventories) {
   const live = new Set();
   for (const inv of Object.values(inventories || {})) {
@@ -307,6 +415,10 @@ function markStaleAnswers(meta, inventories) {
     const ids = (row.locations || []).map((item) => item.nodeId).filter(Boolean);
     if (!ids.length) continue;
     const gone = ids.every((id) => !live.has(id));
+    // 范围闸（2026-12-13 用户必修点）：全部位置都消失的答案，若没有任何位置在本 run
+    // 清单中存活，视为不属于本 run 的对象（另一阶段 run 的节点），原样保留——不得作废、
+    // 不得清 bindings。能走进 stale 的只剩「部分存活」或「迁移后仍不一致」的本 run 对象。
+    if (gone) continue;
     if (gone || answerIdentityChanged(row, inventories)) {
       answers[key] = { ...row, status: 'stale' };
       stale.push({ key, object: row.object ?? key });
@@ -561,10 +673,19 @@ export function collectB2({
 
   let compiled = recompile(snapshot, working, scope.platform);
   const meta = metaOf(working);
-  const stale = markStaleAnswers(meta, compiled.inventories);
+  // 节点变化后的答案迁移（2026-12-13 用户决定）：先于 stale 判定执行——能唯一迁的
+  // 直接换绑新 nodeId（含 bindings 改写与审计记录），迁不动的全消失位置由范围闸原样保留。
+  const migration = migrateGoneAnswers(meta, working, compiled.inventories);
+  if (migration.changed) {
+    working.meta = { ...meta, answers: migration.answers, migrations: migration.migrations };
+    if (migration.bindings) working.bindings = migration.bindings;
+    compiled = recompile(snapshot, working, scope.platform);
+  }
+  const metaAfterMigration = metaOf(working);
+  const stale = markStaleAnswers(metaAfterMigration, compiled.inventories);
   if (stale.stale.length) {
     working.meta = {
-      ...meta,
+      ...metaAfterMigration,
       answers: stale.answers,
       staticCopy: stale.staticCopy,
       dynamicNeeded: stale.dynamicNeeded,
@@ -578,9 +699,9 @@ export function collectB2({
       }
     }
     compiled = recompile(snapshot, working, scope.platform);
-  } else if (Object.keys(meta).length) {
+  } else if (Object.keys(metaAfterMigration).length) {
     working.meta = {
-      ...meta,
+      ...metaAfterMigration,
       answers: stale.answers,
       staticCopy: stale.staticCopy ?? meta.staticCopy,
       dynamicNeeded: stale.dynamicNeeded ?? meta.dynamicNeeded,
@@ -873,6 +994,7 @@ export function collectB2({
     result,
     auto: { links: linkPatch.added, motions: motionPatch.applied },
     stale: stale.stale,
+    migrations: migration.migrations,
     fontBlockers,
     fontInputs: fontCheck.fontInputs,
     designProblems,

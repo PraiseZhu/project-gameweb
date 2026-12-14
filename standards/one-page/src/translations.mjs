@@ -118,12 +118,21 @@ export function segmentsFromConfirmed(values, confirmedColumns) {
       if (!byLang.has(col.lang)) byLang.set(col.lang, []);
       byLang.get(col.lang).push(col.index);
     }
-    const columns = [...byLang.entries()].map(([lang, idx]) => ({
-      lang,
-      // 保留确认顺序：第一列必须是表头语言格，其后是成对/附加列（表头格为空）。
-      indices: [...idx],
-      header: headerRow[idx[0]] != null ? String(headerRow[idx[0]]) : '',
-    }));
+    const columns = [...byLang.entries()].map(([lang, idx]) => {
+      const inLang = inRow.filter((col) => col.lang === lang);
+      // 补充/回退列（2026-12-13 用户决定，通用机制，不绑定任何具体阶段）：人在卡片里
+      // 显式指定 fallback 列号数组——该语言在 primary 列查不到文案时，再按位序查 fallback
+      // 列。fallback 表头不要求是规范语言名（阶段专有列常用「1.5阶段」等命名），但必须
+      // 由人明确指定，绝不自动猜。fallback 列不得与任何 primary/延续列重叠。
+      const fallbacks = [...new Set(inLang.flatMap((col) => Array.isArray(col.fallback) ? col.fallback : []))];
+      return {
+        lang,
+        // 保留确认顺序：第一列必须是表头语言格，其后是成对/附加列（表头格为空）。
+        indices: [...idx],
+        header: headerRow[idx[0]] != null ? String(headerRow[idx[0]]) : '',
+        ...(fallbacks.length ? { fallback: fallbacks } : {}),
+      };
+    });
     return { row, end: rows[i + 1] ?? values.length, columns };
   });
   return segments;
@@ -159,6 +168,16 @@ export function validateSegments(values, segments) {
         const cell = headerRow[extra];
         if (cell != null && String(cell).trim() !== '') {
           return { ok: false, reason: `延续列表头格必须为空：${seg.row} 行 ${extra} 列（${JSON.stringify(cell)}）` };
+        }
+      }
+      if (Array.isArray(col.fallback) && col.fallback.length) {
+        if (col.lang === 'cn') return { ok: false, reason: 'cn 源列不允许指定 fallback 补充列' };
+        for (const index of col.fallback) {
+          if (!Number.isInteger(index) || index < 0 || index >= headerRow.length) {
+            return { ok: false, reason: `fallback 列索引不存在：${seg.row} 行 ${index} 列` };
+          }
+          if (seenCols.has(index)) return { ok: false, reason: `fallback 列与 primary 列重叠：${index}` };
+          seenCols.add(index);
         }
       }
     }
@@ -197,9 +216,19 @@ export function segmentColumnsForRow(segments, rowIndex) {
 }
 
 function textsForLang(rowCells, column) {
-  // 语言组按列位序的非空格列表。
+  // 语言组按列位序的非空格列表（primary 列）。
   const texts = [];
   for (const index of column.indices) {
+    const text = String(rowCells?.[index] ?? '');
+    if (text.trim()) texts.push(text);
+  }
+  return texts;
+}
+
+function fallbackTextsForLang(rowCells, column) {
+  // 补充/回退列的非空格列表（fallback，位序对齐 primary）。
+  const texts = [];
+  for (const index of column.fallback ?? []) {
     const text = String(rowCells?.[index] ?? '');
     if (text.trim()) texts.push(text);
   }
@@ -228,8 +257,13 @@ function rowTranslationHits(row, segments, cnColOf, targetLanguages) {
     for (const col of seg.columns) {
       if (col.lang === 'cn' || !targets.has(col.lang)) continue;
       const texts = textsForLang(row.cells, col);
-      if (!texts.length) continue;
-      const picked = texts[Math.min(rank, texts.length - 1)];
+      // primary 优先：primary 该位序有文案就用 primary；只有 primary 整行无文案，
+      // 才按同位序回退到 fallback 补充列（2026-12-13 用户决定：补充列是该阶段专有文案）。
+      const pickFrom = (list) => list.length ? list[Math.min(rank, list.length - 1)] : '';
+      let picked = pickFrom(texts);
+      if (!picked.trim() && Array.isArray(col.fallback) && col.fallback.length) {
+        picked = pickFrom(fallbackTextsForLang(row.cells, col));
+      }
       if (picked.trim()) byLang[col.lang] = picked;
     }
     hits.push({ cnText: cnCells[rank].text, byLang, pickIndex: rank });
@@ -326,6 +360,7 @@ export function identifyLanguageColumns(values, confirmed = null) {
             lang: col.lang,
             header: (values[seg.row] || [])[index] != null ? String((values[seg.row] || [])[index]) : col.header,
             row: seg.row,
+            ...(Array.isArray(col.fallback) && col.fallback.length ? { fallbackIndex: col.fallback[0] } : {}),
           });
         }
       }
@@ -498,7 +533,8 @@ function translationsForSource(source, rows, columns, cnIndex, targetLanguages, 
       const byLang = {};
       for (const col of columns) {
         if (col.lang === 'cn' || !targets.has(col.lang)) continue;
-        const text = rowText(row.cells, col.index);
+        let text = rowText(row.cells, col.index);
+        if (!text.trim() && Number.isInteger(col.fallbackIndex)) text = rowText(row.cells, col.fallbackIndex);
         if (text.trim()) byLang[col.lang] = text;
       }
       const hit = { row: row.row, batchId: row.batchId, basis, byLang, source: cn };
