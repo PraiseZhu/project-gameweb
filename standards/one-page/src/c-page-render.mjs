@@ -646,7 +646,10 @@ export function fullscreenModal(node, children = [], stage) {
   if (node?.role !== 'modal' || !stage) return false;
   const frame = node.parentBox ?? node.box;
   if (coversCanvas(frame, stage)) return true;
-  return children.some((child) => child.role === 'bg' && coversCanvas(child.parentBox && frame
+  // ref/ 参照层不参与判定（2026-12-13 修复）：ref/背景 是设计稿画遮罩的参照矩形，
+  // 渲染时被跳过、不是页面的 bg 层。把它当 bg 会把普通 scrim 弹窗误判成 fullscreen，
+  // fullscreen 的 CSS 底是不透明实底（#0a0b10），与设计 scrim 语义冲突，核验全屏假红。
+  return children.some((child) => child.role === 'bg' && child.why !== 'ref' && coversCanvas(child.parentBox && frame
     ? { x: frame.x + child.parentBox.x, y: frame.y + child.parentBox.y, w: child.parentBox.w, h: child.parentBox.h } : null, stage));
 }
 
@@ -769,6 +772,11 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       // 宿主按钮本身已被 button-artwork 整颗栅格化导出（社媒按钮、年龄按钮这类位图
       // 内容按钮）时，外观已由那颗 PNG 承载，内部原语不内联也不算丢内容（issue #240）。
       if (item.role || assets.has(owner.id)) return false;
+      // ref/ 参照层永不渲染（2026-12-13 修复）：视频弹窗的 ref/背景 是设计稿画遮罩的
+      // 参照矩形（不透明纯黑铺全屏），渲染成页内 shapeArt 会把 scrim 挡成死黑、与设计
+      // 语义冲突。嵌在 ref/ 容器内的子层因父链断裂本就不渲染（pc 播放弹窗先例），
+      // modal 直子的 ref/ 层也必须同口径跳过。
+      if (item.why === 'ref') return false;
       if (!shapeArt(item)) return false;
       // 未命名形状原语跟着所在按钮走（不限实例、不限 open-link）。渐变矢量即使宿主是
       // 被跳过的菜单，也必须内联，不能整段丢掉（issue #231 决办 A）。
