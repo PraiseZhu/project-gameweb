@@ -3,6 +3,7 @@ import { endFile, PACK_FILES } from '../handoff-check.mjs';
 import { auditCopy, checkedLocale, translationIndex } from './locale-copy-audit.mjs';
 import { missingGlyphs } from '../cmap.mjs';
 import { localeSelector, readLocaleLocks, boxCeiling } from './locale-css-fit.mjs';
+import { masterPartOf, variantCopyCeiling } from './locale-variant-fit.mjs';
 import { need } from './e-check.mjs';
 import { fontWeightDescriptor } from '../c-page-render.mjs';
 
@@ -100,6 +101,7 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     faceByLocation.set(key, face);
   }
   const byEnd = Object.fromEntries(meta.ends.map((end) => [end, new Map(allNodesOf(payloadJson(b3, endFile(end)).inventory).map((node) => [node.id, node]))]));
+  const inventories = Object.fromEntries(meta.ends.map((end) => [end, payloadJson(b3, endFile(end)).inventory]));
   const hidden = localeHiddenNodes({ byEnd, meta, lang, scopeLanguages });
   const hiddenNodeKeys = hidden.hiddenNodes;
   const isHiddenKey = (end, nodeId) => hiddenNodeKeys.has(end + ':' + nodeId)
@@ -129,6 +131,19 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
       continue;
     }
     const ceiling = boxCeiling(node, byEnd[trace.end]);
+    // 外语变体框（2026-12-14 Lead 裁定）：稿上组件集有 lang 轴且含该语言时，
+    // box-grow 上限取该语言变体内同位置 copy 的框（设计师给的外语框），不按简中锁死。
+    // 与 maxWidth/maxHeight ceiling 并存取较宽者；变体框更小不构成上限（由 maxWidth 链与溢出核验兜底）。
+    const variantCeiling = variantCopyCeiling({ masterId: masterPartOf(trace.nodeId), inventory: inventories[trace.end], byId: byEnd[trace.end],
+      lang, translation: source?.translation, baseLanguage: meta.baseLanguage });
+    const mergedCeiling = (() => {
+      const out = { ...(ceiling ?? {}) };
+      if (variantCeiling) {
+        if (variantCeiling.w != null && (out.w == null || variantCeiling.w > out.w)) out.w = variantCeiling.w;
+        if (variantCeiling.h != null && (out.h == null || variantCeiling.h > out.h)) out.h = variantCeiling.h;
+      }
+      return Object.keys(out).length ? out : null;
+    })();
     const face = faceByLocation.get(key);
     const resource = fonts.resources[face?.langs?.[lang]?.resource];
     const font = resource && b3.payloads.get(resource.path);
@@ -156,7 +171,7 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     // 该字形会渲染成「—」方框，导致后续核验拿不到真实字体与墨迹。未翻译的
     // 中文底字落到外语字形会缺字，那是翻译缺口本身要拦的表现，不该靠换字体掩盖。
     rows.push({ ...anchor, source:trace.text, text, untranslated, parent:node.parentId,
-      role:trace.role, box:node.parentBox, fontSize:node.text.fontSize, fontSource:node.text.fontSize, ...(ceiling ? { ceiling } : {}) });
+      role:trace.role, box:node.parentBox, fontSize:node.text.fontSize, fontSource:node.text.fontSize, ...(mergedCeiling ? { ceiling:mergedCeiling } : {}) });
   }
   const messageList = new RegExp("(?:^|[,{]\\s*)" + (tag === 'en' || tag === 'ja' || tag === 'ko' ? tag : "'" + tag + "'") + ":\\s*\\['([^']*)','([^']*)'\\]").exec(runtimeSource);
   need(messageList && messageList[1] && messageList[2], '无法定位当前运行时的提示文案：' + tag);
