@@ -20,6 +20,7 @@ export const EWS_REGISTERED_KEYS = Object.freeze([
   'wideAspectMin',
   'wideRootFontVh',
   'screenHeight',
+  'localeFitPolicy',
 ]);
 
 export const REGISTERED_KEYS = Object.freeze([
@@ -44,6 +45,7 @@ export const REGISTERED_KEYS = Object.freeze([
   'letterSpacingPolicy',
   'localeFontFamily',
   'localeInvariantFamilies',
+  'localeFitPolicy',
 ]);
 
 const OPTIONAL_KEYS = Object.freeze([
@@ -54,6 +56,7 @@ const OPTIONAL_KEYS = Object.freeze([
   'letterSpacingPolicy',
   'localeFontFamily',
   'localeInvariantFamilies',
+  'localeFitPolicy',
 ]);
 const REQUIRED_KEYS = Object.freeze(REGISTERED_KEYS.filter((key) => !OPTIONAL_KEYS.includes(key)));
 
@@ -262,12 +265,34 @@ function assertTierRules(value) {
   });
 }
 
+function assertLocaleFitPolicy(value) {
+  // 2026-12-13 用户决定的外语排版适配链政策：结构校验宽松但键名封闭，
+  // 数值档位必须是正数——政策数字写错要在这里就红，不放到做页镜像才发现。
+  if (!isPlainObject(value)) fail('localeFitPolicy must be a mapping');
+  const allowed = ['decision', 'chain', 'boxGrowMaxRatio', 'letterSpacingStepEm', 'letterSpacingMaxEm', 'fontScaleFloorRatio', 'fontScaleFloorPx', 'captionScaleFloorPx'];
+  const extra = Object.keys(value).filter((key) => !allowed.includes(key));
+  if (extra.length) fail(`localeFitPolicy has unregistered keys: ${extra.join(', ')}`);
+  if (value.chain !== undefined) {
+    const steps = ['box-grow', 'semantic-wrap', 'letter-spacing', 'font-scale'];
+    if (!Array.isArray(value.chain) || value.chain.some((step) => !steps.includes(step))) {
+      fail('localeFitPolicy.chain 只能含 box-grow/semantic-wrap/letter-spacing/font-scale');
+    }
+  }
+  for (const key of ['boxGrowMaxRatio', 'letterSpacingStepEm', 'letterSpacingMaxEm', 'fontScaleFloorRatio', 'fontScaleFloorPx', 'captionScaleFloorPx']) {
+    if (value[key] !== undefined) assertNumber('localeFitPolicy.' + key, value[key], { min: 0 });
+  }
+  return value;
+}
+
 function parseEwsPolicy(doc, path) {
   const extra = Object.keys(doc).filter((key) => !EWS_REGISTERED_KEYS.includes(key));
   if (extra.length) fail(`unregistered key: ${extra.join(', ')}`);
   for (const key of EWS_REGISTERED_KEYS) {
+    // localeFitPolicy 为可选键（2026-12-13 用户决定）：有的项目不声明也合法。
+    if (key === 'localeFitPolicy') continue;
     if (!hasOwn(doc, key)) fail(`missing required key: ${key}`);
   }
+  if (hasOwn(doc, 'localeFitPolicy')) assertLocaleFitPolicy(doc.localeFitPolicy);
   if (doc.schema !== EWS_SCHEMA) fail(`schema must be ${EWS_SCHEMA}, got ${doc.schema}`);
   const mobileMaxWidth = assertNumber('mobileMaxWidth', doc.mobileMaxWidth, { integer: true, min: 1 });
   const rootFontVw = assertNumber('rootFontVw', doc.rootFontVw, { min: 0 });
@@ -351,6 +376,7 @@ function parseGamewebPolicy(doc, path) {
     ...assertOptionalModalPolicy(doc),
     ...assertOptionalLetterSpacingPolicy(doc),
     ...assertOptionalLocaleFontFamily(doc),
+    ...(hasOwn(doc, 'localeFitPolicy') ? { localeFitPolicy: Object.freeze({ ...assertLocaleFitPolicy(doc.localeFitPolicy) }) } : {}),
   });
 }
 

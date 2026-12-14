@@ -334,3 +334,30 @@ test('__proto__ mapping cannot satisfy required keys', () => {
   const nested = body.split('\n').filter(Boolean).map((line) => `  ${line}`).join('\n');
   throws(() => parseDesignPolicyMarkdown(`---\n__proto__:\n${nested}\n---\n`), /forbidden key: __proto__/);
 });
+
+test('localeFitPolicy 已注册：合法政策被接受（gameweb 与 ews 两端）', () => {
+  const policy = yiseYaml('localeFitPolicy:\n  decision: 2026-12-13 用户决定\n  chain:\n    - box-grow\n    - semantic-wrap\n    - letter-spacing\n    - font-scale\n  boxGrowMaxRatio: 4\n  letterSpacingStepEm: 0.02\n  letterSpacingMaxEm: 0.06\n  fontScaleFloorRatio: 0.75\n  fontScaleFloorPx: 12\n  captionScaleFloorPx: 10\n');
+  const parsed = parseDesignPolicyMarkdown(policy, 'test.md');
+  assert.equal(parsed.localeFitPolicy.fontScaleFloorPx, 12);
+  assert.deepEqual(parsed.localeFitPolicy.chain, ['box-grow', 'semantic-wrap', 'letter-spacing', 'font-scale']);
+});
+
+test('localeFitPolicy 未知键名被拒', () => {
+  const bad = yiseYaml('localeFitPolicy:\n  typoKey: 1\n');
+  assert.throws(() => parseDesignPolicyMarkdown(bad, 'test.md'), /unregistered keys/);
+});
+
+test('localeFitPolicy chain 只接受四步固定词表', () => {
+  const bad = yiseYaml('localeFitPolicy:\n  chain:\n    - invented-step\n');
+  assert.throws(() => parseDesignPolicyMarkdown(bad, 'test.md'), /chain/);
+});
+
+test('localeFitPolicy 数值档位必须是非负数', () => {
+  const bad = yiseYaml('localeFitPolicy:\n  fontScaleFloorPx: nope\n');
+  assert.throws(() => parseDesignPolicyMarkdown(bad, 'test.md'), /fontScaleFloorPx/);
+});
+
+test('localeFitPolicy 可省略（可选键）', () => {
+  const parsed = parseDesignPolicyMarkdown(yiseYaml(), 'test.md');
+  assert.equal(parsed.localeFitPolicy, undefined);
+});
