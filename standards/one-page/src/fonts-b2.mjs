@@ -27,6 +27,22 @@ const object = (value) => value !== null && typeof value === 'object' && !Array.
 const libraryId = (sha) => 'library-' + sha;
 const managedFont = (ref) => typeof ref === 'string' && /^library-[a-f0-9]{64}$/.test(ref);
 
+export function revisionTargets(fontMapRevisions) {
+  // 字体映射修订登记（2026-12-14 Lead 决定，用户授权全权推进）：已在修订通道登记过的
+  // family/weight/lang → resourceId，身份闸按登记的目标字体核对——「文件身份与稿面 family
+  // 不一致」不再算问题（这正是修订的目的）；字形覆盖、字重、文件可用性、许可与登记一致性
+  // 全部照旧用目标字体查。只取最新一条修订，键 family/weight 与 faceKey 同形。
+  const targets = new Map();
+  for (const revision of Array.isArray(fontMapRevisions) ? fontMapRevisions : []) {
+    for (const entry of revision?.entries ?? []) {
+      if (entry?.key && entry?.lang && typeof entry?.after === 'string') {
+        targets.set(entry.key + '|' + entry.lang, entry.after);
+      }
+    }
+  }
+  return targets;
+}
+
 export function faceKey(family, weight) {
   return `${family}/${weight}`;
 }
@@ -483,7 +499,7 @@ function validateFontSubstitutions(substitutions, faces, resources) {
 }
 
 export function discoverFonts({ inventories, languages, baseLanguage = 'cn', translations, configDir,
-  fonts, fontDiscovery, substitutions = null, rejected = {} }) {
+  fonts, fontDiscovery, substitutions = null, rejected = {}, fontMapRevisions = null }) {
   const result = { fonts, questions: [], blockers: [], missing: [] };
   if (!configDir || fontDiscovery === false || (fonts !== undefined && (!object(fonts) || !object(fonts.faces) || !object(fonts.resources)))) return result;
   const options = { libraryDir: pathResolve(configDir, '../../fonts-library'), ...fontDiscovery };
@@ -514,11 +530,17 @@ export function discoverFonts({ inventories, languages, baseLanguage = 'cn', tra
     || (object(next.faces[key]) && (!Object.hasOwn(next.faces[key], lang) || managedFont(next.faces[key][lang]))));
   if (!relevant.length) return result;
   const { entries, error } = readFontLibrary(options.libraryDir);
+  const revised = revisionTargets(fontMapRevisions);
   const remaining = [];
   for (const need of relevant) {
-    const hits = matchesFromLibrary(entries, need);
+    let hits = matchesFromLibrary(entries, need);
     const ref = next.faces[need.key]?.[need.lang];
-    const valid = hits.length === 1 && hits[0].asset && !coverageGaps(hits[0].asset, need).length ? hits[0] : null;
+    // 修订登记过的映射：稿面 family 与目标字体不同是常态，按 sha 而不是 family 找库条目。
+    // ref 未登记（undefined）时绝不命中，走常规 family 匹配。
+    if (ref && revised.get(need.key + '|' + need.lang) === ref) {
+      hits = entries.filter(({ entry }) => entry && libraryId(entry.sha256) === ref);
+    }
+    const valid = hits.length === 1 && hits[0].asset && !coverageGaps(hits[0].asset, need).length && fileCoversWeight(hits[0].asset.identity, need.weight) ? hits[0] : null;
     if (managedFont(ref)) {
       let reason = error || hits.find((row) => row.error)?.error || '公共库字体身份不唯一、不可用或缺字';
       try {
@@ -637,11 +659,13 @@ export function checkFontFiles({
   configDir = null,
   translations = null,
   substitutions = null,
+  fontMapRevisions = null,
 }) {
   const blockers = [];
   const fontInputs = [];
   const seenFiles = new Set();
   const identities = new Map();
+  const revised = revisionTargets(fontMapRevisions);
   const collected = collectFaces(inventories);
   const excluded = fontImageExportNodes(inventories, substitutions, collected.faces);
   const activeFaces = withoutExportedLocations(collected.faces, excluded);
@@ -779,7 +803,10 @@ export function checkFontFiles({
           missing: `无法读取字体身份（资源 ${ref}）`,
           locations: face.locations,
         });
-      } else if (!namesMatchFace(identity, face.family)) {
+      } else if (!namesMatchFace(identity, face.family)
+        // 修订登记过的映射（2026-12-14 Lead 决定）：目标字体 family 与稿面不同正是修订目的，
+        // 只豁免身份比对这一项；字形覆盖/字重/容器/许可/摘要照常用该目标字体在上面查。
+        && revised.get(key + '|' + lang) !== ref) {
         blockers.push({
           code: 'FONT_IDENTITY',
           object: key,
