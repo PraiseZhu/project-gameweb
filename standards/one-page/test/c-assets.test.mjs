@@ -502,3 +502,37 @@ test('C1 V2 分层合成使用 options.python 并在解释器缺失时保留 enc
     (error) => error?.code === 'encoder-unavailable',
   );
 });
+
+test('E 重导出同字节变体幂等：同内容同名不冲突，不同内容同名仍拒绝', async (context) => {
+  const root = mkdtempSync(join(tmpdir(), 'onepage-c1-dedupe-'));
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const graphic = frame('1:4', 'shape', [], {
+    absoluteBoundingBox:{x:102,y:203,width:8,height:6},
+    absoluteRenderBounds:{x:96,y:201,width:14,height:8},
+  });
+  const copy = frame('1:5','copy',[],{type:'TEXT',characters:'Independent copy'});
+  const art = frame('1:3','img/art',[graphic,copy],{absoluteBoundingBox:{x:100,y:200,width:16,height:12}});
+  const document = frame(nodeId,'root',[art],{type:'CANVAS'});
+  const plan = {end:'pc',nodeId:art.id,scope:'page',fileKey,visualFingerprint:indexVisualFingerprints(document).get(art.id),
+    exportPolicy:{excludeTextIds:[copy.id]}};
+  const assetNode = {id:art.id,scope:'page',name:art.name,role:'img',pageBox:{x:10,y:20,w:16,h:12}};
+  const fetchImpl = async (address) => {
+    const url = new URL(address);
+    if (url.hostname === 'cdn.c1.test') return new Response(png(0,url.pathname === '/overflow.png' ? 14 : 8));
+    if (url.pathname.endsWith('/nodes')) return response({version,nodes:{[nodeId]:{document}}});
+    return response({images:{[graphic.id]:'https://cdn.c1.test/overflow.png'}});
+  };
+  const args = {scope:{fileKey,fileVersion:version,nodeId},plans:[plan],root,
+    nodes:{pc:new Map([[art.id,assetNode]])},options:{fetchImpl,tokenValue,compositeTextExcluded:true,python:pillowPython()}};
+  const [first] = await exportSelectedAssets(args);
+  // 同内容重导出（E 阶段外语变体与 cn 像素完全一致的场景）必须幂等通过
+  const [second] = await exportSelectedAssets(args);
+  assert.equal(second.original.path, first.original.path);
+  assert.equal(second.sha256, first.sha256);
+  // 不同内容撞同一路径仍是真冲突：手工篡改已写入原件后再导出必须拒绝
+  const target = join(root, first.original.path);
+  const mutated = Buffer.from(readFileSync(target));
+  mutated[mutated.length - 1] ^= 0xff;
+  writeFileSync(target, mutated);
+  await assert.rejects(() => exportSelectedAssets(args), /EEXIST/);
+});
