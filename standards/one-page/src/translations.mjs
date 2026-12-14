@@ -301,8 +301,9 @@ function rowTranslationHits(row, segments, cnColOf, targetLanguages) {
     // 槽位配对（2026-12-14 bug 修复，报告 e2o8wmn04wnzjql0kwaflvi6）：cn 第 k 个槽
     // 严格对应外语第 k 个槽（indices 数组下标），空槽就算缺译。旧实现各侧按「非空
     // 排名」压缩取格，任何一侧有空格就错位串行（真表 55–122 行 39 处实证）。
+    const sortedSlots = (indices) => [...(indices || [])].sort((a, b) => a - b);
     const slotOf = (indices, colIndex) => {
-      const pos = indices.indexOf(colIndex);
+      const pos = sortedSlots(indices).indexOf(colIndex);
       return pos >= 0 ? pos : -1;
     };
     const slot = slotOf(cn.indices, cnCell.index);
@@ -316,7 +317,7 @@ function rowTranslationHits(row, segments, cnColOf, targetLanguages) {
       const slotText = (indices) => {
         const pos = slot >= 0 ? slot : fbSlot;
         if (pos < 0) return '';
-        const idx = indices[pos];
+        const idx = sortedSlots(indices)[pos];
         if (idx == null) return '';
         return String(row.cells?.[idx] ?? '');
       };
