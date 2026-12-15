@@ -518,7 +518,11 @@ export async function runEBuild(options = {}) {
     }
     const variantExportPlans = [...new Map(
       [...variantPlansByLocale.values()].flatMap((plans) => plans.flatMap((plan) => toAssetExportPlans(plan, b3.manifest.scope?.fileKey)))
-        .map((item) => [item.end + '|' + item.nodeId, item])).values()];
+        .map((item) => [item.end + '|' + item.nodeId, item])).values()]
+      // 注入节点与简中成品共用同一 master（mobile 折扣角标实证：nodeId 1944:13400 在
+      // cn 变体隐藏但仍按母版切图、asset 已批准入包）时不得重复导出——内容寻址同路径
+      // 覆盖会触发「批准成品被改动」。已批准的资产直接复用（同一 figma 节点同一像素）。
+      .filter((item) => !baseAssets.assets.some((asset) => asset.end === item.end && asset.nodeId === item.nodeId));
     const selected = [...new Map(locales.flatMap(({ images }) => images).filter(({ plan }) => plan)
       .map(({ plan }) => [JSON.stringify([plan.end, plan.nodeId]), plan])).values()];
     const selectedAll = [...selected, ...variantExportPlans.filter((item) => !selected.some((base) => base.end === item.end && base.nodeId === item.nodeId))];
@@ -589,7 +593,8 @@ export async function runEBuild(options = {}) {
           for (const plan of localePlans) {
             for (const addition of plan.additions ?? []) {
               if (!addition.imagePlan) continue;
-              const asset = exports.find((item) => item.end === addition.end && item.nodeId === addition.imagePlan.nodeId);
+              const asset = exports.find((item) => item.end === addition.end && item.nodeId === addition.imagePlan.nodeId)
+                ?? baseAssets.assets.find((item) => item.end === addition.end && item.nodeId === addition.imagePlan.nodeId);
               if (asset?.path) addition.imagePlan.path = asset.path;
             }
           }
