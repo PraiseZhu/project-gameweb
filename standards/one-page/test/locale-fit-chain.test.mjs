@@ -25,9 +25,13 @@ test('font-scale 规则只写字号，不写行高（百分比行高随字号自
 
 test('semantic-wrap 跳过当前宽度不溢出的行（防单行盒换行撑爆高度）', () => {
   assert.ok(src.includes('row.overflowH && !row.currentOverflowW'), 'skip condition present');
-  const idx = src.indexOf('row.overflowH && !row.currentOverflowW');
-  const window = src.slice(idx - 400, idx + 400);
-  assert.ok(window.includes('pre-wrap'), 'wrap rule still exists for width-overflow rows');
+  // 跳过条件出现两处：applicable 的整步不适用判断（2026-12-16 starvation 修复新增）
+  // 与行级 continue。行级 continue 附近必须仍保留宽溢出行的 pre-wrap 规则。
+  const indices = [];
+  let at = -1;
+  while ((at = src.indexOf('row.overflowH && !row.currentOverflowW', at + 1)) >= 0) indices.push(at);
+  assert.ok(indices.some((idx) => src.slice(idx - 100, idx + 400).includes('pre-wrap')),
+    'wrap rule still exists for width-overflow rows near the row-level skip');
 });
 
 test('观测合并跟踪本轮溢出（currentOverflowW/currentOverflowH）', () => {

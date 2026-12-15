@@ -119,7 +119,7 @@ export function planAdjustments(locale, observations, round) {
       //（box-grow 后变体框容得下墨迹）时强转 pre-wrap 会把单行折成两行，高度撑爆
       // 单行盒上限——真数据「Official Website」en：宽 335 够、高 60 单行盒，换行后
       // 两行 80px 溢出。纯高度溢出的行不归换行管，交给字距/字号。
-      if (row.overflowH && !row.currentOverflowW) continue;
+      if (row.overflowH && !row.currentOverflowW) continue; // 宽溢出行照写 pre-wrap（下行不变）
       locale.rules.add(localeSelector(locale.tag, row.id) + '{white-space:pre-wrap;overflow-wrap:normal;word-break:normal;line-break:strict}');
       locale.lists.adjustments.push({ id:row.id, kind:'semantic-wrap' });
     } else if (step === 2) for (const row of group) {
