@@ -81,6 +81,11 @@ export function planAdjustments(locale, observations, round) {
     let step = Math.max(...steps) + 1;
     const applicable = (which) => {
       if (which === 0) return group.some((row) => row.ceiling);
+      // semantic-wrap 适用性（2026-12-16 Lead 复查发现的 starvation bug）：组内行全是
+      // 纯高度溢出（宽度装得下）时换行步无可应用对象——行跳过但步号被标记已消耗，
+      // 字距/字号永远走不到，链条死循环耗尽（移动端弹窗外语长句实证）。此时整步不适用，
+      // 与「无 ceiling 跳过 box-grow」同型推进到下一步。
+      if (which === 1) return group.some((row) => !(row.overflowH && !row.currentOverflowW));
       return true;
     };
     while (step <= 3 && !applicable(step)) step++;
@@ -318,7 +323,7 @@ export async function runEBuild(options = {}) {
     const runtimeSource = readRegular(scratch, 'page/js/main.js').toString();
     const originalCss = locks(readRegular(scratch, 'page/css/locales.css').toString());
     const scopeLanguages = b3.manifest.scope.languages;
-    const locales = targets.map((lang) => prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scopeLanguages }));
+    const locales = targets.map((lang) => prepareLocale({ b3, meta: { ...meta, pageRoot: join(scratch, 'page') }, lang, runtimeSource, originalCss, scopeLanguages }));
     // 语言可见性（issue #253）：弹层在本语言被连带隐藏时，其外语核验义务对应该语言失效
     // （「不该出现」语义由 measureLocale 的隐藏核验承接）；全语言都藏的义务整条移出闭环闸。
     const visibilityFilteredObligations = overlayObligations.filter((row) => {

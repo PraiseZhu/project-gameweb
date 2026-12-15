@@ -1,3 +1,4 @@
+import { join as joinPath } from 'node:path';
 import { allNodesOf } from '../../../figma-naming/tool/src/inventory.mjs';
 import { endFile, PACK_FILES } from '../handoff-check.mjs';
 import { auditCopy, checkedLocale, translationIndex } from './locale-copy-audit.mjs';
@@ -5,6 +6,7 @@ import { missingGlyphs } from '../cmap.mjs';
 import { localeSelector, readLocaleLocks, boxCeiling } from './locale-css-fit.mjs';
 import { masterPartOf, variantCopyCeiling } from './locale-variant-fit.mjs';
 import { hugHorizontalCeiling, hugVerticalCeiling, hugInstanceCeiling, invisibleContainerCeiling } from './locale-hug-fit.mjs';
+import { scanDividers } from '../webp-encoder.mjs';
 import { variantNodePresence } from './locale-variant-fit.mjs';
 import { need } from './e-check.mjs';
 import { fontWeightDescriptor } from '../c-page-render.mjs';
@@ -108,6 +110,37 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
   const hiddenNodeKeys = hidden.hiddenNodes;
   const isHiddenKey = (end, nodeId) => hiddenNodeKeys.has(end + ':' + nodeId)
     || (byEnd[end].get(nodeId)?.ancestorIds ?? []).some((aid) => hiddenNodeKeys.has(end + ':' + aid));
+  // 烘焙分隔线扫描（2026-12-16 Lead 裁定）：img/ 背景条带里烘焙的竖分隔线是可见元素，
+  // 不可见容器放宽的横向边界必须止于分隔线。imageRef → 成品资产由 meta.nodes 的 img
+  // trace 提供（asset 路径），页面包在 prepareLocale 运行时已复制进 scratch，这里从
+  // meta.pageRoot 读文件。扫描按图缓存，同一条带多个 copy 只扫一次。扫描失败的图
+  // 视为无分隔线（不拦链），但扫描器本身缺失会在 dividerScanErrors 留证。
+  const dividerCache = new Map();
+  const imageAssetByNodeId = new Map();
+  for (const trace of meta.nodes ?? []) {
+    if (trace.role === 'img' && trace.asset) imageAssetByNodeId.set(trace.end + ':' + trace.nodeId, trace.asset);
+  }
+  const dividerScan = meta.pageRoot ? (imageNode, end) => {
+    if (!imageNode?.id) return null;
+    const fills = imageNode.style?.fills ?? [];
+    if (!fills.some((fill) => fill?.type === 'IMAGE')) return null;
+    const cacheKey = end + ':' + imageNode.id;
+    if (dividerCache.has(cacheKey)) return dividerCache.get(cacheKey);
+    let result = null;
+    const asset = imageAssetByNodeId.get(cacheKey);
+    if (asset) {
+      try {
+        const scanned = scanDividers(joinPath(meta.pageRoot, asset));
+        if (scanned?.dividers?.length && Number.isFinite(scanned.width) && scanned.width > 0
+          && Number.isFinite(imageNode.box?.w) && imageNode.box.w > 0 && Number.isFinite(imageNode.box?.x)) {
+          const ratio = imageNode.box.w / scanned.width;
+          result = scanned.dividers.map((d) => ({ x: imageNode.box.x + d.x * ratio, width: (d.width ?? 1) * ratio, deviation: d.deviation }));
+        }
+      } catch { result = null; }
+    }
+    dividerCache.set(cacheKey, result);
+    return result;
+  } : null;
   const files = new Map();
   const rules = new Set();
   const addFont = (resource, weight) => {
@@ -178,7 +211,7 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
       }
       // 不可见 FIXED 容器放宽（2026-12-15 Lead 裁定）：FILL/FIXED 文本在纯定位容器链
       // 里时可长——上限是最近可见元素边界减稿面间距。有可见外观的 FIXED 返回 null 不变。
-      const ic = invisibleContainerCeiling(node, byEnd[trace.end]);
+      const ic = invisibleContainerCeiling(node, byEnd[trace.end], { dividerScan: dividerScan ? (imageNode) => dividerScan(imageNode, trace.end) : null });
       if (ic) return { maxWidth: ic.maxWidth, maxHeight: ic.maxHeight, direction: ic.direction, envelope: ic.envelope, evidence: ic.evidence };
       return null;
     })();

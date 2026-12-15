@@ -15,6 +15,15 @@ export function inspectImage(mode, source, { target, forceLossless = false, pyth
   return JSON.parse(result.stdout);
 }
 
+/** 扫描条带背景图内烘焙的竖分隔线（2026-12-16 Lead 裁定）：不可见容器放宽的
+ * 横向边界需要把分隔线当可见元素。返回 [{x, width, deviation}]（图内像素坐标）。 */
+export function scanDividers(source, { python = 'python3' } = {}) {
+  const result = spawnSync(python, ['-B', helper, 'dividers', source], { encoding: 'utf8', timeout: 120_000 });
+  if (result.error?.code === 'ENOENT' || result.status === 3) return { dividers: [] };
+  if (result.status !== 0) return { dividers: [] };
+  try { return JSON.parse(result.stdout); } catch { return { dividers: [] }; }
+}
+
 /**
  * 外语图母版重采样到已批准简中成品像素宽高（2026-12-14 Lead 裁定）。
  * scaleMode 取自稿上图节点的 IMAGE 填充：FILL → cover 居中裁切；FIT → contain 居中透明垫。

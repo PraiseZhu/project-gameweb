@@ -241,7 +241,7 @@ export function hasVisibleAppearance(node) {
  * 上限 = 最近的可见边界（可见祖先的内沿、可见兄弟的近缘减原间距）。
  * 与 HUG 模型同几何、边界来源不同：HUG 用 FIXED 祖先+全部兄弟，这里只用可见元素。
  */
-export function invisibleContainerCeiling(node, byId) {
+export function invisibleContainerCeiling(node, byId, { dividerScan = null } = {}) {
   if (!node?.box || !Number.isFinite(node.box.w)) return null;
   if (isHugNode(node, 'w')) return null; // HUG 行走 hugHorizontalCeiling
   // 条件：节点自身不可见（copy 文本一般无 fill 容器外观——文本颜色不算容器外观），
@@ -305,6 +305,41 @@ export function invisibleContainerCeiling(node, byId) {
   const direction = align === 'CENTER' ? 'both' : align === 'RIGHT' ? 'left' : 'right';
   const nodeAbsX = node.box.x;
   const nodeW = node.box.w;
+  // 烘焙分隔线（2026-12-16 Lead 裁定）：可见边界是背景图时，图内薄亮色/暗色竖条
+  // 是真实可见元素——横向上限止于分隔线再减稿上原间距。原间距取稿面最近兄弟帧
+  // 与分隔线的间隙（间隙<1 时视为紧贴、不再预留）。分隔线两侧各自成界。
+  if (dividerScan && fixedAncestor) {
+    // 分隔线寄宿在边界容器内的 IMAGE 填充节点上（如 img/时间背景 是 grp/时间 的子节点），
+    // 不只在边界节点自身。逐个扫描含 IMAGE 填充的后代，合并所有分隔线。
+    const imageNodes = [fixedAncestor, ...[...byId.values()].filter((n) => n.parentId === fixedAncestor.id || (n.ancestorIds ?? []).includes(fixedAncestor.id))]
+      .filter((n) => (n.style?.fills ?? []).some((fill) => fill?.type === 'IMAGE'));
+    // 只有覆盖边界条带大幅面的背景图才构成分隔边界：小装饰图（按钮纹理、角标）
+    // 的固有纹理不是文本的横向边界（实证误报：移动端日历弹窗内 274×75 按钮纹理）。
+    const scan = imageNodes
+      .filter((n) => Number.isFinite(n.box?.w) && Number.isFinite(fixedBox.w) && n.box.w >= fixedBox.w * 0.5)
+      .flatMap((n) => dividerScan(n) ?? []);
+    if (scan?.length) {
+      const nodeCx = nodeAbsX + nodeW / 2;
+      for (const divider of scan) {
+        if (!Number.isFinite(divider?.x)) continue;
+        const dx = divider.x;
+        // 稿面原间距：同一 bound 内、跨在分隔线另一侧的最近兄弟帧边到分隔线的距离
+        const nearGap = (() => {
+          const siblings = childrenOf(fixedAncestor, byId);
+          let best = null;
+          for (const sib of siblings) {
+            if (!Number.isFinite(sib?.box?.x) || !Number.isFinite(sib?.box?.w)) continue;
+            const sx0 = sib.box.x, sx1 = sib.box.x + sib.box.w;
+            if (sx0 >= dx) { const g = sx0 - dx; if (best == null || g < best) best = g; }
+            else if (sx1 <= dx) { const g = dx - sx1; if (best == null || g < best) best = g; }
+          }
+          return best != null && best >= 1 ? best : 0;
+        })();
+        if (dx > nodeCx) rightBound = Math.min(rightBound, dx - nearGap);
+        else if (dx < nodeCx) leftBound = Math.max(leftBound, dx + nearGap);
+      }
+    }
+  }
   const rightEdge = Math.min(fixedBox.x + fixedBox.w, rightBound);
   const leftEdge = Math.max(fixedBox.x, leftBound);
   let maxWidth;

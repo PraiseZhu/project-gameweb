@@ -88,3 +88,66 @@ test('无 FIXED 祖先时返回 null 不猜', () => {
   delete byId.get('grp').box;
   assert.equal(hugHorizontalCeiling(text, byId), null);
 });
+
+// ── 2026-12-16 Lead 裁定回归：烘焙分隔线边界 + 小装饰图排除 ──
+
+import { invisibleContainerCeiling } from '../src/e-multilang/locale-hug-fit.mjs';
+
+function makeStripTree({ dividerX = null, rightFrameX = 16034, rightFrameW = 204, gapSpacing = 0 } = {}) {
+  // 真实稿面 mobile 时间组：grp/时间(free) > [img/时间背景(IMAGE), frame右, frame左] > text
+  const text = { id: 't1', type: 'TEXT', parentId: 'fl', box: { x: 15787, y: 1278.5, w: 193, h: 37 },
+    layout: { layoutSizingHorizontal: 'FILL', layoutSizingVertical: 'HUG', constraints: { vertical: 'TOP', horizontal: 'LEFT' }, layoutAlign: 'STRETCH' },
+    text: { align: 'CENTER' } };
+  const fl = { id: 'fl', type: 'FRAME', parentId: 'grp', box: { x: 15787, y: 1278.5, w: 193, h: 83 },
+    layout: { layoutMode: 'VERTICAL', layoutSizingHorizontal: 'FIXED', layoutSizingVertical: 'HUG', constraints: { vertical: 'CENTER', horizontal: 'CENTER' } } };
+  const fr = { id: 'fr', type: 'FRAME', parentId: 'grp', box: { x: rightFrameX, y: 1281, w: rightFrameW, h: 83 },
+    layout: { layoutMode: 'VERTICAL', layoutSizingHorizontal: 'FIXED', layoutSizingVertical: 'HUG' } };
+  const bg = { id: 'bg', type: 'RECTANGLE', parentId: 'grp', box: { x: 15633, y: 1261, w: 750, h: 109 },
+    style: { fills: [{ type: 'IMAGE' }] }, layout: {} };
+  const grp = { id: 'grp', type: 'FRAME', parentId: 'sec', box: { x: 15633, y: 1261, w: 750, h: 109 },
+    layout: { constraints: { vertical: 'SCALE', horizontal: 'SCALE' } } };
+  const sec = { id: 'sec', type: 'FRAME', parentId: null, box: { x: 15633, y: 431, w: 750, h: 1334 },
+    layout: { layoutSizingHorizontal: 'FIXED', layoutSizingVertical: 'FIXED' } };
+  const byId = new Map([text, fl, fr, bg, grp, sec].map((n) => [n.id, n]));
+  return { text, fl, fr, bg, grp, sec, byId };
+}
+
+test('无分隔线扫描时包络占满可见条带（行为不变）', () => {
+  const { text, byId } = makeStripTree();
+  const c = invisibleContainerCeiling(text, byId, { dividerScan: () => null });
+  assert.ok(c);
+  assert.equal(c.maxWidth, 750);
+});
+
+test('烘焙分隔线收紧右界：上限止于分隔线减稿面间隙（真实稿面数值）', () => {
+  const { text, byId } = makeStripTree();
+  // 分隔线在 grp 内 x=371（图坐标）→ 页坐标 15633+371=16004；右帧左缘 16034 → 间隙 30
+  const c = invisibleContainerCeiling(text, byId, { dividerScan: () => [{ x: 16004, width: 1, deviation: 100 }] });
+  assert.ok(c);
+  // nearGap = min(右帧到分隔线 30, 左帧右缘到分隔线 24) = 24（稿面最近的帧间距）
+  // rightBound = 16004-24=15980；leftEdge 15633 → 包络宽 15980-15633=347，方向 both
+  assert.equal(c.envelope.right, 16004 - 24);
+  assert.equal(c.maxWidth, (16004 - 24) - 15633);
+  assert.ok(c.maxWidth < 750, '包络必须小于整条带宽度');
+});
+
+test('分隔线左侧元素不受右侧分隔线影响', () => {
+  const { text, fr, byId } = makeStripTree();
+  // 节点中心在分隔线右侧时，分隔线成为左界
+  const c = invisibleContainerCeiling({ ...text, parentId: 'fr', box: { x: 16034, y: 1281, w: 204, h: 37 } }, byId,
+    { dividerScan: () => [{ x: 16004, width: 1, deviation: 100 }] });
+  assert.ok(c);
+  // 节点中心 16136 > 16004 → leftBound = 16004+24=16028
+  assert.equal(c.envelope.left, 16004 + 24);
+});
+
+test('小装饰图不参与分隔线扫描（宽度不足条带一半）', () => {
+  const { text, byId, bg } = makeStripTree();
+  // 把背景图缩成 274 宽装饰图——不到 grp 750 的一半 → 不扫描，包络保持 750
+  bg.box.w = 274;
+  let scanned = false;
+  const c = invisibleContainerCeiling(text, byId, { dividerScan: () => { scanned = true; return [{ x: 16004, width: 1, deviation: 100 }]; } });
+  assert.ok(c);
+  assert.equal(scanned, false, '小图不应触发扫描');
+  assert.equal(c.maxWidth, 750);
+});
