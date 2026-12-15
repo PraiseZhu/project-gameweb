@@ -805,7 +805,11 @@ export function runtime() {
       case 'open-modal': case 'open-menu': {
         // 语言分流弹层：langTargets 命中当前页面语言才开对应弹层；
         // 未命中（用户决定该语言无此动作）即无操作，不开 targets[0]（issue #231）。
-        const langTarget = action.langTargets ? get(own(action.langTargets, config.language)) : null;
+        // config.language 是 BCP-47（zh-TW/ko/en），langTargets 键是五码（tw/kr/en）——
+        // 归一后命中（2026-12-17 Lead 裁定实证的 tw/kr 预约弹窗点不开病灶）。
+        const fiveCode = { 'zh-tw': 'tw', ko: 'kr', 'zh-cn': 'cn', ja: 'jp', en: 'en' }[String(config.language ?? '').toLowerCase()]
+          ?? String(config.language ?? '').toLowerCase().slice(0, 2);
+        const langTarget = action.langTargets ? (get(own(action.langTargets, config.language)) ?? get(own(action.langTargets, fiveCode))) : null;
         const destination = action.langTargets ? langTarget : targets[0];
         // 输入模拟提交门控（issue #231 决办 B）：从含模拟输入的弹层里点 open-modal
         // 视为提交动作，先校验该弹层内全部模拟输入（phone 为 5-15 位数字，
