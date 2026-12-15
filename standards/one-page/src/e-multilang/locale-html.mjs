@@ -296,7 +296,7 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     const selector = localeSelector(tag, trace.domId);
     // 无字体分配的未翻译行回落到第一个覆盖目标语言的 face：保证外语原文字形可渲染，
     // 否则按历史 system-ui 口径渲染成方框（字形核验彻底失真）。有 face 的正常行不受影响。
-    need(face || untranslated, '译文行缺字体分配：' + key);
+    need(face || untranslated || nativeCopy, '译文行缺字体分配：' + key);
     const effectiveFace = face ?? fonts.faces.find((candidate) => candidate.langs?.[lang]?.resource);
     if (!effectiveFace && untranslated) rules.add(selector + '[data-untranslated]{font-family:system-ui,sans-serif}');
     if (effectiveFace) {
