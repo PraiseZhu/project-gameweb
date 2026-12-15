@@ -142,6 +142,10 @@ B3 从同一运行读取当前 A、B1 及 `kind=b-supplement`、`result=pass` �
 
 适配链第 0 步 box-grow 取「稿给 frame 的尺寸」时，稿上带 lang 轴组件集（如导航、下载按钮）的外语变体框就是设计师给的外语上限：对稿上真有 lang 变体（组件集有 lang 轴、variantOptions 含该语言）的容器内 copy，ceiling 取该语言变体内同位置 copy 的框，按变体根/cn 根宽度比折算，与 maxWidth/maxHeight ceiling 并存取宽者。变体内部节点 id 各语言不复用，按结构路径（祖先链 名字|类型|兄弟序号，叶子 copy 按类型+序号不记名）对齐；对齐唯一且译文与变体文案规范化一致（核心字符比较，标点/大小写/空白差异不否决）才采信，否则保守回落 maxWidth 链。简中布局、简中像素门、C3 语义不动；外语页不新增像素门；无 lang 变体的容器维持原四步链。
 
+## E 入口外语闸字体修订豁免（2026-12-15 Lead 裁定）
+
+E 的 LOCALE_GATE 消费端复用 #263（4567f7d）的 revisionTargets 语义：fontMapRevisions 登记过的 family/weight|lang → resourceId，当前映射仍指向登记资源时，FONT_IDENTITY/FONT_FILE 类移交项豁免（区域变体身份与稿面 family 不同正是修订目的）；豁免只覆盖登记条目，不做区域后缀通用放宽，映射漂移不豁免。currentFaces 取 B3 包内 config 快照（与移交项同源），fontMapRevisions 取当前 run 的项目配置（与 b-collect liveMeta 同源）。非 font/非身份类条目不受影响。真实数据：左 14→0、右 18→0。
+
 ## 实例级变体布局（step 2，2026-12-15 Lead 裁定两步授权之二）
 
 适配链四步用尽仍溢出、或外语文案被遮挡的 copy，若其母版属于带该语言变体的组件集，按稿上该语言变体的布局重排：margin/宽高/字号按变体×实例缩放抄稿（`uniformScaleFactor` 优先，缺省按实例宽/变体根宽折算）；锚定取简中页实例 constraints，非 LEFT/TOP 保守拒绝。译文校验保险丝与 variantCopyCeiling 同型（kr 下载按钮实证：译表「지금 다운로드」与稿面「사전 예약하기」不符 → 拒绝采信，该节点如实留在残留清单）。实例需调整尺寸/画稿几何（resizeNeeded）或与相邻元素冲突时拦下报人，不自动扩范围。只在链穷尽/遮挡错误上触发，字体未加载等其他错误原样暴露。

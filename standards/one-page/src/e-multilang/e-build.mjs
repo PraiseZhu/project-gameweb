@@ -9,6 +9,7 @@ import { ASSET_MANIFEST } from '../assets-manifest.mjs';
 import { readRegular } from '../c-check/evidence.mjs';
 import { sha256Hex } from '../canonical.mjs';
 import { byteDigest, endFile, PACK_FILES } from '../handoff-check.mjs';
+import { revisionTargets } from '../fonts-b2.mjs';
 import { buildStageRecord } from '../stage-record.mjs';
 import { assertOverlayProofCoverage, checkEEntry, checkInputs, E_BROWSER_RULE, E_KIND, E_MANIFEST, E_SCHEMA, E_STAGE, equal, fileHashes, languageFilterCases, measureLocale, need, obligationTargetLanguages } from './e-check.mjs';
 import { measureOverlayProofs } from './overlay-proof.mjs';
@@ -213,6 +214,25 @@ function applyVariantInstanceLayouts(locale, measured, b3, meta) {
 const isDigestLike = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 
 // E 入口外语闸（纯函数，可单测）：B 阶段移交的外语问题不为空即硬拦。
+// 字体映射修订豁免（2026-12-15 Lead 裁定，按 #263/4567f7d 已有语义）：
+// revisionTargets 登记过的 family/weight|lang → resourceId，FONT_IDENTITY/FONT_FILE
+// 类条目在「当前映射仍指向登记资源」时豁免——这正是修订的目的（区域变体身份本就
+// 与稿面 family 不同）。豁免只覆盖用户批准过的登记条目，不做区域后缀通用放宽；
+// 映射漂移（不再等于登记 ref）的条目不豁免。字形/字重/文件可用性在 B 阶段已按
+// 目标字体核验过（revision gate 语义），E 消费端不重复验。
+export function filterLocaleGateByRevisions(items, revisedTargets, currentFaces) {
+  if (!Array.isArray(items) || !items.length || !revisedTargets?.size) return items ?? [];
+  return items.filter((item) => {
+    if (item?.kind !== 'font' || !['FONT_IDENTITY', 'FONT_FILE'].includes(item.code)) return true;
+    const key = item.object + '|' + item.lang;
+    const registered = revisedTargets.get(key);
+    if (!registered) return true;
+    // 当前映射必须与登记的 after 完全一致才豁免（漂移不豁免——#263 同一口径）
+    const current = currentFaces?.[item.object]?.[item.lang];
+    return current !== registered;
+  });
+}
+
 export function assertLocaleGate(items) {
   if (!Array.isArray(items) || !items.length) return;
   const lines = items.slice(0, 6).map((item) => `  - [${item.code}] ${item.object}${item.lang ? ' (' + item.lang + ')' : ''}：${item.missing}`).join('\n');
@@ -236,7 +256,20 @@ export async function runEBuild(options = {}) {
     if (gateBytes) {
       try { const parsed = JSON.parse(gateBytes.toString('utf8')); if (Array.isArray(parsed)) localeGateItems = parsed; } catch { /* 解析失败按无快照处理——checkHandoff 已验 SHA */ }
     }
-    assertLocaleGate(localeGateItems);
+    // 字体修订豁免（2026-12-15 Lead 裁定）：currentFaces 取 B3 包内 config（映射的
+    // 生效快照，与移交项同源），fontMapRevisions 取当前 run 的项目配置（与 b-collect
+    // liveMeta 同源——runs/<name>/b3.rN 上溯三级即仓库根，与 b-handoff 的 runRoot 推导同族）。
+    let revisedTargets = new Map();
+    let currentFaces = null;
+    try {
+      const packConfig = JSON.parse(b3?.payloads?.get?.('production/config.json')?.toString('utf8') ?? 'null');
+      currentFaces = packConfig?.fonts?.faces ?? null;
+      const repoRoot = dirname(dirname(dirname(resolve(options.handoffPack))));
+      const projectDir = join(repoRoot, 'projects', String(b3.manifest.scope.fileKey).slice(0, 8) + '-' + String(b3.manifest.scope.nodeId).replace(/:/g, '-'));
+      const liveConfig = JSON.parse(readFileSync(join(projectDir, 'config.json'), 'utf8'));
+      revisedTargets = revisionTargets(liveConfig?.meta?.fontMapRevisions);
+    } catch { /* 配置读取失败时按无修订处理——豁免是收窄不是放宽，失败侧从严 */ }
+    assertLocaleGate(filterLocaleGateByRevisions(localeGateItems, revisedTargets, currentFaces));
     // 外语弹窗核验义务（C3 deferred）：按语言分组并校验参考图——后续测量与闭环闸共用。
     const overlayRefs = loadOverlayReferences({ options, meta, obligations: overlayObligations });
     // 排期按 verifyOn 展开（与闭环闸 obligationTargetLanguages 同一口径）：路由义务在分流
