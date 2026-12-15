@@ -294,12 +294,19 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     // 内容变高应向上长、底缘钉死（设计约束语义）。静态导出冻结 cn 坐标，外语换行加高后
     // 不处理就会向下溢出压到弹窗外的元素。适配链需要在撑高时同步上移。
     const parentNode = byEnd[trace.end]?.get(node.parentId);
-    const bottomAnchored = parentNode?.layout?.constraints?.vertical === 'BOTTOM'
-      || (parentNode?.ancestorIds ?? []).some((aid) => byEnd[trace.end]?.get(aid)?.layout?.constraints?.vertical === 'BOTTOM'
-        && !(byEnd[trace.end]?.get(aid)?.layout?.layoutMode));
+    // 记录最近 BOTTOM 祖先 id：分桶键（2026-12-17 修正）——同端会有多个互不相同的
+    // BOTTOM 容器（mobile 预约确认按钮 vs 订阅弹窗），按祖先 id 分桶互不误伤。
+    let bottomAncestorId = null;
+    if (parentNode?.layout?.constraints?.vertical === 'BOTTOM') bottomAncestorId = node.parentId;
+    else {
+      for (const aid of parentNode?.ancestorIds ?? []) {
+        if (byEnd[trace.end]?.get(aid)?.layout?.constraints?.vertical === 'BOTTOM') { bottomAncestorId = aid; break; }
+      }
+    }
+    const bottomAnchored = bottomAncestorId != null;
     rows.push({ ...anchor, source:trace.text, text: finalText, untranslated, parent:node.parentId,
       role:trace.role, box:node.parentBox, fontSize:node.text.fontSize, fontSource:node.text.fontSize,
-      ...(bottomAnchored ? { bottomAnchored: true } : {}),
+      ...(bottomAnchored ? { bottomAnchored: true, bottomAncestorId } : {}),
       ...(mergedCeiling ? { ceiling:mergedCeiling } : {}), ...(hugCeil ? { hug:hugCeil } : {}) });
   }
   const messageList = new RegExp("(?:^|[,{]\\s*)" + (tag === 'en' || tag === 'ja' || tag === 'ko' ? tag : "'" + tag + "'") + ":\\s*\\['([^']*)','([^']*)'\\]").exec(runtimeSource);
