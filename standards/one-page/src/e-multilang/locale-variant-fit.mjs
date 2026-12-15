@@ -48,7 +48,7 @@ function byStructuralKey(variantNodes, byId, rootId, key) {
   return matches.length === 1 ? matches[0] : null;
 }
 
-function normalizeCopyText(value) {
+export function normalizeCopyText(value) {
   // 译文校验的规范化（2026-12-14 Lead 裁定精神：变体框是设计师给的外语框）：
   // 译表与稿文案在标点/大小写/空白上常有人工微调（如译表 "PRE-REGISTER NOW!" vs
   // 稿上 "PRE-REGISTER NOW"），但结构对齐本身已是位置主锚——校验只为挡结构撞车，
@@ -138,6 +138,37 @@ export function masterPartOf(nodeId) {
  *   marginLeftRem:number, marginTopRem:number, widthRem:number, heightRem:number, fontSizeRem:number
  * }} 布局参数；无变体/结构对不上/译文校验失败返回 null；需调整实例尺寸时 resizeNeeded=true（由调用方拦下报人）
  */
+
+/** 成品根字号口径：1rem = 200 设计 px。不要改成 /100。 */
+export const VARIANT_DESIGN_PX_PER_REM = 200;
+
+export function variantInstanceScale(instance, cnVariantRoot) {
+  if (Number.isFinite(instance?.layout?.uniformScaleFactor) && instance.layout.uniformScaleFactor > 0) {
+    return instance.layout.uniformScaleFactor;
+  }
+  if (Number.isFinite(instance?.box?.w) && Number.isFinite(cnVariantRoot?.box?.w) && cnVariantRoot.box.w > 0) {
+    return instance.box.w / cnVariantRoot.box.w;
+  }
+  return 1;
+}
+
+export function variantDesignPxToRem(designPx, scale) {
+  return designPx * scale / VARIANT_DESIGN_PX_PER_REM;
+}
+
+export function variantBoxRem(box, rootBox, scale) {
+  const relX = box.x - rootBox.x;
+  const relY = box.y - rootBox.y;
+  return {
+    relX,
+    relY,
+    marginLeftRem: variantDesignPxToRem(relX, scale),
+    marginTopRem: variantDesignPxToRem(relY, scale),
+    widthRem: variantDesignPxToRem(box.w, scale),
+    heightRem: variantDesignPxToRem(box.h, scale),
+  };
+}
+
 export function variantInstanceLayout({ masterId, instanceId, inventory, byId, lang, translation, baseLanguage = 'cn' }) {
   if (!masterId || !inventory || !lang || lang === baseLanguage) return null;
   const master = byId.get(masterId);
@@ -175,17 +206,15 @@ export function variantInstanceLayout({ masterId, instanceId, inventory, byId, l
   // 页实例缩放：抄稿实例的 uniformScaleFactor（等比缩放实例的标准做法），
   // 无该字段时按 实例宽/简中变体根宽 折算；锚定取实例 layout.constraints。
   const instance = instanceId ? byId.get(instanceId) : null;
-  const scale = Number.isFinite(instance?.layout?.uniformScaleFactor) && instance.layout.uniformScaleFactor > 0
-    ? instance.layout.uniformScaleFactor
-    : (Number.isFinite(instance?.box?.w) && Number.isFinite(cnVariantRoot.box?.w) && cnVariantRoot.box.w > 0
-      ? instance.box.w / cnVariantRoot.box.w : 1);
+  const scale = variantInstanceScale(instance, cnVariantRoot);
   const constraints = instance?.layout?.constraints;
   // 非 LEFT/TOP 锚定的实例不在本规则的机械推导范围内（居中/拉伸的 margin 口径不同），
   // 返回 null 保守回落，绝不猜错方向。
   if (constraints && (constraints.horizontal !== 'LEFT' || constraints.vertical !== 'TOP')) return null;
   // 变体根内坐标 → 页实例坐标（缩放后），margin 按变体 copy 相对变体根的偏移。
-  const relX = target.box.x - variantDecl.box.x;
-  const relY = target.box.y - variantDecl.box.y;
+  const placed = variantBoxRem(target.box, variantDecl.box, scale);
+  const relX = placed.relX;
+  const relY = placed.relY;
   // 画稿几何比对：变体内画稿（非 TEXT 的兄弟节点）与简中变体同位置画稿的几何比，
   // 差异 >1% 说明实例尺寸/画稿需要调整——按裁定拦下报人（resizeNeeded），不自动改实例。
   const cnSiblings = (cnVariantRoot.children?.length ? cnVariantRoot.children : [...byId.values()].filter((n) => n.parentId === cnVariantRoot.id));
@@ -216,11 +245,11 @@ export function variantInstanceLayout({ masterId, instanceId, inventory, byId, l
     // rem 口径与成品 CSS 一致：设计坐标/200（成品根字号 calc(100vw / (设计宽/200))，
     // 1rem = 设计宽/200 CSS px = 200 设计 px——实证：cn copy 宽 184px ↔ CSS --width 0.92rem；
     // 曾错用 /100 导致变体布局 margin/宽高/字号全部放大一倍，外语按钮文字「溢出」是假溢出。
-    marginLeftRem: relX * scale / 200,
-    marginTopRem: relY * scale / 200,
-    widthRem: target.box.w * scale / 200,
-    heightRem: target.box.h * scale / 200,
-    fontSizeRem: Number.isFinite(fontSize) ? fontSize * scale / 200 : null,
+    marginLeftRem: placed.marginLeftRem,
+    marginTopRem: placed.marginTopRem,
+    widthRem: placed.widthRem,
+    heightRem: placed.heightRem,
+    fontSizeRem: Number.isFinite(fontSize) ? variantDesignPxToRem(fontSize, scale) : null,
     variantText: typeof chars === "string" ? chars : null, conflictsTranslation,
   };
 }

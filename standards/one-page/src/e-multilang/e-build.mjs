@@ -17,6 +17,7 @@ import { previousLocaleLocks } from '../f-locale-locks.mjs';
 import { fitGroup, fitGroups, localeSelector, FIT_POLICY } from './locale-css-fit.mjs';
 import { masterPartOf, variantInstanceLayout, variantClusterLayout } from './locale-variant-fit.mjs';
 import { localeConfig, localeHtml, localeRuntime, parseConfig, payloadJson, prepareLocale, regionalActions } from './locale-html.mjs';
+import { attachLocaleVariantDom } from './locale-variant-dom.mjs';
 import { checkedLocale } from './locale-copy-audit.mjs';
 import { aspectDeviation, imageScaleMode, matchesBasePixels, pruneSupersededMasters, resampleLocaleImage } from './locale-image-resample.mjs';
 
@@ -459,8 +460,18 @@ export async function runEBuild(options = {}) {
             write(scratch, 'page/js/main-' + locale.lang + '.js', localizedRuntime);
             locale.localizedRuntime = true;
           }
-          write(scratch, 'page/' + locale.lang + '.html', await localeHtml(page, originalHtml, locale, checkedLocale(meta.baseLanguage)));
-          write(scratch, 'page/js/config-' + locale.lang + '.js', localeConfig(originalConfig, locale.tag));
+          // 外语变体 DOM 注入接入点。无新增元素时页面和配置保持原样。
+          const variantDom = attachLocaleVariantDom({
+            html: await localeHtml(page, originalHtml, locale, checkedLocale(meta.baseLanguage)),
+            configSource: originalConfig,
+            locale, b3, meta,
+            linkConfig: options.variantLinks ?? null,
+          });
+          write(scratch, 'page/' + locale.lang + '.html', variantDom.html);
+          write(scratch, 'page/js/config-' + locale.lang + '.js', variantDom.configSource);
+          for (const rule of variantDom.rules) locale.rules.add(rule);
+          if (variantDom.records.length) locale.lists.variantDom = variantDom.records;
+          if (variantDom.imagePlans.length) locale.lists.variantImagePlans = variantDom.imagePlans;
           for (const [path, data] of locale.files) {
             const digest = byteDigest(data);
             if (!written.has(path)) {
