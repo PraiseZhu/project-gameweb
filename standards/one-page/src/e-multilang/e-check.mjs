@@ -296,7 +296,12 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               // 明说可以长，不依赖 box-grow 是否已应用（未撑时简中快照宽同样不是硬顶，
               // 但用 ceiling 而非 Infinity 保证不越过 FIXED 祖先与相邻占位）。
               const hugged = row.hug?.maxWidth != null;
-              const limitW = ((row.grown || hugged) && row.ceiling?.w != null ? row.ceiling.w : row.box?.w) ?? Infinity;
+              // 实例行用变体框时 ceiling 与 hug 不同源（cn 边距推导被变体框否决）——
+              // hugged 恒真只在其上限确实并进 ceiling 的行成立：ceiling.w 大于 hug 推导
+              // 说明设计师显式放行，等于变体框上限；ceiling.w == hug.maxWidth 说明 hug 生效。
+              // 无 ceiling 时 FIXED 语义不变。
+              const hugEffective = hugged && row.ceiling?.w != null;
+              const limitW = ((row.grown || hugEffective) && row.ceiling?.w != null ? row.ceiling.w : row.box?.w) ?? Infinity;
               const limitH = ((row.grown || hugged) && row.ceiling?.h != null ? row.ceiling.h : row.box?.h) ?? Infinity;
               const overflowW = ink.width > limitW * unit + 1 || item.scrollWidth > item.clientWidth + 1
                 || ink.left < -1 || ink.right > innerWidth + 1 || box.x < -1 || box.right > innerWidth + 1;

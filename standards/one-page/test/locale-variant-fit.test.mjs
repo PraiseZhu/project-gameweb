@@ -51,10 +51,15 @@ test('lang 变体内同位置 copy 的宽成为 ceiling（结构对齐，id 不�
   assert.equal(out.h, 43);
 });
 
-test('译文与变体文案不一致时拒绝采信（结构撞车保险丝）', () => {
+test('原则 C：译文与变体文案冲突时以稿为准——采信并记录冲突（2026-12-15 用户裁定）', () => {
   const { inventory, byId } = fixture();
   const out = variantCopyCeiling({ masterId: 'CN-COPY', inventory, byId, lang: 'en', translation: 'Wrong Text', baseLanguage: 'cn' });
-  assert.equal(out, null);
+  assert.notEqual(out, null);
+  assert.equal(out.conflictsTranslation, true);
+  assert.equal(typeof out.variantText, 'string');
+  // 一致时无冲突标记
+  const ok = variantCopyCeiling({ masterId: 'CN-COPY', inventory, byId, lang: 'en', translation: out.variantText, baseLanguage: 'cn' });
+  assert.equal(ok.conflictsTranslation, false);
 });
 
 test('组件集无 lang 轴或不含该语言时返回 null', () => {
@@ -145,11 +150,12 @@ test('变体布局：en 字号按变体 34px×实例缩放抄稿（margin/宽高
   assert.ok(Math.abs(out.widthRem - 362 * 0.632377 / 100) < 1e-6);
 });
 
-test('变体布局：译文与变体文案不一致（kr 实证情形）时拒绝采信', () => {
+test('原则 C：kr 实证情形（译表 지금 다운로드 vs 稿面 사전 예약하기）以稿为准并记录冲突', () => {
   const { inventory, byId } = btnFixture();
-  // kr 变体稿面「사전 예약하기」，译表给「지금 다운로드」——保险丝必须拦下
   const out = variantInstanceLayout({ masterId: 'BV-CN-COPY', instanceId: 'INST', inventory, byId, lang: 'kr', translation: '지금 다운로드', baseLanguage: 'cn' });
-  assert.equal(out, null);
+  assert.notEqual(out, null);
+  assert.equal(out.conflictsTranslation, true);
+  assert.equal(out.variantText, '사전 예약하기');
 });
 
 test('变体布局：kr 译文与稿面一致时正常采信', () => {

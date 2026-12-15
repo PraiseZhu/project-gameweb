@@ -208,3 +208,97 @@ export function hugVerticalCeiling(node, byId) {
     reservations: { below: belowReserve },
   };
 }
+
+/** 实例内 copy HUG 上限：左右边距已知（调用方按变体几何算好）的纯几何版本。 */
+export function hugInstanceCeiling({ lm, rm, instanceW, scale = 1, align }) {
+  if (![lm, rm, instanceW].every(FINITE) || instanceW <= 0) return null;
+  const sm = scale > 0 ? scale : 1;
+  const maxWidth = instanceW - (lm + rm) * sm;
+  const direction = align === 'CENTER' ? 'both' : align === 'RIGHT' ? 'left' : 'right';
+  return { maxWidth: Math.max(0, maxWidth), direction, scale: sm,
+    evidence: `instance HUG: frameW=${instanceW} margins=(${(lm * sm).toFixed(1)},${(rm * sm).toFixed(1)}) scale=${sm.toFixed(4)} dir=${direction} maxW=${Math.max(0, maxWidth).toFixed(1)}` };
+}
+
+// ── 不可见 FIXED 容器放宽（2026-12-15 Lead 裁定，回 report oo5p5tsk）──
+// FIXED 框只有在「本身不可见」（无可见 fill/stroke/effect/背景图，纯定位容器）时才
+// 允许长。上限是最近的可见元素边界：可见兄弟、分隔线、所在可见背景的内沿，减去稿上
+// 原间距。有可见外观的 FIXED 框行为不变。碰撞检测照旧，撞了继续走四步链。
+
+/** 节点是否有可见外观（fill/stroke/自身 effect/背景图）。后代 effect 不算自身可见。 */
+export function hasVisibleAppearance(node) {
+  const style = node?.style ?? {};
+  const fills = style.fills ?? node?.fills ?? [];
+  const strokes = style.strokes ?? node?.strokes ?? [];
+  const effects = style.effects ?? node?.effects ?? [];
+  const visiblePaint = (list) => Array.isArray(list) && list.some((p) => p && p.visible !== false && (p.opacity == null || p.opacity > 0));
+  if (visiblePaint(fills) || visiblePaint(strokes) || visiblePaint(effects)) return true;
+  return false;
+}
+
+/**
+ * FILL/FIXED 文本节点的「不可见容器链」可长上限（裁定收窄版）：
+ * 文本自身或文本的直接 FIXED/FILL 父链都是不可见纯定位容器时，允许长；
+ * 上限 = 最近的可见边界（可见祖先的内沿、可见兄弟的近缘减原间距）。
+ * 与 HUG 模型同几何、边界来源不同：HUG 用 FIXED 祖先+全部兄弟，这里只用可见元素。
+ */
+export function invisibleContainerCeiling(node, byId) {
+  if (!node?.box || !Number.isFinite(node.box.w)) return null;
+  if (isHugNode(node, 'w')) return null; // HUG 行走 hugHorizontalCeiling
+  // 条件：节点自身不可见（copy 文本一般无 fill 容器外观——文本颜色不算容器外观），
+  // 且沿父链向上每层 FIXED/FILL 容器都不可见，直到遇到可见容器或 free 容器收口。
+  let current = node;
+  let rightBound = Infinity;
+  let leftBound = -Infinity;
+  let fixedBox = null;
+  let fixedAncestor = null;
+  const chain = [];
+  for (;;) {
+    const parent = byId.get(current.parentId);
+    if (!parent?.box) return null;
+    chain.push(parent);
+    // 中间容器必须不可见：若某层父容器有可见外观，则该层即「可见背景条带内沿」，
+    // 节点可长空间以它为边界且不再上穿。
+    const parentVisible = hasVisibleAppearance(parent);
+    const mode = modeOf(parent);
+    if (mode === 'HORIZONTAL') {
+      const siblings = childrenOf(parent, byId);
+      const idx = siblings.findIndex((s) => s.id === current.id);
+      if (idx >= 0) {
+        const spacing = layoutOf(parent).itemSpacing ?? 0;
+        for (let i = idx + 1; i < siblings.length; i++) {
+          if (hasVisibleAppearance(siblings[i]) && Number.isFinite(siblings[i].box?.x)) { rightBound = Math.min(rightBound, siblings[i].box.x - spacing); break; }
+          if (Number.isFinite(siblings[i].box?.x)) { rightBound = Math.min(rightBound, siblings[i].box.x - spacing); break; }
+        }
+        for (let i = idx - 1; i >= 0; i--) {
+          if (Number.isFinite(siblings[i].box?.x) && Number.isFinite(siblings[i].box?.w)) { leftBound = Math.max(leftBound, siblings[i].box.x + siblings[i].box.w + spacing); break; }
+        }
+      }
+    }
+    if (parentVisible || mode == null) {
+      // 可见容器或 free 容器（grp/ 时间这类）收口：边界取其内沿
+      fixedAncestor = parent;
+      fixedBox = parent.box;
+      break;
+    }
+    current = parent;
+  }
+  if (!fixedBox) return null;
+  // 方向：文本 align（CENTER→both/LEFT→right）优先，其次父链对齐。
+  const align = node.text?.align;
+  const direction = align === 'CENTER' ? 'both' : align === 'RIGHT' ? 'left' : 'right';
+  const nodeAbsX = node.box.x;
+  const nodeW = node.box.w;
+  const rightEdge = Math.min(fixedBox.x + fixedBox.w, rightBound);
+  const leftEdge = Math.max(fixedBox.x, leftBound);
+  let maxWidth;
+  if (direction === 'right') maxWidth = rightEdge - nodeAbsX;
+  else if (direction === 'left') maxWidth = nodeAbsX + nodeW - leftEdge;
+  else maxWidth = rightEdge - leftEdge;
+  return {
+    maxWidth: Math.max(0, maxWidth),
+    direction,
+    fixedAncestor: fixedAncestor.id,
+    envelope: { left: leftEdge, right: rightEdge, center: nodeAbsX + nodeW / 2, nodeX: nodeAbsX, nodeW },
+    evidence: `invisible-fixed ceiling: bound=${fixedAncestor.id} dir=${direction} maxW=${Math.max(0, maxWidth).toFixed(1)}`,
+  };
+}

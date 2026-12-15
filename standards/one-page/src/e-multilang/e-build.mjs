@@ -184,15 +184,18 @@ export function loadOverlayReferences({ options, meta, obligations }) {
 
 // 实例级变体布局应用器（step 2）：对当前测量仍 broken 的行逐条尝试。
 // 返回已应用规则的行（含证据字段）；一条都不适用返回空数组。
-function applyVariantInstanceLayouts(locale, measured, b3, meta) {
+function applyVariantInstanceLayouts(locale, measured, b3, meta, { eager = false } = {}) {
   const brokenIds = new Set();
-  for (const state of measured) for (const row of state.rows) {
-    if (row.overflow || row.occluded) brokenIds.add(row.end + ':' + row.id);
+  if (!eager) {
+    for (const state of measured ?? []) for (const row of state.rows) {
+      if (row.overflow || row.occluded) brokenIds.add(row.end + ':' + row.id);
+    }
+    if (!brokenIds.size) return [];
   }
-  if (!brokenIds.size) return [];
   const applied = [];
   for (const row of locale.rows) {
-    if (!brokenIds.has(row.end + ':' + row.id)) continue;
+    if (eager && row.__variantLayoutApplied) continue;
+    if (!eager && !brokenIds.has(row.end + ':' + row.id)) continue;
     if (!row.nodeId || !row.nodeId.includes(';')) continue;
     const instanceId = /^I?([^;]+);/.exec(row.nodeId)?.[1];
     const masterId = masterPartOf(row.nodeId);
@@ -217,6 +220,7 @@ function applyVariantInstanceLayouts(locale, measured, b3, meta) {
     ];
     if (layout.fontSizeRem != null) parts.push('font-size:' + layout.fontSizeRem.toFixed(6) + 'rem');
     locale.rules.add(localeSelector(locale.tag, row.id) + '{' + parts.join(';') + '}');
+    row.__variantLayoutApplied = true;
     applied.push({ id: row.id, kind: 'variant-instance-layout', lang: locale.lang,
       variantBox: layout.copy, scale: layout.scale, evidence: '变体布局：margin/宽高/字号按 ' + locale.lang + ' 变体 × 实例缩放 ' + layout.scale.toFixed(4) });
   }
@@ -400,6 +404,15 @@ export async function runEBuild(options = {}) {
         }
       } finally { await context.close(); }
       saveCss();
+      // 用户原则 A（2026-12-15）：带 lang 变体的实例整体按变体走——布局先行应用，
+      // 不再等四步链用尽。resizeNeeded/结构对不上仍拦下报人，不静默扩张。
+      for (const locale of locales) {
+        const eagerApplied = applyVariantInstanceLayouts(locale, null, b3, meta, { eager: true });
+        if (eagerApplied.length) {
+          locale.lists.adjustments.push(...eagerApplied);
+          saveCss();
+        }
+      }
       for (const locale of locales) {
         for (let attempt = 0; attempt <= 4; attempt++) {
           const pending = [];

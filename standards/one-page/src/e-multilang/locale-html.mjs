@@ -4,7 +4,8 @@ import { auditCopy, checkedLocale, translationIndex } from './locale-copy-audit.
 import { missingGlyphs } from '../cmap.mjs';
 import { localeSelector, readLocaleLocks, boxCeiling } from './locale-css-fit.mjs';
 import { masterPartOf, variantCopyCeiling } from './locale-variant-fit.mjs';
-import { hugHorizontalCeiling, hugVerticalCeiling } from './locale-hug-fit.mjs';
+import { hugHorizontalCeiling, hugVerticalCeiling, hugInstanceCeiling, invisibleContainerCeiling } from './locale-hug-fit.mjs';
+import { variantNodePresence } from './locale-variant-fit.mjs';
 import { need } from './e-check.mjs';
 import { fontWeightDescriptor } from '../c-page-render.mjs';
 
@@ -117,7 +118,20 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     rules.add('@font-face{font-family:' + family + ';src:url("' + file + '") format("' + formatName(resource.format) + '");font-weight:' + fontWeightDescriptor(weight, resource.axes?.wght) + ';font-display:swap}');
     return family;
   };
-  const lists = { missingTranslations:[], missingImages:[], translationWarnings:[], adjustments:[] };
+  const lists = { missingTranslations:[], missingImages:[], translationWarnings:[], adjustments:[], variantHidden:[] };
+  // 原则 A（2026-12-15 用户）：变体里没有的元素在该语言下不存在——隐藏、不需译文、
+  // 不计缺译文。结构性存在按 variantNodePresence（名字|类型|序号路径，TEXT 叶子不按名字）。
+  const variantPresenceCache = new Map();
+  const presenceOf = (endName, nodeId) => {
+    const cacheKey = endName + ':' + nodeId;
+    if (!variantPresenceCache.has(cacheKey)) {
+      const masterId = masterPartOf(nodeId);
+      variantPresenceCache.set(cacheKey, masterId && nodeId.includes(';')
+        ? variantNodePresence({ masterId, inventory: inventories[endName], byId: byEnd[endName], lang, baseLanguage: meta.baseLanguage })
+        : null);
+    }
+    return variantPresenceCache.get(cacheKey);
+  };
   const rows = [];
   for (const trace of meta.nodes.filter((item) => item.text?.trim())) {
     const key = keyOf(trace.end, trace.nodeId);
@@ -125,7 +139,13 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     const source = translations.get(key);
     need(node?.text && (!source || source.source === trace.text), '成品文案与 B3 译文来源不同，须先补齐当前版：' + key);
     const anchor = { end:trace.end, screen:trace.module, nodeId:trace.nodeId, id:trace.domId };
-    if (isHiddenKey(trace.end, trace.nodeId)) {
+    // 原则 A：变体不存在 → 隐藏（与 hiddenInLocales 同通道「不该出现」核验）。
+    const presence = presenceOf(trace.end, trace.nodeId);
+    if (presence === false) {
+      hiddenNodeKeys.add(trace.end + ':' + trace.nodeId);
+      lists.variantHidden.push(anchor);
+    }
+    if (presence === false || isHiddenKey(trace.end, trace.nodeId)) {
       // 该语言不出现的节点：不做外语制作（保留原文）、不计缺译文、不分配外语字体。
       rows.push({ ...anchor, source:trace.text, text:trace.text, untranslated:false, hidden:true, parent:node.parentId,
         role:trace.role, box:node.parentBox, fontSize:node.text.fontSize });
@@ -143,11 +163,24 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     // hug 上限单独生效。FIXED 行 hug 为 null，行为完全不变。
     const hugCeil = (() => {
       if (trace.role !== 'copy') return null;
+      // 实例内 copy（nodeId 复合「I<实例>;<母版copy>」）：母版属变体组件集时，HUG
+      // 上限取「实例框宽 - cn 变体内该 copy 的左右边距×缩放」（居中排版向两边长）。
+      // 变体几何是稿面事实；实例尺寸不变。找不到 cn 变体/几何证据时回退自由节点模型。
+      if (trace.nodeId?.includes(';')) {
+        const instHug = hugInstanceCeilingForRow({ nodeId: trace.nodeId, inventory: inventories[trace.end], byId: byEnd[trace.end] });
+        if (instHug) return instHug;
+      }
       const hc = hugHorizontalCeiling(node, byEnd[trace.end]);
-      const vc = hugVerticalCeiling(node, byEnd[trace.end]);
-      if (!hc) return null;
-      return { maxWidth: hc.maxWidth, direction: hc.direction, envelope: hc.envelope, evidence: hc.evidence,
-        ...(vc ? { maxHeight: vc.maxHeight } : {}) };
+      if (hc) {
+        const vc = hugVerticalCeiling(node, byEnd[trace.end]);
+        return { maxWidth: hc.maxWidth, direction: hc.direction, envelope: hc.envelope, evidence: hc.evidence,
+          ...(vc ? { maxHeight: vc.maxHeight } : {}) };
+      }
+      // 不可见 FIXED 容器放宽（2026-12-15 Lead 裁定）：FILL/FIXED 文本在纯定位容器链
+      // 里时可长——上限是最近可见元素边界减稿面间距。有可见外观的 FIXED 返回 null 不变。
+      const ic = invisibleContainerCeiling(node, byEnd[trace.end]);
+      if (ic) return { maxWidth: ic.maxWidth, direction: ic.direction, envelope: ic.envelope, evidence: ic.evidence };
+      return null;
     })();
     const mergedCeiling = (() => {
       const out = { ...(ceiling ?? {}) };
@@ -156,8 +189,14 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
         if (variantCeiling.h != null && (out.h == null || variantCeiling.h > out.h)) out.h = variantCeiling.h;
       }
       if (hugCeil) {
-        if (hugCeil.maxWidth != null && (out.w == null || hugCeil.maxWidth < out.w)) out.w = hugCeil.maxWidth;
-        if (hugCeil.maxHeight != null && (out.h == null || hugCeil.maxHeight < out.h)) out.h = hugCeil.maxHeight;
+        // hug 上限是 cn 内容几何推导；设计师显式给的外语变体框（variantCeiling 来源）
+        // 是更直接的稿面事实——变体框更宽时说明设计师已在外语变体里收紧了边距，
+        // hug 的 cn 边距不构成上限（与既有「变体框更小不构成上限」条款同型）。
+        // 无变体框来源时 hug 与 boxCeiling 取交集（两者都是硬边界）。
+        const variantW = variantCeiling?.w != null;
+        const variantH = variantCeiling?.h != null;
+        if (hugCeil.maxWidth != null && !variantW && (out.w == null || hugCeil.maxWidth < out.w)) out.w = hugCeil.maxWidth;
+        if (hugCeil.maxHeight != null && !variantH && (out.h == null || hugCeil.maxHeight < out.h)) out.h = hugCeil.maxHeight;
       }
       return Object.keys(out).length ? out : null;
     })();
@@ -183,11 +222,25 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
         rules.add(selector + '{font-family:' + family + ',sans-serif}');
       }
     }
+    // 用户原则 C（2026-12-15）：稿上有该语言 lang 变体的实例，文字以变体稿为准；
+    // 与译表冲突时记录到 variantConflicts 上报，不拦。无变体才用译表（原则 B 回退）。
+    let finalText = text;
+    if (!untranslated || true) {
+      const vc = trace.nodeId?.includes(';')
+        ? variantCopyCeiling({ masterId: masterPartOf(trace.nodeId), inventory: inventories[trace.end], byId: byEnd[trace.end],
+            lang, translation: source?.translation, baseLanguage: meta.baseLanguage })
+        : null;
+      if (vc?.conflictsTranslation && typeof vc.variantText === 'string') {
+        lists.variantConflicts = lists.variantConflicts ?? [];
+        lists.variantConflicts.push({ ...anchor, translation: source?.translation ?? null, variantText: vc.variantText });
+        finalText = vc.variantText;
+      }
+    }
     // 未翻译文案也按目标语字体排版（2026-12-13 修复）：原稿本身就是外语的文字
     //（韩文隐私说明等）在对应语言页不该被 system-ui 替换字体——系统字体未必有
     // 该字形会渲染成「—」方框，导致后续核验拿不到真实字体与墨迹。未翻译的
     // 中文底字落到外语字形会缺字，那是翻译缺口本身要拦的表现，不该靠换字体掩盖。
-    rows.push({ ...anchor, source:trace.text, text, untranslated, parent:node.parentId,
+    rows.push({ ...anchor, source:trace.text, text: finalText, untranslated, parent:node.parentId,
       role:trace.role, box:node.parentBox, fontSize:node.text.fontSize, fontSource:node.text.fontSize,
       ...(mergedCeiling ? { ceiling:mergedCeiling } : {}), ...(hugCeil ? { hug:hugCeil } : {}) });
   }
@@ -217,6 +270,16 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     // missingImages，不能悄悄回落中文。
     if (!plans.length && (target || resolved.inLangSet)) lists.missingImages.push({ end:trace.end, screen:trace.module, nodeId:trace.nodeId, id:trace.domId });
   }
+  // 非 copy 实例行（btn/img 等容器与图）的原则 A 隐藏：copy 循环只覆盖文本 trace，
+  // 按钮行、装饰图等结构不在变体里的同样不存在于该语言。
+  for (const trace of meta.nodes) {
+    if (!trace.nodeId?.includes(';') || !trace.domId) continue;
+    if (trace.role === 'copy') continue; // copy 已在主循环处理
+    if (presenceOf(trace.end, trace.nodeId) === false && !hiddenNodeKeys.has(trace.end + ':' + trace.nodeId)) {
+      hiddenNodeKeys.add(trace.end + ':' + trace.nodeId);
+      lists.variantHidden.push({ end: trace.end, screen: trace.module, nodeId: trace.nodeId, id: trace.domId });
+    }
+  }
   // domId 归并：隐藏的清单节点映射到成品 domId（含连带隐藏的弹层根）。
   const hiddenDomIds = [];
   for (const key of hiddenNodeKeys) {
@@ -225,6 +288,38 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     if (trace?.domId) hiddenDomIds.push(trace.domId);
   }
   return { lang, tag, rows, rules, files, lists, images, locked, byEnd, hiddenNodeKeys, hiddenDomIds };
+}
+
+// 实例内 copy 的 HUG 上限（2026-12-15 Lead 裁定 A 扩展）：母版 copy 在组件集里的
+// autoResize WIDTH_AND_HEIGHT 就是 hug-contents——实例框宽减 cn 变体内左右边距即上限。
+// 非变体体系实例或证据不全返回 null（调用方回退自由节点模型/无上限）。
+function hugInstanceCeilingForRow({ nodeId, inventory, byId }) {
+  const instanceId = /^I?([^;]+);/.exec(nodeId)?.[1];
+  const masterId = masterPartOf(nodeId);
+  if (!instanceId || !masterId) return null;
+  const instance = byId?.get(instanceId);
+  const instW = instance?.box?.w;
+  if (!Number.isFinite(instW)) return null;
+  const sets = inventory?.attachments?.componentSets ?? [];
+  for (const set of sets) {
+    for (const variant of set.variants ?? []) {
+      const root = (variant.nodes ?? []).find((n) => n.type === 'COMPONENT');
+      const copy = (variant.nodes ?? []).find((n) => n.id === masterId);
+      if (!root || !copy) continue;
+      // 变体语言判定与 step-2 同口径：优先 componentProperties.lang，回退名「lang=xx」。
+      const props = variant.componentProperties ?? {};
+      const rawLang = props.lang?.value ?? props.lang ?? (/lang=(\w+)/i.exec(variant.name ?? '')?.[1] ?? '');
+      const lang = String(rawLang).toLowerCase();
+      if (lang !== 'cn') continue;
+      const lm = copy.box.x - root.box.x;
+      const rm = (root.box.x + root.box.w) - (copy.box.x + copy.box.w);
+      if (![lm, rm].every((v) => Number.isFinite(v) && v >= -1)) return null;
+      const align = copy.text?.align;
+      const out = hugInstanceCeiling({ lm, rm, instanceW: instW, scale: instW / root.box.w, align });
+      return out ? { maxWidth: out.maxWidth, direction: out.direction, evidence: out.evidence } : null;
+    }
+  }
+  return null;
 }
 
 export function parseConfig(source) {

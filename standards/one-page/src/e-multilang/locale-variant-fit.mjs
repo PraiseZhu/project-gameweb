@@ -99,7 +99,8 @@ export function variantCopyCeiling({ masterId, inventory, byId, lang, translatio
   if (!target || target.type !== master.type) return null;
   // 译文校验（规范化比较）：变体文案与译文核心字符一致才采信（结构撞车保险丝）
   const chars = target.text?.characters ?? target.characters;
-  if (translation != null && typeof chars === 'string' && normalizeCopyText(chars) !== normalizeCopyText(translation)) return null;
+  // 2026-12-15 用户原则 C：变体文字与译表冲突时以稿为准，不拒绝——记录冲突由调用方上报。
+  const conflictsTranslation = translation != null && typeof chars === 'string' && normalizeCopyText(chars) !== normalizeCopyText(translation);
   const w = target.box?.w, h = target.box?.h;
   if (!Number.isFinite(w) || w <= 0) return null;
   // 折算：页实例相对 cn 变体根的缩放比，外语框按同比例换算到页面坐标
@@ -107,7 +108,8 @@ export function variantCopyCeiling({ masterId, inventory, byId, lang, translatio
   const targetRootW = variantDecl.box?.w;
   const ratio = Number.isFinite(cnRootW) && cnRootW > 0 && Number.isFinite(targetRootW) && targetRootW > 0
     ? targetRootW / cnRootW : 1;
-  return { w: w * ratio, h: Number.isFinite(h) && h > 0 ? h * ratio : null, ratio };
+  return { w: w * ratio, h: Number.isFinite(h) && h > 0 ? h * ratio : null, ratio,
+    variantText: typeof chars === "string" ? chars : null, conflictsTranslation };
 }
 
 /** 页内 copy 节点 id 拆出母版部分（I{instance};{master} / 嵌套 {instance};{master}），无实例前缀即自身 */
@@ -167,7 +169,8 @@ export function variantInstanceLayout({ masterId, instanceId, inventory, byId, l
   const target = byStructuralKey(variantNodes, byId, variantDecl.id, key);
   if (!target || target.type !== master.type) return null;
   const chars = target.text?.characters ?? target.characters;
-  if (translation != null && typeof chars === 'string' && normalizeCopyText(chars) !== normalizeCopyText(translation)) return null;
+  // 2026-12-15 用户原则 C：变体文字与译表冲突时以稿为准，不拒绝——记录冲突由调用方上报。
+  const conflictsTranslation = translation != null && typeof chars === 'string' && normalizeCopyText(chars) !== normalizeCopyText(translation);
   if (!target.box || !cnVariantRoot.box || !variantDecl.box) return null;
   // 页实例缩放：抄稿实例的 uniformScaleFactor（等比缩放实例的标准做法），
   // 无该字段时按 实例宽/简中变体根宽 折算；锚定取实例 layout.constraints。
@@ -216,5 +219,40 @@ export function variantInstanceLayout({ masterId, instanceId, inventory, byId, l
     widthRem: target.box.w * scale / 100,
     heightRem: target.box.h * scale / 100,
     fontSizeRem: Number.isFinite(fontSize) ? fontSize * scale / 100 : null,
+    variantText: typeof chars === "string" ? chars : null, conflictsTranslation,
   };
+}
+
+/**
+ * 母版节点是否存在于该语言的变体里（原则 A：变体里没有的元素在该语言下不存在）。
+ * 结构对齐与 variantCopyCeiling 同型（名字|类型|同名兄弟序号路径；TEXT 叶子不按名字）。
+ * @returns {null|boolean} null=母版不属于 lang 变体组件集（不适用原则 A，回退简中）
+ */
+export function variantNodePresence({ masterId, inventory, byId, lang, baseLanguage = 'cn' }) {
+  if (!masterId || !inventory || !lang || lang === baseLanguage) return null;
+  const master = byId.get(masterId);
+  if (!master) return null;
+  const chain = [master];
+  let cursor = master;
+  const seen = new Set();
+  while (cursor?.parentId && !seen.has(cursor.id)) {
+    seen.add(cursor.id);
+    cursor = byId.get(cursor.parentId);
+    if (cursor) chain.push(cursor);
+  }
+  const cnVariantRoot = chain.find((node) => String(node.scope ?? '').startsWith('component-set:') && /^lang=\w+$/.test(node.name ?? ''));
+  if (!cnVariantRoot) return null;
+  const setId = String(cnVariantRoot.scope).slice('component-set:'.length);
+  const set = (inventory.attachments?.componentSets ?? []).find((item) => item.id === setId);
+  if (!set) return null;
+  const axis = set.componentPropertyDefinitions?.lang;
+  const langOptions = axis?.variantOptions ?? [];
+  if (!langOptions.includes(lang)) return null;
+  const variantDecl = (set.variants ?? []).find((item) => item.id !== cnVariantRoot.id && variantLangOf(item, item) === lang)
+    ?? (set.variants ?? []).find((item) => item.id !== cnVariantRoot.id && item.name === 'lang=' + lang);
+  if (!variantDecl) return null;
+  const key = structuralKey(master, byId, cnVariantRoot.id);
+  if (!key) return null;
+  const target = byStructuralKey(variantDecl.nodes ?? [], byId, variantDecl.id, key);
+  return Boolean(target);
 }
