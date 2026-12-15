@@ -263,9 +263,16 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
         ? variantCopyCeiling({ masterId: masterPartOf(trace.nodeId), inventory: inventories[trace.end], byId: byEnd[trace.end],
             lang, translation: source?.translation, baseLanguage: meta.baseLanguage })
         : null;
-      if (vc?.conflictsTranslation && typeof vc.variantText === 'string') {
-        lists.variantConflicts = lists.variantConflicts ?? [];
-        lists.variantConflicts.push({ ...anchor, translation: source?.translation ?? null, variantText: vc.variantText });
+      // 原则 C 取稿面文字的唯一有效情形就是「与译表不同」——规范化比较在标点级
+      // 相同（译表 "PRE-REGISTER NOW!" vs 稿 "PRE-REGISTER NOW"）时 conflictsTranslation
+      // 为假，但若按译表落字就带着稿上没有的标点渲染出来（2026-12-17 Lead 实审发现
+      // en 下载按钮带感叹号）。只要拿到了变体文字就以变体为准；与译表规范化仍不同的
+      // 记入 variantConflicts 上报，不拦。
+      if (typeof vc?.variantText === 'string' && vc.variantText !== (source?.translation ?? trace.text)) {
+        if (vc.conflictsTranslation) {
+          lists.variantConflicts = lists.variantConflicts ?? [];
+          lists.variantConflicts.push({ ...anchor, translation: source?.translation ?? null, variantText: vc.variantText });
+        }
         finalText = vc.variantText;
       }
     }
@@ -311,6 +318,62 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     if (presenceOf(trace.end, trace.nodeId) === false && !hiddenNodeKeys.has(trace.end + ':' + trace.nodeId)) {
       hiddenNodeKeys.add(trace.end + ':' + trace.nodeId);
       lists.variantHidden.push({ end: trace.end, screen: trace.module, nodeId: trace.nodeId, id: trace.domId });
+    }
+  }
+  // 对称分栏检测（2026-12-17 Lead「时间组视觉居中」裁定，同事反馈驱动）：
+  // 「有可见分隔线、两侧镜像结构」的分组——分隔线固定在条带中心，左右两张卡
+  // 关于分隔线对称。检测：某 copy 行的固定祖先全幅背景图（sliceExport/img）扫出
+  // 垂直分隔线，且其 x 落在该图宽度的 45~55%（居中分隔线），则按分隔线把同行
+  // y 带的 copy 行分成左右两侧镜像配对。标 row.splitGroup = { divider, band,
+  // stripAbsX, stripW, side }，供 fitGroups 跨卡成组（同 band 同步缩放/换行）
+  // 与 split-center 居中 pass 使用。
+  {
+    const copyRows = rows.filter((row) => row.role === 'copy' && !row.hidden && row.box);
+    const stripCache = new Map();
+    const stripsOf = (row) => {
+      const key = row.end + ':' + row.id;
+      if (stripCache.has(key)) return stripCache.get(key);
+      const node = byEnd[row.end].get(row.nodeId);
+      const result = [];
+      if (node) {
+        // 向上找固定几何祖先链上的全幅图（与 hug 上限同一通道的分隔线扫描）
+        const chain = [node, ...(node.ancestorIds ?? []).map((id) => byEnd[row.end].get(id)).filter(Boolean)];
+        for (const anc of chain) {
+          if (!Number.isFinite(anc.box?.w) || anc.box.w < 400) continue;
+          const imgs = [anc, ...[...byEnd[row.end].values()].filter((n) => (n.ancestorIds ?? []).includes(anc.id))]
+            .filter((n) => ((n.style?.fills ?? []).some((fill) => fill?.type === 'IMAGE') || n.sliceExport != null || n.role === 'img'))
+            .filter((n) => Number.isFinite(n.box?.w) && Number.isFinite(n.box?.x) && n.box.w >= anc.box.w * 0.5);
+          for (const imgNode of imgs) {
+            const scan = dividerScan ? dividerScan(imgNode, row.end) : null;
+            if (!scan?.length) continue;
+            for (const d of scan) {
+              const rel = (d.x - imgNode.box.x) / imgNode.box.w;
+              if (rel > 0.42 && rel < 0.58 && Number.isFinite(imgNode.box?.y) && Number.isFinite(imgNode.box?.h)
+                && row.box.y >= imgNode.box.y - 1 && row.box.y + row.box.h <= imgNode.box.y + imgNode.box.h + 1) {
+                result.push({ divider: d.x, stripAbsX: imgNode.box.x, stripW: imgNode.box.w, imageNodeId: imgNode.id });
+                break;
+              }
+            }
+          }
+          if (result.length) break;
+        }
+      }
+      stripCache.set(key, result);
+      return result;
+    };
+    // 同行配对：同端、y 带重叠、分别在分隔线两侧、高度相近
+    const candidates = copyRows.map((row) => ({ row, strips: stripsOf(row) })).filter((entry) => entry.strips.length);
+    for (const entry of candidates) {
+      for (const strip of entry.strips) {
+        const node = byEnd[entry.row.end].get(entry.row.nodeId);
+        const cx = entry.row.box.x + entry.row.box.w / 2;
+        entry.row.splitGroup = {
+          divider: strip.divider, stripAbsX: strip.stripAbsX, stripW: strip.stripW,
+          side: cx < strip.divider ? 'left' : 'right',
+          band: Math.round(entry.row.box.y / 20), // y 带粗分桶：标题与日期自然分成两行带
+          key: strip.imageNodeId,
+        };
+      }
     }
   }
   // domId 归并：隐藏的清单节点映射到成品 domId（含连带隐藏的弹层根）。

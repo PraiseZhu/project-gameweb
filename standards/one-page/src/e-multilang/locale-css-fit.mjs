@@ -42,7 +42,12 @@ export function localeSelector(tag, id) {
 export function fitGroups(rows) {
   const groups = new Map();
   for (const row of rows) {
-    const key = JSON.stringify([row.end, row.screen, row.parent, row.role]);
+    // 对称分栏（2026-12-17 Lead 时间组裁定第 3、4 条）：带 splitGroup 的行按
+    // 「分隔线条带 × y 带」跨卡成组——两个标题同组、两个日期同组，链内所有
+    // 步骤同步推进（同缩放比、同时换行），保持左右对称，不允许一边大一边小。
+    const key = row.splitGroup
+      ? JSON.stringify(['split', row.end, row.splitGroup.key, row.splitGroup.band])
+      : JSON.stringify([row.end, row.screen, row.parent, row.role]);
     const group = groups.get(key) ?? [];
     group.push(row);
     groups.set(key, group);

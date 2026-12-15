@@ -334,6 +334,9 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               return [{ ...row, fontPx, unit, designFontPx, fontLoaded, occluded,
                 occludedRects: occlusionFacts.occludedRects, occludedOutsideRects: occlusionFacts.occludedOutsideRects,
                 visibleRects: occlusionFacts.visibleRects,
+                // 墨迹绝对位置（css px，当前视口）：对称分栏居中 pass 用墨迹中心与
+                // 分隔线/条带边缘的偏差算 margin 偏移（按墨迹不按文本框居中）。
+                inkLeft: ink.left, inkRight: ink.right, inkWidth: ink.width, inkLines: range.getClientRects().length,
                 overflowW, overflowH, overflow:overflowW || overflowH }];
             });
           }, locale.rows.filter((row) => row.end === end));

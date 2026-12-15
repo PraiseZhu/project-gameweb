@@ -8,6 +8,7 @@ import { test } from 'node:test';
 // 3) semantic-wrap 只作用于当前宽度溢出的行；纯高度溢出或宽已够的行不被换行
 //    （单行盒一换行两行高度必爆）。
 import { readFileSync } from 'node:fs';
+import { fitGroups } from '../src/e-multilang/locale-css-fit.mjs';
 import { fileURLToPath } from 'node:url';
 
 const src = readFileSync(fileURLToPath(new URL('../src/e-multilang/e-build.mjs', import.meta.url)), 'utf8');
@@ -37,4 +38,25 @@ test('semantic-wrap 跳过当前宽度不溢出的行（防单行盒换行撑爆
 test('观测合并跟踪本轮溢出（currentOverflowW/currentOverflowH）', () => {
   assert.ok(src.includes('currentOverflowW:row.overflowW ?? row.overflow'));
   assert.ok(src.includes('currentOverflowH:row.overflowH ?? row.overflow'));
+});
+
+// 对称分栏 fitGroups（2026-12-17 Lead 时间组裁定）：带 splitGroup 的行跨卡成组，
+// 标题对标题、日期对日期——两侧同步缩放/换行，不允许一边大一边小。
+test('fitGroups：splitGroup 行按条带与 y 带跨卡成组，普通行不受影响', () => {
+  const mk = (id, extra) => ({ id, end: 'pc', screen: 'sec1', parent: 'frame1', role: 'copy', overflow: true, fontPx: 30, designFontPx: 30, box: { w: 100, h: 30 }, ...extra });
+  const sg = (band, side) => ({ divider: 2686, stripAbsX: 1619, stripW: 2143, band, side, key: 'img-x' });
+  const t1 = mk('t1', { parent: 'cardA', splitGroup: sg(0, 'left') });
+  const t2 = mk('t2', { parent: 'cardB', splitGroup: sg(0, 'right') });
+  const d1 = mk('d1', { parent: 'cardA', splitGroup: sg(2, 'left') });
+  const d2 = mk('d2', { parent: 'cardB', splitGroup: sg(2, 'right') });
+  const other = mk('other');
+  const groups = fitGroups([t1, t2, d1, d2, other]);
+  const titleGroup = groups.find((g) => g.some((r) => r.id === 't1'));
+  const dateGroup = groups.find((g) => g.some((r) => r.id === 'd1'));
+  const otherGroup = groups.find((g) => g.some((r) => r.id === 'other'));
+  assert.equal(new Set(titleGroup.map((r) => r.id)).size, 2);
+  assert.deepEqual(new Set(titleGroup.map((r) => r.id)), new Set(['t1', 't2']), '两标题跨卡同组');
+  assert.deepEqual(new Set(dateGroup.map((r) => r.id)), new Set(['d1', 'd2']), '两日期跨卡同组');
+  assert.equal(otherGroup.length, 1, '普通行不并入分栏组');
+  assert.notEqual(titleGroup, dateGroup, '标题与日期不同组（各自统一缩放）');
 });
