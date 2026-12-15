@@ -671,11 +671,12 @@ export async function runEBuild(options = {}) {
             break;
           }
           observations[locale.lang] = measured;
-          // 对称分栏视觉居中（2026-12-17 Lead 时间组裁定，同事反馈「保证视觉居中」）：
-          // 镜像配对行的墨迹中心对齐 cn 页实测槽位（cn 墨迹中心 = 设计师意图中心）。
-          // 设计 x 与 css x 非同原线性映射（grid/flex 摊平链推导），故期望位置只能
-          // 从 cn 成品实测量取；槽位随视口线性缩放（1280/1920 实测比例一致）。
-          // margin-left 总量记账重写不叠加，残差 ≤1.5csspx 收敛。先于链执行。
+          // 对称分栏视觉居中（2026-12-17 Lead 时间组裁定第 2 条 + 2csspx 验收）：
+          // 左右镜像卡绕分隔线严格对称——设计稿实证：cn 两标题盒心绕扫描分隔线
+          // 精确等距（±235 设计 px），同事口径「视觉重心对齐分隔线」。因此每侧墨迹
+          // 中心锚定到镜像槽位：divider ± |cn 槽心 - divider|（cn 槽位在 cn 页实测，
+          // 含非线性布局推导，随视口线性缩放）。margin-left 总量记账重写不叠加。
+          // 收敛后出口验收：两侧墨迹中心到分隔线的距离差 ≤2csspx，违则拦下报人。
           if ((locale.rows ?? []).some((row) => row.splitGroup)) {
             locale.__splitCenter ??= new Map();
             if (!locale.__cnSlots) {
@@ -683,16 +684,24 @@ export async function runEBuild(options = {}) {
               locale.__cnSlots = await measureCnSlots(browser, join(scratch, 'page'), ids, 1280);
             }
             const corrections = [];
+            const drift = [];
             for (const state of measured) {
-              const scale = state.width / 1280; // cn 槽位在 1280 测量，随视口线性缩放
+              const scale = state.width / 1280;
               const unit = state.width / 3840;
-              for (const row of state.rows ?? []) {
-                if (!row.splitGroup || !Number.isFinite(row.inkLeft) || corrections.some((c) => c.id === row.id)) continue;
+              // 配对组：按 pairId 找镜像对，divider 位置 = 配对 cn 槽位中点（严格
+              // 定义：对称轴即配对槽位中点，摆脱扫描映射误差）。
+              const splitRows = (state.rows ?? []).filter((row) => row.splitGroup && Number.isFinite(row.inkLeft));
+              for (const row of splitRows) {
+                if (corrections.some((c) => c.id === row.id)) continue;
                 const slot = locale.__cnSlots?.[row.id];
-                if (!slot) continue;
+                const pairSlot = locale.__cnSlots?.[row.splitGroup.pairId];
+                if (!slot || !pairSlot) continue;
+                const dividerCx = (slot.cx + pairSlot.cx) / 2 * scale;
+                const dist = Math.abs(slot.cx - dividerCx / scale) * scale;
+                const desiredCxCss = slot.cx * scale < dividerCx ? dividerCx - dist : dividerCx + dist;
                 const inkCx = (row.inkLeft + row.inkRight) / 2;
-                const desiredCxCss = slot.cx * scale;
                 const deltaCss = desiredCxCss - inkCx;
+                drift.push({ id: row.id, deltaCss });
                 const prior = locale.__splitCenter.get(row.id) ?? 0;
                 const deltaRem = (deltaCss / unit) / 200;
                 const newTotal = prior + deltaRem;
@@ -715,9 +724,18 @@ export async function runEBuild(options = {}) {
                 locale.__splitCenter.set(c.id, c.totalRem);
               }
               locale.lists.adjustments.push({ id: corrections.map((c) => c.id).join(','), kind: 'split-center',
-                evidence: '对称分栏墨迹居中：' + corrections.map((c) => c.id + ' ' + c.deltaCss + 'csspx').join(' / ') });
+                evidence: '对称分栏墨迹居中（镜像槽位锚定）：' + corrections.map((c) => c.id + ' ' + c.deltaCss + 'csspx').join(' / ') });
               saveCss();
-              continue; // 重测验证居中并照常进入链
+              continue;
+            }
+            // 2csspx 验收（Lead 截图自审口径）：收敛后仍超差即拦下报人，不静默放行。
+            // 阈值 1.5+ 余量：已修至 1.5 以内的行不再写规则，但仍可残留 1.5csspx 偏差；
+            // 验收线 2csspx 与裁定一致。
+            if (attempt >= 1) {
+              const offenders = drift.filter((d) => Math.abs(d.deltaCss) > 2);
+              if (offenders.length && !options.diagnose) {
+                throw new Error('对称分栏墨迹居中验收失败（>2csspx）：' + offenders.map((d) => d.id + ' Δ' + d.deltaCss.toFixed(1)).join(', '));
+              }
             }
           }
           let broken;
