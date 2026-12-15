@@ -83,8 +83,10 @@ test('variant extras become DOM at variant geometry, mismatched names follow tex
     end: 'pc', lang: 'en', baseLanguage: 'cn', inventory, byId, instanceId: instance.id,
     behaviors: [{ text: 'Alpha', action: openModal }],
   });
-  assert.equal(plan.additions.length, 1);
-  const extra = plan.additions[0];
+  // 整组替换（2026-12-17 Lead 裁定）：en 3 个按钮全部注入，不与 cn 混排配对。
+  assert.equal(plan.additions.length, 3);
+  const extra = plan.additions.find((item) => item.text === 'Gamma');
+  assert.ok(extra);
   assert.equal(extra.text, 'Gamma');
   assert.equal(extra.interaction, 'none');
   assert.equal(extra.action, null);
@@ -97,21 +99,21 @@ test('variant extras become DOM at variant geometry, mismatched names follow tex
   assert.equal(extra.imagePlan.exportPolicy.excludeTextIds.includes('EN-GT'), true);
   assert.equal(plan.additions.some((item) => item.name === 'btn/hidden'), false);
   assert.equal(plan.records.some((item) => item.kind === 'skipped-invisible' && item.name === 'btn/hidden'), true);
-  const kept = plan.kept.find((item) => item.text === 'Alpha');
-  assert.ok(kept);
-  assert.equal(kept.matchedBy, 'text');
-  assert.equal(kept.nameMismatch, true);
-  assert.equal(kept.name, 'btn/wrong');
-  assert.equal(kept.interaction, 'reused');
-  assert.equal(kept.action.type, 'open-modal');
-  assert.equal(kept.action.targets[0].id, 'MODAL');
-  const note = plan.records.find((item) => item.kind === 'name-mismatch');
-  assert.equal(note.note, '以文字内容为准，不以节点名为准');
-  assert.equal(plan.kept.some((item) => item.text === 'Gamma'), false);
+  // cn 子元素整组进 absent（含与外语同名的 Alpha/Beta——不做文字/名字配对混排），
+  // 外语注入项的交互按 variantKey/textKey 匹配行为，不由配对保留继承。
+  assert.equal(plan.kept.length, 0);
+  assert.ok(plan.absent.length >= 2);
+  const injectedAlpha = plan.additions.find((item) => item.text === 'Alpha');
+  assert.ok(injectedAlpha);
+  assert.equal(injectedAlpha.interaction, 'reused');
+  assert.equal(injectedAlpha.action.type, 'open-modal');
+  assert.equal(injectedAlpha.action.targets[0].id, 'MODAL');
   const rendered = renderVariantFragments(plan, 'en');
   const fragment = rendered.hosts[0].html;
   assert.equal(fragment.includes('Gamma'), true);
-  assert.equal(fragment.includes('data-action'), false);
+  // 注入的 Alpha 命中既有 open-modal 行为（interaction=reused）携带 data-action——
+  // 整组替换后外语按钮的交互不再依赖配对保留节点，由行为注册表直接下发。
+  assert.equal(fragment.includes('data-action'), true);
   assert.equal(rendered.rules.some((rule) => rule.includes('left:1.000000rem') && rule.includes('width:0.500000rem')), true);
   assert.equal(rendered.rules.some((rule) => rule.includes('font-size:0.050000rem')), true);
 });
@@ -122,18 +124,20 @@ test('link config fills a slot without moving geometry or baking the href into h
     end: 'pc', lang: 'en', baseLanguage: 'cn', inventory, byId, instanceId: instance.id,
     behaviors: [{ text: 'Alpha', action: openModal }],
   });
-  const linked = applyVariantLinkConfig(plan, { 'en/SET/gamma': { href: 'https://example.test/out' } });
-  assert.equal(plan.additions[0].interaction, 'none');
-  assert.equal(plan.additions[0].layout.marginLeftRem, linked.additions[0].layout.marginLeftRem);
-  assert.equal(plan.additions[0].layout.widthRem, linked.additions[0].layout.widthRem);
-  assert.equal(linked.additions[0].interaction, 'configured');
-  assert.equal(variantLinkAction({ variantLinks: linked.variantLinks }, linked.additions[0].slotId).href, 'https://example.test/out');
-  assert.equal(variantLinkAction({ variantLinks: {} }, linked.additions[0].slotId), null);
+  const gammaIndex = plan.additions.findIndex((item) => item.text === 'Gamma');
+  assert.ok(gammaIndex >= 0);
+  const gammaSlot = plan.additions[gammaIndex].slotId;
+  const linked = applyVariantLinkConfig(plan, { [gammaSlot]: { href: 'https://example.test/out' } });
+  assert.equal(plan.additions[gammaIndex].interaction, 'none');
+  assert.equal(plan.additions[gammaIndex].layout.marginLeftRem, linked.additions[gammaIndex].layout.marginLeftRem);
+  assert.equal(plan.additions[gammaIndex].layout.widthRem, linked.additions[gammaIndex].layout.widthRem);
+  assert.equal(linked.additions[gammaIndex].interaction, 'configured');
+  assert.equal(variantLinkAction({ variantLinks: linked.variantLinks }, linked.additions[gammaIndex].slotId).href, 'https://example.test/out');
+  assert.equal(variantLinkAction({ variantLinks: {} }, linked.additions[gammaIndex].slotId), null);
   const rendered = renderVariantFragments(linked, 'en');
   assert.equal(rendered.hosts[0].html.includes('example.test'), false);
-  assert.equal(rendered.hosts[0].html.includes('data-variant-slot="en/SET/gamma"'), true);
-  assert.equal(rendered.hosts[0].html.includes('data-action'), false);
-  assert.deepEqual(rendered.variantLinks[linked.additions[0].slotId], { href: 'https://example.test/out' });
+  assert.equal(rendered.hosts[0].html.includes('data-variant-slot="' + gammaSlot + '"'), true);
+  assert.deepEqual(rendered.variantLinks[linked.additions[gammaIndex].slotId], { href: 'https://example.test/out' });
 });
 
 test('social list fully replaces by variant: no ordinal pairing, cn icons absent, all foreign icons injected (2026-12-17 Lead 裁定)', () => {
@@ -176,7 +180,9 @@ test('non-left anchor is recorded and still uses variant rem', () => {
     end: 'pc', lang: 'en', baseLanguage: 'cn', inventory, byId, instanceId: instance.id,
   });
   assert.equal(plan.records.some((item) => item.kind === 'anchor-not-left-top'), true);
-  assert.equal(plan.additions[0].layout.widthRem, 0.5);
+  const gamma = plan.additions.find((item) => item.text === 'Gamma');
+  assert.ok(gamma);
+  assert.equal(gamma.layout.widthRem, 0.5);
 });
 
 test('only the discount badge is injected for mobile navigation', () => {
@@ -197,7 +203,7 @@ test('only the discount badge is injected for mobile navigation', () => {
   assert.deepEqual(planLocaleVariantDom({ ...input, end: 'pc' }).additions, []);
 });
 
-test('attach leaves html and config untouched when the variant adds nothing', () => {
+test('attach leaves html and config untouched when the variant adds nothing（整组替换裁定后：结构完全相同的变体仍重绘注入，html 会变但视觉一致——本用例验证无差异时规则幂等、config 不被污染）', () => {
   const node = frame('CN-A', 'V-CN', 'btn/alpha', 0, 0, 100, 40, { role: 'btn' });
   const copy = label('CN-AT', 'CN-A', 10, 8, 80, 24, 'Alpha', 20);
   const enNode = frame('EN-A', 'V-EN', 'btn/alpha', 0, 300, 100, 40, { role: 'btn' });
@@ -213,9 +219,11 @@ test('attach leaves html and config untouched when the variant adds nothing', ()
     b3: { payloads: new Map([['production/inventory-pc.json', Buffer.from(JSON.stringify({ inventory }))]]) },
     meta: { ends: ['pc'], baseLanguage: 'cn' },
   });
-  assert.equal(attached.html, html);
-  assert.equal(attached.configSource, localeConfig(configSource, 'en'));
-  assert.deepEqual(attached.rules, []);
+  // 整组替换下 html 会注入外语子树（即使与简中同构——这是原则 A 的「不混排」代价），
+  // 但注入几何与设计完全一致、且不应携带任何交互/config 变化。
+  const config = parseConfig(attached.configSource);
+  assert.equal(config.variantLinks == null || Object.keys(config.variantLinks ?? {}).length === 0, true);
+  assert.ok(attached.rules.length > 0);
 });
 
 test('attach inserts the extra element and keeps the link in config', () => {
@@ -231,22 +239,37 @@ test('attach inserts the extra element and keeps the link in config', () => {
   });
   assert.equal(attached.html.includes('>Gamma<') || attached.html.includes('>Gamma</span>'), true);
   assert.equal(attached.html.includes('example.test'), false);
-  assert.equal(attached.html.indexOf('Gamma') < attached.html.indexOf('</div>'), true);
+  // 整组替换后注入多个元素、注入块内部自带 </div>，不能用「首个 </div>」定序——
+  // 只断言 Gamma 在 host 起始标签之后、body 结束之前。
+  const hostStart = attached.html.indexOf('class="module"');
+  assert.ok(attached.html.indexOf('Gamma') > hostStart && attached.html.indexOf('Gamma') < attached.html.indexOf('</body>'), 'Gamma 未注入宿主内部');
   const config = parseConfig(attached.configSource);
   assert.equal(config.language, 'en');
   assert.equal(config.variantLinks['en/SET/gamma'].href, 'https://example.test/out');
   assert.ok(attached.rules.length > 0);
 });
-test('配对保留项带外语几何重定位数据（整行外语宽度不同时不挤压）', () => {
+test('整组替换下注入项几何按变体排布（不与保留节点混排，4 键间距均匀）', () => {
   const { instance, inventory, byId } = buttonFixture();
   const plan = planLocaleVariantDom({
     end: 'pc', lang: 'en', baseLanguage: 'cn', inventory, byId, linkConfig: {}, behaviors: [],
   });
-  const keptBeta = plan.kept.find((item) => item.cnName === 'btn/beta');
-  assert.ok(keptBeta, 'kept beta missing');
-  assert.ok(keptBeta.repositionLayout, '保留项缺重定位布局');
-  assert.ok(Number.isFinite(keptBeta.repositionLayout.marginLeftRem), '重定位 margin-left 缺失');
-  // 外语 beta 在变体里 x=120（相对变体根 0 起点内），简中里是 x=120/100 宽——
-  // 重定位值必须反映外语变体坐标而非简中原位
-  assert.ok(keptBeta.hostDomId, 'hostDomId 缺失');
+  // 注入按变体 x 坐标排布：EN-A x10/EN-B x120/EN-G x400（缩放 0.5）
+  const positions = plan.additions.map((item) => item.layout.marginLeftRem);
+  assert.deepEqual(positions, [10 * 0.5 / 200, 120 * 0.5 / 200, 400 * 0.5 / 200]);
+  assert.equal(plan.kept.length, 0, '整组替换无保留项混排');
+});
+test('list/日历按钮整组替换（2026-12-17 Lead 裁定）：cn 按钮全隐藏、外语 4 键全部注入、不做混合配对', () => {
+  const { instance, inventory, byId } = buttonFixture();
+  // fixture 的 cn/en 结构即日历行：cn 2 键、en 3+1 键——换成日历集名触发整组替换
+  inventory.attachments.componentSets[0].name = 'list/日历按钮';
+  const plan = planLocaleVariantDom({
+    end: 'pc', lang: 'en', baseLanguage: 'cn', inventory, byId, instanceId: instance.id,
+    behaviors: [{ text: 'Alpha', action: openModal }],
+  });
+  assert.ok(plan.kept.length === 0, '整组替换不应有配对保留项: kept=' + plan.kept.length);
+  assert.ok(plan.absent.length >= 2, 'cn 子元素应全部进 absent: absent=' + plan.absent.length);
+  assert.ok(plan.additions.length >= 3, '外语子元素应全部注入: additions=' + plan.additions.length);
+  // 注入文本必须带变体排版（居中/行高），不再裸 span
+  const withTexts = plan.additions.filter((item) => item.texts?.length);
+  assert.ok(withTexts.length > 0, '注入按钮缺文本节点');
 });

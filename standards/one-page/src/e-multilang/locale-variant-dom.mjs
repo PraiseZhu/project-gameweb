@@ -223,6 +223,13 @@ function buildAddition(node, index, ctx) {
       sourceId: item.id,
       text: String(item.text?.characters ?? item.characters ?? ''),
       layout: layoutOf(item, node.box, ctx.scale, null),
+      // 变体排版原样（原则 A）：对齐/行高/颜色/折行从变体文本节点直取，
+      // 不按 span 默认左上单行渲染（2026-12-17 Lead 实审：注入按钮文字贴左、
+      // 字号虽缩放正确但与保留节点视觉不一致、长词折行错位）。
+      align: item.text?.align ?? null,
+      vAlign: item.text?.vAlign ?? null,
+      lineHeightPercent: item.text?.lineHeightPercent ?? null,
+      color: item.text?.color ?? null,
     })),
     domId: makeDomId(ctx.end, ctx.lang, node.id),
   };
@@ -405,9 +412,14 @@ function planInstance(input, instance) {
   // apple/微软系统性错位挤压（x 差恰好等于 2×shift）。宿主位置属「变体实例布局」
   // 责任面，注入体系不再重复搬动。
   const nullShift = { xRem: 0, yRem: 0, dxDesign: 0, dyDesign: 0 };
+  // 整体替换集合（原则 A）：社媒之外，list/日历按钮同样整组按变体原样渲染——
+  // 2026-12-17 Lead 实审退回：混排（保留 cn 按钮 + 注入外语按钮）让 Apple 标签丢失成「—」、
+  // Outlook/Google 文字小且贴左、mobile 折行错位。这类底图+图标+标签一体的按钮行没有
+  // 结构锚可安全配对，整组替换是唯一正确口径。
+  const fullReplaceSets = new Set(['list/社媒按钮', 'list/日历按钮']);
   const ctx = {
     shift: nullShift,
-    fullReplace: host.set.name === 'list/社媒按钮',
+    fullReplace: fullReplaceSets.has(host.set.name),
     end: input.end ?? 'pc',
     lang,
     setId: host.set.id,
@@ -576,7 +588,15 @@ export function renderVariantFragments(plan, tag) {
         inner += esc(item.text);
       }
       for (const text of item.texts ?? []) {
-        rules.push(ruleFor(tag, text.domId, text.layout));
+        const extras = ['white-space:pre-wrap', 'overflow-wrap:normal', 'word-break:normal'];
+        if (text.align === 'CENTER') extras.push('text-align:center');
+        else if (text.align === 'RIGHT') extras.push('text-align:right');
+        if (Number.isFinite(text.lineHeightPercent)) extras.push('line-height:' + (text.lineHeightPercent / 100).toFixed(4));
+        if (text.color && Number.isFinite(text.color.r)) {
+          const r255 = Math.round(text.color.r * 255), g255 = Math.round(text.color.g * 255), b255 = Math.round(text.color.b * 255);
+          extras.push('color:rgba(' + r255 + ',' + g255 + ',' + b255 + ',' + (text.color.a ?? 1) + ')');
+        }
+        rules.push(ruleFor(tag, text.domId, text.layout, extras.join(';')));
         inner += '<span class="copy variant-injected" id="' + text.domId + '">' + esc(text.text) + '</span>';
       }
       html = '<' + tagName + typeAttr + ' class="module variant-injected" id="' + item.domId + '" data-variant-slot="' + slot + '"' + linkAttr + actionAttr + '>' + inner + '</' + tagName + '>';

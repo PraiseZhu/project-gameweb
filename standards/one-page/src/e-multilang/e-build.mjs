@@ -249,7 +249,7 @@ function applyVariantClusterLayouts(locale, b3, meta) {
     // 还可能触发误碰撞拦停。宿主自身位置不变（稿上实例框不动）。
     const pageNode = (inventory.nodes ?? []).find((n) => n.id === instanceId);
     const hostSet = (inventory.attachments?.componentSets ?? []).find((set) => (set.variants ?? []).some((v) => v.id === pageNode?.componentId));
-    if (hostSet?.name === 'list/社媒按钮') continue;
+    if (hostSet?.name === 'list/社媒按钮' || hostSet?.name === 'list/日历按钮') continue;
     const layout = variantClusterLayout({ instanceId, inventory, byId, lang: locale.lang, baseLanguage: meta.baseLanguage,
       isTraced: (compositeId) => domIdOf.has(end + ':' + compositeId) });
     if (!layout) continue;

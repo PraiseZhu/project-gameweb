@@ -409,18 +409,33 @@ export function invisibleContainerCeiling(node, byId, { dividerScan = null } = {
       }
     }
   }
+  // 祖先显式 maxWidth/maxHeight 是硬上限（2026-12-17 弹窗实证）：「不可见 FIXED 放宽」
+  // 的本意是尺寸留白的不可见容器，不代表设计师给的 layout.maxWidth 可以穿过——
+  // 后者是稿面显式声明，语义恒为硬边界。订阅弹窗实证：copy 的直接父 Frame
+  // maxWidth=2400，而 grp/弹窗 宽 3840；按 grp 放宽到 1.6× 后外语长句单行装下、
+  // 墨迹超出设计内容区（视觉出弹窗）。取两者较小者。
+  let declaredCapW = null;
+  let declaredCapH = null;
+  for (const entry of chain) {
+    if (declaredCapW == null && Number.isFinite(entry.layout?.maxWidth)) declaredCapW = entry.layout.maxWidth;
+    if (declaredCapH == null && Number.isFinite(entry.layout?.maxHeight)) declaredCapH = entry.layout.maxHeight;
+    if (declaredCapW != null && declaredCapH != null) break;
+  }
   const rightEdge = Math.min(fixedBox.x + fixedBox.w, rightBound);
   const leftEdge = Math.max(fixedBox.x, leftBound);
   let maxWidth;
   if (direction === 'right') maxWidth = rightEdge - nodeAbsX;
   else if (direction === 'left') maxWidth = nodeAbsX + nodeW - leftEdge;
   else maxWidth = rightEdge - leftEdge;
+  if (declaredCapW != null && declaredCapW < maxWidth) maxWidth = declaredCapW;
   // 纵向包络：下缘取可见边界盒底内沿与下方兄弟顶缘的较小者；上缘对称。
   const nodeAbsY = node.box.y;
   const nodeH = node.box.h;
   const bottomEdge = Math.min(fixedBox.y + fixedBox.h, belowBound);
   const topEdge = Math.max(fixedBox.y, aboveBound);
-  const maxHeight = Math.max(0, bottomEdge - nodeAbsY);
+  let maxHeightRaw = bottomEdge - nodeAbsY;
+  if (declaredCapH != null && declaredCapH < maxHeightRaw) maxHeightRaw = declaredCapH;
+  const maxHeight = Math.max(0, maxHeightRaw);
   return {
     maxWidth: Math.max(0, maxWidth),
     maxHeight,
