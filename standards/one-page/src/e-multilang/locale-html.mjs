@@ -290,8 +290,16 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     //（韩文隐私说明等）在对应语言页不该被 system-ui 替换字体——系统字体未必有
     // 该字形会渲染成「—」方框，导致后续核验拿不到真实字体与墨迹。未翻译的
     // 中文底字落到外语字形会缺字，那是翻译缺口本身要拦的表现，不该靠换字体掩盖。
+    // BOTTOM 锚定容器标记（2026-12-17 弹窗实证）：父容器 constraints.vertical=BOTTOM 时，
+    // 内容变高应向上长、底缘钉死（设计约束语义）。静态导出冻结 cn 坐标，外语换行加高后
+    // 不处理就会向下溢出压到弹窗外的元素。适配链需要在撑高时同步上移。
+    const parentNode = byEnd[trace.end]?.get(node.parentId);
+    const bottomAnchored = parentNode?.layout?.constraints?.vertical === 'BOTTOM'
+      || (parentNode?.ancestorIds ?? []).some((aid) => byEnd[trace.end]?.get(aid)?.layout?.constraints?.vertical === 'BOTTOM'
+        && !(byEnd[trace.end]?.get(aid)?.layout?.layoutMode));
     rows.push({ ...anchor, source:trace.text, text: finalText, untranslated, parent:node.parentId,
       role:trace.role, box:node.parentBox, fontSize:node.text.fontSize, fontSource:node.text.fontSize,
+      ...(bottomAnchored ? { bottomAnchored: true } : {}),
       ...(mergedCeiling ? { ceiling:mergedCeiling } : {}), ...(hugCeil ? { hug:hugCeil } : {}) });
   }
   const messageList = new RegExp("(?:^|[,{]\\s*)" + (tag === 'en' || tag === 'ja' || tag === 'ko' ? tag : "'" + tag + "'") + ":\\s*\\['([^']*)','([^']*)'\\]").exec(runtimeSource);

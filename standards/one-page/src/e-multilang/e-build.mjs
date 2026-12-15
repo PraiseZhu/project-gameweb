@@ -128,6 +128,13 @@ export function planAdjustments(locale, observations, round) {
         // 左移补偿才符合稿上对齐语义——both 各长一半（视觉居中保持），left 全量左移
         //（右缘不动向左长）。盒内 max-width:100% 对 copy 是 max-content/min-width 模型，
         // margin 左移只改定位不裁切，无文字剪辑风险。right 锚定照旧不写。
+        // BOTTOM 锚定纵向钉底（2026-12-17 订阅弹窗实证）：父容器 vertical=BOTTOM 的行，
+        // 盒高按 ceiling 倍数增长时底缘必须钉在设计位置、向上长——margin-top 负向补偿
+        // 增长量。不补偿则换行加高的墨迹向下溢出，压到弹窗外的页面按钮（实审退回）。
+        if (row.bottomAnchored && row.ceiling.h != null && row.box?.h) {
+          const ratioH = Math.min(row.ceiling.h / row.box.h, 4);
+          if (ratioH > 1) parts.push('margin-top:calc(var(--margin-top) - (var(--height) * ' + (ratioH - 1).toFixed(4) + '))');
+        }
         const direction = row.hug?.direction;
         if ((direction === 'both' || direction === 'left') && row.ceiling.w != null && row.box?.w) {
           const ratio = Math.min(row.ceiling.w / row.box.w, 4);
