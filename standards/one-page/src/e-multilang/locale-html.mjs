@@ -4,6 +4,7 @@ import { auditCopy, checkedLocale, translationIndex } from './locale-copy-audit.
 import { missingGlyphs } from '../cmap.mjs';
 import { localeSelector, readLocaleLocks, boxCeiling } from './locale-css-fit.mjs';
 import { masterPartOf, variantCopyCeiling } from './locale-variant-fit.mjs';
+import { hugHorizontalCeiling, hugVerticalCeiling } from './locale-hug-fit.mjs';
 import { need } from './e-check.mjs';
 import { fontWeightDescriptor } from '../c-page-render.mjs';
 
@@ -136,11 +137,27 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     // 与 maxWidth/maxHeight ceiling 并存取较宽者；变体框更小不构成上限（由 maxWidth 链与溢出核验兜底）。
     const variantCeiling = variantCopyCeiling({ masterId: masterPartOf(trace.nodeId), inventory: inventories[trace.end], byId: byEnd[trace.end],
       lang, translation: source?.translation, baseLanguage: meta.baseLanguage });
+    // HUG 语义适配（2026-12-15 Lead 裁定批准 A）：稿上 HUG 文本节点的简中快照尺寸
+    // 不是设计上限。hug 上限与 boxCeiling/variantCeiling 并存取交集（都是硬边界——
+    // HUG 包络与 maxWidth 链各自独立成立，可长空间是两边的共同部分）；无交集时
+    // hug 上限单独生效。FIXED 行 hug 为 null，行为完全不变。
+    const hugCeil = (() => {
+      if (trace.role !== 'copy') return null;
+      const hc = hugHorizontalCeiling(node, byEnd[trace.end]);
+      const vc = hugVerticalCeiling(node, byEnd[trace.end]);
+      if (!hc) return null;
+      return { maxWidth: hc.maxWidth, direction: hc.direction, envelope: hc.envelope, evidence: hc.evidence,
+        ...(vc ? { maxHeight: vc.maxHeight } : {}) };
+    })();
     const mergedCeiling = (() => {
       const out = { ...(ceiling ?? {}) };
       if (variantCeiling) {
         if (variantCeiling.w != null && (out.w == null || variantCeiling.w > out.w)) out.w = variantCeiling.w;
         if (variantCeiling.h != null && (out.h == null || variantCeiling.h > out.h)) out.h = variantCeiling.h;
+      }
+      if (hugCeil) {
+        if (hugCeil.maxWidth != null && (out.w == null || hugCeil.maxWidth < out.w)) out.w = hugCeil.maxWidth;
+        if (hugCeil.maxHeight != null && (out.h == null || hugCeil.maxHeight < out.h)) out.h = hugCeil.maxHeight;
       }
       return Object.keys(out).length ? out : null;
     })();
@@ -171,7 +188,8 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     // 该字形会渲染成「—」方框，导致后续核验拿不到真实字体与墨迹。未翻译的
     // 中文底字落到外语字形会缺字，那是翻译缺口本身要拦的表现，不该靠换字体掩盖。
     rows.push({ ...anchor, source:trace.text, text, untranslated, parent:node.parentId,
-      role:trace.role, box:node.parentBox, fontSize:node.text.fontSize, fontSource:node.text.fontSize, ...(mergedCeiling ? { ceiling:mergedCeiling } : {}) });
+      role:trace.role, box:node.parentBox, fontSize:node.text.fontSize, fontSource:node.text.fontSize,
+      ...(mergedCeiling ? { ceiling:mergedCeiling } : {}), ...(hugCeil ? { hug:hugCeil } : {}) });
   }
   const messageList = new RegExp("(?:^|[,{]\\s*)" + (tag === 'en' || tag === 'ja' || tag === 'ko' ? tag : "'" + tag + "'") + ":\\s*\\['([^']*)','([^']*)'\\]").exec(runtimeSource);
   need(messageList && messageList[1] && messageList[2], '无法定位当前运行时的提示文案：' + tag);

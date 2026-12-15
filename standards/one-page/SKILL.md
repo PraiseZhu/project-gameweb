@@ -142,6 +142,10 @@ B3 从同一运行读取当前 A、B1 及 `kind=b-supplement`、`result=pass` �
 
 适配链第 0 步 box-grow 取「稿给 frame 的尺寸」时，稿上带 lang 轴组件集（如导航、下载按钮）的外语变体框就是设计师给的外语上限：对稿上真有 lang 变体（组件集有 lang 轴、variantOptions 含该语言）的容器内 copy，ceiling 取该语言变体内同位置 copy 的框，按变体根/cn 根宽度比折算，与 maxWidth/maxHeight ceiling 并存取宽者。变体内部节点 id 各语言不复用，按结构路径（祖先链 名字|类型|兄弟序号，叶子 copy 按类型+序号不记名）对齐；对齐唯一且译文与变体文案规范化一致（核心字符比较，标点/大小写/空白差异不否决）才采信，否则保守回落 maxWidth 链。简中布局、简中像素门、C3 语义不动；外语页不新增像素门；无 lang 变体的容器维持原四步链。
 
+## HUG 语义适配（2026-12-15 Lead 裁定批准 A）
+
+稿上 layoutSizingHorizontal/Vertical 为 HUG 的文本节点，简中快照尺寸只是简中内容投影、不是设计上限——HUG 就是稿上明说可以长。外文页：上限取最近 FIXED 祖先边界减相邻元素占位（同一 auto-layout 父内后排兄弟的最近左缘减 itemSpacing 是右向硬边界，静态导出兄弟不挪位，不用汇总宽度模型）；增长方向按父 auto-layout 对齐或自由容器内节点 constraints（居中可以向两边长——「两边」是包络不是强制对称，视觉居中由 box-grow 写 margin-left 钳制保持）；FIXED 节点行为完全不变，简中布局/像素门/C3 不动。碰撞核验复用既有 occlusion 检测（长完的文本撞上相邻有填充元素即拦），撞了在可长上限内继续四步链。mobile FILL 节点受 FIXED 父盒约束不可长，与 HUG 无涉。测量端 limitW/limitH 对 HUG 行恒取包络上限，不依赖 box-grow 是否已应用。测试 locale-hug-fit 8/8。
+
 ## E 入口外语闸字体修订豁免（2026-12-15 Lead 裁定）
 
 E 的 LOCALE_GATE 消费端复用 #263（4567f7d）的 revisionTargets 语义：fontMapRevisions 登记过的 family/weight|lang → resourceId，当前映射仍指向登记资源时，FONT_IDENTITY/FONT_FILE 类移交项豁免（区域变体身份与稿面 family 不同正是修订目的）；豁免只覆盖登记条目，不做区域后缀通用放宽，映射漂移不豁免。currentFaces 取 B3 包内 config 快照（与移交项同源），fontMapRevisions 取当前 run 的项目配置（与 b-collect liveMeta 同源）。非 font/非身份类条目不受影响。真实数据：左 14→0、右 18→0。

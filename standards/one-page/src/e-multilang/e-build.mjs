@@ -93,6 +93,18 @@ export function planAdjustments(locale, observations, round) {
         if (row.ceiling.w != null && row.box?.w) parts.push('width:calc(var(--width) * ' + Math.min(row.ceiling.w / row.box.w, 4).toFixed(4) + ')');
         if (row.ceiling.h != null && row.box?.h) parts.push('height:calc(var(--height) * ' + Math.min(row.ceiling.h / row.box.h, 4).toFixed(4) + ')');
         if (!parts.length) continue;
+        // 居中/左锚增长（2026-12-15 Lead 裁定 A）：width 是右向增量，margin-left 必须
+        // 左移补偿才符合稿上对齐语义——both 各长一半（视觉居中保持），left 全量左移
+        //（右缘不动向左长）。盒内 max-width:100% 对 copy 是 max-content/min-width 模型，
+        // margin 左移只改定位不裁切，无文字剪辑风险。right 锚定照旧不写。
+        const direction = row.hug?.direction;
+        if ((direction === 'both' || direction === 'left') && row.ceiling.w != null && row.box?.w) {
+          const ratio = Math.min(row.ceiling.w / row.box.w, 4);
+          if (ratio > 1) {
+            const factor = direction === 'both' ? 0.5 : 1;
+            parts.push('margin-left:calc(var(--margin-left) - (var(--width) * ' + ((ratio - 1) * factor).toFixed(4) + '))');
+          }
+        }
         locale.rules.add(localeSelector(locale.tag, row.id) + '{' + parts.join(';') + '}');
         for (const original of locale.rows.filter((item) => item.id === row.id)) original.grown = true;
         locale.lists.adjustments.push({ id:row.id, kind:'box-grow', ceiling:row.ceiling });

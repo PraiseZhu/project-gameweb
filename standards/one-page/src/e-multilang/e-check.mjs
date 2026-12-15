@@ -292,8 +292,12 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               const fontLoaded = row.untranslated || [...document.fonts].some((face) => style.fontFamily.includes(face.family) && face.status === 'loaded');
               // 适配链 box-grow 生效的行，溢出阈值按设计上限（ceiling）量，不按原设计盒
               //（2026-12-13 用户决定：上限内撑大是设计稿明示空间）。未撑的行仍按设计盒。
-              const limitW = (row.grown && row.ceiling?.w != null ? row.ceiling.w : row.box?.w) ?? Infinity;
-              const limitH = (row.grown && row.ceiling?.h != null ? row.ceiling.h : row.box?.h) ?? Infinity;
+              // HUG 行（2026-12-15 Lead 裁定）：宽度上限恒取包络上限——HUG 就是稿上
+              // 明说可以长，不依赖 box-grow 是否已应用（未撑时简中快照宽同样不是硬顶，
+              // 但用 ceiling 而非 Infinity 保证不越过 FIXED 祖先与相邻占位）。
+              const hugged = row.hug?.maxWidth != null;
+              const limitW = ((row.grown || hugged) && row.ceiling?.w != null ? row.ceiling.w : row.box?.w) ?? Infinity;
+              const limitH = ((row.grown || hugged) && row.ceiling?.h != null ? row.ceiling.h : row.box?.h) ?? Infinity;
               const overflowW = ink.width > limitW * unit + 1 || item.scrollWidth > item.clientWidth + 1
                 || ink.left < -1 || ink.right > innerWidth + 1 || box.x < -1 || box.right > innerWidth + 1;
               const overflowH = ink.height > limitH * unit + 1;
