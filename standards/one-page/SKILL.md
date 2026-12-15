@@ -164,6 +164,8 @@ E 的 LOCALE_GATE 消费端复用 #263（4567f7d）的 revisionTargets 语义：
 
 **交互判定依据（Lead 2026-12-16 更正）**：外语社媒图标（Facebook/Discord/YouTube/X/Twitch/巴哈姆特/Naver/TapTap）与外语日历多出的 Outlook.com/Google 按钮只显示、不赋交互——依据是既有规则「unknown 只画不赋交互」，与简中页处理一致，不是用户确认的决定；稿上和 ready 包里都没有定义这些元素的跳转。链接后补时只改配置，不为补链接重跑整条链。外语无视频号 → 按原则 A 隐藏视频号弹窗与触发器；外语 TapTap 是否沿用简中链接待用户给链接时确认。
 
+**分隔线与换行门控（2026-12-16 Lead 复查两处 bug 修复）**：横向包络若条带分隔线是**烘焙在背景图里**（img/时间背景 750×109 内 x=371 的 1px 亮线），图层扫描不到。`c-assets-image.py` 新增 `dividers` 扫描模式（亮度偏离基线>30/薄列 1-4px/纵向存在率>60%/两侧 flank 回归基线/排除边缘 3% 条纹），invisibleContainerCeiling 对宽≥条带一半的 IMAGE 节点扫描并把包络收紧到分隔线减稿面间隙（实证 mobile 时间组 750→347/355）。小装饰图（宽不足半）与边缘条纹不参与。另修复 semantic-wrap 步 starvation：纯高度溢出行被行级跳过后步号被空耗、链条死循环耗尽——applicable 判断补上「整组无宽溢出行时换行步不适用」，直接进字距/字号。回归测试：locale-hug-fit 4 条 + e-multilang 1 条。修后 mobile 时间组 en/kr 在 0.75 底线内收敛（en 标题底线 ink 226 < 包络 347），mobile 日历弹层长句同样收敛。剩余 blocker 是 pc 顶部导航：外语变体整个 list/顶部导航按钮 簇左移（cn x8290.6 → en x7860，差 430.6 设计 px），文本在按钮框内居中——链内 width 增长表达不了跨兄弟簇重排，向右增长会把墨迹顶出实例右缘（x3522+334=3856 > 3840）。簇重排属于 ① 变体 DOM 注入范围。
+
 ## Record keeping
 
 范围记录和 A～H 统一环节记录写在仓库根 `runs/`（不进 git）。项目配置在 `projects/`（不进 git）。token 不得出现在记录或日志里。B 起用 `checkEntry` 做开工前检查。
