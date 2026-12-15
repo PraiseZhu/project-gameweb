@@ -448,7 +448,7 @@ export async function runEBuild(options = {}) {
       const fnMatch = new RegExp('export function runtime\\(\\) \\{([\\s\\S]*)\\n\\}\\n?\\s*$').exec(currentRuntimeSource);
       need(fnMatch, 'c-page-runtime 源码形态不可识别');
       const restamped = '(function runtime() {' + fnMatch[1] + '\n})();\n';
-      write(scratch, 'page/js/main.js', restamped);
+      write(scratch, 'page/js/main.js', restamped, 'w');
     }
     const runtimeSource = readRegular(scratch, 'page/js/main.js').toString();
     const originalCss = locks(readRegular(scratch, 'page/css/locales.css').toString());
