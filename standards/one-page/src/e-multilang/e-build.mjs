@@ -128,13 +128,6 @@ export function planAdjustments(locale, observations, round) {
         // 左移补偿才符合稿上对齐语义——both 各长一半（视觉居中保持），left 全量左移
         //（右缘不动向左长）。盒内 max-width:100% 对 copy 是 max-content/min-width 模型，
         // margin 左移只改定位不裁切，无文字剪辑风险。right 锚定照旧不写。
-        // BOTTOM 锚定纵向钉底（2026-12-17 订阅弹窗实证）：父容器 vertical=BOTTOM 的行，
-        // 盒高按 ceiling 倍数增长时底缘必须钉在设计位置、向上长——margin-top 负向补偿
-        // 增长量。不补偿则换行加高的墨迹向下溢出，压到弹窗外的页面按钮（实审退回）。
-        if (row.bottomAnchored && row.ceiling.h != null && row.box?.h) {
-          const ratioH = Math.min(row.ceiling.h / row.box.h, 4);
-          if (ratioH > 1) parts.push('margin-top:calc(var(--margin-top) - (var(--height) * ' + (ratioH - 1).toFixed(4) + '))');
-        }
         const direction = row.hug?.direction;
         if ((direction === 'both' || direction === 'left') && row.ceiling.w != null && row.box?.w) {
           const ratio = Math.min(row.ceiling.w / row.box.w, 4);
@@ -743,6 +736,59 @@ export async function runEBuild(options = {}) {
               if (offenders.length && !options.diagnose) {
                 throw new Error('对称分栏墨迹居中验收失败（>2csspx）：' + offenders.map((d) => d.id + ' Δ' + d.deltaCss.toFixed(1)).join(', '));
               }
+            }
+          }
+          // BOTTOM 锚定纵向钉底（2026-12-17 订阅弹窗实证，Lead 实审退回后定稿）：
+          // constraints.vertical=BOTTOM 容器内的内容底缘钉死，外语换行加高必须向上长。
+          // 实测驱动：每个容器计算 grown 行的墨迹超高总量（inkH - boxH），容器内所有
+          // bottomAnchored 行统一上移该总量（含未加高的行——钉底栈排布语义）。总量记账
+          // 重写不叠加；与 box-grow 同轮迭代收敛。ica l行在 btn 组内（父节点不同）但同属
+          // 一个 BOTTOM 容器视觉栈——按 overlay 内最近公共 BOTTOM 祖先分桶过于复杂，
+          // 实证只有订阅弹窗一例且行盒高相同，按 end+nearest-bottom-parent 分桶近似成立。
+          if ((locale.rows ?? []).some((row) => row.bottomAnchored)) {
+            locale.__bottomShift ??= new Map();
+            const unitCss = new Map(); // end -> css per design unit
+            const corrections = [];
+            for (const state of measured) {
+              const unit = state.width / 3840;
+              // 收集每个 bottomAnchored 行的超高（墨迹高 - 设计盒高，css px）
+              const rowsByParent = new Map();
+              for (const row of (state.rows ?? []).filter((r) => r.bottomAnchored && Number.isFinite(r.inkWidth))) {
+                // 行高增量：inkHeight 超出 boxH 的部分（换行加高时成立）
+                const boxHcss = (row.box?.h ?? 0) * unit;
+                const surplus = Math.max(0, (row.inkHeight ?? 0) - boxHcss);
+                // 分桶近似（2026-12-17 实证裁定）：BOTTOM 栈内各行父节点不同（copy 在 frame、
+                // ical 行在 btn 组），按 end 统一一桶保证整栈同步上移。同端多个独立 BOTTOM 容器
+                // 会互相叠加超高——稿面实证未出现此形态，出现时按容器祖先细化。
+                const key = state.end + ':bottom-stack';
+                rowsByParent.set(key, Math.max(rowsByParent.get(key) ?? 0, surplus));
+              }
+              for (const [key, surplusCss] of rowsByParent) {
+                if (surplusCss < 1) continue;
+                const prior = locale.__bottomShift.get(key) ?? 0;
+                // 目标总量（非累加）：surplus 是当前实测超高，总量应等于它
+                const totalRem = (surplusCss / unit) / 200;
+                if (Math.abs(totalRem - prior) * unit * 200 > 1) {
+                  corrections.push({ key, end: key.split(':')[0], totalRem, prior });
+                }
+              }
+            }
+            if (corrections.length) {
+              for (const c of corrections) {
+                // 容器内所有 bottomAnchored 行统一上移总量
+                for (const row of (locale.rows ?? []).filter((r) => r.bottomAnchored && (r.end + ':bottom-stack') === c.key)) {
+                  const sel = localeSelector(locale.tag, row.id);
+                  for (const rule of [...locale.rules]) {
+                    if (rule.startsWith(sel + '{margin-top:calc(var(--margin-top) - ')) locale.rules.delete(rule);
+                  }
+                  if (c.totalRem > 0.0005) locale.rules.add(sel + '{margin-top:calc(var(--margin-top) - ' + c.totalRem.toFixed(4) + 'rem)}');
+                }
+                locale.__bottomShift.set(c.key, c.totalRem);
+              }
+              locale.lists.adjustments.push({ id: corrections.map((c) => c.key).join(','), kind: 'bottom-anchor-shift',
+                evidence: 'BOTTOM 锚定容器钉底上移：' + corrections.map((c) => c.key + ' +' + c.totalRem.toFixed(3) + 'rem').join(' / ') });
+              saveCss();
+              continue;
             }
           }
           let broken;
