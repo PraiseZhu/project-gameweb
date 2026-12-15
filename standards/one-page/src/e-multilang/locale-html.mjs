@@ -194,7 +194,16 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     const ids = nativeModalIds.get(endName);
     if (!ids?.size) return false;
     if (ids.has(node.id)) return true;
-    return (node.ancestorIds ?? []).some((aid) => ids.has(aid));
+    if ((node.ancestorIds ?? []).some((aid) => ids.has(aid))) return true;
+    // 实例母版 copy（I<实例>;<母版>）：母版自身的祖先在组件集里不含弹窗——
+    // 按实例 id 查实例节点祖先（2026-12-17 实证：tw 预约弹窗内区号下拉
+    // dropmenu 母版 copy 1944:12005/12015/选项被误判缺译文整组虚线）。
+    if (node.id?.includes(';')) {
+      const instanceId = 'I' + node.id.slice(1).split(';')[0];
+      const instance = byEnd[endName].get(instanceId) ?? byEnd[endName].get(node.id.split(';')[0]);
+      if (instance && (instance.ancestorIds ?? []).some((aid) => ids.has(aid))) return true;
+    }
+    return false;
   };
   const rows = [];
   for (const trace of meta.nodes.filter((item) => item.text?.trim())) {
