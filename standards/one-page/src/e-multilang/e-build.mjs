@@ -750,40 +750,48 @@ export async function runEBuild(options = {}) {
             }
           }
           // flex frame 钉底实测 pass（2026-12-17 Lead 裁定第 3 条）：说明区内容底缘
-          // 钉在 cn 同槽位实测底缘（同视口同缩放），超高向上长，绝不低于 cn 底缘压页面按钮。
-          // 静态 margin-bottom 钉底在 grid 零高轨道语义不成立，改实测驱动 margin-top 补偿，总量记账重写。
+          // 钉在 cn 同槽位实测底缘（真实打开弹窗、同视口同缩放），超高向上长，绝不低于
+          // cn 底缘压页面按钮。静态 margin-bottom 在 grid 零高轨道语义不成立、强制显隐
+          // 测量几何失真（v34 实证），必须真实点击打开 + margin-top calc 补偿，总量记账。
+          process.stderr.write('[e] ' + locale.lang + ' attempt' + attempt + ' measured ' + measured.length + '\n');
           if ((locale.flexFrames ?? []).length) {
             locale.__flexPin ??= new Map();
+            locale.__flexPinDone ??= false;
             locale.__flexCnBottoms ??= {};
-            const pinTargets = [];
-            for (const frame of locale.flexFrames) {
-              const last = [...frame.children].filter((c) => (c.role ?? '') === 'copy').pop() ?? frame.children.at(-1);
-              if (!last?.domId) continue;
-              pinTargets.push({ frameId: String(frame.frameId), cnCopyId: last.domId, end: frame.end });
-            }
-            if (pinTargets.length) {
-              const firstEnd = pinTargets[0].end;
-              const vp = ({ pc: [1280, 720], mobile: [393, 852] })[firstEnd] ?? [1280, 720];
-              if (!Object.keys(locale.__flexCnBottoms).length) {
-                const cnFacts = await measureFlexPin(browser, join(scratch, 'page'), 'cn',
-                  pinTargets.map((t) => ({ frameId: t.frameId, cnCopyId: t.cnCopyId })), vp[0], vp[1]);
-                for (const t of pinTargets) if (cnFacts[t.frameId]?.bottom) locale.__flexCnBottoms[t.frameId] = cnFacts[t.frameId].bottom;
+            if (!locale.__flexPinDone) {
+              const pinTargets = [];
+              for (const frame of locale.flexFrames) {
+                const last = [...frame.children].filter((c) => (c.role ?? '') === 'copy').pop() ?? frame.children.at(-1);
+                if (!last?.domId) continue;
+                pinTargets.push({ frameId: String(frame.frameId), cnCopyId: last.domId, end: frame.end });
               }
-              const facts = await measureFlexPin(browser, join(scratch, 'page'), locale.lang,
-                pinTargets.map((t) => ({ frameId: t.frameId, cnCopyId: t.cnCopyId })), vp[0], vp[1]);
-              const unit = vp[0] / ({ pc: 3840, mobile: 780 })[firstEnd] ?? vp[0] / 3840;
               const corrections = [];
-              for (const t of pinTargets) {
-                const fact = facts[t.frameId];
-                const cnBottom = locale.__flexCnBottoms[t.frameId];
-                if (!fact?.hadWrapper || !cnBottom) continue;
-                const deltaCss = fact.bottom - cnBottom;
-                const key = t.end + ':' + t.frameId;
-                if (Math.abs(deltaCss) > 1.5) {
-                  const total = (locale.__flexPin.get(key) ?? 0) + deltaCss / unit / 200;
-                  corrections.push({ key, frameId: t.frameId, total, deltaCss });
+              if (pinTargets.length) {
+                for (const end of ['pc', 'mobile']) {
+                  const targets = pinTargets.filter((t) => t.end === end);
+                  if (!targets.length) continue;
+                  const vp = end === 'pc' ? [1366, 900] : [390, 844];
+                  if (!Object.keys(locale.__flexCnBottoms).length || !targets.every((t) => locale.__flexCnBottoms[t.frameId])) {
+                    process.stderr.write('[e] ' + locale.lang + ' flexpin cn measure ' + end + '\n');
+                    const cnFacts = await measureFlexPin(browser, join(scratch, 'page'), 'cn', targets, vp[0], vp[1]);
+                    for (const t of targets) if (cnFacts[t.frameId]?.bottom) locale.__flexCnBottoms[t.frameId] = cnFacts[t.frameId].bottom;
+                  }
+                  const facts = await measureFlexPin(browser, join(scratch, 'page'), locale.lang, targets, vp[0], vp[1]);
+                  const unit = vp[0] / (end === 'pc' ? 3840 : 780);
+                  for (const t of targets) {
+                    const fact = facts[t.frameId];
+                    const cnBottom = locale.__flexCnBottoms[t.frameId];
+                    if (fact?.kind !== 'wrapper' || !cnBottom) continue;
+                    const deltaCss = fact.bottom - cnBottom;
+                    const key = t.end + ':' + t.frameId;
+                    if (Math.abs(deltaCss) > 1.5) {
+                      const total = (locale.__flexPin.get(key) ?? 0) + deltaCss / unit / 200;
+                      corrections.push({ key, frameId: t.frameId, total, deltaCss });
+                    }
+                  }
                 }
               }
+              locale.__flexPinDone = true; // 无论是否校正都只测一轮——迭代循环本体会带新测量回来时再收敛
               if (corrections.length) {
                 for (const c of corrections) {
                   const cls = 'flex-frame-' + String(c.frameId).replace(/:/g, '_');
@@ -797,6 +805,9 @@ export async function runEBuild(options = {}) {
                 locale.lists.adjustments.push({ id: corrections.map((c) => c.key).join(','), kind: 'flex-pin-bottom',
                   evidence: 'flex 说明区钉 cn 底缘上移：' + corrections.map((c) => c.key + ' Δ' + c.deltaCss.toFixed(1) + 'csspx').join(' / ') });
                 saveCss();
+                // 钉底 pass 不是链步进（flexAuto 行豁免四步链）——不消耗链的迭代预算，
+                // 否则四步链在 attempt4 撞「round < 4」硬闸、font-scale 永远走不到（tw 时间组实证）。
+                attempt--;
                 continue;
               }
             }
@@ -804,6 +815,7 @@ export async function runEBuild(options = {}) {
           let broken;
           try {
             broken = planAdjustments(locale, measured, attempt);
+            if (broken.length) process.stderr.write('[e] ' + locale.lang + ' attempt' + attempt + ' broken: ' + broken.map((r) => r.id + (r.overflowW ? 'W' : '') + (r.overflowH ? 'H' : '') + (r.occluded ? 'O' : '') + '@' + (locale.fitStep?.get(r.id) ?? '?')).join(',') + '\n');
           } catch (chainError) {
             // 实例级变体布局（step 2，2026-12-15 Lead 裁定两步授权之二）：
             // 链四步用尽仍溢出、或外语文案被遮挡的 copy，若母版属于带该语言变体的组件集，

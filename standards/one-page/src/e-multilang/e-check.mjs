@@ -241,10 +241,11 @@ export async function measureCnSlots(browser, root, ids, width = 1280) {
 }
 
 // flex 说明区钉底缘测量（2026-12-17 Lead 裁定第 3 条）：
-// 量每个 flex frame wrapper 的内容底缘（cn 页量 cn 同位置末行 copy 底缘做基准槽位）。
-// 弹窗未打开时强制显隐测量——只关心几何，不要求走通交互路径。
+// 量每个 flex frame 的内容底缘（cn 页同槽位末行 copy 底缘做基准槽位）。
+// 必须走真实交互路径打开弹窗（点击日历按钮）——强制显隐的弹窗不经过运行时定位，
+// 几何与真实打开态不同，量不出有效偏差（v34 实证）。
 export async function measureFlexPin(browser, root, page, targets, width = 1280, height = 720) {
-  // targets: [{ frameId, cnCopyId }] —— 外语页按 frameId 查 wrapper，cn 页按 cnCopyId 查末行 copy
+  // targets: [{ frameId, cnCopyId, end }] —— 外语页按 frameId 查 wrapper，cn 页按 cnCopyId 查末行 copy
   if (!targets.length) return {};
   const server = createSafeStaticServer(root);
   const origin = await server.listen();
@@ -255,34 +256,31 @@ export async function measureFlexPin(browser, root, page, targets, width = 1280,
       const pg = await context.newPage();
       pg.setDefaultTimeout(6000);
       await pg.goto(origin + '/' + page + '.html');
+      await pg.waitForTimeout(1100);
+      // 真实打开日历订阅弹窗：与截图链同径
+      await pg.evaluate(() => {
+        const btns = [...document.querySelectorAll('button[data-action]')];
+        const cal = btns.find((b) => b.getClientRects().length && !b.closest('[hidden],[inert]') && /日历|日曆/.test(b.getAttribute('aria-label') ?? ''));
+        if (cal) { cal.scrollIntoView({ block: 'center' }); cal.click(); }
+      });
+      await pg.waitForTimeout(600);
       await pg.evaluate(() => document.fonts.ready.then(() => undefined));
       return await pg.evaluate((items) => {
-        const scopes = [document, ...[...document.querySelectorAll('template')].map((t) => t.content)];
-        const lookup = (sel) => scopes.flatMap((s) => [...s.querySelectorAll(sel)])[0] ?? null;
-        const forceVisible = (el) => {
-          for (let n = el; n; n = n.parentElement) { n.hidden = false; n.removeAttribute('inert'); if (n.style) { n.style.display = ''; n.style.visibility = 'visible'; } }
-        };
         const out = {};
         for (const item of items) {
-          const wrapper = lookup('[data-flex-frame="' + item.frameId + '"]');
-          const copy = lookup('#' + CSS.escape(item.cnCopyId));
-          const target = wrapper ?? copy;
-          if (!target) continue;
-          forceVisible(target);
-          const inkBottom = (el) => {
-            let bottom = 0;
-            for (const c of el.querySelectorAll('[id^="copy-"]')) {
-              const range = document.createRange();
-              try { range.selectNodeContents(c.querySelector('[data-slogan-ink]') ?? c); } catch { continue; }
-              const r = range.getBoundingClientRect();
-              if (r.bottom > bottom) bottom = r.bottom;
-            }
-            if (bottom) return bottom;
-            // cn 页：copy 自身
+          const wrapper = document.querySelector('[data-flex-frame="' + item.frameId + '"]');
+          const copy = document.getElementById(item.cnCopyId);
+          const outOfView = (el) => { const r = el.getBoundingClientRect(); return r.bottom < -1 || r.top > innerHeight + 1; };
+          // pc / mobile 各弹窗在对应 device 分支；当前视口下非活跃端的弹窗不在视口内，跳过
+          for (const [kind, el] of [['wrapper', wrapper], ['copy', copy]]) {
+            if (!el || !el.getClientRects().length) continue;
+            if (outOfView(el)) continue;
             const range = document.createRange();
-            try { range.selectNodeContents(target.querySelector('[data-slogan-ink]') ?? target); return range.getBoundingClientRect().bottom; } catch { return target.getBoundingClientRect().bottom; }
-          };
-          out[item.frameId] = { bottom: inkBottom(target), hadWrapper: Boolean(wrapper) };
+            range.selectNodeContents(el.querySelector('[data-slogan-ink]') ?? el);
+            const ink = range.getBoundingClientRect();
+            out[item.frameId] = { bottom: Math.max(el.getBoundingClientRect().bottom, ink.bottom), kind };
+            break;
+          }
         }
         return out;
       }, targets);
