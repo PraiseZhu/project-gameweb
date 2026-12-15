@@ -72,7 +72,7 @@ export function planAdjustments(locale, observations, round) {
       // 遮挡不粘滞（与 overflow 不同）：它是当前排版状态的快照症状，缩字号收敛后重测即消失；
       // 粘滞会让已经修复的行永远卡在 broken。overflow 粘滞是防闪烁（跨视口任一轮溢出都算），
       // 遮挡在同一次测量内逐状态判定，无需跨轮记忆。
-      occluded:row.occluded,
+      occluded:row.occluded, occludedOutsideRects:row.occludedOutsideRects ?? 0,
       currentOverflowW:row.overflowW ?? row.overflow, currentOverflowH:row.overflowH ?? row.overflow,
       overflowW:(row.overflowW ?? row.overflow) || !!old?.overflowW, overflowH:(row.overflowH ?? false) || !!old?.overflowH,
       fontPx:Math.min(row.fontPx, old?.fontPx ?? Infinity), designFontPx:Math.min(row.designFontPx ?? Infinity, old?.designFontPx ?? Infinity), unit:Math.max(row.unit ?? 0, old?.unit ?? 0) || undefined });
@@ -82,17 +82,15 @@ export function planAdjustments(locale, observations, round) {
   // 遮挡但无溢出：排版链修不了（z 序/美术压字/定位错）——按原硬闸语义拦下。
   // 有溢出的遮挡放行给链：缩字号/换行收敛溢出后重测，遮挡随溢出自愈则通过，
   // 收敛后仍遮挡会在下一轮以「遮挡但无溢出」形态在此拦下，语义不丢。
-  // 组级遮挡闸（2026-12-16 定稿）：逐组建模——组内全是遮挡无溢出，链无可修（z 序/
-  // 美术压字/定位错），按原硬闸语义拦下；组内有溢出行时遮挡行随组进链，溢出收敛后
-  // 重测，遮挡自愈即过、仍遮挡则下一轮在此以纯遮挡组形态拦下，语义不丢。
+  // 遮挡分型闸（2026-12-16 三轮实证定稿）：
+  // - 溢出驱动遮挡（墨迹溢出自身盒外被邻居遮，occludedOutsideRects>0）是排版病灶——
+  //   ceiling 放宽让它不标 overflow（modal 日历说明 ceiling w3840/h168 形同虚设，
+  //   5 行墨迹溢盒压按钮，唯一信号就是遮挡），必须进链修复（box-grow/缩字号收敛后自愈，
+  //   v7 实证 E 通过）。
+  // - 盒内遮挡（z 序/美术压字/定位错）排版修不了，维持原硬闸立即拦下。
   {
-    const groups = fitGroups([...byId.values()]);
-    const pureOccludedIds = [];
-    for (const group of groups) {
-      const occludedRows = group.filter((row) => row.occluded);
-      if (occludedRows.length && !group.some((row) => row.overflow)) pureOccludedIds.push(...occludedRows.map((row) => row.id));
-    }
-    need(!pureOccludedIds.length, '外语文案被遮挡：' + pureOccludedIds.join(', '));
+    const zOrderOccluded = broken.filter((row) => row.occluded && !(row.occludedOutsideRects > 0) && !row.overflow);
+    need(!zOrderOccluded.length, '外语文案被遮挡：' + zOrderOccluded.map((row) => row.id).join(', '));
   }
   need(round < 4, '排版适配链四步用尽仍溢出（轮次耗尽）：' + broken.map((row) => row.id).join(', '));
   locale.fitStep ??= new Map();

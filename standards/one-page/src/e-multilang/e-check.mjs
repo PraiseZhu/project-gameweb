@@ -259,28 +259,40 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               const ink = range.getBoundingClientRect();
               // pointer-events:none 的 copy 永远不进 elementsFromPoint 命中栈（真数据 copy-982664fd9a9ce026
               // 被误判遮挡）——与 C3 同型：探测前临时开命中，栈里命中元素自身即未被遮挡。
-              const occluded = (() => {
+              const occlusionFacts = (() => {
                 const pe = item.style.getPropertyValue('pointer-events');
                 const priority = item.style.getPropertyPriority('pointer-events');
                 item.style.setProperty('pointer-events', 'auto', 'important');
                 try {
-                  return [...range.getClientRects()].some((rect) => {
+                  let total = 0, covered = 0, coveredOutside = 0;
+                  const ownBox = item.getBoundingClientRect();
+                  for (const rect of range.getClientRects()) {
                     const x = (rect.left + rect.right) / 2;
                     const y = (rect.top + rect.bottom) / 2;
-                    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return false;
+                    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) continue;
+                    total += 1;
+                    let hitCovered = false;
                     for (const hit of document.elementsFromPoint(x,y)) {
-                      if (item.contains(hit) || hit.contains(item)) return false;
+                      if (item.contains(hit) || hit.contains(item)) { hitCovered = false; break; }
                       const paint = getComputedStyle(hit);
                       if (Number(paint.opacity) > 0 && (hit.matches('img,svg,video,canvas,button,input') || paint.backgroundImage !== 'none'
-                        || !['transparent','rgba(0, 0, 0, 0)'].includes(paint.backgroundColor))) return true;
+                        || !['transparent','rgba(0, 0, 0, 0)'].includes(paint.backgroundColor))) { hitCovered = true; break; }
                     }
-                    return false;
-                  });
+                    if (hitCovered) {
+                      covered += 1;
+                      // 墨迹超出自身盒外的被遮（2026-12-16 组级闸细化）：溢出驱动遮挡——
+                      // 行数超出 cn 行数后溢出盒外的墨行压到邻居。盒内被遮才是 z 序问题。
+                      if (rect.bottom > ownBox.bottom + 1 || rect.top < ownBox.top - 1
+                        || rect.right > ownBox.right + 1 || rect.left < ownBox.left - 1) coveredOutside += 1;
+                    }
+                  }
+                  return { occluded: covered > 0, occludedRects: covered, occludedOutsideRects: coveredOutside, visibleRects: total };
                 } finally {
                   if (!pe && !priority) item.style.removeProperty('pointer-events');
                   else item.style.setProperty('pointer-events', pe, priority);
                 }
               })();
+              const occluded = occlusionFacts.occluded;
               const fontPx = Number.parseFloat(style.fontSize);
               const rootPx = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
               const unit = rootPx / 200;
@@ -306,7 +318,10 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               const overflowW = ink.width > limitW * unit + 1 || item.scrollWidth > item.clientWidth + 1
                 || ink.left < -1 || ink.right > innerWidth + 1 || box.x < -1 || box.right > innerWidth + 1;
               const overflowH = ink.height > limitH * unit + 1;
-              return [{ ...row, fontPx, unit, designFontPx, fontLoaded, occluded, overflowW, overflowH, overflow:overflowW || overflowH }];
+              return [{ ...row, fontPx, unit, designFontPx, fontLoaded, occluded,
+                occludedRects: occlusionFacts.occludedRects, occludedOutsideRects: occlusionFacts.occludedOutsideRects,
+                visibleRects: occlusionFacts.visibleRects,
+                overflowW, overflowH, overflow:overflowW || overflowH }];
             });
           }, locale.rows.filter((row) => row.end === end));
           results.push({ end, width, height, state, rows:facts });
