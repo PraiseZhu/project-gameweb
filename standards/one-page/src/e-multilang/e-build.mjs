@@ -764,8 +764,17 @@ export async function runEBuild(options = {}) {
             }
             if (corrections.length) {
               for (const c of corrections) {
-                for (const row of (locale.rows ?? []).filter((r) => r.bottomAnchored && r.bottomAncestorId && (r.end + ':' + r.bottomAncestorId) === c.key)) {
-                  const sel = localeSelector(locale.tag, row.id);
+                const bucketRows = (locale.rows ?? []).filter((r) => r.bottomAnchored && r.bottomAncestorId && (r.end + ':' + r.bottomAncestorId) === c.key);
+                // 容器目标集（2026-12-17 实证修正）：copy 行自身 + 行的非 copy 父容器元素
+                // ——ical 下载文字在 btn/下载日历文件 组内，按钮与说明行同栈平级，
+                // 只上移 copy 会让说明行压到按钮画面（line1/line2 重叠实证）。
+                const targets = new Set(bucketRows.map((r) => r.id));
+                for (const row of bucketRows) {
+                  const parentNode = row.parent ? locale.byEnd?.[row.end]?.get(row.parent) : null;
+                  if (parentNode && parentNode.role && parentNode.role !== 'copy') targets.add(pageDomId(row.end, parentNode));
+                }
+                for (const id of targets) {
+                  const sel = localeSelector(locale.tag, id);
                   for (const rule of [...locale.rules]) {
                     if (rule.startsWith(sel + '{margin-top:calc(var(--margin-top) - ')) locale.rules.delete(rule);
                   }
