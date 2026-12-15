@@ -967,7 +967,7 @@ export function collectB2({
     baseLanguage: scope.baseLanguage,
   });
   const discovery = discoverFonts({ inventories: compiled.inventories, languages: scope.languages, baseLanguage: scope.baseLanguage, configDir, fontDiscovery,
-    fonts: working.fonts, substitutions: working.fontSubstitutions, translations: l10n.translations, rejected: liveMeta.fontRejections });
+    fonts: working.fonts, substitutions: working.fontSubstitutions, translations: l10n.translations, rejected: liveMeta.fontRejections, fontMapRevisions: liveMeta.fontMapRevisions });
   if (!isDeepStrictEqual(discovery.fonts, working.fonts)) {
     working.fonts = discovery.fonts;
     compiled = recompile(snapshot, working, scope.platform);
@@ -988,6 +988,7 @@ export function collectB2({
     configDir,
     translations: l10n.translations,
     substitutions: working.fontSubstitutions ?? null,
+    fontMapRevisions: liveMeta.fontMapRevisions,
   });
   let c2 = compiledC2Declarations(compiled.inventories, working, scope);
   if (c2.expired && !c2.hasObjects && c2.faults.length === 1 && Object.values(compiled.inventories).length > 0
