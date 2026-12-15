@@ -213,12 +213,14 @@ export function variantInstanceLayout({ masterId, instanceId, inventory, byId, l
     copy: { x: relX, y: relY, w: target.box.w, h: target.box.h, fontSize: Number.isFinite(fontSize) ? fontSize : null },
     artworkSameGeometry,
     resizeNeeded,
-    // rem 口径与成品 CSS 一致：设计坐标/100，再乘实例缩放
-    marginLeftRem: relX * scale / 100,
-    marginTopRem: relY * scale / 100,
-    widthRem: target.box.w * scale / 100,
-    heightRem: target.box.h * scale / 100,
-    fontSizeRem: Number.isFinite(fontSize) ? fontSize * scale / 100 : null,
+    // rem 口径与成品 CSS 一致：设计坐标/200（成品根字号 calc(100vw / (设计宽/200))，
+    // 1rem = 设计宽/200 CSS px = 200 设计 px——实证：cn copy 宽 184px ↔ CSS --width 0.92rem；
+    // 曾错用 /100 导致变体布局 margin/宽高/字号全部放大一倍，外语按钮文字「溢出」是假溢出。
+    marginLeftRem: relX * scale / 200,
+    marginTopRem: relY * scale / 200,
+    widthRem: target.box.w * scale / 200,
+    heightRem: target.box.h * scale / 200,
+    fontSizeRem: Number.isFinite(fontSize) ? fontSize * scale / 200 : null,
     variantText: typeof chars === "string" ? chars : null, conflictsTranslation,
   };
 }

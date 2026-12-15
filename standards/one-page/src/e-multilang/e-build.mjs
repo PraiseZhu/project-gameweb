@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -417,7 +417,7 @@ export async function runEBuild(options = {}) {
       for (const locale of locales) {
         for (let attempt = 0; attempt <= 4; attempt++) {
           const pending = [];
-          const measured = await measureLocale(browser, join(scratch, 'page'), locale, meta, (view, bytes) => pending.push({ view, bytes }));
+          const measured = await measureLocale(browser, join(scratch, 'page'), locale, meta, (view, bytes) => { pending.push({ view, bytes }); });
           observations[locale.lang] = measured;
           let broken;
           try {
@@ -449,6 +449,12 @@ export async function runEBuild(options = {}) {
             break;
           }
           saveCss();
+          // 链未收敛不得静默 fall-through（2026-12-15 修复）：attempt 用尽仍 broken
+          // 必须显式失败——否则截图证据缺失、F 入口再以「索引缺损」拦截，错误位置误导。
+          if (attempt === 4) {
+            throw new Error('排版适配链五轮未收敛：' + locale.lang + ' 仍有 ' + broken.length + ' 行溢出/遮挡（'
+              + broken.slice(0, 6).map((row) => row.id + (row.overflowW ? 'W' : '') + (row.overflowH ? 'H' : '') + (row.occluded ? '遮挡' : '')).join(', ') + '）');
+          }
         }
         // 外语弹窗像素核验（C3 deferred 义务消费）：必须在排版收敛（最终 CSS）后测量——
         // 排版调整会移动/缩放文字，拿旧排版截图当证据就是假绿。fail 即 build 失败，绝不含糊。
@@ -496,7 +502,24 @@ export async function runEBuild(options = {}) {
     need(verified.ok, verified.reason);
     const pack = join(root, 'e.r' + round);
     options.beforePublish?.(join(pack,E_STAGE),readRegular(scratch,E_STAGE));
-    renameSync(scratch, pack);
+    // Windows + OneDrive/杀毒索引对刚写完的目录句柄释放有延迟，rename 偶发 EPERM。
+    // 窄门重试（仅 EPERM）；仍失败则 copy+remove 兜底——pack 字节级一致、stage-record
+    // 已先行写死，搬运方式不影响证据链。与 P 阶段 DLL_INIT 重试同口径。
+    {
+      let lastError;
+      for (let attempt = 0; attempt < 10; attempt++) {
+        try { renameSync(scratch, pack); lastError = null; break; }
+        catch (error) {
+          if (error.code !== 'EPERM') throw error;
+          lastError = error;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300 * (attempt + 1));
+        }
+      }
+      if (lastError) {
+        cpSync(scratch, pack, { recursive:true });
+        rmSync(scratch, { recursive:true, force:true });
+      }
+    }
     scratch = undefined;
     return { ok:true, result:'pass', pack, stagePath:join(pack, E_STAGE), version, targets };
   } catch (error) {

@@ -179,7 +179,7 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
       // 不可见 FIXED 容器放宽（2026-12-15 Lead 裁定）：FILL/FIXED 文本在纯定位容器链
       // 里时可长——上限是最近可见元素边界减稿面间距。有可见外观的 FIXED 返回 null 不变。
       const ic = invisibleContainerCeiling(node, byEnd[trace.end]);
-      if (ic) return { maxWidth: ic.maxWidth, direction: ic.direction, envelope: ic.envelope, evidence: ic.evidence };
+      if (ic) return { maxWidth: ic.maxWidth, maxHeight: ic.maxHeight, direction: ic.direction, envelope: ic.envelope, evidence: ic.evidence };
       return null;
     })();
     const mergedCeiling = (() => {

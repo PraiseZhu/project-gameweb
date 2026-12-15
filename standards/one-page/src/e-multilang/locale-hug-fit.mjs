@@ -249,6 +249,8 @@ export function invisibleContainerCeiling(node, byId) {
   let current = node;
   let rightBound = Infinity;
   let leftBound = -Infinity;
+  let belowBound = Infinity;
+  let aboveBound = -Infinity;
   let fixedBox = null;
   let fixedAncestor = null;
   const chain = [];
@@ -274,6 +276,21 @@ export function invisibleContainerCeiling(node, byId) {
         }
       }
     }
+    if (mode === 'VERTICAL') {
+      // 纵向同理（2026-12-16 补）：下方兄弟逐层预留——它们自身也可能长高，
+      // 保守按稿面盒高+itemSpacing 全额预留，纵向包络只取到下方兄弟顶缘。
+      const siblings = childrenOf(parent, byId);
+      const idx = siblings.findIndex((s) => s.id === current.id);
+      if (idx >= 0) {
+        const spacing = layoutOf(parent).itemSpacing ?? 0;
+        for (let i = idx + 1; i < siblings.length; i++) {
+          if (Number.isFinite(siblings[i].box?.y)) { belowBound = Math.min(belowBound, siblings[i].box.y - spacing); break; }
+        }
+        for (let i = idx - 1; i >= 0; i--) {
+          if (Number.isFinite(siblings[i].box?.y) && Number.isFinite(siblings[i].box?.h)) { aboveBound = Math.max(aboveBound, siblings[i].box.y + siblings[i].box.h + spacing); break; }
+        }
+      }
+    }
     if (parentVisible || mode == null) {
       // 可见容器或 free 容器（grp/ 时间这类）收口：边界取其内沿
       fixedAncestor = parent;
@@ -294,11 +311,18 @@ export function invisibleContainerCeiling(node, byId) {
   if (direction === 'right') maxWidth = rightEdge - nodeAbsX;
   else if (direction === 'left') maxWidth = nodeAbsX + nodeW - leftEdge;
   else maxWidth = rightEdge - leftEdge;
+  // 纵向包络：下缘取可见边界盒底内沿与下方兄弟顶缘的较小者；上缘对称。
+  const nodeAbsY = node.box.y;
+  const nodeH = node.box.h;
+  const bottomEdge = Math.min(fixedBox.y + fixedBox.h, belowBound);
+  const topEdge = Math.max(fixedBox.y, aboveBound);
+  const maxHeight = Math.max(0, bottomEdge - nodeAbsY);
   return {
     maxWidth: Math.max(0, maxWidth),
+    maxHeight,
     direction,
     fixedAncestor: fixedAncestor.id,
     envelope: { left: leftEdge, right: rightEdge, center: nodeAbsX + nodeW / 2, nodeX: nodeAbsX, nodeW },
-    evidence: `invisible-fixed ceiling: bound=${fixedAncestor.id} dir=${direction} maxW=${Math.max(0, maxWidth).toFixed(1)}`,
+    evidence: `invisible-fixed ceiling: bound=${fixedAncestor.id} dir=${direction} maxW=${Math.max(0, maxWidth).toFixed(1)} maxH=${maxHeight.toFixed(1)}`,
   };
 }

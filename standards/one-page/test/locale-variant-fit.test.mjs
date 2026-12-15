@@ -144,10 +144,11 @@ test('变体布局：en 字号按变体 34px×实例缩放抄稿（margin/宽高
   assert.ok(out);
   assert.equal(out.resizeNeeded, false);
   assert.ok(Math.abs(out.scale - 0.632377) < 1e-6);
-  // margin-left = 91×0.632377/100 rem
-  assert.ok(Math.abs(out.marginLeftRem - 91 * 0.632377 / 100) < 1e-6);
-  assert.ok(Math.abs(out.fontSizeRem - 34 * 0.632377 / 100) < 1e-6);
-  assert.ok(Math.abs(out.widthRem - 362 * 0.632377 / 100) < 1e-6);
+  // margin-left = 91×0.632377/200 rem（成品根字号 1rem = 200 设计 px——cn copy 宽 184px ↔
+  // CSS --width 0.92rem 实证；曾错用 /100 令变体布局全部放大一倍，外语按钮「溢出」是假溢出）
+  assert.ok(Math.abs(out.marginLeftRem - 91 * 0.632377 / 200) < 1e-6);
+  assert.ok(Math.abs(out.fontSizeRem - 34 * 0.632377 / 200) < 1e-6);
+  assert.ok(Math.abs(out.widthRem - 362 * 0.632377 / 200) < 1e-6);
 });
 
 test('原则 C：kr 实证情形（译表 지금 다운로드 vs 稿面 사전 예약하기）以稿为准并记录冲突', () => {
