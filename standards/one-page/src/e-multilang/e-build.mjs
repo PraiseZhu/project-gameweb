@@ -593,15 +593,10 @@ export async function runEBuild(options = {}) {
               if (asset?.path) addition.imagePlan.path = asset.path;
             }
           }
-          const variantDom = attachLocaleVariantDom({
-            html: await localeHtml(page, originalHtml, locale, checkedLocale(meta.baseLanguage)),
-            configSource: originalConfig,
-            locale, b3, meta,
-            linkConfig: options.variantLinks ?? null,
-            precomputedPlans: localePlans,
-          });
-          // 原则 A 整体替换的隐藏侧（2026-12-17 Lead 裁定）：社媒等整组替换列表的
-          // 简中子元素在外语页隐藏（absent），不做序号配对。domId 按实例合成 id 查 meta。
+          // 原则 A 整体替换的隐藏侧（2026-12-17 Lead 裁定）：社媒等整组替换列表的简中
+          // 子元素在外语页隐藏。必须走与 hiddenInLocales 同一通道——localeHtml 写
+          // hidden+inert 属性（核验语义「不该出现」验的是属性不是 CSS），所以在
+          // localeHtml 调用之前把 absent domId 并入 locale.excluded。
           const domIdLookup = new Map();
           for (const trace of meta.nodes ?? []) {
             if (trace.nodeId && trace.domId) domIdLookup.set(trace.end + ':' + trace.nodeId, trace.domId);
@@ -611,15 +606,18 @@ export async function runEBuild(options = {}) {
               const compositeId = 'I' + absent.instanceId + ';' + absent.sourceId;
               const domId = domIdLookup.get((plan.end ?? absent.end ?? 'pc') + ':' + compositeId)
                 ?? domIdLookup.get('pc:' + compositeId) ?? domIdLookup.get('mobile:' + compositeId);
-              if (domId) {
-                locale.rules.add(localeSelector(locale.tag, domId) + '{display:none}');
-                locale.excluded.push(domId);
-              } else {
-                locale.lists.adjustments.push({ id: absent.sourceId, kind: 'variant-absent-unresolved',
-                  evidence: '整组替换隐藏目标无 DOM 痕迹：' + compositeId + '（可能简中页本就未编译）' });
-              }
+              if (domId) locale.excluded.push(domId);
+              else locale.lists.adjustments.push({ id: absent.sourceId, kind: 'variant-absent-unresolved',
+                evidence: '整组替换隐藏目标无 DOM 痕迹：' + compositeId + '（可能简中页本就未编译）' });
             }
           }
+          const variantDom = attachLocaleVariantDom({
+            html: await localeHtml(page, originalHtml, locale, checkedLocale(meta.baseLanguage)),
+            configSource: originalConfig,
+            locale, b3, meta,
+            linkConfig: options.variantLinks ?? null,
+            precomputedPlans: localePlans,
+          });
           write(scratch, 'page/' + locale.lang + '.html', variantDom.html);
           write(scratch, 'page/js/config-' + locale.lang + '.js', variantDom.configSource);
           for (const rule of variantDom.rules) locale.rules.add(rule);
@@ -651,10 +649,22 @@ export async function runEBuild(options = {}) {
           saveCss();
         }
       }
+      // 全量诊断模式（2026-12-17 Lead 工作方式调整）：--diagnose 时不在第一个红停下——
+      // 逐语言收集所有失败（溢出/遮挡/链穷尽/图片/字体），写 e-diagnostics.json 总表。
+      // 只用于收集：产物不落正式包、build 最终以 stopped 收尾、诊断报告是唯一交付。
+      const diagnostics = [];
       for (const locale of locales) {
+        if (options.diagnose) locale.__diagnoseBroken = [];
         for (let attempt = 0; attempt <= 4; attempt++) {
           const pending = [];
-          const measured = await measureLocale(browser, join(scratch, 'page'), locale, meta, (view, bytes) => { pending.push({ view, bytes }); });
+          let measured;
+          try {
+            measured = await measureLocale(browser, join(scratch, 'page'), locale, meta, (view, bytes) => { pending.push({ view, bytes }); });
+          } catch (measureError) {
+            if (!options.diagnose) throw measureError;
+            diagnostics.push({ lang: locale.lang, phase: 'measure', message: String(measureError?.message ?? measureError).slice(0, 400) });
+            break;
+          }
           observations[locale.lang] = measured;
           let broken;
           try {
@@ -675,6 +685,13 @@ export async function runEBuild(options = {}) {
                 continue;
               }
             }
+            if (options.diagnose) {
+              diagnostics.push({ lang: locale.lang, phase: 'adjust', attempt, message: String(chainError?.message ?? chainError).slice(0, 500),
+                rows: (measured ?? []).flatMap((state) => (state.rows ?? [])
+                  .filter((row) => row.overflow || row.occluded)
+                  .map((row) => ({ id: row.id, end: state.end, overflowW: !!row.overflowW, overflowH: !!row.overflowH, occluded: !!row.occluded }))).slice(0, 40) });
+              break;
+            }
             throw chainError;
           }
           if (!broken.length) {
@@ -689,8 +706,13 @@ export async function runEBuild(options = {}) {
           // 链未收敛不得静默 fall-through（2026-12-15 修复）：attempt 用尽仍 broken
           // 必须显式失败——否则截图证据缺失、F 入口再以「索引缺损」拦截，错误位置误导。
           if (attempt === 4) {
-            throw new Error('排版适配链五轮未收敛：' + locale.lang + ' 仍有 ' + broken.length + ' 行溢出/遮挡（'
-              + broken.slice(0, 6).map((row) => row.id + (row.overflowW ? 'W' : '') + (row.overflowH ? 'H' : '') + (row.occluded ? '遮挡' : '')).join(', ') + '）');
+            const detail = broken.slice(0, 12).map((row) => row.id + (row.overflowW ? 'W' : '') + (row.overflowH ? 'H' : '') + (row.occluded ? '遮挡' : '')).join(', ');
+            if (options.diagnose) {
+              diagnostics.push({ lang: locale.lang, phase: 'chain-exhausted', message: '排版适配链五轮未收敛（' + broken.length + ' 行）：' + detail,
+                rows: broken.slice(0, 40).map((row) => ({ id: row.id, overflowW: !!row.overflowW, overflowH: !!row.overflowH, occluded: !!row.occluded })) });
+              break;
+            }
+            throw new Error('排版适配链五轮未收敛：' + locale.lang + ' 仍有 ' + broken.length + ' 行溢出/遮挡（' + detail + '）');
           }
         }
         // 外语弹窗像素核验（C3 deferred 义务消费）：必须在排版收敛（最终 CSS）后测量——
@@ -717,8 +739,28 @@ export async function runEBuild(options = {}) {
         }
       }
       // 闭环闸：属于本批 targets 的每条义务必须已有 pass 结论，缺一条即 build 失败。
-      assertOverlayProofCoverage({ obligations: visibilityFilteredObligations, targets, overlayProofs });
+      if (!options.diagnose) assertOverlayProofCoverage({ obligations: visibilityFilteredObligations, targets, overlayProofs });
+      else {
+        try { assertOverlayProofCoverage({ obligations: visibilityFilteredObligations, targets, overlayProofs }); }
+        catch (coverageError) {
+          diagnostics.push({ lang: null, phase: 'overlay-coverage', message: String(coverageError?.message ?? coverageError).slice(0, 500) });
+        }
+      }
     } finally { await browser.close(); }
+    // 全量诊断收尾（2026-12-17 Lead）：收集模式不写正式产物——报告落 run 目录后即返。
+    if (options.diagnose) {
+      write(scratch, 'e-diagnostics.json', json({
+        mode: 'diagnose', targets,
+        failures: diagnostics,
+        counts: { locales: targets.length, failures: diagnostics.length,
+          byPhase: Object.fromEntries([...new Set(diagnostics.map((d) => d.phase))].map((p) => [p, diagnostics.filter((d) => d.phase === p).length])) },
+      }));
+      const reportDir = join(root, 'e-diagnostics-r' + round);
+      renameSync(scratch, reportDir);
+      scratch = undefined;
+      return { ok: false, result: 'stopped', reason: '诊断模式完成：' + diagnostics.length + ' 项失败收入 ' + reportDir + '/e-diagnostics.json（不放行、不写正式产物）',
+        diagnostics: reportDir, guide };
+    }
     const current = checkInputs(options);
     need(equal(current.inputs, inputs) && equal(current.meta.files, meta.files), '上游在制作中发生变化');
     write(scratch, 'locale-guide.json', json(guide));
@@ -777,9 +819,11 @@ const flags = { approval:'approval', 'approval-version':'approvalVersion', 'page
 
 export async function main(argv) {
   try {
-    const { values } = parseArgs({ args:argv, options:Object.fromEntries(Object.keys(flags).map((flag) => [flag, { type:'string' }])) });
+    const { values } = parseArgs({ args:argv, options:{ ...Object.fromEntries(Object.keys(flags).map((flag) => [flag, { type:'string' }])), diagnose:{ type:'boolean' } } });
     loadEnv(fileURLToPath(new URL('../../../figma-naming/tool/', import.meta.url)));
-    const result = await runEBuild(Object.fromEntries(Object.entries(values).map(([flag, value]) => [flags[flag], value])));
+    const mapped = Object.fromEntries(Object.entries(values).filter(([flag]) => flags[flag]).map(([flag, value]) => [flags[flag], value]));
+    if (values.diagnose) mapped.diagnose = true;
+    const result = await runEBuild(mapped);
     console.log(json(result).trimEnd());
     return result.ok ? 0 : 1;
   } catch (error) {
