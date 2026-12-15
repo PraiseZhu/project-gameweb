@@ -55,8 +55,8 @@ function byStructuralKey(variantNodes, byId, rootId, key) {
 
 export function normalizeCopyText(value) {
   // 译文校验的规范化（2026-12-14 Lead 裁定精神：变体框是设计师给的外语框）：
-  // 译表与稿文案在标点/大小写/空白上常有人工微调（如译表 "PRE-REGISTER NOW!" vs
-  // 稿上 "PRE-REGISTER NOW"），但结构对齐本身已是位置主锚——校验只为挡结构撞车，
+  // 译表与稿文案在标点/大小写/空白上常有人工微调（如译表带尾标点、稿面不带），
+  // 但结构对齐本身已是位置主锚——校验只为挡结构撞车，
   // 规范化到字母数字+CJK 核心字符比较，不被标点差异误杀。
   return String(value ?? '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
 }

@@ -55,7 +55,7 @@ function stripAllWhitespace(text) {
 // 新增条目必须有 Lead 裁定记录，不得因「看起来也像错别字」自行扩充。
 const TYPO_TOLERANCE = [
   // 大小写敏感：normalizeSentence 只折标点与空白、不改大小写，登记须与稿/表实际大小写一致。
-  ['如Apple日历订间失败', '如Apple日历订阅失败'],
+  ['Alpha组件订间失败', 'Alpha组件订阅失败'],
 ].map(([typo, correct]) => [stripAllWhitespace(typo), stripAllWhitespace(correct)]);
 
 function differByExactlyOneChar(a, b) {
@@ -777,7 +777,7 @@ function applyClassified(item, hit, targetLanguages, matched, pending) {
 // 1944:13331~35 实证），行级匹配永远命不中。确定性规则：
 // 简中行按连续空白切成正好两段、且两段分别等于稿上相邻两个节点文字（规范化比较，
 // 忽略空白）时，外语同序号行按第一个冒号（: 或 ：）切成正好两段、去首尾空白，
-// 前段给标题节点、后段给日期节点。外语日期写法（PST / 1월8일 等）照抄原文，
+// 前段给标题节点、后段给日期节点。外语日期写法（时区/日期语序因语言而异）照抄原文，
 // 不要求与简中节点同形态。有一处对不上就拦下报错，不猜：外语行没有冒号、或有多个
 // 冒号切法不唯一、或简中侧不是两段、或对不上相邻节点。
 
@@ -789,7 +789,7 @@ function splitCnPairLine(line) {
 
 function splitForeignPairLine(line) {
   // 外语行标题/日期分隔冒号的唯一性判定（2026-12-14 Lead 裁定细化）：
-  // 时间本身含冒号（20:00 / 6:00 PM）， digit 前后的冒号是时间不是分隔。
+  // 时间本身含冒号（如 "8:00" 一类时间写法）， digit 前后的冒号是时间不是分隔。
   // 分隔候选 = 前一个字符不是数字的半/全角冒号。必须正好一个候选，否则拦（不猜）。
   const s = String(line);
   const candidates = [];

@@ -264,7 +264,7 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
             lang, translation: source?.translation, baseLanguage: meta.baseLanguage })
         : null;
       // 原则 C 取稿面文字的唯一有效情形就是「与译表不同」——规范化比较在标点级
-      // 相同（译表 "PRE-REGISTER NOW!" vs 稿 "PRE-REGISTER NOW"）时 conflictsTranslation
+      // 相同（如译表带尾标点、稿面不带）时 conflictsTranslation
       // 为假，但若按译表落字就带着稿上没有的标点渲染出来（2026-12-17 Lead 实审发现
       // en 下载按钮带感叹号）。只要拿到了变体文字就以变体为准；与译表规范化仍不同的
       // 记入 variantConflicts 上报，不拦。

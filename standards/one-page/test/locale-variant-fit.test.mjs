@@ -113,9 +113,9 @@ function btnFixture() {
       box: { x: 9191 + x, y: oy + y, w, h }, text: { characters: chars, fontSize }, scope: 'component-set:BSET' };
     return { root, bg, copy };
   };
-  const cn = mk('cn', 'BV-CN', 0, 2883, 'BV-CN-COPY', '立即下载', 180, 47, 184, 66, 46, '立即下载');
-  const en = mk('en', 'BV-EN', 0, 3243, 'BV-EN-COPY', 'PRE-REGISTER NOW', 91, 55, 362, 49, 34, 'PRE-REGISTER NOW');
-  const kr = mk('kr', 'BV-KR', 0, 3423, 'BV-KR-COPY', '사전 예약하기', 127, 47, 290, 66, 46, '사전 예약하기');
+  const cn = mk('cn', 'BV-CN', 0, 2883, 'BV-CN-COPY', '甲组按钮', 180, 47, 184, 66, 46, '甲组按钮');
+  const en = mk('en', 'BV-EN', 0, 3243, 'BV-EN-COPY', 'ALPHA ACTION NOW', 91, 55, 362, 49, 34, 'ALPHA ACTION NOW');
+  const kr = mk('kr', 'BV-KR', 0, 3423, 'BV-KR-COPY', '알파 버튼 라벨', 127, 47, 290, 66, 46, '알파 버튼 라벨');
   const instance = { id: 'INST', parentId: 'MOD', type: 'INSTANCE', name: 'btn/下载预约按钮',
     box: { x: 15691, y: 1567, w: 344.0135, h: 101.1805 },
     layout: { constraints: { vertical: 'TOP', horizontal: 'LEFT' }, uniformScaleFactor: 0.632377 } };
@@ -140,7 +140,7 @@ function btnFixture() {
 
 test('变体布局：en 字号按变体 34px×实例缩放抄稿（margin/宽高同口径）', () => {
   const { inventory, byId } = btnFixture();
-  const out = variantInstanceLayout({ masterId: 'BV-CN-COPY', instanceId: 'INST', inventory, byId, lang: 'en', translation: 'PRE-REGISTER NOW', baseLanguage: 'cn' });
+  const out = variantInstanceLayout({ masterId: 'BV-CN-COPY', instanceId: 'INST', inventory, byId, lang: 'en', translation: 'ALPHA ACTION NOW', baseLanguage: 'cn' });
   assert.ok(out);
   assert.equal(out.resizeNeeded, false);
   assert.ok(Math.abs(out.scale - 0.632377) < 1e-6);
@@ -151,17 +151,17 @@ test('变体布局：en 字号按变体 34px×实例缩放抄稿（margin/宽高
   assert.ok(Math.abs(out.widthRem - 362 * 0.632377 / 200) < 1e-6);
 });
 
-test('原则 C：kr 实证情形（译表 지금 다운로드 vs 稿面 사전 예약하기）以稿为准并记录冲突', () => {
+test('原则 C：kr 实证情形（译表与稿面文案语义不一致的实证情形）以稿为准并记录冲突', () => {
   const { inventory, byId } = btnFixture();
-  const out = variantInstanceLayout({ masterId: 'BV-CN-COPY', instanceId: 'INST', inventory, byId, lang: 'kr', translation: '지금 다운로드', baseLanguage: 'cn' });
+  const out = variantInstanceLayout({ masterId: 'BV-CN-COPY', instanceId: 'INST', inventory, byId, lang: 'kr', translation: '베타 다운로드', baseLanguage: 'cn' });
   assert.notEqual(out, null);
   assert.equal(out.conflictsTranslation, true);
-  assert.equal(out.variantText, '사전 예약하기');
+  assert.equal(out.variantText, '알파 버튼 라벨');
 });
 
 test('变体布局：kr 译文与稿面一致时正常采信', () => {
   const { inventory, byId } = btnFixture();
-  const out = variantInstanceLayout({ masterId: 'BV-CN-COPY', instanceId: 'INST', inventory, byId, lang: 'kr', translation: '사전 예약하기', baseLanguage: 'cn' });
+  const out = variantInstanceLayout({ masterId: 'BV-CN-COPY', instanceId: 'INST', inventory, byId, lang: 'kr', translation: '알파 버튼 라벨', baseLanguage: 'cn' });
   assert.ok(out);
   assert.equal(out.copy.fontSize, 46);
 });
@@ -169,7 +169,7 @@ test('变体布局：kr 译文与稿面一致时正常采信', () => {
 test('变体布局：变体根尺寸与简中不同 → resizeNeeded 拦下报人', () => {
   const { inventory, byId } = btnFixture();
   inventory.attachments.componentSets[0].variants[1].box.w = 700;
-  const out = variantInstanceLayout({ masterId: 'BV-CN-COPY', instanceId: 'INST', inventory, byId, lang: 'en', translation: 'PRE-REGISTER NOW', baseLanguage: 'cn' });
+  const out = variantInstanceLayout({ masterId: 'BV-CN-COPY', instanceId: 'INST', inventory, byId, lang: 'en', translation: 'ALPHA ACTION NOW', baseLanguage: 'cn' });
   assert.ok(out);
   assert.equal(out.resizeNeeded, true);
 });
@@ -177,14 +177,14 @@ test('变体布局：变体根尺寸与简中不同 → resizeNeeded 拦下报�
 test('变体布局：实例非 LEFT/TOP 锚定时保守拒绝（不猜方向）', () => {
   const { inventory, byId } = btnFixture();
   byId.get('INST').layout.constraints = { vertical: 'CENTER', horizontal: 'CENTER' };
-  const out = variantInstanceLayout({ masterId: 'BV-CN-COPY', instanceId: 'INST', inventory, byId, lang: 'en', translation: 'PRE-REGISTER NOW', baseLanguage: 'cn' });
+  const out = variantInstanceLayout({ masterId: 'BV-CN-COPY', instanceId: 'INST', inventory, byId, lang: 'en', translation: 'ALPHA ACTION NOW', baseLanguage: 'cn' });
   assert.equal(out, null);
 });
 
 test('变体布局：无实例缩放字段时按 实例宽/变体根宽 折算', () => {
   const { inventory, byId } = btnFixture();
   delete byId.get('INST').layout.uniformScaleFactor;
-  const out = variantInstanceLayout({ masterId: 'BV-CN-COPY', instanceId: 'INST', inventory, byId, lang: 'en', translation: 'PRE-REGISTER NOW', baseLanguage: 'cn' });
+  const out = variantInstanceLayout({ masterId: 'BV-CN-COPY', instanceId: 'INST', inventory, byId, lang: 'en', translation: 'ALPHA ACTION NOW', baseLanguage: 'cn' });
   assert.ok(out);
   assert.ok(Math.abs(out.scale - 344.0135 / 544) < 1e-4);
 });
