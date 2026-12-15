@@ -434,7 +434,10 @@ export async function measureLocale(browser, root, locale, meta, capture) {
             const actions = await device.locator('[data-action]').evaluateAll((nodes) => nodes.flatMap((node) => {
               const action = window.OnePageConfig.actions[node.dataset.originalAction ?? node.id];
               // 语言分流弹层按 config.language 解析目标；未命中即该语言无动作（issue #231）。
-              const target = action?.langTargets ? action.langTargets[window.OnePageConfig.language] ?? null : action?.targets?.[0];
+              // config.language 是 BCP-47、langTargets 键是五码——与运行时同型归一（2026-12-17）。
+              const langNorm = { 'zh-tw': 'tw', ko: 'kr', 'zh-cn': 'cn', ja: 'jp', en: 'en' }[String(window.OnePageConfig.language ?? '').toLowerCase()]
+                ?? String(window.OnePageConfig.language ?? '').toLowerCase().slice(0, 2);
+              const target = action?.langTargets ? action.langTargets[window.OnePageConfig.language] ?? action.langTargets[langNorm] ?? null : action?.targets?.[0];
               const bounds = node.getBoundingClientRect();
               const cropped = bounds.bottom < -1 || bounds.top > innerHeight + 1 || bounds.right < -1 || bounds.left > innerWidth + 1;
               return !cropped && !node.closest('[hidden],[inert]') && node.getClientRects().length && ['open-modal','open-menu','toggle-menu'].includes(action?.type)
