@@ -315,7 +315,20 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               const hugEffective = hugged && row.ceiling?.w != null;
               const limitW = ((row.grown || hugEffective) && row.ceiling?.w != null ? row.ceiling.w : row.box?.w) ?? Infinity;
               const limitH = ((row.grown || hugged) && row.ceiling?.h != null ? row.ceiling.h : row.box?.h) ?? Infinity;
+              // 位置越界（2026-12-17 Lead「闸为什么放行」终审修复）：居中增长（direction both）
+              // 的行，墨迹绕盒中心对称外扩——宽度达标不代表没越过较近一侧边界。上限的含义
+              // 是「离中心±maxWidth/2 以内」，墨迹任一侧超出即排版失败。实证：pc 时间组
+              // en 标题单行 534 设计宽 < 未收紧上限 687 放行，但 ink 中心偏包络右侧，
+              // 两标题墨迹在中线相碰 25px，宽度闸全程绿灯。
+              const centerBreach = (() => {
+                if (row.hug?.direction !== 'both' || row.hug?.maxWidth == null) return false;
+                const inkCx = (ink.left + ink.right) / 2;
+                const boxCx = box.x + box.width / 2;
+                const half = row.hug.maxWidth * unit / 2;
+                return inkCx - boxCx !== 0 && Math.abs(inkCx - boxCx) > 1 && (ink.width / 2 + Math.abs(inkCx - boxCx)) > half + 1;
+              })();
               const overflowW = ink.width > limitW * unit + 1 || item.scrollWidth > item.clientWidth + 1
+                || centerBreach
                 || ink.left < -1 || ink.right > innerWidth + 1 || box.x < -1 || box.right > innerWidth + 1;
               const overflowH = ink.height > limitH * unit + 1;
               return [{ ...row, fontPx, unit, designFontPx, fontLoaded, occluded,

@@ -123,7 +123,7 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
   const dividerScan = meta.pageRoot ? (imageNode, end) => {
     if (!imageNode?.id) return null;
     const fills = imageNode.style?.fills ?? [];
-    if (!fills.some((fill) => fill?.type === 'IMAGE')) return null;
+    if (!fills.some((fill) => fill?.type === 'IMAGE') && imageNode.sliceExport == null && imageNode.role !== 'img') return null;
     const cacheKey = end + ':' + imageNode.id;
     if (dividerCache.has(cacheKey)) return dividerCache.get(cacheKey);
     let result = null;

@@ -158,7 +158,7 @@ export function hugHorizontalCeiling(node, byId, { dividerScan = null } = {}) {
   // ink 重叠 37px）。背景条带里的薄竖线是真实可见边界，增长上限必须止于分隔线。
   if (dividerScan) {
     const imageNodes = [fixedAncestor, ...[...byId.values()].filter((n) => n.parentId === fixedAncestor.id || (n.ancestorIds ?? []).includes(fixedAncestor.id))]
-      .filter((n) => (n.style?.fills ?? []).some((fill) => fill?.type === 'IMAGE'))
+      .filter((n) => ((n.style?.fills ?? []).some((fill) => fill?.type === 'IMAGE') || n.sliceExport != null || n.role === 'img'))
       .filter((n) => Number.isFinite(n.box?.w) && Number.isFinite(fixedBox.w) && n.box.w >= fixedBox.w * 0.5);
     const scan = imageNodes.flatMap((n) => dividerScan(n) ?? []);
     if (scan.length) {
@@ -388,7 +388,7 @@ export function invisibleContainerCeiling(node, byId, { dividerScan = null } = {
     // 分隔线寄宿在边界容器内的 IMAGE 填充节点上（如 img/时间背景 是 grp/时间 的子节点），
     // 不只在边界节点自身。逐个扫描含 IMAGE 填充的后代，合并所有分隔线。
     const imageNodes = [fixedAncestor, ...[...byId.values()].filter((n) => n.parentId === fixedAncestor.id || (n.ancestorIds ?? []).includes(fixedAncestor.id))]
-      .filter((n) => (n.style?.fills ?? []).some((fill) => fill?.type === 'IMAGE'));
+      .filter((n) => ((n.style?.fills ?? []).some((fill) => fill?.type === 'IMAGE') || n.sliceExport != null || n.role === 'img'));
     // 只有覆盖边界条带大幅面的背景图才构成分隔边界：小装饰图（按钮纹理、角标）
     // 的固有纹理不是文本的横向边界（实证误报：移动端日历弹窗内 274×75 按钮纹理）。
     const scan = imageNodes
