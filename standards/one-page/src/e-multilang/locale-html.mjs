@@ -190,6 +190,31 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     }
     nativeModalIds.set(endName, ids);
   }
+  // 组件集归属索引（2026-12-17 实证：tw 弹窗内 dropmenu 实例选中 on 变体，库存只展平
+  // on 变体后代——off 变体里的母版 copy（如 1944:12015 区号初值）无任何实例行可查，
+  // 反向实例化永远 miss，编译出的 closed 态 pill 只剩虚线）。母版 copy 属于某组件集、
+  // 且母语弹窗内存在该组件集的实例（componentId 是该集任一变体），同样按母语取字。
+  const componentSetOfVariant = new Map(); // end -> Map<variantComponentId, setId>
+  const masterVariantOfCopy = new Map();   // end -> Map<masterCopyId, topVariantComponentId>
+  for (const endName of meta.ends) {
+    const vmap = new Map();
+    const mmap = new Map();
+    for (const cset of inventories[endName]?.attachments?.componentSets ?? []) {
+      for (const variant of cset.variants ?? []) {
+        vmap.set(variant.id, cset.id);
+      }
+      const walkSet = (node, topVariant) => {
+        if (!node || typeof node !== 'object') return;
+        const myVariant = vmap.has(node.id) ? node.id : topVariant;
+        if (node.type === 'TEXT' && myVariant) mmap.set(node.id, myVariant);
+        for (const child of node.nodes ?? node.children ?? []) walkSet(child, myVariant);
+      };
+      for (const variant of cset.variants ?? []) walkSet(variant, variant.id);
+      for (const node of cset.nodes ?? []) walkSet(node, null);
+    }
+    componentSetOfVariant.set(endName, vmap);
+    masterVariantOfCopy.set(endName, mmap);
+  }
   const inNativeModal = (endName, node) => {
     const ids = nativeModalIds.get(endName);
     if (!ids?.size) return false;
@@ -216,6 +241,22 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     for (const candidate of byEnd[endName].values()) {
       if (!instMatch(candidate.id)) continue;
       if ((candidate.ancestorIds ?? []).some((aid) => ids.has(aid))) return true;
+    }
+    // 组件集归属回退：母版 copy 所在变体的组件集，与母语弹窗内某实例的 componentId 同集
+    if (!node.id?.includes(';')) {
+      const mmap = masterVariantOfCopy.get(endName);
+      const topVariant = mmap?.get(node.id);
+      if (topVariant) {
+        const vmap = componentSetOfVariant.get(endName);
+        const setId = vmap?.get(topVariant);
+        if (setId) {
+          for (const candidate of byEnd[endName].values()) {
+            if (candidate.type !== 'INSTANCE') continue;
+            if (vmap.get(candidate.componentId) !== setId) continue;
+            if ((candidate.ancestorIds ?? []).some((aid) => ids.has(aid))) return true;
+          }
+        }
+      }
     }
     return false;
   };
