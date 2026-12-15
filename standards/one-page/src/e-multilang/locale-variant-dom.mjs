@@ -11,6 +11,8 @@ import { normalizeCopyText, variantBoxRem, variantDesignPxToRem, variantInstance
 
 const SHAPE = new Set(['VECTOR', 'RECTANGLE', 'ELLIPSE', 'LINE', 'STAR', 'POLYGON', 'BOOLEAN_OPERATION', 'IMAGE']);
 const NAME_NOTE = '以文字内容为准，不以节点名为准';
+const VARIANT_LISTS = new Set(['list/日历按钮', 'list/社媒按钮']);
+const DISCOUNT_BADGE = 'img/折扣角标';
 
 export function variantAssetPath({ end, scope, nodeId, format = 'webp' }) {
   return 'assets/' + end + '-' + sha256Hex([scope, nodeId]) + '.' + format;
@@ -74,8 +76,10 @@ function displayText(node, byParent) {
   return collectTextNodes(node, byParent).map((item) => String(item.text?.characters ?? item.characters ?? '').trim()).filter(Boolean).join(' ');
 }
 
-function findHost(inventory, instance, lang, baseLanguage) {
+function findHost(inventory, instance, lang, baseLanguage, end) {
   for (const set of inventory?.attachments?.componentSets ?? []) {
+    const badgeOnly = end === 'mobile' && set.name === 'fix/顶部导航栏';
+    if (!badgeOnly && !VARIANT_LISTS.has(set.name)) continue;
     const axis = set.componentPropertyDefinitions?.lang;
     if (axis?.type !== 'VARIANT') continue;
     const options = axis.variantOptions ?? [];
@@ -85,7 +89,7 @@ function findHost(inventory, instance, lang, baseLanguage) {
     if (!base) continue;
     const target = variants.find((item) => variantLang(item) === lang) ?? variants.find((item) => item.name === 'lang=' + lang);
     if (!target || target.id === base.id) return null;
-    return { set, base, target };
+    return { set, base, target, badgeOnly };
   }
   return null;
 }
@@ -203,7 +207,7 @@ function buildAddition(node, index, ctx) {
   return addition;
 }
 
-function diffChildren(cnNode, langNode, cnIndex, langIndex, ctx) {
+function diffListItems(cnNode, langNode, cnIndex, langIndex, ctx) {
   for (const child of langIndex.byParent.get(langNode.id) ?? []) {
     if (!isDrawn(child) && child.why !== 'art-fragment') {
       ctx.records.push({ kind: 'skipped-invisible', id: child.id, name: child.name ?? '', why: child.why ?? null, status: child.status ?? null, instanceId: ctx.instanceId });
@@ -267,7 +271,6 @@ function diffChildren(cnNode, langNode, cnIndex, langIndex, ctx) {
       action: action ? JSON.parse(JSON.stringify(action)) : null,
       instanceId: ctx.instanceId,
     });
-    diffChildren(pair.cn, pair.lang, cnIndex, langIndex, ctx);
   }
   for (const child of langKids) {
     if (usedLang.has(child.id)) continue;
@@ -285,6 +288,15 @@ function diffChildren(cnNode, langNode, cnIndex, langIndex, ctx) {
   }
 }
 
+function findBadge(index, node) {
+  if (node.role === 'img' && node.name === DISCOUNT_BADGE) return node;
+  for (const child of drawnChildren(index.byParent, node.id)) {
+    const badge = findBadge(index, child);
+    if (badge) return badge;
+  }
+  return null;
+}
+
 function emptyPlan() {
   return { additions: [], kept: [], absent: [], records: [], imagePlans: [], variantLinks: {} };
 }
@@ -292,7 +304,7 @@ function emptyPlan() {
 function planInstance(input, instance) {
   const lang = input.lang;
   const baseLanguage = input.baseLanguage ?? 'cn';
-  const host = findHost(input.inventory, instance, lang, baseLanguage);
+  const host = findHost(input.inventory, instance, lang, baseLanguage, input.end ?? 'pc');
   const records = [];
   if (!host) return { ...emptyPlan(), records };
   const cnIndex = indexVariant(host.base);
@@ -350,7 +362,15 @@ function planInstance(input, instance) {
       return next;
     },
   };
-  diffChildren(cnIndex.root, langIndex.root, cnIndex, langIndex, ctx);
+  if (host.badgeOnly) {
+    const badge = findBadge(langIndex, langIndex.root);
+    if (badge && !findBadge(cnIndex, cnIndex.root)) {
+      const addition = buildAddition(badge, langIndex, ctx);
+      if (addition) ctx.additions.push(addition);
+    }
+  } else {
+    diffListItems(cnIndex.root, langIndex.root, cnIndex, langIndex, ctx);
+  }
   return { additions: ctx.additions, kept: ctx.kept, absent: ctx.absent, records, imagePlans: ctx.imagePlans, variantLinks: {} };
 }
 

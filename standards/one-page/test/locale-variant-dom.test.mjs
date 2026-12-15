@@ -19,14 +19,14 @@ function label(id, parentId, x, y, w, h, characters, fontSize = 20) {
   return frame(id, parentId, 'label', x, y, w, h, { type: 'TEXT', role: 'copy', text: { characters, fontSize } });
 }
 
-function setInventory(cnNodes, enNodes, cnBox, enBox) {
+function setInventory(cnNodes, enNodes, cnBox, enBox, name = 'list/日历按钮') {
   const cnRoot = frame('V-CN', 'SET', 'lang=cn', 0, 0, cnBox.w, cnBox.h, { type: 'COMPONENT' });
   const enRoot = frame('V-EN', 'SET', 'lang=en', 0, 300, enBox.w, enBox.h, { type: 'COMPONENT' });
   return {
     fileKey: 'FILE',
     attachments: {
       componentSets: [{
-        id: 'SET', name: 'list/sample',
+        id: 'SET', name,
         componentPropertyDefinitions: { lang: { type: 'VARIANT', variantOptions: ['cn', 'en'] } },
         variants: [
           { id: 'V-CN', name: 'lang=cn', box: cnRoot.box, nodes: [cnRoot, ...cnNodes] },
@@ -146,7 +146,7 @@ test('same-name icons match by variant key and a new icon is drawn without an ac
   const instance = instanceOf({ x: 0, y: 0, w: 316, h: 158 });
   const plan = planLocaleVariantDom({
     end: 'pc', lang: 'en', baseLanguage: 'cn',
-    inventory: setInventory(cn, en, { w: 316, h: 158 }, { w: 474, h: 158 }),
+    inventory: setInventory(cn, en, { w: 316, h: 158 }, { w: 474, h: 158 }, 'list/社媒按钮'),
     byId: new Map([[instance.id, instance]]), instanceId: instance.id,
   });
   assert.equal(plan.additions.length, 1);
@@ -171,6 +171,24 @@ test('non-left anchor is recorded and still uses variant rem', () => {
   });
   assert.equal(plan.records.some((item) => item.kind === 'anchor-not-left-top'), true);
   assert.equal(plan.additions[0].layout.widthRem, 0.5);
+});
+
+test('only the discount badge is injected for mobile navigation', () => {
+  const inventory = setInventory([], [
+    frame('EN-GROUP', 'V-EN', 'grp/sample', 120, 310, 80, 40),
+    frame('EN-BADGE', 'EN-GROUP', 'img/折扣角标', 130, 320, 40, 20, { role: 'img' }),
+    label('EN-BADGE-TEXT', 'EN-BADGE', 135, 322, 30, 16, 'Badge'),
+    frame('EN-MENU', 'V-EN', 'dropmenu/sample', 500, 300, 60, 40),
+  ], { w: 600, h: 80 }, { w: 600, h: 80 }, 'fix/顶部导航栏');
+  const instance = { ...instanceOf({ w: 600, h: 80 }), role: 'fix' };
+  const input = { inventory, byId: new Map([[instance.id, instance]]), lang: 'en' };
+
+  const mobile = planLocaleVariantDom({ ...input, end: 'mobile' });
+  assert.deepEqual(mobile.additions.map((item) => item.sourceId), ['EN-BADGE']);
+  assert.deepEqual(mobile.imagePlans.map((item) => item.nodeId), ['EN-BADGE']);
+  assert.equal(mobile.additions[0].layout.marginLeftRem, 130 / 200);
+  assert.equal(mobile.additions[0].interaction, 'none');
+  assert.deepEqual(planLocaleVariantDom({ ...input, end: 'pc' }).additions, []);
 });
 
 test('attach leaves html and config untouched when the variant adds nothing', () => {
