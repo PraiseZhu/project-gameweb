@@ -289,7 +289,7 @@ function pagePrefix(instanceId) {
  *   collisions:Array<{ nodeId:string, withNodeId:string, overlap:number }>
  * }} null=实例不属于 lang 变体组件集
  */
-export function variantClusterLayout({ instanceId, inventory, byId, lang, baseLanguage = 'cn' }) {
+export function variantClusterLayout({ instanceId, inventory, byId, lang, baseLanguage = 'cn', isTraced = null }) {
   if (!instanceId || !inventory || !lang || lang === baseLanguage) return null;
   const prefix = pagePrefix(instanceId);
   // 实例所属组件集：任取一个复合节点找 cn 变体根（与 variantInstanceLayout 同链）
@@ -351,7 +351,9 @@ export function variantClusterLayout({ instanceId, inventory, byId, lang, baseLa
   const variantNodesById = new Map(variantDecl.nodes.map((n) => [n.id, n]));
   const cnNodesById = new Map(cnNodes.map((n) => [n.id, n]));
   const parentChainMasters = (node, nodesById) => {
-    // 直接设计父在「成对节点表」里吗？沿父链返回 master id 序列（近→远）
+    // 定位上下文：沿设计父链找「成对且有 DOM 元素（被 trace）」的最近祖先。
+    // 成品编译把中间设计节点摊平，.module 一律 position:relative——DOM 里最近的
+    // 定位上下文就是最近被 trace 的祖先；中间未 trace 的层没有自己的坐标系。
     const out = [];
     let cur = nodesById.get(node.parentId);
     const guard = new Set();
@@ -363,6 +365,14 @@ export function variantClusterLayout({ instanceId, inventory, byId, lang, baseLa
     }
     return out;
   };
+  const tracedContextOf = (cnNode, cnNodesById) => {
+    const chain = parentChainMasters(cnNode, cnNodesById);
+    if (!isTraced) return chain[0] ?? null;
+    for (const mid of chain) {
+      if (isTraced(prefix + mid)) return mid;
+    }
+    return null; // 实例根本身（fix/section 壳）一定有 DOM 元素
+  };
   const rules = [];
   for (const pair of pairs) {
     const { masterId: mid, cnNode, variantNode } = pair;
@@ -370,8 +380,7 @@ export function variantClusterLayout({ instanceId, inventory, byId, lang, baseLa
     if (mid.includes(';')) continue;
     if (!cnNode.box || !variantNode.box) continue;
     // 位置上下文：沿设计父链找「也在成对表里的最近祖先」；顶层元素上下文是变体根（null）
-    const ancMasters = parentChainMasters(cnNode, cnNodesById);
-    const contextMasterId = ancMasters[0] ?? null;
+    const contextMasterId = tracedContextOf(cnNode, cnNodesById);
     const cnCtx = contextMasterId ? cnNodeByMaster.get(contextMasterId).cnNode.box : cnVariantRoot.box;
     const vCtx = contextMasterId ? cnNodeByMaster.get(contextMasterId).variantNode.box : variantDecl.box;
     const cnRel = { x: cnNode.box.x - cnCtx.x, y: cnNode.box.y - cnCtx.y };
@@ -389,9 +398,17 @@ export function variantClusterLayout({ instanceId, inventory, byId, lang, baseLa
     if (!meaningful) continue;
     rules.push({
       nodeId: prefix + mid, masterId: mid,
-      position: cnNode.type === 'TEXT' ? 'flow' : 'absolute',
+      // 统一绝对定位（2026-12-16 实证结论）：成品里同一节点在 flex 流/grid-area/绝对定位
+      // 三种通道间无静态可判规律（exactRow 纠偏会把 deviated 行整行转绝对定位），
+      // 而转成 position:absolute 并按变体坐标落位在视觉上与稿面等价——容器都有显式
+      // 宽高，flex 流参与者全部成对覆盖，不影响未配对兄弟（嵌套实例内部自成体系）。
+      position: 'absolute',
       contextMasterId: contextMasterId ? prefix + contextMasterId : null,
       dxRem: dx / 200, dyRem: dy / 200,
+      // 绝对定位口径：成品 CSS 的 left/top 是设计坐标×缩放（无独立自定义变量可引用）——
+      // 变体相对定位上下文的绝对位置直接改写 left/top，比「calc(var(--left)+dx)」可靠
+      //（--left/--top 在成品里并不存在，引用即整条规则失效；实证 nav en 2026-12-16）。
+      leftRem: vRel.x * scale / 200, topRem: vRel.y * scale / 200,
       widthRem: Math.abs(dw) >= 0.5 ? variantNode.box.w * scale / 200 : null,
       heightRem: Math.abs(dh) >= 0.5 ? variantNode.box.h * scale / 200 : null,
       fontSizeRem: Number.isFinite(fontSize) && Number.isFinite(cnFontSize) && Math.abs(fontSize - cnFontSize) >= 0.5 ? fontSize * scale / 200 : null,

@@ -214,7 +214,8 @@ function applyVariantClusterLayouts(locale, b3, meta) {
     const inventory = locale.__variantInventories[end];
     const byId = locale.byEnd?.[end];
     if (!byId) continue;
-    const layout = variantClusterLayout({ instanceId, inventory, byId, lang: locale.lang, baseLanguage: meta.baseLanguage });
+    const layout = variantClusterLayout({ instanceId, inventory, byId, lang: locale.lang, baseLanguage: meta.baseLanguage,
+      isTraced: (compositeId) => domIdOf.has(end + ':' + compositeId) });
     if (!layout) continue;
     if (layout.collisions.length) {
       throw Object.assign(new Error('实例级变体布局与未随簇移动的可见兄弟碰撞，须人工裁定：' + instanceId + '（' + locale.lang + '）'
@@ -228,13 +229,18 @@ function applyVariantClusterLayouts(locale, b3, meta) {
       const parts = [];
       const dx = rule.dxRem, dy = rule.dyRem;
       const deltaClause = (value) => (value < 0 ? ' - ' + Math.abs(value).toFixed(6) + 'rem' : ' + ' + value.toFixed(6) + 'rem');
-      if (rule.position === 'absolute') {
-        if (Math.abs(dx) >= 0.0025) parts.push('left:calc(var(--left, 0rem)' + deltaClause(dx) + ')');
-        if (Math.abs(dy) >= 0.0025) parts.push('top:calc(var(--top, 0rem)' + deltaClause(dy) + ')');
-      } else {
-        if (Math.abs(dx) >= 0.0025) parts.push('margin-left:calc(var(--margin-left, 0rem)' + deltaClause(dx) + ')');
-        if (Math.abs(dy) >= 0.0025) parts.push('margin-top:calc(var(--margin-top, 0rem)' + deltaClause(dy) + ')');
-      }
+      // 统一绝对定位（2026-12-16 实证）：成品里节点在 flex 流/grid-area/绝对定位三通道间
+      // 无静态可判规律（exactRow 纠偏会把 deviated 行整行转绝对定位；list 走 margin-var 链；
+      // 形状原语走字面 left/top）。margin 增量会叠加错位（实证 list x 翻倍 5470 vs 设计 2735），
+      // var(--left) 引用不存在即整条失效。改为一律 position:absolute + 变体相对「最近被 trace
+      // 祖先」上下文的 left/top——.module 皆 relative，该祖先就是真实定位上下文；容器有显式
+      // 宽高，flex 流成员成对覆盖互不影响。left/top 用 design 坐标×缩放/200 的 rem（成品
+      // fix-unit 与 1rem 恒等，见 c-page-render 的 --fix-unit:1rem 与 nav-unit 推导）。
+      if (Math.abs(dx) >= 0.0025 || Math.abs(dy) >= 0.0025) parts.push('position:absolute');
+      if (Math.abs(dx) >= 0.0025) parts.push('left:' + rule.leftRem.toFixed(6) + 'rem', 'margin-left:0');
+      if (Math.abs(dy) >= 0.0025) parts.push('top:' + rule.topRem.toFixed(6) + 'rem', 'margin-top:0');
+      // 尺寸/字号：fix-unit 与 rem 在成品里恒等（--fix-unit:1rem；16:9+ 媒体改 nav-unit
+      // = min(100vw/19.2, 1.08rem) 而 rootPx = 100vw/19.2 → 1rem 同值）——直接写 rem 字面即可。
       if (rule.widthRem != null) parts.push('width:' + rule.widthRem.toFixed(6) + 'rem');
       if (rule.heightRem != null) parts.push('height:' + rule.heightRem.toFixed(6) + 'rem');
       if (rule.fontSizeRem != null) parts.push('font-size:' + rule.fontSizeRem.toFixed(6) + 'rem');
