@@ -1,0 +1,43 @@
+# 2026-12-17 变体注入上下文决策记录
+
+（本文件由 flex 渲染实施任务创建——实施时仓库内无既有版本，按规格「追加一节」语义
+新建并以本节开篇。）
+
+## Lead (c) 裁定：弹窗内 auto-layout frame 外语页用 CSS flex 原生语义渲染
+
+**裁定要点：**
+
+1. 订阅弹窗内 4 个说明区 frame 是 auto-layout VERTICAL + HUG 高度（pc 1944:12354 /
+   1944:12359，mobile 1944:12847 / 1944:12850），编译时作为「无角色普通 frame」被
+   压平，children 直接成为 grp 元素的 DOM children 一层叠放（grid-area:1/1 +
+   align/justify-self:start + margin 偏移定位）。外语译文 2-3 倍长时装不下：
+   叠字、超弹窗、压页面按钮。
+2. **外语页用 CSS flex 原生语义渲染这些 frame**：DOM 上把 children 包回
+   `<div class="flex-frame flex-frame-<id>">` wrapper，wrapper 钉稿面位置
+   （grid-area:1/1、align-self:start、justify-self:start + 稿面 margin-left），
+   `display:flex;flex-direction:column;gap:itemSpacing/200`，margin-bottom 负值把
+   底缘钉在设计稿底缘——内容变高向上长（BOTTOM/HUG 语义），grp 是 display:grid
+   overflow visible，长高画出 grp 外可接受（弹窗是浮层本来就能长高）；
+   overlay-content 已有 overflow:auto max-height viewport，超视口出滚动条。
+3. **简中页不动**：c-page-render.mjs / c-page-runtime.mjs 编译产物字节不变，
+   flex 化只发生在外语页制作（localeHtml evaluate 内 DOM 包裹 + locales.css 规则）。
+4. **BOTTOM 锚定 margin 上移方案废除**：此前「BOTTOM 锚定纵向钉底」pass
+   （bottom-anchor-shift，实测驱动按 BOTTOM 祖先分桶、超高总量记账上移）试图在
+   绝对定位+固定盒高模型上修补，越修越坏（说明行压按钮、总量记账在多轮间漂移）。
+   作废原因：绝对定位一层叠放的模型与 auto-layout 的流式语义本质不相容——
+   正确的做法是把流式语义还给浏览器（flex），而不是在冻结坐标上用增量 margin
+   模拟流式排布。e-build.mjs 的该 pass 与 locale-html.mjs 的
+   bottomAnchored/bottomAncestorId 行标记整体移除。
+5. 适配链豁免：flexAuto 行（flex frame 子孙 copy）跳过 overflowW/overflowH 判定
+   （自然换行 + HUG，宽恒等于容器、高合法增长）与 box-grow/semantic-wrap/
+   letter-spacing/font-scale 全部链步；**遮挡判定保留**。
+6. 按钮内注入文本（变体 DOM 注入）`white-space:nowrap`，其他注入文本保持
+   pre-wrap——按钮标签折行会让多词文本上下堆叠，与稿面单行按钮语义不符。
+7. justify-self FIXME 的裁定：counterAxisAlignItems=CENTER 时**不做重居中**——
+   frame 有固定稿面位置，justify-self 统一 start + 稿面 margin-left；
+   CENTER 只影响 children 的 align-self（wrapper 内居中）。
+
+实施落点：locale-flex-frames.mjs（collectModalFlexFrames 检测 + flexFrameRules
+CSS 生成）、locale-html.mjs（flexFrames 收集/行标注/DOM 包裹）、e-build.mjs
+（规则写入 + 旧 pass 移除 + 链豁免）、e-check.mjs（measure 豁免）、
+locale-variant-dom.mjs（按钮文本 nowrap）。

@@ -17,7 +17,8 @@ import { previousLocaleLocks } from '../f-locale-locks.mjs';
 import { fitGroup, fitGroups, localeSelector, FIT_POLICY } from './locale-css-fit.mjs';
 import { masterPartOf, variantInstanceLayout, variantClusterLayout } from './locale-variant-fit.mjs';
 import { localeConfig, localeHtml, localeRuntime, parseConfig, payloadJson, prepareLocale, regionalActions } from './locale-html.mjs';
-import { attachLocaleVariantDom, planLocaleVariantDom, toAssetExportPlans, pageDomId } from './locale-variant-dom.mjs';
+import { attachLocaleVariantDom, planLocaleVariantDom, toAssetExportPlans } from './locale-variant-dom.mjs';
+import { flexFrameRules } from './locale-flex-frames.mjs';
 import { checkedLocale } from './locale-copy-audit.mjs';
 import { aspectDeviation, imageScaleMode, matchesBasePixels, pruneSupersededMasters, resampleLocaleImage } from './locale-image-resample.mjs';
 
@@ -100,7 +101,8 @@ export function planAdjustments(locale, observations, round) {
   // 放宽，5 行墨迹实际压到上方按钮——静态导出没有 reflow，行数增长无处安放，唯一出路是
   // box-grow 变宽减行数或缩字号）。v7 实证：遮挡行进链后 box-grow 收敛、遮挡自愈、E 通过；
   // 纯溢出过滤的 v8 反致同一行永卡硬闸。纯遮挡组（组内无任何溢出行）仍由上方硬闸拦下。
-  for (const group of fitGroups([...byId.values()]).filter((rows) => rows.some((row) => row.overflow || row.occluded))) {
+  for (const group of fitGroups([...byId.values()]).filter((rows) => rows.some((row) => row.overflow || row.occluded)).map((rows) => rows.filter((row) => !row.flexAuto))) {
+    if (!group.length) continue;
     need(!group.some((row) => row.locked), '排版组包含手调锁定对象：' + group.map((row) => row.id).join(', '));
     // 组内同步推进：取组里最慢的步号（已推进过的行不重复应用）。
     const steps = group.map((row) => locale.fitStep.get(row.id) ?? -1);
@@ -119,7 +121,7 @@ export function planAdjustments(locale, observations, round) {
     for (const row of group) locale.fitStep.set(row.id, step);
     if (step === 0) {
       for (const row of group) {
-        if (!row.ceiling) continue;
+        if (!row.ceiling || row.flexAuto) continue;
         const parts = [];
         if (row.ceiling.w != null && row.box?.w) parts.push('width:calc(var(--width) * ' + Math.min(row.ceiling.w / row.box.w, 4).toFixed(4) + ')');
         if (row.ceiling.h != null && row.box?.h) parts.push('height:calc(var(--height) * ' + Math.min(row.ceiling.h / row.box.h, 4).toFixed(4) + ')');
@@ -145,10 +147,13 @@ export function planAdjustments(locale, observations, round) {
       //（box-grow 后变体框容得下墨迹）时强转 pre-wrap 会把单行折成两行，高度撑爆
       // 单行盒上限——真数据「Official Website」en：宽 335 够、高 60 单行盒，换行后
       // 两行 80px 溢出。纯高度溢出的行不归换行管，交给字距/字号。
+      // flexAuto 行（弹窗 flex frame 内）按 Lead (c) 裁定整链豁免。
+      if (row.flexAuto) continue;
       if (row.overflowH && !row.currentOverflowW) continue; // 宽溢出行照写 pre-wrap（下行不变）
       locale.rules.add(localeSelector(locale.tag, row.id) + '{white-space:pre-wrap;overflow-wrap:normal;word-break:normal;line-break:strict}');
       locale.lists.adjustments.push({ id:row.id, kind:'semantic-wrap' });
     } else if (step === 2) for (const row of group) {
+      if (row.flexAuto) continue;
       // 字距按字号相对值收紧（-0.02em），不猜测成品原有 letter-spacing 变量名；
       // 视觉上是 absolute 增量收紧，设计稿字距大于 0 时净效果仍为收紧 0.02em。
       locale.rules.add(localeSelector(locale.tag, row.id) + '{letter-spacing:calc(var(--font-size) * -' + FIT_POLICY.letterSpacingStepEm + ')}');
@@ -167,7 +172,7 @@ export function planAdjustments(locale, observations, round) {
           row.zoomRatio = zoomRatio;
         } else if (Number.isFinite(row.unit) && row.unit > 0) row.fontPx = row.fontPx / row.unit;
       }
-        for (const change of fitGroup(group)) {
+        for (const change of fitGroup(group.filter((row) => !row.flexAuto))) {
         locale.rules.add(localeSelector(locale.tag, change.id) + '{font-size:calc(var(--font-size) * ' + change.scale + ')}');
         locale.lists.adjustments.push({ ...change, kind:'font-scale' });
       }
@@ -616,6 +621,12 @@ export async function runEBuild(options = {}) {
                 evidence: '整组替换隐藏目标无 DOM 痕迹：' + compositeId + '（可能简中页本就未编译）' });
             }
           }
+          // 弹窗 auto-layout frame flex 化（2026-12-17 Lead (c) 裁定）：wrapper 与
+          // children 中和规则先行写入 locales.css，DOM 包裹在 localeHtml evaluate 内完成。
+          if (!locale.__flexRulesWritten && (locale.flexFrames ?? []).length) {
+            locale.__flexRulesWritten = true;
+            for (const frame of locale.flexFrames) for (const rule of flexFrameRules(locale.tag, frame)) locale.rules.add(rule);
+          }
           const variantDom = attachLocaleVariantDom({
             html: await localeHtml(page, originalHtml, locale, checkedLocale(meta.baseLanguage)),
             configSource: originalConfig,
@@ -736,56 +747,6 @@ export async function runEBuild(options = {}) {
               if (offenders.length && !options.diagnose) {
                 throw new Error('对称分栏墨迹居中验收失败（>2csspx）：' + offenders.map((d) => d.id + ' Δ' + d.deltaCss.toFixed(1)).join(', '));
               }
-            }
-          }
-          // BOTTOM 锚定纵向钉底（2026-12-17 订阅弹窗实证，Lead 实审退回后定稿）：
-          // constraints.vertical=BOTTOM 容器内的内容底缘钉死，外语换行加高必须向上长。
-          // 实测驱动：按最近 BOTTOM 祖先分桶，桶内超高总量 = 各桶行 (inkH-boxH) 最大值之和
-          // 是不可能的——各行在同一栈内顺序堆叠，超高就是「桶内所有行超高之和」；
-          // 桶内所有 bottomAnchored 行统一上移该总量（钉底栈排布语义）。总量记账重写不叠加。
-          if ((locale.rows ?? []).some((row) => row.bottomAnchored)) {
-            locale.__bottomShift ??= new Map();
-            const corrections = [];
-            for (const state of measured) {
-              const unit = state.width / 3840;
-              const surplusByBucket = new Map();
-              for (const row of (state.rows ?? []).filter((r) => r.bottomAnchored && r.bottomAncestorId && Number.isFinite(r.inkHeight))) {
-                const boxHcss = (row.box?.h ?? 0) * unit;
-                const surplus = Math.max(0, (row.inkHeight ?? 0) - boxHcss);
-                const key = state.end + ':' + row.bottomAncestorId;
-                surplusByBucket.set(key, (surplusByBucket.get(key) ?? 0) + surplus);
-              }
-              for (const [key, surplusCss] of surplusByBucket) {
-                if (surplusCss < 1.5) continue;
-                const totalRem = (surplusCss / unit) / 200;
-                const prior = locale.__bottomShift.get(key) ?? 0;
-                if (Math.abs((totalRem - prior) * unit * 200) > 1) corrections.push({ key, end: key.split(':')[0], totalRem });
-              }
-            }
-            if (corrections.length) {
-              for (const c of corrections) {
-                const bucketRows = (locale.rows ?? []).filter((r) => r.bottomAnchored && r.bottomAncestorId && (r.end + ':' + r.bottomAncestorId) === c.key);
-                // 容器目标集（2026-12-17 实证修正）：copy 行自身 + 行的非 copy 父容器元素
-                // ——ical 下载文字在 btn/下载日历文件 组内，按钮与说明行同栈平级，
-                // 只上移 copy 会让说明行压到按钮画面（line1/line2 重叠实证）。
-                const targets = new Set(bucketRows.map((r) => r.id));
-                for (const row of bucketRows) {
-                  const parentNode = row.parent ? locale.byEnd?.[row.end]?.get(row.parent) : null;
-                  if (parentNode && parentNode.role && parentNode.role !== 'copy') targets.add(pageDomId(row.end, parentNode));
-                }
-                for (const id of targets) {
-                  const sel = localeSelector(locale.tag, id);
-                  for (const rule of [...locale.rules]) {
-                    if (rule.startsWith(sel + '{margin-top:calc(var(--margin-top) - ')) locale.rules.delete(rule);
-                  }
-                  locale.rules.add(sel + '{margin-top:calc(var(--margin-top) - ' + c.totalRem.toFixed(4) + 'rem)}');
-                }
-                locale.__bottomShift.set(c.key, c.totalRem);
-              }
-              locale.lists.adjustments.push({ id: corrections.map((c) => c.key).join(','), kind: 'bottom-anchor-shift',
-                evidence: 'BOTTOM 锚定栈钉底上移（实测驱动，总量记账）：' + corrections.map((c) => c.key + ' +' + c.totalRem.toFixed(3) + 'rem').join(' / ') });
-              saveCss();
-              continue;
             }
           }
           let broken;

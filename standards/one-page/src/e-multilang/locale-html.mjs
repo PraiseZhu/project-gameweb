@@ -6,6 +6,7 @@ import { missingGlyphs } from '../cmap.mjs';
 import { localeSelector, readLocaleLocks, boxCeiling } from './locale-css-fit.mjs';
 import { masterPartOf, variantCopyCeiling } from './locale-variant-fit.mjs';
 import { hugHorizontalCeiling, hugVerticalCeiling, hugInstanceCeiling, invisibleContainerCeiling } from './locale-hug-fit.mjs';
+import { collectModalFlexFrames } from './locale-flex-frames.mjs';
 import { scanDividers } from '../webp-encoder.mjs';
 import { variantNodePresence } from './locale-variant-fit.mjs';
 import { need } from './e-check.mjs';
@@ -290,23 +291,8 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     //（韩文隐私说明等）在对应语言页不该被 system-ui 替换字体——系统字体未必有
     // 该字形会渲染成「—」方框，导致后续核验拿不到真实字体与墨迹。未翻译的
     // 中文底字落到外语字形会缺字，那是翻译缺口本身要拦的表现，不该靠换字体掩盖。
-    // BOTTOM 锚定容器标记（2026-12-17 弹窗实证）：父容器 constraints.vertical=BOTTOM 时，
-    // 内容变高应向上长、底缘钉死（设计约束语义）。静态导出冻结 cn 坐标，外语换行加高后
-    // 不处理就会向下溢出压到弹窗外的元素。适配链需要在撑高时同步上移。
-    const parentNode = byEnd[trace.end]?.get(node.parentId);
-    // 记录最近 BOTTOM 祖先 id：分桶键（2026-12-17 修正）——同端会有多个互不相同的
-    // BOTTOM 容器（mobile 预约确认按钮 vs 订阅弹窗），按祖先 id 分桶互不误伤。
-    let bottomAncestorId = null;
-    if (parentNode?.layout?.constraints?.vertical === 'BOTTOM') bottomAncestorId = node.parentId;
-    else {
-      for (const aid of parentNode?.ancestorIds ?? []) {
-        if (byEnd[trace.end]?.get(aid)?.layout?.constraints?.vertical === 'BOTTOM') { bottomAncestorId = aid; break; }
-      }
-    }
-    const bottomAnchored = bottomAncestorId != null;
     rows.push({ ...anchor, source:trace.text, text: finalText, untranslated, parent:node.parentId,
       role:trace.role, box:node.parentBox, fontSize:node.text.fontSize, fontSource:node.text.fontSize,
-      ...(bottomAnchored ? { bottomAnchored: true, bottomAncestorId } : {}),
       ...(mergedCeiling ? { ceiling:mergedCeiling } : {}), ...(hugCeil ? { hug:hugCeil } : {}) });
   }
   const messageList = new RegExp("(?:^|[,{]\\s*)" + (tag === 'en' || tag === 'ja' || tag === 'ko' ? tag : "'" + tag + "'") + ":\\s*\\['([^']*)','([^']*)'\\]").exec(runtimeSource);
@@ -419,6 +405,21 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     }
   }
   // domId 归并：隐藏的清单节点映射到成品 domId（含连带隐藏的弹层根）。
+  // 弹窗 auto-layout frame flex 化（2026-12-17 Lead (c) 裁定）：弹窗内被编译压平的
+  // 无角色 auto-layout frame 收集进 flexFrames（DOM 包裹 + CSS 生成消费），其子孙
+  // copy 行标注 flexAuto——溢出判定豁免（flex 自然换行 + HUG 高度合法增长），
+  // 遮挡判定保留。
+  const flexFrames = [];
+  for (const end of meta.ends ?? []) {
+    try { flexFrames.push(...collectModalFlexFrames({ end, inventory: inventories[end], byId: byEnd[end] })); } catch { /* 单端失败不拖垮整体——无 frame 即空 */ }
+  }
+  if (flexFrames.length) {
+    for (const row of rows) {
+      const node = byEnd[row.end]?.get(row.nodeId);
+      const chain = [row.parent, ...(node?.ancestorIds ?? [])].filter(Boolean);
+      if (flexFrames.some((frame) => frame.end === row.end && chain.includes(frame.frameId))) row.flexAuto = true;
+    }
+  }
   const hiddenDomIds = [];
   for (const key of hiddenNodeKeys) {
     // 键是 end + ':' + nodeId，而 figma nodeId 自带冒号（1944:12251）——split(':')
@@ -429,7 +430,7 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     const trace = meta.nodes.find((item) => item.end === end && item.nodeId === nodeId);
     if (trace?.domId) hiddenDomIds.push(trace.domId);
   }
-  return { lang, tag, rows, rules, files, lists, images, locked, byEnd, hiddenNodeKeys, hiddenDomIds };
+  return { lang, tag, rows, rules, files, lists, images, locked, byEnd, hiddenNodeKeys, hiddenDomIds, flexFrames };
 }
 
 // 实例内 copy 的 HUG 上限（2026-12-15 Lead 裁定 A 扩展）：母版 copy 在组件集里的
@@ -505,8 +506,8 @@ export function localeRuntime(source, filterCases) {
   return source.replace(anchor, () => replacement);
 }
 
-export async function localeHtml(page, source, { tag, lang, rows, images, excluded = [], localizedRuntime = false }, baseTag) {
-  return page.evaluate(({ source, tag, lang, rows, images, excluded, localizedRuntime, baseTag }) => {
+export async function localeHtml(page, source, { tag, lang, rows, images, excluded = [], localizedRuntime = false, flexFrames = [] }, baseTag) {
+  return page.evaluate(({ source, tag, lang, rows, images, excluded, localizedRuntime, baseTag, flexFrames }) => {
     const doc = new DOMParser().parseFromString(source, 'text/html');
     if (doc.documentElement.lang !== baseTag) throw new Error('基础语言标签不匹配');
     doc.documentElement.lang = tag;
@@ -557,6 +558,26 @@ export async function localeHtml(page, source, { tag, lang, rows, images, exclud
         if (node.tagName === 'H1' && collapsed(oldTitle) === collapsed(row.source) && doc.title === oldTitle) doc.title = collapsed(row.text);
       }
     }
+    // 弹窗 flex frame DOM 包裹（2026-12-17 Lead (c) 裁定）：编译压平的 auto-layout
+    // frame 在外语页重新包回 wrapper，children 按稿面 directChildIds 顺序移入，
+    // 交给 CSS flex 原生语义排版。找不到任何 child 的 frame 静默跳过
+    //（该弹窗可能此语言隐藏）。
+    for (const frame of flexFrames ?? []) {
+      const ids = frame.childDomIds ?? [];
+      if (!ids.length) continue;
+      const els = ids.map((id) => anchors(id)[0] ?? null);
+      const first = els.find(Boolean);
+      if (!first) continue;
+      const parent = first.parentElement;
+      if (!parent) continue;
+      const wrapper = doc.createElement('div');
+      wrapper.setAttribute('data-flex-frame', String(frame.frameId));
+      wrapper.setAttribute('class', 'flex-frame flex-frame-' + String(frame.frameId).replace(/:/g, '_'));
+      parent.insertBefore(wrapper, first);
+      for (const el of els) {
+        if (el && el.parentElement === parent) wrapper.appendChild(el);
+      }
+    }
     for (const image of images) {
       const nodes = anchors(image.id);
       if (!nodes.length) throw new Error('缺成品图片锚点：' + image.id);
@@ -575,5 +596,5 @@ export async function localeHtml(page, source, { tag, lang, rows, images, exclud
       }
     }
     return '<!doctype html>\n' + doc.documentElement.outerHTML + '\n';
-  }, { source, tag, lang, rows, images, excluded, localizedRuntime, baseTag });
+  }, { source, tag, lang, rows, images, excluded, localizedRuntime, baseTag, flexFrames });
 }

@@ -359,10 +359,12 @@ export async function measureLocale(browser, root, locale, meta, capture) {
                 const half = row.hug.maxWidth * unit / 2;
                 return inkCx - boxCx !== 0 && Math.abs(inkCx - boxCx) > 1 && (ink.width / 2 + Math.abs(inkCx - boxCx)) > half + 1;
               })();
-              const overflowW = ink.width > limitW * unit + 1 || item.scrollWidth > item.clientWidth + 1
+              const overflowW = !row.flexAuto && (ink.width > limitW * unit + 1 || item.scrollWidth > item.clientWidth + 1
                 || centerBreach
-                || ink.left < -1 || ink.right > innerWidth + 1 || box.x < -1 || box.right > innerWidth + 1;
-              const overflowH = ink.height > limitH * unit + 1;
+                || ink.left < -1 || ink.right > innerWidth + 1 || box.x < -1 || box.right > innerWidth + 1);
+              // flexAuto 行（弹窗 flex frame 内，2026-12-17 Lead (c) 裁定）：flex 自然换行
+              // + HUG 高度合法增长，宽高溢出判定豁免；遮挡判定照常保留。
+              const overflowH = !row.flexAuto && ink.height > limitH * unit + 1;
               return [{ ...row, fontPx, unit, designFontPx, fontLoaded, occluded,
                 occludedRects: occlusionFacts.occludedRects, occludedOutsideRects: occlusionFacts.occludedOutsideRects,
                 visibleRects: occlusionFacts.visibleRects,

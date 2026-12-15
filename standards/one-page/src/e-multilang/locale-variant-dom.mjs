@@ -200,10 +200,22 @@ function buildAddition(node, index, ctx) {
     path: variantAssetPath({ end: ctx.end, scope: node.scope ?? ctx.scope, nodeId: node.id }),
     exportPolicy: texts.length ? { excludeTextIds: textNodeIds(node, index.byParent), kind: 'button-artwork' } : undefined,
   } : null);
+  // 按钮内文本 nowrap 判定（2026-12-17 Lead (c) 裁定第 6 条）：注入的 text 节点
+  // 祖先链（变体树内）含 btn/ 前缀节点时该文本属按钮标签——按钮标签不折行
+  //（flex/绝对定位下折行会让多词按钮文本上下堆叠，与稿面单行按钮语义不符）。
+  const insideBtn = (() => {
+    let cur = node;
+    while (cur) {
+      if (/^btn\//.test(cur.name ?? '') || cur.role === 'btn') return true;
+      cur = (index.byParent ? [...index.nodes] : []).find((n) => n.id === cur.parentId) ?? null;
+    }
+    return false;
+  })();
   const addition = {
     end: ctx.end,
     instanceId: ctx.instanceId,
     hostDomId: ctx.hostDomId,
+    insideBtn,
     sourceId: node.id,
     name: node.name ?? '',
     text: selfText ? String(node.text?.characters ?? node.characters ?? '') : displayText(node, index.byParent),
@@ -591,7 +603,8 @@ export function renderVariantFragments(plan, tag) {
         inner += esc(item.text);
       }
       for (const text of item.texts ?? []) {
-        const extras = ['white-space:pre-wrap', 'overflow-wrap:normal', 'word-break:normal'];
+        // 按钮内注入文本 nowrap（2026-12-17 Lead (c) 裁定第 6 条）；其他注入文本保持 pre-wrap。
+        const extras = [item.insideBtn ? 'white-space:nowrap' : 'white-space:pre-wrap', 'overflow-wrap:normal', 'word-break:normal'];
         if (text.align === 'CENTER') extras.push('text-align:center');
         else if (text.align === 'RIGHT') extras.push('text-align:right');
         if (Number.isFinite(text.lineHeightPercent)) extras.push('line-height:' + (text.lineHeightPercent / 100).toFixed(4));
