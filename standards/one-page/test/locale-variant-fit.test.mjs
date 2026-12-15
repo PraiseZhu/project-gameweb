@@ -189,3 +189,117 @@ test('变体布局：无实例缩放字段时按 实例宽/变体根宽 折算',
   assert.ok(Math.abs(out.scale - 344.0135 / 544) < 1e-4);
 });
 
+
+
+// ── 实例级变体簇布局（2026-12-16 Lead 裁定）回归 ──
+import { variantClusterLayout } from '../src/e-multilang/locale-variant-fit.mjs';
+
+function clusterFixture() {
+  // 拟真导航组件集：cn 变体 list 右对齐排按钮；en 变体 list 左移、按钮加宽。
+  // 内部节点 id 跨变体不复用（Figma 真实行为），靠结构路径对齐。
+  const mk = (id, parentId, type, name, x, y, w, h, extra = {}) =>
+    ({ id, parentId, type, name, box: { x, y, w, h }, ...extra });
+  const text = (id, parentId, name, x, y, w, h, characters, fontSize = 42) =>
+    mk(id, parentId, 'TEXT', name, x, y, w, h, { text: { characters, fontSize } });
+  // cn 变体根 (1000,0) 3840×229；en 变体根 (1000,300) 3840×229
+  const cn = [
+    mk('R-CN', 'SET', 'COMPONENT', 'lang=cn', 1000, 0, 3840, 229, { scope: 'component-set:SET' }),
+    mk('CN-BG', 'R-CN', 'GROUP', 'img/导航背景', 1000, 0, 3840, 229, { scope: 'component-set:SET' }),
+    mk('CN-LOGO', 'R-CN', 'INSTANCE', 'logo', 1069, 20, 609, 100, { scope: 'component-set:SET' }),
+    mk('CN-LIST', 'R-CN', 'FRAME', 'list/顶部导航按钮', 4165.6, 73, 568.4, 117, { scope: 'component-set:SET' }),
+    mk('CN-GRP', 'CN-LIST', 'FRAME', 'Frame 427321355', 4165.6, 73, 246.4, 117, { scope: 'component-set:SET' }),
+    mk('CN-BTN1', 'CN-GRP', 'FRAME', 'btn/充值', 4204.8, 73, 168, 60, { scope: 'component-set:SET' }),
+    text('CN-T1', 'CN-BTN1', '官方充值', 4204.8, 73, 168, 60, '官方充值'),
+    mk('CN-DIV', 'CN-LIST', 'RECTANGLE', 'Rectangle 84217', 4466, 73, 2, 60, { scope: 'component-set:SET' }),
+    mk('CN-BTN2', 'CN-LIST', 'FRAME', 'btn/官网', 4522, 73, 212, 60, { scope: 'component-set:SET' }),
+    text('CN-T2', 'CN-BTN2', '进入官网', 4522, 73, 168, 60, '进入官网'),
+  ];
+  const en = [
+    mk('R-EN', 'SET', 'COMPONENT', 'lang=en', 1000, 300, 3840, 229, { scope: 'component-set:SET' }),
+    mk('EN-BG', 'R-EN', 'GROUP', 'img/导航背景', 1000, 300, 3840, 229, { scope: 'component-set:SET' }),
+    mk('EN-LOGO', 'R-EN', 'INSTANCE', 'logo', 1069, 320, 609, 100, { scope: 'component-set:SET' }),
+    mk('EN-LIST', 'R-EN', 'FRAME', 'list/顶部导航按钮', 3735, 373, 999, 117, { scope: 'component-set:SET' }),
+    mk('EN-GRP', 'EN-LIST', 'FRAME', 'Frame 427321355', 3735, 373, 310, 117, { scope: 'component-set:SET' }),
+    mk('EN-BTN1', 'EN-GRP', 'FRAME', 'btn/充值', 3772, 373, 236, 60, { scope: 'component-set:SET' }),
+    text('EN-T1', 'EN-BTN1', 'Shop', 3900, 373, 108, 60, 'Shop'),
+    mk('EN-DIV', 'EN-LIST', 'RECTANGLE', 'Rectangle 84217', 4099, 373, 2, 60, { scope: 'component-set:SET' }),
+    mk('EN-BTN2', 'EN-LIST', 'FRAME', 'btn/官网', 4155, 373, 379, 60, { scope: 'component-set:SET' }),
+    text('EN-T2', 'EN-BTN2', 'Official Website', 4155, 373, 335, 60, 'Official Website'),
+  ];
+  const nodes = [...cn, ...en];
+  // 页实例复合节点（页坐标系）：实例 1944:12241，scale=1，子节点 id 带 I…; 前缀且
+  // 母版部分是 cn 变体的节点 id（真实 inventory 行为）
+  const pageNodes = [];
+  for (const n of cn) {
+    if (n.id === 'R-CN') continue;
+    pageNodes.push({ ...n, id: 'I1944:12241;' + n.id, parentId: n.parentId === 'R-CN' ? '1944:12241' : 'I1944:12241;' + n.parentId,
+      box: { ...n.box }, scope: 'page' });
+  }
+  const inventory = {
+    nodes: [],
+    attachments: {
+      componentSets: [{
+        id: 'SET', name: 'fix/导航',
+        componentPropertyDefinitions: { lang: { type: 'VARIANT', defaultValue: 'cn', variantOptions: ['cn', 'en'] } },
+        variants: [
+          { id: 'R-CN', name: 'lang=cn', box: { x: 1000, y: 0, w: 3840, h: 229 }, nodes: cn },
+          { id: 'R-EN', name: 'lang=en', box: { x: 1000, y: 300, w: 3840, h: 229 }, nodes: en },
+        ],
+        nodes,
+      }],
+    },
+  };
+  const byId = new Map([...nodes, ...pageNodes,
+    { id: '1944:12241', type: 'INSTANCE', name: 'fix/顶部导航栏', box: { x: 765, y: 1793, w: 3840, h: 229 }, layout: { constraints: { vertical: 'TOP', horizontal: 'CENTER' } } },
+  ].map((n) => [n.id, n]));
+  return { inventory, byId };
+}
+
+test('变体簇布局：list 左移、按钮加宽、文本框按变体（en 导航真实比例）', () => {
+  const { inventory, byId } = clusterFixture();
+  const out = variantClusterLayout({ instanceId: '1944:12241', inventory, byId, lang: 'en' });
+  assert.ok(out, 'en 变体存在必须出簇布局');
+  const byMaster = new Map(out.rules.map((r) => [r.masterId, r]));
+  // list：cn 相对根 x=3165.6 → en 2735 → dx=-430.6 设计px → -2.153rem
+  const list = byMaster.get('CN-LIST');
+  assert.ok(list, 'list 必须有规则');
+  assert.ok(Math.abs(list.dxRem - (-2.153)) < 0.01, 'list dxRem ≈ -2.153, got ' + list.dxRem);
+  assert.ok(Math.abs((list.widthRem ?? 0) - 999 / 200) < 0.01, 'list 宽按变体 999/200, got ' + list.widthRem);
+  // 官网 btn：加宽到 379/200
+  const btn2 = byMaster.get('CN-BTN2');
+  assert.ok(btn2 && Math.abs((btn2.widthRem ?? 0) - 379 / 200) < 0.01, 'btn/官网 widthRem ≈ 1.895');
+  // Official Website copy：宽按变体 335/200，位置相对父 btn
+  const t2 = byMaster.get('CN-T2');
+  assert.ok(t2 && Math.abs((t2.widthRem ?? 0) - 335 / 200) < 0.01, 'copy widthRem ≈ 1.675');
+});
+
+test('变体簇布局：cn 语言返回 null（不适用原则 A）', () => {
+  const { inventory, byId } = clusterFixture();
+  assert.equal(variantClusterLayout({ instanceId: '1944:12241', inventory, byId, lang: 'cn' }), null);
+});
+
+test('变体簇布局：碰撞检测——簇左移撞到不动的 logo 时拦下', () => {
+  const { inventory, byId } = clusterFixture();
+  // 把 logo 加宽到伸进 en list 的左缘区域：logo cn x 69(rel) w 609 → right 678；
+  // en list rel x 2735 —— 不撞。构造碰撞：加宽 logo 到 2800。
+  // 注意：碰撞语义是「变体布局后撞未随簇移动的兄弟」——cn/en 两侧都要改宽（只改 cn 侧
+  // 会让 logo 自己也产出移动规则，脱离碰撞测试目标）。
+  const cnLogo = inventory.attachments.componentSets[0].variants[0].nodes.find((n) => n.id === 'CN-LOGO');
+  const enLogo = inventory.attachments.componentSets[0].variants[1].nodes.find((n) => n.id === 'EN-LOGO');
+  cnLogo.box.w = 2800;
+  enLogo.box.w = 2800;
+  const out = variantClusterLayout({ instanceId: '1944:12241', inventory, byId, lang: 'en' });
+  assert.ok(out.collisions.length >= 1, '加宽 logo 后 en 簇左移必须报碰撞');
+  assert.equal(out.collisions[0].withNodeId, 'I1944:12241;CN-LOGO');
+});
+
+test('变体簇布局：满铺背景不算碰撞', () => {
+  const { inventory, byId } = clusterFixture();
+  const out = variantClusterLayout({ instanceId: '1944:12241', inventory, byId, lang: 'en' });
+  assert.equal(out.collisions.length, 0, '导航背景满铺是设计本意不得报碰撞');
+});
+
+test('变体簇布局：无 lang 轴组件集的实例返回 null', () => {
+  const byId = new Map([{ id: '1944:99999', type: 'INSTANCE', box: { x: 0, y: 0, w: 100, h: 100 } }].map((n) => [n.id, n]));
+  assert.equal(variantClusterLayout({ instanceId: '1944:99999', inventory: { attachments: { componentSets: [] } }, byId, lang: 'en' }), null);
+});

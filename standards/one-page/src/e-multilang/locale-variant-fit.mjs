@@ -258,3 +258,181 @@ export function variantNodePresence({ masterId, inventory, byId, lang, baseLangu
   const target = byStructuralKey(variantDecl.nodes ?? [], byId, variantDecl.id, key);
   return Boolean(target);
 }
+
+
+// ── 实例级变体簇布局（2026-12-16 Lead 裁定：原则 A 的整体应用）──
+// 带 lang 变体的实例，外语页上所有子元素（不只是文本框）都按变体布局：
+// 位置、尺寸整体跟随外语变体；实例自身尺寸/锚点不变（锚点取页实例在简中页的
+// constraints——如导航整实例 CENTER 占满屏宽，簇相对实例根的位置差就是稿面事实）。
+// 与 variantInstanceLayout（只重排单条 copy）的区别：本函数产出整棵子树的
+// 位置/尺寸增量规则，含非文本元素（按钮壳、分隔线、装饰图、折扣角标）。
+// 定位口径：成品 CSS 对绝对定位子元素按「最近被 trace 的设计祖先」写 left/top
+// （中间设计节点被编译摊平，但 DOM 里被压入同一上下文），对 copy 用直接设计父。
+// 碰撞：簇内元素按变体布局后与同实例内、不属于本簇移动的兄弟（logo 等）重叠
+// 时拦下报人，不静默压层。
+
+function pagePrefix(instanceId) {
+  return 'I' + instanceId + ';';
+}
+
+/**
+ * 计算实例的变体簇布局。
+ * @param instanceId 页实例 id（裸 id，如 1944:12241）
+ * @param inventory 该端 inventory（attachments.componentSets）
+ * @param byId 扁平节点表（含页实例复合节点 I<inst>;<master>）
+ * @param lang 目标语言
+ * @returns {null | {
+ *   lang:string, scale:number, setId:string,
+ *   rules:Array<{ nodeId:string, masterId:string, position:'absolute'|'flow',
+ *     contextMasterId:string|null, dxRem:number, dyRem:number, widthRem:number|null, heightRem:number|null, fontSizeRem:number|null,
+ *     variantBox:{x,y,w,h}, cnBox:{x,y,w,h} }>,
+ *   collisions:Array<{ nodeId:string, withNodeId:string, overlap:number }>
+ * }} null=实例不属于 lang 变体组件集
+ */
+export function variantClusterLayout({ instanceId, inventory, byId, lang, baseLanguage = 'cn' }) {
+  if (!instanceId || !inventory || !lang || lang === baseLanguage) return null;
+  const prefix = pagePrefix(instanceId);
+  // 实例所属组件集：任取一个复合节点找 cn 变体根（与 variantInstanceLayout 同链）
+  const composite = [...byId.keys()].find((id) => id.startsWith(prefix));
+  if (!composite) return null;
+  const masterId = masterPartOf(composite);
+  const master = byId.get(masterId);
+  if (!master) return null;
+  const chain = [master];
+  let cursor = master;
+  const seen = new Set();
+  while (cursor?.parentId && !seen.has(cursor.id)) {
+    seen.add(cursor.id);
+    cursor = byId.get(cursor.parentId);
+    if (cursor) chain.push(cursor);
+  }
+  const cnVariantRoot = chain.find((node) => String(node.scope ?? '').startsWith('component-set:') && /^lang=\w+$/.test(node.name ?? ''));
+  if (!cnVariantRoot) return null;
+  const setId = String(cnVariantRoot.scope).slice('component-set:'.length);
+  const set = (inventory.attachments?.componentSets ?? []).find((item) => item.id === setId);
+  if (!set) return null;
+  const axis = set.componentPropertyDefinitions?.lang;
+  if (axis?.type !== 'VARIANT' || !Array.isArray(axis.variantOptions) || !axis.variantOptions.includes(lang)) return null;
+  const variantDecl = (set.variants ?? []).find((item) => item.id !== cnVariantRoot.id && variantLangOf(item, item) === lang)
+    ?? (set.variants ?? []).find((item) => item.id !== cnVariantRoot.id && item.name === 'lang=' + lang);
+  if (!variantDecl?.nodes?.length || !cnVariantRoot.box || !variantDecl.box) return null;
+  // 实例缩放：uniformScaleFactor 或 实例宽/变体根宽（与 variantInstanceLayout 同口径）
+  const instance = byId.get(instanceId);
+  const scale = Number.isFinite(instance?.layout?.uniformScaleFactor) && instance.layout.uniformScaleFactor > 0
+    ? instance.layout.uniformScaleFactor
+    : (Number.isFinite(instance?.box?.w) && cnVariantRoot.box.w > 0 ? instance.box.w / cnVariantRoot.box.w : 1);
+  if (!Number.isFinite(scale) || scale <= 0) return null;
+  const cnNodes = (set.variants ?? []).find((item) => item.id === cnVariantRoot.id)?.nodes
+    ?? variantNodesOf(set, cnVariantRoot.id);
+  if (!cnNodes?.length) return null;
+  // cn 树与变体树的结构对齐表：masterId(去前缀) → { cnNode, variantNode }
+  // 结构 key 以各自变体根为 stopId，两遍独立计算同一 key。
+  const cnByKey = new Map();
+  for (const node of cnNodes) {
+    const key = structuralKey(node, byId, cnVariantRoot.id);
+    if (key && !cnByKey.has(key)) cnByKey.set(key, node);
+  }
+  const pairs = []; // { masterId, cnNode, variantNode }
+  for (const vnode of variantDecl.nodes) {
+    const key = structuralKey(vnode, byId, variantDecl.id);
+    const cnNode = key && cnByKey.get(key);
+    if (cnNode) pairs.push({ masterId: cnNode.id, cnNode, variantNode: vnode });
+  }
+  if (!pairs.length) return null;
+  const cnNodeByMaster = new Map(pairs.map((p) => [p.masterId, p]));
+  // 节点在树内的根相对坐标（cn 与变体各自坐标系，用各自根的 box 原点）
+  const relBox = (node, root, treeNodes, rootId) => {
+    // 树内坐标本就是绝对设计坐标（figma 约定）：直接减根原点
+    return {
+      x: node.box.x - root.box.x, y: node.box.y - root.box.y,
+      w: node.box.w, h: node.box.h,
+    };
+  };
+  const variantNodesById = new Map(variantDecl.nodes.map((n) => [n.id, n]));
+  const cnNodesById = new Map(cnNodes.map((n) => [n.id, n]));
+  const parentChainMasters = (node, nodesById) => {
+    // 直接设计父在「成对节点表」里吗？沿父链返回 master id 序列（近→远）
+    const out = [];
+    let cur = nodesById.get(node.parentId);
+    const guard = new Set();
+    while (cur && !guard.has(cur.id)) {
+      guard.add(cur.id);
+      const pair = cnNodeByMaster.get(cur.id);
+      if (pair) out.push(cur.id);
+      cur = nodesById.get(cur.parentId);
+    }
+    return out;
+  };
+  const rules = [];
+  for (const pair of pairs) {
+    const { masterId: mid, cnNode, variantNode } = pair;
+    // 嵌套实例（id 含 I...; 前缀，母版自身是实例内部件）的节点跳过——它们有自己的实例布局体系
+    if (mid.includes(';')) continue;
+    if (!cnNode.box || !variantNode.box) continue;
+    // 位置上下文：沿设计父链找「也在成对表里的最近祖先」；顶层元素上下文是变体根（null）
+    const ancMasters = parentChainMasters(cnNode, cnNodesById);
+    const contextMasterId = ancMasters[0] ?? null;
+    const cnCtx = contextMasterId ? cnNodeByMaster.get(contextMasterId).cnNode.box : cnVariantRoot.box;
+    const vCtx = contextMasterId ? cnNodeByMaster.get(contextMasterId).variantNode.box : variantDecl.box;
+    const cnRel = { x: cnNode.box.x - cnCtx.x, y: cnNode.box.y - cnCtx.y };
+    const vRel = { x: variantNode.box.x - vCtx.x, y: variantNode.box.y - vCtx.y };
+    // 中间被摊平的设计节点：DOM 定位上下文是最近被 trace 的祖先，增量仍以该祖先坐标系算。
+    // （编译把中间节点的位置并入子孙的 left/top，祖先增量规则会整体带动后代。）
+    const dx = (vRel.x - cnRel.x) * scale;
+    const dy = (vRel.y - cnRel.y) * scale;
+    const dw = (variantNode.box.w - cnNode.box.w) * scale;
+    const dh = (variantNode.box.h - cnNode.box.h) * scale;
+    const fontSize = variantNode.text?.fontSize ?? variantNode.fontSize;
+    const cnFontSize = cnNode.text?.fontSize ?? cnNode.fontSize;
+    const meaningful = Math.abs(dx) >= 0.5 || Math.abs(dy) >= 0.5 || Math.abs(dw) >= 0.5 || Math.abs(dh) >= 0.5
+      || (Number.isFinite(fontSize) && Number.isFinite(cnFontSize) && Math.abs(fontSize - cnFontSize) >= 0.5);
+    if (!meaningful) continue;
+    rules.push({
+      nodeId: prefix + mid, masterId: mid,
+      position: cnNode.type === 'TEXT' ? 'flow' : 'absolute',
+      contextMasterId: contextMasterId ? prefix + contextMasterId : null,
+      dxRem: dx / 200, dyRem: dy / 200,
+      widthRem: Math.abs(dw) >= 0.5 ? variantNode.box.w * scale / 200 : null,
+      heightRem: Math.abs(dh) >= 0.5 ? variantNode.box.h * scale / 200 : null,
+      fontSizeRem: Number.isFinite(fontSize) && Number.isFinite(cnFontSize) && Math.abs(fontSize - cnFontSize) >= 0.5 ? fontSize * scale / 200 : null,
+      variantBox: { x: vRel.x, y: vRel.y, w: variantNode.box.w, h: variantNode.box.h },
+      cnBox: { x: cnRel.x, y: cnRel.y, w: cnNode.box.w, h: cnNode.box.h },
+    });
+  }
+  // 碰撞检测：变体布局下，移动元素与「未随簇移动的实例内兄弟」（不在成对表或位置不变）重叠。
+  // 只检查实例根的直接子元素层（顶层簇元素），嵌套子元素随父移动不构成独立碰撞。
+  const collisions = [];
+  const rootChildren = pairs.filter((p) => {
+    const cn = p.cnNode;
+    return cn.parentId === cnVariantRoot.id;
+  });
+  const moving = new Set(rules.filter((r) => Math.abs(r.dxRem) >= 0.0025 || Math.abs(r.widthRem ?? 0) > 0).map((r) => r.masterId));
+  for (const child of rootChildren) {
+    if (!moving.has(child.masterId)) continue;
+    // 变体布局下该元素的根相对框
+    const vb = {
+      x: child.variantNode.box.x - variantDecl.box.x, y: child.variantNode.box.y - variantDecl.box.y,
+      w: child.variantNode.box.w, h: child.variantNode.box.h };
+    for (const other of rootChildren) {
+      if (other.masterId === child.masterId || moving.has(other.masterId)) continue;
+      // 满铺背景（img/ 导航背景类，宽高≈变体根）压在一切之下是设计本意，不算碰撞。
+      const cnW = other.cnNode.box?.w ?? 0, cnH = other.cnNode.box?.h ?? 0;
+      if (cnW >= cnVariantRoot.box.w * 0.95 && cnH >= cnVariantRoot.box.h * 0.95) continue;
+      // 未移动兄弟保持 cn 布局框（页实例坐标系与 cn 变体同构时成立；等比缩放下两边同尺）
+      const ob = {
+        x: other.cnNode.box.x - cnVariantRoot.box.x, y: other.cnNode.box.y - cnVariantRoot.box.y,
+        w: other.cnNode.box.w, h: other.cnNode.box.h };
+      const overlapX = Math.min(vb.x + vb.w, ob.x + ob.w) - Math.max(vb.x, ob.x);
+      const overlapY = Math.min(vb.y + vb.h, ob.y + ob.h) - Math.max(vb.y, ob.y);
+      if (overlapX > 1 && overlapY > 1) {
+        collisions.push({ nodeId: prefix + child.masterId, withNodeId: prefix + other.masterId, overlap: Math.min(overlapX, overlapY) * scale });
+      }
+    }
+  }
+  return { lang, scale, setId, rules, collisions };
+}
+
+function variantNodesOf(set, rootId) {
+  const decl = (set.variants ?? []).find((item) => item.id === rootId);
+  return decl?.nodes ?? [];
+}

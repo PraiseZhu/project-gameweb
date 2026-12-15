@@ -15,7 +15,7 @@ import { assertOverlayProofCoverage, checkEEntry, checkInputs, E_BROWSER_RULE, E
 import { measureOverlayProofs } from './overlay-proof.mjs';
 import { previousLocaleLocks } from '../f-locale-locks.mjs';
 import { fitGroup, fitGroups, localeSelector, FIT_POLICY } from './locale-css-fit.mjs';
-import { masterPartOf, variantInstanceLayout } from './locale-variant-fit.mjs';
+import { masterPartOf, variantInstanceLayout, variantClusterLayout } from './locale-variant-fit.mjs';
 import { localeConfig, localeHtml, localeRuntime, parseConfig, payloadJson, prepareLocale, regionalActions } from './locale-html.mjs';
 import { checkedLocale } from './locale-copy-audit.mjs';
 import { aspectDeviation, imageScaleMode, matchesBasePixels, pruneSupersededMasters, resampleLocaleImage } from './locale-image-resample.mjs';
@@ -185,6 +185,68 @@ export function loadOverlayReferences({ options, meta, obligations }) {
     entries.set(row.overlayId, { ...row, reference, referencePath: items[0].path });
   }
   return entries;
+}
+
+// 实例级变体簇布局应用器（2026-12-16 Lead 裁定：原则 A 整体应用，先行于适配链）：
+// 带 lang 变体的实例在外语页整体按变体布局——所有子元素位置/尺寸跟随变体，
+// 实例尺寸与锚点不变（导航整实例 CENTER 占满屏宽，簇在实例内相对移动天然满足
+// 「靠右锚向左扩」）。碰撞（变体布局后与未随簇移动的可见兄弟重叠）拦下报人。
+// 定位口径与成品 CSS 一致：绝对定位元素按最近被 trace 的设计祖先上下文写 left/top
+// 增量；copy（flow/grid 布局）用直接设计父上下文的 margin 增量。尺寸差改写为
+// 变体绝对宽高的 rem（/200 口径，与成品根字号一致）。
+function applyVariantClusterLayouts(locale, b3, meta) {
+  if (locale.__clusterApplied) return [];
+  locale.__clusterApplied = true;
+  const applied = [];
+  const domIdOf = new Map();
+  for (const trace of meta.nodes ?? []) {
+    if (trace.nodeId && trace.domId) domIdOf.set(trace.end + ':' + trace.nodeId, trace.domId);
+  }
+  const instanceIds = new Set();
+  for (const trace of meta.nodes ?? []) {
+    const m = /^I?([^;]+);/.exec(trace.nodeId ?? '');
+    if (m) instanceIds.add(trace.end + ':' + m[1]);
+  }
+  for (const key of instanceIds) {
+    const [end, instanceId] = key.split(':');
+    locale.__variantInventories ??= {};
+    if (!(end in locale.__variantInventories)) locale.__variantInventories[end] = payloadJson(b3, endFile(end)).inventory;
+    const inventory = locale.__variantInventories[end];
+    const byId = locale.byEnd?.[end];
+    if (!byId) continue;
+    const layout = variantClusterLayout({ instanceId, inventory, byId, lang: locale.lang, baseLanguage: meta.baseLanguage });
+    if (!layout) continue;
+    if (layout.collisions.length) {
+      throw Object.assign(new Error('实例级变体布局与未随簇移动的可见兄弟碰撞，须人工裁定：' + instanceId + '（' + locale.lang + '）'
+        + layout.collisions.map((c) => c.nodeId + ' 撞 ' + c.withNodeId + ' 重叠 ' + c.overlap.toFixed(1) + ' 设计px').join('；')),
+        { code: 'VARIANT_LAYOUT_COLLISION' });
+    }
+    let count = 0;
+    for (const rule of layout.rules) {
+      const domId = domIdOf.get(end + ':' + rule.nodeId);
+      if (!domId) continue; // 未被 trace 的中间设计节点：无 DOM 元素，后代规则仍按各自上下文生效
+      const parts = [];
+      const dx = rule.dxRem, dy = rule.dyRem;
+      const deltaClause = (value) => (value < 0 ? ' - ' + Math.abs(value).toFixed(6) + 'rem' : ' + ' + value.toFixed(6) + 'rem');
+      if (rule.position === 'absolute') {
+        if (Math.abs(dx) >= 0.0025) parts.push('left:calc(var(--left, 0rem)' + deltaClause(dx) + ')');
+        if (Math.abs(dy) >= 0.0025) parts.push('top:calc(var(--top, 0rem)' + deltaClause(dy) + ')');
+      } else {
+        if (Math.abs(dx) >= 0.0025) parts.push('margin-left:calc(var(--margin-left, 0rem)' + deltaClause(dx) + ')');
+        if (Math.abs(dy) >= 0.0025) parts.push('margin-top:calc(var(--margin-top, 0rem)' + deltaClause(dy) + ')');
+      }
+      if (rule.widthRem != null) parts.push('width:' + rule.widthRem.toFixed(6) + 'rem');
+      if (rule.heightRem != null) parts.push('height:' + rule.heightRem.toFixed(6) + 'rem');
+      if (rule.fontSizeRem != null) parts.push('font-size:' + rule.fontSizeRem.toFixed(6) + 'rem');
+      if (!parts.length) continue;
+      locale.rules.add(localeSelector(locale.tag, domId) + '{' + parts.join(';') + '}');
+      count++;
+    }
+    if (count) applied.push({ id: instanceId, kind: 'variant-cluster-layout', lang: locale.lang, end,
+      rules: count, scale: layout.scale,
+      evidence: '变体簇布局：' + count + ' 条位置/尺寸规则按 ' + locale.lang + ' 变体 × 实例缩放 ' + layout.scale.toFixed(4) });
+  }
+  return applied;
 }
 
 // 实例级变体布局应用器（step 2）：对当前测量仍 broken 的行逐条尝试。
@@ -410,9 +472,15 @@ export async function runEBuild(options = {}) {
         }
       } finally { await context.close(); }
       saveCss();
-      // 用户原则 A（2026-12-15）：带 lang 变体的实例整体按变体走——布局先行应用，
-      // 不再等四步链用尽。resizeNeeded/结构对不上仍拦下报人，不静默扩张。
+      // 用户原则 A（2026-12-15 裁定；2026-12-16 Lead 扩展为整簇）：带 lang 变体的实例
+      // 在外语页整体按变体布局——先行应用，不等四步链用尽。碰撞/结构对不上拦下报人。
+      // 簇布局覆盖实例内所有子元素（含文本框），随后逐条 copy 的旧版变体布局对其跳过。
       for (const locale of locales) {
+        const clusterApplied = applyVariantClusterLayouts(locale, b3, meta);
+        if (clusterApplied.length) {
+          locale.lists.adjustments.push(...clusterApplied);
+          saveCss();
+        }
         const eagerApplied = applyVariantInstanceLayouts(locale, null, b3, meta, { eager: true });
         if (eagerApplied.length) {
           locale.lists.adjustments.push(...eagerApplied);
