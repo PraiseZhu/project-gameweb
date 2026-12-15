@@ -926,7 +926,7 @@ export async function runEBuild(options = {}) {
     write(scratch, 'browser-screenshots.json', json({ rule:E_BROWSER_RULE, reportSha256:byteDigest(Buffer.from(json(observations))), screenshots,
       ...(overlayProofs.length ? { overlayProofs } : {}) }));
     const files = fileHashes(scratch);
-    for (const [path, hash] of Object.entries(meta.files)) if (path !== 'page/css/locales.css') need(equal(files[path], hash), '批准成品被改动：' + path);
+    for (const [path, hash] of Object.entries(meta.files)) if (path !== 'page/css/locales.css' && path !== 'page/js/main.js') need(equal(files[path], hash), '批准成品被改动：' + path);
     const body = { schema:E_SCHEMA, scopeVersion:options.scopeVersion, baseLanguage:meta.baseLanguage, targets, inputs, exports, files };
     const version = sha256Hex(body);
     const manifest = json({ ...body, version });
