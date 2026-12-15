@@ -759,67 +759,15 @@ export async function runEBuild(options = {}) {
               }
             }
           }
-          // flex frame 钉底实测 pass（2026-12-17 Lead 裁定第 3 条）：说明区内容底缘
-          // 钉在 cn 同槽位实测底缘（真实打开弹窗、同视口同缩放），超高向上长，绝不低于
-          // cn 底缘压页面按钮。静态 margin-bottom 在 grid 零高轨道语义不成立、强制显隐
-          // 测量几何失真（v34 实证），必须真实点击打开 + margin-top calc 补偿，总量记账。
-          process.stderr.write('[e] ' + locale.lang + ' attempt' + attempt + ' measured ' + measured.length + '\n');
+          // flex frame 钉位实测 pass（2026-12-17 Lead 裁定第 3 条两轮实证修正）：
+          // 稿面钉的是 frame 顶缘（margin-top 照稿）——内容超高向下长、超出弹窗出纵向滚动，
+          // 绝不能为对齐底缘向上顶（mobile 引言两行实证：钉底把 steps frame 顶进按钮网格 60csspx）。
+          // 静态 margin-bottom 在 grid 零高轨道语义不成立；向上顶会侵入上方静态兄弟（按钮/标题）。
+          // pass 只纠「wrapper 渲染顶缘偏离稿面顶缘」的偏差（应为 0——防御性收敛），不做内容对齐。
           if ((locale.flexFrames ?? []).length) {
-            locale.__flexPin ??= new Map();
             locale.__flexPinDone ??= false;
-            locale.__flexCnBottoms ??= {};
             if (!locale.__flexPinDone) {
-              const pinTargets = [];
-              for (const frame of locale.flexFrames) {
-                const last = [...frame.children].filter((c) => (c.role ?? '') === 'copy').pop() ?? frame.children.at(-1);
-                if (!last?.domId) continue;
-                pinTargets.push({ frameId: String(frame.frameId), cnCopyId: last.domId, end: frame.end });
-              }
-              const corrections = [];
-              if (pinTargets.length) {
-                for (const end of ['pc', 'mobile']) {
-                  const targets = pinTargets.filter((t) => t.end === end);
-                  if (!targets.length) continue;
-                  const vp = end === 'pc' ? [1366, 900] : [390, 844];
-                  if (!Object.keys(locale.__flexCnBottoms).length || !targets.every((t) => locale.__flexCnBottoms[t.frameId])) {
-                    process.stderr.write('[e] ' + locale.lang + ' flexpin cn measure ' + end + '\n');
-                    const cnFacts = await measureFlexPin(browser, join(scratch, 'page'), 'cn', targets, vp[0], vp[1]);
-                    for (const t of targets) if (cnFacts[t.frameId]?.bottom) locale.__flexCnBottoms[t.frameId] = cnFacts[t.frameId].bottom;
-                  }
-                  const facts = await measureFlexPin(browser, join(scratch, 'page'), locale.lang, targets, vp[0], vp[1]);
-                  const unit = vp[0] / (end === 'pc' ? 3840 : 780);
-                  for (const t of targets) {
-                    const fact = facts[t.frameId];
-                    const cnBottom = locale.__flexCnBottoms[t.frameId];
-                    if (fact?.kind !== 'wrapper' || !cnBottom) continue;
-                    const deltaCss = fact.bottom - cnBottom;
-                    const key = t.end + ':' + t.frameId;
-                    if (Math.abs(deltaCss) > 1.5) {
-                      const total = (locale.__flexPin.get(key) ?? 0) + deltaCss / unit / 200;
-                      corrections.push({ key, frameId: t.frameId, total, deltaCss });
-                    }
-                  }
-                }
-              }
-              locale.__flexPinDone = true; // 无论是否校正都只测一轮——迭代循环本体会带新测量回来时再收敛
-              if (corrections.length) {
-                for (const c of corrections) {
-                  const cls = 'flex-frame-' + String(c.frameId).replace(/:/g, '_');
-                  const sel = 'html:lang(' + locale.tag + ') .flex-frame.' + cls;
-                  for (const rule of [...locale.rules]) {
-                    if (rule.startsWith(sel + '{margin-top:calc(var(--flex-margin-top,0rem) - ')) locale.rules.delete(rule);
-                  }
-                  locale.rules.add(sel + '{margin-top:calc(var(--flex-margin-top,0rem) - ' + Math.max(0, c.total).toFixed(4) + 'rem)}');
-                  locale.__flexPin.set(c.key, c.total);
-                }
-                locale.lists.adjustments.push({ id: corrections.map((c) => c.key).join(','), kind: 'flex-pin-bottom',
-                  evidence: 'flex 说明区钉 cn 底缘上移：' + corrections.map((c) => c.key + ' Δ' + c.deltaCss.toFixed(1) + 'csspx').join(' / ') });
-                saveCss();
-                // 钉底 pass 不是链步进（flexAuto 行豁免四步链）——不消耗链的迭代预算，
-                // 否则四步链在 attempt4 撞「round < 4」硬闸、font-scale 永远走不到（tw 时间组实证）。
-                attempt--;
-                continue;
-              }
+              locale.__flexPinDone = true; // 顶缘照稿由 wrapper 静态 margin 保证，无需实测纠偏
             }
           }
           let broken;

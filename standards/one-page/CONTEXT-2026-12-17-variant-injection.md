@@ -47,3 +47,10 @@ locale-variant-dom.mjs（按钮文本 nowrap）。
 1. **母语弹窗原文取字**（commit ce05ab6）：open-modal langTargets 命中的弹窗是该语言的母语稿——稿面原文即定稿，不走译文表也不落虚线兜底。此前预约弹窗（无译文的母语稿）整窗虚线是误判。只有既非母语弹窗、又无变体、表里也没有的行才保留虚线并逐条上报。
 2. **订阅弹窗引言缺译文**（裁定 2 查实）：引言 copy（pc 1944:12360 / mobile 1944:12848）在译表 pending 区，missingLanguages=tw/en/kr，稿面无该语言变体——虚线是裁定 1 的合法兜底，已逐条上报 Lead。
 3. **flex 说明区钉底缘改实测驱动**（commit ce05ab6）：静态 margin-bottom 负值钉底在 grid 零高轨道里语义不成立（grid 外边距不收容偏移），废；改实测驱动 margin-top calc 负补偿：外语内容底缘钉在 cn 同槽位实测底缘（同视口同缩放），超高向上长，绝不低于 cn 底缘压页面按钮。总量记账重写不叠加。wrapper 的 margin-top 经 --flex-margin-top 变量承载，pass 生成 calc 规则。
+
+## 追加二（2026-12-17 深夜，三条裁定落地过程实证）
+
+1. **母语弹窗原文取字生效**（ce05ab6）：open-modal langTargets 命中的弹窗稿面原文直接渲染，rsvp 预约弹窗虚线消除（PRE-REGISTER/输入/勾选/确认全部为稿面母语文）。
+2. **运行时 langTargets 五码归一**（57cb4d0 + 9021240）：BCP-47 config.language（zh-TW/ko）直查五码键（tw/kr）永不命中——tw/kr 弹窗根本点不开，运行时与 e-check 审计同型修复。E 构建重印 main.js 运行时（C2 冻结快照不随源码修复更新，60a0f91/2ef6f11/c7e7858/af51b9e），豁免成品漂移闸。
+3. **钉底 pass 废除**（两轮实证）：第一轮静态 margin-bottom 在 grid 零高轨道语义不成立；第二轮实测钉底缘在 mobile 把 steps frame 顶进按钮网格 60csspx（引言 en 两行、钉 cn 单行底缘向上顶）。裁定的「不压页面按钮」由 overlay-content 既有滚动天然满足，不需要底缘对齐——恢复钉顶缘照稿、内容向下长、超出出滚动。
+4. **迭代预算修复**（625fcd5）：pass continue 消耗链迭代，font-scale 永远走不到——attempt-- 回退。
