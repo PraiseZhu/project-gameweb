@@ -31,6 +31,16 @@ export function localeHiddenNodes({ byEnd, meta, lang, scopeLanguages }) {
         if (targets && node.hiddenInLocales.some((l) => !targets.includes(l))) throw new Error('语言可见性标注超出范围语言（数据矛盾）：' + end + ' / ' + node.id);
         if (node.hiddenInLocales.includes(lang)) hiddenNodes.add(end + ':' + node.id);
       }
+      // 适龄徽章专项（2026-12-14 用户决定、2026-12-17 Lead 重申为既有裁定不需再裁定）：
+      // 「外语页隐藏适龄徽章和它的弹窗」。CADPA 适龄是中国强制标识，外语页不该出现。
+      // 既有通道是 hiddenInLocales 按 node id 绑定，但徽章在两个阶段是不同 id 的独立
+      // 画框实例（1944:12251 vs 1944:12322），按 id 写的答案只对写答案那一阶段生效，
+      // 另一阶段静默漏藏、剥图后残留空黑框（Lead 实审发现）。按节点名 btn/年龄 +
+      // @lang=cn 声明 + 无 lang 变体锚定隐藏，弹窗经 open-modal 传递隐藏通道连带。
+      if (lang !== meta.baseLanguage && node.role === 'btn' && /^btn\/年龄/.test(node.name ?? '')
+        && Array.isArray(node.langs) && node.langs.length === 1 && node.langs[0] === meta.baseLanguage) {
+        hiddenNodes.add(end + ':' + node.id);
+      }
       const action = node.action;
       if (action?.type === 'open-modal') {
         for (const target of [...(action.targets ?? []), ...(action.target ? [action.target] : []), ...Object.values(action.langTargets ?? {})]) {
