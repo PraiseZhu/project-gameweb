@@ -799,7 +799,9 @@ function uniqueByLangMaps(hits) {
     // 「照翻译表原样用」。换行归一相等即视为同一译法；写回仍用各自行原文）。
     const normalized = {};
     for (const [lang, text] of Object.entries(hit.byLang ?? {})) {
-      normalized[lang] = String(text).replace(/\r\n?/g, '\n').split('\n').map((line) => line.trim()).filter(Boolean).join('\n');
+      // 全剥空白：换行/空格在译文里不承载分组语义（sheet 同行不同行仅差换行或空格
+      // 是导出/录入口音），写回不受影响——并组只是避免同一译法出卡问人。
+      normalized[lang] = String(text).replace(/\s+/g, '');
     }
     const key = canonicalJson(normalized);
     if (!seen.has(key)) seen.set(key, []);
