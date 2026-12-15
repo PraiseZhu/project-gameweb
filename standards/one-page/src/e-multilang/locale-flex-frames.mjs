@@ -34,8 +34,10 @@ export function collectModalFlexFrames({ end, inventory, byId }) {
     // (c) ancestorIds 链上有 role='modal'——ancestorIds 由近及远（父在前）。
     const ancestors = (node.ancestorIds ?? []).map((id) => lookup.get(id)).filter(Boolean);
     if (!ancestors.some((ancestor) => ancestor.role === 'modal')) continue;
-    // grpBox：最近 role='grp' 或 'modal' 的祖先 box。
-    const grpAncestor = ancestors.find((ancestor) => ancestor.role === 'grp' || ancestor.role === 'modal');
+    // grpBox：最近 role='grp' 或 'modal' 的祖先 box。ancestorIds 由远及近
+    //（页框在前、直接父在后——实证 frame 12354 的链是 [页框, modal, grp]），
+    // find 会命中 modal 而非 grp，margin 坐标系错位 0.88rem 致内容溢出。倒序取最近。
+    const grpAncestor = [...ancestors].reverse().find((ancestor) => ancestor.role === 'grp' || ancestor.role === 'modal');
     if (!grpAncestor?.box) continue;
     // 直接 children（含实例子节点原始 id）。
     const directChildren = nodes.filter((item) => item.parentId === node.id);
