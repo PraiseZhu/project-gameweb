@@ -24,12 +24,15 @@ function makeTree({ grpX = 1735, grpW = 1900, siblingX = 2759, siblingW = 304, s
   return { text, date, vbox, sib, hbox, grp, byId };
 }
 
-test('HUG 放下：上限 = 兄弟左缘减间距 与 grp 左缘 的包络（真实稿面数值）', () => {
+test('HUG 放下：居中对称钳制——上限止于较近一侧包络边（2026-12-16 实证修复）', () => {
   const { text, byId } = makeTree();
   const c = hugHorizontalCeiling(text, byId);
   assert.equal(c.fixedAncestor, 'grp');
   // rightEdge = min(1735+1900=3635, 2759-163=2596) = 2596；leftEdge = 1735
-  assert.equal(c.maxWidth, 2596 - 1735);
+  // center = 2359.5+92 = 2451.5；右余量 2596-2451.5 = 144.5 < 左余量 716.5
+  // 对称钳制：maxWidth = 2×min(716.5, 144.5) = 289——不是全包络 861。
+  // 旧口径放行的墨迹越界压邻居正是 Lead 2026-12-16 审查拦下的 pc 时间组重叠。
+  assert.equal(c.maxWidth, 2 * (2596 - 2451.5));
   assert.equal(c.direction, 'both');
 });
 
@@ -44,7 +47,36 @@ test('居中方向来自 HORIZONTAL 父的 primaryAxisAlignItems: CENTER', () =>
 test('碰撞边界收紧：兄弟更近时上限跟着小', () => {
   const { text, byId } = makeTree({ siblingX: 2500 });
   const c = hugHorizontalCeiling(text, byId);
-  assert.equal(c.maxWidth, (2500 - 163) - 1735);
+  // rightEdge = 2500-163 = 2337，center 2451.5 已在右缘之外——对称余量 max(0, …)=0。
+  // 这不是「收紧跟着小」的普通情形而是设计已越界；上限如实归零，让链立刻暴露，
+  // 不再按 602 全包络放行把墨迹画进兄弟区。
+  assert.equal(c.maxWidth, 0);
+  // 普通收紧：sibling 稍远但不对称时按近侧余量对称翻倍
+  const c2 = hugHorizontalCeiling(text, makeTree({ siblingX: 2650, siblingW: 304 }).byId);
+  // rightEdge = 2650-163 = 2487；右余量 2487-2451.5 = 35.5 → maxWidth 71
+  assert.equal(c2.maxWidth, 2 * (2487 - 2451.5));
+});
+
+test('HUG 通道烘焙分隔线收紧：pc 时间组标题不再跨线（Lead 2026-12-16 审查）', () => {
+  const { text, byId, grp } = makeTree();
+  // grp 内一张满铺 IMAGE 背景（img/时间背景型），分隔线烘焙在 x2686（两卡片之间）
+  const bg = { id: 'bgimg', type: 'FRAME', parentId: 'grp', ancestorIds: ['grp'],
+    box: { x: 1619, y: 3062, w: 1900, h: 198 },
+    style: { fills: [{ type: 'IMAGE' }] }, layout: {} };
+  byId.set('bgimg', bg);
+  // 分隔线在节点中心右侧：rightBound 收紧到 2686 - 间隙。稿面最近兄弟帧间距：
+  // grp 子元素只有 bgimg 与 hbox——hbox x2307 w756 跨分隔线两侧不构成 gap 证据 → nearGap 0。
+  const scan = (n) => (n.id === 'bgimg' ? [{ x: 2686, width: 2, deviation: 114 }] : null);
+  const c = hugHorizontalCeiling(text, byId, { dividerScan: scan });
+  // 无扫描时右界 2596；分隔线 2686 更靠右不进一步收紧（界已更小）——
+  // 真正收紧场景：sibling 移远让包络越过分隔线时，分隔线成为更近的界。
+  const far = makeTree({ siblingX: 3500, siblingW: 304 });
+  far.byId.set('bgimg', { ...bg });
+  const c2 = hugHorizontalCeiling(far.text, far.byId, { dividerScan: scan });
+  // 无分隔线时 rightEdge = min(3635, 3500-163) = 3337，对称余量 2×(3337-2451.5)=1771；
+  // 有分隔线 rightBound = 2686 - 0 = 2686 → rightEdge 2686，余量 2×(2686-2451.5)=469。
+  assert.equal(c2.maxWidth, 2 * (2686 - 2451.5));
+  assert.ok(c2.maxWidth < 2 * (3337 - 2451.5), 'divider must tighten beyond sibling envelope');
 });
 
 test('FIXED 节点不可长（行为不变）', () => {

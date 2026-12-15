@@ -82,10 +82,25 @@ export function planAdjustments(locale, observations, round) {
   // 遮挡但无溢出：排版链修不了（z 序/美术压字/定位错）——按原硬闸语义拦下。
   // 有溢出的遮挡放行给链：缩字号/换行收敛溢出后重测，遮挡随溢出自愈则通过，
   // 收敛后仍遮挡会在下一轮以「遮挡但无溢出」形态在此拦下，语义不丢。
-  need(broken.some((row) => row.overflow) || !broken.some((row) => row.occluded),
-    '外语文案被遮挡：' + broken.filter((row) => row.occluded).map((row) => row.id).join(', '));
+  // 组级遮挡闸（2026-12-16 定稿）：逐组建模——组内全是遮挡无溢出，链无可修（z 序/
+  // 美术压字/定位错），按原硬闸语义拦下；组内有溢出行时遮挡行随组进链，溢出收敛后
+  // 重测，遮挡自愈即过、仍遮挡则下一轮在此以纯遮挡组形态拦下，语义不丢。
+  {
+    const groups = fitGroups([...byId.values()]);
+    const pureOccludedIds = [];
+    for (const group of groups) {
+      const occludedRows = group.filter((row) => row.occluded);
+      if (occludedRows.length && !group.some((row) => row.overflow)) pureOccludedIds.push(...occludedRows.map((row) => row.id));
+    }
+    need(!pureOccludedIds.length, '外语文案被遮挡：' + pureOccludedIds.join(', '));
+  }
   need(round < 4, '排版适配链四步用尽仍溢出（轮次耗尽）：' + broken.map((row) => row.id).join(', '));
   locale.fitStep ??= new Map();
+  // 链输入含溢出行与同组遮挡行（2026-12-16 两轮实证定稿）：遮挡行的排版病灶经常真实存在
+  // 但 measure 的 ceiling 放行使它不标 overflow（modal 日历说明：纵向 ceiling 按「下方无物」
+  // 放宽，5 行墨迹实际压到上方按钮——静态导出没有 reflow，行数增长无处安放，唯一出路是
+  // box-grow 变宽减行数或缩字号）。v7 实证：遮挡行进链后 box-grow 收敛、遮挡自愈、E 通过；
+  // 纯溢出过滤的 v8 反致同一行永卡硬闸。纯遮挡组（组内无任何溢出行）仍由上方硬闸拦下。
   for (const group of fitGroups([...byId.values()]).filter((rows) => rows.some((row) => row.overflow || row.occluded))) {
     need(!group.some((row) => row.locked), '排版组包含手调锁定对象：' + group.map((row) => row.id).join(', '));
     // 组内同步推进：取组里最慢的步号（已推进过的行不重复应用）。

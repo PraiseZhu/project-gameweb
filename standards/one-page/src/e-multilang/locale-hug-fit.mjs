@@ -49,7 +49,7 @@ export function isHugNode(node, axis) {
  * }}
  *  maxWidth：节点内容盒最多可长到的设计宽度（不是盒子最终宽，是上限）
  */
-export function hugHorizontalCeiling(node, byId) {
+export function hugHorizontalCeiling(node, byId, { dividerScan = null } = {}) {
   if (!node?.box || !FINITE(node.box.w) || !FINITE(node.box.x)) return null;
   if (!isHugNode(node, 'w')) return null;
   // 向上走祖先链：收集 auto-layout 父内的兄弟占位；在最近的宽度 FIXED（或自由容器
@@ -106,6 +106,35 @@ export function hugHorizontalCeiling(node, byId) {
   // left：offsetInFixed + nodeW - leftReserve
   const nodeW = node.box.w;
   const nodeAbsRight = nodeAbsX + nodeW;
+  // 烘焙分隔线（2026-12-16 Lead 审查补刀）：与 invisibleContainerCeiling 同型——
+  // HUG 行此前完全绕开分隔线扫描，pc 时间组居中标题跨线压邻居（实测 en 两标题
+  // ink 重叠 37px）。背景条带里的薄竖线是真实可见边界，增长上限必须止于分隔线。
+  if (dividerScan) {
+    const imageNodes = [fixedAncestor, ...[...byId.values()].filter((n) => n.parentId === fixedAncestor.id || (n.ancestorIds ?? []).includes(fixedAncestor.id))]
+      .filter((n) => (n.style?.fills ?? []).some((fill) => fill?.type === 'IMAGE'))
+      .filter((n) => Number.isFinite(n.box?.w) && Number.isFinite(fixedBox.w) && n.box.w >= fixedBox.w * 0.5);
+    const scan = imageNodes.flatMap((n) => dividerScan(n) ?? []);
+    if (scan.length) {
+      const nodeCx = nodeAbsX + nodeW / 2;
+      for (const divider of scan) {
+        if (!Number.isFinite(divider?.x)) continue;
+        const dx = divider.x;
+        const nearGap = (() => {
+          const siblings = childrenOf(fixedAncestor, byId);
+          let best = null;
+          for (const sib of siblings) {
+            if (!Number.isFinite(sib?.box?.x) || !Number.isFinite(sib?.box?.w)) continue;
+            const sx0 = sib.box.x, sx1 = sib.box.x + sib.box.w;
+            if (sx0 >= dx) { const g = sx0 - dx; if (best == null || g < best) best = g; }
+            else if (sx1 <= dx) { const g = dx - sx1; if (best == null || g < best) best = g; }
+          }
+          return best != null && best >= 1 ? best : 0;
+        })();
+        if (dx > nodeCx) rightBound = Math.min(rightBound, dx - nearGap);
+        else if (dx < nodeCx) leftBound = Math.max(leftBound, dx + nearGap);
+      }
+    }
+  }
   // 右向硬边界 = min(fixed 右缘, 兄弟最近左缘)；左向同理。
   const rightEdge = Math.min(fixedBox.x + fixedBox.w, rightBound);
   const leftEdge = Math.max(fixedBox.x, leftBound);
@@ -117,7 +146,14 @@ export function hugHorizontalCeiling(node, byId) {
   } else if (direction === 'left') {
     maxWidth = nodeAbsRight - leftEdge;
   } else {
-    maxWidth = rightEdge - leftEdge;
+    // 居中双向增长的对称钳制（2026-12-16 Lead 审查实证修复）：此前取整个包络宽
+    // rightEdge-leftEdge，但 box-grow 的 margin 补偿是「绕原中心对称外扩」——节点
+    // 不在包络正中时，全宽放行会让墨迹越过较近一侧边界压到邻居（实测 pc en 时间组：
+    // center 2451.5 右余量仅 144.5，861 全宽放行后 ink 右缘 2882 越界 286px 压上
+    // 右侧标题，两标题重叠 37px，而 measure 只查 ink.width ≤ limitW 不查位置）。
+    // 正解：双向各至多长到 min(左余量, 右余量)，即 2×min(center-left, right-center)。
+    const center = nodeAbsX + nodeW / 2;
+    maxWidth = 2 * Math.max(0, Math.min(center - leftEdge, rightEdge - center));
   }
   return {
     maxWidth: Math.max(0, maxWidth),

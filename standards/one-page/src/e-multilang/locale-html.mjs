@@ -203,7 +203,7 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
         const instHug = hugInstanceCeilingForRow({ nodeId: trace.nodeId, inventory: inventories[trace.end], byId: byEnd[trace.end] });
         if (instHug) return instHug;
       }
-      const hc = hugHorizontalCeiling(node, byEnd[trace.end]);
+      const hc = hugHorizontalCeiling(node, byEnd[trace.end], { dividerScan: dividerScan ? (imageNode) => dividerScan(imageNode, trace.end) : null });
       if (hc) {
         const vc = hugVerticalCeiling(node, byEnd[trace.end]);
         return { maxWidth: hc.maxWidth, direction: hc.direction, envelope: hc.envelope, evidence: hc.evidence,
@@ -316,7 +316,11 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
   // domId 归并：隐藏的清单节点映射到成品 domId（含连带隐藏的弹层根）。
   const hiddenDomIds = [];
   for (const key of hiddenNodeKeys) {
-    const [end, nodeId] = key.split(':');
+    // 键是 end + ':' + nodeId，而 figma nodeId 自带冒号（1944:12251）——split(':')
+    // 会把 nodeId 截成 '1944' 永远查不到 trace，整列 hiddenDomIds 静默为空、
+    // 外语页该藏的元素一个都没藏（2026-12-16 Lead 审出：适龄徽章外语页仍显示）。
+    const sep = key.indexOf(':');
+    const end = key.slice(0, sep), nodeId = key.slice(sep + 1);
     const trace = meta.nodes.find((item) => item.end === end && item.nodeId === nodeId);
     if (trace?.domId) hiddenDomIds.push(trace.domId);
   }
