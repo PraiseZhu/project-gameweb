@@ -237,3 +237,16 @@ test('attach inserts the extra element and keeps the link in config', () => {
   assert.equal(config.variantLinks['en/SET/gamma'].href, 'https://example.test/out');
   assert.ok(attached.rules.length > 0);
 });
+test('配对保留项带外语几何重定位数据（整行外语宽度不同时不挤压）', () => {
+  const { instance, inventory, byId } = buttonFixture();
+  const plan = planLocaleVariantDom({
+    end: 'pc', lang: 'en', baseLanguage: 'cn', inventory, byId, linkConfig: {}, behaviors: [],
+  });
+  const keptBeta = plan.kept.find((item) => item.cnName === 'btn/beta');
+  assert.ok(keptBeta, 'kept beta missing');
+  assert.ok(keptBeta.repositionLayout, '保留项缺重定位布局');
+  assert.ok(Number.isFinite(keptBeta.repositionLayout.marginLeftRem), '重定位 margin-left 缺失');
+  // 外语 beta 在变体里 x=120（相对变体根 0 起点内），简中里是 x=120/100 宽——
+  // 重定位值必须反映外语变体坐标而非简中原位
+  assert.ok(keptBeta.hostDomId, 'hostDomId 缺失');
+});

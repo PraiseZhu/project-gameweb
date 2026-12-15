@@ -302,6 +302,12 @@ function diffListItems(cnNode, langNode, cnIndex, langIndex, ctx) {
         note: NAME_NOTE,
       });
     }
+    // 外语变体几何重定位（2026-12-17 实审发现日历按钮重叠）：整行外语宽度与 cn 不同
+    // （cn 3 键 1100px vs 外语 4 键 1491px），配对保留的子项若仍躺 cn 绝对坐标，
+    // 会和按外语几何注入的新子项（outlook/google）挤在一起。变体几何才是真源
+    // （原则 A 同源：注入与保留都必须按变体自己的排布），对保留项输出重定位规则。
+    const repositionLayout = pair.lang.box && ctx.rootBox
+      ? layoutOf(pair.lang, ctx.rootBox, ctx.scale, ctx.shift) : null;
     ctx.kept.push({
       sourceId: pair.lang.id,
       cnId: pair.cn.id,
@@ -313,6 +319,9 @@ function diffListItems(cnNode, langNode, cnIndex, langIndex, ctx) {
       interaction: action ? 'reused' : 'none',
       action: action ? JSON.parse(JSON.stringify(action)) : null,
       instanceId: ctx.instanceId,
+      hostDomId: ctx.hostDomId,
+      end: ctx.end,
+      repositionLayout,
     });
   }
   for (const child of langKids) {
@@ -389,8 +398,15 @@ function planInstance(input, instance) {
       note: '变体内容超出宿主实例框，按约束方向锚定平移。',
     });
   }
+  // 坐标系统一（2026-12-17 日历行实证）：注入与保留的元素坐标必须与簇布局
+  // （locale-variant-fit.variantClusterLayout）同口径——变体根相对坐标×实例缩放。
+  // 早先 constraintAnchorShift 注入额外平移，但簇布局/设计稿都不含此平移，
+  // 成品行宿主也按变体几何不动——两套坐标叠加后注入的 outlook/google 与保留的
+  // apple/微软系统性错位挤压（x 差恰好等于 2×shift）。宿主位置属「变体实例布局」
+  // 责任面，注入体系不再重复搬动。
+  const nullShift = { xRem: 0, yRem: 0, dxDesign: 0, dyDesign: 0 };
   const ctx = {
-    shift,
+    shift: nullShift,
     fullReplace: host.set.name === 'list/社媒按钮',
     end: input.end ?? 'pc',
     lang,
@@ -627,6 +643,17 @@ export function attachLocaleVariantDom({ html, configSource, locale, b3, meta, l
     return { html, configSource: baseConfig, rules: [], records: plan.records, imagePlans: plan.imagePlans, plan };
   }
   const rendered = renderVariantFragments(plan, locale.tag);
+  // 配对保留项的外语几何重定位：节点已编进 cn DOM（cnId 是页面实例化后的复合法定 id，
+  // 与 c-page-render 的 domid 生成式一致可逆算），在变体坐标系内按变体排布绝对定位。
+  for (const kept of plan.kept ?? []) {
+    if (!kept.repositionLayout || !kept.cnId || !kept.end) continue;
+    const role = kept.name?.startsWith('btn/') ? 'btn' : 'panel';
+    // cnId 是变体树内的原始子节点 id；编进页面 DOM 的是实例映射复合 id I<实例>;<子>。
+    const compositeId = 'I' + kept.instanceId + ';' + kept.cnId;
+    const cnDomId = role + '-' + sha256Hex([kept.end, 'page', compositeId]).slice(0, 16);
+    const extra = kept.name?.startsWith('btn/') ? ';align-items:center;justify-content:center;display:flex' : '';
+    rendered.rules.push(ruleFor(locale.tag, cnDomId, kept.repositionLayout, extra || undefined) + '/* variant-kept-reposition */');
+  }
   let next = html;
   const records = plan.records.slice();
   for (const host of rendered.hosts) {
