@@ -136,7 +136,7 @@ test('link config fills a slot without moving geometry or baking the href into h
   assert.deepEqual(rendered.variantLinks[linked.additions[0].slotId], { href: 'https://example.test/out' });
 });
 
-test('same-name icons match by variant key and a new icon is drawn without an action', () => {
+test('social list fully replaces by variant: no ordinal pairing, cn icons absent, all foreign icons injected (2026-12-17 Lead 裁定)', () => {
   const icon = (id, parentId, key, x, y) => frame(id, parentId, 'btn/mark', x, y, 158, 158, {
     type: 'INSTANCE', role: 'btn', visualFingerprint: 'fp-' + id,
     componentProperties: { 'Property 1': { value: key, type: 'VARIANT' } },
@@ -149,17 +149,23 @@ test('same-name icons match by variant key and a new icon is drawn without an ac
     inventory: setInventory(cn, en, { w: 316, h: 158 }, { w: 474, h: 158 }, 'list/社媒按钮'),
     byId: new Map([[instance.id, instance]]), instanceId: instance.id,
   });
-  assert.equal(plan.additions.length, 1);
-  assert.equal(plan.additions[0].variantKey, 'Property 1=green');
-  assert.equal(plan.additions[0].interaction, 'none');
-  assert.equal(plan.additions[0].layout.marginLeftRem, 316 / 200);
-  assert.equal(plan.kept.length, 2);
+  // 整体替换：三个外语图标（blue/red/green）全部注入，不做序号配对、不留 kept
+  assert.equal(plan.additions.length, 3);
+  assert.equal(plan.kept.length, 0);
+  assert.equal(plan.absent.length, 2);
+  assert.equal(plan.absent.every((item) => item.fullReplace), true);
+  const green = plan.additions.find((item) => item.variantKey === 'Property 1=green');
+  assert.ok(green);
+  assert.equal(green.interaction, 'none');
+  assert.equal(green.layout.marginLeftRem, 316 / 200);
+  const tapRed = plan.additions.find((item) => item.variantKey === 'Property 1=red');
+  assert.equal(tapRed.layout.marginLeftRem, 158 / 200);
   const rendered = renderVariantFragments(plan, 'en');
   assert.equal(rendered.hosts[0].html.startsWith('<img'), true);
   assert.equal(rendered.hosts[0].html.includes('data-action'), false);
-  assert.equal(plan.additions[0].imagePlan.path, variantAssetPath({ end: 'pc', scope: 'component-set:SET', nodeId: 'EN-G' }));
-  assert.equal(toAssetExportPlans(plan)[0].nodeId, 'EN-G');
-  assert.equal(toAssetExportPlans(plan)[0].visualFingerprint, 'fp-EN-G');
+  assert.equal(green.imagePlan.path, variantAssetPath({ end: 'pc', scope: 'component-set:SET', nodeId: 'EN-G' }));
+  assert.equal(toAssetExportPlans(plan).length, 3);
+  assert.equal(toAssetExportPlans(plan).find((item) => item.nodeId === 'EN-G').visualFingerprint, 'fp-EN-G');
 });
 
 test('non-left anchor is recorded and still uses variant rem', () => {

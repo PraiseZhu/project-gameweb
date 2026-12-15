@@ -7,7 +7,7 @@ import { localeConfig, parseConfig, payloadJson } from './locale-html.mjs';
 import { endFile } from '../handoff-check.mjs';
 import { localeSelector } from './locale-css-fit.mjs';
 import { sha256Hex } from '../canonical.mjs';
-import { normalizeCopyText, variantBoxRem, variantDesignPxToRem, variantInstanceScale } from './locale-variant-fit.mjs';
+import { normalizeCopyText, variantBoxRem, variantDesignPxToRem, variantInstanceScale, VARIANT_DESIGN_PX_PER_REM } from './locale-variant-fit.mjs';
 
 const SHAPE = new Set(['VECTOR', 'RECTANGLE', 'ELLIPSE', 'LINE', 'STAR', 'POLYGON', 'BOOLEAN_OPERATION', 'IMAGE']);
 const NAME_NOTE = '以文字内容为准，不以节点名为准';
@@ -141,10 +141,31 @@ function makeDomId(end, lang, nodeId) {
   return 'vdom-' + sha256Hex([end, lang, nodeId]).slice(0, 16);
 }
 
-function layoutOf(node, origin, scale) {
+function layoutOf(node, origin, scale, shift) {
   const placed = variantBoxRem(node.box, origin, scale);
+  if (shift?.xRem) placed.marginLeftRem += shift.xRem;
+  if (shift?.yRem) placed.marginTopRem += shift.yRem;
   const fontSize = node.text?.fontSize ?? node.fontSize;
   return { ...placed, fontSizeRem: Number.isFinite(fontSize) ? variantDesignPxToRem(fontSize, scale) : null };
+}
+
+// 通用约束锚定（2026-12-17 Lead 集成清单第 2 条）：LEFT/RIGHT/CENTER × TOP/CENTER/BOTTOM。
+// 外语变体内容宽/高（×实例缩放后）超过宿主实例框时，多出来的部分按约束方向落在
+// 哪一侧由 constraints 决定：RIGHT 锚向左长、CENTER 双向均分、LEFT 向右长；纵向同理。
+// 这正是简中实例在父布局里的语义，注入的变体内容遵循同一方向才不会单边压邻居。
+export function constraintAnchorShift({ instance, variantRoot, scale }) {
+  const pick = (excess, edge) => {
+    if (!(excess > 0.5)) return 0;
+    if (edge) return -excess;
+    return -excess / 2;
+  };
+  const horizontal = instance?.layout?.constraints?.horizontal ?? 'LEFT';
+  const vertical = instance?.layout?.constraints?.vertical ?? 'TOP';
+  const excessW = (variantRoot?.box?.w ?? 0) * scale - (instance?.box?.w ?? 0);
+  const excessH = (variantRoot?.box?.h ?? 0) * scale - (instance?.box?.h ?? 0);
+  const dxDesign = horizontal === 'LEFT' ? 0 : pick(excessW, horizontal === 'RIGHT');
+  const dyDesign = vertical === 'TOP' ? 0 : pick(excessH, vertical === 'BOTTOM');
+  return { xRem: dxDesign / VARIANT_DESIGN_PX_PER_REM, yRem: dyDesign / VARIANT_DESIGN_PX_PER_REM, dxDesign, dyDesign };
 }
 
 function textNodeIds(node, byParent) {
@@ -190,7 +211,7 @@ function buildAddition(node, index, ctx) {
     variantKey,
     slotId,
     scale: ctx.scale,
-    layout: layoutOf(node, ctx.rootBox, ctx.scale),
+    layout: layoutOf(node, ctx.rootBox, ctx.scale, ctx.shift),
     interaction: action ? 'reused' : 'none',
     action: action ? JSON.parse(JSON.stringify(action)) : null,
     link: null,
@@ -199,7 +220,7 @@ function buildAddition(node, index, ctx) {
       domId: makeDomId(ctx.end, ctx.lang, item.id),
       sourceId: item.id,
       text: String(item.text?.characters ?? item.characters ?? ''),
-      layout: layoutOf(item, node.box, ctx.scale),
+      layout: layoutOf(item, node.box, ctx.scale, null),
     })),
     domId: makeDomId(ctx.end, ctx.lang, node.id),
   };
@@ -215,6 +236,26 @@ function diffListItems(cnNode, langNode, cnIndex, langIndex, ctx) {
   }
   const cnKids = drawnChildren(cnIndex.byParent, cnNode.id);
   const langKids = drawnChildren(langIndex.byParent, langNode.id);
+  // 原则 A 整体替换（2026-12-17 Lead 裁定，社媒）：图标配对没有结构锚（同名按钮、
+  // 无名图形子层），序号配对会把 cn 图标对错 en 位置。带 lang 变体的这类列表在外语页
+  // 整体换变体：cn 子元素全部进 absent 由接入侧隐藏，lang 子元素全部注入。
+  // 变体属性值相同的（tap/facebook 等）跨语言同键，身份按属性值认、不靠序号。
+  if (ctx.fullReplace) {
+    for (const child of langKids) {
+      const addition = buildAddition(child, langIndex, ctx);
+      if (addition) ctx.additions.push(addition);
+    }
+    for (const child of cnKids) {
+      ctx.absent.push({
+        sourceId: child.id,
+        name: child.name ?? '',
+        text: displayText(child, cnIndex.byParent),
+        instanceId: ctx.instanceId,
+        fullReplace: true,
+      });
+    }
+    return;
+  }
   const usedLang = new Set();
   const usedCn = new Set();
   const pairs = [];
@@ -321,7 +362,7 @@ function planInstance(input, instance) {
       instanceId: instance.id,
       horizontal: constraints.horizontal ?? null,
       vertical: constraints.vertical ?? null,
-      note: '子元素按变体根左上角换算。宿主不是左上锚定时，这里不猜页面上的平移。',
+      note: '子元素按变体根左上角换算，超出部分按该约束方向锚定平移（constraintAnchorShift）。',
     });
   }
   const cnBox = cnIndex.root.box;
@@ -336,7 +377,19 @@ function planInstance(input, instance) {
       note: '变体根尺寸与简中不同。注入坐标仍相对变体根左上角，不在这里改宿主页面锚点。',
     });
   }
+  const shift = constraintAnchorShift({ instance, variantRoot: langIndex.root, scale });
+  if (shift.dxDesign || shift.dyDesign) {
+    records.push({
+      kind: 'anchor-shift', instanceId: instance.id,
+      horizontal: instance.layout?.constraints?.horizontal ?? null,
+      vertical: instance.layout?.constraints?.vertical ?? null,
+      dxDesign: Math.round(shift.dxDesign * 10) / 10, dyDesign: Math.round(shift.dyDesign * 10) / 10,
+      note: '变体内容超出宿主实例框，按约束方向锚定平移。',
+    });
+  }
   const ctx = {
+    shift,
+    fullReplace: host.set.name === 'list/社媒按钮',
     end: input.end ?? 'pc',
     lang,
     setId: host.set.id,
@@ -367,6 +420,35 @@ function planInstance(input, instance) {
     if (badge && !findBadge(cnIndex, cnIndex.root)) {
       const addition = buildAddition(badge, langIndex, ctx);
       if (addition) ctx.additions.push(addition);
+    }
+    // mobile 语言菜单（2026-12-17 Lead 集成清单第 5 条）：简中导航的 dropmenu/多语言
+    // 隐藏不编译进 DOM，外语变体里可见。注入只画不赋交互——开合与语言切换义务
+    // 体系（implicitClick/lang-option）只覆盖编译期节点，为注入节点重建一套开合+
+    // 切语言状态机风险大；按 Lead 授权「没有就只画不赋交互」。
+    const dropmenuOf = (index) => {
+      const scan = (node) => {
+        if (node.role === 'dropmenu' && /^dropmenu\//.test(node.name ?? '') && isDrawn(node)) return node;
+        for (const child of drawnChildren(index.byParent, node.id)) {
+          const hit = scan(child);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      return scan(index.root);
+    };
+    const langMenu = dropmenuOf(langIndex);
+    if (langMenu && !dropmenuOf(cnIndex)) {
+      const addition = buildAddition(langMenu, langIndex, ctx);
+      if (addition) {
+        addition.interaction = 'none';
+        addition.action = null;
+        addition.languageMenuOnly = true;
+        ctx.records.push({
+          kind: 'language-menu-draw-only', instanceId: instance.id, sourceId: langMenu.id,
+          note: '外语语言菜单按稿注入；开合/切换语言未接交互（义务体系不覆盖注入节点）。',
+        });
+        ctx.additions.push(addition);
+      }
     }
   } else {
     diffListItems(cnIndex.root, langIndex.root, cnIndex, langIndex, ctx);
@@ -508,7 +590,7 @@ function serializeConfig(config) {
   return 'window.OnePageConfig = JSON.parse(' + JSON.stringify(JSON.stringify(config)) + ');\n';
 }
 
-export function attachLocaleVariantDom({ html, configSource, locale, b3, meta, linkConfig = null }) {
+export function attachLocaleVariantDom({ html, configSource, locale, b3, meta, linkConfig = null, behaviors = null }) {
   const baseConfig = localeConfig(configSource, locale.tag);
   if (!locale?.byEnd || !b3 || !meta?.ends) return { html, configSource: baseConfig, rules: [], records: [], imagePlans: [] };
   const plans = [];
@@ -523,6 +605,7 @@ export function attachLocaleVariantDom({ html, configSource, locale, b3, meta, l
       inventory,
       byId: locale.byEnd[end],
       linkConfig,
+      behaviors: typeof behaviors === 'function' ? behaviors(end) : behaviors,
     }));
   }
   const plan = plans.reduce((all, part) => ({
