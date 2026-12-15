@@ -194,6 +194,7 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
   // on 变体后代——off 变体里的母版 copy（如 1944:12015 区号初值）无任何实例行可查，
   // 反向实例化永远 miss，编译出的 closed 态 pill 只剩虚线）。母版 copy 属于某组件集、
   // 且母语弹窗内存在该组件集的实例（componentId 是该集任一变体），同样按母语取字。
+  const nestedSetContainment = new Map(); // '<end>|<variantComponentId>|<outerSetId>' -> true
   const componentSetOfVariant = new Map(); // end -> Map<variantComponentId, setId>
   const masterVariantOfCopy = new Map();   // end -> Map<masterCopyId, topVariantComponentId>
   for (const endName of meta.ends) {
@@ -203,14 +204,28 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
       for (const variant of cset.variants ?? []) {
         vmap.set(variant.id, cset.id);
       }
-      const walkSet = (node, topVariant) => {
-        if (!node || typeof node !== 'object') return;
-        const myVariant = vmap.has(node.id) ? node.id : topVariant;
-        if (node.type === 'TEXT' && myVariant) mmap.set(node.id, myVariant);
-        for (const child of node.nodes ?? node.children ?? []) walkSet(child, myVariant);
-      };
-      for (const variant of cset.variants ?? []) walkSet(variant, variant.id);
-      for (const node of cset.nodes ?? []) walkSet(node, null);
+      // 组件集内 nodes 是扁平数组（parentId/ancestorIds 链接，非嵌套）——按 ancestorIds
+      // 命中的变体 id 归属（实证：嵌套实例内 copy 1944:12026 在扁平列表里，递归 .nodes 走不到）。
+      const variantIds = new Set((cset.variants ?? []).map((v) => v.id));
+      const flat = [
+        ...(cset.variants ?? []).flatMap((v) => v.nodes ?? []),
+        ...(cset.nodes ?? []),
+      ];
+      for (const node of flat) {
+        if (node.type !== 'TEXT') continue;
+        const hit = (node.ancestorIds ?? []).find((aid) => variantIds.has(aid));
+        if (hit) mmap.set(node.id, hit);
+      }
+      // 嵌套组件集包含关系：外层集变体内实例化了内层集的变体组件
+      // （dropmenu 集 1944:12002 的 on 变体内有 btn/号码地区选择 实例 componentId=1944:12024，
+      // 其母版 copy 台灣+886/香港+852/澳門+853 属嵌套集 1944:12023——缺这层传递归属，选项全虚线）。
+      for (const node of flat) {
+        if (node.type !== 'INSTANCE' || !node.componentId) continue;
+        const inVariant = (node.ancestorIds ?? []).some((aid) => variantIds.has(aid));
+        if (!inVariant) continue;
+        const nestedKey = endName + '|' + node.componentId + '|' + cset.id;
+        nestedSetContainment.set(nestedKey, true);
+      }
     }
     componentSetOfVariant.set(endName, vmap);
     masterVariantOfCopy.set(endName, mmap);
@@ -242,17 +257,25 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
       if (!instMatch(candidate.id)) continue;
       if ((candidate.ancestorIds ?? []).some((aid) => ids.has(aid))) return true;
     }
-    // 组件集归属回退：母版 copy 所在变体的组件集，与母语弹窗内某实例的 componentId 同集
-    if (!node.id?.includes(';')) {
+    // 组件集归属回退：母版 copy 所在变体的组件集，与母语弹窗内某实例的 componentId 同集。
+    // 「I<嵌套实例>;<母版copy>」形式的行（无外层页实例前缀，如 dropmenu 选项
+    // I1944:12010;1944:12026）取末端母版段匹配——嵌套实例母版自身在组件集里。
+    if (true) {
       const mmap = masterVariantOfCopy.get(endName);
-      const topVariant = mmap?.get(node.id);
+      const masterTail = node.id.includes(';') ? node.id.split(';').pop() : node.id;
+      const topVariant = mmap?.get(node.id) ?? mmap?.get(masterTail);
       if (topVariant) {
         const vmap = componentSetOfVariant.get(endName);
         const setId = vmap?.get(topVariant);
         if (setId) {
           for (const candidate of byEnd[endName].values()) {
             if (candidate.type !== 'INSTANCE') continue;
-            if (vmap.get(candidate.componentId) !== setId) continue;
+            const candSet = vmap.get(candidate.componentId);
+            const sameSet = candSet === setId;
+            // 传递归属：copy 属嵌套集 setId，候选实例属外层集 outerSet，且外层集包含 setId 的变体
+            const transitive = !sameSet && candSet
+              && nestedSetContainment.get(endName + '|' + topVariant + '|' + candSet) === true;
+            if (!sameSet && !transitive) continue;
             if ((candidate.ancestorIds ?? []).some((aid) => ids.has(aid))) return true;
           }
         }
