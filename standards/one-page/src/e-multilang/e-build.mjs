@@ -440,6 +440,18 @@ export async function runEBuild(options = {}) {
       need(equal(hash, { bytes:bytes.length, sha256:byteDigest(bytes) }), '批准成品在复制时漂移：' + path);
       write(scratch, path, bytes);
     }
+    // 运行时代码重印（2026-12-17 Lead 裁定实证）：main.js 是 C2 构建时编译冻结的
+    // c-page-runtime 快照——C 阶段源码修复（如 open-modal langTargets 五码归一）不会
+    // 自动进外语构建。E 按当前源码重印运行时，与 C2 编译形态完全一致（同名 IIFE 包装）。
+    {
+      const currentRuntimeSource = readFileSync(new URL('../c-page-runtime.mjs', import.meta.url), 'utf8');
+      const fnMatch = /export function runtime\(\) \{([\s\S]*)
+\}
+?\s*$/.exec(currentRuntimeSource);
+      need(fnMatch, 'c-page-runtime 源码形态不可识别');
+      const restamped = '(function runtime() {' + fnMatch[1] + '\n})();\n';
+      write(scratch, 'page/js/main.js', restamped);
+    }
     const runtimeSource = readRegular(scratch, 'page/js/main.js').toString();
     const originalCss = locks(readRegular(scratch, 'page/css/locales.css').toString());
     const scopeLanguages = b3.manifest.scope.languages;
