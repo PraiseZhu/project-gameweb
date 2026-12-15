@@ -17,7 +17,7 @@ import { previousLocaleLocks } from '../f-locale-locks.mjs';
 import { fitGroup, fitGroups, localeSelector, FIT_POLICY } from './locale-css-fit.mjs';
 import { masterPartOf, variantInstanceLayout, variantClusterLayout } from './locale-variant-fit.mjs';
 import { localeConfig, localeHtml, localeRuntime, parseConfig, payloadJson, prepareLocale, regionalActions } from './locale-html.mjs';
-import { attachLocaleVariantDom, planLocaleVariantDom, toAssetExportPlans } from './locale-variant-dom.mjs';
+import { attachLocaleVariantDom, planLocaleVariantDom, toAssetExportPlans, pageDomId } from './locale-variant-dom.mjs';
 import { checkedLocale } from './locale-copy-audit.mjs';
 import { aspectDeviation, imageScaleMode, matchesBasePixels, pruneSupersededMasters, resampleLocaleImage } from './locale-image-resample.mjs';
 
