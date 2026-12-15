@@ -114,5 +114,5 @@ test('FILL 文本宽 100%（mobile 口径）', () => {
   const [frame] = collectModalFlexFrames({ end: 'mobile', inventory, byId });
   const rules = flexFrameRules('zh-TW', frame);
   const copyRule = rules.find((r) => r.includes('#' + frame.childDomIds[0]));
-  assert.ok(copyRule.includes('width:100%'), 'FILL 文本宽 100%：' + copyRule);
+  assert.ok(copyRule.includes('flex:1 1 auto'), 'FILL 文本占满容器剩余宽：' + copyRule);
 });

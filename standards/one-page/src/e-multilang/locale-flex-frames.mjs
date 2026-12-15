@@ -97,11 +97,17 @@ export function flexFrameRules(tag, frame) {
       'align-self:' + (centerChildren ? 'center' : 'stretch')];
     if (child.text) {
       parts.push('white-space:pre-wrap', 'height:auto');
-      // pc 文本 layoutSizingHorizontal=FIXED 按稿文本宽写死；mobile FILL 填满容器。
+      // 文本宽按 layoutSizingHorizontal 分三档（2026-12-17 预约弹窗实证）：
+      // FIXED 按稿文本宽写死；FILL 填满容器（flex:1 让兄弟固定元素先占位）；
+      // HUG 不设宽度——内容自然宽、上限容器剩余空间（width:100% 会把 HORIZONTAL
+      // 行内的兄弟元素（勾选框等）挤出版心，实证 copy 1121px 设计宽压爆 1121px
+      // 行框致勾选框遮挡）。HUG 用 max-width:100% 即可，flex 收缩天然兜底。
       if (child.layoutSizingHorizontal === 'FIXED' && Number.isFinite(child.box?.w)) {
         parts.push('width:' + rem(child.box.w));
+      } else if (child.layoutSizingHorizontal === 'FILL') {
+        parts.push('flex:1 1 auto', 'min-width:0');
       } else {
-        parts.push('width:100%');
+        parts.push('max-width:100%', 'flex:0 1 auto', 'min-width:0');
       }
     }
     // btn child（GROUP）：保持原 --width/--height 不变（FIXED），只清零 margin（上行已含）。
