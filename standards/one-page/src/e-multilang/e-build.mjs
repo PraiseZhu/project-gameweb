@@ -11,7 +11,7 @@ import { sha256Hex } from '../canonical.mjs';
 import { byteDigest, endFile, PACK_FILES } from '../handoff-check.mjs';
 import { revisionTargets } from '../fonts-b2.mjs';
 import { buildStageRecord } from '../stage-record.mjs';
-import { assertOverlayProofCoverage, checkEEntry, checkInputs, E_BROWSER_RULE, E_KIND, E_MANIFEST, E_SCHEMA, E_STAGE, equal, fileHashes, languageFilterCases, measureCnSlots, measureLocale, need, obligationTargetLanguages } from './e-check.mjs';
+import { assertOverlayProofCoverage, checkEEntry, checkInputs, E_BROWSER_RULE, E_KIND, E_MANIFEST, E_SCHEMA, E_STAGE, equal, fileHashes, languageFilterCases, measureCnSlots, measureFlexPin, measureLocale, need, obligationTargetLanguages } from './e-check.mjs';
 import { measureOverlayProofs } from './overlay-proof.mjs';
 import { previousLocaleLocks } from '../f-locale-locks.mjs';
 import { fitGroup, fitGroups, localeSelector, FIT_POLICY } from './locale-css-fit.mjs';
@@ -746,6 +746,58 @@ export async function runEBuild(options = {}) {
               const offenders = drift.filter((d) => Math.abs(d.deltaCss) > 2);
               if (offenders.length && !options.diagnose) {
                 throw new Error('对称分栏墨迹居中验收失败（>2csspx）：' + offenders.map((d) => d.id + ' Δ' + d.deltaCss.toFixed(1)).join(', '));
+              }
+            }
+          }
+          // flex frame 钉底实测 pass（2026-12-17 Lead 裁定第 3 条）：说明区内容底缘
+          // 钉在 cn 同槽位实测底缘（同视口同缩放），超高向上长，绝不低于 cn 底缘压页面按钮。
+          // 静态 margin-bottom 钉底在 grid 零高轨道语义不成立，改实测驱动 margin-top 补偿，总量记账重写。
+          if ((locale.flexFrames ?? []).length) {
+            locale.__flexPin ??= new Map();
+            locale.__flexCnBottoms ??= {};
+            const pinTargets = [];
+            for (const frame of locale.flexFrames) {
+              const last = [...frame.children].filter((c) => (c.role ?? '') === 'copy').pop() ?? frame.children.at(-1);
+              if (!last?.domId) continue;
+              pinTargets.push({ frameId: String(frame.frameId), cnCopyId: last.domId, end: frame.end });
+            }
+            if (pinTargets.length) {
+              const firstEnd = pinTargets[0].end;
+              const vp = ({ pc: [1280, 720], mobile: [393, 852] })[firstEnd] ?? [1280, 720];
+              if (!Object.keys(locale.__flexCnBottoms).length) {
+                const cnFacts = await measureFlexPin(browser, join(scratch, 'page'), 'cn',
+                  pinTargets.map((t) => ({ frameId: t.frameId, cnCopyId: t.cnCopyId })), vp[0], vp[1]);
+                for (const t of pinTargets) if (cnFacts[t.frameId]?.bottom) locale.__flexCnBottoms[t.frameId] = cnFacts[t.frameId].bottom;
+              }
+              const facts = await measureFlexPin(browser, join(scratch, 'page'), locale.lang,
+                pinTargets.map((t) => ({ frameId: t.frameId, cnCopyId: t.cnCopyId })), vp[0], vp[1]);
+              const unit = vp[0] / ({ pc: 3840, mobile: 780 })[firstEnd] ?? vp[0] / 3840;
+              const corrections = [];
+              for (const t of pinTargets) {
+                const fact = facts[t.frameId];
+                const cnBottom = locale.__flexCnBottoms[t.frameId];
+                if (!fact?.hadWrapper || !cnBottom) continue;
+                const deltaCss = fact.bottom - cnBottom;
+                const key = t.end + ':' + t.frameId;
+                if (Math.abs(deltaCss) > 1.5) {
+                  const total = (locale.__flexPin.get(key) ?? 0) + deltaCss / unit / 200;
+                  corrections.push({ key, frameId: t.frameId, total, deltaCss });
+                }
+              }
+              if (corrections.length) {
+                for (const c of corrections) {
+                  const cls = 'flex-frame-' + String(c.frameId).replace(/:/g, '_');
+                  const sel = 'html:lang(' + locale.tag + ') .flex-frame.' + cls;
+                  for (const rule of [...locale.rules]) {
+                    if (rule.startsWith(sel + '{margin-top:calc(var(--flex-margin-top,0rem) - ')) locale.rules.delete(rule);
+                  }
+                  locale.rules.add(sel + '{margin-top:calc(var(--flex-margin-top,0rem) - ' + Math.max(0, c.total).toFixed(4) + 'rem)}');
+                  locale.__flexPin.set(c.key, c.total);
+                }
+                locale.lists.adjustments.push({ id: corrections.map((c) => c.key).join(','), kind: 'flex-pin-bottom',
+                  evidence: 'flex 说明区钉 cn 底缘上移：' + corrections.map((c) => c.key + ' Δ' + c.deltaCss.toFixed(1) + 'csspx').join(' / ') });
+                saveCss();
+                continue;
               }
             }
           }

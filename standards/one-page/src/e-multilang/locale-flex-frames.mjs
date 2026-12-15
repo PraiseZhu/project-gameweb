@@ -89,8 +89,7 @@ export function flexFrameRules(tag, frame) {
     'width:' + rem(box.w),
     'max-width:100%',
     'margin-left:' + rem(box.x - grpBox.x),
-    'margin-top:' + rem(box.y - grpBox.y),
-    'margin-bottom:' + rem(-(grpBox.h - (box.y - grpBox.y + box.h))),
+    '--flex-margin-top:' + rem(box.y - grpBox.y) + ';margin-top:var(--flex-margin-top)',
   ];
   rules.push('html:lang(' + tag + ') .flex-frame.' + cls + '{' + wrapper.join(';') + '}');
   const centerChildren = frame.counterAxisAlignItems === 'CENTER';

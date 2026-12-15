@@ -75,7 +75,7 @@ test('非 modal 内 / INSTANCE 内 / 带角色 / 无 layoutMode 的 frame 不命
   assert.ok(!ids.includes('P1'), '无 layoutMode 的 frame 不命中');
 });
 
-test('CSS 生成：wrapper 钉稿面位置、margin-bottom 负值钉底缘', () => {
+test('CSS 生成：wrapper 钉稿面位置、margin-top var 供实测钉底补偿', () => {
   const { inventory, byId } = fixture();
   const [frame] = collectModalFlexFrames({ end: 'pc', inventory, byId });
   const rules = flexFrameRules('en', frame);
@@ -87,9 +87,9 @@ test('CSS 生成：wrapper 钉稿面位置、margin-bottom 负值钉底缘', () 
   assert.ok(wrapperRule.includes('justify-self:start'), '统一 start（CENTER 不重居中）');
   assert.ok(wrapperRule.includes('width:12.0rem'), 'frame 宽 2400/200');
   assert.ok(wrapperRule.includes('margin-left:0.0rem'), '(720-720)/200');
-  assert.ok(wrapperRule.includes('margin-top:5.8rem'), '(5932-4772)/200 = 5.8');
-  // margin-bottom = -(grpH - (frameY-grpY + frameH))/200 = -(1440-(1160+204))/200 = -76/200 = -0.38rem
-  assert.ok(wrapperRule.includes('margin-bottom:-0.38rem'), '负值钉底缘：' + wrapperRule);
+  assert.ok(wrapperRule.includes('--flex-margin-top:5.8rem'), '(5932-4772)/200 = 5.8 存 var：' + wrapperRule);
+  assert.ok(wrapperRule.includes('margin-top:var(--flex-margin-top)'), 'margin-top 吃 var');
+  assert.ok(!wrapperRule.includes('margin-bottom'), '不写静态 margin-bottom（grid 语义不成立，钉底缘改实测 pass）');
   assert.ok(!wrapperRule.includes('height'), 'HUG 高度不写 height');
 });
 

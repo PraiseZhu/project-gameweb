@@ -176,6 +176,26 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     }
     return variantPresenceCache.get(cacheKey);
   };
+  // 母语弹窗（2026-12-17 Lead 裁定第 1 条）：open-modal langTargets 命中的弹窗是该语言的
+  // 原生稿——稿面文字就是最终文字，不走译文表也不落虚线兜底（pc_en/tw/kr预约弹窗实证：
+  // 稿面原生英文/繁中/韩文文案被误判为「缺译文」整窗虚线）。只有既非母语弹窗、
+  // 又无变体、表里也没有的行才保留虚线并逐条上报。
+  const nativeModalIds = new Map(); // end -> Set(nodeId)
+  for (const endName of meta.ends) {
+    const ids = new Set();
+    for (const node of byEnd[endName].values()) {
+      const lt = node.action?.langTargets?.[lang];
+      const targetId = typeof lt === 'string' ? lt : lt?.id;
+      if (targetId) ids.add(targetId);
+    }
+    nativeModalIds.set(endName, ids);
+  }
+  const inNativeModal = (endName, node) => {
+    const ids = nativeModalIds.get(endName);
+    if (!ids?.size) return false;
+    if (ids.has(node.id)) return true;
+    return (node.ancestorIds ?? []).some((aid) => ids.has(aid));
+  };
   const rows = [];
   for (const trace of meta.nodes.filter((item) => item.text?.trim())) {
     const key = keyOf(trace.end, trace.nodeId);
@@ -247,7 +267,12 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     const face = faceByLocation.get(key);
     const resource = fonts.resources[face?.langs?.[lang]?.resource];
     const font = resource && b3.payloads.get(resource.path);
-    const { text, untranslated, warnings } = auditCopy({ source:trace.text, translation:source?.translation, font, target:key });
+    const audited = auditCopy({ source:trace.text, translation:source?.translation, font, target:key });
+    // 母语弹窗内的行：稿面原文即该语言定稿（裁定第 1 条），不计缺译文。
+    const nativeCopy = audited.untranslated && inNativeModal(trace.end, node);
+    const text = nativeCopy ? trace.text : audited.text;
+    const untranslated = audited.untranslated && !nativeCopy;
+    const warnings = audited.warnings;
     if (untranslated) lists.missingTranslations.push(anchor);
     if (warnings.length) lists.translationWarnings.push({ ...anchor, warnings });
     const selector = localeSelector(tag, trace.domId);
