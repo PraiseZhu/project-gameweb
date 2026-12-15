@@ -203,6 +203,15 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
       const instance = byEnd[endName].get(instanceId) ?? byEnd[endName].get(node.id.split(';')[0]);
       if (instance && (instance.ancestorIds ?? []).some((aid) => ids.has(aid))) return true;
     }
+    // 纯母版 copy（无实例前缀）：被母语弹窗内某个实例引用时同样按母语取字——
+    // dropmenu 选项母版（1944:12005 等）经实例 I1944:12413;... 挂在 tw 弹窗里，
+    // 译文表没有这些选项条目，虚线化会让区号选择器只剩「—」。
+    // 反向实例化映射：页面上存在 I<x>;<母版id> 实例节点且该实例祖先含母语弹窗。
+    for (const candidate of byEnd[endName].values()) {
+      if (!candidate.id?.includes(';')) continue;
+      if (!candidate.id.endsWith(';' + node.id)) continue;
+      if ((candidate.ancestorIds ?? []).some((aid) => ids.has(aid))) return true;
+    }
     return false;
   };
   const rows = [];
