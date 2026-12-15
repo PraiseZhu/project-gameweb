@@ -250,7 +250,10 @@ function diffListItems(cnNode, langNode, cnIndex, langIndex, ctx) {
   // 整体换变体：cn 子元素全部进 absent 由接入侧隐藏，lang 子元素全部注入。
   // 变体属性值相同的（tap/facebook 等）跨语言同键，身份按属性值认、不靠序号。
   if (ctx.fullReplace) {
+    // 不可见子项不注入（2026-12-17 mobile 日历实证）：设计师在变体里留的隐藏草稿副本
+    // （outlook/google 隐藏层）不是稿面内容，注入出来会渲染稿上没有的元素。
     for (const child of langKids) {
+      if (!isDrawn(child) && child.why !== 'art-fragment') continue;
       const addition = buildAddition(child, langIndex, ctx);
       if (addition) ctx.additions.push(addition);
     }
