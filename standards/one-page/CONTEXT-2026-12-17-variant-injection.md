@@ -41,3 +41,9 @@
 CSS 生成）、locale-html.mjs（flexFrames 收集/行标注/DOM 包裹）、e-build.mjs
 （规则写入 + 旧 pass 移除 + 链豁免）、e-check.mjs（measure 豁免）、
 locale-variant-dom.mjs（按钮文本 nowrap）。
+
+## 追加（2026-12-17 晚，Lead 复审三条裁定）
+
+1. **母语弹窗原文取字**（commit ce05ab6）：open-modal langTargets 命中的弹窗是该语言的母语稿——稿面原文即定稿，不走译文表也不落虚线兜底。此前预约弹窗（无译文的母语稿）整窗虚线是误判。只有既非母语弹窗、又无变体、表里也没有的行才保留虚线并逐条上报。
+2. **订阅弹窗引言缺译文**（裁定 2 查实）：引言 copy（pc 1944:12360 / mobile 1944:12848）在译表 pending 区，missingLanguages=tw/en/kr，稿面无该语言变体——虚线是裁定 1 的合法兜底，已逐条上报 Lead。
+3. **flex 说明区钉底缘改实测驱动**（commit ce05ab6）：静态 margin-bottom 负值钉底在 grid 零高轨道里语义不成立（grid 外边距不收容偏移），废；改实测驱动 margin-top calc 负补偿：外语内容底缘钉在 cn 同槽位实测底缘（同视口同缩放），超高向上长，绝不低于 cn 底缘压页面按钮。总量记账重写不叠加。wrapper 的 margin-top 经 --flex-margin-top 变量承载，pass 生成 calc 规则。
