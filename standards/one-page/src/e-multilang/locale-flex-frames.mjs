@@ -107,9 +107,11 @@ export function flexFrameRules(tag, frame) {
       if (child.layoutSizingHorizontal === 'FIXED' && Number.isFinite(child.box?.w)) {
         parts.push('width:' + rem(child.box.w));
       } else if (child.layoutSizingHorizontal === 'FILL') {
-        parts.push('flex:1 1 auto', 'min-width:0');
+        // 基础样式的 width:var(--width) 冻结稿宽，与 flex 拉伸冲突——必须显式 width:auto
+        //（mobile 实证：kr 长行 457px 超出 364px 容器溢出屏幕）。
+        parts.push('width:auto', 'flex:1 1 auto', 'min-width:0');
       } else {
-        parts.push('max-width:100%', 'flex:0 1 auto', 'min-width:0');
+        parts.push('width:auto', 'max-width:100%', 'flex:0 1 auto', 'min-width:0');
       }
     }
     // btn child（GROUP）：保持原 --width/--height 不变（FIXED），只清零 margin（上行已含）。
