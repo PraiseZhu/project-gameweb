@@ -445,9 +445,7 @@ export async function runEBuild(options = {}) {
     // 自动进外语构建。E 按当前源码重印运行时，与 C2 编译形态完全一致（同名 IIFE 包装）。
     {
       const currentRuntimeSource = readFileSync(new URL('../c-page-runtime.mjs', import.meta.url), 'utf8');
-      const fnMatch = /export function runtime\(\) \{([\s\S]*)
-\}
-?\s*$/.exec(currentRuntimeSource);
+      const fnMatch = new RegExp('export function runtime\\(\\) \\{([\\s\\S]*)\\n\\}\\n?\\s*$').exec(currentRuntimeSource);
       need(fnMatch, 'c-page-runtime 源码形态不可识别');
       const restamped = '(function runtime() {' + fnMatch[1] + '\n})();\n';
       write(scratch, 'page/js/main.js', restamped);
