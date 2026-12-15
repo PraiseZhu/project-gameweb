@@ -211,6 +211,8 @@ function buildAddition(node, index, ctx) {
     variantKey,
     slotId,
     scale: ctx.scale,
+    sourceBox: node.box ? { ...node.box } : null,
+    sourceScope: node.scope ?? ctx.scope,
     layout: layoutOf(node, ctx.rootBox, ctx.scale, ctx.shift),
     interaction: action ? 'reused' : 'none',
     action: action ? JSON.parse(JSON.stringify(action)) : null,
@@ -590,23 +592,28 @@ function serializeConfig(config) {
   return 'window.OnePageConfig = JSON.parse(' + JSON.stringify(JSON.stringify(config)) + ');\n';
 }
 
-export function attachLocaleVariantDom({ html, configSource, locale, b3, meta, linkConfig = null, behaviors = null }) {
+export function attachLocaleVariantDom({ html, configSource, locale, b3, meta, linkConfig = null, behaviors = null, precomputedPlans = null }) {
   const baseConfig = localeConfig(configSource, locale.tag);
   if (!locale?.byEnd || !b3 || !meta?.ends) return { html, configSource: baseConfig, rules: [], records: [], imagePlans: [] };
-  const plans = [];
-  for (const end of meta.ends) {
-    let inventory = null;
-    try { inventory = payloadJson(b3, endFile(end))?.inventory ?? null; } catch { inventory = null; }
-    if (!inventory || !locale.byEnd[end]) continue;
-    plans.push(planLocaleVariantDom({
-      end,
-      lang: locale.lang,
-      baseLanguage: meta.baseLanguage ?? 'cn',
-      inventory,
-      byId: locale.byEnd[end],
-      linkConfig,
-      behaviors: typeof behaviors === 'function' ? behaviors(end) : behaviors,
-    }));
+  let plans;
+  if (precomputedPlans) {
+    plans = precomputedPlans;
+  } else {
+    plans = [];
+    for (const end of meta.ends) {
+      let inventory = null;
+      try { inventory = payloadJson(b3, endFile(end))?.inventory ?? null; } catch { inventory = null; }
+      if (!inventory || !locale.byEnd[end]) continue;
+      plans.push(planLocaleVariantDom({
+        end,
+        lang: locale.lang,
+        baseLanguage: meta.baseLanguage ?? 'cn',
+        inventory,
+        byId: locale.byEnd[end],
+        linkConfig,
+        behaviors: typeof behaviors === 'function' ? behaviors(end) : behaviors,
+      }));
+    }
   }
   const plan = plans.reduce((all, part) => ({
     additions: all.additions.concat(part.additions),

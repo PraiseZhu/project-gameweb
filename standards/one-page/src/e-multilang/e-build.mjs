@@ -17,7 +17,7 @@ import { previousLocaleLocks } from '../f-locale-locks.mjs';
 import { fitGroup, fitGroups, localeSelector, FIT_POLICY } from './locale-css-fit.mjs';
 import { masterPartOf, variantInstanceLayout, variantClusterLayout } from './locale-variant-fit.mjs';
 import { localeConfig, localeHtml, localeRuntime, parseConfig, payloadJson, prepareLocale, regionalActions } from './locale-html.mjs';
-import { attachLocaleVariantDom } from './locale-variant-dom.mjs';
+import { attachLocaleVariantDom, planLocaleVariantDom, toAssetExportPlans } from './locale-variant-dom.mjs';
 import { checkedLocale } from './locale-copy-audit.mjs';
 import { aspectDeviation, imageScaleMode, matchesBasePixels, pruneSupersededMasters, resampleLocaleImage } from './locale-image-resample.mjs';
 
@@ -244,6 +244,12 @@ function applyVariantClusterLayouts(locale, b3, meta) {
     const inventory = locale.__variantInventories[end];
     const byId = locale.byEnd?.[end];
     if (!byId) continue;
+    // 整组替换实例（社媒，2026-12-17 Lead 裁定）跳过簇布局：cn 子元素全部隐藏、
+    // 外语内容全部注入——没有可配对的主体，结构键错位配对只会把隐藏元素挪来挪去，
+    // 还可能触发误碰撞拦停。宿主自身位置不变（稿上实例框不动）。
+    const pageNode = (inventory.nodes ?? []).find((n) => n.id === instanceId);
+    const hostSet = (inventory.attachments?.componentSets ?? []).find((set) => (set.variants ?? []).some((v) => v.id === pageNode?.componentId));
+    if (hostSet?.name === 'list/社媒按钮') continue;
     const layout = variantClusterLayout({ instanceId, inventory, byId, lang: locale.lang, baseLanguage: meta.baseLanguage,
       isTraced: (compositeId) => domIdOf.has(end + ':' + compositeId) });
     if (!layout) continue;
@@ -449,10 +455,80 @@ export async function runEBuild(options = {}) {
     }
     for (const locale of locales) guide[locale.lang] = locale.lists;
     const baseAssets = JSON.parse(readRegular(scratch, 'page/' + ASSET_MANIFEST));
+    // 变体 DOM 计划预计算（2026-12-17 集成）：计划只依赖 inventory 与语言，与 HTML 无关，
+    // 必须先于素材导出算出——注入图片（社媒图标/日历按钮美术/语言菜单/折扣角标）要并入
+    // exportSelectedAssets 落盘，注入节点的合成 id 注册进 byId 供几何/角色解析。
+    // 订阅弹窗沿用（Lead 集成清单第 3 条）：Apple / Microsoft 365 行为按端给——
+    // 弹窗 domId 从日历宿主实例的模态祖先动态推导（右阶段 id 不同，不写死）。
+    const subscriptionActionOf = {};
+    for (const end of meta.ends ?? []) {
+      let inv = null;
+      try { inv = payloadJson(b3, endFile(end))?.inventory ?? null; } catch { inv = null; }
+      if (!inv) continue;
+      const invNodes = new Map((inv.nodes ?? []).map((n) => [n.id, n]));
+      for (const set of inv.attachments?.componentSets ?? []) {
+        if (set.name !== 'list/日历按钮') continue;
+        const host = (inv.nodes ?? []).find((n) => n.type === 'INSTANCE' && (set.variants ?? []).some((v) => v.id === n.componentId));
+        if (!host) continue;
+        let cur = invNodes.get(host.id);
+        while (cur) {
+          if (cur.role === 'modal') {
+            const trace = (meta.nodes ?? []).find((t) => t.end === end && t.nodeId === cur.id);
+            if (trace?.domId) subscriptionActionOf[end] = { type: 'open-modal', targets: [trace.domId] };
+            break;
+          }
+          cur = invNodes.get(cur.parentId);
+        }
+      }
+    }
+    const calendarBehaviors = (end) => {
+      const action = subscriptionActionOf[end];
+      if (!action) return [];
+      return [
+        { text: 'Apple', action },
+        { text: 'Microsoft 365', action },
+      ];
+    };
+    const variantPlansByLocale = new Map();
+    for (const locale of locales) {
+      const plans = [];
+      for (const end of meta.ends ?? []) {
+        let inv = null;
+        try { inv = payloadJson(b3, endFile(end))?.inventory ?? null; } catch { inv = null; }
+        if (!inv || !locale.byEnd?.[end]) continue;
+        const plan = planLocaleVariantDom({
+          end, lang: locale.lang, baseLanguage: meta.baseLanguage ?? 'cn', inventory: inv,
+          byId: locale.byEnd[end], linkConfig: options.variantLinks ?? null,
+          behaviors: calendarBehaviors(end),
+        });
+        plans.push(plan);
+        // 注册注入节点到 byId：exportSelectedAssets 按 nodeId 查角色/几何，
+        // 注入节点在简中 inventory.nodes 里没有，不注册会 requireAssets 失败。
+        for (const addition of plan.additions ?? []) {
+          if (!locale.byEnd[end].has(addition.sourceId)) {
+            locale.byEnd[end].set(addition.sourceId, {
+              id: addition.sourceId, name: addition.name, type: 'INSTANCE', role: 'btn',
+              scope: addition.sourceScope,
+              box: addition.sourceBox ? { ...addition.sourceBox } : { x: 0, y: 0, w: 1, h: 1 },
+            });
+          }
+        }
+      }
+      variantPlansByLocale.set(locale.lang, plans);
+    }
+    const variantExportPlans = [...new Map(
+      [...variantPlansByLocale.values()].flatMap((plans) => plans.flatMap((plan) => toAssetExportPlans(plan, b3.manifest.scope?.fileKey)))
+        .map((item) => [item.end + '|' + item.nodeId, item])).values()];
     const selected = [...new Map(locales.flatMap(({ images }) => images).filter(({ plan }) => plan)
       .map(({ plan }) => [JSON.stringify([plan.end, plan.nodeId]), plan])).values()];
-    const exports = selected.length ? await exportSelectedAssets({ scope:b3.manifest.scope, plans:selected,
-      nodes:locales[0].byEnd, root:join(scratch, 'page'), options }) : [];
+    const selectedAll = [...selected, ...variantExportPlans.filter((item) => !selected.some((base) => base.end === item.end && base.nodeId === item.nodeId))];
+    // 注入按钮美术是「文字独立成 DOM、画面只留图形」设计的固有形态（与 B3 既有
+    // image-with-separate-text 同义），exportPolicy.excludeTextIds 来自变体真实文本节点，
+    // 导出器仍以 collectNonTextSubtrees 非空硬校验——标志在此等价于设计事实的声明。
+    const exportOptions = variantExportPlans.some((item) => item.exportPolicy?.excludeTextIds?.length)
+      ? { ...options, compositeTextExcluded: true } : options;
+    const exports = selectedAll.length ? await exportSelectedAssets({ scope:b3.manifest.scope, plans:selectedAll,
+      nodes:locales[0].byEnd, root:join(scratch, 'page'), options: exportOptions }) : [];
     // 外语变体图重采样（2026-12-14 Lead 裁定）：母版与简中像素不同但偏差 ≤1% 时，
     // 按稿上 scaleMode 重采样到简中成品像素宽高后再过 verifyLocaleImage；偏差 >1% 原样拦下。
     // 同一（end, nodeId）母版在 pc / mobile 可能服务不同批准尺寸，各自独立重采样、内容寻址去重。
@@ -507,12 +583,43 @@ export async function runEBuild(options = {}) {
             locale.localizedRuntime = true;
           }
           // 外语变体 DOM 注入接入点。无新增元素时页面和配置保持原样。
+          // 图片路径解析（2026-12-17 集成第 1 条）：imagePlan.path 是 .webp 占位，
+          // 实物格式由 exportSelectedAssets 决定（矢量优先 svg）——按导出结果改写后再渲染 HTML。
+          const localePlans = variantPlansByLocale.get(locale.lang) ?? [];
+          for (const plan of localePlans) {
+            for (const addition of plan.additions ?? []) {
+              if (!addition.imagePlan) continue;
+              const asset = exports.find((item) => item.end === addition.end && item.nodeId === addition.imagePlan.nodeId);
+              if (asset?.path) addition.imagePlan.path = asset.path;
+            }
+          }
           const variantDom = attachLocaleVariantDom({
             html: await localeHtml(page, originalHtml, locale, checkedLocale(meta.baseLanguage)),
             configSource: originalConfig,
             locale, b3, meta,
             linkConfig: options.variantLinks ?? null,
+            precomputedPlans: localePlans,
           });
+          // 原则 A 整体替换的隐藏侧（2026-12-17 Lead 裁定）：社媒等整组替换列表的
+          // 简中子元素在外语页隐藏（absent），不做序号配对。domId 按实例合成 id 查 meta。
+          const domIdLookup = new Map();
+          for (const trace of meta.nodes ?? []) {
+            if (trace.nodeId && trace.domId) domIdLookup.set(trace.end + ':' + trace.nodeId, trace.domId);
+          }
+          for (const plan of localePlans) {
+            for (const absent of plan.absent ?? []) {
+              const compositeId = 'I' + absent.instanceId + ';' + absent.sourceId;
+              const domId = domIdLookup.get((plan.end ?? absent.end ?? 'pc') + ':' + compositeId)
+                ?? domIdLookup.get('pc:' + compositeId) ?? domIdLookup.get('mobile:' + compositeId);
+              if (domId) {
+                locale.rules.add(localeSelector(locale.tag, domId) + '{display:none}');
+                locale.excluded.push(domId);
+              } else {
+                locale.lists.adjustments.push({ id: absent.sourceId, kind: 'variant-absent-unresolved',
+                  evidence: '整组替换隐藏目标无 DOM 痕迹：' + compositeId + '（可能简中页本就未编译）' });
+              }
+            }
+          }
           write(scratch, 'page/' + locale.lang + '.html', variantDom.html);
           write(scratch, 'page/js/config-' + locale.lang + '.js', variantDom.configSource);
           for (const rule of variantDom.rules) locale.rules.add(rule);
