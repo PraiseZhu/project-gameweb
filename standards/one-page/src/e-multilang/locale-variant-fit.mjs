@@ -117,3 +117,104 @@ export function masterPartOf(nodeId) {
   if (idx < 0) return nodeId;
   return nodeId.slice(idx + 1) || null;
 }
+
+
+// ── 实例级变体布局（step 2，2026-12-15 Lead 裁定两步授权之二）──
+// 适配链四步（box-grow/semantic-wrap/letter-spacing/font-scale）用尽后仍溢出或遮挡的
+// copy，若其母版属于带该语言变体的组件集，按稿上该语言变体的布局重排：
+// 画稿尺寸、实例尺寸、子元素位置、字号全部按变体抄；锚定口径取简中页实例的
+// constraints（LEFT/TOP → 左/上边距模型，与成品 CSS margin 模型一致）。
+// 适用范围严格限定：只对链用尽的实例启用，不扩散到链能解决的节点。
+// 与相邻元素冲突（实例需变大但会撞到邻居）时拦下报人，不静默压缩。
+
+/**
+ * 计算 copy 行的实例级变体布局。
+ * @returns {null | {
+ *   scale:number, variantLang:string,
+ *   copy:{x:number,y:number,w:number,h:number,fontSize:number},
+ *   artworkSameGeometry:boolean, resizeNeeded:boolean,
+ *   marginLeftRem:number, marginTopRem:number, widthRem:number, heightRem:number, fontSizeRem:number
+ * }} 布局参数；无变体/结构对不上/译文校验失败返回 null；需调整实例尺寸时 resizeNeeded=true（由调用方拦下报人）
+ */
+export function variantInstanceLayout({ masterId, instanceId, inventory, byId, lang, translation, baseLanguage = 'cn' }) {
+  if (!masterId || !inventory || !lang || lang === baseLanguage) return null;
+  const master = byId.get(masterId);
+  if (!master) return null;
+  // 与 variantCopyCeiling 同一套链式定位：找母版所在 cn 变体根与组件集
+  const chain = [master];
+  let cursor = master;
+  const seen = new Set();
+  while (cursor?.parentId && !seen.has(cursor.id)) {
+    seen.add(cursor.id);
+    cursor = byId.get(cursor.parentId);
+    if (cursor) chain.push(cursor);
+  }
+  const cnVariantRoot = chain.find((node) => String(node.scope ?? '').startsWith('component-set:') && /^lang=\w+$/.test(node.name ?? ''));
+  if (!cnVariantRoot) return null;
+  const setId = String(cnVariantRoot.scope).slice('component-set:'.length);
+  const set = (inventory.attachments?.componentSets ?? []).find((item) => item.id === setId);
+  if (!set) return null;
+  const axis = set.componentPropertyDefinitions?.lang;
+  if (axis?.type !== 'VARIANT' || !Array.isArray(axis.variantOptions) || !axis.variantOptions.includes(lang)) return null;
+  const variantDecl = (set.variants ?? []).find((item) => item.id !== cnVariantRoot.id && variantLangOf(item, item) === lang)
+    ?? (set.variants ?? []).find((item) => item.id !== cnVariantRoot.id && item.name === 'lang=' + lang);
+  if (!variantDecl) return null;
+  const variantNodes = variantDecl.nodes ?? [];
+  if (!variantNodes.length) return null;
+  // 结构对齐 copy 节点（与 variantCopyCeiling 同一保险丝：译文校验）
+  const key = structuralKey(master, byId, cnVariantRoot.id);
+  if (!key) return null;
+  const target = byStructuralKey(variantNodes, byId, variantDecl.id, key);
+  if (!target || target.type !== master.type) return null;
+  const chars = target.text?.characters ?? target.characters;
+  if (translation != null && typeof chars === 'string' && normalizeCopyText(chars) !== normalizeCopyText(translation)) return null;
+  if (!target.box || !cnVariantRoot.box || !variantDecl.box) return null;
+  // 页实例缩放：抄稿实例的 uniformScaleFactor（等比缩放实例的标准做法），
+  // 无该字段时按 实例宽/简中变体根宽 折算；锚定取实例 layout.constraints。
+  const instance = instanceId ? byId.get(instanceId) : null;
+  const scale = Number.isFinite(instance?.layout?.uniformScaleFactor) && instance.layout.uniformScaleFactor > 0
+    ? instance.layout.uniformScaleFactor
+    : (Number.isFinite(instance?.box?.w) && Number.isFinite(cnVariantRoot.box?.w) && cnVariantRoot.box.w > 0
+      ? instance.box.w / cnVariantRoot.box.w : 1);
+  const constraints = instance?.layout?.constraints;
+  // 非 LEFT/TOP 锚定的实例不在本规则的机械推导范围内（居中/拉伸的 margin 口径不同），
+  // 返回 null 保守回落，绝不猜错方向。
+  if (constraints && (constraints.horizontal !== 'LEFT' || constraints.vertical !== 'TOP')) return null;
+  // 变体根内坐标 → 页实例坐标（缩放后），margin 按变体 copy 相对变体根的偏移。
+  const relX = target.box.x - variantDecl.box.x;
+  const relY = target.box.y - variantDecl.box.y;
+  // 画稿几何比对：变体内画稿（非 TEXT 的兄弟节点）与简中变体同位置画稿的几何比，
+  // 差异 >1% 说明实例尺寸/画稿需要调整——按裁定拦下报人（resizeNeeded），不自动改实例。
+  const cnSiblings = (cnVariantRoot.children?.length ? cnVariantRoot.children : [...byId.values()].filter((n) => n.parentId === cnVariantRoot.id));
+  const vSiblings = variantNodes.filter((n) => n.parentId === variantDecl.id);
+  const artworkOf = (list) => list.find((n) => n.type !== 'TEXT');
+  const cnArt = artworkOf(cnSiblings);
+  const vArt = artworkOf(vSiblings);
+  let resizeNeeded = false;
+  let artworkSameGeometry = true;
+  if (cnArt?.box && vArt?.box && cnVariantRoot.box.w > 0 && variantDecl.box.w > 0) {
+    // 几何比：偏移与宽高各自归一到根宽/根高，跨变体比较不受根尺寸差异影响
+    const ratio = (box, root) => [(box.x - root.x) / (root.w || 1), (box.y - root.y) / (root.h || 1), box.w / (root.w || 1), box.h / (root.h || 1)];
+    const cnR = ratio(cnArt.box, cnVariantRoot.box);
+    const vR = ratio(vArt.box, variantDecl.box);
+    artworkSameGeometry = cnR.every((v, i) => Math.abs(v - vR[i]) <= 0.01);
+    if (!artworkSameGeometry) resizeNeeded = true;
+  }
+  // 变体根尺寸不同（宽版变体）→ 实例需要变大；检查与相邻元素冲突由调用方裁定。
+  if (Math.abs((variantDecl.box.w ?? 0) - (cnVariantRoot.box.w ?? 0)) > 0.5
+    || Math.abs((variantDecl.box.h ?? 0) - (cnVariantRoot.box.h ?? 0)) > 0.5) resizeNeeded = true;
+  const fontSize = target.text?.fontSize ?? target.fontSize;
+  return {
+    scale,
+    variantLang: lang,
+    copy: { x: relX, y: relY, w: target.box.w, h: target.box.h, fontSize: Number.isFinite(fontSize) ? fontSize : null },
+    artworkSameGeometry,
+    resizeNeeded,
+    // rem 口径与成品 CSS 一致：设计坐标/100，再乘实例缩放
+    marginLeftRem: relX * scale / 100,
+    marginTopRem: relY * scale / 100,
+    widthRem: target.box.w * scale / 100,
+    heightRem: target.box.h * scale / 100,
+    fontSizeRem: Number.isFinite(fontSize) ? fontSize * scale / 100 : null,
+  };
+}

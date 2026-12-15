@@ -93,3 +93,92 @@ test('无变体根的普通页内 copy 返回 null（保守回落 maxWidth 链�
   byId.set('ORPHAN', orphan);
   assert.equal(variantCopyCeiling({ masterId: 'ORPHAN', inventory, byId, lang: 'en', translation: 'abc', baseLanguage: 'cn' }), null);
 });
+
+
+// ── 实例级变体布局（step 2，2026-12-15 Lead 裁定）──
+import { variantInstanceLayout } from '../src/e-multilang/locale-variant-fit.mjs';
+
+function btnFixture() {
+  // 下载按钮组件集：根 544×160 恒定；cn copy x+180 y+47 字号 46；en copy x+91 y+55 宽 362 字号 34。
+  // 页实例 344×101（uniformScaleFactor 0.632377）。拟真：变体内部 id 不复用。
+  const mk = (prefix, rootId, ox, oy, copyId, copyName, x, y, w, h, fontSize, chars) => {
+    const root = frameNode(rootId, 'BSET', 'COMPONENT', 'lang=' + prefix, 9191, oy, 544, 160, { scope: 'component-set:BSET' });
+    const bg = frameNode(rootId + '-BG', rootId, 'INSTANCE', 'img/按钮背景', 9191, oy, 544, 160, { scope: 'component-set:BSET' });
+    const copy = { id: copyId, parentId: rootId, type: 'TEXT', role: 'copy', name: copyName, status: 'determined',
+      box: { x: 9191 + x, y: oy + y, w, h }, text: { characters: chars, fontSize }, scope: 'component-set:BSET' };
+    return { root, bg, copy };
+  };
+  const cn = mk('cn', 'BV-CN', 0, 2883, 'BV-CN-COPY', '立即下载', 180, 47, 184, 66, 46, '立即下载');
+  const en = mk('en', 'BV-EN', 0, 3243, 'BV-EN-COPY', 'PRE-REGISTER NOW', 91, 55, 362, 49, 34, 'PRE-REGISTER NOW');
+  const kr = mk('kr', 'BV-KR', 0, 3423, 'BV-KR-COPY', '사전 예약하기', 127, 47, 290, 66, 46, '사전 예약하기');
+  const instance = { id: 'INST', parentId: 'MOD', type: 'INSTANCE', name: 'btn/下载预约按钮',
+    box: { x: 15691, y: 1567, w: 344.0135, h: 101.1805 },
+    layout: { constraints: { vertical: 'TOP', horizontal: 'LEFT' }, uniformScaleFactor: 0.632377 } };
+  const nodes = [cn.root, cn.bg, cn.copy, en.root, en.bg, en.copy, kr.root, kr.bg, kr.copy, instance];
+  const inventory = {
+    nodes: [instance],
+    attachments: {
+      componentSets: [{
+        id: 'BSET', type: 'COMPONENT_SET', name: 'btn/下载预约按钮',
+        componentPropertyDefinitions: { lang: { type: 'VARIANT', defaultValue: 'cn', variantOptions: ['cn', 'en', 'kr', 'tw'] } },
+        variants: [
+          { id: 'BV-CN', name: 'lang=cn', box: { x: 9191, y: 2883, w: 544, h: 160 }, nodes: [cn.root, cn.bg, cn.copy] },
+          { id: 'BV-EN', name: 'lang=en', box: { x: 9191, y: 3243, w: 544, h: 160 }, nodes: [en.root, en.bg, en.copy] },
+          { id: 'BV-KR', name: 'lang=kr', box: { x: 9191, y: 3423, w: 544, h: 160 }, nodes: [kr.root, kr.bg, kr.copy] },
+        ],
+      }],
+    },
+  };
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  return { inventory, byId };
+}
+
+test('变体布局：en 字号按变体 34px×实例缩放抄稿（margin/宽高同口径）', () => {
+  const { inventory, byId } = btnFixture();
+  const out = variantInstanceLayout({ masterId: 'BV-CN-COPY', instanceId: 'INST', inventory, byId, lang: 'en', translation: 'PRE-REGISTER NOW', baseLanguage: 'cn' });
+  assert.ok(out);
+  assert.equal(out.resizeNeeded, false);
+  assert.ok(Math.abs(out.scale - 0.632377) < 1e-6);
+  // margin-left = 91×0.632377/100 rem
+  assert.ok(Math.abs(out.marginLeftRem - 91 * 0.632377 / 100) < 1e-6);
+  assert.ok(Math.abs(out.fontSizeRem - 34 * 0.632377 / 100) < 1e-6);
+  assert.ok(Math.abs(out.widthRem - 362 * 0.632377 / 100) < 1e-6);
+});
+
+test('变体布局：译文与变体文案不一致（kr 实证情形）时拒绝采信', () => {
+  const { inventory, byId } = btnFixture();
+  // kr 变体稿面「사전 예약하기」，译表给「지금 다운로드」——保险丝必须拦下
+  const out = variantInstanceLayout({ masterId: 'BV-CN-COPY', instanceId: 'INST', inventory, byId, lang: 'kr', translation: '지금 다운로드', baseLanguage: 'cn' });
+  assert.equal(out, null);
+});
+
+test('变体布局：kr 译文与稿面一致时正常采信', () => {
+  const { inventory, byId } = btnFixture();
+  const out = variantInstanceLayout({ masterId: 'BV-CN-COPY', instanceId: 'INST', inventory, byId, lang: 'kr', translation: '사전 예약하기', baseLanguage: 'cn' });
+  assert.ok(out);
+  assert.equal(out.copy.fontSize, 46);
+});
+
+test('变体布局：变体根尺寸与简中不同 → resizeNeeded 拦下报人', () => {
+  const { inventory, byId } = btnFixture();
+  inventory.attachments.componentSets[0].variants[1].box.w = 700;
+  const out = variantInstanceLayout({ masterId: 'BV-CN-COPY', instanceId: 'INST', inventory, byId, lang: 'en', translation: 'PRE-REGISTER NOW', baseLanguage: 'cn' });
+  assert.ok(out);
+  assert.equal(out.resizeNeeded, true);
+});
+
+test('变体布局：实例非 LEFT/TOP 锚定时保守拒绝（不猜方向）', () => {
+  const { inventory, byId } = btnFixture();
+  byId.get('INST').layout.constraints = { vertical: 'CENTER', horizontal: 'CENTER' };
+  const out = variantInstanceLayout({ masterId: 'BV-CN-COPY', instanceId: 'INST', inventory, byId, lang: 'en', translation: 'PRE-REGISTER NOW', baseLanguage: 'cn' });
+  assert.equal(out, null);
+});
+
+test('变体布局：无实例缩放字段时按 实例宽/变体根宽 折算', () => {
+  const { inventory, byId } = btnFixture();
+  delete byId.get('INST').layout.uniformScaleFactor;
+  const out = variantInstanceLayout({ masterId: 'BV-CN-COPY', instanceId: 'INST', inventory, byId, lang: 'en', translation: 'PRE-REGISTER NOW', baseLanguage: 'cn' });
+  assert.ok(out);
+  assert.ok(Math.abs(out.scale - 344.0135 / 544) < 1e-4);
+});
+

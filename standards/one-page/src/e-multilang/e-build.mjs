@@ -8,12 +8,13 @@ import { exportSelectedAssets } from '../c-assets.mjs';
 import { ASSET_MANIFEST } from '../assets-manifest.mjs';
 import { readRegular } from '../c-check/evidence.mjs';
 import { sha256Hex } from '../canonical.mjs';
-import { byteDigest, PACK_FILES } from '../handoff-check.mjs';
+import { byteDigest, endFile, PACK_FILES } from '../handoff-check.mjs';
 import { buildStageRecord } from '../stage-record.mjs';
 import { assertOverlayProofCoverage, checkEEntry, checkInputs, E_BROWSER_RULE, E_KIND, E_MANIFEST, E_SCHEMA, E_STAGE, equal, fileHashes, languageFilterCases, measureLocale, need, obligationTargetLanguages } from './e-check.mjs';
 import { measureOverlayProofs } from './overlay-proof.mjs';
 import { previousLocaleLocks } from '../f-locale-locks.mjs';
 import { fitGroup, fitGroups, localeSelector, FIT_POLICY } from './locale-css-fit.mjs';
+import { masterPartOf, variantInstanceLayout } from './locale-variant-fit.mjs';
 import { localeConfig, localeHtml, localeRuntime, parseConfig, payloadJson, prepareLocale, regionalActions } from './locale-html.mjs';
 import { checkedLocale } from './locale-copy-audit.mjs';
 import { aspectDeviation, imageScaleMode, matchesBasePixels, pruneSupersededMasters, resampleLocaleImage } from './locale-image-resample.mjs';
@@ -168,6 +169,47 @@ export function loadOverlayReferences({ options, meta, obligations }) {
   return entries;
 }
 
+// 实例级变体布局应用器（step 2）：对当前测量仍 broken 的行逐条尝试。
+// 返回已应用规则的行（含证据字段）；一条都不适用返回空数组。
+function applyVariantInstanceLayouts(locale, measured, b3, meta) {
+  const brokenIds = new Set();
+  for (const state of measured) for (const row of state.rows) {
+    if (row.overflow || row.occluded) brokenIds.add(row.end + ':' + row.id);
+  }
+  if (!brokenIds.size) return [];
+  const applied = [];
+  for (const row of locale.rows) {
+    if (!brokenIds.has(row.end + ':' + row.id)) continue;
+    if (!row.nodeId || !row.nodeId.includes(';')) continue;
+    const instanceId = /^I?([^;]+);/.exec(row.nodeId)?.[1];
+    const masterId = masterPartOf(row.nodeId);
+    if (!instanceId || !masterId) continue;
+    locale.__variantInventories ??= {};
+    if (!(row.end in locale.__variantInventories)) locale.__variantInventories[row.end] = payloadJson(b3, endFile(row.end)).inventory;
+    const inventory = locale.__variantInventories[row.end];
+    const byId = locale.byEnd?.[row.end];
+    if (!byId) continue;
+    const layout = variantInstanceLayout({ masterId, instanceId, inventory, byId, lang: locale.lang, translation: row.text, baseLanguage: meta.baseLanguage });
+    if (!layout) continue;
+    if (layout.resizeNeeded) {
+      // 实例尺寸/画稿几何需要调整：按裁定拦下报人，不做自动改实例的范围扩张。
+      throw Object.assign(new Error('实例级变体布局需要调整实例尺寸或画稿几何（与相邻元素可能冲突），须人工裁定：' + row.id + '（' + row.nodeId + '，' + locale.lang + '）'),
+        { code: 'VARIANT_LAYOUT_RESIZE' });
+    }
+    const parts = [
+      'margin-left:' + layout.marginLeftRem.toFixed(6) + 'rem',
+      'margin-top:' + layout.marginTopRem.toFixed(6) + 'rem',
+      'width:' + layout.widthRem.toFixed(6) + 'rem',
+      'height:' + layout.heightRem.toFixed(6) + 'rem',
+    ];
+    if (layout.fontSizeRem != null) parts.push('font-size:' + layout.fontSizeRem.toFixed(6) + 'rem');
+    locale.rules.add(localeSelector(locale.tag, row.id) + '{' + parts.join(';') + '}');
+    applied.push({ id: row.id, kind: 'variant-instance-layout', lang: locale.lang,
+      variantBox: layout.copy, scale: layout.scale, evidence: '变体布局：margin/宽高/字号按 ' + locale.lang + ' 变体 × 实例缩放 ' + layout.scale.toFixed(4) });
+  }
+  return applied;
+}
+
 const isDigestLike = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 
 // E 入口外语闸（纯函数，可单测）：B 阶段移交的外语问题不为空即硬拦。
@@ -318,7 +360,28 @@ export async function runEBuild(options = {}) {
           const pending = [];
           const measured = await measureLocale(browser, join(scratch, 'page'), locale, meta, (view, bytes) => pending.push({ view, bytes }));
           observations[locale.lang] = measured;
-          if (!planAdjustments(locale, measured, attempt).length) {
+          let broken;
+          try {
+            broken = planAdjustments(locale, measured, attempt);
+          } catch (chainError) {
+            // 实例级变体布局（step 2，2026-12-15 Lead 裁定两步授权之二）：
+            // 链四步用尽仍溢出、或外语文案被遮挡的 copy，若母版属于带该语言变体的组件集，
+            // 按变体布局重排（margin/宽高/字号按变体×实例缩放）。译文校验保险丝与
+            // variantCopyCeiling 同型；实例需调整尺寸（resizeNeeded）或结构对不上时
+            // 按原错误拦下报人，不静默扩大范围。只在链穷尽/遮挡这两类错误上触发——
+            // 字体未加载、锁定行等其他错误必须原样暴露，不得被变体重排遮掩。
+            const chainExhausted = /排版适配链四步用尽|外语文案被遮挡/.test(chainError?.message ?? '');
+            if (chainExhausted) {
+              const applied = applyVariantInstanceLayouts(locale, measured, b3, meta);
+              if (applied.length) {
+                locale.lists.adjustments.push(...applied);
+                saveCss();
+                continue;
+              }
+            }
+            throw chainError;
+          }
+          if (!broken.length) {
             for (const { view, bytes } of pending) {
               const path = 'browser-screenshots/' + locale.lang + '-' + view.end + '.png';
               write(scratch, path, bytes);
