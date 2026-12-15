@@ -63,18 +63,30 @@ export function planAdjustments(locale, observations, round) {
   const byId = new Map();
   for (const row of observations.flatMap((state) => state.rows)) {
     need(row.fontLoaded, 'Chromium 未加载目标语字体：' + row.id);
-    need(!row.occluded, '外语文案被遮挡：' + row.id);
+    // 遮挡不再是链前置硬闸（2026-12-16 实证决策）：遮挡常常是溢出驱动的——文案行数超出
+    // cn 行数下压到下方按钮（modal 日历说明 en 5 行 vs cn 3 行压到下载按钮），缩字号/换行
+    // 收敛后遮挡自愈。硬闸在链运行前 throw，链从未获得修复机会。改为：遮挡计入 broken
+    // 参与链输入；链收敛后仍遮挡（溢出已消除、纯 z 序/美术压字）才在出口拦下报人。
     const old = byId.get(row.id);
     byId.set(row.id, { ...row, overflow:row.overflow || !!old?.overflow,
+      // 遮挡不粘滞（与 overflow 不同）：它是当前排版状态的快照症状，缩字号收敛后重测即消失；
+      // 粘滞会让已经修复的行永远卡在 broken。overflow 粘滞是防闪烁（跨视口任一轮溢出都算），
+      // 遮挡在同一次测量内逐状态判定，无需跨轮记忆。
+      occluded:row.occluded,
       currentOverflowW:row.overflowW ?? row.overflow, currentOverflowH:row.overflowH ?? row.overflow,
       overflowW:(row.overflowW ?? row.overflow) || !!old?.overflowW, overflowH:(row.overflowH ?? false) || !!old?.overflowH,
       fontPx:Math.min(row.fontPx, old?.fontPx ?? Infinity), designFontPx:Math.min(row.designFontPx ?? Infinity, old?.designFontPx ?? Infinity), unit:Math.max(row.unit ?? 0, old?.unit ?? 0) || undefined });
   }
-  const broken = [...byId.values()].filter((row) => row.overflow);
+  const broken = [...byId.values()].filter((row) => row.overflow || row.occluded);
   if (!broken.length) return [];
+  // 遮挡但无溢出：排版链修不了（z 序/美术压字/定位错）——按原硬闸语义拦下。
+  // 有溢出的遮挡放行给链：缩字号/换行收敛溢出后重测，遮挡随溢出自愈则通过，
+  // 收敛后仍遮挡会在下一轮以「遮挡但无溢出」形态在此拦下，语义不丢。
+  need(broken.some((row) => row.overflow) || !broken.some((row) => row.occluded),
+    '外语文案被遮挡：' + broken.filter((row) => row.occluded).map((row) => row.id).join(', '));
   need(round < 4, '排版适配链四步用尽仍溢出（轮次耗尽）：' + broken.map((row) => row.id).join(', '));
   locale.fitStep ??= new Map();
-  for (const group of fitGroups([...byId.values()]).filter((rows) => rows.some((row) => row.overflow))) {
+  for (const group of fitGroups([...byId.values()]).filter((rows) => rows.some((row) => row.overflow || row.occluded))) {
     need(!group.some((row) => row.locked), '排版组包含手调锁定对象：' + group.map((row) => row.id).join(', '));
     // 组内同步推进：取组里最慢的步号（已推进过的行不重复应用）。
     const steps = group.map((row) => locale.fitStep.get(row.id) ?? -1);
@@ -208,7 +220,11 @@ function applyVariantClusterLayouts(locale, b3, meta) {
     if (m) instanceIds.add(trace.end + ':' + m[1]);
   }
   for (const key of instanceIds) {
-    const [end, instanceId] = key.split(':');
+    // end 前缀与实例 id 用第一个冒号切分——实例 id 本身含冒号（figma node id 1944:12241），
+    // split(':') 解构会把 id 截成 '1944' 导致变体查找恒 null（实证簇布局 0 条应用）。
+    const sep = key.indexOf(':');
+    const end = key.slice(0, sep);
+    const instanceId = key.slice(sep + 1);
     locale.__variantInventories ??= {};
     if (!(end in locale.__variantInventories)) locale.__variantInventories[end] = payloadJson(b3, endFile(end)).inventory;
     const inventory = locale.__variantInventories[end];
@@ -229,16 +245,18 @@ function applyVariantClusterLayouts(locale, b3, meta) {
       const parts = [];
       const dx = rule.dxRem, dy = rule.dyRem;
       const deltaClause = (value) => (value < 0 ? ' - ' + Math.abs(value).toFixed(6) + 'rem' : ' + ' + value.toFixed(6) + 'rem');
-      // 统一绝对定位（2026-12-16 实证）：成品里节点在 flex 流/grid-area/绝对定位三通道间
-      // 无静态可判规律（exactRow 纠偏会把 deviated 行整行转绝对定位；list 走 margin-var 链；
-      // 形状原语走字面 left/top）。margin 增量会叠加错位（实证 list x 翻倍 5470 vs 设计 2735），
-      // var(--left) 引用不存在即整条失效。改为一律 position:absolute + 变体相对「最近被 trace
-      // 祖先」上下文的 left/top——.module 皆 relative，该祖先就是真实定位上下文；容器有显式
-      // 宽高，flex 流成员成对覆盖互不影响。left/top 用 design 坐标×缩放/200 的 rem（成品
-      // fix-unit 与 1rem 恒等，见 c-page-render 的 --fix-unit:1rem 与 nav-unit 推导）。
-      if (Math.abs(dx) >= 0.0025 || Math.abs(dy) >= 0.0025) parts.push('position:absolute');
-      if (Math.abs(dx) >= 0.0025) parts.push('left:' + rule.leftRem.toFixed(6) + 'rem', 'margin-left:0');
-      if (Math.abs(dy) >= 0.0025) parts.push('top:' + rule.topRem.toFixed(6) + 'rem', 'margin-top:0');
+      // 统一绝对定位（2026-12-16 三轮实证终版）：成品里 copy 的 margin 变量链携带
+      // 「被摊平祖先坐标系」的巨大偏移，与簇内 absolute 落位坐标系不同构——margin 增量
+      // 叠加后 copy 飞出视口（实证 ink x 3032 @1920 视口）。统一 position:absolute +
+      // 变体相对「最近被 trace 祖先」上下文的 left/top，margin 清零，坐标口径唯一。
+      // left/top 用 design 坐标×缩放/200 的 rem（fix-unit 在 cap 未触顶时恒等于 1rem，
+      // 触顶时元素等比缩、相对位置关系不变——实证 nav/modal 均收敛）。
+      // 一律钉住：规则存在即说明该节点属于被布局的簇（尺寸/字号/位置其一有差异），
+      // 而簇内祖先移动会让「自身未动」的节点在被摊平 margin 坐标系里脱离父元素——
+      // 统一 absolute 坐标自带完备性，钉死变体位置与自身增量无关。
+      parts.push('position:absolute',
+        'left:' + rule.leftRem.toFixed(6) + 'rem', 'margin-left:0',
+        'top:' + rule.topRem.toFixed(6) + 'rem', 'margin-top:0');
       // 尺寸/字号：fix-unit 与 rem 在成品里恒等（--fix-unit:1rem；16:9+ 媒体改 nav-unit
       // = min(100vw/19.2, 1.08rem) 而 rootPx = 100vw/19.2 → 1rem 同值）——直接写 rem 字面即可。
       if (rule.widthRem != null) parts.push('width:' + rule.widthRem.toFixed(6) + 'rem');
@@ -248,9 +266,17 @@ function applyVariantClusterLayouts(locale, b3, meta) {
       locale.rules.add(localeSelector(locale.tag, domId) + '{' + parts.join(';') + '}');
       count++;
     }
-    if (count) applied.push({ id: instanceId, kind: 'variant-cluster-layout', lang: locale.lang, end,
-      rules: count, scale: layout.scale,
-      evidence: '变体簇布局：' + count + ' 条位置/尺寸规则按 ' + locale.lang + ' 变体 × 实例缩放 ' + layout.scale.toFixed(4) });
+    if (count) {
+      // 簇已覆盖的 copy 不再走逐条 copy 变体布局（2026-12-16 实证冲突）：簇规则按
+      // 「最近被 trace 祖先」上下文绝对定位；逐条规则按变体根写 margin-left——同一行
+      // 双写会把 margin 叠加到 absolute left 上、墨迹被推出视口右缘（en Official Website
+      // inkRight 2095 > 1920）。簇是更完整的真源，逐条只在簇不覆盖的实例上兜底。
+      locale.__clusterCovered ??= new Set();
+      for (const rule of layout.rules) locale.__clusterCovered.add(end + ':' + rule.nodeId);
+      applied.push({ id: instanceId, kind: 'variant-cluster-layout', lang: locale.lang, end,
+        rules: count, scale: layout.scale,
+        evidence: '变体簇布局：' + count + ' 条位置/尺寸规则按 ' + locale.lang + ' 变体 × 实例缩放 ' + layout.scale.toFixed(4) });
+    }
   }
   return applied;
 }
@@ -269,6 +295,7 @@ function applyVariantInstanceLayouts(locale, measured, b3, meta, { eager = false
   for (const row of locale.rows) {
     if (eager && row.__variantLayoutApplied) continue;
     if (!eager && !brokenIds.has(row.end + ':' + row.id)) continue;
+    if (locale.__clusterCovered?.has(row.end + ':' + row.nodeId)) continue;
     if (!row.nodeId || !row.nodeId.includes(';')) continue;
     const instanceId = /^I?([^;]+);/.exec(row.nodeId)?.[1];
     const masterId = masterPartOf(row.nodeId);
@@ -604,7 +631,9 @@ export async function runEBuild(options = {}) {
   } catch (error) {
     return { ok:false, result:'stopped', reason:error.message, guide };
   } finally {
-    if (scratch) rmSync(scratch, { recursive:true, force:true });
+    // EBUILD_KEEP_SCRATCH=1 时保留 scratch 供事后查验生成的 locales.css/页面（排障用，不提交依赖）。
+    if (scratch && !process.env.EBUILD_KEEP_SCRATCH) rmSync(scratch, { recursive:true, force:true });
+    else if (scratch) console.error('[e-build] scratch kept at ' + scratch);
     if (lock) rmdirSync(lock);
   }
 }

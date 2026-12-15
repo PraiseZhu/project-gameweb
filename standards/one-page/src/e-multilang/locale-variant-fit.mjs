@@ -21,8 +21,12 @@ function variantLangOf(setNode, variantNode) {
 
 function structuralKey(node, byId, stopId) {
   // 节点到 stopId（变体根）的结构路径：从叶子向上，每层记 名字|类型|在同名兄弟中的序号。
-  // 例外：叶子（copy 文本节点自身）不记名字——外语变体里 copy 的名字就是本地化后的文案，
+  // 例外：叶子文本（copy 自身）不记名字——外语变体里 copy 的名字就是本地化后的文案，
   // 按名字对齐永远对不上；同层 TEXT 兄弟极罕见，类型+序号足够区分。
+  // 但非文本节点（FRAME/INSTANCE 等）的名字跨变体稳定（btn/微软日历 四语言同名），
+  // 必须参与键——2026-12-16 实证：一律弃名让 btn 行级键退化为纯序号 |FRAME|n，
+  // 外语变体插入新行（en 日历多出 btn/outlook）后序号错位，cn 微软行错配 en outlook 行，
+  // 微软文案被搬到 outlook 位置溢出按钮（E 闸 copy-27fd652bf74e94f2 遮挡/offscreen）。
   const parts = [];
   let current = node;
   let leaf = true;
@@ -32,9 +36,10 @@ function structuralKey(node, byId, stopId) {
     const siblings = (parent.children ?? []).length
       ? parent.children
       : [...byId.values()].filter((item) => item.parentId === parent.id);
-    const named = siblings.filter((item) => (leaf ? item.type === current.type : item.name === current.name && item.type === current.type));
+    const isTextLeaf = leaf && current.type === 'TEXT';
+    const named = siblings.filter((item) => (isTextLeaf ? item.type === current.type : item.name === current.name && item.type === current.type));
     const index = named.findIndex((item) => item.id === current.id);
-    parts.push([leaf ? '' : current.name ?? '', current.type ?? '', Math.max(index, 0)].join('|'));
+    parts.push([isTextLeaf ? '' : current.name ?? '', current.type ?? '', Math.max(index, 0)].join('|'));
     leaf = false;
     current = parent;
   }
@@ -396,12 +401,20 @@ export function variantClusterLayout({ instanceId, inventory, byId, lang, baseLa
     const meaningful = Math.abs(dx) >= 0.5 || Math.abs(dy) >= 0.5 || Math.abs(dw) >= 0.5 || Math.abs(dh) >= 0.5
       || (Number.isFinite(fontSize) && Number.isFinite(cnFontSize) && Math.abs(fontSize - cnFontSize) >= 0.5);
     if (!meaningful) continue;
+    // 位置钉住与自身增量解耦（2026-12-16 实证）：成品 margin 链在被摊平祖先坐标系里，
+    // 族内任一祖先移动后，「自身 dx=0」的节点若不钉 absolute 坐标就会留在 cn 原位脱离父元素
+    // （modal 日历 btn 移 391px、copy 不自移时实证脱离）。统一 absolute 坐标自带完备性，
+    // 凡是簇内成对节点一律钉死变体坐标，与自身是否移动无关。
     rules.push({
       nodeId: prefix + mid, masterId: mid,
-      // 统一绝对定位（2026-12-16 实证结论）：成品里同一节点在 flex 流/grid-area/绝对定位
-      // 三种通道间无静态可判规律（exactRow 纠偏会把 deviated 行整行转绝对定位），
-      // 而转成 position:absolute 并按变体坐标落位在视觉上与稿面等价——容器都有显式
-      // 宽高，flex 流参与者全部成对覆盖，不影响未配对兄弟（嵌套实例内部自成体系）。
+      // 定位通道（2026-12-16 三轮实证终版）：统一 position:absolute。
+      // 第一轮「margin 增量」失败的真正原因不是通道选错，而是 structuralKey 把非文本节点
+      // 名字也丢弃、btn 行级键退化为纯序号导致错配（微软行错位 391px）——错配修复后
+      // margin 通道暴露更深问题：成品编译把中间设计层摊平，copy 的 margin-left 是
+      // 15.82×fix-unit 这类「被摊平祖先坐标系」里的巨大偏移，与簇内元素 absolute 落位
+      // 的坐标系根本不同构，增量叠加后 copy 飞出视口（实证 ink x 3032 @1920）。
+      // 统一 absolute + 变体相对「最近被 trace 祖先」的 left/top 完全绕过摊平坐标系：
+      // .module 皆 relative，祖先即真实定位上下文，坐标口径唯一且可验证。
       position: 'absolute',
       contextMasterId: contextMasterId ? prefix + contextMasterId : null,
       dxRem: dx / 200, dyRem: dy / 200,
