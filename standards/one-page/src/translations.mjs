@@ -794,7 +794,14 @@ function translationsForSource(source, rows, columns, cnIndex, targetLanguages, 
 function uniqueByLangMaps(hits) {
   const seen = new Map();
   for (const hit of hits) {
-    const key = canonicalJson(hit.byLang);
+    // 换行口音归一并组（2026-12-17 实证：表格同一文案两行（弹窗三/弹窗四）kr 译文
+    // 仅差一个换行，规范化后是同一句——拆成两个 choice 会出卡问人，而用户早已确认
+    // 「照翻译表原样用」。换行归一相等即视为同一译法；写回仍用各自行原文）。
+    const normalized = {};
+    for (const [lang, text] of Object.entries(hit.byLang ?? {})) {
+      normalized[lang] = String(text).replace(/\r\n?/g, '\n').split('\n').map((line) => line.trim()).filter(Boolean).join('\n');
+    }
+    const key = canonicalJson(normalized);
     if (!seen.has(key)) seen.set(key, []);
     seen.get(key).push(hit);
   }
