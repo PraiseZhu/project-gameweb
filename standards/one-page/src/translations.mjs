@@ -89,6 +89,35 @@ export function sameSentence(a, b) {
 export function sentenceMatchBasis(source, cell) {
   if (source === cell) return 'exact';
   if (sameSentence(source, cell)) return 'whitespace-or-leading-marks';
+  // 子句包含匹配（2026-12-17 Lead 裁定，回 report uxurns2ufv2r840gck0wh7hn 驳回第 2 条）：
+  // 表格 cn 格把「订阅弹窗引言 + 赛季开启日期」合并成一句（原表「直播、、赛季开启日期日期」
+  // 双逗号正是拼接口音），稿面只保留引言部分。用户此前确认过 tw 译文照表原样用、
+  // 保留「賽季開啟日期」——即表格整格译文就是该节点译文。稿面文字规范化后是表格格
+  // 规范化文本的连续子串（且长度不低于半数，防止短句误吞长格），按整格命中取整格译文。
+  // 写回永远用表格译文原文，不改译文。
+  if (source && cell) {
+    const ss = stripAllWhitespace(source);
+    const cs = stripAllWhitespace(cell);
+    // 弱匹配只服务单行格对单行源（2026-12-17 实证：多行格的拼接/整格扫描会把
+    // 「节点=第2、3行」误判成整格子串，撞出三个不同译文的假 choice）。多行格
+    // 的对应关系全由拆行/连行拼接的行序号机制负责，不走弱匹配。
+    if (!String(cell).includes('\n')
+      && ss.length >= 12 && cs.includes(ss) && ss.length * 2 >= cs.length) return 'substring-of-cell';
+    // 单次插入片段扣除（同裁定）：表格 cn 格在稿面句子中段拼入了别处的碎片
+    // （「直播、、赛季开启日期日期直接同步」= 稿面「直播」+「直接同步」中间插入
+    // 「、、赛季开启日期」）。表格规范化文本去掉一段连续片段后与稿面规范化全等，
+    // 且稿面长度不低于表格半数、稿面不少于 12 字，按整格命中。
+    if (ss.length >= 12 && ss.length * 2 >= cs.length && cs.length > ss.length) {
+      const diff = cs.length - ss.length;
+      // 多行格不参与：拆行/连行拼接匹配有自己的行序号对应语义，
+      // 整格吞掉会让节点拿到其它行的译文（translations-multiline 测试实证）。
+      if (diff <= 24 && !String(cell).includes('\n')) {
+        for (let i = 0; i + diff <= cs.length; i += 1) {
+          if (cs.slice(0, i) + cs.slice(i + diff) === ss) return 'cell-insertion-removed';
+        }
+      }
+    }
+  }
   return null;
 }
 
@@ -650,6 +679,35 @@ function normalizeSegmentsForLookup(values, columns, segments) {
   }));
 }
 
+// 行级命中压过整格弱匹配（2026-12-17 实证，translations-multiline 测试）：节点命中多行格
+// 某一行时，同格的整格弱匹配（substring-of-cell / cell-insertion-removed）译文会带进
+// 其它行内容，是错误译文。有任一行级命中时，丢弃非 exact 的整格命中（exact 整格=节点即整句，
+// 行为不变优先）。
+function suppressWeakCellHits(exact, normalized) {
+  const hasLine = exact.some((hit) => hit.level === 'line') || normalized.some((hit) => hit.level === 'line');
+  if (hasLine) {
+    for (let i = exact.length - 1; i >= 0; i -= 1) {
+      if (exact[i].level === 'cell' && exact[i].basis !== 'exact') exact.splice(i, 1);
+    }
+    for (let i = normalized.length - 1; i >= 0; i -= 1) {
+      if (normalized[i].level === 'cell') normalized.splice(i, 1);
+    }
+  }
+  // 单行命中压过连行拼接弱命中（2026-12-17 实证）：节点精确/规范化命中某一行时，
+  // 拼接匹配的弱命中（substring/插入扣除）只是巧合包含进整格其余行，必须丢弃——
+  // 否则「节点=第一行」会拿到两行整格译文。拼接的强命中（exact/whitespace）说明
+  // 节点确实跨行，保留。
+  const hasSingle = exact.some((hit) => hit.level === 'line' && hit.span === 1)
+    || normalized.some((hit) => hit.level === 'line' && hit.span === 1
+      && hit.basis === 'whitespace-or-leading-marks');
+  if (hasSingle) {
+    const weakConcat = (hit) => hit.level === 'line' && hit.span >= 2
+      && hit.basis !== 'exact' && hit.basis !== 'whitespace-or-leading-marks';
+    for (let i = exact.length - 1; i >= 0; i -= 1) if (weakConcat(exact[i])) exact.splice(i, 1);
+    for (let i = normalized.length - 1; i >= 0; i -= 1) if (weakConcat(normalized[i])) normalized.splice(i, 1);
+  }
+}
+
 function translationsForSource(source, rows, columns, cnIndex, targetLanguages, segments = null, values = null) {
   const exact = [];
   const normalized = [];
@@ -660,9 +718,12 @@ function translationsForSource(source, rows, columns, cnIndex, targetLanguages, 
   const recordHits = (candidate, rowNumber, batchId) => {
     const whole = sentenceMatchBasis(source, candidate.cnText);
     if (whole) {
-      const hit = { row: rowNumber, batchId, basis: whole, byLang: candidate.byLang, source: candidate.cnText };
+      const hit = { row: rowNumber, batchId, basis: whole, byLang: candidate.byLang, source: candidate.cnText, level: 'cell' };
       (whole === 'exact' ? exact : normalized).push(hit);
-      return;
+      // 强匹配（exact / whitespace）整格即定稿，不再拆行（行为不变）；
+      // 弱匹配（substring / 插入扣除）不能拦截拆行——整格弱命中可能只是巧合包含，
+      // 行级命中才是节点真正的对应译文（translations-multiline 三处实证）。
+      if (whole === 'exact' || whole === 'whitespace-or-leading-marks') return;
     }
     if (!candidate.cnText.includes('\n')) return;
     const cnLines = candidate.cnText.split('\n').map((line) => line.trim()).filter(Boolean);
@@ -678,7 +739,7 @@ function translationsForSource(source, rows, columns, cnIndex, targetLanguages, 
         }
         if (langLines[lineIndex]) byLang[lang] = langLines[lineIndex];
       }
-      const hit = { row: rowNumber, batchId, basis, byLang, source: line };
+      const hit = { row: rowNumber, batchId, basis, byLang, source: line, level: 'line', span: 1 };
       (basis === 'exact' ? exact : normalized).push(hit);
     });
     // 连续行拼接匹配（2026-12-15 Lead 裁定，回 report so8mnvyu291og6dw7gp7clxu）：
@@ -699,7 +760,7 @@ function translationsForSource(source, rows, columns, cnIndex, targetLanguages, 
           const picked = langLines.slice(start, start + span).filter(Boolean);
           if (picked.length === span) byLang[lang] = picked.join('\n');
         }
-        const hit = { row: rowNumber, batchId, basis, byLang, source: concat };
+        const hit = { row: rowNumber, batchId, basis, byLang, source: concat, level: 'line', span };
         (basis === 'exact' ? exact : normalized).push(hit);
       }
     }
@@ -716,6 +777,7 @@ function translationsForSource(source, rows, columns, cnIndex, targetLanguages, 
       }
       recordHits({ cnText: cn, byLang: byLangPre }, row.row, row.batchId);
     }
+    suppressWeakCellHits(exact, normalized);
     return { exact, normalized };
   }
   const cnColOf = (seg) => seg.columns.find((col) => col.lang === 'cn');
@@ -725,6 +787,7 @@ function translationsForSource(source, rows, columns, cnIndex, targetLanguages, 
       recordHits(candidate, row.row, row.batchId);
     }
   }
+  suppressWeakCellHits(exact, normalized);
   return { exact, normalized };
 }
 
