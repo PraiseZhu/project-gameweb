@@ -11,7 +11,7 @@ import { sha256Hex } from '../canonical.mjs';
 import { byteDigest, endFile, PACK_FILES } from '../handoff-check.mjs';
 import { revisionTargets } from '../fonts-b2.mjs';
 import { buildStageRecord } from '../stage-record.mjs';
-import { assertOverlayProofCoverage, checkEEntry, checkInputs, E_BROWSER_RULE, E_KIND, E_MANIFEST, E_SCHEMA, E_STAGE, equal, fileHashes, languageFilterCases, measureLocale, need, obligationTargetLanguages } from './e-check.mjs';
+import { assertOverlayProofCoverage, checkEEntry, checkInputs, E_BROWSER_RULE, E_KIND, E_MANIFEST, E_SCHEMA, E_STAGE, equal, fileHashes, languageFilterCases, measureCnSlots, measureLocale, need, obligationTargetLanguages } from './e-check.mjs';
 import { measureOverlayProofs } from './overlay-proof.mjs';
 import { previousLocaleLocks } from '../f-locale-locks.mjs';
 import { fitGroup, fitGroups, localeSelector, FIT_POLICY } from './locale-css-fit.mjs';
@@ -672,67 +672,48 @@ export async function runEBuild(options = {}) {
           }
           observations[locale.lang] = measured;
           // 对称分栏视觉居中（2026-12-17 Lead 时间组裁定，同事反馈「保证视觉居中」）：
-          // 分隔线两侧镜像卡的标题/日期，按墨迹宽度在各自半区居中——不按文本框居中。
-          // 中心是绕分隔线对称的：左卡中心 = divider - halfW/2 - margin(24)，右卡中心
-          // = divider + halfW/2 + margin(24)。偏移以 margin-left 增量写入，总量记账
-          // 重写不叠加（规则替换），残差 ≤1.5 css px 即收敛。先于链执行：居中后墨迹
-          // 包络变窄，可能顺带消除遮挡/溢出，链只对剩余病灶收敛。
+          // 镜像配对行的墨迹中心对齐 cn 页实测槽位（cn 墨迹中心 = 设计师意图中心）。
+          // 设计 x 与 css x 非同原线性映射（grid/flex 摊平链推导），故期望位置只能
+          // 从 cn 成品实测量取；槽位随视口线性缩放（1280/1920 实测比例一致）。
+          // margin-left 总量记账重写不叠加，残差 ≤1.5csspx 收敛。先于链执行。
           if ((locale.rows ?? []).some((row) => row.splitGroup)) {
-            locale.__splitCenter ??= new Map(); // id → 已累计偏移 rem
+            locale.__splitCenter ??= new Map();
+            if (!locale.__cnSlots) {
+              const ids = [...new Set((locale.rows ?? []).filter((row) => row.splitGroup).map((row) => row.id))];
+              locale.__cnSlots = await measureCnSlots(browser, join(scratch, 'page'), ids, 1280);
+            }
             const corrections = [];
             for (const state of measured) {
+              const scale = state.width / 1280; // cn 槽位在 1280 测量，随视口线性缩放
               const unit = state.width / 3840;
               for (const row of state.rows ?? []) {
                 if (!row.splitGroup || !Number.isFinite(row.inkLeft) || corrections.some((c) => c.id === row.id)) continue;
-                const sg = row.splitGroup;
+                const slot = locale.__cnSlots?.[row.id];
+                if (!slot) continue;
                 const inkCx = (row.inkLeft + row.inkRight) / 2;
-                const halfW = sg.stripW / 2;
-                const desiredCxDesign = sg.side === 'left'
-                  ? sg.stripAbsX + halfW / 2
-                  : sg.stripAbsX + halfW + halfW / 2;
-                // 期望中心在当前视口的 css x：用实测墨迹中心反推设计→css 的比例关系
-                // unit = width/3840，css ink 中心与 strip 同坐标系缩放。
-                // 直接由墨迹中心 css 值与设计坐标差值换算：delta(css) = deltaDesign * unit * 2
-                //（设计 200px=1rem，css 变换 unit 是「每设计 px 的 css px」——width/3840
-                // 即 3840 设计宽映射到 width css px）。
-                const deltaDesign = desiredCxDesign - ((inkCx / unit));
-                // 由 ink cx 在 css 反推设计绝对 x：inkCx/unit 是视口坐标，不是设计坐标——
-                // 但我们要的是「移动多少」，移动量在 css 与设计间只差 unit 比例：
-                // 期望 css 中心 = 实测中心 + (desiredCxDesign - 当前中心设计) × unit。
-                // 当前中心设计不可由视口坐标直接得，故用更稳的相对口径：期望墨迹中心
-                // 相对 strip 左缘的偏移在 css 也应同比例。改用全 css 坐标系计算：
-                // stripLeftCss / divCss 由设计几何 × unit 得（strip 为全幅图，x 设计
-                // 为页面绝对坐标，css 一致映射）。
-                const stripLeftCss = sg.stripAbsX * unit;
-                const desiredCxCss = stripLeftCss + (sg.side === 'left' ? halfW / 2 : halfW * 1.5) * unit;
+                const desiredCxCss = slot.cx * scale;
                 const deltaCss = desiredCxCss - inkCx;
                 const prior = locale.__splitCenter.get(row.id) ?? 0;
-                // 设计 px 单位（200px=1rem），换算为 rem 增量
                 const deltaRem = (deltaCss / unit) / 200;
                 const newTotal = prior + deltaRem;
                 if (Math.abs(deltaCss) > 1.5) {
-                  corrections.push({ id: row.id, deltaCss: +deltaCss.toFixed(1), totalRem: +newTotal.toFixed(4), side: sg.side });
+                  corrections.push({ id: row.id, deltaCss: +deltaCss.toFixed(1), totalRem: +newTotal.toFixed(4) });
                 }
               }
             }
-            let changed = false;
-            for (const c of corrections) {
-              const row = locale.rows.find((r) => r.id === c.id);
-              if (!row) continue;
-              // 重写总量规则：删除上一轮同 kind 规则（按前缀匹配），写新总量
-              const sel = localeSelector(locale.tag, c.id);
-              for (const rule of [...locale.rules]) {
-                if (rule.startsWith(sel + '{margin-left:calc(var(--margin-left) + ') || rule.startsWith(sel + '{margin-left:calc(var(--margin-left) - ')) {
-                  locale.rules.delete(rule);
+            if (corrections.length) {
+              for (const c of corrections) {
+                const sel = localeSelector(locale.tag, c.id);
+                for (const rule of [...locale.rules]) {
+                  if (rule.startsWith(sel + '{margin-left:calc(var(--margin-left) + ') || rule.startsWith(sel + '{margin-left:calc(var(--margin-left) - ')) {
+                    locale.rules.delete(rule);
+                  }
                 }
+                const sign = c.totalRem >= 0 ? '+' : '-';
+                const abs = Math.abs(c.totalRem).toFixed(4);
+                locale.rules.add(sel + '{margin-left:calc(var(--margin-left) ' + sign + ' ' + abs + 'rem)}');
+                locale.__splitCenter.set(c.id, c.totalRem);
               }
-              const sign = c.totalRem >= 0 ? '+' : '-';
-              const abs = Math.abs(c.totalRem).toFixed(4);
-              locale.rules.add(sel + '{margin-left:calc(var(--margin-left) ' + sign + ' ' + abs + 'rem)}');
-              locale.__splitCenter.set(c.id, c.totalRem);
-              changed = true;
-            }
-            if (changed) {
               locale.lists.adjustments.push({ id: corrections.map((c) => c.id).join(','), kind: 'split-center',
                 evidence: '对称分栏墨迹居中：' + corrections.map((c) => c.id + ' ' + c.deltaCss + 'csspx').join(' / ') });
               saveCss();

@@ -321,58 +321,75 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     }
   }
   // 对称分栏检测（2026-12-17 Lead「时间组视觉居中」裁定，同事反馈驱动）：
-  // 「有可见分隔线、两侧镜像结构」的分组——分隔线固定在条带中心，左右两张卡
-  // 关于分隔线对称。检测：某 copy 行的固定祖先全幅背景图（sliceExport/img）扫出
-  // 垂直分隔线，且其 x 落在该图宽度的 45~55%（居中分隔线），则按分隔线把同行
-  // y 带的 copy 行分成左右两侧镜像配对。标 row.splitGroup = { divider, band,
-  // stripAbsX, stripW, side }，供 fitGroups 跨卡成组（同 band 同步缩放/换行）
-  // 与 split-center 居中 pass 使用。
+  // 「有可见分隔线、两侧镜像结构」的分组——分隔线固定，左右两卡关于分隔线对称。
+  // 稿面设计真实几何中，cn 墨迹中心就是设计师的意图中心（时间组实证：cn 左右墨迹
+  // 中心在分隔线两侧等距）。检测与居中因此不依赖条带内边距几何，而用镜像配对：
+  // 同端、y 带重叠、盒中心水平间距显著（>2倍自身宽）、高度相近、结构上互为镜像的
+  // copy 对配成一组；配对中心 = 分隔线位置，各行 cn 盒中心相对配对中心的偏移即
+  // 「意图槽位」。外语行居中到同一槽位（墨迹对墨迹）。
   {
-    const copyRows = rows.filter((row) => row.role === 'copy' && !row.hidden && row.box);
-    const stripCache = new Map();
-    const stripsOf = (row) => {
-      const key = row.end + ':' + row.id;
-      if (stripCache.has(key)) return stripCache.get(key);
-      const node = byEnd[row.end].get(row.nodeId);
-      const result = [];
-      if (node) {
-        // 向上找固定几何祖先链上的全幅图（与 hug 上限同一通道的分隔线扫描）
-        const chain = [node, ...(node.ancestorIds ?? []).map((id) => byEnd[row.end].get(id)).filter(Boolean)];
-        for (const anc of chain) {
-          if (!Number.isFinite(anc.box?.w) || anc.box.w < 400) continue;
-          const imgs = [anc, ...[...byEnd[row.end].values()].filter((n) => (n.ancestorIds ?? []).includes(anc.id))]
-            .filter((n) => ((n.style?.fills ?? []).some((fill) => fill?.type === 'IMAGE') || n.sliceExport != null || n.role === 'img'))
-            .filter((n) => Number.isFinite(n.box?.w) && Number.isFinite(n.box?.x) && n.box.w >= anc.box.w * 0.5);
-          for (const imgNode of imgs) {
-            const scan = dividerScan ? dividerScan(imgNode, row.end) : null;
-            if (!scan?.length) continue;
-            for (const d of scan) {
-              const rel = (d.x - imgNode.box.x) / imgNode.box.w;
-              if (rel > 0.42 && rel < 0.58 && Number.isFinite(imgNode.box?.y) && Number.isFinite(imgNode.box?.h)
-                && row.box.y >= imgNode.box.y - 1 && row.box.y + row.box.h <= imgNode.box.y + imgNode.box.h + 1) {
-                result.push({ divider: d.x, stripAbsX: imgNode.box.x, stripW: imgNode.box.w, imageNodeId: imgNode.id });
-                break;
+    const copyRows = rows.filter((row) => row.role === 'copy' && !row.hidden && row.box
+      && Number.isFinite(row.box.x) && Number.isFinite(row.box.w));
+    const byEndRows = new Map();
+    for (const row of copyRows) {
+      const list = byEndRows.get(row.end) ?? [];
+      list.push(row);
+      byEndRows.set(row.end, list);
+    }
+    for (const [endName, endRows] of byEndRows) {
+      for (let i = 0; i < endRows.length; i++) {
+        const a = endRows[i];
+        if (a.splitGroup) continue;
+        for (let j = i + 1; j < endRows.length; j++) {
+          const b = endRows[j];
+          if (b.splitGroup || a.id === b.id) continue;
+          // y 带重叠且顶部对齐（同一张卡里的标题/日期 y 不同不会配对）
+          const yOverlap = Math.min(a.box.y + a.box.h, b.box.y + b.box.h) - Math.max(a.box.y, b.box.y);
+          if (yOverlap < Math.min(a.box.h, b.box.h) * 0.6) continue;
+          if (Math.abs(a.box.y - b.box.y) > Math.min(a.box.h, b.box.h) * 0.5) continue;
+          // 水平间距显著且高度相近
+          const acx = a.box.x + a.box.w / 2, bcx = b.box.x + b.box.w / 2;
+          const gap = Math.abs(bcx - acx);
+          if (gap < Math.max(a.box.w, b.box.w) * 2) continue;
+          if (Math.abs(a.box.h - b.box.h) > Math.min(a.box.h, b.box.h) * 0.4) continue;
+          // 必须确有垂直分隔线：两盒之间的中点落在扫出的分隔线 ± 条带 5% 内，
+          // 否则只是碰巧同行的两个文本（首屏并排按钮文案等）。
+          const midCx = (acx + bcx) / 2;
+          const node = byEnd[endName].get(a.nodeId);
+          if (!node) continue;
+          const chain = [node, ...(node.ancestorIds ?? []).map((id) => byEnd[endName].get(id)).filter(Boolean)];
+          let stripHit = null;
+          for (const anc of chain) {
+            if (!Number.isFinite(anc.box?.w) || anc.box.w < 300) continue;
+            const imgs = [anc, ...[...byEnd[endName].values()].filter((n) => (n.ancestorIds ?? []).includes(anc.id))]
+              .filter((n) => ((n.style?.fills ?? []).some((fill) => fill?.type === 'IMAGE') || n.sliceExport != null || n.role === 'img'))
+              .filter((n) => Number.isFinite(n.box?.w) && Number.isFinite(n.box?.x) && n.box.w >= anc.box.w * 0.4);
+            for (const imgNode of imgs) {
+              const scan = dividerScan ? dividerScan(imgNode, endName) : null;
+              if (!scan?.length) continue;
+              for (const d of scan) {
+                if (Math.abs(d.x - midCx) < gap * 0.15 && d.x > Math.min(a.box.x + a.box.w, b.box.x + b.box.w)
+                  && d.x < Math.max(a.box.x, b.box.x) + (a.box.x < b.box.x ? 0 : 0)) {
+                  stripHit = { divider: d.x, imageNodeId: imgNode.id };
+                  break;
+                }
               }
+              if (stripHit) break;
             }
+            if (stripHit) break;
           }
-          if (result.length) break;
+          if (!stripHit) continue;
+          // 配对成立：记双方 splitGroup。槽位 = cn 盒中心（设计绝对坐标，成品里
+          // 变换链不改盒位置——仅 foreign 排版调整），居中 pass 用墨迹中心对齐。
+          const band = Math.round(a.box.y / 20);
+          for (const [row, cx] of [[a, acx], [b, bcx]]) {
+            row.splitGroup = {
+              divider: stripHit.divider, pairId: row === a ? b.id : a.id,
+              slotCxDesign: cx, key: stripHit.imageNodeId, band,
+            };
+          }
+          break;
         }
-      }
-      stripCache.set(key, result);
-      return result;
-    };
-    // 同行配对：同端、y 带重叠、分别在分隔线两侧、高度相近
-    const candidates = copyRows.map((row) => ({ row, strips: stripsOf(row) })).filter((entry) => entry.strips.length);
-    for (const entry of candidates) {
-      for (const strip of entry.strips) {
-        const node = byEnd[entry.row.end].get(entry.row.nodeId);
-        const cx = entry.row.box.x + entry.row.box.w / 2;
-        entry.row.splitGroup = {
-          divider: strip.divider, stripAbsX: strip.stripAbsX, stripW: strip.stripW,
-          side: cx < strip.divider ? 'left' : 'right',
-          band: Math.round(entry.row.box.y / 20), // y 带粗分桶：标题与日期自然分成两行带
-          key: strip.imageNodeId,
-        };
       }
     }
   }

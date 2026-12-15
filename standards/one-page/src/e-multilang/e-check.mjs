@@ -208,6 +208,38 @@ export function languageFilterCases({ fields, samples, config, meta, lang }) {
   return cases;
 }
 
+// cn 墨迹槽位测量（2026-12-17 对称分栏裁定）：稿面真实几何里 copy 的盒位由
+// grid/flex 摊平链推导，设计 x 与 css x 不是原点一致的线性映射——居中 pass 不能
+// 用设计坐标直接换算期望 css 中心。cn 成品的墨迹中心就是设计师意图槽位：
+// 在 cn 页实测墨迹中心（比例随视口线性缩放，1280/1920 实证一致），外语行墨迹
+// 中心对齐同 DOM 的 cn 槽位（按墨迹不按文本框）。
+export async function measureCnSlots(browser, root, ids, width = 1280) {
+  if (!ids.length) return {};
+  const server = createSafeStaticServer(root);
+  const origin = await server.listen();
+  try {
+    const context = await browser.newContext({ viewport: { width, height: 720 }, serviceWorkers: 'block' });
+    try {
+      await context.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+      const page = await context.newPage();
+      await page.goto(origin + '/cn.html');
+      await page.evaluate(() => document.fonts.ready.then(() => undefined));
+      return await page.evaluate((targets) => {
+        const out = {};
+        for (const id of targets) {
+          const el = document.getElementById(id);
+          if (!el || !el.getClientRects().length || el.closest('[hidden],[inert]')) continue;
+          const range = document.createRange();
+          range.selectNodeContents(el.querySelector('[data-slogan-ink]') ?? el);
+          const ink = range.getBoundingClientRect();
+          out[id] = { cx: (ink.left + ink.right) / 2, width: ink.width };
+        }
+        return out;
+      }, ids);
+    } finally { await context.close(); }
+  } finally { await server.close(); }
+}
+
 export async function measureLocale(browser, root, locale, meta, capture) {
   const server = createSafeStaticServer(root);
   const origin = await server.listen();
