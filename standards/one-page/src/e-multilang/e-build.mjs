@@ -364,7 +364,8 @@ export async function runEBuild(options = {}) {
       }
       image.replacement = verifyLocaleImage(base, next, image.id);
     }
-    pruneSupersededMasters({ root: join(scratch, 'page'), exports });
+    pruneSupersededMasters({ root: join(scratch, 'page'), exports,
+      protected: [...Object.keys(meta.files ?? {}), ...baseAssets.assets.flatMap((a) => [a.path, a.original?.path].filter(Boolean))] });
     const originalHtml = readRegular(scratch, 'page/' + meta.baseLanguage + '.html').toString();
     const originalConfig = readRegular(scratch, 'page/js/config.js').toString();
     const { fields } = payloadJson(b3, PACK_FILES.dataContract);
