@@ -90,27 +90,10 @@ function findHost(inventory, instance, lang, baseLanguage) {
   return null;
 }
 
-function masterIdOf(nodeId) {
-  const index = String(nodeId ?? '').lastIndexOf(';');
-  return index >= 0 ? nodeId.slice(index + 1) : null;
-}
-
-function behaviorsForInstance(instance, byId, extra) {
-  const list = [...(extra ?? [])];
-  if (!byId || !instance) return list;
-  for (const node of byId.values()) {
-    if (!node?.action) continue;
-    const owned = node.id === instance.id || String(node.id).includes(instance.id) || (node.ancestorIds ?? []).includes(instance.id);
-    if (!owned) continue;
-    list.push({
-      action: node.action,
-      text: node.text?.characters ?? '',
-      textKey: textKeyOf(node, new Map()),
-      variantKey: variantPropKey(node),
-      masterId: masterIdOf(node.id),
-    });
-  }
-  return list;
+function behaviorsForInstance(extra) {
+  // 只沿用调用方点名的行为（如打开订阅弹窗）。不把页面上所有 action 自动抄到外语节点，
+  // 避免同变体键的外语图标（例如与简中同键的社交按钮）被当成已有交互。
+  return [...(extra ?? [])];
 }
 
 function matchBehavior(behaviors, { textKey, variantKey, cnId }) {
@@ -351,7 +334,7 @@ function planInstance(input, instance) {
     hostDomId: input.hostDomId ?? pageDomId(input.end ?? 'pc', instance),
     rootBox: variantBox,
     scale,
-    behaviors: behaviorsForInstance(instance, input.byId, input.behaviors),
+    behaviors: behaviorsForInstance(input.behaviors),
     records,
     additions: [],
     kept: [],
