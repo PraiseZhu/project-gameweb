@@ -25,7 +25,10 @@ function modeOf(node) {
 
 function childrenOf(parent, byId) {
   if (!parent) return [];
-  if (Array.isArray(parent.children) && parent.children.length) return parent.children;
+  if (Array.isArray(parent.children) && parent.children.length) {
+    // children 可能是 id 数组（figma 原始）或节点数组（测试/加工后）——统一成节点
+    return parent.children.map((c) => (typeof c === 'string' ? byId.get(c) : c)).filter(Boolean);
+  }
   return [...byId.values()].filter((n) => n.parentId === parent.id);
 }
 
@@ -72,11 +75,55 @@ export function hugHorizontalCeiling(node, byId, { dividerScan = null } = {}) {
       const idx = siblings.findIndex((s) => s.id === current.id);
       if (idx >= 0) {
         const spacing = layoutOf(parent).itemSpacing ?? 0;
+        // 不可见兄弟不是边界（2026-12-17 Lead 裁定，pc 时间组）：纯定位 frame 没有
+        // 填充/描边/效果，静态导出里内容长进它的盒区在视觉上没有碰撞——真正挡住
+        // 墨迹的是可见内容（烘焙分隔线、有外观的卡片/按钮/文本行）。
+        // 实证：时间组两张卡片 frame（2307-2596/2759-3063）不可见，cn 墨迹本来就
+        // 在 frame 内居中，旧口径把卡片 frame 边缘当硬边界把上限压到 289，
+        // Lead 复核稿面后定为「卡片中心 + 分隔线右界」。
+        // 边界语义（2026-12-17 Lead 裁定细化）：可见兄弟本身、或不可见纯定位兄弟
+        // 内部与本节点同一 y 带的可见内容（文本行/有外观元素）才是真实视觉障碍。
+        // 时间组实证：卡片 frame 不可见，真正的障碍是邻卡同高度的标题文本（分隔线
+        // 由 dividerScan 另一通道收口）。不同 y 带的内容（下方日期行）不构成横向障碍。
+        const bandOfNode = (nd) => {
+          const y0 = nd.box?.y ?? -Infinity;
+          const y1 = y0 + (nd.box?.h ?? 0);
+          return [y0, y1];
+        };
+        const overlapsBand = (cand, band) => {
+          const cy0 = cand.box?.y, cy1 = (cand.box?.y ?? 0) + (cand.box?.h ?? 0);
+          return FINITE(cy0) && FINITE(cand.box?.h) && cy0 < band[1] - 1 && cy1 > band[0] + 1;
+        };
+        const contentEdge = (sib, band, side) => {
+          // 递归收集 sib 子树内与 band 重叠的可见/文本节点，取该侧最近边缘（设计 x）
+          let best = null;
+          const walk = (nd) => {
+            const isBarrier = nd.type === 'TEXT' || hasVisibleAppearance(nd);
+            if (isBarrier && overlapsBand(nd, band) && FINITE(nd.box?.x) && FINITE(nd.box?.w)) {
+              const edge = side === 'right' ? nd.box.x : nd.box.x + nd.box.w;
+              if (best == null || (side === 'right' ? edge < best : edge > best)) best = edge;
+              // TEXT 是叶子无需深入；有外观容器内仍可能有更靠边的文本——继续扫
+            }
+            for (const child of childrenOf(nd, byId)) walk(child);
+          };
+          if (hasVisibleAppearance(sib) || sib.type === 'TEXT') {
+            if (overlapsBand(sib, band)) return side === 'right' ? sib.box.x : sib.box.x + sib.box.w;
+            return null;
+          }
+          for (const child of childrenOf(sib, byId)) walk(child);
+          return best;
+        };
+        const band = bandOfNode(node);
+        const MARGIN = 24; // 文本对文本的最小视觉间隙（设计 px）；itemSpacing 是 frame 级口径，用于此处过宽
         for (let i = idx + 1; i < siblings.length; i++) {
-          if (FINITE(siblings[i].box?.x)) { rightBound = Math.min(rightBound, siblings[i].box.x - spacing); break; }
+          if (!FINITE(siblings[i].box?.x)) break;
+          const edge = contentEdge(siblings[i], band, 'right');
+          if (edge != null) { rightBound = Math.min(rightBound, edge - MARGIN); break; }
         }
         for (let i = idx - 1; i >= 0; i--) {
-          if (FINITE(siblings[i].box?.x) && FINITE(siblings[i].box?.w)) { leftBound = Math.max(leftBound, siblings[i].box.x + siblings[i].box.w + spacing); break; }
+          if (!(FINITE(siblings[i].box?.x) && FINITE(siblings[i].box?.w))) break;
+          const edge = contentEdge(siblings[i], band, 'left');
+          if (edge != null) { leftBound = Math.max(leftBound, edge + MARGIN); break; }
         }
       }
     }
@@ -119,19 +166,12 @@ export function hugHorizontalCeiling(node, byId, { dividerScan = null } = {}) {
       for (const divider of scan) {
         if (!Number.isFinite(divider?.x)) continue;
         const dx = divider.x;
-        const nearGap = (() => {
-          const siblings = childrenOf(fixedAncestor, byId);
-          let best = null;
-          for (const sib of siblings) {
-            if (!Number.isFinite(sib?.box?.x) || !Number.isFinite(sib?.box?.w)) continue;
-            const sx0 = sib.box.x, sx1 = sib.box.x + sib.box.w;
-            if (sx0 >= dx) { const g = sx0 - dx; if (best == null || g < best) best = g; }
-            else if (sx1 <= dx) { const g = dx - sx1; if (best == null || g < best) best = g; }
-          }
-          return best != null && best >= 1 ? best : 0;
-        })();
-        if (dx > nodeCx) rightBound = Math.min(rightBound, dx - nearGap);
-        else if (dx < nodeCx) leftBound = Math.max(leftBound, dx + nearGap);
+        // 分隔线边距（2026-12-17 Lead 裁定后的工程口径）：cn 稿的墨迹-分隔线间距是为
+        // 短文本预留的视觉冗余，不是必须保留的内边距——否则外语在任何口径下都零增长，
+        // 与「宽度按卡片中心和卡片边界算」的裁定矛盾。取固定的最小视觉间隙 16 设计 px：
+        // 小于稿面任何文本-分隔线间距的量级，肉眼不可辨，同时保证不压线。
+        if (dx > nodeCx) rightBound = Math.min(rightBound, dx - 16);
+        else if (dx < nodeCx) leftBound = Math.max(leftBound, dx + 16);
       }
     }
   }
@@ -360,19 +400,12 @@ export function invisibleContainerCeiling(node, byId, { dividerScan = null } = {
         if (!Number.isFinite(divider?.x)) continue;
         const dx = divider.x;
         // 稿面原间距：同一 bound 内、跨在分隔线另一侧的最近兄弟帧边到分隔线的距离
-        const nearGap = (() => {
-          const siblings = childrenOf(fixedAncestor, byId);
-          let best = null;
-          for (const sib of siblings) {
-            if (!Number.isFinite(sib?.box?.x) || !Number.isFinite(sib?.box?.w)) continue;
-            const sx0 = sib.box.x, sx1 = sib.box.x + sib.box.w;
-            if (sx0 >= dx) { const g = sx0 - dx; if (best == null || g < best) best = g; }
-            else if (sx1 <= dx) { const g = dx - sx1; if (best == null || g < best) best = g; }
-          }
-          return best != null && best >= 1 ? best : 0;
-        })();
-        if (dx > nodeCx) rightBound = Math.min(rightBound, dx - nearGap);
-        else if (dx < nodeCx) leftBound = Math.max(leftBound, dx + nearGap);
+        // 分隔线边距（2026-12-17 Lead 裁定后的工程口径）：cn 稿的墨迹-分隔线间距是为
+        // 短文本预留的视觉冗余，不是必须保留的内边距——否则外语在任何口径下都零增长，
+        // 与「宽度按卡片中心和卡片边界算」的裁定矛盾。取固定的最小视觉间隙 16 设计 px：
+        // 小于稿面任何文本-分隔线间距的量级，肉眼不可辨，同时保证不压线。
+        if (dx > nodeCx) rightBound = Math.min(rightBound, dx - 16);
+        else if (dx < nodeCx) leftBound = Math.max(leftBound, dx + 16);
       }
     }
   }
