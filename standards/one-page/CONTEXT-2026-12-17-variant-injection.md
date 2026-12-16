@@ -69,3 +69,8 @@ locale-variant-dom.mjs（按钮文本 nowrap）。
 
 1. **引言行失配根因**：表格 cn 格把引言与赛季日期合并成一句（原表双逗号即拼接口音），稿面只保留引言——exact/规范化/错别字三层全不命中，整行落 pending。用户此前已确认 tw 译文照表原样用。
 2. **修复**（translations.mjs）：sentenceMatchBasis 新增两类弱匹配——单行格 substring-of-cell（稿面为格内连续子串）与 cell-insertion-removed（格中段插入单次碎片，长度差 ≤24、稿面不少于半数）；均限单行格（多行格行序号语义优先，多行实证会撞出假 choice）；行级命中压过整格弱命中、单行强命中压过连行拼接弱命中。测试 49/49 绿（translations 三件套全绿）。
+
+## 追加五（2026-12-17 深夜，翻译表重跑与闸产物解释）
+
+1. **font-audit 9→0 / locale-gate 空解释**（Lead 质询回复）：9 条 FONT_IDENTITY（tw 映射 HK/TC、kr 映射 KR）与 9 条 FONT_FILE 全部出自 b2.r40（2026-12-15 00:00 跑），当时身份闸豁免代码 commit 8b59ab1 于同日 09:03 才进仓——r40 用的是豁免前的闸。9 条 FONT_IDENTITY 逐条在 fontMapRevisions（2026-12-14 登记，key+lang 全覆盖）里有合法登记；FONT_FILE 是同批未按登记 sha 解析的连锁误报。重跑（r41-r43）豁免生效后归零，locale-gate 随之无条目。无漏检。
+2. **译文匹配修复后 B 链重跑**：右 b2.r43 pass → b3.r12；左 b2.r40 pass → b3.r7。引言行 pc/mobile 两端三语命中整句译文（未裁剪）。
