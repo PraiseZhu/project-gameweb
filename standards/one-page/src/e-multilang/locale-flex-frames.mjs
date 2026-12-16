@@ -47,6 +47,7 @@ export function collectModalFlexFrames({ end, inventory, byId }) {
       frameId: node.id,
       end,
       layoutMode: node.layout.layoutMode,
+      layoutSizingHorizontal: node.layout.layoutSizingHorizontal ?? null,
       itemSpacing: node.layout.itemSpacing ?? 0,
       counterAxisAlignItems: node.layout.counterAxisAlignItems ?? null,
       primaryAxisAlignItems: node.layout.primaryAxisAlignItems ?? null,
@@ -79,6 +80,12 @@ export function flexFrameRules(tag, frame) {
   const rules = [];
   const cls = 'flex-frame-' + String(frame.frameId).replace(/:/g, '_');
   const { box, grpBox } = frame;
+  // HUG frame 不冻结稿宽（2026-12-18 kr 手机端预约弹窗实证）：稿上 HUG 宽度是
+  // Figma 字体下的内容宽快照，浏览器字体度量天然偏差几个像素——冻结稿宽 +
+  // FILL 子文本 flex 收缩 = 原文也强制换行折行重叠（稿上明明是单行）。
+  // width:auto + max-width:100% 让行按内容自然宽（与 Figma HUG 语义一致），
+  // 容器剩余空间仍是硬顶。FIXED frame 照旧冻结（宽度是稿面事实不是快照）。
+  const hugHorizontal = frame.layoutSizingHorizontal === 'HUG';
   const wrapper = [
     'display:flex',
     'flex-direction:' + (frame.layoutMode === 'HORIZONTAL' ? 'row' : 'column'),
@@ -86,7 +93,7 @@ export function flexFrameRules(tag, frame) {
     'grid-area:1/1',
     'align-self:start',
     'justify-self:start',
-    'width:' + rem(box.w),
+    hugHorizontal ? 'width:auto' : 'width:' + rem(box.w),
     'max-width:100%',
     'margin-left:' + rem(box.x - grpBox.x),
     '--flex-margin-top:' + rem(box.y - grpBox.y) + ';margin-top:var(--flex-margin-top)',

@@ -85,7 +85,8 @@ test('CSS 生成：wrapper 钉稿面位置、margin-top var 供实测钉底补�
   assert.ok(wrapperRule.includes('flex-direction:column'), 'VERTICAL → column');
   assert.ok(wrapperRule.includes('gap:0.05rem'), 'itemSpacing 10/200');
   assert.ok(wrapperRule.includes('justify-self:start'), '统一 start（CENTER 不重居中）');
-  assert.ok(wrapperRule.includes('width:12.0rem'), 'frame 宽 2400/200');
+  assert.ok(wrapperRule.includes('width:auto'), 'HUG frame 不冻结稿宽（kr 实证字体度量差折行）');
+  assert.ok(wrapperRule.includes('max-width:100%'), 'HUG 上限仍是容器剩余空间');
   assert.ok(wrapperRule.includes('margin-left:0.0rem'), '(720-720)/200');
   assert.ok(wrapperRule.includes('--flex-margin-top:5.8rem'), '(5932-4772)/200 = 5.8 存 var：' + wrapperRule);
   assert.ok(wrapperRule.includes('margin-top:var(--flex-margin-top)'), 'margin-top 吃 var');
@@ -115,4 +116,13 @@ test('FILL 文本宽 100%（mobile 口径）', () => {
   const rules = flexFrameRules('zh-TW', frame);
   const copyRule = rules.find((r) => r.includes('#' + frame.childDomIds[0]));
   assert.ok(copyRule.includes('flex:1 1 auto'), 'FILL 文本占满容器剩余宽：' + copyRule);
+});
+
+test('CSS 生成：FIXED frame 照旧冻结稿宽', () => {
+  const { inventory, byId } = fixture();
+  const frames = collectModalFlexFrames({ end: 'pc', inventory, byId });
+  const fixed = { ...frames[0], layoutSizingHorizontal: 'FIXED' };
+  const rules = flexFrameRules('en', fixed);
+  const wrapperRule = rules.find((r) => r.includes('.flex-frame-F1'));
+  assert.ok(wrapperRule.includes('width:12.0rem'), 'FIXED frame 冻结稿宽 2400/200：' + wrapperRule);
 });

@@ -74,3 +74,7 @@ locale-variant-dom.mjs（按钮文本 nowrap）。
 
 1. **font-audit 9→0 / locale-gate 空解释**（Lead 质询回复）：9 条 FONT_IDENTITY（tw 映射 HK/TC、kr 映射 KR）与 9 条 FONT_FILE 全部出自 b2.r40（2026-12-15 00:00 跑），当时身份闸豁免代码 commit 8b59ab1 于同日 09:03 才进仓——r40 用的是豁免前的闸。9 条 FONT_IDENTITY 逐条在 fontMapRevisions（2026-12-14 登记，key+lang 全覆盖）里有合法登记；FONT_FILE 是同批未按登记 sha 解析的连锁误报。重跑（r41-r43）豁免生效后归零，locale-gate 随之无条目。无漏检。
 2. **译文匹配修复后 B 链重跑**：右 b2.r43 pass → b3.r12；左 b2.r40 pass → b3.r7。引言行 pc/mobile 两端三语命中整句译文（未裁剪）。
+
+## 追加六（2026-12-18，kr 手机端预约弹窗勾选项折行修复）
+
+弹窗 flex frame wrapper 宽度按 layoutSizingHorizontal 分档：HUG 不冻结稿宽（width:auto + max-width:100%，与 Figma HUG 语义一致——稿宽是 Figma 字体下的内容快照，浏览器字体度量天然偏差，冻结稿宽会把 FILL 子文本 flex 收缩、原文也强制换行折行重叠）；FIXED 照旧冻结。实证：kr native modal 勾选项 4 行（모두 동의합니다 等）设计单行 141/174/317/273，行宽 181 hug 冻结后 flex 收缩 0.3-2px 折行且行高 25px 两行互叠。
