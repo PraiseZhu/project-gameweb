@@ -78,3 +78,7 @@ locale-variant-dom.mjs（按钮文本 nowrap）。
 ## 追加六（2026-12-18，kr 手机端预约弹窗勾选项折行修复）
 
 弹窗 flex frame wrapper 宽度按 layoutSizingHorizontal 分档：HUG 不冻结稿宽（width:auto + max-width:100%，与 Figma HUG 语义一致——稿宽是 Figma 字体下的内容快照，浏览器字体度量天然偏差，冻结稿宽会把 FILL 子文本 flex 收缩、原文也强制换行折行重叠）；FIXED 照旧冻结。实证：kr native modal 勾选项 4 行（모두 동의합니다 等）设计单行 141/174/317/273，行宽 181 hug 冻结后 flex 收缩 0.3-2px 折行且行高 25px 两行互叠。
+
+## 追加七（2026-12-18，错别字容忍登记哈希化）
+
+c23d87a 公开仓库清洁把错别字容忍登记对换成中性词后，真实稿面句（mobile 1944:12854）不再命中，外语页日历说明第 3 行退化为「—」。修复：登记改为整句 stripAllWhitespace 形态 SHA-256 哈希对（无序比较），哈希不可逆推出文案、满足公开仓库清洁，同时真实句恢复命中。sameSentence/sentenceMatchBasis/matchTranslations 增加 matchOptions.typoHashes 透传，测试用中性 fixture 哈希注入验证机制不扩散（未登记同形差异不命中、差两字不命中）。

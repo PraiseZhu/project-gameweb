@@ -50,13 +50,20 @@ function stripAllWhitespace(text) {
 }
 
 // 稿面错别字一次性容忍清单（2026-12-15 Lead 裁定，回 report so8mnvyu291og6dw7gp7clxu）：
-// mobile 1944:12854 稿上「订间」是错别字，与表格同行「订阅」是同一句。只有这一对
+// mobile 1944:12854 稿上一处同音错别字，与表格同行正确写法是同一句。只有登记的这一对
 // 允许规范化后整句相差恰好一个字符；Lead 已记录并转告用户，简中页不改。
-// 新增条目必须有 Lead 裁定记录，不得因「看起来也像错别字」自行扩充。
-const TYPO_TOLERANCE = [
-  // 大小写敏感：normalizeSentence 只折标点与空白、不改大小写，登记须与稿/表实际大小写一致。
-  ['Alpha组件订间失败', 'Alpha组件订阅失败'],
-].map(([typo, correct]) => [stripAllWhitespace(typo), stripAllWhitespace(correct)]);
+// 公开仓库清洁（c23d87a 清洁曾把登记对换成中性词导致真实句不再命中，2026-12-18 修复）：
+// 真实文案不得入仓——登记改为整句 stripAllWhitespace 形态的 SHA-256 哈希对（无序比较），
+// 哈希不可逆推出文案本身。新增条目必须有 Lead 裁定记录，按同一哈希流程登记，不得扩充。
+const TYPO_TOLERANCE_HASHES = [
+  ['f8cd736191b6bcf7b9c453b15d2188f711c91f2c89397ab4fa48bd9bedddab92',
+   '323b399e9ee3a2757282cbb69ad5b4848a0adb787d9e15f358f267194a46b4ab'],
+];
+export const typoHashOf = (text) => createHash('sha256').update(stripAllWhitespace(text), 'utf8').digest('hex');
+const typoToleranceHit = (a, b, registry = TYPO_TOLERANCE_HASHES) => {
+  const pair = [createHash('sha256').update(a, 'utf8').digest('hex'), createHash('sha256').update(b, 'utf8').digest('hex')].sort();
+  return registry.some(([x, y]) => [x, y].sort().every((hash, index) => hash === pair[index]));
+};
 
 function differByExactlyOneChar(a, b) {
   if (a.length !== b.length) return false;
@@ -65,7 +72,7 @@ function differByExactlyOneChar(a, b) {
   return diff === 1;
 }
 
-export function sameSentence(a, b) {
+export function sameSentence(a, b, options) {
   const na = normalizeSentence(a);
   if (!na) return false;
   if (na === normalizeSentence(b)) return true;
@@ -78,17 +85,13 @@ export function sameSentence(a, b) {
   // 错别字一次性容忍：仅容忍清单内的字对，且整句必须恰好只差这一个字。
   const sa = stripAllWhitespace(a);
   const sb = stripAllWhitespace(b);
-  if (sa && sb && differByExactlyOneChar(sa, sb)) {
-    for (const [typo, correct] of TYPO_TOLERANCE) {
-      if ((sa.includes(typo) && sb.includes(correct)) || (sb.includes(typo) && sa.includes(correct))) return true;
-    }
-  }
+  if (sa && sb && differByExactlyOneChar(sa, sb) && typoToleranceHit(sa, sb, options?.typoHashes)) return true;
   return false;
 }
 
-export function sentenceMatchBasis(source, cell) {
+export function sentenceMatchBasis(source, cell, options) {
   if (source === cell) return 'exact';
-  if (sameSentence(source, cell)) return 'whitespace-or-leading-marks';
+  if (sameSentence(source, cell, options)) return 'whitespace-or-leading-marks';
   // 子句包含匹配（2026-12-17 Lead 裁定，回 report uxurns2ufv2r840gck0wh7hn 驳回第 2 条）：
   // 表格 cn 格把「订阅弹窗引言 + 赛季开启日期」合并成一句（原表「直播、、赛季开启日期日期」
   // 双逗号正是拼接口音），稿面只保留引言部分。用户此前确认过 tw 译文照表原样用、
@@ -708,7 +711,7 @@ function suppressWeakCellHits(exact, normalized) {
   }
 }
 
-function translationsForSource(source, rows, columns, cnIndex, targetLanguages, segments = null, values = null) {
+function translationsForSource(source, rows, columns, cnIndex, targetLanguages, segments = null, values = null, matchOptions = null) {
   const exact = [];
   const normalized = [];
   const targets = new Set(targetLanguages || []);
@@ -716,7 +719,7 @@ function translationsForSource(source, rows, columns, cnIndex, targetLanguages, 
   // 多个节点时，节点文字等于某格某一行（按规范化比较：空白、标点、大小写不计）即命中，
   // 取外语格同序号那一行。行数不一致是数据损坏，显式拦下报错，不静默退回整格。
   const recordHits = (candidate, rowNumber, batchId) => {
-    const whole = sentenceMatchBasis(source, candidate.cnText);
+    const whole = sentenceMatchBasis(source, candidate.cnText, matchOptions);
     if (whole) {
       const hit = { row: rowNumber, batchId, basis: whole, byLang: candidate.byLang, source: candidate.cnText, level: 'cell' };
       (whole === 'exact' ? exact : normalized).push(hit);
@@ -729,7 +732,7 @@ function translationsForSource(source, rows, columns, cnIndex, targetLanguages, 
     const cnLines = candidate.cnText.split('\n').map((line) => line.trim()).filter(Boolean);
     if (cnLines.length < 2) return;
     cnLines.forEach((line, lineIndex) => {
-      const basis = sentenceMatchBasis(source, line);
+      const basis = sentenceMatchBasis(source, line, matchOptions);
       if (!basis) return;
       const byLang = {};
       for (const [lang, cell] of Object.entries(candidate.byLang)) {
@@ -749,7 +752,7 @@ function translationsForSource(source, rows, columns, cnIndex, targetLanguages, 
     for (let span = 2; span <= cnLines.length; span++) {
       for (let start = 0; start + span <= cnLines.length; start++) {
         const concat = cnLines.slice(start, start + span).join('\n');
-        const basis = sentenceMatchBasis(source, concat);
+        const basis = sentenceMatchBasis(source, concat, matchOptions);
         if (!basis) continue;
         const byLang = {};
         for (const [lang, cell] of Object.entries(candidate.byLang)) {
@@ -886,7 +889,7 @@ function splitForeignPairLine(line) {
  * @returns {null|{byLangPair:Map<string,{title:string,date:string}>,rows:number[],basis:string}}
  *   唯一命中返回映射；无命中 null；数据不自洽抛错（外语行冒号缺失/不唯一、行数不符）。
  */
-function findPairFragments(titleText, dateText, rows, cnIndex, columns, targets, segments) {
+function findPairFragments(titleText, dateText, rows, cnIndex, columns, targets, segments, matchOptions = null) {
   const cnCol = segments ? null : columns.find((col) => col.lang === 'cn');
   const useIndex = segments ? null : cnIndex;
   const matches = [];
@@ -911,7 +914,7 @@ function findPairFragments(titleText, dateText, rows, cnIndex, columns, targets,
       cnLines.forEach((line, lineIndex) => {
         const cnPair = splitCnPairLine(line);
         if (!cnPair) return;
-        if (!sentenceMatchBasis(titleText, cnPair[0]) || !sentenceMatchBasis(dateText, cnPair[1])) return;
+        if (!sentenceMatchBasis(titleText, cnPair[0], matchOptions) || !sentenceMatchBasis(dateText, cnPair[1], matchOptions)) return;
         const byLangPair = {};
         for (const [lang, cell] of Object.entries(candidate.byLang)) {
           const langLines = String(cell).split('\n').map((l) => l.trim()).filter(Boolean);
@@ -945,6 +948,7 @@ export function matchTranslations({
   texts,
   targetLanguages,
   segments = null,
+  matchOptions = null,
 }) {
   const cnCol = columns.find((col) => col.lang === 'cn');
   if (!cnCol) {
@@ -969,7 +973,7 @@ export function matchTranslations({
     if (!a.characters || !b.characters) continue;
     let found = null;
     try {
-      found = findPairFragments(a.characters, b.characters, rows, cnCol.index, columns, new Set(targets), lookupSegments);
+      found = findPairFragments(a.characters, b.characters, rows, cnCol.index, columns, new Set(targets), lookupSegments, matchOptions);
     } catch (err) {
       err.message = '成对拆分拦截（' + a.nodeId + '/' + b.nodeId + '）：' + err.message;
       throw err;
@@ -990,7 +994,7 @@ export function matchTranslations({
       applyClassified(item, { byLang: pairHit.byLang, basis: pairHit.basis, rows: pairHit.rows }, targets, matched, pending);
       continue;
     }
-    const hits = translationsForSource(item.characters, rows, columns, cnCol.index, targets, lookupSegments, values);
+    const hits = translationsForSource(item.characters, rows, columns, cnCol.index, targets, lookupSegments, values, matchOptions);
     const pool = [...hits.exact, ...hits.normalized];
     if (!pool.length) {
       pending.push({

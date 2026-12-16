@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { matchTranslations } from '../src/translations.mjs';
+import { matchTranslations, typoHashOf } from '../src/translations.mjs';
 
 // 多行格拆行匹配（2026-12-14 Lead 裁定）：翻译表一格多行（\n 分隔），稿上拆成多个节点。
 // 节点文字等于某格某一行（规范化比较）即命中，取外语格同序号那一行。行数不一致拦下报错。
@@ -114,7 +114,12 @@ const concatValues = [
    '你也可以使用Alpha檔案匯入其他常用的測試組件：\n1.下載Alpha檔案。\n2.開啟文件，系統會自動取得組件。\n3.如Alpha組件訂閱失敗，請將設定>系統網路>組件的選項開啟後重試。',
    'Alpha파일 사용:\n1.Alpha 파일 다운로드 받기\n2.파일을 클릭하면 시스템에서 자동적으로 컴포넌트 일정을 확보할수 있습니다.\n3.Alpha컴포넌트 스케쥴 예약 실패시 다시 시도해보세요.'],
 ];
-const runConcat = (texts, vals = concatValues) => matchTranslations({ values: vals, columns, batches: [], selectedBatchIds: null, texts, targetLanguages: ['en', 'tw', 'kr'] });
+// 错别字容忍登记表只存真实句哈希（公开仓库清洁），测试用中性 fixture 句的哈希注入 matchOptions。
+const fixtureTypoHashes = [[
+  typoHashOf('3.如Alpha组件订间失败，请将系统设置>系统网络>组件的数据打开后重试。'),
+  typoHashOf('3.如Alpha组件订阅失败，请将系统设置>系统网络>组件的数据打开后重试。'),
+]];
+const runConcat = (texts, vals = concatValues) => matchTranslations({ values: vals, columns, batches: [], selectedBatchIds: null, texts, targetLanguages: ['en', 'tw', 'kr'], matchOptions: { typoHashes: fixtureTypoHashes } });
 
 test('连续行拼接：节点含第2、3行（\r\n 分隔）→ 外语取同两行换行拼接', () => {
   const out = runConcat([{ characters: '2.打开文件，系统会自动获取组件。\r\n3.如Alpha组件订阅失败，请将系统设置>系统网络>组件的数据打开后重试。', nodeId: 'c1', end: 'pc' }]);
