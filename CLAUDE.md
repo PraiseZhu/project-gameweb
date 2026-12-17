@@ -97,3 +97,34 @@ Project Gameweb/
 - 提交触发：手动喊"提交代码"/"commit" → `commit-projects` skill
 - 分支策略：`main` 为主分支
 - Push 策略：日常本地优先，push 到远端是独立决策；首次建仓例外由 init 脚本自动 push（见 VERSIONING.md §6）
+
+## Your own rules
+
+### one-page 固定流程硬门禁：严禁任何跳步、代答 B2 或跳过 C3 像素门（迁自账号记忆 feedback_onepage_strict_gates.md，2026-12-03）
+
+**Why:** On 2026-12-03 during a real-Figma E2E run, the agent skipped Stage B2 user confirmation cards and skipped Stage C3 (`c:check` + Figma pixel gate D04), delivering a broken preview. The user explicitly mandated: "流程确定为固定流程步骤，卡死流程！不能因为任何原因导致流程有，实际执行没按照流程走的情况再次出现".
+
+**How to apply:**
+- Treat `one-page` A → B1 → B2 (Cindy confirmation cards) → B3 → C1 → C2 → C3 (`c:check` with real Chromium + Figma same-version reference pixel gate D04 PASS) → D (`d:preview` / `d:accept`) as a **FIXED, LOCKED pipeline**.
+- **ZERO step skipping, ZERO self-answering B2, ZERO `not_run` pixel gate**:
+  - Stage B2: MUST present confirmation cards to the user and record explicit confirmation receipt; NEVER silently fill `config.json` or `answers.json`.
+  - Stage C3 (`c:check`): MUST run with real Chromium (`playwright-core` + Chrome) and same-version Figma `--references` so `D01` / `D04` (pixel gate) / `D08` / `D11` actually execute and PASS (`not_run` is NOT a pass).
+  - Preview delivery: NEVER copy `c2.r*/page` directly to the user; ONLY deliver previews gated by a `pass` C3 record.
+- Enforce these rules in CLI code (`b:answer` receipt check, `c:references` + `c:check` hard fail on missing references/playwright, `d:preview` requiring C3 PASS) so neither this agent nor any future agent can bypass them.
+
+### project-gameweb 切片全自动执行与防中断偏好（迁自账号记忆 feedback_gameweb_auto_run_policy.md，2026-11-30）
+
+**Why:** During G slice (#190) on 2026-11-30, stopping after 1–2 repair rounds and re-asking to discuss already-confirmed blueprint specs frustrated the user, who explicitly reiterated: run autonomously through to Ready PR + green CI without repeated mid-slice pauses, and don't waste 5-minute isolated test runs before independent code review passes.
+
+**How to apply:** When orchestrating `project-gameweb` one-page slices or follow-up PRs:
+1. Reuse already-confirmed specs (the confirmed spec, engineering blueprint and auto-run policy, 口径 B) rather than restarting requirements discussion.
+2. Give a realistic auto-convergence budget (e.g., up to 5 rounds) and sequence independent review (Luna) BEFORE isolated acceptance test (Grok) so failed reviews don't burn full test runs.
+3. Keep hard safety boundaries intact: never auto-merge PRs, never close `#151` early, never touch legacy game skills (`yise-web-ui`, `torchlight-web`, `ews-web`), never call Jev on routine slices, and keep the machine from sleeping on AC power during long browser test suites.
+
+### aiweb-deliverables 开发侧页面标准同步边界（迁自账号记忆 feedback_aiweb_standards_sync.md，2026-11-30）
+
+**Why:** On 2026-11-30, the user synced page standards to `xindong/aiweb-deliverables/standards` so developers align on final page standards, and explicitly instructed not to sync design-side workflow/naming directories.
+
+**How to apply:** Whenever syncing standards from `project-gameweb` to `xindong/aiweb-deliverables/standards`:
+- Sync only the 3 developer-facing standards (`html-standard-checklist.md`, `gameweb-workflow-discussion.md`, `developer-handoff.md`), and record the sync date, source commit, and SHA-256 in `standards/README.md` (ensure the sync date is not earlier than the source commit date).
+- Exclude `standards/one-page/` and `standards/figma-naming/` (design-side only) and note that exclusion in `README.md`.
