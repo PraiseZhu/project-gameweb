@@ -35,3 +35,42 @@ export function translationIndex({ matched, pending }, lang) {
   }
   return values;
 }
+
+// 翻译表三态合同（issue #270，E 消费端硬闸）：正式表严格核验；临时表允许流转但每条
+// 未确认译文必须带 confirmed:false 与来源版本、且在 unconfirmed 交接记录显式标出；
+// 无表必须是受控 not-claimed（missing）；空表与未确认的无表严禁流入多语言制作，
+// 不得靠空文件静默跳过文案门。返回规范化后的状态信息供调用方记录。
+export function assertTranslationTableContract(translations, { languages = [] } = {}) {
+  if (!translations || typeof translations !== 'object') {
+    throw new Error('翻译表合同缺失：B3 包内没有译文数据');
+  }
+  const targets = Array.isArray(translations.targetLanguages) ? translations.targetLanguages : [];
+  const state = typeof translations.tableState === 'string' ? translations.tableState : null;
+  // 旧版包没有 tableState（向后兼容）：有 pending 行即历史受控占位，不追溯状态；
+  // 新包必须显式带状态。 empty / missing-unconfirmed 出现在包里即数据损坏或越权打包。
+  if (state != null && !['formal', 'provisional', 'missing'].includes(state)) {
+    throw new Error('翻译表状态非法或不可流转：' + state + '（空表必须显式报错，未确认无表必须先经 B2 受控确认）');
+  }
+  const rows = [...(translations.matched ?? []), ...(translations.pending ?? [])];
+  const unconfirmed = rows.filter((row) => row.confirmed === false);
+  for (const row of unconfirmed) {
+    if (typeof row.sourceVersion !== 'string' || !row.sourceVersion.trim()) {
+      throw new Error('临时表未确认译文缺来源版本：' + (row.nodeId ?? '?'));
+    }
+  }
+  if (state === 'provisional' || unconfirmed.length) {
+    const recorded = Array.isArray(translations.unconfirmed) ? translations.unconfirmed : [];
+    const keyOfRow = (row) => row.end + ':' + row.nodeId;
+    const need = unconfirmed.map(keyOfRow).sort();
+    const got = recorded.map(keyOfRow).sort();
+    if (JSON.stringify(need) !== JSON.stringify(got)) {
+      throw new Error('临时表未确认译文未在交接记录中显式标出');
+    }
+  }
+  // 槽位豁免只允许显式声明语言且必须在范围目标内——豁免不得超出本语言真源。
+  if (Array.isArray(translations.allowEmptyLanguages)) {
+    const bad = translations.allowEmptyLanguages.filter((lang) => !targets.includes(lang));
+    if (bad.length) throw new Error('槽位豁免语言超出外语目标范围：' + bad.join(','));
+  }
+  return { state: state ?? (targets.length ? 'missing' : 'formal'), unconfirmed: unconfirmed.length, targets };
+}

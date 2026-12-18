@@ -34,6 +34,11 @@ import {
   matchTranslations,
   targetLanguagesOf,
   classifyCompleteness,
+  classifyTableState,
+  emptyAllowedLanguages,
+  validateRowMeta,
+  unconfirmedMarkFor,
+  L10N_TABLE_STATES,
 } from './translations.mjs';
 import {
   productNodes,
@@ -51,6 +56,7 @@ const TYPE_ORDER = [
   'l10n-columns',
   'l10n-batches',
   'l10n-choice',
+  'l10n-no-table',
   'button-cross-end',
   'button-action',
   'carousel',
@@ -602,6 +608,14 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
   const targetLanguages = targetLanguagesOf(languages, baseLanguage);
   translations.targetLanguages = targetLanguages;
   if (snapshot == null) {
+    // 无表三态（issue #270）：无表不是「表不存在就跳过文案门」——范围有外语目标时
+    // 必须由人显式确认「本项目无翻译表」记为受控 not-claimed。未确认就出卡问人
+    // （needs-input），不是静默也不是卡死；人确认后不再出卡，缺译条目照旧 fail-visible
+    // 进缺译待办。没有外语目标时无表即正当形态，不出卡。
+    // 只承认卡通道落定的 meta.l10n.noTable——config 顶层手写 noTable 一律无效，
+    // 不给人手编辑绕过确认卡的路径（与 identifyLanguageColumns 同口径只吃 meta.l10n）。
+    const state = classifyTableState({ unwrapped: null, targetLanguages, meta: meta?.l10n });
+    translations.tableState = state.controlled ? 'missing' : 'missing-unconfirmed';
     if (targetLanguages.length) {
       translations.pending = texts.map((item) => ({
         ...item,
@@ -610,6 +624,22 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
         byLang: {},
         missingLanguages: [...targetLanguages],
       }));
+      if (!state.controlled) {
+        questions.push({
+          type: 'l10n-no-table',
+          object: '翻译表',
+          componentKey: 'l10n-no-table',
+          locations: [],
+          options: [
+            { id: 'not-claimed', label: '本项目确实没有翻译表（受控无表，外语缺译全部进待办）' },
+            { id: 'provide-table', label: '有翻译表——由 Agent 补抓快照后重跑 B2' },
+          ],
+          suggested: null,
+          prompt: '范围包含外语但没有提供翻译表快照。请确认本项目是否确实没有翻译表：确认无表后按受控无表继续（外语缺译全部进开发待办），否则补抓快照。禁止在没有确认的情况下静默跳过文案门。',
+          splitAllowed: false,
+          fingerprint: sha256Hex({ type: 'l10n-no-table', languages: targetLanguages }),
+        });
+      }
     }
     return { questions, translations, problems };
   }
@@ -623,6 +653,29 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
     }));
     return { questions, translations, problems };
   }
+  // 空表显式报错（issue #270）：整表没有数据行（空白/占位符不算内容）时严禁静默
+  // 跳过文案门——这不是「语言允许为空」，是表格本身无效，必须显式失败。
+  const tableState = classifyTableState({ unwrapped, targetLanguages, meta: meta?.l10n });
+  translations.tableState = tableState.state;
+  if (tableState.state === 'empty') {
+    problems.push(problem({
+      object: '翻译表',
+      missing: '翻译表为空：整表没有任何数据行。空表不能静默跳过文案门，请提供真实翻译表或改走受控无表确认。',
+      code: 'L10N_EMPTY_TABLE',
+      returnTo: '工具',
+    }));
+    return { questions, translations, problems };
+  }
+  if (tableState.state === 'invalid') {
+    problems.push(problem({
+      object: '翻译表行级元数据',
+      missing: tableState.reason || 'rowMeta 不合法',
+      code: 'L10N_CONFIG',
+      returnTo: '工具',
+    }));
+    return { questions, translations, problems };
+  }
+  const rowMetaCheck = validateRowMeta(unwrapped.rowMeta, unwrapped.values);
   translations.source = unwrapped.source || null;
   const identified = identifyLanguageColumns(unwrapped.values, meta.l10n);
   if (!identified.ok) {
@@ -702,6 +755,8 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
   const selectedIds = rememberedBatches != null
     ? rememberedBatches
     : batches.map((batch) => batch.id);
+  // 槽位豁免集合（issue #270）：语言列确认里显式声明 allowEmpty 的语言空槽不计缺译。
+  const emptyAllowed = emptyAllowedLanguages(identified.columns, identified.segments ?? null);
   const matched = matchTranslations({
     values: unwrapped.values,
     columns: identified.columns,
@@ -710,6 +765,8 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
     selectedBatchIds: selectedIds,
     texts,
     targetLanguages,
+    emptyAllowed,
+    rowMeta: rowMetaCheck.ok ? rowMetaCheck.meta : null,
   });
   if (!matched.ok) {
     problems.push(problem({
@@ -726,7 +783,32 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
     const saved = chosen[key];
     const still = saved && (item.options || []).find((opt) => canonicalJson(opt.byLang) === canonicalJson(saved.byLang));
     if (still) {
-      const classified = classifyCompleteness(still.byLang, targetLanguages);
+      // 豁免语言空槽不计缺译：choice 落定与自动匹配同口径（issue #270）。
+      // 行级豁免（rowMeta.allowEmpty）与列级豁免并集，与 matchTranslations 的
+      // applyClassified 同源；rowMeta 未确认标记同样必须传播——落定不洗白临时表。
+      const rows = still.rows || saved.rows;
+      const mergedEmptyAllowed = (() => {
+        const rowLevel = new Set();
+        if (rowMetaCheck?.ok && Array.isArray(rows)) {
+          for (const row of rows) {
+            const entry = rowMetaCheck.meta[row];
+            if (Array.isArray(entry?.allowEmpty)) for (const lang of entry.allowEmpty) rowLevel.add(lang);
+          }
+        }
+        if (!rowLevel.size) return emptyAllowed;
+        const merged = new Set(emptyAllowed ? [...emptyAllowed] : []);
+        for (const lang of rowLevel) merged.add(lang);
+        return merged;
+      })();
+      const exempted = targetLanguages.filter((lang) => mergedEmptyAllowed.has(lang)
+        && !(typeof still.byLang?.[lang] === 'string' && still.byLang[lang].trim()));
+      const effectiveTargets = exempted.length ? targetLanguages.filter((lang) => !exempted.includes(lang)) : targetLanguages;
+      const classified = classifyCompleteness(still.byLang, effectiveTargets);
+      const unconfirmed = rowMetaCheck?.ok ? unconfirmedMarkFor(rows, rowMetaCheck.meta) : null;
+      const extras = {
+        ...(exempted.length ? { allowEmpty: [...exempted].sort() } : {}),
+        ...(unconfirmed ? { confirmed: false, sourceVersion: unconfirmed.sourceVersion ?? null } : {}),
+      };
       if (classified.kind === 'complete' || classified.kind === 'partial') {
         matched.matched.push({
           ...item,
@@ -734,7 +816,8 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
           byLang: classified.byLang,
           missingLanguages: classified.missingLanguages,
           basis: still.basis || saved.basis,
-          rows: still.rows || saved.rows,
+          rows,
+          ...extras,
         });
       }
       if (classified.missingLanguages.length) {
@@ -744,7 +827,8 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
           byLang: classified.byLang,
           missingLanguages: classified.missingLanguages,
           basis: still.basis || saved.basis,
-          rows: still.rows || saved.rows,
+          rows,
+          ...extras,
         });
       }
       continue;
@@ -767,6 +851,7 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
   translations.columns = identified.columns;
   translations.batches = batches;
   translations.selectedBatchIds = selectedIds;
+  if (emptyAllowed.size) translations.allowEmptyLanguages = [...emptyAllowed].sort();
   return { questions, translations, problems };
 }
 

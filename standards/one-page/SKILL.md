@@ -166,6 +166,33 @@ E 的 LOCALE_GATE 消费端复用 #263（4567f7d）的 revisionTargets 语义：
 
 **分隔线与换行门控（2026-12-16 Lead 复查两处 bug 修复）**：横向包络若条带分隔线是**烘焙在背景图里**（img/时间背景 750×109 内 x=371 的 1px 亮线），图层扫描不到。`c-assets-image.py` 新增 `dividers` 扫描模式（亮度偏离基线>30/薄列 1-4px/纵向存在率>60%/两侧 flank 回归基线/排除边缘 3% 条纹），invisibleContainerCeiling 对宽≥条带一半的 IMAGE 节点扫描并把包络收紧到分隔线减稿面间隙（实证 mobile 时间组 750→347/355）。小装饰图（宽不足半）与边缘条纹不参与。另修复 semantic-wrap 步 starvation：纯高度溢出行被行级跳过后步号被空耗、链条死循环耗尽——applicable 判断补上「整组无宽溢出行时换行步不适用」，直接进字距/字号。回归测试：locale-hug-fit 4 条 + e-multilang 1 条。修后 mobile 时间组 en/kr 在 0.75 底线内收敛（en 标题底线 ink 226 < 包络 347），mobile 日历弹层长句同样收敛。剩余 blocker 是 pc 顶部导航：外语变体整个 list/顶部导航按钮 簇左移（cn x8290.6 → en x7860，差 430.6 设计 px），文本在按钮框内居中——链内 width 增长表达不了跨兄弟簇重排，向右增长会把墨迹顶出实例右缘（x3522+334=3856 > 3840）。簇重排属于 ① 变体 DOM 注入范围。更正（Lead 2026-12-16 再裁定）：pc 导航簇重排**不属于 ①**——导航元素结构四种语言相同、没有新增元素，正是原则 A 实例级变体布局的整体应用。已实现 `variantClusterLayout`：带 lang 变体的实例在外语页所有子元素位置/尺寸跟随外语变体，实例尺寸与锚点不变（导航整实例 CENTER 占满屏宽，簇内相对移动天然满足靠右锚向左扩）；变体布局后与未随簇移动的可见兄弟（logo 等）重叠即拦下报人（满铺背景豁免）。定位通道实证教训：成品里节点在 flex 流/grid-area/绝对定位三通道间无静态可判规律（exactRow 纠偏、margin-var 链、字面 left/top 并存），统一改为 `position:absolute` + 变体相对「最近被 trace 祖先」上下文的 left/top（.module 皆 relative，该祖先即真实定位上下文；fix-unit 与 1rem 恒等——`--fix-unit:1rem` 基底、16:9+ 媒体的 nav-unit=min(100vw/19.2, 1.08rem) 与 rootPx=100vw/19.2 同值）。
 
+## 多语言独立真源正向规则与翻译表四态契约（2026-12-18，issue #270）
+
+承接「每语言对着自己的稿」一节的用户原则，本条把真源正向化并补上翻译表四态契约；完整语义见 figma-naming 消费假定 A17（`standards/figma-naming/spec/consumer-assumptions.md`）。
+
+### 正向规则（三句话，禁止反推）
+
+1. 每个语言以**本语言自己的设计稿、组件变体与翻译表列**为唯一依据；允许不同语言按钮数量不同、单语独有组件或文案；不允许用简中结构/数量/文案反推或质疑外语，外语也不反推简中。
+2. 外语变体多出的内容：有交互定义照交互，无交互定义按 unknown 画出不赋交互，均不算简中侧缺失；变体里没有的元素在该语言下不存在——不存在≠缺译，不产生缺译待办。
+3. 表格该语言列**显式允许为空**（B2 列确认勾选 allowEmpty，仅外语列可豁免，简中列不可）时，空槽位不算缺译、不出质疑；**未豁免**的空槽仍然 fail-visible 进缺译待办。豁免不等于跳过：有译文照旧核验。
+
+### 翻译表四态（B2 核验与交接记录口径）
+
+| 状态 | 含义 | 约束 |
+|---|---|---|
+| 正式表 formal | 行级元数据无未确认条目 | 严格核验照常 |
+| 临时表 provisional | 存在 `confirmed:false` 行 | 每条必须带来源版本；B3 包 `unconfirmed` 显式列出，E 侧无登记显式失败 |
+| 受控无表 missing | 范围有外语目标时，人显式确认过「本项目无翻译表」 | B2 出卡确认后落 `meta.l10n.noTable`；缺译待办照旧保留，无表不是无文案豁免 |
+| 未确认无表 missing-unconfirmed | 无表且未确认 | B2 出卡问人（needs-input），不是静默也不是卡死 |
+
+**空表显式报错**：快照 values 为空、或除表头外没有任何数据行（「/」「-」「—」「N/A」等占位符不算数据行）→ `L10N_EMPTY_TABLE` fail-fast，严禁静默跳过。坏行级元数据（confirmed 非布尔、行号越界、未确认缺来源版本）显式报错。
+
+### 校验落点
+
+- **B2 核验**：列确认阶段可勾选外语列 allowEmpty；无表确认卡记入 `meta.l10n.noTable`；行级 confirmed/sourceVersion 存进翻译快照 rowMeta。
+- **交接契约**：`production/translations.json` 带 `tableState`/`allowEmptyLanguages`/`unconfirmed`（每条含 stage/end/nodeId/characters/byLang/confirmed:false/sourceVersion）；`handoff-check` 校验四态合法、豁免语言在目标范围内、未确认记录与行数据一致；B4 delta 参与比较。
+- **E 消费硬闸**：`assertTranslationTableContract` 拒收空表/未确认状态、缺来源版本的未确认项、超出目标范围的豁免语言；旧包（无 tableState 字段）跳过新校验保持向后兼容。
+
 ## Record keeping
 
 范围记录和 A～H 统一环节记录写在仓库根 `runs/`（不进 git）。项目配置在 `projects/`（不进 git）。token 不得出现在记录或日志里。B 起用 `checkEntry` 做开工前检查。
