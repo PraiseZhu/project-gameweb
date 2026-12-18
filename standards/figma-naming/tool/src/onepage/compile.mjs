@@ -292,12 +292,22 @@ export function compileOnePage(document, options = {}) {
   };
   const settings = new Map();
   const bindingKind = new Map();
+  const insideDropmenu = (n) => ancestors(n).some((item) => item?.role === 'dropmenu');
+  const menuRowComponentIds = new Set(nodes
+    .filter((n) => ['btn', 'hot'].includes(n.role) && n.componentId && insideDropmenu(n))
+    .map((n) => n.componentId));
+  // A9：菜单行是节点/实例级语义，组件级 open-link 不能落到菜单行（共享组件跨行时会把
+  // 不同选项绑成同一个外链）。其他组件级字段（state/visibility 等）仍按原口径合并。
+  const rejectComponentLinkOnMenuRow = (n, value, kind) => kind === 'component' && value?.action?.type === 'open-link'
+    && (insideDropmenu(n) || (isDefinitionScope(n) && (menuRowComponentIds.has(n.id) || menuRowComponentIds.has(n.componentId))));
   for (const [ref, value] of Object.entries(config.bindings || {})) {
-    const targets = resolveBindingTargets(ref);
-    if (!targets.length) continue;
-    if (!object(value)) { fail('BINDING_CONFIG', targets[0], '对象配置必须是对象'); continue; }
-    for (const k of Object.keys(value)) if (!BINDING_KEYS.includes(k)) fail('BINDING_KEY', targets[0], `未知对象配置 ${k}`);
+    const allTargets = resolveBindingTargets(ref);
+    if (!allTargets.length) continue;
+    if (!object(value)) { fail('BINDING_CONFIG', allTargets[0], '对象配置必须是对象'); continue; }
+    for (const k of Object.keys(value)) if (!BINDING_KEYS.includes(k)) fail('BINDING_KEY', allTargets[0], `未知对象配置 ${k}`);
     const kind = ref.startsWith('node:') ? 'node' : ref.startsWith('component:') ? 'component' : 'other';
+    const targets = allTargets.filter((target) => !rejectComponentLinkOnMenuRow(target, value, kind));
+    if (!targets.length) continue;
     for (const target of targets) {
       const prev = bindingKind.get(target.id);
       if (!prev) {
@@ -322,6 +332,7 @@ export function compileOnePage(document, options = {}) {
   for (const n of nodes) {
     if (!isDefinitionScope(n) || !['btn','hot'].includes(n.role) || cfg(n).action) continue;
     const componentAction = own(config.bindings, 'component:' + n.componentId)?.action;
+    if (componentAction?.type === 'open-link' && insideDropmenu(n)) continue;
     if (componentAction) settings.set(n.id, { ...cfg(n), action:componentAction });
   }
   const merge = (a,b,n,what) => {
@@ -572,7 +583,7 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
         'open-link':['key','url'], 'go-section':['section'], 'next-section':[],
         'copy-text':['value'], 'set-state':['target','targets','property','value'],
         'toggle-state':['target','targets','property'],
-        'play-video':['key'],
+        'play-video':['key'], 'menu-select':['value'],
       };
       const allowed = ['type',...(actionKeys[a.type] || ['target','targets',...(a.type === 'open-modal' ? ['langTargets'] : [])])];
       if (a.langTargets != null && a.type !== 'open-modal') fail('ACTION_LANG_TARGETS',n,'langTargets 只允许 open-modal');
@@ -593,6 +604,7 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
         try { if (!['http:','https:'].includes(new URL(a.url).protocol)) throw new Error(); } catch { fail('LINK_URL',n,'open-link 需要 http(s) URL 或显式 null'); }
       }
       if (a.type === 'copy-text' && typeof a.value !== 'string') fail('ACTION_VALUE',n,'copy-text 缺文字值');
+      if (a.type === 'menu-select' && a.value != null && !nonempty(a.value)) fail('ACTION_VALUE',n,'menu-select value 必须是非空字符串或省略');
       // 弹窗内播放视频（issue #236 决办）：视频地址走集中配置 config.videos，
       // 动作只引用键；缺配置或值非法即阻断，不允许渲染层兜底硬编地址。
       if (a.type === 'play-video') {
@@ -718,6 +730,28 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
   // 必须在主循环之后跑：tab/ → switch/ 的关系在各节点迭代的动作判定之后才闭合。
   const openedModal = (modal) => nodes.some((opener) => runtimeProduct(opener) && ['btn', 'hot'].includes(opener.role)
     && opener.action?.type === 'open-modal' && (opener.action.targets || []).some((target) => target.id === modal.id));
+  const menuDynRefs = (owner) => {
+    const refs = [];
+    const seen = new Set();
+    const addRef = (item) => {
+      if (!item || item.role !== 'dyn') return;
+      const key = (item.scope ?? 'page') + '\0' + item.id;
+      if (seen.has(key)) return;
+      seen.add(key);
+      refs.push(refOf(item));
+    };
+    for (const item of nodes) {
+      if (runtimeProduct(item) && item.role === 'dyn' && item.scope === owner.scope
+        && item.ancestorIds?.includes(owner.id)) addRef(item);
+    }
+    const relation = (inv.relations || []).find((row) => row.kind === 'instance-uses-variant'
+      && row.from?.id === owner.id && (row.from.scope ?? 'page') === (owner.scope ?? 'page'));
+    const set = inv.attachments?.componentSets?.find((item) => item.id === relation?.to?.componentSetId);
+    for (const variant of set?.variants ?? []) {
+      for (const item of variant.nodes ?? []) if (item.role === 'dyn') addRef(item);
+    }
+    return refs;
+  };
   for (const n of implicitClickCandidates) {
     const chain = [...ancestors(n)].reverse(); // 由近到远
     if (chain.some((item) => product(item) && ['btn', 'hot'].includes(item.role))) continue;
@@ -745,6 +779,12 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
         if (locales.length === 1) n.implicitClick = dropmenuAncestor
           ? { kind: 'lang-option', dropmenu: refOf(dropmenuAncestor), locale: locales[0] }
           : { kind: 'lang-option', modal: refOf(modalAncestor), locale: locales[0] };
+        else if (dropmenuAncestor && !hasFigmaExplicitAction) {
+          // A9-4：不在封闭自称表里的 dropmenu 行是普通值选项（menu-select）：
+          // 点选后回 off，同一菜单有 dyn/ 时把可见文案换成卡片填写的显示值，
+          // 没有 dyn/ 只收起菜单。显示值不从行文字推断，留待 B2 卡确认。
+          n.implicitClick = { kind: 'menu-select', dropmenu: refOf(dropmenuAncestor), dyn: menuDynRefs(dropmenuAncestor) };
+        }
       }
     }
     if (!n.implicitClick && !n.action) {

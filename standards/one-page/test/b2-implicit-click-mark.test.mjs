@@ -74,16 +74,15 @@ test('collectB2：dropmenu 语言行不出按钮卡、不报 ACTION_MISSING', ()
   assert.deepEqual((result.problems || []).filter((item) => item.code === 'ACTION_MISSING' && ['21:2', '21:3'].includes(item.nodeId)), []);
 });
 
-test('collectB2：dropmenu 非语言行仍按原逻辑处理（出卡且卡覆盖不报）', () => {
+test('collectB2：dropmenu 非语言行按 A9 打标 menu-select，不出按钮卡也不报 ACTION_MISSING', () => {
   const result = collectModules([
     frame('22:1', 'dropmenu/语言', [
       frame('22:2', 'btn/普通选项'),
     ]),
   ]);
   const cards = buttonCards(result);
-  assert.ok(cards.some((card) => (card.locations || []).some((loc) => loc.nodeId === '22:2')),
-    '非语言行仍要出按钮卡：' + JSON.stringify(result.questions));
-  // 卡覆盖后不重复报 ACTION_MISSING
+  assert.ok(!cards.some((card) => (card.locations || []).some((loc) => loc.nodeId === '22:2')),
+    '普通值行不应再出外链按钮卡：' + JSON.stringify(result.questions));
   assert.deepEqual((result.problems || []).filter((item) => item.code === 'ACTION_MISSING' && item.nodeId === '22:2'), []);
 });
 

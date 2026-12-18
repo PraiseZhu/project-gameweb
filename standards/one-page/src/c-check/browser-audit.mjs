@@ -1854,6 +1854,10 @@ export function readForegroundOcclusion(expected) {
 
 function actionContract(action) {
   if (!action || typeof action.type !== 'string') return null;
+  if (action.type === 'menu-select') return {
+    type: 'menu-select', key: action.value ?? null, value: action.value ?? null,
+    targets: Array.isArray(action.targets) ? action.targets : [],
+  };
   const key = action.key ?? action.target ?? (Array.isArray(action.targets) ? action.targets[0] : undefined) ?? action.value ?? null;
   return { type: action.type, key: key == null ? null : String(key) };
 }
@@ -1889,6 +1893,7 @@ export function readMenuHits(plan) {
     let checkedMenus = 0;
     let checkedItems = 0;
     let expectedItems = 0;
+    const menuSelects = [];
     for (const menu of plan ?? []) {
       expectedItems += Number(menu.expectedItems) || 0;
       if (menu.screenId) {
@@ -1944,7 +1949,8 @@ export function readMenuHits(plan) {
         if (hit !== control && !control.contains(hit)) { problems.push('menu-hit:' + spec.id); continue; }
         const dispatchId = control.dataset.originalAction ?? control.id;
         const raw = window.OnePageConfig?.actions?.[dispatchId];
-        const key = raw?.key ?? raw?.target ?? (Array.isArray(raw?.targets) ? raw.targets[0] : undefined) ?? raw?.value ?? null;
+        const key = raw?.type === 'menu-select' ? (raw.value ?? null)
+          : raw?.key ?? raw?.target ?? (Array.isArray(raw?.targets) ? raw.targets[0] : undefined) ?? raw?.value ?? null;
         const actual = raw && typeof raw.type === 'string' ? { type: raw.type, key: key == null ? null : String(key) } : null;
         if (!spec.action || !actual || spec.action.type !== actual.type || spec.action.key !== actual.key) {
           problems.push('menu-action:' + spec.id + ':expected:' + (spec.action?.type ?? '') + ':' + (spec.action?.key ?? '') + ':actual:' + (actual?.type ?? '') + ':' + (actual?.key ?? ''));
@@ -1977,10 +1983,74 @@ export function readMenuHits(plan) {
           if (!fits(box) || (ink && !fits(ink))) problems.push('menu-clip:' + spec.id);
         }
       }
+      const selectSpecs = (menu.items ?? []).filter((spec) => spec.action?.type === 'menu-select');
+      if (selectSpecs.length) {
+        const nextFrames = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const settleAnimations = async () => {
+          await nextFrames();
+          const motions = typeof panel.getAnimations === 'function' ? panel.getAnimations() : [];
+          if (motions.length) await Promise.all(motions.map((motion) => motion.finished.catch(() => {})));
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+        };
+        const openMenu = async () => {
+          if (toggle.getAttribute('aria-expanded') === 'true' && !panel.hidden && !panel.inert) return;
+          toggle.click();
+          await settleAnimations();
+        };
+        for (const spec of selectSpecs) {
+          await openMenu();
+          const control = document.getElementById(spec.id);
+          const value = spec.action.value ?? null;
+          const targetIds = Array.isArray(spec.action.targets) ? spec.action.targets : [];
+          const statusBefore = document.getElementById('site-status')?.textContent ?? '';
+          const c3Before = Array.isArray(window.c3Opened) ? window.c3Opened.length : 0;
+          const openedCapture = [];
+          const originalOpen = window.open;
+          window.open = (...args) => { openedCapture.push(args); return null; };
+          let clicked = false;
+          try {
+            if (control) { control.click(); clicked = true; }
+            await settleAnimations();
+          } finally { window.open = originalOpen; }
+          const closed = Boolean(toggle.getAttribute('aria-expanded') === 'false' && panel.inert === true
+            && (panel.hidden || !panel.checkVisibility?.()));
+          const statusAfter = document.getElementById('site-status')?.textContent ?? '';
+          const noLink = openedCapture.length === 0 && (!Array.isArray(window.c3Opened) || window.c3Opened.length === c3Before)
+            && statusAfter === statusBefore;
+          const texts = [];
+          let textOk = true;
+          if (value == null) textOk = targetIds.length === 0;
+          else if (!targetIds.length) textOk = false;
+          else for (const targetId of targetIds) {
+            const target = document.getElementById(targetId);
+            if (!target) { textOk = false; texts.push(null); continue; }
+            const leaf = target.matches?.('.copy') ? target : (target.querySelector?.('.copy') ?? target);
+            const shown = (leaf.textContent ?? '').trim();
+            texts.push(shown);
+            if (shown !== value) textOk = false;
+          }
+          await openMenu();
+          const reopened = toggle.getAttribute('aria-expanded') === 'true' && !panel.hidden && !panel.inert;
+          let persistOk = true;
+          if (value != null) for (const targetId of targetIds) {
+            const target = document.getElementById(targetId);
+            if (!target) { persistOk = false; continue; }
+            const leaf = target.matches?.('.copy') ? target : (target.querySelector?.('.copy') ?? target);
+            if ((leaf.textContent ?? '').trim() !== value) persistOk = false;
+          }
+          document.body.click();
+          await settleAnimations();
+          const outsideClosed = toggle.getAttribute('aria-expanded') === 'false' && panel.inert === true;
+          const ok = clicked && closed && noLink && textOk && reopened && persistOk && outsideClosed;
+          if (!ok) problems.push('menu-select:' + spec.id + ':' + JSON.stringify({ clicked, closed, noLink, textOk, reopened, persistOk, outsideClosed, texts, value }));
+          menuSelects.push({ id: spec.id, ok, checked: true, value, targets: targetIds, texts,
+            clicked, closed, noLink, textOk, reopened, persistOk, outsideClosed });
+        }
+      }
       document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
       if (document.activeElement !== toggle) problems.push('menu-focus:' + menu.id);
     }
-    return { problems, expectedMenus: (plan ?? []).length, checkedMenus, expectedItems, checkedItems };
+    return { problems, expectedMenus: (plan ?? []).length, checkedMenus, expectedItems, checkedItems, menuSelects };
   })();
 }
 
@@ -3786,6 +3856,9 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
               add('D08', width + 'x' + height + ':' + spec.id + ':menu-item', true, { actionId: spec.id, checked: true });
             }
           }
+        }
+        for (const row of fact.menuSelects ?? []) {
+          add('D08', width + 'x' + height + ':' + row.id + ':menu-select', row.ok, row);
         }
       } finally { await context.close(); }
     }

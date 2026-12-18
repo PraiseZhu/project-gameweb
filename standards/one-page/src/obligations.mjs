@@ -325,9 +325,29 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
       return tabAnalyses.get(owner.id);
     };
 
+    const dropmenuDynRefs = (owner, set) => {
+      const refs = [];
+      const seen = new Set();
+      const push = (item) => {
+        if (!item || item.role !== 'dyn') return;
+        const key = (item.scope ?? 'page') + '\0' + item.id;
+        if (seen.has(key)) return;
+        seen.add(key);
+        refs.push(ref(item));
+      };
+      for (const item of nodes) {
+        if (item.role === 'dyn' && item.scope === owner.scope && item.ancestorIds?.includes(owner.id)) push(item);
+      }
+      for (const row of set?.variants ?? []) {
+        for (const item of row.nodes ?? []) if (item.role === 'dyn') push(item);
+      }
+      return refs;
+    };
     for (const owner of page.filter((node) => node.pagination?.kind === 'panels' || node.role === 'dropmenu')) {
       const source = variant(owner);
       const set = variantSets.get(source?.componentSetId);
+      const menuDyn = owner.role === 'dropmenu' ? dropmenuDynRefs(owner, set) : [];
+      const menuSelect = owner.role === 'dropmenu' ? { hasDyn: menuDyn.length > 0, targets: menuDyn } : null;
       const panelRefs = owner.pagination?.panels ?? (set?.variants ?? []).map((item) => ({id:item.id,scope:source.scope}));
       const defaultId = source?.id ?? panelRefs[0]?.id;
       const keyOfPanel = (id) => valueOf(set?.variants?.find((item) => item.id === id) ?? byId.get(id));
@@ -406,7 +426,8 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
             },
           } : {};
           add('variant-action',control,declared ? 'determined' : 'needs_b2',
-            {...state,identity:sourceOf(control),action:safe ? action : null,...(choices ? {choices} : {}),...tabEvidence},
+            {...state,identity:sourceOf(control),action:safe ? action : null,...(choices ? {choices} : {}),
+              ...(menuSelect ? {menuSelect} : {}),...tabEvidence},
             declared,sourceSection(owner),[owner.id,panel.id]);
         }
       }
@@ -800,6 +821,22 @@ export function validatedDecision(kind, value, facts, languages) {
       if (word(value.logicalKey) && facts.activator) contract = {logicalKey:value.logicalKey,activator:facts.activator,panel:facts.panel};
       break;
     case 'variant-action':
+      if (value.action === 'menu-select') {
+        // A9-4 普通值选项：显示值由人在卡上填写，不从行文字推断。
+        // 只有该 dropmenu 含 dyn/ 时才接受/要求显示值；没有 dyn/ 只收起菜单，
+        // 合同不产生任何替换目标与显示值。
+        const menu = facts?.menuSelect ?? {};
+        const hasDyn = Boolean(menu.hasDyn);
+        if (hasDyn && !word(value.value)) break;
+        if (!hasDyn && value.value != null && !word(value.value)) break;
+        contract = { action: {
+          type: 'menu-select',
+          value: hasDyn ? value.value : null,
+          targets: hasDyn ? (menu.targets ?? []) : [],
+          ...(facts?.owner ? { dropmenu: facts.owner } : {}),
+        } };
+        break;
+      }
       if (value.action === 'open-link' && word(value.key) && value.url === null) {
         // switch-language（manual-locale）写键校验：语言行链接键唯一合法值是渲染散列键
         // languageLinkKey(flattenedRef(owner, subject))，与卡面 options 预填值、义务抬升、C2
@@ -883,6 +920,15 @@ export function obligationCards({ obligations }) {
     // 写入时经共享双向映射转五码；非法值被 validatedDecision 拒绝。
     if (item.kind === 'variant-action' && item.evidence.activator?.kind === 'toggle'
       && item.evidence.logicalKey === 'on') {
+      const menu = item.evidence.menuSelect ?? {};
+      options.push({
+        id:'menu-select',
+        label: menu.hasDyn ? '选中后替换显示值并收起' : '选中后只收起菜单',
+        extra: menu.hasDyn ? ['value'] : [],
+        value:{ action:'menu-select' },
+        ...(menu.hasDyn ? { hint:'value 填选中后显示在 dyn/ 的文案；不从行文字自动推断（例如 +886）' }
+          : { hint:'该 dropmenu 没有 dyn/，点击后只收起菜单' }),
+      });
       options.push({
         id:'switch-language', label:'切到指定语言', extra:['locale'],
         value:{ action:'open-link', key:languageLinkKey(flattenedRef(item.evidence.owner?.id, item.subject?.id)), url:null },
