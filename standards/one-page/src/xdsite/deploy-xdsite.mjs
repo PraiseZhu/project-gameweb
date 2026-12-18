@@ -43,8 +43,8 @@ export function buildPlan({ manifest, manifestSha256 }, site, live, confirmation
     previewUrl:new URL('/qa-preview/?v=' + manifestSha256.slice(0,12),target.url).href };
 }
 
-export function verifyDeployRound(roundDir, manifestSha256) {
-  const round = inspectRound(roundDir);
+export function verifyDeployRound(roundDir, manifestSha256, options = {}) {
+  const round = inspectRound(roundDir, options);
   need(round.manifestSha256 === manifestSha256,'只能部署已确认清单的轮次；必须重新验收');
   verifyDeliveryFiles(round.roundDir,round.manifest.files,{
     ignore:[SITE_MANIFEST],
@@ -55,7 +55,11 @@ export function verifyDeployRound(roundDir, manifestSha256) {
 }
 
 export function deploymentPlan(options) {
-  const round = verifyDeployRound(options.roundDir,options.manifestSha256);
+  const pOptions = {};
+  if (options.pRecord !== undefined) pOptions.pRecord = options.pRecord;
+  if (options.pVersion !== undefined) pOptions.pVersion = options.pVersion;
+  if (options.pReport !== undefined) pOptions.pReport = options.pReport;
+  const round = verifyDeployRound(options.roundDir,options.manifestSha256,pOptions);
   const site = boundJson(options.target,options.targetSha256).value;
   const live = boundJson(options.live,options.liveSha256).value;
   const confirmation = boundJson(options.confirmation,options.confirmationSha256).value;

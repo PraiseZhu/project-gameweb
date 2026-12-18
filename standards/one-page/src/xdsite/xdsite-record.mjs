@@ -8,7 +8,7 @@ import { equal, need } from '../e-multilang/e-check.mjs';
 import { isolatedOutputRoot } from '../e-multilang/e-build.mjs';
 import { byteDigest, isDigest } from '../handoff-check.mjs';
 import { buildStageRecord } from '../stage-record.mjs';
-import { buildPreviewSite, inspectRound, inspectSiteSource, json, plainPath, SITE_MANIFEST } from './build-preview-site.mjs';
+import { buildPreviewSite, inspectRound, inspectSiteSource, json, plainPath, SITE_MANIFEST, verifyRoundAgainstSource } from './build-preview-site.mjs';
 import { boundJson, buildPlan, checkDeployment, deploymentPlan, hasText, verifyDeployRound } from './deploy-xdsite.mjs';
 import { triageComments } from './comment-triage.mjs';
 import { XDSITE_KIND } from './kind.mjs';
@@ -21,19 +21,7 @@ function approvalBody(source, round, evidence, roundDir) {
   const { target,live,deployConfirmation,receipt,confirmation } = Object.fromEntries(names.map((key) => [key,evidence[key].value]));
   need(round.manifest.monolingualPreview !== true, '单语预览轮不能作为终审交付：仅供简中阶段给人看，多语言交付必须先完成 E/F 验包');
   need(equal(round.manifest.binding,source.binding),'部署轮次不绑定当前原成品');
-  if (round.manifest.compression && source.compression) {
-    need(round.manifest.compression.pVersion === source.compression.pVersion, '部署轮次压缩凭证与 P 报告版本不符；必须重新验收');
-    for (const [fromRel, toRel] of Object.entries(round.manifest.compression.mapping ?? {})) {
-      const pImg = source.compression.pImagesByPath?.get(toRel);
-      if (pImg) {
-        const entry = round.manifest.files?.['assets/product/' + toRel];
-        need(
-          entry && entry.bytes === pImg.bytes && entry.sha256 === pImg.sha256 && pImg.from === fromRel,
-          '部署轮次压缩图片与 P 报告 SHA-256 不符：' + toRel + '；必须重新验收',
-        );
-      }
-    }
-  }
+  verifyRoundAgainstSource(round.manifest, source);
   const plan = buildPlan(round,target,live,deployConfirmation);
   const deployment = checkDeployment(plan,receipt,roundDir ? { roundDir } : {});
   const evidenceSha256 = Object.fromEntries(names.map((key) => [key,byteDigest(evidence[key].bytes)]));
@@ -68,7 +56,10 @@ export function checkXdsiteApproved(recordPath,options) {
     need(savedRound.manifest.schema === 'onepage-xdsite-preview/v1'
       && savedRound.manifest.fingerprint === source.fingerprint && savedRound.manifestSha256 === manifest.manifestSha256,'已归档轮次清单漂移；必须重新验收');
     if (options.roundDir) {
-      const liveRound = verifyDeployRound(options.roundDir,manifest.manifestSha256);
+      const pOptions = source.compression
+        ? { pVersion: source.compression.pVersion, pReport: source.compression.pReportBody }
+        : {};
+      const liveRound = verifyDeployRound(options.roundDir,manifest.manifestSha256,pOptions);
       need(equal(liveRound.manifest.files,savedRound.manifest.files),'轮次目录文件清单与已归档终审清单不一致；必须重新验收');
     }
     const evidence = Object.fromEntries(names.map((key) => [key,boundJson(join(root,key + '.json'),manifest.evidenceSha256[key])]));
@@ -88,7 +79,13 @@ function stage(body,version,digest) {
 
 export function approveXdsite(options) {
   const source = inspectSiteSource(options);
-  const round = verifyDeployRound(options.roundDir,options.manifestSha256);
+  const pOptions = source.compression
+    ? { pVersion: source.compression.pVersion, pReport: source.compression.pReportBody }
+    : {};
+  const round = verifyDeployRound(options.roundDir,options.manifestSha256,pOptions);
+  if (round.manifest.compression) {
+    need(Boolean(source.compression), '压缩部署轮次终审签发必须提供已验 --p-record 与 --p-version 凭证；必须重新验收');
+  }
   const evidence = Object.fromEntries(names.map((key) => [key,boundJson(options[key],options[key + 'Sha256'])]));
   const body = approvalBody(source,round,evidence,round.roundDir);
   const version = sha256Hex(body);
@@ -108,7 +105,7 @@ export function approveXdsite(options) {
     }
     const checked = checkXdsiteApproved(join(scratch,STAGE),{ ...options,expectedStage:'xdsite',expectedOutputVersion:version });
     need(checked.ok,checked.reason);
-    verifyDeployRound(round.roundDir,round.manifestSha256);
+    verifyDeployRound(round.roundDir,round.manifestSha256,pOptions);
     verifyDeliveryFiles(join(source.root,'page'),source.binding.files,{ prefix:'page/',label:'XD Sites 终审签发前原成品目录' });
     absent();
     options.beforePublish?.(join(output,STAGE),readRegular(scratch,STAGE));

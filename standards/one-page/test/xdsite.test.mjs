@@ -165,13 +165,12 @@ test('xdsite 单语预览轮清单契约：单语集合与外语义务缺一拒�
     writeFileSync(join(roundDir,'xdsite-manifest.json'),JSON.stringify(manifest));
     return manifest;
   };
-  // 压缩分支也严格校验磁盘 actualBytes 与原绑定页面结构，这里按实际写入的 index.html 对齐。
-  const compression = { actualBytes:htmlBytes.length,estimateBytes:htmlBytes.length + 10,budgetBytes:15e6,mapping:{} };
-  write_manifest({ monolingualPreview:true,deferredForeignObligations:[{ id:'x' }],compression });
+  // 磁盘 index.html 与 binding.files 逐字节一致，直接验证单语预览轮清单契约。
+  write_manifest({ monolingualPreview:true,deferredForeignObligations:[{ id:'x' }] });
   assert.ok(inspectRound(roundDir).manifest.monolingualPreview,'合规单语轮必须通过 inspectRound');
-  write_manifest({ monolingualPreview:true,deferredForeignObligations:[],compression },['cn','en']);
+  write_manifest({ monolingualPreview:true,deferredForeignObligations:[] },['cn','en']);
   assert.throws(() => inspectRound(roundDir),/单语预览轮语言集合不合法/);
-  write_manifest({ monolingualPreview:true,compression });
+  write_manifest({ monolingualPreview:true });
   assert.throws(() => inspectRound(roundDir),/单语预览轮缺外语义务清单/);
 });
 

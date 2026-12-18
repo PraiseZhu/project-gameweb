@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import zlib from 'node:zlib';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parameters } from '../../stop1-figma-pixel/tool/src/one-page-pixel.mjs';
 import { runAScope } from '../src/a-scope.mjs';
+import { runBAnswer } from '../src/b-answer.mjs';
 import { runBExtract } from '../src/b-extract.mjs';
 import { runBHandoff } from '../src/b-handoff.mjs';
 import { runBSupplement } from '../src/b-supplement.mjs';
@@ -34,8 +36,17 @@ import { checkHFreeze, runHFreeze } from '../src/h-freeze/h-freeze.mjs';
 import { packZip } from '../src/h-freeze/zip-pack.mjs';
 import { verifyZip } from '../src/h-freeze/zip-verify.mjs';
 import { byteDigest, HANDOFF_CONSUMER } from '../src/handoff-check.mjs';
+import { P_REPORT, runPCompress } from '../src/p-compress/p-compress.mjs';
 import { buildStageRecord } from '../src/stage-record.mjs';
-import { buildPreviewSite, inspectRound, inspectSiteSource, pruneDeadAssets, SITE_MANIFEST } from '../src/xdsite/build-preview-site.mjs';
+import {
+  buildPreviewSite,
+  inspectRound,
+  inspectSiteSource,
+  previewShellFiles,
+  pruneDeadAssets,
+  renderWorkerTemplate,
+  SITE_MANIFEST,
+} from '../src/xdsite/build-preview-site.mjs';
 import { buildPlan, checkDeployment, deploymentPlan, verifyDeployRound } from '../src/xdsite/deploy-xdsite.mjs';
 import { approveXdsite, checkXdsiteApproved } from '../src/xdsite/xdsite-record.mjs';
 import { pillowPython } from './helpers/python.mjs';
@@ -341,18 +352,19 @@ test('SC2 契约：xdsite 轮次清单、部署计划与回执核验拦截 HTML/
   const productDir = join(roundDir, 'assets', 'product');
   const qaDir = join(roundDir, 'assets', 'qa-preview');
   const rawFiles = createSampleProduct(productDir);
-  mkdirSync(qaDir, { recursive: true });
-  writeFileSync(join(qaDir, 'index.html'), '<!doctype html><title>QA</title>\n');
-  writeFileSync(join(roundDir, 'worker-template.js'), 'export default { fetch() { return new Response("ok"); } };\n');
-
   const bindingFiles = Object.fromEntries(Object.entries(rawFiles).map(([rel, hash]) => ['page/' + rel, hash]));
   const binding = { project: 'fixture:1:2', languages: ['cn'], files: bindingFiles };
+  const fingerprint = sha256Hex(binding);
+  const shell = previewShellFiles({ entry: 'cn.html', fingerprint, siteRound: 1 }, []);
+  mkdirSync(qaDir, { recursive: true });
+  for (const [name, bytes] of shell) writeFileSync(join(qaDir, name), bytes);
+  writeFileSync(join(roundDir, 'worker-template.js'), renderWorkerTemplate(shell.keys()));
   const roundFiles = snapshotDeliveryFiles(roundDir, { ignore: [SITE_MANIFEST] }).files;
   const manifest = {
     schema: 'onepage-xdsite-preview/v1',
     round: 1,
     binding,
-    fingerprint: sha256Hex(binding),
+    fingerprint,
     files: roundFiles,
   };
   const manifestBytes = Buffer.from(JSON.stringify(manifest, null, 2) + '\n', 'utf8');
@@ -1020,6 +1032,63 @@ test('SC2 全链路契约：approveXdsite / checkXdsiteApproved / checkGPackage 
   }
 });
 
+function makeValidWebpBuffer(payloadSize = 32, fillByte = 0x42) {
+  const payload = Buffer.alloc(payloadSize, fillByte);
+  const riffChunkSize = 4 + 8 + payload.length;
+  const header = Buffer.alloc(20);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(riffChunkSize, 4);
+  header.write('WEBP', 8, 'ascii');
+  header.write('VP8 ', 12, 'ascii');
+  header.writeUInt32LE(payload.length, 16);
+  return Buffer.concat([header, payload]);
+}
+
+function makeValidWoff2Buffer(totalBytes = 64, fillByte = 0x77) {
+  const len = Math.max(48, totalBytes);
+  const buf = Buffer.alloc(len, fillByte);
+  buf.write('wOF2', 0, 'ascii');
+  buf.writeUInt32BE(0x00010000, 4);
+  buf.writeUInt32BE(len, 8);
+  return buf;
+}
+
+function makeSyntheticPReport({
+  bindingFiles,
+  images = [],
+  fonts = [],
+  mapping = {},
+  estimateBytes = 10000,
+  budgetBytes = 15_000_000,
+  actualBytes = 0,
+  quality = 70,
+  bindingMeta = {},
+}) {
+  const parameters = { quality, budgetBytes };
+  const pReport = {
+    schema: 'onepage-p-preview-compress/v1',
+    binding: bindingMeta,
+    parameters,
+    result: {
+      actualBytes,
+      estimateBytes,
+      overBudget: false,
+      breakdown: {
+        images: images.reduce((sum, item) => sum + (item.bytes ?? 0), 0),
+        fonts: fonts.reduce((sum, item) => sum + (item.bytes ?? 0), 0),
+        other: Math.max(0, actualBytes),
+      },
+      languages: 1,
+    },
+    images,
+    fonts,
+    mapping,
+    coverage: { missing: 0, required: 0 },
+    sourceFiles: Object.fromEntries(Object.entries(bindingFiles).map(([key, meta]) => [key, meta.sha256])),
+  };
+  return { pReport, pVersion: sha256Hex(pReport), parameters };
+}
+
 test('SC2 压缩轮次契约：XD Sites 压缩副本严格对账原绑定页面结构、重命名映射、死资产裁剪与磁盘 actualBytes', (context) => {
   const root = fixtureRoot(context, 'xdsite-compressed-');
   const buildRound = (name, mutate) => {
@@ -1033,7 +1102,7 @@ test('SC2 压缩轮次契约：XD Sites 压缩副本严格对账原绑定页面�
     const compressedHtml = Buffer.from('<!doctype html><html><head><link rel="stylesheet" href="css/styles.css"></head><body><img src="assets/hero.webp"><script src="js/main.js"></script></body></html>\n');
     const cssBytes = Buffer.from('body { margin: 0; }\n');
     const jsBytes = Buffer.from('window.__ok = true;\n');
-    const webpBytes = Buffer.from('RIFF-fake-webp-bytes');
+    const webpBytes = makeValidWebpBuffer(20, 0x41);
     const origPngMeta = { bytes: PNG_1X1.length, sha256: byteDigest(PNG_1X1) };
 
     writeFileSync(join(productDir, 'cn.html'), compressedHtml);
@@ -1052,12 +1121,21 @@ test('SC2 压缩轮次契约：XD Sites 压缩副本严格对账原绑定页面�
         'page/assets/hero.png': origPngMeta,
       },
     };
+    const actualBytes = compressedHtml.length + cssBytes.length + jsBytes.length + webpBytes.length;
+    const { pReport, pVersion, parameters } = makeSyntheticPReport({
+      bindingFiles: binding.files,
+      images: [{ path: 'assets/hero.webp', from: 'assets/hero.png', action: 'compressed', bytesBefore: origPngMeta.bytes, bytes: webpBytes.length, sha256: byteDigest(webpBytes) }],
+      mapping: { 'assets/hero.png': 'assets/hero.webp' },
+      actualBytes,
+    });
     const compression = {
+      pVersion,
+      pReport,
       estimateBytes: 10000,
       budgetBytes: 15_000_000,
-      actualBytes: compressedHtml.length + cssBytes.length + jsBytes.length + webpBytes.length,
+      actualBytes,
       mapping: { 'assets/hero.png': 'assets/hero.webp' },
-      parameters: { quality: 70 },
+      parameters,
     };
     const state = { roundDir, productDir, binding, compression };
     mutate?.(state);
@@ -1158,7 +1236,7 @@ test('SC2 压缩轮次契约：XD Sites 压缩副本严格对账原绑定页面�
   // 反例 8：同名 TTF + OTF 字体均映射到同一 .pack.woff2 -> 硬拒绝
   const collideFont = buildRound('collide-font-ttf-otf', ({ productDir, binding, compression }) => {
     mkdirSync(join(productDir, 'css/font'), { recursive: true });
-    const packedFont = Buffer.from('wOF2-subset-font');
+    const packedFont = makeValidWoff2Buffer(64);
     writeFileSync(join(productDir, 'css/font/brand.pack.woff2'), packedFont);
     binding.files['page/css/font/brand.ttf'] = { bytes: 100, sha256: 'd'.repeat(64) };
     binding.files['page/css/font/brand.otf'] = { bytes: 120, sha256: 'e'.repeat(64) };
@@ -1195,18 +1273,6 @@ test('SC2 压缩轮次契约：XD Sites 压缩副本严格对账原绑定页面�
   assert.throws(() => inspectRound(prunedLeftover.roundDir), /已声明裁剪的死资产仍残留在副本中.*必须重新验收/);
 });
 
-function makeValidWebpBuffer(payloadSize = 32, fillByte = 0x42) {
-  const payload = Buffer.alloc(payloadSize, fillByte);
-  const riffChunkSize = 4 + 8 + payload.length;
-  const header = Buffer.alloc(20);
-  header.write('RIFF', 0, 'ascii');
-  header.writeUInt32LE(riffChunkSize, 4);
-  header.write('WEBP', 8, 'ascii');
-  header.write('VP8 ', 12, 'ascii');
-  header.writeUInt32LE(payload.length, 16);
-  return Buffer.concat([header, payload]);
-}
-
 test('SC2 压缩轮次自洽篡改硬门：含重命名引用的 HTML / CSS 改 1 字节或注脚本并同步改 manifest 仍硬阻断，原地 from===to 映射不跳过字节与 P 凭证校验', (context) => {
   const root = fixtureRoot(context, 'xdsite-compressed-tamper-');
   const buildTextRound = (name, mutate) => {
@@ -1239,12 +1305,21 @@ test('SC2 压缩轮次自洽篡改硬门：含重命名引用的 HTML / CSS 改 
         'page/assets/hero.png': { bytes: PNG_1X1.length, sha256: byteDigest(PNG_1X1) },
       },
     };
+    const actualBytes = compressedHtml.length + compressedCss.length + jsBytes.length + webpBytes.length;
+    const { pReport, pVersion, parameters } = makeSyntheticPReport({
+      bindingFiles: binding.files,
+      images: [{ path: 'assets/hero.webp', from: 'assets/hero.png', action: 'compressed', bytesBefore: PNG_1X1.length, bytes: webpBytes.length, sha256: byteDigest(webpBytes) }],
+      mapping: { 'assets/hero.png': 'assets/hero.webp' },
+      actualBytes,
+    });
     const compression = {
+      pVersion,
+      pReport,
       estimateBytes: 10000,
       budgetBytes: 15_000_000,
-      actualBytes: compressedHtml.length + compressedCss.length + jsBytes.length + webpBytes.length,
+      actualBytes,
       mapping: { 'assets/hero.png': 'assets/hero.webp' },
-      parameters: { quality: 70 },
+      parameters,
     };
     const state = { roundDir, productDir, binding, compression };
     mutate?.(state);
@@ -1310,7 +1385,17 @@ test('SC2 压缩轮次自洽篡改硬门：含重命名引用的 HTML / CSS 改 
     const htmlBytes = Buffer.from('<!doctype html><html><body><img src="assets/hero.webp"></body></html>\n');
     const origWebp = makeValidWebpBuffer(64, 0x33);
     const compressedWebp = makeValidWebpBuffer(24, 0x44);
-    const pVersion = '9'.repeat(64);
+
+    const origAssetManifestBody = {
+      schema: 'onepage-c-assets/v1',
+      baseLanguage: 'cn',
+      assets: [{ path: 'assets/hero.webp', bytes: origWebp.length, sha256: byteDigest(origWebp), format: 'webp' }],
+      fonts: [],
+    };
+    const origAssetManifestBytes = Buffer.from(
+      JSON.stringify({ ...origAssetManifestBody, version: sha256Hex(origAssetManifestBody) }),
+      'utf8',
+    );
 
     writeFileSync(join(productDir, 'cn.html'), htmlBytes);
     writeFileSync(join(productDir, 'assets/hero.webp'), compressedWebp);
@@ -1336,11 +1421,18 @@ test('SC2 压缩轮次自洽篡改硬门：含重命名引用的 HTML / CSS 改 
       files: {
         'page/cn.html': { bytes: htmlBytes.length, sha256: byteDigest(htmlBytes) },
         'page/assets/hero.webp': { bytes: origWebp.length, sha256: byteDigest(origWebp) },
-        'page/assets/manifest.json': { bytes: 10, sha256: '1'.repeat(64) },
+        'page/assets/manifest.json': { bytes: origAssetManifestBytes.length, sha256: byteDigest(origAssetManifestBytes) },
       },
     };
+    const { pReport, pVersion, parameters } = makeSyntheticPReport({
+      bindingFiles: binding.files,
+      images: [{ path: 'assets/hero.webp', from: 'assets/hero.webp', action: 'compressed', bytesBefore: origWebp.length, bytes: compressedWebp.length, sha256: byteDigest(compressedWebp) }],
+      mapping: { 'assets/hero.webp': 'assets/hero.webp' },
+      actualBytes: htmlBytes.length + compressedWebp.length,
+    });
     const compression = {
       pVersion,
+      pReport,
       estimateBytes: 10000,
       budgetBytes: 15_000_000,
       actualBytes: 0,
@@ -1353,7 +1445,8 @@ test('SC2 压缩轮次自洽篡改硬门：含重命名引用的 HTML / CSS 改 
           sha256: byteDigest(compressedWebp),
         },
       },
-      parameters: { quality: 70 },
+      assetManifestSource: origAssetManifestBytes.toString('utf8'),
+      parameters,
     };
     const state = { roundDir, productDir, binding, compression, origWebp, compressedWebp, writeAssetManifest };
     mutate?.(state);
@@ -1374,7 +1467,7 @@ test('SC2 压缩轮次自洽篡改硬门：含重命名引用的 HTML / CSS 改 
     return { roundDir, manifestSha256: byteDigest(manifestBytes) };
   };
 
-  // 正例：合法缩小且有效 WEBP 容器 + 完整 P 凭证 + 自校验一致的 assets/manifest.json -> 通过
+  // 正例：合法缩小且有效 WEBP 容器 + 完整 P 凭证 + 确定性重建一致的 assets/manifest.json -> 通过
   const inPlaceOk = buildInPlaceRound('inplace-ok');
   assert.equal(inspectRound(inPlaceOk.roundDir).manifestSha256, inPlaceOk.manifestSha256);
 
@@ -1400,25 +1493,734 @@ test('SC2 压缩轮次自洽篡改硬门：含重命名引用的 HTML / CSS 改 
   });
   assert.throws(() => inspectRound(inPlaceBadMagic.roundDir), /不是有效 WEBP.*必须重新验收/);
 
-  // 反例 7：from === to 缺 pVersion / inPlaceProofs 凭证试图豁免校验 -> 硬拦
+  // 反例 7：from === to 缺 pVersion / pReport / inPlaceProofs 凭证试图豁免校验 -> 硬拦
   const inPlaceNoProof = buildInPlaceRound('inplace-no-proof', ({ compression }) => {
     delete compression.pVersion;
+    delete compression.pReport;
     delete compression.inPlaceProofs;
   });
-  assert.throws(() => inspectRound(inPlaceNoProof.roundDir), /缺少已验 P 报告凭证.*必须重新验收/);
+  assert.throws(() => inspectRound(inPlaceNoProof.roundDir), /缺少有效 P 报告版本摘要.*必须重新验收/);
 
   // 反例 8：压缩轮次篡改 assets/manifest.json 1 字节并同步改 xdsite-manifest.json -> 硬拦
   const badAssetManifest = buildInPlaceRound('inplace-bad-asset-manifest', ({ productDir }) => {
     flipLastByte(join(productDir, 'assets/manifest.json'));
   });
-  assert.throws(() => inspectRound(badAssetManifest.roundDir), /assets\/manifest\.json|JSON/);
+  assert.throws(() => inspectRound(badAssetManifest.roundDir), /确定性重建字节不符.*必须重新验收/);
 
-  // 反例 9：原地压缩产物与 assets/manifest.json 摘要不一致（仅改 webp 和 xdsite-manifest.json）-> 硬拦
+  // 反例 9：原地压缩产物与 P 报告 SHA-256 不一致（仅改 webp 和 inPlaceProofs / xdsite-manifest.json）-> 硬拦
   const mismatchedAssetManifest = buildInPlaceRound('inplace-mismatch-asset-manifest', ({ productDir, compression }) => {
     const otherWebp = makeValidWebpBuffer(50, 0x55);
     writeFileSync(join(productDir, 'assets/hero.webp'), otherWebp);
     compression.inPlaceProofs['assets/hero.webp'].bytes = otherWebp.length;
     compression.inPlaceProofs['assets/hero.webp'].sha256 = byteDigest(otherWebp);
   });
-  assert.throws(() => inspectRound(mismatchedAssetManifest.roundDir), /assets\/manifest\.json 条目与磁盘 SHA-256 不符.*必须重新验收/);
+  assert.throws(() => inspectRound(mismatchedAssetManifest.roundDir), /P 报告 SHA-256 不符.*必须重新验收/);
+});
+
+test('SC2 压缩轮次白名单闭合硬门（纯 Node）：字体 .pack.woff2 替换、P kept 图伪造原地压缩、assets/manifest.json 内容改写、重命名图替换与非成品越界全硬阻断', (context) => {
+  const root = fixtureRoot(context, 'xdsite-whitelist-node-');
+  const buildFullSyntheticRound = (name, mutate) => {
+    const roundDir = join(root, name, 'xdsite-deploy.r1');
+    const productDir = join(roundDir, 'assets', 'product');
+    mkdirSync(join(productDir, 'assets/fonts'), { recursive: true });
+    mkdirSync(join(productDir, 'css'), { recursive: true });
+
+    const origHeroPng = Buffer.alloc(128, 0x21);
+    const compressedHeroWebp = makeValidWebpBuffer(24, 0x41);
+    const origBgWebp = makeValidWebpBuffer(80, 0x31);
+    const compressedBgWebp = makeValidWebpBuffer(28, 0x42);
+    const keptTinyWebp = makeValidWebpBuffer(36, 0x51);
+    const origFontTtf = Buffer.alloc(160, 0x61);
+    const compressedFontWoff2 = makeValidWoff2Buffer(64, 0x71);
+
+    const origHtml = Buffer.from('<!doctype html><html><head><link rel="stylesheet" href="css/styles.css"></head><body><img src="assets/hero.png"><img src="assets/bg.webp"><img src="assets/tiny.webp"></body></html>\n');
+    const compressedHtml = Buffer.from('<!doctype html><html><head><link rel="stylesheet" href="css/styles.css"></head><body><img src="assets/hero.webp"><img src="assets/bg.webp"><img src="assets/tiny.webp"></body></html>\n');
+    const origCss = Buffer.from("@font-face{font-family:'Demo';src:url(../assets/fonts/demo.ttf)}body{margin:0}\n");
+    const compressedCss = Buffer.from("@font-face{font-family:'Demo';src:url(../assets/fonts/demo.pack.woff2)}body{margin:0}\n");
+
+    const origAssetManifestBody = {
+      schema: 'onepage-c-assets/v1',
+      baseLanguage: 'cn',
+      assets: [
+        { path: 'assets/hero.png', bytes: origHeroPng.length, sha256: byteDigest(origHeroPng), format: 'png' },
+        { path: 'assets/bg.webp', bytes: origBgWebp.length, sha256: byteDigest(origBgWebp), format: 'webp' },
+        { path: 'assets/tiny.webp', bytes: keptTinyWebp.length, sha256: byteDigest(keptTinyWebp), format: 'webp' },
+      ],
+      fonts: [
+        { path: 'assets/fonts/demo.ttf', bytes: origFontTtf.length, sha256: byteDigest(origFontTtf), format: 'ttf' },
+      ],
+    };
+    const origAssetManifestBytes = Buffer.from(
+      JSON.stringify({ ...origAssetManifestBody, version: sha256Hex(origAssetManifestBody) }),
+      'utf8',
+    );
+    // 精确复现 p-compress.mjs:196-233 的 assets/manifest.json 产物（文本替换后再按 renameOf 更新 from===to 项）
+    const compressedAssetManifestBody = {
+      schema: 'onepage-c-assets/v1',
+      baseLanguage: 'cn',
+      assets: [
+        { path: 'assets/hero.webp', bytes: origHeroPng.length, sha256: byteDigest(origHeroPng), format: 'png' },
+        { path: 'assets/bg.webp', bytes: compressedBgWebp.length, sha256: byteDigest(compressedBgWebp), format: 'webp', pCompressed: true },
+        { path: 'assets/tiny.webp', bytes: keptTinyWebp.length, sha256: byteDigest(keptTinyWebp), format: 'webp' },
+      ],
+      fonts: [
+        { path: 'assets/fonts/demo.pack.woff2', bytes: origFontTtf.length, sha256: byteDigest(origFontTtf), format: 'ttf' },
+      ],
+      pCompressed: { quality: 70, budgetBytes: 15_000_000 },
+    };
+    const compressedAssetManifestBytes = Buffer.from(
+      JSON.stringify({ ...compressedAssetManifestBody, version: sha256Hex(compressedAssetManifestBody) }),
+      'utf8',
+    );
+
+    writeFileSync(join(productDir, 'cn.html'), compressedHtml);
+    writeFileSync(join(productDir, 'css/styles.css'), compressedCss);
+    writeFileSync(join(productDir, 'assets/hero.webp'), compressedHeroWebp);
+    writeFileSync(join(productDir, 'assets/bg.webp'), compressedBgWebp);
+    writeFileSync(join(productDir, 'assets/tiny.webp'), keptTinyWebp);
+    writeFileSync(join(productDir, 'assets/fonts/demo.pack.woff2'), compressedFontWoff2);
+    writeFileSync(join(productDir, 'assets/manifest.json'), compressedAssetManifestBytes);
+
+    const binding = {
+      project: 'demo:1:2',
+      languages: ['cn'],
+      files: {
+        'page/cn.html': { bytes: origHtml.length, sha256: byteDigest(origHtml) },
+        'page/css/styles.css': { bytes: origCss.length, sha256: byteDigest(origCss) },
+        'page/assets/hero.png': { bytes: origHeroPng.length, sha256: byteDigest(origHeroPng) },
+        'page/assets/bg.webp': { bytes: origBgWebp.length, sha256: byteDigest(origBgWebp) },
+        'page/assets/tiny.webp': { bytes: keptTinyWebp.length, sha256: byteDigest(keptTinyWebp) },
+        'page/assets/fonts/demo.ttf': { bytes: origFontTtf.length, sha256: byteDigest(origFontTtf) },
+        'page/assets/manifest.json': { bytes: origAssetManifestBytes.length, sha256: byteDigest(origAssetManifestBytes) },
+      },
+    };
+    const fingerprint = sha256Hex(binding);
+    const shell = previewShellFiles({ entry: 'cn.html', fingerprint, siteRound: 1 }, []);
+    mkdirSync(join(roundDir, 'assets/qa-preview'), { recursive: true });
+    for (const [fileName, bytes] of shell) writeFileSync(join(roundDir, 'assets/qa-preview', fileName), bytes);
+    writeFileSync(join(roundDir, 'worker-template.js'), renderWorkerTemplate(shell.keys()));
+
+    const mapping = {
+      'assets/hero.png': 'assets/hero.webp',
+      'assets/bg.webp': 'assets/bg.webp',
+      'assets/fonts/demo.ttf': 'assets/fonts/demo.pack.woff2',
+    };
+    const { pReport, pVersion, parameters } = makeSyntheticPReport({
+      bindingFiles: binding.files,
+      images: [
+        { path: 'assets/hero.webp', from: 'assets/hero.png', action: 'compressed', bytesBefore: origHeroPng.length, bytes: compressedHeroWebp.length, sha256: byteDigest(compressedHeroWebp) },
+        { path: 'assets/bg.webp', from: 'assets/bg.webp', action: 'compressed', bytesBefore: origBgWebp.length, bytes: compressedBgWebp.length, sha256: byteDigest(compressedBgWebp) },
+        { path: 'assets/tiny.webp', action: 'kept', bytesBefore: keptTinyWebp.length },
+      ],
+      fonts: [
+        { path: 'assets/fonts/demo.pack.woff2', from: 'assets/fonts/demo.ttf', bytes: compressedFontWoff2.length, sha256: byteDigest(compressedFontWoff2) },
+      ],
+      mapping,
+    });
+    const compression = {
+      pVersion,
+      pReport,
+      estimateBytes: 10000,
+      budgetBytes: 15_000_000,
+      actualBytes: 0,
+      mapping: { ...mapping },
+      inPlaceProofs: {
+        'assets/bg.webp': {
+          bytesBefore: origBgWebp.length,
+          sha256Before: byteDigest(origBgWebp),
+          bytes: compressedBgWebp.length,
+          sha256: byteDigest(compressedBgWebp),
+        },
+      },
+      assetManifestSource: origAssetManifestBytes.toString('utf8'),
+      parameters,
+    };
+
+    const state = { roundDir, productDir, binding, compression, keptTinyWebp, origAssetManifestBytes, compressedAssetManifestBody };
+    mutate?.(state);
+
+    const productSnapshot = snapshotDeliveryFiles(productDir).files;
+    state.compression.actualBytes = Object.values(productSnapshot).reduce((sum, entry) => sum + entry.bytes, 0);
+    const files = snapshotDeliveryFiles(roundDir).files;
+    const manifest = {
+      schema: 'onepage-xdsite-preview/v1',
+      round: 1,
+      binding: state.binding,
+      fingerprint: sha256Hex(state.binding),
+      compression: state.compression,
+      files,
+    };
+    const manifestBytes = Buffer.from(JSON.stringify(manifest, null, 2) + '\n');
+    writeFileSync(join(roundDir, SITE_MANIFEST), manifestBytes);
+    return { roundDir, manifestSha256: byteDigest(manifestBytes), pVersion };
+  };
+
+  // 正例：含重命名图片 + 原地图片 + kept 图片 + 子集字体 + assets/manifest.json + QA 壳 + worker 全类别闭环通过
+  const ok = buildFullSyntheticRound('ok');
+  assert.equal(inspectRound(ok.roundDir).manifestSha256, ok.manifestSha256);
+  assert.equal(verifyDeployRound(ok.roundDir, ok.manifestSha256, { pVersion: ok.pVersion }).manifestSha256, ok.manifestSha256);
+
+  // 反例 1a（R2 缺陷 1）：把压缩字体 .pack.woff2 替换为任意垃圾字节并改自洽 manifest -> 容器校验硬拦
+  const fontJunk = buildFullSyntheticRound('font-junk', ({ productDir }) => {
+    writeFileSync(join(productDir, 'assets/fonts/demo.pack.woff2'), Buffer.from('TAMPERED-ARBITRARY-BYTES'));
+  });
+  assert.throws(() => inspectRound(fontJunk.roundDir), /不是有效 WOFF2 容器.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(fontJunk.roundDir, fontJunk.manifestSha256), /不是有效 WOFF2 容器.*必须重新验收/);
+
+  // 反例 1b（R2 缺陷 1）：把压缩字体 .pack.woff2 替换为另一合法 WOFF2 容器并保持 pVersion 不变、改自洽 manifest -> P 报告字体 SHA-256 硬拦
+  const fontSwapped = buildFullSyntheticRound('font-swapped-woff2', ({ productDir }) => {
+    writeFileSync(join(productDir, 'assets/fonts/demo.pack.woff2'), makeValidWoff2Buffer(64, 0x99));
+  });
+  assert.throws(() => inspectRound(fontSwapped.roundDir), /压缩字体产物与 P 报告 SHA-256 不符.*demo\.pack\.woff2.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(fontSwapped.roundDir, fontSwapped.manifestSha256), /压缩字体产物与 P 报告 SHA-256 不符.*必须重新验收/);
+
+  // 反例 2（R2 缺陷 2）：P 报告为 action:'kept' 的 assets/tiny.webp 伪造 mapping{webp:webp} + 自洽 inPlaceProofs + 更小合法 WEBP -> 硬拦
+  const keptForged = buildFullSyntheticRound('kept-forged-inplace', ({ productDir, compression, keptTinyWebp }) => {
+    const smallerWebp = makeValidWebpBuffer(16, 0x88);
+    writeFileSync(join(productDir, 'assets/tiny.webp'), smallerWebp);
+    compression.mapping['assets/tiny.webp'] = 'assets/tiny.webp';
+    compression.inPlaceProofs['assets/tiny.webp'] = {
+      bytesBefore: keptTinyWebp.length,
+      sha256Before: byteDigest(keptTinyWebp),
+      bytes: smallerWebp.length,
+      sha256: byteDigest(smallerWebp),
+    };
+  });
+  assert.throws(() => inspectRound(keptForged.roundDir), /P 报告标记为 kept 的图片不得伪造原地压缩映射.*assets\/tiny\.webp.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(keptForged.roundDir, keptForged.manifestSha256), /kept.*必须重新验收/);
+
+  // 反例 3a（R2 缺陷 3）：改写 assets/manifest.json 字段（注入任意字段 / 改 baseLanguage）并重算 version + 自洽 manifest -> 确定性重建硬拦
+  const assetManifestInjected = buildFullSyntheticRound('asset-manifest-injected', ({ productDir, compressedAssetManifestBody }) => {
+    const injected = { ...compressedAssetManifestBody, baseLanguage: 'evil', injected: { pwn: true } };
+    writeFileSync(join(productDir, 'assets/manifest.json'), JSON.stringify({ ...injected, version: sha256Hex(injected) }));
+  });
+  assert.throws(() => inspectRound(assetManifestInjected.roundDir), /assets\/manifest\.json 与确定性重建字节不符.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(assetManifestInjected.roundDir, assetManifestInjected.manifestSha256), /确定性重建字节不符.*必须重新验收/);
+
+  // 反例 3b（R2 缺陷 3）：删除 assets/manifest.json 条目并重算 version + 自洽 manifest -> 硬拦
+  const assetManifestDropped = buildFullSyntheticRound('asset-manifest-dropped', ({ productDir, compressedAssetManifestBody }) => {
+    const dropped = { ...compressedAssetManifestBody, fonts: [] };
+    writeFileSync(join(productDir, 'assets/manifest.json'), JSON.stringify({ ...dropped, version: sha256Hex(dropped) }));
+  });
+  assert.throws(() => inspectRound(assetManifestDropped.roundDir), /assets\/manifest\.json 与确定性重建字节不符.*必须重新验收/);
+
+  // 反例 3c（R2 缺陷 3）：删掉 compression.assetManifestSource 试图跳过重建校验 -> 硬拦
+  const assetManifestNoWitness = buildFullSyntheticRound('asset-manifest-no-witness', ({ compression }) => {
+    delete compression.assetManifestSource;
+  });
+  assert.throws(() => inspectRound(assetManifestNoWitness.roundDir), /缺少原绑定素材清单见证.*必须重新验收/);
+
+  // 反例 4：重命名压缩图片目标（.png -> .webp）被替换为另一合法更小 WEBP + 自洽 manifest（保持 pVersion）-> P 报告图片 SHA-256 硬拦
+  const pngTargetSwapped = buildFullSyntheticRound('png-target-swapped', ({ productDir }) => {
+    writeFileSync(join(productDir, 'assets/hero.webp'), makeValidWebpBuffer(20, 0x9a));
+  });
+  assert.throws(() => inspectRound(pngTargetSwapped.roundDir), /压缩图片产物与 P 报告 SHA-256 不符.*assets\/hero\.webp.*必须重新验收/);
+
+  // 反例 5：篡改 pReport（不改 pVersion）或篡改 compression.parameters.quality -> 硬拦
+  const tamperedPReport = buildFullSyntheticRound('tampered-p-report', ({ compression }) => {
+    compression.pReport = structuredClone(compression.pReport);
+    compression.pReport.fonts[0].sha256 = 'f'.repeat(64);
+  });
+  assert.throws(() => inspectRound(tamperedPReport.roundDir), /内嵌 P 报告摘要与 pVersion 不符.*必须重新验收/);
+
+  const tamperedQuality = buildFullSyntheticRound('tampered-quality', ({ compression }) => {
+    compression.parameters = { ...compression.parameters, quality: 95 };
+  });
+  assert.throws(() => inspectRound(tamperedQuality.roundDir), /压缩轮次参数与已验 P 报告不一致.*必须重新验收/);
+
+  // 反例 6：非成品文件白名单闭合 —— 顶层越界文件 / 篡改 worker-template.js / 篡改 assets/qa-preview/index.html（同步改自洽 manifest.files）-> 全硬拦
+  const rogueTopLevel = buildFullSyntheticRound('rogue-top-level', ({ roundDir }) => {
+    writeFileSync(join(roundDir, 'rogue.html'), '<html>sneak</html>');
+  });
+  assert.throws(() => inspectRound(rogueTopLevel.roundDir), /白名单目录之外的未授权文件.*rogue\.html.*必须重新验收/);
+
+  const tamperedWorker = buildFullSyntheticRound('tampered-worker', ({ roundDir }) => {
+    flipLastByte(join(roundDir, 'worker-template.js'));
+  });
+  assert.throws(() => inspectRound(tamperedWorker.roundDir), /worker-template\.js 与确定性模板字节不符.*必须重新验收/);
+
+  const tamperedQaShell = buildFullSyntheticRound('tampered-qa-shell', ({ roundDir }) => {
+    flipLastByte(join(roundDir, 'assets/qa-preview/index.html'));
+  });
+  assert.throws(() => inspectRound(tamperedQaShell.roundDir), /QA 预览壳文件与确定性模板字节不符.*index\.html.*必须重新验收/);
+});
+
+function hasCompressPythonEnv() {
+  try {
+    const py = pillowPython();
+    execFileSync(py, ['-c', 'import brotli, fontTools; from PIL import Image'], { stdio: 'pipe' });
+    return py;
+  } catch {
+    return null;
+  }
+}
+
+test('SC2 压缩轮次白名单闭合端到端：真实 P 压缩（原地 WebP / kept 图 / WOFF2 字体 / assets-manifest）+ buildPreviewSite + approveXdsite 正反例闭环', async (context) => {
+  const py = hasCompressPythonEnv();
+  if (!py) {
+    context.skip('需要 Python + Pillow + fontTools + brotli');
+    return;
+  }
+  const root = fixtureRoot(context, 'xdsite-whitelist-e2e-');
+
+  // 生成高细节噪点 PNG（经 C1 转 q90 WebP 后，P q70 原地重压必然缩小）+ 极小纯色 PNG（经 C1 转无损极小 WebP 后，P 必然判 action:'kept'）+ 真实 TTF 字体
+  const fontDir = join(root, 'font-src');
+  mkdirSync(fontDir, { recursive: true });
+  const fontFile = join(fontDir, 'PTestSans-Regular.ttf');
+  const noisyPngFile = join(root, 'noisy.png');
+  const tinyPngFile = join(root, 'tiny.png');
+  execFileSync(py, ['-c', `
+import math, os, sys
+from PIL import Image
+from fontTools.fontBuilder import FontBuilder
+from fontTools.pens.ttGlyphPen import TTGlyphPen
+
+img = Image.new('RGB', (400, 300))
+img.putdata([
+    (
+        int(128 + 110 * math.sin(x / 6.0) * math.cos(y / 7.0)),
+        int(128 + 110 * math.cos((x + y) / 9.0)),
+        int(128 + 110 * math.sin((x - y) / 5.0)),
+    )
+    for y in range(300) for x in range(400)
+])
+img.save(sys.argv[1], 'PNG')
+
+tiny = Image.new('RGBA', (400, 300), (255, 0, 0, 128))
+tiny.save(sys.argv[2], 'PNG')
+
+fb = FontBuilder(1000, isTTF=True)
+glyphs = ['.notdef'] + ['u%04X' % c for c in range(0x20, 0x7F)] + ['u7532', 'u4E59', 'u6D4B', 'u8BD5']
+fb.setupGlyphOrder(glyphs)
+cmap = {**{c: 'u%04X' % c for c in range(0x20, 0x7F)}, 0x7532: 'u7532', 0x4E59: 'u4E59', 0x6D4B: 'u6D4B', 0x8BD5: 'u8BD5'}
+pen = TTGlyphPen(None)
+pen.moveTo((100, 100)); pen.lineTo((400, 100)); pen.lineTo((400, 400)); pen.lineTo((100, 400)); pen.closePath()
+g = pen.glyph()
+fb.setupGlyf({name: g for name in glyphs})
+fb.setupCharacterMap(cmap)
+fb.setupHorizontalMetrics({name: (600, 0) for name in glyphs})
+fb.setupHorizontalHeader(ascent=800, descent=-200)
+fb.setupOS2(usWeightClass=400)
+fb.setupNameTable({'familyName': 'PTest Sans', 'styleName': 'Regular'})
+fb.setupPost()
+fb.setupMaxp()
+fb.save(sys.argv[3])
+`, noisyPngFile, tinyPngFile, fontFile], { stdio: 'pipe' });
+  const noisyPngBytes = readFileSync(noisyPngFile);
+  const tinyPngBytes = readFileSync(tinyPngFile);
+
+  const node = (id, name, x, y, width, height, children = [], extra = {}) => ({
+    id,
+    name,
+    type: 'FRAME',
+    children,
+    absoluteBoundingBox: { x, y, width, height },
+    ...extra,
+  });
+  const noisyImg = node('20:3', 'img/主图', 100, 100, 400, 300, [], { type: 'RECTANGLE', fills: [{ type: 'IMAGE', imageRef: 'img-noisy' }] });
+  const tinyImg = node('20:4', 'img/微标', 600, 100, 400, 300, [], { type: 'RECTANGLE', fills: [{ type: 'IMAGE', imageRef: 'img-tiny' }] });
+  const titleText = node('20:5', '标题', 100, 400, 400, 60, [], {
+    type: 'TEXT',
+    characters: '测试甲乙 Title A',
+    style: { fontFamily: 'PTest Sans', fontWeight: 400, fontSize: 32, lineHeightPx: 40 },
+    fills: [{ type: 'SOLID', color: { r: 0.1, g: 0.1, b: 0.1 } }],
+  });
+  const first = node('20:2', 'sec/1-首页', 0, 0, 3840, 2160, [noisyImg, tinyImg, titleText]);
+  const document = { id: '2:2', name: 'Compressed E2E', type: 'CANVAS', children: [node('20:1', 'cn_pc', 0, 0, 3840, 2160, [first])] };
+  const fetchImpl = async (address) => {
+    const url = new URL(address);
+    if (url.hostname === 'e2e-p.fixture' && url.pathname === '/noisy.png') return new Response(noisyPngBytes);
+    if (url.hostname === 'e2e-p.fixture' && url.pathname === '/tiny.png') return new Response(tinyPngBytes);
+    if (url.pathname.endsWith('/nodes')) return Response.json({ version: '1', nodes: { '2:2': { document } } });
+    return Response.json({ images: { [noisyImg.id]: 'https://e2e-p.fixture/noisy.png', [tinyImg.id]: 'https://e2e-p.fixture/tiny.png' } });
+  };
+
+  const scope = {
+    url: 'https://www.figma.com/design/S2PTEST/fixture?node-id=2-2',
+    languages: 'cn',
+    baseLanguage: 'cn',
+    platform: 'pc',
+    runRoot: join(root, 'producer'),
+    tokenValue: 's2p-fixture-token',
+    fetchImpl,
+  };
+  const draft = await runAScope(scope);
+  assert.equal(draft.ok, true, JSON.stringify(draft));
+  const bArgs = { ...scope, runDir: draft.runDir };
+  assert.equal((await runAScope({ ...bArgs, shownFp: draft.fingerprintPrefix, confirmQuote: '合成确认', confirmSource: 'test' })).ok, true);
+  assert.equal((await runBExtract(bArgs)).ok, true);
+  const fontDiscovery = { directories: [fontDir], libraryDir: join(root, 'font-library') };
+  const b2Draft = await runBSupplement({ ...bArgs, fontDiscovery });
+  const fontCard = b2Draft.questions.find((item) => item.type === 'font-candidates');
+  assert.ok(fontCard?.options?.length, JSON.stringify(b2Draft));
+  const answersPath = join(root, 'b2-answers.json');
+  writeFileSync(answersPath, JSON.stringify([{
+    id: fontCard.id,
+    fingerprint: fontCard.fingerprint,
+    value: { confirmed: [{ id: fontCard.options[0].id, license: 'SIL Open Font License 1.1', evidence: '合成测试许可' }] },
+  }]));
+  const b2 = await runBAnswer({
+    ...bArgs,
+    fontDiscovery,
+    answers: answersPath,
+    confirmSource: 'user-explicit',
+    confirmQuote: '合成确认',
+    confirmedAt: '2026-12-18T00:00:00.000Z',
+  });
+  assert.equal(b2.result, 'pass', JSON.stringify(b2));
+  const b3 = runBHandoff({ runDir: bArgs.runDir, b2Version: JSON.parse(readFileSync(b2.supplementPath, 'utf8')).version, fontDiscovery });
+  assert.equal(b3.ok, true, JSON.stringify(b3));
+
+  const upstream = { pack: b3.pack, expectVersion: b3.version, scopeVersion: b3.scopeVersion, consumerContract: HANDOFF_CONSUMER };
+  const c1 = await runCAssets({ ...upstream, runDir: join(root, 'c1'), fetchImpl, tokenValue: scope.tokenValue, python: py });
+  assert.equal(c1.ok, true, JSON.stringify(c1));
+  const c2 = runCGenerate({ ...upstream, runDir: join(root, 'c2'), assetsPack: c1.pack, assetsVersion: c1.version, assetsSha256: c1.manifestSha256 });
+  assert.equal(c2.ok, true, JSON.stringify(c2));
+
+  // 合成同构 C3 证据包并签发 D
+  const meta = JSON.parse(readFileSync(join(c2.pack, 'c2-build-meta.json'), 'utf8'));
+  const screenNode = meta.nodes.find((row) => row.role === 'sec');
+  const targetNodes = meta.nodes.filter((row) => row.role !== 'sec');
+  const c3Dir = join(root, 'c3-evidence');
+  mkdirSync(c3Dir, { recursive: true });
+  const viewport = { width: 1200, height: 675 };
+  const fullPng = makeSolidPng(viewport.width, viewport.height);
+  for (const [name, bytes] of Object.entries({
+    'reference-full.png': fullPng,
+    'actual-full.png': fullPng,
+    'diff-full.png': fullPng,
+  })) writeFileSync(join(c3Dir, name), bytes);
+  const engine = { name: 'pixelmatch', version: '6.0.0' };
+  const pxBinding = '8'.repeat(64);
+  const mkPixel = (domId, reg, pngBytes, artifacts) => {
+    const sha = byteDigest(pngBytes);
+    const fingerprint = byteDigest(Buffer.from(JSON.stringify({
+      engine, parameters, binding: pxBinding, viewport, region: reg, referenceSha256: sha, screenshotSha256: sha, textMasks: [],
+    })));
+    return {
+      screenId: screenNode.domId, caseId: 'default', domId, status: 'pass', fingerprint, engine, parameters, binding: pxBinding,
+      viewport, region: reg, referenceSha256: sha, screenshotSha256: sha, textMasks: [], effectivePixels: 1000, differingPixels: 0, artifacts,
+    };
+  };
+  const pixelFileNames = ['reference-full.png', 'actual-full.png', 'diff-full.png'];
+  const localPixels = targetNodes.filter((child) => child.role !== 'text').map((child, idx) => {
+    const reg = targetRegion(meta, screenNode, child, viewport).region;
+    const pngBytes = makeSolidPng(reg[2], reg[3]);
+    const refName = `reference-local-${idx}.png`;
+    const actName = `actual-local-${idx}.png`;
+    const diffName = `diff-local-${idx}.png`;
+    writeFileSync(join(c3Dir, refName), pngBytes);
+    writeFileSync(join(c3Dir, actName), pngBytes);
+    writeFileSync(join(c3Dir, diffName), pngBytes);
+    pixelFileNames.push(refName, actName, diffName);
+    return mkPixel(child.domId, reg, pngBytes, { reference: refName, actual: actName, diff: diffName });
+  });
+  const obligationsBytes = readFileSync(join(b3.pack, 'production/obligations.json'));
+  writeFileSync(join(c3Dir, 'obligations.json'), obligationsBytes);
+  const { config: staticConfig } = auditStatic(c2.pack, meta);
+  const baseFindings = [
+    ...CHECKS.map((check) => ({ id: `${check}:coverage`, check, target: 'coverage', status: 'pass', detail: {} })),
+    { id: 'D02:handoff-binding', check: 'D02', target: 'handoff', status: 'pass', detail: {} },
+  ];
+  const obligationProof = auditObligations(obligationsBytes, meta, staticConfig, baseFindings);
+  const findings = [
+    ...baseFindings,
+    ...obligationProof.map((row) => ({
+      id: 'D13:obligation:' + row.id,
+      check: 'D13',
+      target: 'obligation:' + row.id,
+      status: row.status,
+      detail: row.status === 'n_a' ? '单屏无需分屏可见切换' : row,
+    })),
+  ];
+  const logBytes = Buffer.from(JSON.stringify({ environment: { chromium: 'synthetic' }, findings: [baseFindings[0]] }));
+  writeFileSync(join(c3Dir, 'browser-log.json'), logBytes);
+  const evidenceMap = {};
+  for (const rel of ['browser-log.json', 'obligations.json', ...pixelFileNames]) {
+    const bytes = readFileSync(join(c3Dir, rel));
+    evidenceMap[rel] = { bytes: bytes.length, sha256: byteDigest(bytes) };
+  }
+  const reportBody = {
+    schema: 'onepage-c-single-page/v1',
+    status: 'pass',
+    notRun: [],
+    round: 0,
+    pageVersion: c2.version,
+    scopeVersion: b3.scopeVersion,
+    files: meta.files,
+    findings,
+    obligations: { source: 'obligations.json', proof: obligationProof },
+    pagingSamples: [],
+    coverage: summarizeChecks(findings),
+    evidence: evidenceMap,
+    pixels: [
+      mkPixel(screenNode.domId, null, fullPng, { reference: 'reference-full.png', actual: 'actual-full.png', diff: 'diff-full.png' }),
+      ...localPixels,
+    ],
+  };
+  const checkVersion = sha256Hex(reportBody);
+  const reportBytes = Buffer.from(JSON.stringify({ ...reportBody, version: checkVersion }));
+  writeFileSync(join(c3Dir, REPORT), reportBytes);
+  const c3RecordPath = join(c3Dir, 'stage-record.json');
+  writeFileSync(
+    c3RecordPath,
+    JSON.stringify(
+      buildStageRecord({
+        stage: 'C',
+        round: 1,
+        inputs: inputBinding(meta),
+        result: 'pass',
+        output: { kind: SINGLE_PAGE, version: checkVersion, path: REPORT, digest: byteDigest(reportBytes) },
+      }),
+      null,
+      2,
+    ) + '\n',
+  );
+
+  const acceptOpts = { check: c3RecordPath, checkVersion, pagePack: c2.pack, pageVersion: c2.version, scopeVersion: b3.scopeVersion };
+  const inspectedD = inspectAcceptance(acceptOpts);
+  const dConfirmDir = join(root, 'confirm');
+  mkdirSync(dConfirmDir, { recursive: true });
+  const dConfirmPath = join(dConfirmDir, 'd-confirm.json');
+  const dConfirmBytes = Buffer.from(JSON.stringify({
+    schema: 'onepage-d-dialogue-confirmation/v1',
+    basis: '真实压缩全链路 E2E',
+    designer: '合成验收',
+    fingerprint: inspectedD.fingerprint,
+  }));
+  writeFileSync(dConfirmPath, dConfirmBytes);
+  const dOutDir = join(root, 'd-out');
+  mkdirSync(dOutDir, { recursive: true });
+  const dApproved = approve({
+    ...acceptOpts,
+    confirmation: dConfirmPath,
+    confirmationSha256: byteDigest(dConfirmBytes),
+    output: join(dOutDir, 'd-approved'),
+  });
+  assert.equal(dApproved.status, 'pass');
+
+  // 真实运行 P 压缩：验证产出包含原地压缩 webp + kept webp + 子集 woff2 字体
+  const translationsPath = join(root, 'translations.json');
+  writeFileSync(translationsPath, JSON.stringify({
+    targetLanguages: ['cn'],
+    matched: { cn: { title: '测试甲乙 Title A' } },
+    pending: {},
+  }));
+  const pRes = runPCompress({
+    approval: dApproved.record,
+    approvalVersion: dApproved.version,
+    ...acceptOpts,
+    translations: translationsPath,
+    output: join(root, 'p-copy'),
+    evidence: join(root, 'p-evidence'),
+    python: py,
+  });
+  assert.equal(pRes.status, 'pass', JSON.stringify(pRes));
+  const pReportDisk = JSON.parse(readFileSync(join(pRes.evidenceDir, P_REPORT), 'utf8'));
+  const compressedInPlace = pReportDisk.images.find((row) => row.action === 'compressed' && row.from === row.path);
+  const keptImg = pReportDisk.images.find((row) => row.action === 'kept' && !row.path.startsWith('assets/retained/'));
+  const packedFont = pReportDisk.fonts[0];
+  assert.ok(compressedInPlace, 'P 报告必须包含至少 1 张原地压缩 webp：' + JSON.stringify(pReportDisk.images));
+  assert.ok(keptImg, 'P 报告必须包含至少 1 张 action=kept 图片：' + JSON.stringify(pReportDisk.images));
+  assert.ok(packedFont && packedFont.path.endsWith('.pack.woff2'), 'P 报告必须包含压缩字体：' + JSON.stringify(pReportDisk.fonts));
+
+  // 真实运行 buildPreviewSite（带 P 压缩） -> inspectRound -> verifyDeployRound -> deploymentPlan -> approveXdsite -> checkXdsiteApproved
+  const baseSiteInputs = {
+    approval: dApproved.record,
+    approvalVersion: dApproved.version,
+    ...acceptOpts,
+    handoffPack: b3.pack,
+    handoffVersion: b3.version,
+    consumerContract: HANDOFF_CONSUMER,
+    assetsPack: c1.pack,
+    assetsVersion: c1.version,
+    assetsSha256: c1.manifestSha256,
+    python: py,
+  };
+  const pSiteInputs = { ...baseSiteInputs, pRecord: pRes.stagePath, pVersion: pRes.version };
+  const xdsiteOut = join(root, 'xdsite-out');
+  mkdirSync(xdsiteOut);
+  const built = buildPreviewSite({ ...pSiteInputs, output: xdsiteOut });
+  const roundInfo = inspectRound(built.roundDir, { pRecord: pRes.stagePath, pVersion: pRes.version });
+  assert.equal(roundInfo.manifestSha256, built.manifestSha256);
+
+  const makeApproveBundle = (roundDir, manifestSha256, tag, siteOpts = pSiteInputs) => {
+    const evDir = join(root, 'ev-' + tag);
+    mkdirSync(evDir, { recursive: true });
+    const writeEv = (name, value, fileStem = name) => {
+      const p = join(evDir, `${fileStem}.json`);
+      const b = Buffer.from(JSON.stringify(value), 'utf8');
+      writeFileSync(p, b);
+      return { [name]: p, [name + 'Sha256']: byteDigest(b) };
+    };
+    const manifestObj = JSON.parse(readFileSync(join(roundDir, SITE_MANIFEST), 'utf8'));
+    const target = {
+      siteId: 'site-p-e2e',
+      slug: 'p-e2e-preview',
+      url: 'https://p-e2e-preview.workers.xd.team/',
+      project: manifestObj.binding.project,
+      exposure: 'internal',
+      accessMode: 'org',
+      acl: [],
+    };
+    const live = { schema: 'onepage-xdsite-plugin-readback/v1', ...target, deploymentId: 'dep-0' };
+    const consent = {
+      schema: 'onepage-xdsite-deploy-confirmation/v1',
+      target,
+      manifestSha256,
+      previousDeploymentId: 'dep-0',
+      basis: '压缩轮次 E2E 部署确认',
+    };
+    const deployConsentEv = writeEv('confirmation', consent, 'deploy-confirmation');
+    const deployArgs = {
+      roundDir,
+      manifestSha256,
+      ...(siteOpts.pRecord ? { pRecord: siteOpts.pRecord, pVersion: siteOpts.pVersion } : {}),
+      ...writeEv('target', { schema: 'onepage-xdsite-project-target/v1', ...target }),
+      ...writeEv('live', live),
+      ...deployConsentEv,
+    };
+    const previewUrl = new URL('/qa-preview/?v=' + manifestSha256.slice(0, 12), target.url).href;
+    const receipt = {
+      schema: 'onepage-xdsite-plugin-receipt/v1',
+      ok: true,
+      target,
+      previousDeploymentId: 'dep-0',
+      manifestSha256,
+      verifiedFiles: manifestObj.files,
+      previewUrl,
+      result: {
+        status: 'succeeded',
+        site: { slug: target.slug },
+        target: { url: target.url },
+        deployment: { status: 'succeeded', id: 'dep-1', siteId: target.siteId, buildRevision: manifestSha256 },
+      },
+    };
+    const receiptEv = writeEv('receipt', receipt);
+    const dialogueEv = writeEv('confirmation', {
+      schema: 'onepage-xdsite-stakeholder-dialogue/v1',
+      stakeholder: '合成需求方',
+      basis: '压缩轮次 E2E 终审',
+      fingerprint: manifestObj.fingerprint,
+      manifestSha256,
+      receiptSha256: receiptEv.receiptSha256,
+      previewUrl,
+    }, 'stakeholder-confirmation');
+    return {
+      deployArgs,
+      approveArgs: {
+        ...siteOpts,
+        ...deployArgs,
+        deployConfirmation: deployConsentEv.confirmation,
+        deployConfirmationSha256: deployConsentEv.confirmationSha256,
+        ...receiptEv,
+        ...dialogueEv,
+        output: join(root, 'approved-' + tag),
+      },
+    };
+  };
+
+  // 正例：完整走通 deploymentPlan -> approveXdsite -> checkXdsiteApproved（含带/不带 roundDir 与 pRecord）
+  const okBundle = makeApproveBundle(built.roundDir, built.manifestSha256, 'ok');
+  assert.equal(deploymentPlan(okBundle.deployArgs).status, 'plan-only');
+  const approved = approveXdsite(okBundle.approveArgs);
+  assert.equal(approved.status, 'pass');
+  assert.equal(
+    checkXdsiteApproved(approved.record, { ...pSiteInputs, roundDir: built.roundDir, expectedStage: 'xdsite', expectedOutputVersion: approved.version }).ok,
+    true,
+  );
+  // G 阶段不传 roundDir / pRecord 时，checkXdsiteApproved 仍可基于归档清单完整核验通过
+  assert.equal(
+    checkXdsiteApproved(approved.record, { ...baseSiteInputs, expectedStage: 'xdsite', expectedOutputVersion: approved.version }).ok,
+    true,
+  );
+
+  // 反例：对压缩轮次调用 approveXdsite 但省略 --p-record / --p-version -> 硬阻断
+  const noPBundle = makeApproveBundle(built.roundDir, built.manifestSha256, 'no-p', baseSiteInputs);
+  assert.throws(() => approveXdsite(noPBundle.approveArgs), /必须提供已验 --p-record 与 --p-version.*必须重新验收/);
+
+  // 辅助：克隆真实已发布轮次并执行自洽 manifest 篡改（保持 binding / fingerprint / pVersion 不变，除显式改写外）
+  const tamperClone = (tag, mutate) => {
+    const cloneParent = join(root, 'clone-' + tag);
+    const cloneDir = join(cloneParent, 'xdsite-deploy.r1');
+    mkdirSync(cloneParent, { recursive: true });
+    cpSync(built.roundDir, cloneDir, { recursive: true });
+    const manifestObj = JSON.parse(readFileSync(join(cloneDir, SITE_MANIFEST), 'utf8'));
+    mutate(cloneDir, manifestObj);
+    const productSnapshot = snapshotDeliveryFiles(join(cloneDir, 'assets/product')).files;
+    manifestObj.compression.actualBytes = Object.values(productSnapshot).reduce((sum, entry) => sum + entry.bytes, 0);
+    manifestObj.files = snapshotDeliveryFiles(cloneDir, { ignore: [SITE_MANIFEST] }).files;
+    const manifestBytes = Buffer.from(JSON.stringify(manifestObj, null, 2) + '\n');
+    writeFileSync(join(cloneDir, SITE_MANIFEST), manifestBytes);
+    return { cloneDir, manifestSha256: byteDigest(manifestBytes) };
+  };
+
+  // R2 缺陷 1 实测复现：替换真实压缩字体 .pack.woff2 为另一合法 WOFF2 容器 + 自洽 manifest -> inspectRound / verifyDeployRound / approveXdsite 全硬拦
+  const atkFont = tamperClone('r2-font-swap', (cloneDir) => {
+    writeFileSync(join(cloneDir, 'assets/product', packedFont.path), makeValidWoff2Buffer(packedFont.bytes, 0xaa));
+  });
+  assert.throws(() => inspectRound(atkFont.cloneDir), /压缩字体产物与 P 报告 SHA-256 不符.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(atkFont.cloneDir, atkFont.manifestSha256), /压缩字体产物与 P 报告 SHA-256 不符.*必须重新验收/);
+  assert.throws(() => approveXdsite(makeApproveBundle(atkFont.cloneDir, atkFont.manifestSha256, 'atk-font').approveArgs), /压缩字体产物与 P 报告 SHA-256 不符.*必须重新验收/);
+
+  // R2 缺陷 1 进阶：即使攻击者连 pReport + pVersion 一起伪造以试图过独立 inspectRound，带外部 --p-record/--p-version 的 deploymentPlan 与 approveXdsite 仍硬拦
+  const atkForgedP = tamperClone('r2-font-forged-p', (cloneDir, manifestObj) => {
+    const fakeWoff2 = makeValidWoff2Buffer(packedFont.bytes, 0xab);
+    writeFileSync(join(cloneDir, 'assets/product', packedFont.path), fakeWoff2);
+    const fakeReport = structuredClone(manifestObj.compression.pReport);
+    fakeReport.fonts[0].bytes = fakeWoff2.length;
+    fakeReport.fonts[0].sha256 = byteDigest(fakeWoff2);
+    manifestObj.compression.pReport = fakeReport;
+    manifestObj.compression.pVersion = sha256Hex(fakeReport);
+  });
+  assert.throws(() => deploymentPlan(makeApproveBundle(atkForgedP.cloneDir, atkForgedP.manifestSha256, 'atk-forged-p-plan').deployArgs), /压缩凭证与外部已验 P 报告不符.*必须重新验收/);
+  assert.throws(() => approveXdsite(makeApproveBundle(atkForgedP.cloneDir, atkForgedP.manifestSha256, 'atk-forged-p-approve').approveArgs), /压缩版本与外部已验 --p-version 不符.*必须重新验收/);
+
+  // R2 缺陷 2 实测复现：对真实 P 报告中 action:'kept' 的图片伪造 mapping{webp:webp} + 更小合法 WEBP + 自洽 inPlaceProofs + 有效 pVersion -> 全链路硬拦
+  const atkKept = tamperClone('r2-kept-inplace', (cloneDir, manifestObj) => {
+    const origKept = readFileSync(join(cloneDir, 'assets/product', keptImg.path));
+    const smallerWebp = makeValidWebpBuffer(Math.max(2, origKept.length - 24), 0xbc);
+    assert.ok(smallerWebp.length < origKept.length, '构造的伪造 WEBP 必须小于原 kept 图');
+    writeFileSync(join(cloneDir, 'assets/product', keptImg.path), smallerWebp);
+    manifestObj.compression.mapping[keptImg.path] = keptImg.path;
+    manifestObj.compression.inPlaceProofs = manifestObj.compression.inPlaceProofs ?? {};
+    manifestObj.compression.inPlaceProofs[keptImg.path] = {
+      bytesBefore: origKept.length,
+      sha256Before: byteDigest(origKept),
+      bytes: smallerWebp.length,
+      sha256: byteDigest(smallerWebp),
+    };
+  });
+  assert.throws(() => inspectRound(atkKept.cloneDir), /kept.*不得伪造原地压缩映射.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(atkKept.cloneDir, atkKept.manifestSha256), /kept.*必须重新验收/);
+  assert.throws(() => approveXdsite(makeApproveBundle(atkKept.cloneDir, atkKept.manifestSha256, 'atk-kept').approveArgs), /kept.*必须重新验收/);
+
+  // R2 缺陷 3 实测复现：向真实 assets/manifest.json 注入任意字段并重算 version + 自洽 xdsite-manifest.json -> 全链路硬拦
+  const atkAssetManifest = tamperClone('r2-asset-manifest', (cloneDir) => {
+    const amPath = join(cloneDir, 'assets/product/assets/manifest.json');
+    const parsed = JSON.parse(readFileSync(amPath, 'utf8'));
+    delete parsed.version;
+    parsed.injectedPayload = 'tampered';
+    parsed.version = sha256Hex(parsed);
+    writeFileSync(amPath, JSON.stringify(parsed));
+  });
+  assert.throws(() => inspectRound(atkAssetManifest.cloneDir), /assets\/manifest\.json 与确定性重建字节不符.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(atkAssetManifest.cloneDir, atkAssetManifest.manifestSha256), /assets\/manifest\.json 与确定性重建字节不符.*必须重新验收/);
+  assert.throws(() => approveXdsite(makeApproveBundle(atkAssetManifest.cloneDir, atkAssetManifest.manifestSha256, 'atk-am').approveArgs), /assets\/manifest\.json 与确定性重建字节不符.*必须重新验收/);
+
+  // 非成品文件全类别实测复现：篡改 assets/qa-preview/config.json（保留 fingerprint/siteRound）+ 自洽 manifest -> approveXdsite 确定性再生硬拦
+  const atkConfig = tamperClone('r2-qa-config', (cloneDir) => {
+    const cfgPath = join(cloneDir, 'assets/qa-preview/config.json');
+    const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
+    cfg.capabilities = { imageUpload: true };
+    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n');
+  });
+  assert.throws(() => approveXdsite(makeApproveBundle(atkConfig.cloneDir, atkConfig.manifestSha256, 'atk-cfg').approveArgs), /QA 预览壳或 worker-template\.js 与确定性生成结果不一致.*必须重新验收/);
+
+  // 非成品文件实测复现：篡改 worker-template.js / assets/qa-preview/index.html + 自洽 manifest -> inspectRound & approveXdsite 均硬拦
+  const atkWorker = tamperClone('r2-worker', (cloneDir) => {
+    flipLastByte(join(cloneDir, 'worker-template.js'));
+  });
+  assert.throws(() => inspectRound(atkWorker.cloneDir), /worker-template\.js 与确定性模板字节不符.*必须重新验收/);
+  assert.throws(() => approveXdsite(makeApproveBundle(atkWorker.cloneDir, atkWorker.manifestSha256, 'atk-worker').approveArgs), /worker-template\.js 与确定性模板字节不符.*必须重新验收/);
 });

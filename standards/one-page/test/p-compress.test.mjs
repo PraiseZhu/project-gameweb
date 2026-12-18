@@ -283,11 +283,20 @@ test('P：字符收集与子集文字来源（全部语言 + ASCII）', () => {
 test('P：xdsite inspectRound 接受压缩副本、拒绝超预估/超预算清单', async (t) => {
   const { inspectRound } = await import('../src/xdsite/build-preview-site.mjs');
   const root = tmpRoot(t);
+  const makeWebp = (payloadLen = 12) => {
+    const header = Buffer.alloc(20);
+    header.write('RIFF', 0, 'ascii');
+    header.writeUInt32LE(4 + 8 + payloadLen, 4);
+    header.write('WEBP', 8, 'ascii');
+    header.write('VP8 ', 12, 'ascii');
+    header.writeUInt32LE(payloadLen, 16);
+    return Buffer.concat([header, Buffer.alloc(payloadLen, 0x22)]);
+  };
   const make = (compression) => {
     const roundDir = join(root, 'r' + Math.random().toString(36).slice(2), 'xdsite-deploy.r1');
     mkdirSync(join(roundDir, 'assets/product'), { recursive: true });
     const htmlCompressed = Buffer.from('<html><img src="x.webp"></html>');
-    const webpBytes = Buffer.from('webp-bytes');
+    const webpBytes = makeWebp(12);
     writeFileSync(join(roundDir, 'assets/product/cn.html'), htmlCompressed);
     writeFileSync(join(roundDir, 'assets/product/x.webp'), webpBytes);
     const fileHashes = (dir, prefix = '') => {
@@ -301,17 +310,41 @@ test('P：xdsite inspectRound 接受压缩副本、拒绝超预估/超预算清�
       return out;
     };
     const origHtml = Buffer.from('<html><img src="x.png"></html>');
+    const origPngSha = 'a'.repeat(64);
     const binding = {
       project: 'p:1',
       files: {
         'page/cn.html': { bytes: origHtml.length, sha256: byteDigest(origHtml) },
-        'page/x.png': { bytes: 64, sha256: 'a'.repeat(64) },
+        'page/x.png': { bytes: 64, sha256: origPngSha },
       },
     };
     const files = fileHashes(roundDir);
     const actualBytes = htmlCompressed.length + webpBytes.length;
+    let compressionField;
+    if (compression) {
+      const parameters = { ...(compression.parameters ?? { quality: 70 }), budgetBytes: compression.budgetBytes };
+      const pReport = {
+        schema: 'onepage-p-preview-compress/v1',
+        binding: {},
+        parameters,
+        result: { actualBytes, estimateBytes: compression.estimateBytes, overBudget: false, breakdown: { images: webpBytes.length, fonts: 0, other: htmlCompressed.length }, languages: 1 },
+        images: [{ path: 'x.webp', from: 'x.png', action: 'compressed', bytesBefore: 64, bytes: webpBytes.length, sha256: byteDigest(webpBytes) }],
+        fonts: [],
+        mapping: { 'x.png': 'x.webp' },
+        coverage: { missing: 0, required: 0 },
+        sourceFiles: { 'page/cn.html': byteDigest(origHtml), 'page/x.png': origPngSha },
+      };
+      compressionField = {
+        pVersion: sha256Hex(pReport),
+        pReport,
+        actualBytes,
+        mapping: { 'x.png': 'x.webp' },
+        ...compression,
+        parameters,
+      };
+    }
     const manifest = { schema: 'onepage-xdsite-preview/v1', round: 1, binding,
-      fingerprint: sha256Hex(binding), ...(compression ? { compression: { actualBytes, mapping: { 'x.png': 'x.webp' }, ...compression } } : {}), files };
+      fingerprint: sha256Hex(binding), ...(compressionField ? { compression: compressionField } : {}), files };
     writeFileSync(join(roundDir, 'xdsite-manifest.json'), Buffer.from(JSON.stringify(manifest) + '\n'));
     return roundDir;
   };
