@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { byteDigest, isDigest } from './handoff-check.mjs';
@@ -7,13 +7,22 @@ import { inspectF, checkFApproved, F_FILE, F_KIND, F_SCHEMA, readBound, requireG
 import { LOCK_SCHEMA, lockRule, mergeLocks } from './f-locale-locks.mjs';
 import { projectStrip, stripBinding, STRIP_FILE, applyStripRecord, validateStripDecision } from './f-strip-lang.mjs';
 import { isolatedOutputRoot } from './e-multilang/e-build.mjs';
-import { need } from './e-multilang/e-check.mjs';
+import { equal, need } from './e-multilang/e-check.mjs';
 import { readRegular } from './c-check/evidence.mjs';
+import { verifyDeliveryFiles } from './c-patch-fingerprint.mjs';
 import { buildStageRecord } from './stage-record.mjs';
 import { inspectAcceptance } from './d-proof.mjs';
 import { servePreview } from './d-preview.mjs';
 
 const json = (value) => Buffer.from(JSON.stringify(value,null,2) + '\n');
+
+export function verifyFAcceptanceFiles(accepted, label = 'F 验收成品目录') {
+  if (!accepted || accepted.status !== 'pass') return null;
+  return verifyDeliveryFiles(join(accepted.root, 'page'), accepted.binding.files, {
+    prefix: 'page/',
+    label,
+  });
+}
 
 function publish(options, accepted, files, verify, extra = []) {
   need(options.output,'必须指定外置输出目录');
@@ -40,6 +49,7 @@ function publish(options, accepted, files, verify, extra = []) {
 
 export function routeEdit(accepted, edit) {
   need(edit?.fingerprint === accepted.fingerprint,'回改意见不是当前 F 版本');
+  verifyFAcceptanceFiles(accepted, 'F 回改基线成品目录');
   if (edit.scope === 'shared') {
     need(['styles.css','mobile.css','locales.css','main.js'].includes(edit.file) && typeof edit.note === 'string' && edit.note.trim(), '公用回改必须指定文件和说明');
     return { returnTo:'C4', next:'E', fingerprint:accepted.fingerprint, file:edit.file, note:edit.note };
@@ -53,6 +63,7 @@ export function routeEdit(accepted, edit) {
 export function approveF(options) {
   const accepted = inspectF(options);
   if (accepted.status !== 'pass') return accepted;
+  verifyFAcceptanceFiles(accepted, 'F 签收前成品目录');
   const confirmation = readBound(options.confirmation,options.confirmationSha256);
   requireGroupConfirmation(confirmation.value,accepted);
   const body = { schema:F_SCHEMA,fingerprint:accepted.fingerprint,binding:accepted.binding,
@@ -62,6 +73,8 @@ export function approveF(options) {
   const stage = buildStageRecord({ stage:'F',round:1,result:'pass',inputs:[accepted.binding.d,accepted.binding.e],
     output:{ kind:F_KIND,version,path:F_FILE,digest:byteDigest(manifest) } });
   const output = publish(options,accepted,[[F_FILE,manifest],['stage-record.json',json(stage)],['confirmation.json',confirmation.bytes]],(root,destination) => {
+    verifyFAcceptanceFiles(accepted, 'F 签收发布前成品目录');
+    need(equal(readdirSync(root).sort(),[F_FILE,'confirmation.json','stage-record.json'].sort()),'F 签收目录含未登记文件；必须重新验收');
     const checked = checkFApproved(join(root,'stage-record.json'),{ ...options,expectedStage:'F',expectedOutputVersion:version });
     need(checked.ok,checked.reason);
     options.beforePublish?.(join(destination,'stage-record.json'),json(stage));
@@ -72,6 +85,7 @@ export function approveF(options) {
 export function stripF(options) {
   const accepted = inspectF(options);
   need(accepted.status === 'pass' && !accepted.binding.removed,'请从原始 E 包剥离当前外语');
+  verifyFAcceptanceFiles(accepted, 'F 剥离前原成品目录');
   const { bytes,value:decision } = readBound(options.decision,options.decisionSha256);
   validateStripDecision(decision,accepted,options.lang);
   const files = projectStrip(accepted,options.lang);
@@ -81,6 +95,8 @@ export function stripF(options) {
   const output = publish(options,accepted,[...files,[STRIP_FILE,json({ ...body,version })],['strip-decision.json',bytes]],(root) => {
     const current = inspectF(options);
     need(current.fingerprint === accepted.fingerprint,'剥离期间原包变更');
+    verifyFAcceptanceFiles(current, 'F 剥离期间原成品目录');
+    verifyDeliveryFiles(join(root,'page'),binding.files,{ prefix:'page/',label:'F 剥离输出成品目录' });
     applyStripRecord(current,join(root,STRIP_FILE),version);
   },[options.decision]);
   return { status:'pass',version,record:join(output,STRIP_FILE),languages:binding.languages };
@@ -89,6 +105,7 @@ export function stripF(options) {
 export async function previewF(options) {
   const accepted = inspectF(options);
   if (accepted.status !== 'pass') return accepted;
+  verifyFAcceptanceFiles(accepted, 'F 预览成品目录');
   const base = inspectAcceptance(options);
   return servePreview({ ...options,pagePack:accepted.root },{ ...base, fingerprint:accepted.fingerprint,
     binding:{ ...base.binding,files:accepted.binding.files },localeReview:{ languages:accepted.binding.languages,guide:accepted.guide } });
@@ -114,8 +131,11 @@ export async function main(mode, argv) {
     } else {
       const accepted = inspectF(options);
       if (accepted.status !== 'pass') result = accepted;
-      else if (options.edit || options.editSha256) result = { status:'pass',...routeEdit(accepted,readBound(options.edit,options.editSha256).value) };
-      else result = { status:'pass',binding:accepted.binding,fingerprint:accepted.fingerprint,guide:accepted.guide };
+      else {
+        verifyFAcceptanceFiles(accepted, 'F 验收成品目录');
+        if (options.edit || options.editSha256) result = { status:'pass',...routeEdit(accepted,readBound(options.edit,options.editSha256).value) };
+        else result = { status:'pass',binding:accepted.binding,fingerprint:accepted.fingerprint,guide:accepted.guide };
+      }
     }
     console.log(JSON.stringify(result));
     return 0;

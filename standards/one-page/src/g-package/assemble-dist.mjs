@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path';
 import { readRegular } from '../c-check/evidence.mjs';
 import { byteDigest } from '../handoff-check.mjs';
 import { fileHashes, equal, need } from '../e-multilang/e-check.mjs';
+import { verifyDeliveryFiles } from '../c-patch-fingerprint.mjs';
 
 export function originalFiles(binding) {
   const files = Object.entries(binding.files);
@@ -23,12 +24,24 @@ export function put(root,path,bytes) {
 }
 
 export function assembleDist(source,target,files) {
+  const keys = Object.keys(files ?? {});
+  const pagePrefixed = keys.length > 0 && keys.every((path) => path.startsWith('page/'));
+  verifyDeliveryFiles(pagePrefixed ? join(source,'page') : source, files, {
+    prefix: pagePrefixed ? 'page/' : '',
+    label: 'G 打包源成品目录',
+    messagePrefix: '原成品已漂移',
+  });
   for (const [path,hash] of Object.entries(files)) {
     const bytes = readRegular(source,path);
-    need(bytes.length === hash.bytes && byteDigest(bytes) === hash.sha256,'原成品已漂移：' + path);
+    need(bytes.length === hash.bytes && byteDigest(bytes) === hash.sha256,'原成品已漂移：' + path + '；必须重新验收');
     put(target,path,bytes);
   }
-  need(equal(fileHashes(target),files),'dist 复制未保持逐字节相等');
+  verifyDeliveryFiles(pagePrefixed ? join(target,'page') : target, files, {
+    prefix: pagePrefixed ? 'page/' : '',
+    label: 'G 打包 dist 目录',
+    messagePrefix: 'dist 复制未保持逐字节相等',
+  });
+  need(equal(fileHashes(target),files),'dist 复制未保持逐字节相等；必须重新验收');
   return files;
 }
 

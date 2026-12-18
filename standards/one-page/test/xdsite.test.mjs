@@ -165,14 +165,12 @@ test('xdsite 单语预览轮清单契约：单语集合与外语义务缺一拒�
     writeFileSync(join(roundDir,'xdsite-manifest.json'),JSON.stringify(manifest));
     return manifest;
   };
-  // 非压缩路径要求副本与 binding.files 严格一致 —— sha 不一致会在压缩分支外触发，
-  // 所以这三例都挂 compression 标记绕开文件级一致性（本测试只关心单语契约形状）。
-  const compression = { actualBytes:1,estimateBytes:2,budgetBytes:15e6 };
-  write_manifest({ monolingualPreview:true,deferredForeignObligations:[{ id:'x' }],compression });
+  // 磁盘 index.html 与 binding.files 逐字节一致，直接验证单语预览轮清单契约。
+  write_manifest({ monolingualPreview:true,deferredForeignObligations:[{ id:'x' }] });
   assert.ok(inspectRound(roundDir).manifest.monolingualPreview,'合规单语轮必须通过 inspectRound');
-  write_manifest({ monolingualPreview:true,deferredForeignObligations:[],compression },['cn','en']);
+  write_manifest({ monolingualPreview:true,deferredForeignObligations:[] },['cn','en']);
   assert.throws(() => inspectRound(roundDir),/单语预览轮语言集合不合法/);
-  write_manifest({ monolingualPreview:true,compression });
+  write_manifest({ monolingualPreview:true });
   assert.throws(() => inspectRound(roundDir),/单语预览轮缺外语义务清单/);
 });
 

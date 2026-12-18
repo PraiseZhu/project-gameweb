@@ -231,3 +231,20 @@ auto-one_page must inspect existing Gameweb／ews Skills, templates, scripts, ch
 - Do not silently overwrite a Skill or project owned by another project or maintainer; use an adapter, copied working unit, or the agreed handoff path and record the boundary.
 
 This premise applies to every module, not only B0.
+
+## 热修小验收通道与交付 SHA-256 字节指纹门禁
+
+严禁在验收通过后绕开门禁直接修改成品目录、`dist/`、冻结目录或 XD Sites 部署副本。临近 DDL 确需点对点人工热修时，必须走统一热修小验收入口：
+
+```bash
+npm --prefix standards/one-page run c:hotfix -- --baseline-pack "<已验收基线目录>" --candidate-dir "<热修候选目录>" --declaration "<变更声明JSON>" --declaration-sha256 "<声明SHA-256>" --run-dir "<运行输出目录>" [C/D 阶段必传: --handoff-pack <B3包> --references <参考索引> --references-sha256 <SHA-256>；可选外传 --scope-version <SHA-256> 核对（缺省回退基线 c2-build-meta.json 同值）]
+```
+
+- **显式变更声明（必填）**：`schema` 为 `onepage-hotfix-declaration/v1`，必须声明 `reason`、`actor`、`stage`、`changedFiles`（非空相对路径清单）以及完整的 `affectedScope`（含 `stage` / `languages` / `ends` / `widths` / `modals`，可选 `domIds` / `assets` / `relatedModules`）。工具逐文件计算基线与候选的字节 `sha256` 差异，与 `changedFiles` 必须精确一一对应；发现未声明修改、未实际变更的虚报路径、符号链接、空文件或低报受影响范围（如改共用 CSS/JS 却漏报端别或语言）立即硬失败。
+- **受影响范围重测**：只读复用 `c-check/pixel-scope.mjs`（`affectedDomIds` / `pixelScope` / `overlayCases`）定位受影响 DOM 与屏/弹窗范围；声明的 `stage` 必须与基线产物阶段一致（`c2-build-meta.json` 仅允许 C/D 阶段，禁止改报 E/G 绕过 `c:check`）。C/D 阶段强制复用 `c-check/index.mjs`（`runCCheck`）执行真实复验（缺 `references` / `handoffPack` 立即阻断，禁止跳过像素门；C/D 素材替换仍须走 `b:delta → c:patch` 溯源链）；E/F/G/xdsite 阶段强制执行干净度审计、静态/弹窗/配置核验与受影响范围浏览器核验。任一检查未通过或 `not_run` 一律硬失败，拒绝写入 pass 凭证且自动清理暂存目录。
+- **独立轮次落盘文件**：全部通过后在 `--run-dir` 下原子发布递增轮次目录 `hotfix.r<N>/`（不覆盖旧轮、不改写原基线），内含：
+  - `hotfix-record.json`（完整热修记录、改前后逐文件 `sha256` diff、受影响范围检查证据与重封全量 `files` 字节清单）
+  - `hotfix-summary.json`（面向人审与下游消费的验收摘要）
+  - `stage-record.json`（绑定 `hotfix-record.json` 摘要的 pass 凭证）
+  - `build/`（C/D 阶段可重新进入验收的成品包）或 `page/`（E/F/G/xdsite 阶段新版本产物副本），以及 `check/` 或 `scoped-check.json` 复验证据。
+- **全链路交付物 SHA-256 硬门**：`d-preview.mjs`、`f-accept.mjs`、`g-package/`、`h-freeze/` 与 `xdsite/` 在验收、本地预览（启动与请求期）、打包、冻结解压与 XD Sites 构建/部署/终审前均全目录复算逐文件 `sha256`。压缩部署轮次在 `inspectRound` / `verifyDeployRound` / `deploymentPlan`（`xdsite:deploy`）/ `xdsite:triage` / `approveXdsite`（`xdsite:approve`）中必须外传位于轮次目录之外的已验 `--p-record` 与 `--p-version` 凭证（禁止仅凭 `xdsite-manifest.json` 自证）。验收通过后任意修改 1 字节、删除文件或新增未登记文件均立即硬失败阻断，并提示必须重新验收（或走 `c:hotfix` 通道重新小验收）。

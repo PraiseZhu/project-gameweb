@@ -1,6 +1,7 @@
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { readRegular } from '../c-check/evidence.mjs';
+import { verifyDeliveryFiles } from '../c-patch-fingerprint.mjs';
 import { sha256Hex } from '../canonical.mjs';
 import { checkPage } from '../c-page-check.mjs';
 import { equal, fileHashes, need } from '../e-multilang/e-check.mjs';
@@ -126,7 +127,13 @@ function verifyRecords(root,options,round) {
   verifyEvidence(root,body,source);
   const expectedPaths = [REPORT,STAGE,'README.md',...Object.keys(files).map((path) => 'dist/' + path),...body.snapshots.map((row) => row.path),
     ...(skip ? ['skip-confirmation.json'] : []),...(acceptance ? ['size-confirmation.json'] : [])].sort();
-  need(equal(Object.keys(fileHashes(root)).sort(),expectedPaths),'G 轮次存在缺损或额外文件');
+  const observedPaths = Object.keys(fileHashes(root)).sort();
+  if (!equal(observedPaths,expectedPaths)) {
+    const extra = observedPaths.filter((path) => !expectedPaths.includes(path));
+    const missingPaths = expectedPaths.filter((path) => !observedPaths.includes(path));
+    const detail = [extra.length ? '新增未登记: ' + extra.join(', ') : '', missingPaths.length ? '缺失: ' + missingPaths.join(', ') : ''].filter(Boolean).join('；');
+    throw new Error('G 轮次存在缺损或额外文件（' + detail + '）；必须重新验收');
+  }
   const record = JSON.parse(readRegular(root,STAGE));
   need(equal(record,stage(body,version,bytes)),'G 阶段凭证漂移');
   return { ok:true,record,manifest:{ ...body,version },dist:join(root,'dist') };
@@ -153,6 +160,7 @@ export async function runGPackage(options) {
   return publishRound(parent,async (scratch,round,target) => {
     const dist = join(scratch,'dist');
     const originals = originalFiles(source.binding);
+    verifyDeliveryFiles(product,originals,{ label:'G 打包前原成品目录' });
     const missing = missingParts(product,originals);
     const files = assembleDist(product,dist,originals);
     put(scratch,'README.md',deliveryReadme(source.binding.languages,missing));

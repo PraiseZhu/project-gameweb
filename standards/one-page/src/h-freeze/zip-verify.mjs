@@ -4,7 +4,7 @@ import { put } from '../g-package/assemble-dist.mjs';
 import { crc32, validZipPath } from './zip-pack.mjs';
 
 const utf8 = new TextDecoder('utf-8',{fatal:true,ignoreBOM:true});
-const requireZip = (condition, reason) => { if (!condition) throw new Error('ZIP 回验失败：' + reason); };
+const requireZip = (condition, reason) => { if (!condition) throw new Error('ZIP 回验失败：' + reason + '；必须重新验收'); };
 
 export function verifyZip(bytes, expected, extract) {
   const end = bytes.length - 22;

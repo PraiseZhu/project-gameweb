@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { readRegular } from '../c-check/evidence.mjs';
 import { equal, need } from '../e-multilang/e-check.mjs';
 import { ASSET_MANIFEST, measureAssets } from '../assets-manifest.mjs';
+import { verifyDeliveryFiles } from '../c-patch-fingerprint.mjs';
 import { safeRelative } from '../handoff-check.mjs';
 import { exactFile, localTarget, referencesIn } from './case-sensitive-refs.mjs';
 import { scanFont } from './font-scan.mjs';
@@ -270,9 +271,13 @@ export function missingParts(root,files) {
 }
 
 export function auditCleanliness(root,expected) {
+  verifyDeliveryFiles(root,expected,{
+    label:'G 交付 dist 目录',
+    messagePrefix:'dist 路径集或逐文件 SHA-256 不一致',
+  });
   const scanned = scanFiles(root,expected);
   const files = Object.fromEntries(scanned.map(({ path,hash }) => [path,hash]));
-  need(equal(files,expected),'dist 路径集或逐文件 SHA-256 不一致');
+  need(equal(files,expected),'dist 路径集或逐文件 SHA-256 不一致；必须重新验收');
   const referenced = new Set();
   const css = [];
   const problems = [];

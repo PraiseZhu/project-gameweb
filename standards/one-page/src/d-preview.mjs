@@ -8,6 +8,7 @@ import { inspectAcceptance, requireD } from './d-proof.mjs';
 import { previewCases } from './d-proof.mjs';
 import { shellFiles } from '../qa-shell/shell-files.mjs';
 import { adapterSource, buildDebugUi, compactContract } from './debug-data.mjs';
+import { verifyDeliveryFiles } from './c-patch-fingerprint.mjs';
 
 const imageSessions = new Map();
 let imageBytes = 0;
@@ -123,11 +124,21 @@ function debugPresentation(options, page) {
 }
 
 export async function startPreview(options) {
-  return servePreview(options,inspectAcceptance(options));
+  const accepted = inspectAcceptance(options);
+  verifyDeliveryFiles(join(options.pagePack, 'page'), accepted.binding.files, {
+    prefix: 'page/',
+    label: 'D 预览成品目录',
+  });
+  return servePreview(options, accepted);
 }
 
 export async function servePreview(options, accepted) {
   const { binding, page, fingerprint } = accepted;
+  const productRoot = join(options.pagePack, 'page');
+  const enforceManifest = Object.keys(binding.files ?? {}).length > 0;
+  if (enforceManifest) {
+    verifyDeliveryFiles(productRoot, binding.files, { prefix: 'page/', label: 'QA 预览成品目录' });
+  }
   const samples = samplesFor(options, page);
   const byState = new Map(samples.map((sample, index) => ['sample-' + index, sample]));
   const entry = binding.language + '.html';
@@ -154,7 +165,6 @@ export async function servePreview(options, accepted) {
     ...(waivers.length ? { waivers } : {}),
     states: [{ id:'real', label:'真实配置' }, ...[...byState].map(([id, sample]) => ({ id, label:sample.id, caption:sample.label ?? sample.coverage?.label ?? sample.scenario }))],
     dataContract: debugContract(options, page), debugUi: debugPresentation(options, page) };
-  const productRoot = join(options.pagePack, 'page');
   const server = createServer(async (request, response) => {
     function send(status, body = '', type = 'text/plain; charset=utf-8', policy = "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'", extra = {}) {
       response.writeHead(status, { 'Content-Type':type, 'Cache-Control':'no-store', 'X-Content-Type-Options':'nosniff',
@@ -208,7 +218,12 @@ export async function servePreview(options, accepted) {
       }
       if (!['GET','HEAD'].includes(request.method)) return send(405);
       const { pathname, search } = new URL(request.url, 'http://127.0.0.1');
-      if (pathname === '/qa-preview/config.json' && !search) return send(200, JSON.stringify(info), types.get('json'));
+      if (pathname === '/qa-preview/config.json' && !search) {
+        if (enforceManifest) {
+          verifyDeliveryFiles(productRoot, binding.files, { prefix: 'page/', label: 'QA 预览成品目录' });
+        }
+        return send(200, JSON.stringify(info), types.get('json'));
+      }
       if (pathname === '/qa-preview/samples.json' && !search) return send(200, JSON.stringify(samples), types.get('json'));
       if (pathname.startsWith('/qa-preview/') && !search) {
         const file = pathname.slice('/qa-preview/'.length) || 'index.html';
@@ -225,6 +240,9 @@ export async function servePreview(options, accepted) {
         const status = ['missing','404'].includes(sample.state) ? 404 : sample.state === 'failure' ? 503 : 200;
         return send(status, JSON.stringify(sample.data ?? null), types.get('json'));
       }
+      if (enforceManifest) {
+        verifyDeliveryFiles(productRoot, binding.files, { prefix: 'page/', label: 'QA 预览成品目录' });
+      }
       if (search || !Object.hasOwn(binding.files, 'page/' + path)) return send(404);
       let bytes = readRegular(productRoot, path);
       const expected = binding.files['page/' + path];
@@ -237,7 +255,7 @@ export async function servePreview(options, accepted) {
         bytes = Buffer.concat([Buffer.from(bytes), Buffer.from(adapterSource(info.dataContract, fingerprint))]);
       }
       return send(200, bytes, types.get(path.split('.').at(-1)) ?? 'application/octet-stream', "frame-ancestors 'self'; object-src 'none'; base-uri 'none'");
-    } catch { return send(409, '不能读取已验收的同版文件'); }
+    } catch (error) { return send(409, error?.message || '不能读取已验收的同版文件；必须重新验收'); }
   });
   await new Promise((done, fail) => {
     server.once('error', fail);
