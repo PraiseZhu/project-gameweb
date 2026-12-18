@@ -1313,6 +1313,29 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const variantAction = (obligations?.obligations ?? []).find((row) => row.end === end && row.kind === 'variant-action'
         && row.status === 'determined' && ref(row.subject) === ref(node) && ref(row.evidence.owner) === ref(variantOwner)
         && ref(row.evidence.panel) === ref(variantRoot))?.contract.action;
+      const menuSelectDomIds = (owner, ownerDomId) => {
+        if (!owner || !ownerDomId) return [];
+        const used = sourceVariant(owner);
+        const set = inventory.attachments?.componentSets?.find((item) => item.id === used?.componentSetId);
+        const out = [];
+        const seen = new Set();
+        for (const variant of set?.variants ?? []) {
+          for (const item of variant.nodes ?? []) {
+            if (item.role !== 'dyn' || item.visible === false) continue;
+            const domId = slug(end, item) + '-' + ownerDomId;
+            if (seen.has(domId)) continue;
+            seen.add(domId);
+            out.push(domId);
+          }
+        }
+        return out;
+      };
+      const menuSelectAction = variantAction?.type === 'menu-select' ? {
+        type: 'menu-select',
+        value: variantAction.value ?? null,
+        targets: variantAction.value == null ? [] : menuSelectDomIds(variantOwner ?? placement?.owner,
+          placement?.ownerDomId ?? (variantOwner ? slug(end, variantOwner) : null)),
+      } : null;
       if (variantAction?.type === 'switch-tab') {
         const {owner,panel} = variantAction;
         const declared = tabGroupMaps.get(ref(owner))?.find(binding => ref(binding.panel) === ref(panel));
@@ -1346,6 +1369,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const cue = confirmed('next-section',node);
       const scrollCue = cue?.action === 'decorative' && cue.motion === 'scroll-cue';
       const action = scrollCue || variantAction?.type === 'decorative' ? null
+        : menuSelectAction ? menuSelectAction
         : ['open-link','previous-page','next-page'].includes(variantAction?.type) ? variantAction
         : actionNode.action ?? (cue?.action === 'next-section' ? {type:'next-section'} : null)
         // implicitClick 语言行（含人工指定 locale 的行）：义务合同就是动作的唯一来源，
@@ -1366,7 +1390,8 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           && type === 'open-link' && parent?.action?.type === type && key === parent.action.key && url === parent.action.url;
         const confirmedTarget = type === 'go-section' && confirmed('navigation-target',actionNode)?.target;
         const rawTargets = confirmedTarget ? [confirmedTarget] : targets ?? (target ? [target] : []);
-        config.actions[id] = { type, value, property, targets: rawTargets.map(variantAction?.target ? renderRef : targeted) };
+        config.actions[id] = { type, value, property,
+          targets: type === 'menu-select' ? rawTargets : rawTargets.map(variantAction?.target ? renderRef : targeted) };
         // open-modal 语言分流：langTargets 映射页面语言→targets 内弹层，
         // 运行时按 config.language 选目标；语言未命中即该语言无动作（issue #231 决办）。
         if (type === 'open-modal' && action.langTargets) {
@@ -1918,7 +1943,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           // 映射与来源追溯不依赖 section；缺 placement 会让 trace 丢 sourceNodeId，
           // D13 language-action/variant-action 无法定位（issue #231）。
           const body = vChildren.map((item, order) => render(item, root, order, section, suffix, null,
-            root && node.pageBox ? { root, owner:node, overlay, sources, panel: placement?.panel } : null, {root,owner:node}, fixUnit, nextChain)).join('');
+            root && node.pageBox ? { root, owner:node, overlay, sources, panel: placement?.panel, ownerDomId:id } : null, {root,owner:node}, fixUnit, nextChain)).join('');
           requireAssets(body || art, '组件变体缺可发布素材或内容：' + end + ' / ' + node.id + ' / ' + variant.id);
           return (art ? '<img class="art" alt="" data-src="' + escape(art.path) + '">' : '') + body;
         };

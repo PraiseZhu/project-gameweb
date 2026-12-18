@@ -787,6 +787,9 @@ export function runtime() {
     if (overlay?.hasAttribute('data-dismiss-outside') && !overlay.contains(node) && !trigger?.contains(node)) {
       closeOverlay();
     }
+    // 菜单关闭统一口径：任何落在 [data-menu] 菜单里的选项（普通值 menu-select、
+    // 语言行 open-link）按下后都收起菜单，不管外链地址是否已配置；点菜单外也走
+    // 上面的 data-dismiss-outside 关闭。不能出现「点了菜单还挂着」的分叉。
     const button = node.closest('[data-action],[data-tab-group],[data-carousel-page],[data-dynamic-link]');
     if (!visible(button) || overlay && !overlay.contains(button) && button !== trigger) return;
     if (button.hasAttribute('data-tab-group')) {
@@ -821,7 +824,8 @@ export function runtime() {
     const action = own(config.actions, button.dataset.originalAction ?? button.id);
     if (!action) return;
     const rowRoot = button.closest('[data-carousel-item]');
-    const targets = action.targets.map((id) => rowRoot?.querySelector('[data-motion-ref="' + id + '"]') ?? get(id)).filter(Boolean);
+    const targets = (action.targets ?? (action.target ? [action.target] : []))
+      .map((id) => rowRoot?.querySelector('[data-motion-ref="' + id + '"]') ?? get(id)).filter(Boolean);
     switch (action.type) {
       case 'go-section': {
         const index = screens().indexOf(targets[0]);
@@ -867,8 +871,19 @@ export function runtime() {
       }
       case 'close-modal': case 'close-menu': if (targets.includes(overlay)) closeOverlay(); break;
       case 'toggle-menu': if (targets.includes(overlay)) closeOverlay(); else openOverlay(targets[0], button); break;
+      case 'menu-select': {
+        // 普通值选项：同一 dropmenu 内 dyn/ 的可见文案换成卡片确认的显示值，
+        // 然后收起菜单（没有 dyn/ 时 value 为 null、targets 为空，只收起菜单）。
+        const display = typeof action.value === 'string' ? action.value : null;
+        if (display != null) for (const target of targets) {
+          const leaf = target.matches?.('.copy') ? target : (target.querySelector?.('.copy') ?? target);
+          if (leaf) leaf.textContent = display;
+        }
+        if (overlay?.hasAttribute('data-menu')) closeOverlay();
+        break;
+      }
       case 'open-link':
-        if (overlay?.hasAttribute('data-menu') && http(actionAddress(action.key))) closeOverlay();
+        if (overlay?.hasAttribute('data-menu')) closeOverlay();
         openLink(actionAddress(action.key), true);
         break;
       case 'copy-text': navigator.clipboard?.writeText(action.value).then(() => announce(messages[1]), () => {}); break;

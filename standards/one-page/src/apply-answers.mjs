@@ -461,6 +461,25 @@ export function applyAnswers({ config, questions, answers, inventories, now }) {
             action: { type: 'open-link', key: decision.key, url: null } };
         }
       }
+      // A9-4 普通值选项（menu-select）：答案写展平页实例行的节点级绑定，
+      // 共享组件的不同行按各自 node:I<owner>;<leaf> 区分，不写组件级绑定。
+      if (card.object === 'variant-action' && decision?.action === 'menu-select'
+        && card.evidence?.owner?.id) {
+        const leaf = card.evidence?.subject?.id ?? card.locations?.[0]?.nodeId;
+        if (leaf) {
+          const refId = flattenedRef(card.evidence.owner.id, leaf).id;
+          const bindingKey = 'node:' + refId;
+          const hasDyn = Boolean(card.evidence?.menuSelect?.hasDyn);
+          const action = { type: 'menu-select', ...(hasDyn ? { value: decision.value } : {}) };
+          if (next.bindings?.[bindingKey]?.action
+            && (next.bindings[bindingKey].action.type !== 'menu-select'
+              || (hasDyn && next.bindings[bindingKey].action.value !== decision.value))) {
+            throw new StoppedError('answer-invalid', `${card.id} 与已绑定动作冲突`);
+          }
+          next.bindings ??= {};
+          next.bindings[bindingKey] = { ...(next.bindings[bindingKey] || {}), action };
+        }
+      }
     } else if (card.type === 'language-visibility') {
       // issue #253：语言可见性人确认。hiddenInLocales 为空数组=所有语言显示（显式确认，
       // 不写绑定）；非空则写 node 级 visibility 绑定，compile 校验语言码并投影进清单。

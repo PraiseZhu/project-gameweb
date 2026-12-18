@@ -369,10 +369,16 @@ test('隐含点击：tab 项、语言行打标不报 ACTION_MISSING；反例仍�
   good(lang);
   assert.deepEqual(get(lang,'row').implicitClick, { kind:'lang-option', dropmenu:{ id:'dm', scope:'page' }, locale:'zh-CN' });
   assert.deepEqual(get(lang,'row2').implicitClick, { kind:'lang-option', dropmenu:{ id:'dm', scope:'page' }, locale:'ko' });
-  // 判不出语言的行不猜：dropmenu 内非语言行仍按 ACTION_MISSING 阻断
+  // 判不出语言的行不猜：dropmenu 内非语言行按 A9 普通值选项 menu-select 打标，
+  // 不再是 ACTION_MISSING（显示值不从行文字推断，留待 B2 卡填写）。
   const plain = compile([node('dm','dropmenu/语言',[node('row','btn/普通选项')])]);
-  assert(has(plain, 'ACTION_MISSING'));
-  assert.equal(get(plain,'row').implicitClick, undefined);
+  good(plain);
+  assert.deepEqual(get(plain,'row').implicitClick, { kind:'menu-select', dropmenu:{ id:'dm', scope:'page' }, dyn:[] });
+  // 普通值行带 dyn/ 时记录同一菜单里的 dyn 目标（含组件定义/展平目标）
+  const withDyn = compile([node('dm','dropmenu/区号',[node('dyn','dyn/当前区号',[text('dt','文字','+886')]),node('row','btn/台灣+886')])]);
+  good(withDyn);
+  assert.equal(get(withDyn,'row').implicitClick.kind, 'menu-select');
+  assert.ok(get(withDyn,'row').implicitClick.dyn.some((ref) => ref.id === 'dyn'), JSON.stringify(get(withDyn,'row').implicitClick));
   // 反例：tab 外普通无动作按钮仍按原逻辑报 ACTION_MISSING
   const loose = compile([node('x','btn/无动作')]);
   assert(has(loose, 'ACTION_MISSING'));
