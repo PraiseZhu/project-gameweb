@@ -1,6 +1,7 @@
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { readRegular } from '../c-check/evidence.mjs';
+import { validateFileManifest, verifyDeliveryFiles } from '../c-patch-fingerprint.mjs';
 import { shellFiles } from '../../qa-shell/shell-files.mjs';
 import { sha256Hex } from '../canonical.mjs';
 import { inspectAcceptance, previewCases } from '../d-proof.mjs';
@@ -62,7 +63,10 @@ export function pruneDeadAssets(productDir) {
     // 字体许可文件不裁：体积小但承担再分发合规义务，预览包同样内嵌字体。
     if (file.endsWith('.license.txt')) continue;
     const isRetained = file.startsWith('assets/retained/');
-    const referenced = corpus.includes(basename(file));
+    const referenced = corpus.includes(basename(file)) || corpus.includes(file);
+    if (isRetained && referenced) {
+      throw new Error('retained 溯源资产被页面文本直接引用，禁止裁剪：' + file + '；必须重新验收');
+    }
     if (isRetained || !referenced) {
       rmSync(join(productDir, file));
       dropped.push({ path: file, reason: isRetained ? 'retained-source' : 'unreferenced' });
@@ -130,8 +134,11 @@ export function inspectSiteSource(options) {
     need(!['eRecord','eVersion','fRecord','fVersion','stripRecord','stripVersion'].some((key) => options[key] !== undefined), '单语不能消费 E/F');
     if (monolingual) need(languages.length === 1, '单语预览轮只含基础语言');
   }
-  const actual = fileHashes(join(root,'page'));
-  need(equal(files,Object.fromEntries(Object.entries(actual).map(([path,hash]) => ['page/' + path,hash]))), '原成品文件集合或 SHA 漂移');
+  verifyDeliveryFiles(join(root,'page'),files,{
+    prefix:'page/',
+    label:'XD Sites 原成品目录',
+    messagePrefix:'原成品文件集合或 SHA 漂移',
+  });
   const project = b3.manifest.scope.fileKey + ':' + b3.manifest.scope.nodeId;
   const binding = { project,approval,d:inputs[0],c:base.binding.checkDigest,pageVersion:options.pageVersion,languages,files };
   const fingerprint = sha256Hex(binding);
@@ -161,26 +168,225 @@ export function inspectSiteSource(options) {
     ...(monolingual ? { monolingualPreview:true,deferredForeignObligations:overlayObligations ?? [] } : {}) };
 }
 
+const COMPRESSIBLE_IMAGE = /\.(png|webp)$/i;
+const COMPRESSIBLE_FONT = /\.(ttf|otf|woff|woff2)$/i;
+const COMPRESS_TEXTLIKE = /\.(html|css|js|json|txt|md|svg)$/i;
+const PRUNE_TEXTLIKE = /\.(html|css|js|json|svg|txt)$/i;
+
+function legalCompressionRename(fromRel, toRel) {
+  if (typeof fromRel !== 'string' || typeof toRel !== 'string') return false;
+  if (COMPRESSIBLE_IMAGE.test(fromRel)) {
+    return toRel === fromRel.replace(COMPRESSIBLE_IMAGE, '.webp');
+  }
+  if (COMPRESSIBLE_FONT.test(fromRel) && !fromRel.endsWith('.pack.woff2') && !fromRel.endsWith('.license.txt')) {
+    return toRel === fromRel.replace(COMPRESSIBLE_FONT, '') + '.pack.woff2';
+  }
+  return false;
+}
+
+function verifyPrunedAssets(prunedList, productDir, bindingProductFiles, actualProductFiles, mapping) {
+  need(Array.isArray(prunedList), '预览死资产裁剪清单格式非法；必须重新验收');
+  const mappingRenameTargets = new Map();
+  for (const [fromRel, toRel] of Object.entries(mapping ?? {})) {
+    if (fromRel !== toRel && Object.hasOwn(bindingProductFiles, fromRel) && legalCompressionRename(fromRel, toRel)) {
+      if (!mappingRenameTargets.has(toRel)) mappingRenameTargets.set(toRel, []);
+      mappingRenameTargets.get(toRel).push(fromRel);
+    }
+  }
+  const seen = new Set();
+  const mustCheckUnreferenced = [];
+  for (const rel of prunedList) {
+    need(
+      typeof rel === 'string' && rel.startsWith('assets/') && rel !== 'assets/manifest.json' && !rel.endsWith('.license.txt'),
+      `预览裁剪清单包含不可裁剪路径：${rel}；必须重新验收`,
+    );
+    need(!seen.has(rel), `预览裁剪清单包含重复路径：${rel}；必须重新验收`);
+    seen.add(rel);
+    need(Object.hasOwn(bindingProductFiles, rel), `预览裁剪路径不在原绑定成品内：${rel}；必须重新验收`);
+    need(!Object.hasOwn(mapping, rel), `预览裁剪路径与压缩映射冲突：${rel}；必须重新验收`);
+    const reuseSources = !rel.startsWith('assets/retained/') ? (mappingRenameTargets.get(rel) ?? []) : [];
+    const reusedByUniqueRename = reuseSources.length === 1;
+    if (reusedByUniqueRename) {
+      // 合法场景：原绑定中的死资产（如未引用 hero.webp）先被裁剪，随后活源（如 hero.png）重压并改名落到同路径
+      if (Object.hasOwn(actualProductFiles, rel)) {
+        const actual = actualProductFiles[rel];
+        const orig = bindingProductFiles[rel];
+        need(
+          !(actual.bytes === orig.bytes && actual.sha256 === orig.sha256),
+          `已声明裁剪的死资产未被压缩产物替换，仍残留原文件：${rel}；必须重新验收`,
+        );
+      }
+    } else {
+      need(!Object.hasOwn(actualProductFiles, rel), `已声明裁剪的死资产仍残留在副本中：${rel}；必须重新验收`);
+      mustCheckUnreferenced.push(rel);
+    }
+  }
+  if (mustCheckUnreferenced.length) {
+    const corpus = Object.keys(actualProductFiles)
+      .filter((rel) => PRUNE_TEXTLIKE.test(rel) && rel !== 'assets/manifest.json' && rel !== 'README.md')
+      .map((rel) => readRegular(productDir, rel).toString('utf8'))
+      .join('\n');
+    for (const rel of mustCheckUnreferenced) {
+      need(
+        !corpus.includes(basename(rel)) && !corpus.includes(rel),
+        `被页面引用的资产不可按死资产裁剪：${rel}；必须重新验收`,
+      );
+    }
+  }
+  return seen;
+}
+
+function verifyBoundProductFiles(roundDir, manifest, roundFiles) {
+  const rawBindingFiles = manifest.binding?.files;
+  need(rawBindingFiles && typeof rawBindingFiles === 'object' && !Array.isArray(rawBindingFiles) && Object.keys(rawBindingFiles).length > 0,
+    '预览清单缺原成品绑定文件清单；必须重新验收');
+  const bindingProductFiles = {};
+  for (const [key, meta] of Object.entries(rawBindingFiles)) {
+    need(key.startsWith('page/') && key.length > 5, `原成品绑定路径缺少 page/ 前缀：${key}；必须重新验收`);
+    bindingProductFiles[key.slice(5)] = meta;
+  }
+  validateFileManifest(bindingProductFiles, { label: 'XD Sites 原成品绑定清单' });
+
+  const productDir = join(roundDir, 'assets', 'product');
+  const actualProductFiles = Object.fromEntries(
+    Object.entries(roundFiles)
+      .filter(([key]) => key.startsWith('assets/product/'))
+      .map(([key, meta]) => [key.slice('assets/product/'.length), meta]),
+  );
+  need(Object.keys(actualProductFiles).length > 0, '预览副本缺成品文件；必须重新验收');
+
+  if (!manifest.compression) {
+    const pruned = manifest.prunedAssets ?? [];
+    if (pruned.length) {
+      const prunedSet = verifyPrunedAssets(pruned, productDir, bindingProductFiles, actualProductFiles, {});
+      const expected = Object.fromEntries(
+        Object.entries(bindingProductFiles).filter(([rel]) => !prunedSet.has(rel)),
+      );
+      verifyDeliveryFiles(productDir, expected, {
+        label: 'XD Sites 预览产品副本',
+        messagePrefix: '副本与已验原成品不一致',
+      });
+    } else {
+      verifyDeliveryFiles(productDir, manifest.binding.files, {
+        prefix: 'page/',
+        label: 'XD Sites 预览产品副本',
+        messagePrefix: '副本与已验原成品不一致',
+      });
+    }
+    return;
+  }
+
+  const compression = manifest.compression;
+  need(compression && typeof compression === 'object' && !Array.isArray(compression), '压缩元数据格式非法；必须重新验收');
+  const observedProductBytes = Object.values(actualProductFiles).reduce((sum, meta) => sum + meta.bytes, 0);
+  need(
+    Number.isSafeInteger(compression.actualBytes) && compression.actualBytes >= 0
+    && Number.isSafeInteger(compression.estimateBytes) && compression.estimateBytes >= 0
+    && Number.isSafeInteger(compression.budgetBytes) && compression.budgetBytes > 0,
+    '压缩副本字节统计元数据非法；必须重新验收',
+  );
+  need(
+    compression.actualBytes === observedProductBytes,
+    `压缩副本 actualBytes 与磁盘实际字节数不符（声明 ${compression.actualBytes}，实际 ${observedProductBytes}）；必须重新验收`,
+  );
+  need(
+    observedProductBytes <= compression.estimateBytes && observedProductBytes <= compression.budgetBytes,
+    '压缩副本超出 P 预估或预算',
+  );
+
+  const mapping = compression.mapping ?? {};
+  need(mapping && typeof mapping === 'object' && !Array.isArray(mapping), '压缩重命名映射格式非法；必须重新验收');
+  const prunedSet = verifyPrunedAssets(
+    compression.pruned ?? manifest.prunedAssets ?? [],
+    productDir,
+    bindingProductFiles,
+    actualProductFiles,
+    mapping,
+  );
+
+  const mappedTargets = new Map();
+  const renamedPairs = [];
+  for (const [fromRel, toRel] of Object.entries(mapping)) {
+    need(Object.hasOwn(bindingProductFiles, fromRel), `压缩映射源路径不在原绑定成品内：${fromRel}；必须重新验收`);
+    need(legalCompressionRename(fromRel, toRel), `压缩重命名映射包含非法路径变换：${fromRel} -> ${toRel}；必须重新验收`);
+    need(
+      !mappedTargets.has(toRel),
+      `压缩重命名映射目标冲突（多源映射到同一目标 ${toRel}：${mappedTargets.get(toRel)} 与 ${fromRel}）；必须重新验收`,
+    );
+    if (fromRel !== toRel) {
+      need(
+        !Object.hasOwn(bindingProductFiles, toRel) || prunedSet.has(toRel),
+        `压缩重命名映射目标与原绑定文件冲突（${fromRel} -> ${toRel} 覆盖已绑定源 ${toRel}）；必须重新验收`,
+      );
+      need(!Object.hasOwn(actualProductFiles, fromRel), `压缩副本残留未压缩源文件：${fromRel}；必须重新验收`);
+      renamedPairs.push([fromRel, toRel]);
+    }
+    need(Object.hasOwn(actualProductFiles, toRel), `压缩副本缺压缩产物：${toRel}；必须重新验收`);
+    mappedTargets.set(toRel, fromRel);
+  }
+
+  const expectedSourcesByTarget = new Map();
+  for (const origRel of Object.keys(bindingProductFiles)) {
+    if (prunedSet.has(origRel)) continue;
+    const target = Object.hasOwn(mapping, origRel) ? mapping[origRel] : origRel;
+    need(
+      !expectedSourcesByTarget.has(target),
+      `压缩副本存在多源合入同一目标路径的绑定丢失（${expectedSourcesByTarget.get(target)} 与 ${origRel} -> ${target}）；必须重新验收`,
+    );
+    expectedSourcesByTarget.set(target, origRel);
+  }
+  const missing = [...expectedSourcesByTarget.keys()].filter((rel) => !Object.hasOwn(actualProductFiles, rel)).sort();
+  const extra = Object.keys(actualProductFiles).filter((rel) => !expectedSourcesByTarget.has(rel)).sort();
+  if (missing.length || extra.length) {
+    const detail = [
+      missing.length ? `缺失(${missing.length}): ${missing.join(', ')}` : '',
+      extra.length ? `新增未登记(${extra.length}): ${extra.join(', ')}` : '',
+    ].filter(Boolean).join('；');
+    throw new Error(`压缩副本与原绑定页面结构不一致（${detail}）；必须重新验收`);
+  }
+
+  const rewriteNeedles = renamedPairs.flatMap(([, toRel]) => [toRel, basename(toRel)]);
+  for (const [rel, actualMeta] of Object.entries(actualProductFiles)) {
+    if (mappedTargets.has(rel) || rel === 'assets/manifest.json') continue;
+    const origMeta = bindingProductFiles[rel];
+    need(origMeta, `压缩副本包含未绑定路径：${rel}；必须重新验收`);
+    const mayRewriteText = rewriteNeedles.length > 0 && COMPRESS_TEXTLIKE.test(rel);
+    if (!mayRewriteText) {
+      need(
+        actualMeta.bytes === origMeta.bytes && actualMeta.sha256 === origMeta.sha256,
+        `压缩副本中不可变文件与原绑定 SHA-256 不符：${rel}；必须重新验收`,
+      );
+      continue;
+    }
+    if (actualMeta.bytes !== origMeta.bytes || actualMeta.sha256 !== origMeta.sha256) {
+      const text = readRegular(productDir, rel).toString('utf8');
+      const referencesRenamed = rewriteNeedles.some((needle) => text.includes(needle));
+      need(
+        referencesRenamed,
+        `压缩副本中未命中重命名引用的文本文件发生字节漂移：${rel}；必须重新验收`,
+      );
+    }
+  }
+}
+
 export function inspectRound(directory) {
   const roundDir = plainPath(directory);
   const match = /^xdsite-deploy\.r([1-9]\d*)$/.exec(basename(roundDir));
   need(match && Number.isSafeInteger(Number(match[1])), '必须使用已发布的 xdsite 轮次目录');
   const bytes = readRegular(roundDir,SITE_MANIFEST);
   const manifest = JSON.parse(bytes);
-  const files = fileHashes(roundDir);
-  delete files[SITE_MANIFEST];
   need(manifest.schema === 'onepage-xdsite-preview/v1' && manifest.round === Number(match[1])
-    && sha256Hex(manifest.binding) === manifest.fingerprint && equal(files,manifest.files), '预览清单或文件集合/SHA 漂移');
+    && sha256Hex(manifest.binding) === manifest.fingerprint, '预览清单或文件集合/SHA 漂移；必须重新验收');
+  const { files } = verifyDeliveryFiles(roundDir,manifest.files,{
+    ignore:[SITE_MANIFEST],
+    label:'XD Sites 预览轮次目录',
+    messagePrefix:'预览清单或文件集合/SHA 漂移',
+  });
   if (manifest.monolingualPreview === true) {
     need(manifest.binding.languages.length === 1, '单语预览轮语言集合不合法');
     need(Array.isArray(manifest.deferredForeignObligations), '单语预览轮缺外语义务清单');
   }
-  if (manifest.compression) {
-    need(manifest.compression.actualBytes <= manifest.compression.estimateBytes && manifest.compression.actualBytes <= manifest.compression.budgetBytes,
-      '压缩副本超出 P 预估或预算');
-    need(Object.entries(files).some(([key]) => key.startsWith('assets/product/')),'压缩副本缺成品文件');
-  } else need(equal(Object.fromEntries(Object.entries(files).filter(([key]) => key.startsWith('assets/product/'))
-    .map(([path,value]) => ['page/' + path.slice('assets/product/'.length),value])),manifest.binding.files), '副本与已验原成品不一致');
+  verifyBoundProductFiles(roundDir, manifest, files);
   return { roundDir,manifest,manifestSha256:byteDigest(bytes) };
 }
 
@@ -201,9 +407,14 @@ export function buildPreviewSite(options) {
       writeFileSync(target,bytes,{ flag:'wx' });
     }
     try {
+      verifyDeliveryFiles(join(source.root,'page'),source.binding.files,{
+        prefix:'page/',
+        label:'XD Sites 构建前原成品目录',
+        messagePrefix:'复制前原成品漂移',
+      });
       for (const [file,hash] of Object.entries(source.binding.files)) {
         const bytes = readRegular(source.root,file);
-        need(hash.bytes === bytes.length && hash.sha256 === byteDigest(bytes),'复制期间原成品漂移：' + file);
+        need(hash.bytes === bytes.length && hash.sha256 === byteDigest(bytes),'复制期间原成品漂移：' + file + '；必须重新验收');
         put('assets/product/' + file.slice(5),bytes);
       }
       // 预览死资产裁剪（xdsite-first-load）：只影响部署包，不动原成品与验收凭证。
@@ -213,33 +424,66 @@ export function buildPreviewSite(options) {
       //    manifest.json 除外——它登记全部资产，扫它等于白名单）」判定；运行时不拼接
       //    本地资产路径（动态图只走 http 外链），未命中即死资产。覆盖多语言 html——
       //    各语言 html 引用的 lang 变体图按各自语言页命中，不受伤。
-      pruneDeadAssets(join(scratch,'assets/product'));
+      const pruned = pruneDeadAssets(join(scratch,'assets/product')).map((row) => row.path).sort();
       let compressionEvidence;
       if (source.compression) {
         const productDir = join(scratch,'assets/product');
-        recompressWithParams(productDir,{ parameters:source.compression.parameters,subsetText:source.compression.subsetText },{ python:options.python });
-        const measure = (dir,prefix='') => {
-          let total = 0;
-          for (const name of readdirSync(dir)) {
-            const stat = lstatSync(join(dir,name));
-            total += stat.isDirectory() ? measure(join(dir,name)) : stat.size;
+        const beforeCompress = fileHashes(productDir);
+        const plannedTargets = new Map();
+        for (const rel of Object.keys(beforeCompress)) {
+          let target = rel;
+          if (COMPRESSIBLE_IMAGE.test(rel)) target = rel.replace(COMPRESSIBLE_IMAGE, '.webp');
+          else if (COMPRESSIBLE_FONT.test(rel) && !rel.endsWith('.pack.woff2') && !rel.endsWith('.license.txt')) {
+            target = rel.replace(COMPRESSIBLE_FONT, '') + '.pack.woff2';
           }
-          return total;
-        };
-        const actualBytes = measure(productDir);
+          need(
+            !plannedTargets.has(target),
+            `压缩目标路径冲突（${plannedTargets.get(target)} 与 ${rel} 均映射到 ${target}）；必须重新验收`,
+          );
+          plannedTargets.set(target, rel);
+        }
+        recompressWithParams(productDir,{ parameters:source.compression.parameters,subsetText:source.compression.subsetText },{ python:options.python });
+        const afterCompress = fileHashes(productDir);
+        const mapping = {};
+        for (const rel of Object.keys(beforeCompress)) {
+          if (COMPRESSIBLE_IMAGE.test(rel)) {
+            const target = rel.replace(COMPRESSIBLE_IMAGE, '.webp');
+            if (target !== rel && !Object.hasOwn(afterCompress, rel) && Object.hasOwn(afterCompress, target)) {
+              mapping[rel] = target;
+            } else if (target === rel && Object.hasOwn(afterCompress, rel) && afterCompress[rel].sha256 !== beforeCompress[rel].sha256) {
+              mapping[rel] = rel;
+            }
+          } else if (COMPRESSIBLE_FONT.test(rel) && !rel.endsWith('.pack.woff2') && !rel.endsWith('.license.txt')) {
+            const target = rel.replace(COMPRESSIBLE_FONT, '') + '.pack.woff2';
+            if (!Object.hasOwn(afterCompress, rel) && Object.hasOwn(afterCompress, target)) {
+              mapping[rel] = target;
+            }
+          }
+        }
+        const actualBytes = Object.values(afterCompress).reduce((sum, entry) => sum + entry.bytes, 0);
         need(actualBytes <= source.compression.estimateBytes && actualBytes <= source.compression.budgetBytes,
           'XD Site 重压结果超出 P 预估或预算：实际 ' + actualBytes + '，预估 ' + source.compression.estimateBytes + '，预算 ' + source.compression.budgetBytes);
-        compressionEvidence = { estimateBytes:source.compression.estimateBytes,budgetBytes:source.compression.budgetBytes,actualBytes,parameters:source.compression.parameters };
+        compressionEvidence = {
+          estimateBytes:source.compression.estimateBytes,
+          budgetBytes:source.compression.budgetBytes,
+          actualBytes,
+          parameters:source.compression.parameters,
+          mapping,
+          ...(pruned.length ? { pruned } : {}),
+        };
       }
       const shell = previewShellFiles({ ...source.config,siteRound:round },source.samples);
       for (const [file,bytes] of shell) put('assets/qa-preview/' + file,bytes);
       put('worker-template.js',renderWorkerTemplate(shell.keys()));
       const manifest = { schema:'onepage-xdsite-preview/v1',round,binding:source.binding,fingerprint:source.fingerprint,
         ...(source.monolingualPreview ? { monolingualPreview:true,deferredForeignObligations:source.deferredForeignObligations } : {}),
+        ...(!compressionEvidence && pruned.length ? { prunedAssets:pruned } : {}),
         ...(compressionEvidence ? { compression:compressionEvidence } : {}),files:fileHashes(scratch) };
       const bytes = json(manifest);
       put(SITE_MANIFEST,bytes);
-      need(inspectSiteSource(options).fingerprint === source.fingerprint,'构建期间原验收凭证漂移');
+      const stagedFiles = verifyDeliveryFiles(scratch,manifest.files,{ ignore:[SITE_MANIFEST],label:'XD Sites 待发布轮次目录' }).files;
+      verifyBoundProductFiles(scratch,manifest,stagedFiles);
+      need(inspectSiteSource(options).fingerprint === source.fingerprint,'构建期间原验收凭证漂移；必须重新验收');
       options.beforePublish?.(join(roundDir,SITE_MANIFEST),bytes);
       renameSync(scratch,roundDir);
       return { status:'pass',roundDir,manifestSha256:byteDigest(bytes) };

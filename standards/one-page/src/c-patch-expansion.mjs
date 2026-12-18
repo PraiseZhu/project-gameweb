@@ -1,7 +1,8 @@
 import { canonicalJson } from './canonical.mjs';
 import { pixelScope } from './c-check/pixel-scope.mjs';
 
-const common = (path) => /^page\/(?:css\/(?:styles\.css|mobile\.css|locales\.css|font\/[^/]+)|js\/(?:config|main)\.js)$/.test(path);
+const langScopedScript = (path) => /^page\/js\/(?:config|main)-[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*\.js$/.test(path);
+const common = (path) => !langScopedScript(path) && /^page\/(?:css\/.+|(?:.+\/)?[^/]+\.(?:css|m?js|woff2?|ttf|otf))$/.test(path);
 const same = (left,right) => canonicalJson(left) === canonicalJson(right);
 
 export function sharedExpansion(page, previousFiles) {

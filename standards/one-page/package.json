@@ -19,6 +19,7 @@
     "c:check": "node bin/c-check.mjs",
     "c:references": "node bin/c-references.mjs",
     "c:patch": "node bin/c-patch.mjs",
+    "c:hotfix": "node src/c-patch-hotfix.mjs",
     "d:accept": "node bin/d-accept.mjs accept",
     "d:preview": "node bin/d-accept.mjs preview",
     "d:approve": "node bin/d-accept.mjs approve",

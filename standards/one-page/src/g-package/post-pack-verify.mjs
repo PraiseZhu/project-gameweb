@@ -5,6 +5,8 @@ import { auditBrowser } from '../c-check/browser-audit.mjs';
 import { byteDigest } from '../handoff-check.mjs';
 import { measureLocale, need } from '../e-multilang/e-check.mjs';
 import { parseConfig } from '../e-multilang/locale-html.mjs';
+import { verifyDeliveryFiles } from '../c-patch-fingerprint.mjs';
+import { originalFiles } from './assemble-dist.mjs';
 import { exactFile } from './case-sensitive-refs.mjs';
 
 const tags = { cn:'zh-CN',tw:'zh-TW',en:'en',jp:'ja',kr:'ko' };
@@ -15,6 +17,8 @@ export function postPackAuditRequest(root,meta,config,manifest,source) {
 }
 
 export async function postPackVerify(root,meta,source) {
+  verifyDeliveryFiles(root, originalFiles(source.binding), { label: 'G 打包后复验 dist 目录' });
+  verifyDeliveryFiles(source.root + '/page', source.binding.files, { prefix: 'page/', label: 'G 复验原成品目录' });
   const config = parseConfig(readRegular(root,'js/config.js').toString('utf8'));
   const manifest = JSON.parse(readRegular(root,'assets/manifest.json'));
   const audit = await auditBrowser(postPackAuditRequest(root,meta,config,manifest,source));

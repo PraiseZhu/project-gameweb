@@ -165,9 +165,8 @@ test('xdsite 单语预览轮清单契约：单语集合与外语义务缺一拒�
     writeFileSync(join(roundDir,'xdsite-manifest.json'),JSON.stringify(manifest));
     return manifest;
   };
-  // 非压缩路径要求副本与 binding.files 严格一致 —— sha 不一致会在压缩分支外触发，
-  // 所以这三例都挂 compression 标记绕开文件级一致性（本测试只关心单语契约形状）。
-  const compression = { actualBytes:1,estimateBytes:2,budgetBytes:15e6 };
+  // 压缩分支也严格校验磁盘 actualBytes 与原绑定页面结构，这里按实际写入的 index.html 对齐。
+  const compression = { actualBytes:htmlBytes.length,estimateBytes:htmlBytes.length + 10,budgetBytes:15e6,mapping:{} };
   write_manifest({ monolingualPreview:true,deferredForeignObligations:[{ id:'x' }],compression });
   assert.ok(inspectRound(roundDir).manifest.monolingualPreview,'合规单语轮必须通过 inspectRound');
   write_manifest({ monolingualPreview:true,deferredForeignObligations:[],compression },['cn','en']);

@@ -286,8 +286,10 @@ test('P：xdsite inspectRound 接受压缩副本、拒绝超预估/超预算清�
   const make = (compression) => {
     const roundDir = join(root, 'r' + Math.random().toString(36).slice(2), 'xdsite-deploy.r1');
     mkdirSync(join(roundDir, 'assets/product'), { recursive: true });
-    writeFileSync(join(roundDir, 'assets/product/cn.html'), '<html></html>');
-    writeFileSync(join(roundDir, 'assets/product/x.webp'), 'webp-bytes');
+    const htmlCompressed = Buffer.from('<html><img src="x.webp"></html>');
+    const webpBytes = Buffer.from('webp-bytes');
+    writeFileSync(join(roundDir, 'assets/product/cn.html'), htmlCompressed);
+    writeFileSync(join(roundDir, 'assets/product/x.webp'), webpBytes);
     const fileHashes = (dir, prefix = '') => {
       const out = {};
       for (const name of readdirSync(join(dir, prefix))) {
@@ -298,19 +300,27 @@ test('P：xdsite inspectRound 接受压缩副本、拒绝超预估/超预算清�
       }
       return out;
     };
-    const binding = { project: 'p:1', files: { 'page/cn.html': { bytes: 12, sha256: 'a'.repeat(64) } } };
+    const origHtml = Buffer.from('<html><img src="x.png"></html>');
+    const binding = {
+      project: 'p:1',
+      files: {
+        'page/cn.html': { bytes: origHtml.length, sha256: byteDigest(origHtml) },
+        'page/x.png': { bytes: 64, sha256: 'a'.repeat(64) },
+      },
+    };
     const files = fileHashes(roundDir);
+    const actualBytes = htmlCompressed.length + webpBytes.length;
     const manifest = { schema: 'onepage-xdsite-preview/v1', round: 1, binding,
-      fingerprint: sha256Hex(binding), ...(compression ? { compression } : {}), files };
+      fingerprint: sha256Hex(binding), ...(compression ? { compression: { actualBytes, mapping: { 'x.png': 'x.webp' }, ...compression } } : {}), files };
     writeFileSync(join(roundDir, 'xdsite-manifest.json'), Buffer.from(JSON.stringify(manifest) + '\n'));
     return roundDir;
   };
-  const good = make({ actualBytes: 100, estimateBytes: 200, budgetBytes: 15_000_000, parameters: { quality: 70 } });
+  const good = make({ estimateBytes: 200, budgetBytes: 15_000_000, parameters: { quality: 70 } });
   const checked = inspectRound(good);
   assert.equal(checked.manifest.round, 1);
-  const badEstimate = make({ actualBytes: 300, estimateBytes: 200, budgetBytes: 15_000_000, parameters: { quality: 70 } });
+  const badEstimate = make({ estimateBytes: 20, budgetBytes: 15_000_000, parameters: { quality: 70 } });
   assert.throws(() => inspectRound(badEstimate), /超出 P 预估或预算/);
-  const badBudget = make({ actualBytes: 100, estimateBytes: 200, budgetBytes: 50, parameters: { quality: 70 } });
+  const badBudget = make({ estimateBytes: 200, budgetBytes: 20, parameters: { quality: 70 } });
   assert.throws(() => inspectRound(badBudget), /超出 P 预估或预算/);
 });
 

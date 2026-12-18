@@ -2,6 +2,7 @@ import { mkdirSync, readdirSync, renameSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { sha256Hex } from '../canonical.mjs';
+import { verifyChecksumsSha256, verifyDeliveryFiles } from '../c-patch-fingerprint.mjs';
 import { fileHashes, equal, need } from '../e-multilang/e-check.mjs';
 import { isolatedOutputRoot } from '../e-multilang/e-build.mjs';
 import { checkGPackage } from '../g-package/g-package.mjs';
@@ -32,13 +33,13 @@ function readFrozen(root,slug,version) {
   const record = JSON.parse(readZipInput(evidence,STAGE));
   need(body.schema === 'onepage-h-freeze/v1' && body.slug === slug && body.release === version
     && proof === sha256Hex(body) && equal(record,stage(body,bytes)),'冻结报告或阶段记录漂移');
-  need(equal(fileHashes(join(root,key)),body.files),'冻结成品路径/SHA 漂移');
+  verifyDeliveryFiles(join(root,key),body.files,{ label:'H 冻结成品目录',messagePrefix:'冻结成品路径/SHA 漂移' });
   const zip = readZipInput(root,key + '.zip');
-  need(byteDigest(zip) === body.zipSha256,'冻结 ZIP 摘要漂移');
+  need(byteDigest(zip) === body.zipSha256,'冻结 ZIP 摘要漂移；必须重新验收');
   verifyZip(zip,body.files);
-  const files = fileHashes(evidence);
-  delete files[REPORT]; delete files[STAGE];
-  need(equal(files,body.evidence),'内部留档缺损或漂移');
+  verifyDeliveryFiles(evidence,body.evidence,{ ignore:[REPORT,STAGE],label:'H 冻结留档目录',messagePrefix:'内部留档缺损或漂移' });
+  verifyChecksumsSha256(readZipInput(evidence,'checksums.sha256'),body.files,{ label:'H 冻结 checksums.sha256' });
+  need(readZipInput(evidence,'zip.sha256').toString('utf8') === body.zipSha256 + '  ' + key + '.zip\n','H 冻结 zip.sha256 与 ZIP 摘要不符；必须重新验收');
   return { body,record,proof };
 }
 
@@ -109,11 +110,12 @@ export function runHFreeze(options,{resume = false} = {}) {
     mkdirSync(scratch,{mode:0o700});
     const dist = join(scratch,name);
     const zip = join(scratch,name + '.zip');
+    verifyDeliveryFiles(checked.dist,checked.manifest.files,{ label:'H 冻结前 G 成品目录' });
     packZip(checked.dist,checked.manifest.files,zip);
     const archive = readZipInput(scratch,name + '.zip');
     mkdirSync(dist);
     verifyZip(archive,checked.manifest.files,dist);
-    need(equal(fileHashes(dist),checked.manifest.files),'隔离解压后 SHA 不符');
+    verifyDeliveryFiles(dist,checked.manifest.files,{ label:'H 冻结隔离解压目录',messagePrefix:'隔离解压后 SHA 不符' });
     const zipSha256 = byteDigest(archive);
     const evidence = join(scratch,EVIDENCE);
     for (const [path,bytes] of freezeEvidence(options,checked,round,previous ? { ...previous,version:latest } : undefined,zipSha256)) put(evidence,path,bytes);
@@ -125,7 +127,9 @@ export function runHFreeze(options,{resume = false} = {}) {
     put(evidence,REPORT,bytes);
     put(evidence,STAGE,json(stage(body,bytes)));
     readFrozen(scratch,slug,version);
-    need(equal(checkedG(options).record,checked.record),'冻结期间 G 已漂移');
+    const latestG = checkedG(options);
+    need(equal(latestG.record,checked.record),'冻结期间 G 已漂移；必须重新验收');
+    verifyDeliveryFiles(latestG.dist,checked.manifest.files,{ label:'H 发布前 G 成品目录' });
     need(!readdirSync(parent).includes(name),'禁止覆写冻结目录');
     renameSync(scratch,target);
     return { status:'pass',pack:target,dist:join(target,name),zip:join(target,name + '.zip'),record:join(target,EVIDENCE,STAGE),version:proof };
