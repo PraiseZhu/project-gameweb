@@ -1109,7 +1109,7 @@ test('SC2 压缩轮次契约：XD Sites 压缩副本严格对账原绑定页面�
   const tamperedJs = buildRound('tamper-js', ({ productDir }) => {
     flipLastByte(join(productDir, 'js/main.js'));
   });
-  assert.throws(() => inspectRound(tamperedJs.roundDir), /未命中重命名引用的文本文件发生字节漂移.*js\/main\.js.*必须重新验收/);
+  assert.throws(() => inspectRound(tamperedJs.roundDir), /确定性重放不符.*js\/main\.js.*必须重新验收/);
 
   // 反例 5：把被引用的资产塞进 compression.pruned 试图删掉 -> 硬拦
   const badPrune = buildRound('bad-prune', ({ productDir, binding, compression }) => {
@@ -1193,4 +1193,232 @@ test('SC2 压缩轮次契约：XD Sites 压缩副本严格对账原绑定页面�
     compression.actualBytes = Object.values(snapshotDeliveryFiles(productDir).files).reduce((sum, entry) => sum + entry.bytes, 0);
   });
   assert.throws(() => inspectRound(prunedLeftover.roundDir), /已声明裁剪的死资产仍残留在副本中.*必须重新验收/);
+});
+
+function makeValidWebpBuffer(payloadSize = 32, fillByte = 0x42) {
+  const payload = Buffer.alloc(payloadSize, fillByte);
+  const riffChunkSize = 4 + 8 + payload.length;
+  const header = Buffer.alloc(20);
+  header.write('RIFF', 0, 'ascii');
+  header.writeUInt32LE(riffChunkSize, 4);
+  header.write('WEBP', 8, 'ascii');
+  header.write('VP8 ', 12, 'ascii');
+  header.writeUInt32LE(payload.length, 16);
+  return Buffer.concat([header, payload]);
+}
+
+test('SC2 压缩轮次自洽篡改硬门：含重命名引用的 HTML / CSS 改 1 字节或注脚本并同步改 manifest 仍硬阻断，原地 from===to 映射不跳过字节与 P 凭证校验', (context) => {
+  const root = fixtureRoot(context, 'xdsite-compressed-tamper-');
+  const buildTextRound = (name, mutate) => {
+    const roundDir = join(root, name, 'xdsite-deploy.r1');
+    const productDir = join(roundDir, 'assets', 'product');
+    mkdirSync(join(productDir, 'css'), { recursive: true });
+    mkdirSync(join(productDir, 'js'), { recursive: true });
+    mkdirSync(join(productDir, 'assets'), { recursive: true });
+
+    const origHtml = Buffer.from('<!doctype html><html><head><link rel="stylesheet" href="css/styles.css"></head><body><img src="assets/hero.png"><script src="js/main.js"></script></body></html>\n');
+    const compressedHtml = Buffer.from('<!doctype html><html><head><link rel="stylesheet" href="css/styles.css"></head><body><img src="assets/hero.webp"><script src="js/main.js"></script></body></html>\n');
+    const origCss = Buffer.from('.hero { background: url("../assets/hero.png"); color: #111; }\n');
+    const compressedCss = Buffer.from('.hero { background: url("../assets/hero.webp"); color: #111; }\n');
+    const jsBytes = Buffer.from('window.__ok = true;\n');
+    const webpBytes = makeValidWebpBuffer(24, 0x55);
+
+    writeFileSync(join(productDir, 'cn.html'), compressedHtml);
+    writeFileSync(join(productDir, 'css/styles.css'), compressedCss);
+    writeFileSync(join(productDir, 'js/main.js'), jsBytes);
+    writeFileSync(join(productDir, 'assets/hero.webp'), webpBytes);
+    writeFileSync(join(roundDir, 'worker-template.js'), 'export default { fetch() { return new Response("ok"); } };\n');
+
+    const binding = {
+      project: 'demo:1:2',
+      languages: ['cn'],
+      files: {
+        'page/cn.html': { bytes: origHtml.length, sha256: byteDigest(origHtml) },
+        'page/css/styles.css': { bytes: origCss.length, sha256: byteDigest(origCss) },
+        'page/js/main.js': { bytes: jsBytes.length, sha256: byteDigest(jsBytes) },
+        'page/assets/hero.png': { bytes: PNG_1X1.length, sha256: byteDigest(PNG_1X1) },
+      },
+    };
+    const compression = {
+      estimateBytes: 10000,
+      budgetBytes: 15_000_000,
+      actualBytes: compressedHtml.length + compressedCss.length + jsBytes.length + webpBytes.length,
+      mapping: { 'assets/hero.png': 'assets/hero.webp' },
+      parameters: { quality: 70 },
+    };
+    const state = { roundDir, productDir, binding, compression };
+    mutate?.(state);
+
+    // 同步改写 manifest.files 与 actualBytes（模拟攻击者把 xdsite-manifest.json 改自洽，但保持 binding/fingerprint 不变）
+    const productSnapshot = snapshotDeliveryFiles(productDir).files;
+    state.compression.actualBytes = Object.values(productSnapshot).reduce((sum, entry) => sum + entry.bytes, 0);
+    const files = snapshotDeliveryFiles(roundDir).files;
+    const manifest = {
+      schema: 'onepage-xdsite-preview/v1',
+      round: 1,
+      binding: state.binding,
+      fingerprint: sha256Hex(state.binding),
+      compression: state.compression,
+      files,
+    };
+    const manifestBytes = Buffer.from(JSON.stringify(manifest, null, 2) + '\n');
+    writeFileSync(join(roundDir, SITE_MANIFEST), manifestBytes);
+    return { roundDir, manifestSha256: byteDigest(manifestBytes) };
+  };
+
+  // 正例：含重命名引用的 HTML 与 CSS 严格匹配确定性替换重放 -> 通过
+  const ok = buildTextRound('ok');
+  assert.equal(inspectRound(ok.roundDir).manifestSha256, ok.manifestSha256);
+  assert.equal(verifyDeployRound(ok.roundDir, ok.manifestSha256).manifestSha256, ok.manifestSha256);
+
+  // 反例 1：篡改含 hero.webp 的 cn.html（注入脚本）并同步改自洽 manifest -> 确定性重放硬拦
+  const htmlInjected = buildTextRound('tamper-html-inject', ({ productDir }) => {
+    const html = readFileSync(join(productDir, 'cn.html'), 'utf8');
+    writeFileSync(join(productDir, 'cn.html'), html.replace('</body>', '<script>alert(1)</script></body>'));
+  });
+  assert.throws(() => inspectRound(htmlInjected.roundDir), /确定性重放不符.*cn\.html.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(htmlInjected.roundDir, htmlInjected.manifestSha256), /确定性重放不符.*cn\.html.*必须重新验收/);
+
+  // 反例 2：篡改含 hero.webp 的 cn.html 1 字节（同长度修改）并同步改自洽 manifest -> 硬拦
+  const htmlFlip = buildTextRound('tamper-html-1byte', ({ productDir }) => {
+    const html = readFileSync(join(productDir, 'cn.html'), 'utf8');
+    writeFileSync(join(productDir, 'cn.html'), html.replace('<!doctype html>', '<!doctype htmL>'));
+  });
+  assert.throws(() => inspectRound(htmlFlip.roundDir), /确定性重放不符.*cn\.html.*必须重新验收/);
+
+  // 反例 3：篡改含 ../assets/hero.webp 的 css/styles.css 1 字节（#111 -> #112）并同步改自洽 manifest -> 硬拦
+  const cssFlip = buildTextRound('tamper-css-1byte', ({ productDir }) => {
+    const css = readFileSync(join(productDir, 'css/styles.css'), 'utf8');
+    writeFileSync(join(productDir, 'css/styles.css'), css.replace('#111', '#112'));
+  });
+  assert.throws(() => inspectRound(cssFlip.roundDir), /确定性重放不符.*css\/styles\.css.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(cssFlip.roundDir, cssFlip.manifestSha256), /确定性重放不符.*css\/styles\.css.*必须重新验收/);
+
+  // 反例 4：伪造 textRewritePreserves 试图放行被篡改的 HTML -> 仍被原绑定 SHA-256 或前向重放硬拦
+  const forgedPreserve = buildTextRound('tamper-html-preserve', ({ productDir, compression }) => {
+    const html = readFileSync(join(productDir, 'cn.html'), 'utf8');
+    writeFileSync(join(productDir, 'cn.html'), html.replace('assets/hero.webp', 'assets/hero.webp" data-x="1'));
+    compression.textRewritePreserves = { 'cn.html': { '0': [0] } };
+  });
+  assert.throws(() => inspectRound(forgedPreserve.roundDir), /确定性重放不符.*cn\.html.*必须重新验收/);
+
+  // 原地映射 from === to 校验（.webp -> .webp）
+  const buildInPlaceRound = (name, mutate) => {
+    const roundDir = join(root, name, 'xdsite-deploy.r1');
+    const productDir = join(roundDir, 'assets', 'product');
+    mkdirSync(join(productDir, 'assets'), { recursive: true });
+    const htmlBytes = Buffer.from('<!doctype html><html><body><img src="assets/hero.webp"></body></html>\n');
+    const origWebp = makeValidWebpBuffer(64, 0x33);
+    const compressedWebp = makeValidWebpBuffer(24, 0x44);
+    const pVersion = '9'.repeat(64);
+
+    writeFileSync(join(productDir, 'cn.html'), htmlBytes);
+    writeFileSync(join(productDir, 'assets/hero.webp'), compressedWebp);
+    const writeAssetManifest = (webpBytes) => {
+      const assetManifestBody = {
+        schema: 'onepage-c-assets/v1',
+        baseLanguage: 'cn',
+        assets: [{ path: 'assets/hero.webp', bytes: webpBytes.length, sha256: byteDigest(webpBytes), format: 'webp', pCompressed: true }],
+        fonts: [],
+        pCompressed: { quality: 70, budgetBytes: 15_000_000 },
+      };
+      writeFileSync(
+        join(productDir, 'assets/manifest.json'),
+        Buffer.from(JSON.stringify({ ...assetManifestBody, version: sha256Hex(assetManifestBody) })),
+      );
+    };
+    writeAssetManifest(compressedWebp);
+    writeFileSync(join(roundDir, 'worker-template.js'), 'export default { fetch() { return new Response("ok"); } };\n');
+
+    const binding = {
+      project: 'demo:1:2',
+      languages: ['cn'],
+      files: {
+        'page/cn.html': { bytes: htmlBytes.length, sha256: byteDigest(htmlBytes) },
+        'page/assets/hero.webp': { bytes: origWebp.length, sha256: byteDigest(origWebp) },
+        'page/assets/manifest.json': { bytes: 10, sha256: '1'.repeat(64) },
+      },
+    };
+    const compression = {
+      pVersion,
+      estimateBytes: 10000,
+      budgetBytes: 15_000_000,
+      actualBytes: 0,
+      mapping: { 'assets/hero.webp': 'assets/hero.webp' },
+      inPlaceProofs: {
+        'assets/hero.webp': {
+          bytesBefore: origWebp.length,
+          sha256Before: byteDigest(origWebp),
+          bytes: compressedWebp.length,
+          sha256: byteDigest(compressedWebp),
+        },
+      },
+      parameters: { quality: 70 },
+    };
+    const state = { roundDir, productDir, binding, compression, origWebp, compressedWebp, writeAssetManifest };
+    mutate?.(state);
+
+    const productSnapshot = snapshotDeliveryFiles(productDir).files;
+    state.compression.actualBytes = Object.values(productSnapshot).reduce((sum, entry) => sum + entry.bytes, 0);
+    const files = snapshotDeliveryFiles(roundDir).files;
+    const manifest = {
+      schema: 'onepage-xdsite-preview/v1',
+      round: 1,
+      binding: state.binding,
+      fingerprint: sha256Hex(state.binding),
+      compression: state.compression,
+      files,
+    };
+    const manifestBytes = Buffer.from(JSON.stringify(manifest, null, 2) + '\n');
+    writeFileSync(join(roundDir, SITE_MANIFEST), manifestBytes);
+    return { roundDir, manifestSha256: byteDigest(manifestBytes) };
+  };
+
+  // 正例：合法缩小且有效 WEBP 容器 + 完整 P 凭证 + 自校验一致的 assets/manifest.json -> 通过
+  const inPlaceOk = buildInPlaceRound('inplace-ok');
+  assert.equal(inspectRound(inPlaceOk.roundDir).manifestSha256, inPlaceOk.manifestSha256);
+
+  // 反例 5：from === to 同长度 1 字节篡改（体积未缩小）并把 assets/manifest.json + xdsite-manifest.json 全改自洽 -> 硬拦
+  const inPlaceSameSize = buildInPlaceRound('inplace-same-size', ({ productDir, origWebp, compression, writeAssetManifest }) => {
+    const mutated = Buffer.from(origWebp);
+    mutated[mutated.length - 1] ^= 0x01;
+    writeFileSync(join(productDir, 'assets/hero.webp'), mutated);
+    writeAssetManifest(mutated);
+    compression.inPlaceProofs['assets/hero.webp'].bytes = mutated.length;
+    compression.inPlaceProofs['assets/hero.webp'].sha256 = byteDigest(mutated);
+  });
+  assert.throws(() => inspectRound(inPlaceSameSize.roundDir), /未发生有效体积缩减.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(inPlaceSameSize.roundDir, inPlaceSameSize.manifestSha256), /未发生有效体积缩减.*必须重新验收/);
+
+  // 反例 6：from === to 塞入更短的非 WEBP 垃圾字节并把两份 manifest 全改自洽 -> 硬拦
+  const inPlaceBadMagic = buildInPlaceRound('inplace-bad-magic', ({ productDir, compression, writeAssetManifest }) => {
+    const junk = Buffer.from('not-a-webp');
+    writeFileSync(join(productDir, 'assets/hero.webp'), junk);
+    writeAssetManifest(junk);
+    compression.inPlaceProofs['assets/hero.webp'].bytes = junk.length;
+    compression.inPlaceProofs['assets/hero.webp'].sha256 = byteDigest(junk);
+  });
+  assert.throws(() => inspectRound(inPlaceBadMagic.roundDir), /不是有效 WEBP.*必须重新验收/);
+
+  // 反例 7：from === to 缺 pVersion / inPlaceProofs 凭证试图豁免校验 -> 硬拦
+  const inPlaceNoProof = buildInPlaceRound('inplace-no-proof', ({ compression }) => {
+    delete compression.pVersion;
+    delete compression.inPlaceProofs;
+  });
+  assert.throws(() => inspectRound(inPlaceNoProof.roundDir), /缺少已验 P 报告凭证.*必须重新验收/);
+
+  // 反例 8：压缩轮次篡改 assets/manifest.json 1 字节并同步改 xdsite-manifest.json -> 硬拦
+  const badAssetManifest = buildInPlaceRound('inplace-bad-asset-manifest', ({ productDir }) => {
+    flipLastByte(join(productDir, 'assets/manifest.json'));
+  });
+  assert.throws(() => inspectRound(badAssetManifest.roundDir), /assets\/manifest\.json|JSON/);
+
+  // 反例 9：原地压缩产物与 assets/manifest.json 摘要不一致（仅改 webp 和 xdsite-manifest.json）-> 硬拦
+  const mismatchedAssetManifest = buildInPlaceRound('inplace-mismatch-asset-manifest', ({ productDir, compression }) => {
+    const otherWebp = makeValidWebpBuffer(50, 0x55);
+    writeFileSync(join(productDir, 'assets/hero.webp'), otherWebp);
+    compression.inPlaceProofs['assets/hero.webp'].bytes = otherWebp.length;
+    compression.inPlaceProofs['assets/hero.webp'].sha256 = byteDigest(otherWebp);
+  });
+  assert.throws(() => inspectRound(mismatchedAssetManifest.roundDir), /assets\/manifest\.json 条目与磁盘 SHA-256 不符.*必须重新验收/);
 });

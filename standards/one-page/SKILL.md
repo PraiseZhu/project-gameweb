@@ -199,7 +199,7 @@ This premise applies to every module, not only B0.
 严禁在验收通过后绕开门禁直接修改成品目录、`dist/`、冻结目录或 XD Sites 部署副本。临近 DDL 确需点对点人工热修时，必须走统一热修小验收入口：
 
 ```bash
-npm --prefix standards/one-page run c:hotfix -- --baseline-pack "<已验收基线目录>" --candidate-dir "<热修候选目录>" --declaration "<变更声明JSON>" --declaration-sha256 "<声明SHA-256>" --run-dir "<运行输出目录>" [C/D 阶段必传: --scope-version <SHA-256> --handoff-pack <B3包> --references <参考索引> --references-sha256 <SHA-256>]
+npm --prefix standards/one-page run c:hotfix -- --baseline-pack "<已验收基线目录>" --candidate-dir "<热修候选目录>" --declaration "<变更声明JSON>" --declaration-sha256 "<声明SHA-256>" --run-dir "<运行输出目录>" [C/D 阶段必传: --handoff-pack <B3包> --references <参考索引> --references-sha256 <SHA-256>；可选外传 --scope-version <SHA-256> 核对（缺省回退基线 c2-build-meta.json 同值）]
 ```
 
 - **显式变更声明（必填）**：`schema` 为 `onepage-hotfix-declaration/v1`，必须声明 `reason`、`actor`、`stage`、`changedFiles`（非空相对路径清单）以及完整的 `affectedScope`（含 `stage` / `languages` / `ends` / `widths` / `modals`，可选 `domIds` / `assets` / `relatedModules`）。工具逐文件计算基线与候选的字节 `sha256` 差异，与 `changedFiles` 必须精确一一对应；发现未声明修改、未实际变更的虚报路径、符号链接、空文件或低报受影响范围（如改共用 CSS/JS 却漏报端别或语言）立即硬失败。

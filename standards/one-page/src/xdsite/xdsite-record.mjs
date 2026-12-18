@@ -21,6 +21,19 @@ function approvalBody(source, round, evidence, roundDir) {
   const { target,live,deployConfirmation,receipt,confirmation } = Object.fromEntries(names.map((key) => [key,evidence[key].value]));
   need(round.manifest.monolingualPreview !== true, '单语预览轮不能作为终审交付：仅供简中阶段给人看，多语言交付必须先完成 E/F 验包');
   need(equal(round.manifest.binding,source.binding),'部署轮次不绑定当前原成品');
+  if (round.manifest.compression && source.compression) {
+    need(round.manifest.compression.pVersion === source.compression.pVersion, '部署轮次压缩凭证与 P 报告版本不符；必须重新验收');
+    for (const [fromRel, toRel] of Object.entries(round.manifest.compression.mapping ?? {})) {
+      const pImg = source.compression.pImagesByPath?.get(toRel);
+      if (pImg) {
+        const entry = round.manifest.files?.['assets/product/' + toRel];
+        need(
+          entry && entry.bytes === pImg.bytes && entry.sha256 === pImg.sha256 && pImg.from === fromRel,
+          '部署轮次压缩图片与 P 报告 SHA-256 不符：' + toRel + '；必须重新验收',
+        );
+      }
+    }
+  }
   const plan = buildPlan(round,target,live,deployConfirmation);
   const deployment = checkDeployment(plan,receipt,roundDir ? { roundDir } : {});
   const evidenceSha256 = Object.fromEntries(names.map((key) => [key,byteDigest(evidence[key].bytes)]));

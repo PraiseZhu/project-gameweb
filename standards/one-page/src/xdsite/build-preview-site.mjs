@@ -8,7 +8,7 @@ import { inspectAcceptance, previewCases } from '../d-proof.mjs';
 import { checkInputs, equal, fileHashes, need } from '../e-multilang/e-check.mjs';
 import { isolatedOutputRoot } from '../e-multilang/e-build.mjs';
 import { checkFApproved } from '../f-proof.mjs';
-import { byteDigest, endFile, HANDOFF_CONSUMER, PACK_FILES } from '../handoff-check.mjs';
+import { byteDigest, endFile, HANDOFF_CONSUMER, isDigest, PACK_FILES } from '../handoff-check.mjs';
 import { buildDebugUi, compactContract } from '../debug-data.mjs';
 import { recompressWithParams, P_REPORT, P_DEFAULTS } from '../p-compress/p-compress.mjs';
 
@@ -159,10 +159,23 @@ export function inspectSiteSource(options) {
     const pRoot = pEvidenceRoot(options.pRecord);
     const report = JSON.parse(readRegular(pRoot,P_REPORT));
     const { version,subsetText } = report;
-    need(version === options.pVersion && report.schema === 'onepage-p-preview-compress/v1' && report.result?.overBudget === false
+    need(version === options.pVersion && isDigest(version)
+      && sha256Hex({ ...report, version: undefined, subsetText: undefined }) === version
+      && report.schema === 'onepage-p-preview-compress/v1' && report.result?.overBudget === false
       && typeof subsetText === 'string' && subsetText.length > 0,'P 压缩报告版本或内容不符');
     need(report.binding?.pageVersion === binding.pageVersion,'P 报告不绑定当前成品版本');
-    compression = { parameters:report.parameters,subsetText,estimateBytes:report.result.estimateBytes,budgetBytes:report.parameters?.budgetBytes ?? P_DEFAULTS.budgetBytes };
+    compression = {
+      pVersion: version,
+      parameters: report.parameters,
+      subsetText,
+      estimateBytes: report.result.estimateBytes,
+      budgetBytes: report.parameters?.budgetBytes ?? P_DEFAULTS.budgetBytes,
+      pImagesByPath: new Map(
+        (report.images ?? [])
+          .filter((item) => item?.action === 'compressed' && typeof item.path === 'string' && isDigest(item.sha256))
+          .map((item) => [item.path, { from: item.from, bytes: item.bytes, bytesBefore: item.bytesBefore, sha256: item.sha256 }]),
+      ),
+    };
   }
   return { binding,fingerprint,config,samples,root,sources,...(compression ? { compression } : {}),
     ...(monolingual ? { monolingualPreview:true,deferredForeignObligations:overlayObligations ?? [] } : {}) };
@@ -172,6 +185,153 @@ const COMPRESSIBLE_IMAGE = /\.(png|webp)$/i;
 const COMPRESSIBLE_FONT = /\.(ttf|otf|woff|woff2)$/i;
 const COMPRESS_TEXTLIKE = /\.(html|css|js|json|txt|md|svg)$/i;
 const PRUNE_TEXTLIKE = /\.(html|css|js|json|svg|txt)$/i;
+
+function compareWalkOrder(a, b) {
+  const aParts = a.split('/');
+  const bParts = b.split('/');
+  const len = Math.min(aParts.length, bParts.length);
+  for (let i = 0; i < len; i++) {
+    if (aParts[i] !== bParts[i]) return aParts[i] < bParts[i] ? -1 : 1;
+  }
+  return aParts.length - bParts.length;
+}
+
+function orderCompressionRenames(pairs) {
+  const images = pairs.filter(([fromRel]) => COMPRESSIBLE_IMAGE.test(fromRel)).sort((a, b) => compareWalkOrder(a[0], b[0]));
+  const fonts = pairs.filter(([fromRel]) => !COMPRESSIBLE_IMAGE.test(fromRel)).sort((a, b) => compareWalkOrder(a[0], b[0]));
+  return [...images, ...fonts];
+}
+
+function replayCompressTextRewrite(text, orderedPairs) {
+  let out = text;
+  for (const [fromRel, toRel] of orderedPairs) {
+    for (const [needle, replacement] of [[fromRel, toRel], [basename(fromRel), basename(toRel)]]) {
+      if (out.includes(needle)) out = out.split(needle).join(replacement);
+    }
+  }
+  return out;
+}
+
+function computeTextRewritePreserves(beforeText, orderedPairs) {
+  let cur = beforeText;
+  const preserves = {};
+  for (let step = 0; step < orderedPairs.length; step++) {
+    const [fromRel, toRel] = orderedPairs[step];
+    const fromBase = basename(fromRel);
+    const toBase = basename(toRel);
+    const keptOrdinals = [];
+    if (cur.includes(toBase)) {
+      let idx = 0;
+      let postOrdinal = 0;
+      while (idx < cur.length) {
+        const fromPos = cur.indexOf(fromBase, idx);
+        const toPos = cur.indexOf(toBase, idx);
+        if (fromPos < 0 && toPos < 0) break;
+        if (fromPos >= 0 && (toPos < 0 || fromPos < toPos)) {
+          idx = fromPos + fromBase.length;
+          postOrdinal += 1;
+        } else {
+          keptOrdinals.push(postOrdinal);
+          idx = toPos + toBase.length;
+          postOrdinal += 1;
+        }
+      }
+    }
+    if (keptOrdinals.length) preserves[String(step)] = keptOrdinals;
+    for (const [needle, replacement] of [[fromRel, toRel], [fromBase, toBase]]) {
+      if (cur.includes(needle)) cur = cur.split(needle).join(replacement);
+    }
+  }
+  return Object.keys(preserves).length ? preserves : null;
+}
+
+function reverseCompressTextRewrite(actualText, orderedPairs, preserveByStep = null) {
+  let cur = actualText;
+  for (let step = orderedPairs.length - 1; step >= 0; step--) {
+    const [fromRel, toRel] = orderedPairs[step];
+    const fromBase = basename(fromRel);
+    const toBase = basename(toRel);
+    const preserveList = preserveByStep?.[String(step)];
+    if (preserveList !== undefined) {
+      need(
+        Array.isArray(preserveList) && preserveList.every((n) => Number.isSafeInteger(n) && n >= 0),
+        '压缩文本改写保留位置证明格式非法；必须重新验收',
+      );
+    }
+    const preserveSet = preserveList ? new Set(preserveList) : null;
+    if (!cur.includes(toBase)) continue;
+    if (!preserveSet || preserveSet.size === 0) {
+      cur = cur.split(toBase).join(fromBase);
+      continue;
+    }
+    let out = '';
+    let idx = 0;
+    let ordinal = 0;
+    while (idx < cur.length) {
+      const pos = cur.indexOf(toBase, idx);
+      if (pos < 0) {
+        out += cur.slice(idx);
+        break;
+      }
+      out += cur.slice(idx, pos);
+      out += preserveSet.has(ordinal) ? toBase : fromBase;
+      idx = pos + toBase.length;
+      ordinal += 1;
+    }
+    cur = out;
+  }
+  return cur;
+}
+
+function isValidWebpBytes(bytes) {
+  return Buffer.isBuffer(bytes)
+    && bytes.length >= 12
+    && bytes.subarray(0, 4).toString('ascii') === 'RIFF'
+    && bytes.subarray(8, 12).toString('ascii') === 'WEBP'
+    && bytes.readUInt32LE(4) + 8 === bytes.length;
+}
+
+function verifyCompressedAssetManifest(productDir, actualProductFiles, bindingProductFiles, mapping) {
+  if (!Object.hasOwn(actualProductFiles, 'assets/manifest.json')) return null;
+  const manifestBytes = readRegular(productDir, 'assets/manifest.json');
+  const parsed = JSON.parse(manifestBytes.toString('utf8'));
+  const { version, ...body } = parsed;
+  need(
+    isDigest(version) && version === sha256Hex(body),
+    '压缩副本 assets/manifest.json 自校验摘要不符；必须重新验收',
+  );
+  const mappedFromByTarget = new Map(Object.entries(mapping).map(([fromRel, toRel]) => [toRel, fromRel]));
+  const byPath = new Map();
+  for (const list of [parsed.assets ?? [], parsed.fonts ?? []]) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      if (!item || typeof item.path !== 'string') continue;
+      byPath.set(item.path, item);
+      if (Object.hasOwn(actualProductFiles, item.path)) {
+        const disk = actualProductFiles[item.path];
+        const mappedFrom = mappedFromByTarget.get(item.path);
+        const matchesDisk = item.bytes === disk.bytes && item.sha256 === disk.sha256;
+        // 跨扩展名重命名（from !== to）时，p-compress 会先按文本把 assets/manifest.json 里的旧路径替换为新路径，
+        // 导致未标记 pCompressed 的条目可能保留原绑定文件的 bytes/sha256；原地重压（from === to）与未重命名条目必须严格匹配磁盘。
+        const orig = mappedFrom && mappedFrom !== item.path ? bindingProductFiles[mappedFrom] : null;
+        const matchesRenamedOrig = !item.pCompressed && orig && item.bytes === orig.bytes && item.sha256 === orig.sha256;
+        need(
+          matchesDisk || matchesRenamedOrig,
+          `压缩副本 assets/manifest.json 条目与磁盘 SHA-256 不符：${item.path}；必须重新验收`,
+        );
+      }
+    }
+  }
+  if (Object.keys(mapping).length === 0 && !parsed.pCompressed) {
+    const orig = bindingProductFiles['assets/manifest.json'];
+    const actual = actualProductFiles['assets/manifest.json'];
+    need(
+      orig && actual.bytes === orig.bytes && actual.sha256 === orig.sha256,
+      '压缩副本中未发生重压的 assets/manifest.json 发生字节漂移；必须重新验收',
+    );
+  }
+  return { parsed, byPath };
+}
 
 function legalCompressionRename(fromRel, toRel) {
   if (typeof fromRel !== 'string' || typeof toRel !== 'string') return false;
@@ -345,12 +505,59 @@ function verifyBoundProductFiles(roundDir, manifest, roundFiles) {
     throw new Error(`压缩副本与原绑定页面结构不一致（${detail}）；必须重新验收`);
   }
 
-  const rewriteNeedles = renamedPairs.flatMap(([, toRel]) => [toRel, basename(toRel)]);
+  const orderedRenames = orderCompressionRenames(renamedPairs);
+  const assetManifestInfo = verifyCompressedAssetManifest(productDir, actualProductFiles, bindingProductFiles, mapping);
+  const textRewritePreserves = compression.textRewritePreserves ?? null;
+  if (textRewritePreserves !== null) {
+    need(
+      typeof textRewritePreserves === 'object' && !Array.isArray(textRewritePreserves),
+      '压缩文本改写证明格式非法；必须重新验收',
+    );
+  }
+  const inPlaceProofs = compression.inPlaceProofs ?? null;
+  if (inPlaceProofs !== null) {
+    need(typeof inPlaceProofs === 'object' && !Array.isArray(inPlaceProofs), '原地压缩证明格式非法；必须重新验收');
+  }
+
   for (const [rel, actualMeta] of Object.entries(actualProductFiles)) {
-    if (mappedTargets.has(rel) || rel === 'assets/manifest.json') continue;
+    if (rel === 'assets/manifest.json') continue;
+    const mappedFrom = mappedTargets.get(rel);
+    if (mappedFrom !== undefined) {
+      // 跨扩展名重命名（.png -> .webp / font -> .pack.woff2）与原地重压（.webp -> .webp）分开核验
+      if (mappedFrom !== rel) continue;
+      // 原地压缩（from === to）绝不跳过校验：仅允许 .webp 且必须严格缩小、有效 WEBP 容器、具备 P 压缩绑定证明
+      const origMeta = bindingProductFiles[rel];
+      need(origMeta && rel.toLowerCase().endsWith('.webp'), `原地压缩映射仅允许原绑定 .webp 文件：${rel}；必须重新验收`);
+      need(
+        actualMeta.bytes < origMeta.bytes && actualMeta.sha256 !== origMeta.sha256,
+        `原地压缩产物未发生有效体积缩减（禁止同长度/1字节篡改绕过）：${rel}；必须重新验收`,
+      );
+      const diskBytes = readRegular(productDir, rel);
+      need(isValidWebpBytes(diskBytes), `原地压缩产物不是有效 WEBP 图像：${rel}；必须重新验收`);
+      need(
+        isDigest(compression.pVersion) && inPlaceProofs && Object.hasOwn(inPlaceProofs, rel),
+        `原地压缩映射缺少已验 P 报告凭证（pVersion/inPlaceProofs）：${rel}；必须重新验收`,
+      );
+      const proof = inPlaceProofs[rel];
+      need(
+        proof && typeof proof === 'object' && !Array.isArray(proof)
+        && proof.bytesBefore === origMeta.bytes && proof.sha256Before === origMeta.sha256
+        && proof.bytes === actualMeta.bytes && proof.sha256 === actualMeta.sha256,
+        `原地压缩证明与原绑定或磁盘 SHA-256 不一致：${rel}；必须重新验收`,
+      );
+      if (assetManifestInfo?.byPath.has(rel)) {
+        const item = assetManifestInfo.byPath.get(rel);
+        need(
+          item.pCompressed === true && item.bytes === actualMeta.bytes && item.sha256 === actualMeta.sha256,
+          `原地压缩产物与 assets/manifest.json 的 pCompressed 记录不符：${rel}；必须重新验收`,
+        );
+      }
+      continue;
+    }
+
     const origMeta = bindingProductFiles[rel];
     need(origMeta, `压缩副本包含未绑定路径：${rel}；必须重新验收`);
-    const mayRewriteText = rewriteNeedles.length > 0 && COMPRESS_TEXTLIKE.test(rel);
+    const mayRewriteText = orderedRenames.length > 0 && COMPRESS_TEXTLIKE.test(rel);
     if (!mayRewriteText) {
       need(
         actualMeta.bytes === origMeta.bytes && actualMeta.sha256 === origMeta.sha256,
@@ -359,11 +566,19 @@ function verifyBoundProductFiles(roundDir, manifest, roundFiles) {
       continue;
     }
     if (actualMeta.bytes !== origMeta.bytes || actualMeta.sha256 !== origMeta.sha256) {
-      const text = readRegular(productDir, rel).toString('utf8');
-      const referencesRenamed = rewriteNeedles.some((needle) => text.includes(needle));
+      const actualBytes = readRegular(productDir, rel);
+      const actualText = actualBytes.toString('utf8');
+      const preserveByStep = textRewritePreserves?.[rel] ?? null;
+      const recoveredText = reverseCompressTextRewrite(actualText, orderedRenames, preserveByStep);
+      const recoveredBytes = Buffer.from(recoveredText, 'utf8');
       need(
-        referencesRenamed,
-        `压缩副本中未命中重命名引用的文本文件发生字节漂移：${rel}；必须重新验收`,
+        recoveredBytes.length === origMeta.bytes && byteDigest(recoveredBytes) === origMeta.sha256,
+        `压缩副本中文本文件与原绑定 SHA-256 确定性重放不符（禁止自洽篡改）：${rel}；必须重新验收`,
+      );
+      const expectedCompressed = Buffer.from(replayCompressTextRewrite(recoveredText, orderedRenames), 'utf8');
+      need(
+        expectedCompressed.equals(actualBytes),
+        `压缩副本中文本文件未严格遵循确定性引用替换规则：${rel}；必须重新验收`,
       );
     }
   }
@@ -429,6 +644,12 @@ export function buildPreviewSite(options) {
       if (source.compression) {
         const productDir = join(scratch,'assets/product');
         const beforeCompress = fileHashes(productDir);
+        const beforeTexts = new Map();
+        for (const rel of Object.keys(beforeCompress)) {
+          if (COMPRESS_TEXTLIKE.test(rel) && rel !== 'assets/manifest.json') {
+            beforeTexts.set(rel, readRegular(productDir, rel).toString('utf8'));
+          }
+        }
         const plannedTargets = new Map();
         for (const rel of Object.keys(beforeCompress)) {
           let target = rel;
@@ -445,6 +666,7 @@ export function buildPreviewSite(options) {
         recompressWithParams(productDir,{ parameters:source.compression.parameters,subsetText:source.compression.subsetText },{ python:options.python });
         const afterCompress = fileHashes(productDir);
         const mapping = {};
+        const inPlaceProofs = {};
         for (const rel of Object.keys(beforeCompress)) {
           if (COMPRESSIBLE_IMAGE.test(rel)) {
             const target = rel.replace(COMPRESSIBLE_IMAGE, '.webp');
@@ -452,6 +674,19 @@ export function buildPreviewSite(options) {
               mapping[rel] = target;
             } else if (target === rel && Object.hasOwn(afterCompress, rel) && afterCompress[rel].sha256 !== beforeCompress[rel].sha256) {
               mapping[rel] = rel;
+              const pImg = source.compression.pImagesByPath?.get(rel);
+              if (pImg) {
+                need(
+                  afterCompress[rel].bytes === pImg.bytes && afterCompress[rel].sha256 === pImg.sha256,
+                  `原地压缩产物与 P 报告记录不一致：${rel}；必须重新验收`,
+                );
+              }
+              inPlaceProofs[rel] = {
+                bytesBefore: beforeCompress[rel].bytes,
+                sha256Before: beforeCompress[rel].sha256,
+                bytes: afterCompress[rel].bytes,
+                sha256: afterCompress[rel].sha256,
+              };
             }
           } else if (COMPRESSIBLE_FONT.test(rel) && !rel.endsWith('.pack.woff2') && !rel.endsWith('.license.txt')) {
             const target = rel.replace(COMPRESSIBLE_FONT, '') + '.pack.woff2';
@@ -460,15 +695,28 @@ export function buildPreviewSite(options) {
             }
           }
         }
+        const orderedRenames = orderCompressionRenames(Object.entries(mapping).filter(([fromRel, toRel]) => fromRel !== toRel));
+        const textRewritePreserves = {};
+        if (orderedRenames.length) {
+          for (const [rel, beforeText] of beforeTexts) {
+            if (!Object.hasOwn(afterCompress, rel)) continue;
+            if (afterCompress[rel].sha256 === beforeCompress[rel].sha256 && afterCompress[rel].bytes === beforeCompress[rel].bytes) continue;
+            const preserves = computeTextRewritePreserves(beforeText, orderedRenames);
+            if (preserves) textRewritePreserves[rel] = preserves;
+          }
+        }
         const actualBytes = Object.values(afterCompress).reduce((sum, entry) => sum + entry.bytes, 0);
         need(actualBytes <= source.compression.estimateBytes && actualBytes <= source.compression.budgetBytes,
           'XD Site 重压结果超出 P 预估或预算：实际 ' + actualBytes + '，预估 ' + source.compression.estimateBytes + '，预算 ' + source.compression.budgetBytes);
         compressionEvidence = {
+          pVersion: source.compression.pVersion,
           estimateBytes:source.compression.estimateBytes,
           budgetBytes:source.compression.budgetBytes,
           actualBytes,
           parameters:source.compression.parameters,
           mapping,
+          ...(Object.keys(inPlaceProofs).length ? { inPlaceProofs } : {}),
+          ...(Object.keys(textRewritePreserves).length ? { textRewritePreserves } : {}),
           ...(pruned.length ? { pruned } : {}),
         };
       }
