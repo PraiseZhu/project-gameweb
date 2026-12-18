@@ -524,3 +524,76 @@ test('P：超过 MAX_PATH 的深路径图片压缩不静默失败（扩展路径
   const facts2 = JSON.parse(cov);
   assert.equal(facts2.required, 3, '深路径字符文件必须可读');
 });
+
+// ── DLL_INIT_FAILED 窄门重试 + 壳层 fallback 驱动（2026-12-15 Lead 裁定）──
+import { drivePythonSpawn } from '../src/p-compress/p-compress.mjs';
+
+const DLL_FAIL = 3221225794;
+const okResult = { status: 0, stdout: '{}' };
+const noSleep = () => {};
+
+test('驱动：直接 spawn 首次成功不重试不进 fallback', () => {
+  const calls = { direct: 0, shell: 0 };
+  const { result, directAttempts, fallbackAttempts } = drivePythonSpawn(
+    () => { calls.direct++; return okResult; },
+    () => { calls.shell++; return okResult; },
+    { sleep: noSleep });
+  assert.equal(result.status, 0);
+  assert.equal(directAttempts, 1);
+  assert.equal(fallbackAttempts, 0);
+  assert.equal(calls.shell, 0);
+});
+
+test('驱动：DLL_INIT_FAILED 重试到成功为止，不进 fallback', () => {
+  let count = 0;
+  const { result, directAttempts, fallbackAttempts } = drivePythonSpawn(
+    () => { count++; return count < 4 ? { status: DLL_FAIL } : okResult; },
+    () => okResult,
+    { sleep: noSleep });
+  assert.equal(result.status, 0);
+  assert.equal(directAttempts, 4);
+  assert.equal(fallbackAttempts, 0);
+});
+
+test('驱动：直 spawn 耗尽后启用壳层 fallback，壳层成功即放行', () => {
+  let shellCalls = 0;
+  const { result, directAttempts, fallbackAttempts } = drivePythonSpawn(
+    () => ({ status: DLL_FAIL }),
+    () => { shellCalls++; return shellCalls < 2 ? { status: DLL_FAIL } : okResult; },
+    { sleep: noSleep });
+  assert.equal(result.status, 0);
+  assert.equal(directAttempts, 8);
+  assert.equal(fallbackAttempts, 2);
+});
+
+test('驱动：壳层 fallback 也耗尽，最后一次失败原样返回（由调用方 requireP 拦截）', () => {
+  const { result, directAttempts, fallbackAttempts } = drivePythonSpawn(
+    () => ({ status: DLL_FAIL }),
+    () => ({ status: DLL_FAIL }),
+    { sleep: noSleep });
+  assert.equal(result.status, DLL_FAIL);
+  assert.equal(directAttempts, 8);
+  assert.equal(fallbackAttempts, 3);
+});
+
+test('驱动：非 DLL 退出码（如真实编码失败 2）不重试不进 fallback，原样暴露', () => {
+  const calls = { direct: 0, shell: 0 };
+  const { result, directAttempts, fallbackAttempts } = drivePythonSpawn(
+    () => { calls.direct++; return { status: 2, stderr: 'real error' }; },
+    () => { calls.shell++; return okResult; },
+    { sleep: noSleep });
+  assert.equal(result.status, 2);
+  assert.equal(directAttempts, 1);
+  assert.equal(fallbackAttempts, 0);
+  assert.equal(calls.shell, 0);
+});
+
+test('驱动：直 spawn 途中转成其他失败码立即停止重试（不混用 DLL 退避）', () => {
+  let count = 0;
+  const { result, directAttempts } = drivePythonSpawn(
+    () => { count++; return count < 3 ? { status: DLL_FAIL } : { status: 1 }; },
+    () => okResult,
+    { sleep: noSleep });
+  assert.equal(result.status, 1);
+  assert.equal(directAttempts, 3);
+});

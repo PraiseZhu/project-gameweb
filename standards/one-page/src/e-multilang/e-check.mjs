@@ -208,6 +208,86 @@ export function languageFilterCases({ fields, samples, config, meta, lang }) {
   return cases;
 }
 
+// cn 墨迹槽位测量（2026-12-17 对称分栏裁定）：稿面真实几何里 copy 的盒位由
+// grid/flex 摊平链推导，设计 x 与 css x 不是原点一致的线性映射——居中 pass 不能
+// 用设计坐标直接换算期望 css 中心。cn 成品的墨迹中心就是设计师意图槽位：
+// 在 cn 页实测墨迹中心（比例随视口线性缩放，1280/1920 实证一致），外语行墨迹
+// 中心对齐同 DOM 的 cn 槽位（按墨迹不按文本框）。
+export async function measureCnSlots(browser, root, ids, width = 1280) {
+  if (!ids.length) return {};
+  const server = createSafeStaticServer(root);
+  const origin = await server.listen();
+  try {
+    const context = await browser.newContext({ viewport: { width, height: 720 }, serviceWorkers: 'block' });
+    try {
+      await context.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+      const page = await context.newPage();
+      await page.goto(origin + '/cn.html');
+      await page.evaluate(() => document.fonts.ready.then(() => undefined));
+      return await page.evaluate((targets) => {
+        const out = {};
+        for (const id of targets) {
+          const el = document.getElementById(id);
+          if (!el || !el.getClientRects().length || el.closest('[hidden],[inert]')) continue;
+          const range = document.createRange();
+          range.selectNodeContents(el.querySelector('[data-slogan-ink]') ?? el);
+          const ink = range.getBoundingClientRect();
+          out[id] = { cx: (ink.left + ink.right) / 2, width: ink.width };
+        }
+        return out;
+      }, ids);
+    } finally { await context.close(); }
+  } finally { await server.close(); }
+}
+
+// flex 说明区钉底缘测量（2026-12-17 Lead 裁定第 3 条）：
+// 量每个 flex frame 的内容底缘（cn 页同槽位末行 copy 底缘做基准槽位）。
+// 必须走真实交互路径打开弹窗（点击日历按钮）——强制显隐的弹窗不经过运行时定位，
+// 几何与真实打开态不同，量不出有效偏差（v34 实证）。
+export async function measureFlexPin(browser, root, page, targets, width = 1280, height = 720) {
+  // targets: [{ frameId, cnCopyId, end }] —— 外语页按 frameId 查 wrapper，cn 页按 cnCopyId 查末行 copy
+  if (!targets.length) return {};
+  const server = createSafeStaticServer(root);
+  const origin = await server.listen();
+  try {
+    const context = await browser.newContext({ viewport: { width, height }, serviceWorkers: 'block' });
+    try {
+      await context.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+      const pg = await context.newPage();
+      pg.setDefaultTimeout(6000);
+      await pg.goto(origin + '/' + page + '.html');
+      await pg.waitForTimeout(1100);
+      // 真实打开日历订阅弹窗：与截图链同径
+      await pg.evaluate(() => {
+        const btns = [...document.querySelectorAll('button[data-action]')];
+        const cal = btns.find((b) => b.getClientRects().length && !b.closest('[hidden],[inert]') && /日历|日曆/.test(b.getAttribute('aria-label') ?? ''));
+        if (cal) { cal.scrollIntoView({ block: 'center' }); cal.click(); }
+      });
+      await pg.waitForTimeout(600);
+      await pg.evaluate(() => document.fonts.ready.then(() => undefined));
+      return await pg.evaluate((items) => {
+        const out = {};
+        for (const item of items) {
+          const wrapper = document.querySelector('[data-flex-frame="' + item.frameId + '"]');
+          const copy = document.getElementById(item.cnCopyId);
+          const outOfView = (el) => { const r = el.getBoundingClientRect(); return r.bottom < -1 || r.top > innerHeight + 1; };
+          // pc / mobile 各弹窗在对应 device 分支；当前视口下非活跃端的弹窗不在视口内，跳过
+          for (const [kind, el] of [['wrapper', wrapper], ['copy', copy]]) {
+            if (!el || !el.getClientRects().length) continue;
+            if (outOfView(el)) continue;
+            const range = document.createRange();
+            range.selectNodeContents(el.querySelector('[data-slogan-ink]') ?? el);
+            const ink = range.getBoundingClientRect();
+            out[item.frameId] = { bottom: Math.max(el.getBoundingClientRect().bottom, ink.bottom), kind };
+            break;
+          }
+        }
+        return out;
+      }, targets);
+    } finally { await context.close(); }
+  } finally { await server.close(); }
+}
+
 export async function measureLocale(browser, root, locale, meta, capture) {
   const server = createSafeStaticServer(root);
   const origin = await server.listen();
@@ -259,28 +339,40 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               const ink = range.getBoundingClientRect();
               // pointer-events:none 的 copy 永远不进 elementsFromPoint 命中栈（真数据 copy-982664fd9a9ce026
               // 被误判遮挡）——与 C3 同型：探测前临时开命中，栈里命中元素自身即未被遮挡。
-              const occluded = (() => {
+              const occlusionFacts = (() => {
                 const pe = item.style.getPropertyValue('pointer-events');
                 const priority = item.style.getPropertyPriority('pointer-events');
                 item.style.setProperty('pointer-events', 'auto', 'important');
                 try {
-                  return [...range.getClientRects()].some((rect) => {
+                  let total = 0, covered = 0, coveredOutside = 0;
+                  const ownBox = item.getBoundingClientRect();
+                  for (const rect of range.getClientRects()) {
                     const x = (rect.left + rect.right) / 2;
                     const y = (rect.top + rect.bottom) / 2;
-                    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return false;
+                    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) continue;
+                    total += 1;
+                    let hitCovered = false;
                     for (const hit of document.elementsFromPoint(x,y)) {
-                      if (item.contains(hit) || hit.contains(item)) return false;
+                      if (item.contains(hit) || hit.contains(item)) { hitCovered = false; break; }
                       const paint = getComputedStyle(hit);
                       if (Number(paint.opacity) > 0 && (hit.matches('img,svg,video,canvas,button,input') || paint.backgroundImage !== 'none'
-                        || !['transparent','rgba(0, 0, 0, 0)'].includes(paint.backgroundColor))) return true;
+                        || !['transparent','rgba(0, 0, 0, 0)'].includes(paint.backgroundColor))) { hitCovered = true; break; }
                     }
-                    return false;
-                  });
+                    if (hitCovered) {
+                      covered += 1;
+                      // 墨迹超出自身盒外的被遮（2026-12-16 组级闸细化）：溢出驱动遮挡——
+                      // 行数超出 cn 行数后溢出盒外的墨行压到邻居。盒内被遮才是 z 序问题。
+                      if (rect.bottom > ownBox.bottom + 1 || rect.top < ownBox.top - 1
+                        || rect.right > ownBox.right + 1 || rect.left < ownBox.left - 1) coveredOutside += 1;
+                    }
+                  }
+                  return { occluded: covered > 0, occludedRects: covered, occludedOutsideRects: coveredOutside, visibleRects: total };
                 } finally {
                   if (!pe && !priority) item.style.removeProperty('pointer-events');
                   else item.style.setProperty('pointer-events', pe, priority);
                 }
               })();
+              const occluded = occlusionFacts.occluded;
               const fontPx = Number.parseFloat(style.fontSize);
               const rootPx = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
               const unit = rootPx / 200;
@@ -292,11 +384,42 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               const fontLoaded = row.untranslated || [...document.fonts].some((face) => style.fontFamily.includes(face.family) && face.status === 'loaded');
               // 适配链 box-grow 生效的行，溢出阈值按设计上限（ceiling）量，不按原设计盒
               //（2026-12-13 用户决定：上限内撑大是设计稿明示空间）。未撑的行仍按设计盒。
-              const limitW = (row.grown && row.ceiling?.w != null ? row.ceiling.w : row.box?.w) ?? Infinity;
-              const limitH = (row.grown && row.ceiling?.h != null ? row.ceiling.h : row.box?.h) ?? Infinity;
-              return [{ ...row, fontPx, unit, designFontPx, fontLoaded, occluded, overflow:ink.width > limitW * unit + 1
-                || ink.height > limitH * unit + 1 || item.scrollWidth > item.clientWidth + 1
-                || ink.left < -1 || ink.right > innerWidth + 1 || box.x < -1 || box.right > innerWidth + 1 }];
+              // HUG 行（2026-12-15 Lead 裁定）：宽度上限恒取包络上限——HUG 就是稿上
+              // 明说可以长，不依赖 box-grow 是否已应用（未撑时简中快照宽同样不是硬顶，
+              // 但用 ceiling 而非 Infinity 保证不越过 FIXED 祖先与相邻占位）。
+              const hugged = row.hug?.maxWidth != null;
+              // 实例行用变体框时 ceiling 与 hug 不同源（cn 边距推导被变体框否决）——
+              // hugged 恒真只在其上限确实并进 ceiling 的行成立：ceiling.w 大于 hug 推导
+              // 说明设计师显式放行，等于变体框上限；ceiling.w == hug.maxWidth 说明 hug 生效。
+              // 无 ceiling 时 FIXED 语义不变。
+              const hugEffective = hugged && row.ceiling?.w != null;
+              const limitW = ((row.grown || hugEffective) && row.ceiling?.w != null ? row.ceiling.w : row.box?.w) ?? Infinity;
+              const limitH = ((row.grown || hugged) && row.ceiling?.h != null ? row.ceiling.h : row.box?.h) ?? Infinity;
+              // 位置越界（2026-12-17 Lead「闸为什么放行」终审修复）：居中增长（direction both）
+              // 的行，墨迹绕盒中心对称外扩——宽度达标不代表没越过较近一侧边界。上限的含义
+              // 是「离中心±maxWidth/2 以内」，墨迹任一侧超出即排版失败。实证：pc 时间组
+              // en 标题单行 534 设计宽 < 未收紧上限 687 放行，但 ink 中心偏包络右侧，
+              // 两标题墨迹在中线相碰 25px，宽度闸全程绿灯。
+              const centerBreach = (() => {
+                if (row.hug?.direction !== 'both' || row.hug?.maxWidth == null) return false;
+                const inkCx = (ink.left + ink.right) / 2;
+                const boxCx = box.x + box.width / 2;
+                const half = row.hug.maxWidth * unit / 2;
+                return inkCx - boxCx !== 0 && Math.abs(inkCx - boxCx) > 1 && (ink.width / 2 + Math.abs(inkCx - boxCx)) > half + 1;
+              })();
+              const overflowW = !row.flexAuto && (ink.width > limitW * unit + 1 || item.scrollWidth > item.clientWidth + 1
+                || centerBreach
+                || ink.left < -1 || ink.right > innerWidth + 1 || box.x < -1 || box.right > innerWidth + 1);
+              // flexAuto 行（弹窗 flex frame 内，2026-12-17 Lead (c) 裁定）：flex 自然换行
+              // + HUG 高度合法增长，宽高溢出判定豁免；遮挡判定照常保留。
+              const overflowH = !row.flexAuto && ink.height > limitH * unit + 1;
+              return [{ ...row, fontPx, unit, designFontPx, fontLoaded, occluded,
+                occludedRects: occlusionFacts.occludedRects, occludedOutsideRects: occlusionFacts.occludedOutsideRects,
+                visibleRects: occlusionFacts.visibleRects,
+                // 墨迹绝对位置（css px，当前视口）：对称分栏居中 pass 用墨迹中心与
+                // 分隔线/条带边缘的偏差算 margin 偏移（按墨迹不按文本框居中）。
+                inkLeft: ink.left, inkRight: ink.right, inkWidth: ink.width, inkTop: ink.top, inkHeight: ink.height, inkLines: range.getClientRects().length,
+                overflowW, overflowH, overflow:overflowW || overflowH }];
             });
           }, locale.rows.filter((row) => row.end === end));
           results.push({ end, width, height, state, rows:facts });
@@ -311,7 +434,10 @@ export async function measureLocale(browser, root, locale, meta, capture) {
             const actions = await device.locator('[data-action]').evaluateAll((nodes) => nodes.flatMap((node) => {
               const action = window.OnePageConfig.actions[node.dataset.originalAction ?? node.id];
               // 语言分流弹层按 config.language 解析目标；未命中即该语言无动作（issue #231）。
-              const target = action?.langTargets ? action.langTargets[window.OnePageConfig.language] ?? null : action?.targets?.[0];
+              // config.language 是 BCP-47、langTargets 键是五码——与运行时同型归一（2026-12-17）。
+              const langNorm = { 'zh-tw': 'tw', ko: 'kr', 'zh-cn': 'cn', ja: 'jp', en: 'en' }[String(window.OnePageConfig.language ?? '').toLowerCase()]
+                ?? String(window.OnePageConfig.language ?? '').toLowerCase().slice(0, 2);
+              const target = action?.langTargets ? action.langTargets[window.OnePageConfig.language] ?? action.langTargets[langNorm] ?? null : action?.targets?.[0];
               const bounds = node.getBoundingClientRect();
               const cropped = bounds.bottom < -1 || bounds.top > innerHeight + 1 || bounds.right < -1 || bounds.left > innerWidth + 1;
               return !cropped && !node.closest('[hidden],[inert]') && node.getClientRects().length && ['open-modal','open-menu','toggle-menu'].includes(action?.type)

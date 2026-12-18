@@ -1,0 +1,127 @@
+// 弹窗内 auto-layout frame 的 flex 原生渲染（2026-12-17 Lead (c) 裁定）。
+// 简中成品里这些「无角色普通 frame」编译时被压平——children 直接摊进 grp/grid 一层
+// 叠放，外语译文 2-3 倍长时装不下（叠字、超弹窗）。外语页在 DOM 上把 children 包回
+// <div class="flex-frame"> wrapper，用 CSS flex 原生语义排版：自然换行 + HUG 高度，
+// 底缘钉在设计位置向上长。BOTTOM 锚定 margin 上移方案整体废除。
+import { pageDomId } from './locale-variant-dom.mjs';
+import { localeSelector } from './locale-css-fit.mjs';
+
+const LAYOUT_MODES = new Set(['VERTICAL', 'HORIZONTAL']);
+
+function isInsideInstance(node) {
+  // 实例子节点 id 以 I 开头（I<实例>;<母版>）——实例内部已由变体注入/簇布局处理。
+  return typeof node?.id === 'string' && node.id.startsWith('I');
+}
+
+/**
+ * 收集弹窗内被编译压平的 auto-layout frame。
+ * 命中条件（a-e 全满足）：
+ *  (a) type=FRAME；(b) layout.layoutMode ∈ VERTICAL/HORIZONTAL；
+ *  (c) ancestorIds 链上有 role='modal' 的节点；(d) 不在 INSTANCE 内部；
+ *  (e) 自身无编译角色（node.role 为空——编译压平的普通 frame）。
+ * @param {object} input { end, inventory, byId }
+ * @returns 每个命中 frame 的检测记录（frameId/layout/box/grpBox/children/domIds）。
+ */
+export function collectModalFlexFrames({ end, inventory, byId }) {
+  const nodes = byId instanceof Map ? [...byId.values()] : (inventory?.nodes ?? []);
+  const lookup = byId instanceof Map ? byId : new Map(nodes.map((node) => [node.id, node]));
+  const out = [];
+  for (const node of nodes) {
+    if (node?.type !== 'FRAME') continue;
+    if (!LAYOUT_MODES.has(node.layout?.layoutMode)) continue;
+    if (isInsideInstance(node)) continue;
+    if (node.role) continue;
+    // (c) ancestorIds 链上有 role='modal'——ancestorIds 由近及远（父在前）。
+    const ancestors = (node.ancestorIds ?? []).map((id) => lookup.get(id)).filter(Boolean);
+    if (!ancestors.some((ancestor) => ancestor.role === 'modal')) continue;
+    // grpBox：最近 role='grp' 或 'modal' 的祖先 box。ancestorIds 由远及近
+    //（页框在前、直接父在后——实证 frame 12354 的链是 [页框, modal, grp]），
+    // find 会命中 modal 而非 grp，margin 坐标系错位 0.88rem 致内容溢出。倒序取最近。
+    const grpAncestor = [...ancestors].reverse().find((ancestor) => ancestor.role === 'grp' || ancestor.role === 'modal');
+    if (!grpAncestor?.box) continue;
+    // 直接 children（含实例子节点原始 id）。
+    const directChildren = nodes.filter((item) => item.parentId === node.id);
+    if (!directChildren.length) continue;
+    const childDomIds = directChildren.map((child) => pageDomId(end, child));
+    out.push({
+      frameId: node.id,
+      end,
+      layoutMode: node.layout.layoutMode,
+      layoutSizingHorizontal: node.layout.layoutSizingHorizontal ?? null,
+      itemSpacing: node.layout.itemSpacing ?? 0,
+      counterAxisAlignItems: node.layout.counterAxisAlignItems ?? null,
+      primaryAxisAlignItems: node.layout.primaryAxisAlignItems ?? null,
+      box: node.box,
+      grpBox: grpAncestor.box,
+      directChildIds: directChildren.map((child) => child.id),
+      childDomIds,
+      children: directChildren.map((child) => ({
+        id: child.id, domId: pageDomId(end, child), role: child.role ?? null,
+        type: child.type, name: child.name ?? '', box: child.box ?? null,
+        layoutSizingHorizontal: child.layout?.layoutSizingHorizontal ?? null,
+        text: child.type === 'TEXT' || child.role === 'copy',
+        btn: child.role === 'btn' || /^btn\//.test(child.name ?? ''),
+      })),
+    });
+  }
+  return out;
+}
+
+const rem = (designPx) => (designPx / 200).toFixed(6).replace(/0+$/, '').replace(/\.$/, '.0') + 'rem';
+
+/**
+ * 对一个 flex frame 生成外语页 CSS 规则（locale.rules 直接收录）。
+ * wrapper：flex 列排、钉设计位、margin-bottom 负值把底缘钉在设计稿底缘（HUG 向上长）。
+ * justify-self 统一 start + 稿面 margin-left（FIXME 裁定：frame 有固定稿面位置，
+ * 不需要重居中；counterAxisAlignItems=CENTER 只影响 children 的 align-self）。
+ * children：清零绝对定位 margin，文本 child 换行+HUG，btn child 只清零 margin。
+ */
+export function flexFrameRules(tag, frame) {
+  const rules = [];
+  const cls = 'flex-frame-' + String(frame.frameId).replace(/:/g, '_');
+  const { box, grpBox } = frame;
+  // HUG frame 不冻结稿宽（2026-12-18 kr 手机端预约弹窗实证）：稿上 HUG 宽度是
+  // Figma 字体下的内容宽快照，浏览器字体度量天然偏差几个像素——冻结稿宽 +
+  // FILL 子文本 flex 收缩 = 原文也强制换行折行重叠（稿上明明是单行）。
+  // width:auto + max-width:100% 让行按内容自然宽（与 Figma HUG 语义一致），
+  // 容器剩余空间仍是硬顶。FIXED frame 照旧冻结（宽度是稿面事实不是快照）。
+  const hugHorizontal = frame.layoutSizingHorizontal === 'HUG';
+  const wrapper = [
+    'display:flex',
+    'flex-direction:' + (frame.layoutMode === 'HORIZONTAL' ? 'row' : 'column'),
+    'gap:' + rem(frame.itemSpacing ?? 0),
+    'grid-area:1/1',
+    'align-self:start',
+    'justify-self:start',
+    hugHorizontal ? 'width:auto' : 'width:' + rem(box.w),
+    'max-width:100%',
+    'margin-left:' + rem(box.x - grpBox.x),
+    '--flex-margin-top:' + rem(box.y - grpBox.y) + ';margin-top:var(--flex-margin-top)',
+  ];
+  rules.push('html:lang(' + tag + ') .flex-frame.' + cls + '{' + wrapper.join(';') + '}');
+  const centerChildren = frame.counterAxisAlignItems === 'CENTER';
+  for (const child of frame.children ?? []) {
+    const parts = ['margin-left:0', 'margin-top:0', 'margin-bottom:0',
+      'align-self:' + (centerChildren ? 'center' : 'stretch')];
+    if (child.text) {
+      parts.push('white-space:pre-wrap', 'height:auto');
+      // 文本宽按 layoutSizingHorizontal 分三档（2026-12-17 预约弹窗实证）：
+      // FIXED 按稿文本宽写死；FILL 填满容器（flex:1 让兄弟固定元素先占位）；
+      // HUG 不设宽度——内容自然宽、上限容器剩余空间（width:100% 会把 HORIZONTAL
+      // 行内的兄弟元素（勾选框等）挤出版心，实证 copy 1121px 设计宽压爆 1121px
+      // 行框致勾选框遮挡）。HUG 用 max-width:100% 即可，flex 收缩天然兜底。
+      if (child.layoutSizingHorizontal === 'FIXED' && Number.isFinite(child.box?.w)) {
+        parts.push('width:' + rem(child.box.w));
+      } else if (child.layoutSizingHorizontal === 'FILL') {
+        // 基础样式的 width:var(--width) 冻结稿宽，与 flex 拉伸冲突——必须显式 width:auto
+        //（mobile 实证：kr 长行 457px 超出 364px 容器溢出屏幕）。
+        parts.push('width:auto', 'flex:1 1 auto', 'min-width:0');
+      } else {
+        parts.push('width:auto', 'max-width:100%', 'flex:0 1 auto', 'min-width:0');
+      }
+    }
+    // btn child（GROUP）：保持原 --width/--height 不变（FIXED），只清零 margin（上行已含）。
+    rules.push(localeSelector(tag, child.domId) + '{' + parts.join(';') + '}');
+  }
+  return rules;
+}

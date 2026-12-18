@@ -1,8 +1,14 @@
+import { join as joinPath } from 'node:path';
 import { allNodesOf } from '../../../figma-naming/tool/src/inventory.mjs';
 import { endFile, PACK_FILES } from '../handoff-check.mjs';
 import { auditCopy, checkedLocale, translationIndex } from './locale-copy-audit.mjs';
 import { missingGlyphs } from '../cmap.mjs';
 import { localeSelector, readLocaleLocks, boxCeiling } from './locale-css-fit.mjs';
+import { masterPartOf, variantCopyCeiling } from './locale-variant-fit.mjs';
+import { hugHorizontalCeiling, hugVerticalCeiling, hugInstanceCeiling, invisibleContainerCeiling } from './locale-hug-fit.mjs';
+import { collectModalFlexFrames } from './locale-flex-frames.mjs';
+import { scanDividers } from '../webp-encoder.mjs';
+import { variantNodePresence } from './locale-variant-fit.mjs';
 import { need } from './e-check.mjs';
 import { fontWeightDescriptor } from '../c-page-render.mjs';
 
@@ -25,6 +31,16 @@ export function localeHiddenNodes({ byEnd, meta, lang, scopeLanguages }) {
         if (node.hiddenInLocales.includes(meta.baseLanguage)) throw new Error('语言可见性标注包含基础语言（数据矛盾）：' + end + ' / ' + node.id);
         if (targets && node.hiddenInLocales.some((l) => !targets.includes(l))) throw new Error('语言可见性标注超出范围语言（数据矛盾）：' + end + ' / ' + node.id);
         if (node.hiddenInLocales.includes(lang)) hiddenNodes.add(end + ':' + node.id);
+      }
+      // 适龄徽章专项（2026-12-14 用户决定、2026-12-17 Lead 重申为既有裁定不需再裁定）：
+      // 「外语页隐藏适龄徽章和它的弹窗」。CADPA 适龄是中国强制标识，外语页不该出现。
+      // 既有通道是 hiddenInLocales 按 node id 绑定，但徽章在两个阶段是不同 id 的独立
+      // 画框实例（1944:12251 vs 1944:12322），按 id 写的答案只对写答案那一阶段生效，
+      // 另一阶段静默漏藏、剥图后残留空黑框（Lead 实审发现）。按节点名 btn/年龄 +
+      // @lang=cn 声明 + 无 lang 变体锚定隐藏，弹窗经 open-modal 传递隐藏通道连带。
+      if (lang !== meta.baseLanguage && node.role === 'btn' && /^btn\/年龄/.test(node.name ?? '')
+        && Array.isArray(node.langs) && node.langs.length === 1 && node.langs[0] === meta.baseLanguage) {
+        hiddenNodes.add(end + ':' + node.id);
       }
       const action = node.action;
       if (action?.type === 'open-modal') {
@@ -100,10 +116,42 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     faceByLocation.set(key, face);
   }
   const byEnd = Object.fromEntries(meta.ends.map((end) => [end, new Map(allNodesOf(payloadJson(b3, endFile(end)).inventory).map((node) => [node.id, node]))]));
+  const inventories = Object.fromEntries(meta.ends.map((end) => [end, payloadJson(b3, endFile(end)).inventory]));
   const hidden = localeHiddenNodes({ byEnd, meta, lang, scopeLanguages });
   const hiddenNodeKeys = hidden.hiddenNodes;
   const isHiddenKey = (end, nodeId) => hiddenNodeKeys.has(end + ':' + nodeId)
     || (byEnd[end].get(nodeId)?.ancestorIds ?? []).some((aid) => hiddenNodeKeys.has(end + ':' + aid));
+  // 烘焙分隔线扫描（2026-12-16 Lead 裁定）：img/ 背景条带里烘焙的竖分隔线是可见元素，
+  // 不可见容器放宽的横向边界必须止于分隔线。imageRef → 成品资产由 meta.nodes 的 img
+  // trace 提供（asset 路径），页面包在 prepareLocale 运行时已复制进 scratch，这里从
+  // meta.pageRoot 读文件。扫描按图缓存，同一条带多个 copy 只扫一次。扫描失败的图
+  // 视为无分隔线（不拦链），但扫描器本身缺失会在 dividerScanErrors 留证。
+  const dividerCache = new Map();
+  const imageAssetByNodeId = new Map();
+  for (const trace of meta.nodes ?? []) {
+    if (trace.role === 'img' && trace.asset) imageAssetByNodeId.set(trace.end + ':' + trace.nodeId, trace.asset);
+  }
+  const dividerScan = meta.pageRoot ? (imageNode, end) => {
+    if (!imageNode?.id) return null;
+    const fills = imageNode.style?.fills ?? [];
+    if (!fills.some((fill) => fill?.type === 'IMAGE') && imageNode.sliceExport == null && imageNode.role !== 'img') return null;
+    const cacheKey = end + ':' + imageNode.id;
+    if (dividerCache.has(cacheKey)) return dividerCache.get(cacheKey);
+    let result = null;
+    const asset = imageAssetByNodeId.get(cacheKey);
+    if (asset) {
+      try {
+        const scanned = scanDividers(joinPath(meta.pageRoot, asset));
+        if (scanned?.dividers?.length && Number.isFinite(scanned.width) && scanned.width > 0
+          && Number.isFinite(imageNode.box?.w) && imageNode.box.w > 0 && Number.isFinite(imageNode.box?.x)) {
+          const ratio = imageNode.box.w / scanned.width;
+          result = scanned.dividers.map((d) => ({ x: imageNode.box.x + d.x * ratio, width: (d.width ?? 1) * ratio, deviation: d.deviation }));
+        }
+      } catch { result = null; }
+    }
+    dividerCache.set(cacheKey, result);
+    return result;
+  } : null;
   const files = new Map();
   const rules = new Set();
   const addFont = (resource, weight) => {
@@ -114,7 +162,127 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     rules.add('@font-face{font-family:' + family + ';src:url("' + file + '") format("' + formatName(resource.format) + '");font-weight:' + fontWeightDescriptor(weight, resource.axes?.wght) + ';font-display:swap}');
     return family;
   };
-  const lists = { missingTranslations:[], missingImages:[], translationWarnings:[], adjustments:[] };
+  const lists = { missingTranslations:[], missingImages:[], translationWarnings:[], adjustments:[], variantHidden:[] };
+  // 原则 A（2026-12-15 用户）：变体里没有的元素在该语言下不存在——隐藏、不需译文、
+  // 不计缺译文。结构性存在按 variantNodePresence（名字|类型|序号路径，TEXT 叶子不按名字）。
+  const variantPresenceCache = new Map();
+  const presenceOf = (endName, nodeId) => {
+    const cacheKey = endName + ':' + nodeId;
+    if (!variantPresenceCache.has(cacheKey)) {
+      const masterId = masterPartOf(nodeId);
+      variantPresenceCache.set(cacheKey, masterId && nodeId.includes(';')
+        ? variantNodePresence({ masterId, inventory: inventories[endName], byId: byEnd[endName], lang, baseLanguage: meta.baseLanguage })
+        : null);
+    }
+    return variantPresenceCache.get(cacheKey);
+  };
+  // 母语弹窗（2026-12-17 Lead 裁定第 1 条）：open-modal langTargets 命中的弹窗是该语言的
+  // 原生稿——稿面文字就是最终文字，不走译文表也不落虚线兜底（pc_en/tw/kr预约弹窗实证：
+  // 稿面原生英文/繁中/韩文文案被误判为「缺译文」整窗虚线）。只有既非母语弹窗、
+  // 又无变体、表里也没有的行才保留虚线并逐条上报。
+  const nativeModalIds = new Map(); // end -> Set(nodeId)
+  for (const endName of meta.ends) {
+    const ids = new Set();
+    for (const node of byEnd[endName].values()) {
+      const lt = node.action?.langTargets?.[lang];
+      const targetId = typeof lt === 'string' ? lt : lt?.id;
+      if (targetId) ids.add(targetId);
+    }
+    nativeModalIds.set(endName, ids);
+  }
+  // 组件集归属索引（2026-12-17 实证：tw 弹窗内 dropmenu 实例选中 on 变体，库存只展平
+  // on 变体后代——off 变体里的母版 copy（如 1944:12015 区号初值）无任何实例行可查，
+  // 反向实例化永远 miss，编译出的 closed 态 pill 只剩虚线）。母版 copy 属于某组件集、
+  // 且母语弹窗内存在该组件集的实例（componentId 是该集任一变体），同样按母语取字。
+  const nestedSetContainment = new Map(); // '<end>|<variantComponentId>|<outerSetId>' -> true
+  const componentSetOfVariant = new Map(); // end -> Map<variantComponentId, setId>
+  const masterVariantOfCopy = new Map();   // end -> Map<masterCopyId, topVariantComponentId>
+  for (const endName of meta.ends) {
+    const vmap = new Map();
+    const mmap = new Map();
+    for (const cset of inventories[endName]?.attachments?.componentSets ?? []) {
+      for (const variant of cset.variants ?? []) {
+        vmap.set(variant.id, cset.id);
+      }
+      // 组件集内 nodes 是扁平数组（parentId/ancestorIds 链接，非嵌套）——按 ancestorIds
+      // 命中的变体 id 归属（实证：嵌套实例内 copy 1944:12026 在扁平列表里，递归 .nodes 走不到）。
+      const variantIds = new Set((cset.variants ?? []).map((v) => v.id));
+      const flat = [
+        ...(cset.variants ?? []).flatMap((v) => v.nodes ?? []),
+        ...(cset.nodes ?? []),
+      ];
+      for (const node of flat) {
+        if (node.type !== 'TEXT') continue;
+        const hit = (node.ancestorIds ?? []).find((aid) => variantIds.has(aid));
+        if (hit) mmap.set(node.id, hit);
+      }
+      // 嵌套组件集包含关系：外层集变体内实例化了内层集的变体组件
+      // （dropmenu 集 1944:12002 的 on 变体内有 btn/号码地区选择 实例 componentId=1944:12024，
+      // 其母版 copy 台灣+886/香港+852/澳門+853 属嵌套集 1944:12023——缺这层传递归属，选项全虚线）。
+      for (const node of flat) {
+        if (node.type !== 'INSTANCE' || !node.componentId) continue;
+        const inVariant = (node.ancestorIds ?? []).some((aid) => variantIds.has(aid));
+        if (!inVariant) continue;
+        const nestedKey = endName + '|' + node.componentId + '|' + cset.id;
+        nestedSetContainment.set(nestedKey, true);
+      }
+    }
+    componentSetOfVariant.set(endName, vmap);
+    masterVariantOfCopy.set(endName, mmap);
+  }
+  const inNativeModal = (endName, node) => {
+    const ids = nativeModalIds.get(endName);
+    if (!ids?.size) return false;
+    if (ids.has(node.id)) return true;
+    if ((node.ancestorIds ?? []).some((aid) => ids.has(aid))) return true;
+    // 实例母版 copy（I<实例>;<母版>）：母版自身的祖先在组件集里不含弹窗——
+    // 按实例 id 查实例节点祖先（2026-12-17 实证：tw 预约弹窗内区号下拉
+    // dropmenu 母版 copy 1944:12005/12015/选项被误判缺译文整组虚线）。
+    if (node.id?.includes(';')) {
+      const instanceId = 'I' + node.id.slice(1).split(';')[0];
+      const instance = byEnd[endName].get(instanceId) ?? byEnd[endName].get(node.id.split(';')[0]);
+      if (instance && (instance.ancestorIds ?? []).some((aid) => ids.has(aid))) return true;
+    }
+    // 纯母版 copy（无实例前缀）：被母语弹窗内某个实例引用时同样按母语取字——
+    // dropmenu 选项母版（1944:12005 等）经实例 I1944:12413;... 挂在 tw 弹窗里，
+    // 译文表没有这些选项条目，虚线化会让区号选择器只剩「—」。
+    // 反向实例化映射：页面上存在 I<x>;<母版id> 实例节点且该实例祖先含母语弹窗。
+    const instMatch = (candId) => {
+      if (!candId?.includes(';')) return false;
+      const semi = candId.indexOf(';');
+      const masterPath = candId.slice(semi + 1); // 复合母版路径 1944:12010;1944:12026
+      return masterPath === node.id || masterPath.endsWith(';' + node.id);
+    };
+    for (const candidate of byEnd[endName].values()) {
+      if (!instMatch(candidate.id)) continue;
+      if ((candidate.ancestorIds ?? []).some((aid) => ids.has(aid))) return true;
+    }
+    // 组件集归属回退：母版 copy 所在变体的组件集，与母语弹窗内某实例的 componentId 同集。
+    // 「I<嵌套实例>;<母版copy>」形式的行（无外层页实例前缀，如 dropmenu 选项
+    // I1944:12010;1944:12026）取末端母版段匹配——嵌套实例母版自身在组件集里。
+    if (true) {
+      const mmap = masterVariantOfCopy.get(endName);
+      const masterTail = node.id.includes(';') ? node.id.split(';').pop() : node.id;
+      const topVariant = mmap?.get(node.id) ?? mmap?.get(masterTail);
+      if (topVariant) {
+        const vmap = componentSetOfVariant.get(endName);
+        const setId = vmap?.get(topVariant);
+        if (setId) {
+          for (const candidate of byEnd[endName].values()) {
+            if (candidate.type !== 'INSTANCE') continue;
+            const candSet = vmap.get(candidate.componentId);
+            const sameSet = candSet === setId;
+            // 传递归属：copy 属嵌套集 setId，候选实例属外层集 outerSet，且外层集包含 setId 的变体
+            const transitive = !sameSet && candSet
+              && nestedSetContainment.get(endName + '|' + topVariant + '|' + candSet) === true;
+            if (!sameSet && !transitive) continue;
+            if ((candidate.ancestorIds ?? []).some((aid) => ids.has(aid))) return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
   const rows = [];
   for (const trace of meta.nodes.filter((item) => item.text?.trim())) {
     const key = keyOf(trace.end, trace.nodeId);
@@ -122,23 +290,82 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     const source = translations.get(key);
     need(node?.text && (!source || source.source === trace.text), '成品文案与 B3 译文来源不同，须先补齐当前版：' + key);
     const anchor = { end:trace.end, screen:trace.module, nodeId:trace.nodeId, id:trace.domId };
-    if (isHiddenKey(trace.end, trace.nodeId)) {
+    // 原则 A：变体不存在 → 隐藏（与 hiddenInLocales 同通道「不该出现」核验）。
+    const presence = presenceOf(trace.end, trace.nodeId);
+    if (presence === false) {
+      hiddenNodeKeys.add(trace.end + ':' + trace.nodeId);
+      lists.variantHidden.push(anchor);
+    }
+    if (presence === false || isHiddenKey(trace.end, trace.nodeId)) {
       // 该语言不出现的节点：不做外语制作（保留原文）、不计缺译文、不分配外语字体。
       rows.push({ ...anchor, source:trace.text, text:trace.text, untranslated:false, hidden:true, parent:node.parentId,
         role:trace.role, box:node.parentBox, fontSize:node.text.fontSize });
       continue;
     }
     const ceiling = boxCeiling(node, byEnd[trace.end]);
+    // 外语变体框（2026-12-14 Lead 裁定）：稿上组件集有 lang 轴且含该语言时，
+    // box-grow 上限取该语言变体内同位置 copy 的框（设计师给的外语框），不按简中锁死。
+    // 与 maxWidth/maxHeight ceiling 并存取较宽者；变体框更小不构成上限（由 maxWidth 链与溢出核验兜底）。
+    const variantCeiling = variantCopyCeiling({ masterId: masterPartOf(trace.nodeId), inventory: inventories[trace.end], byId: byEnd[trace.end],
+      lang, translation: source?.translation, baseLanguage: meta.baseLanguage });
+    // HUG 语义适配（2026-12-15 Lead 裁定批准 A）：稿上 HUG 文本节点的简中快照尺寸
+    // 不是设计上限。hug 上限与 boxCeiling/variantCeiling 并存取交集（都是硬边界——
+    // HUG 包络与 maxWidth 链各自独立成立，可长空间是两边的共同部分）；无交集时
+    // hug 上限单独生效。FIXED 行 hug 为 null，行为完全不变。
+    const hugCeil = (() => {
+      if (trace.role !== 'copy') return null;
+      // 实例内 copy（nodeId 复合「I<实例>;<母版copy>」）：母版属变体组件集时，HUG
+      // 上限取「实例框宽 - cn 变体内该 copy 的左右边距×缩放」（居中排版向两边长）。
+      // 变体几何是稿面事实；实例尺寸不变。找不到 cn 变体/几何证据时回退自由节点模型。
+      if (trace.nodeId?.includes(';')) {
+        const instHug = hugInstanceCeilingForRow({ nodeId: trace.nodeId, inventory: inventories[trace.end], byId: byEnd[trace.end] });
+        if (instHug) return instHug;
+      }
+      const hc = hugHorizontalCeiling(node, byEnd[trace.end], { dividerScan: dividerScan ? (imageNode) => dividerScan(imageNode, trace.end) : null });
+      if (hc) {
+        const vc = hugVerticalCeiling(node, byEnd[trace.end]);
+        return { maxWidth: hc.maxWidth, direction: hc.direction, envelope: hc.envelope, evidence: hc.evidence,
+          ...(vc ? { maxHeight: vc.maxHeight } : {}) };
+      }
+      // 不可见 FIXED 容器放宽（2026-12-15 Lead 裁定）：FILL/FIXED 文本在纯定位容器链
+      // 里时可长——上限是最近可见元素边界减稿面间距。有可见外观的 FIXED 返回 null 不变。
+      const ic = invisibleContainerCeiling(node, byEnd[trace.end], { dividerScan: dividerScan ? (imageNode) => dividerScan(imageNode, trace.end) : null });
+      if (ic) return { maxWidth: ic.maxWidth, maxHeight: ic.maxHeight, direction: ic.direction, envelope: ic.envelope, evidence: ic.evidence };
+      return null;
+    })();
+    const mergedCeiling = (() => {
+      const out = { ...(ceiling ?? {}) };
+      if (variantCeiling) {
+        if (variantCeiling.w != null && (out.w == null || variantCeiling.w > out.w)) out.w = variantCeiling.w;
+        if (variantCeiling.h != null && (out.h == null || variantCeiling.h > out.h)) out.h = variantCeiling.h;
+      }
+      if (hugCeil) {
+        // hug 上限是 cn 内容几何推导；设计师显式给的外语变体框（variantCeiling 来源）
+        // 是更直接的稿面事实——变体框更宽时说明设计师已在外语变体里收紧了边距，
+        // hug 的 cn 边距不构成上限（与既有「变体框更小不构成上限」条款同型）。
+        // 无变体框来源时 hug 与 boxCeiling 取交集（两者都是硬边界）。
+        const variantW = variantCeiling?.w != null;
+        const variantH = variantCeiling?.h != null;
+        if (hugCeil.maxWidth != null && !variantW && (out.w == null || hugCeil.maxWidth < out.w)) out.w = hugCeil.maxWidth;
+        if (hugCeil.maxHeight != null && !variantH && (out.h == null || hugCeil.maxHeight < out.h)) out.h = hugCeil.maxHeight;
+      }
+      return Object.keys(out).length ? out : null;
+    })();
     const face = faceByLocation.get(key);
     const resource = fonts.resources[face?.langs?.[lang]?.resource];
     const font = resource && b3.payloads.get(resource.path);
-    const { text, untranslated, warnings } = auditCopy({ source:trace.text, translation:source?.translation, font, target:key });
+    const audited = auditCopy({ source:trace.text, translation:source?.translation, font, target:key });
+    // 母语弹窗内的行：稿面原文即该语言定稿（裁定第 1 条），不计缺译文。
+    const nativeCopy = audited.untranslated && inNativeModal(trace.end, node);
+    const text = nativeCopy ? trace.text : audited.text;
+    const untranslated = audited.untranslated && !nativeCopy;
+    const warnings = audited.warnings;
     if (untranslated) lists.missingTranslations.push(anchor);
     if (warnings.length) lists.translationWarnings.push({ ...anchor, warnings });
     const selector = localeSelector(tag, trace.domId);
     // 无字体分配的未翻译行回落到第一个覆盖目标语言的 face：保证外语原文字形可渲染，
     // 否则按历史 system-ui 口径渲染成方框（字形核验彻底失真）。有 face 的正常行不受影响。
-    need(face || untranslated, '译文行缺字体分配：' + key);
+    need(face || untranslated || nativeCopy, '译文行缺字体分配：' + key);
     const effectiveFace = face ?? fonts.faces.find((candidate) => candidate.langs?.[lang]?.resource);
     if (!effectiveFace && untranslated) rules.add(selector + '[data-untranslated]{font-family:system-ui,sans-serif}');
     if (effectiveFace) {
@@ -151,12 +378,34 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
         rules.add(selector + '{font-family:' + family + ',sans-serif}');
       }
     }
+    // 用户原则 C（2026-12-15）：稿上有该语言 lang 变体的实例，文字以变体稿为准；
+    // 与译表冲突时记录到 variantConflicts 上报，不拦。无变体才用译表（原则 B 回退）。
+    let finalText = text;
+    if (!untranslated || true) {
+      const vc = trace.nodeId?.includes(';')
+        ? variantCopyCeiling({ masterId: masterPartOf(trace.nodeId), inventory: inventories[trace.end], byId: byEnd[trace.end],
+            lang, translation: source?.translation, baseLanguage: meta.baseLanguage })
+        : null;
+      // 原则 C 取稿面文字的唯一有效情形就是「与译表不同」——规范化比较在标点级
+      // 相同（如译表带尾标点、稿面不带）时 conflictsTranslation
+      // 为假，但若按译表落字就带着稿上没有的标点渲染出来（2026-12-17 Lead 实审发现
+      // en 下载按钮带感叹号）。只要拿到了变体文字就以变体为准；与译表规范化仍不同的
+      // 记入 variantConflicts 上报，不拦。
+      if (typeof vc?.variantText === 'string' && vc.variantText !== (source?.translation ?? trace.text)) {
+        if (vc.conflictsTranslation) {
+          lists.variantConflicts = lists.variantConflicts ?? [];
+          lists.variantConflicts.push({ ...anchor, translation: source?.translation ?? null, variantText: vc.variantText });
+        }
+        finalText = vc.variantText;
+      }
+    }
     // 未翻译文案也按目标语字体排版（2026-12-13 修复）：原稿本身就是外语的文字
     //（韩文隐私说明等）在对应语言页不该被 system-ui 替换字体——系统字体未必有
     // 该字形会渲染成「—」方框，导致后续核验拿不到真实字体与墨迹。未翻译的
     // 中文底字落到外语字形会缺字，那是翻译缺口本身要拦的表现，不该靠换字体掩盖。
-    rows.push({ ...anchor, source:trace.text, text, untranslated, parent:node.parentId,
-      role:trace.role, box:node.parentBox, fontSize:node.text.fontSize, fontSource:node.text.fontSize, ...(ceiling ? { ceiling } : {}) });
+    rows.push({ ...anchor, source:trace.text, text: finalText, untranslated, parent:node.parentId,
+      role:trace.role, box:node.parentBox, fontSize:node.text.fontSize, fontSource:node.text.fontSize,
+      ...(mergedCeiling ? { ceiling:mergedCeiling } : {}), ...(hugCeil ? { hug:hugCeil } : {}) });
   }
   const messageList = new RegExp("(?:^|[,{]\\s*)" + (tag === 'en' || tag === 'ja' || tag === 'ko' ? tag : "'" + tag + "'") + ":\\s*\\['([^']*)','([^']*)'\\]").exec(runtimeSource);
   need(messageList && messageList[1] && messageList[2], '无法定位当前运行时的提示文案：' + tag);
@@ -184,14 +433,148 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     // missingImages，不能悄悄回落中文。
     if (!plans.length && (target || resolved.inLangSet)) lists.missingImages.push({ end:trace.end, screen:trace.module, nodeId:trace.nodeId, id:trace.domId });
   }
+  // 非 copy 实例行（btn/img 等容器与图）的原则 A 隐藏：copy 循环只覆盖文本 trace，
+  // 按钮行、装饰图等结构不在变体里的同样不存在于该语言。
+  for (const trace of meta.nodes) {
+    if (!trace.nodeId?.includes(';') || !trace.domId) continue;
+    if (trace.role === 'copy') continue; // copy 已在主循环处理
+    if (presenceOf(trace.end, trace.nodeId) === false && !hiddenNodeKeys.has(trace.end + ':' + trace.nodeId)) {
+      hiddenNodeKeys.add(trace.end + ':' + trace.nodeId);
+      lists.variantHidden.push({ end: trace.end, screen: trace.module, nodeId: trace.nodeId, id: trace.domId });
+    }
+  }
+  // 对称分栏检测（2026-12-17 Lead「时间组视觉居中」裁定，同事反馈驱动）：
+  // 「有可见分隔线、两侧镜像结构」的分组——分隔线固定，左右两卡关于分隔线对称。
+  // 稿面设计真实几何中，cn 墨迹中心就是设计师的意图中心（时间组实证：cn 左右墨迹
+  // 中心在分隔线两侧等距）。检测与居中因此不依赖条带内边距几何，而用镜像配对：
+  // 同端、y 带重叠、盒中心水平间距显著（>2倍自身宽）、高度相近、结构上互为镜像的
+  // copy 对配成一组；配对中心 = 分隔线位置，各行 cn 盒中心相对配对中心的偏移即
+  // 「意图槽位」。外语行居中到同一槽位（墨迹对墨迹）。
+  {
+    const copyRows = rows.filter((row) => row.role === 'copy' && !row.hidden && row.box
+      && Number.isFinite(row.box.x) && Number.isFinite(row.box.w));
+    const byEndRows = new Map();
+    for (const row of copyRows) {
+      const list = byEndRows.get(row.end) ?? [];
+      list.push(row);
+      byEndRows.set(row.end, list);
+    }
+    for (const [endName, endRows] of byEndRows) {
+      for (let i = 0; i < endRows.length; i++) {
+        const a = endRows[i];
+        if (a.splitGroup) continue;
+        for (let j = i + 1; j < endRows.length; j++) {
+          const b = endRows[j];
+          if (b.splitGroup || a.id === b.id) continue;
+          // y 带重叠且顶部对齐（同一张卡里的标题/日期 y 不同不会配对）
+          const yOverlap = Math.min(a.box.y + a.box.h, b.box.y + b.box.h) - Math.max(a.box.y, b.box.y);
+          if (yOverlap < Math.min(a.box.h, b.box.h) * 0.6) continue;
+          if (Math.abs(a.box.y - b.box.y) > Math.min(a.box.h, b.box.h) * 0.5) continue;
+          // 水平间距显著且高度相近
+          const acx = a.box.x + a.box.w / 2, bcx = b.box.x + b.box.w / 2;
+          const gap = Math.abs(bcx - acx);
+          if (gap < Math.max(a.box.w, b.box.w) * 2) continue;
+          if (Math.abs(a.box.h - b.box.h) > Math.min(a.box.h, b.box.h) * 0.4) continue;
+          // 必须确有垂直分隔线：两盒之间的中点落在扫出的分隔线 ± 条带 5% 内，
+          // 否则只是碰巧同行的两个文本（首屏并排按钮文案等）。
+          const midCx = (acx + bcx) / 2;
+          const node = byEnd[endName].get(a.nodeId);
+          if (!node) continue;
+          const chain = [node, ...(node.ancestorIds ?? []).map((id) => byEnd[endName].get(id)).filter(Boolean)];
+          let stripHit = null;
+          for (const anc of chain) {
+            if (!Number.isFinite(anc.box?.w) || anc.box.w < 300) continue;
+            const imgs = [anc, ...[...byEnd[endName].values()].filter((n) => (n.ancestorIds ?? []).includes(anc.id))]
+              .filter((n) => ((n.style?.fills ?? []).some((fill) => fill?.type === 'IMAGE') || n.sliceExport != null || n.role === 'img'))
+              .filter((n) => Number.isFinite(n.box?.w) && Number.isFinite(n.box?.x) && n.box.w >= anc.box.w * 0.4);
+            for (const imgNode of imgs) {
+              const scan = dividerScan ? dividerScan(imgNode, endName) : null;
+              if (!scan?.length) continue;
+              for (const d of scan) {
+                if (Math.abs(d.x - midCx) < gap * 0.15 && d.x > Math.min(a.box.x + a.box.w, b.box.x + b.box.w)
+                  && d.x < Math.max(a.box.x, b.box.x) + (a.box.x < b.box.x ? 0 : 0)) {
+                  stripHit = { divider: d.x, imageNodeId: imgNode.id };
+                  break;
+                }
+              }
+              if (stripHit) break;
+            }
+            if (stripHit) break;
+          }
+          if (!stripHit) continue;
+          // 配对成立：记双方 splitGroup。槽位 = cn 盒中心（设计绝对坐标，成品里
+          // 变换链不改盒位置——仅 foreign 排版调整），居中 pass 用墨迹中心对齐。
+          const band = Math.round(a.box.y / 20);
+          for (const [row, cx] of [[a, acx], [b, bcx]]) {
+            row.splitGroup = {
+              divider: stripHit.divider, pairId: row === a ? b.id : a.id,
+              slotCxDesign: cx, key: stripHit.imageNodeId, band,
+            };
+          }
+          break;
+        }
+      }
+    }
+  }
   // domId 归并：隐藏的清单节点映射到成品 domId（含连带隐藏的弹层根）。
+  // 弹窗 auto-layout frame flex 化（2026-12-17 Lead (c) 裁定）：弹窗内被编译压平的
+  // 无角色 auto-layout frame 收集进 flexFrames（DOM 包裹 + CSS 生成消费），其子孙
+  // copy 行标注 flexAuto——溢出判定豁免（flex 自然换行 + HUG 高度合法增长），
+  // 遮挡判定保留。
+  const flexFrames = [];
+  for (const end of meta.ends ?? []) {
+    try { flexFrames.push(...collectModalFlexFrames({ end, inventory: inventories[end], byId: byEnd[end] })); } catch { /* 单端失败不拖垮整体——无 frame 即空 */ }
+  }
+  if (flexFrames.length) {
+    for (const row of rows) {
+      const node = byEnd[row.end]?.get(row.nodeId);
+      const chain = [row.parent, ...(node?.ancestorIds ?? [])].filter(Boolean);
+      if (flexFrames.some((frame) => frame.end === row.end && chain.includes(frame.frameId))) row.flexAuto = true;
+    }
+  }
   const hiddenDomIds = [];
   for (const key of hiddenNodeKeys) {
-    const [end, nodeId] = key.split(':');
+    // 键是 end + ':' + nodeId，而 figma nodeId 自带冒号（1944:12251）——split(':')
+    // 会把 nodeId 截成 '1944' 永远查不到 trace，整列 hiddenDomIds 静默为空、
+    // 外语页该藏的元素一个都没藏（2026-12-16 Lead 审出：适龄徽章外语页仍显示）。
+    const sep = key.indexOf(':');
+    const end = key.slice(0, sep), nodeId = key.slice(sep + 1);
     const trace = meta.nodes.find((item) => item.end === end && item.nodeId === nodeId);
     if (trace?.domId) hiddenDomIds.push(trace.domId);
   }
-  return { lang, tag, rows, rules, files, lists, images, locked, byEnd, hiddenNodeKeys, hiddenDomIds };
+  return { lang, tag, rows, rules, files, lists, images, locked, byEnd, hiddenNodeKeys, hiddenDomIds, flexFrames };
+}
+
+// 实例内 copy 的 HUG 上限（2026-12-15 Lead 裁定 A 扩展）：母版 copy 在组件集里的
+// autoResize WIDTH_AND_HEIGHT 就是 hug-contents——实例框宽减 cn 变体内左右边距即上限。
+// 非变体体系实例或证据不全返回 null（调用方回退自由节点模型/无上限）。
+function hugInstanceCeilingForRow({ nodeId, inventory, byId }) {
+  const instanceId = /^I?([^;]+);/.exec(nodeId)?.[1];
+  const masterId = masterPartOf(nodeId);
+  if (!instanceId || !masterId) return null;
+  const instance = byId?.get(instanceId);
+  const instW = instance?.box?.w;
+  if (!Number.isFinite(instW)) return null;
+  const sets = inventory?.attachments?.componentSets ?? [];
+  for (const set of sets) {
+    for (const variant of set.variants ?? []) {
+      const root = (variant.nodes ?? []).find((n) => n.type === 'COMPONENT');
+      const copy = (variant.nodes ?? []).find((n) => n.id === masterId);
+      if (!root || !copy) continue;
+      // 变体语言判定与 step-2 同口径：优先 componentProperties.lang，回退名「lang=xx」。
+      const props = variant.componentProperties ?? {};
+      const rawLang = props.lang?.value ?? props.lang ?? (/lang=(\w+)/i.exec(variant.name ?? '')?.[1] ?? '');
+      const lang = String(rawLang).toLowerCase();
+      if (lang !== 'cn') continue;
+      const lm = copy.box.x - root.box.x;
+      const rm = (root.box.x + root.box.w) - (copy.box.x + copy.box.w);
+      if (![lm, rm].every((v) => Number.isFinite(v) && v >= -1)) return null;
+      const align = copy.text?.align;
+      const out = hugInstanceCeiling({ lm, rm, instanceW: instW, scale: instW / root.box.w, align });
+      return out ? { maxWidth: out.maxWidth, direction: out.direction, evidence: out.evidence } : null;
+    }
+  }
+  return null;
 }
 
 export function parseConfig(source) {
@@ -235,8 +618,8 @@ export function localeRuntime(source, filterCases) {
   return source.replace(anchor, () => replacement);
 }
 
-export async function localeHtml(page, source, { tag, lang, rows, images, excluded = [], localizedRuntime = false }, baseTag) {
-  return page.evaluate(({ source, tag, lang, rows, images, excluded, localizedRuntime, baseTag }) => {
+export async function localeHtml(page, source, { tag, lang, rows, images, excluded = [], localizedRuntime = false, flexFrames = [] }, baseTag) {
+  return page.evaluate(({ source, tag, lang, rows, images, excluded, localizedRuntime, baseTag, flexFrames }) => {
     const doc = new DOMParser().parseFromString(source, 'text/html');
     if (doc.documentElement.lang !== baseTag) throw new Error('基础语言标签不匹配');
     doc.documentElement.lang = tag;
@@ -287,6 +670,26 @@ export async function localeHtml(page, source, { tag, lang, rows, images, exclud
         if (node.tagName === 'H1' && collapsed(oldTitle) === collapsed(row.source) && doc.title === oldTitle) doc.title = collapsed(row.text);
       }
     }
+    // 弹窗 flex frame DOM 包裹（2026-12-17 Lead (c) 裁定）：编译压平的 auto-layout
+    // frame 在外语页重新包回 wrapper，children 按稿面 directChildIds 顺序移入，
+    // 交给 CSS flex 原生语义排版。找不到任何 child 的 frame 静默跳过
+    //（该弹窗可能此语言隐藏）。
+    for (const frame of flexFrames ?? []) {
+      const ids = frame.childDomIds ?? [];
+      if (!ids.length) continue;
+      const els = ids.map((id) => anchors(id)[0] ?? null);
+      const first = els.find(Boolean);
+      if (!first) continue;
+      const parent = first.parentElement;
+      if (!parent) continue;
+      const wrapper = doc.createElement('div');
+      wrapper.setAttribute('data-flex-frame', String(frame.frameId));
+      wrapper.setAttribute('class', 'flex-frame flex-frame-' + String(frame.frameId).replace(/:/g, '_'));
+      parent.insertBefore(wrapper, first);
+      for (const el of els) {
+        if (el && el.parentElement === parent) wrapper.appendChild(el);
+      }
+    }
     for (const image of images) {
       const nodes = anchors(image.id);
       if (!nodes.length) throw new Error('缺成品图片锚点：' + image.id);
@@ -305,5 +708,5 @@ export async function localeHtml(page, source, { tag, lang, rows, images, exclud
       }
     }
     return '<!doctype html>\n' + doc.documentElement.outerHTML + '\n';
-  }, { source, tag, lang, rows, images, excluded, localizedRuntime, baseTag });
+  }, { source, tag, lang, rows, images, excluded, localizedRuntime, baseTag, flexFrames });
 }

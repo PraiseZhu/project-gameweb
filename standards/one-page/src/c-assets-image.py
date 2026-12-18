@@ -110,12 +110,66 @@ def resample(source, target, width, height, mode):
                 quality=90, method=6, meanAbsoluteError=error)
 
 
+def dividers(source):
+    # Vertical divider scan for invisible-container ceilings (2026-12-16 Lead ruling):
+    # bright/dark thin columns baked into strip backgrounds are real visual boundaries.
+    # A divider column: mean luminance in the strip middle band deviates strongly from
+    # the local horizontal baseline, is thin (1-4px), and vertically uniform.
+    from io import BytesIO
+    from PIL import Image
+    im = Image.open(source).convert('RGB')
+    w, h = im.size
+    if w < 8 or h < 8:
+        return {'dividers': []}
+    px = im.load()
+    y0, y1 = int(h * 0.25), int(h * 0.85)
+    band = max(1, y1 - y0)
+    lum = {}
+    for x in range(w):
+        col = [sum(px[x, y]) / 3.0 for y in range(y0, y1)]
+        lum[x] = sum(col) / band
+    baseline = sorted(lum.values())[len(lum) // 2]
+    edge = max(2, int(w * 0.03))
+    found = []
+    for x in range(1, w - 1):
+        if x < edge or x >= w - edge:
+            continue
+        dev = lum[x] - baseline
+        if abs(dev) < 30:
+            continue
+        # thin: neighbors within 2px return near baseline
+        flank = (lum.get(x - 2, baseline) + lum.get(x + 2, baseline)) / 2
+        if abs(flank - baseline) > 18:
+            continue
+        # vertical presence: most band rows share the deviation sign beyond half magnitude
+        col = [sum(px[x, y]) / 3.0 for y in range(y0, y1)]
+        sign = 1 if dev > 0 else -1
+        hits = sum(1 for v in col if (v - baseline) * sign > abs(dev) * 0.4)
+        if hits < band * 0.6:
+            continue
+        found.append({'x': x, 'deviation': round(dev, 1)})
+    # group contiguous columns into single dividers, keep strongest deviation
+    groups = []
+    for item in found:
+        if groups and item['x'] - groups[-1][-1]['x'] <= 1:
+            groups[-1].append(item)
+        else:
+            groups.append([item])
+    out = []
+    for g in groups:
+        if len(g) > 4:
+            continue
+        peak = max(g, key=lambda it: abs(it['deviation']))
+        out.append({'x': peak['x'], 'width': len(g), 'deviation': peak['deviation']})
+    return {'dividers': out, 'width': w, 'height': h}
+
+
 try:
     operation, source, *args = sys.argv[1:]
     if operation == 'resample':
         print(json.dumps(resample(source, args[0], args[1], args[2], args[3])))
     else:
-        print(json.dumps(svg(source) if operation == 'svg' else png(source) if operation == 'png' else webp(source, args[0], args[1] == 'true')))
+        print(json.dumps(svg(source) if operation == 'svg' else png(source) if operation == 'png' else dividers(source) if operation == 'dividers' else webp(source, args[0], args[1] == 'true')))
 except ImportError:
     sys.exit(3)
 except Exception:

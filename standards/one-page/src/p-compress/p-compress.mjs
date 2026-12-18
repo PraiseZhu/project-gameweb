@@ -26,13 +26,64 @@ export function requireP(condition, message) {
   if (!condition) throw new Error(message);
 }
 
+// STATUS_DLL_INIT_FAILED（0xC0000142 = 3221225794）：Windows 在用户对象/桌面堆耗尽时
+// 对新进程 DLL 初始化的瞬时崩溃，与素材内容无关（实证 2026-12-15：同一字节素材独立
+// 复跑 30/30 成功，顺序复跑 0 失败，仅在长链高并发时零星 3/173 命中）。
+// 窄门重试：只认这一个状态码，重试有上限；编码/核验类真实失败（非零且非此码）原样抛出。
+const DLL_INIT_FAILED = 3221225794;
+/**
+ * DLL_INIT_FAILED 窄门重试 + 壳层 fallback 驱动（可注入 invoke 便于单测）：
+ * 1. 直 spawn 最多 maxDirect 次，只在 status===DLL_INIT_FAILED 时重试（指数退避）；
+ * 2. 直 spawn 耗尽仍是 DLL_INIT_FAILED 才进壳层 fallback（最多 maxShell 次）；
+ * 3. 其他一切状态码（含 0 与非零真实失败）立即放行，不重试不兜底——
+ *    编码/核验类失败必须原样暴露，fallback 不是错误遮罩。
+ * 返回 { result, directAttempts, fallbackAttempts }。sleep 注入便于测试免等待。
+ */
+export function drivePythonSpawn(invokeDirect, invokeShell, { maxDirect = 8, maxShell = 3, sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) } = {}) {
+  let result;
+  let directAttempts = 0;
+  for (;;) {
+    directAttempts += 1;
+    result = invokeDirect();
+    if (result.status !== DLL_INIT_FAILED || directAttempts >= maxDirect) break;
+    // 退避等待：瞬时资源（桌面堆/用户对象）需要时间被系统回收；同步阻塞退避
+    // 不改变压缩语义——素材核验、字节比较、画质阈值全部只对最终成功的那次运行生效。
+    sleep(Math.min(200 * 2 ** directAttempts, 3000));
+  }
+  // 壳层 fallback（2026-12-15 Lead 裁定，report r043i45tw5yx5fbrvj07dkhf 回执）：
+  // 只在 exit=0xC0000142 且窄门重试耗尽后启用——cmd.exe 壳层 spawn 做进程树隔离，
+  // 绕过父进程句柄/桌面堆继承路径。其他退出码照旧失败。每次启用记入返回值，
+  // 由调用方写进 P 记录（素材、原始退出码、fallback 次数）。核验只看最终成功那次。
+  let fallbackAttempts = 0;
+  if (result.status === DLL_INIT_FAILED) {
+    for (;;) {
+      fallbackAttempts += 1;
+      result = invokeShell();
+      if (result.status !== DLL_INIT_FAILED || fallbackAttempts >= maxShell) break;
+      sleep(Math.min(500 * fallbackAttempts, 2000));
+    }
+  }
+  return { result, directAttempts, fallbackAttempts };
+}
+
 function pythonRun(args, python = 'python3') {
-  const result = spawnSync(python, ['-B', helper, ...args], { encoding: 'utf8', timeout: 300_000, maxBuffer: 64 * 1024 * 1024 });
+  // windowsHide：每个 python.exe 控制台子进程默认会占用桌面堆分配控制台窗口，
+  // 长链 200+ 次 spawn 耗尽桌面堆后即 0xC0000142。隐藏窗口不分配该资源（2026-12-15
+  // Lead 裁定精神：先把并发/资源占用降下来；本链本来就是串行 spawn，并发已是 1）。
+  const invokeDirect = () => spawnSync(python, ['-B', helper, ...args], { encoding: 'utf8', timeout: 300_000, maxBuffer: 64 * 1024 * 1024, windowsHide: true });
+  const shellQuote = (value) => '"' + String(value).replace(/"/g, '""') + '"';
+  const command = [python, '-B', helper, ...args].map(shellQuote).join(' ');
+  const invokeShell = () => spawnSync(command, { encoding: 'utf8', timeout: 300_000, maxBuffer: 64 * 1024 * 1024, shell: true, windowsHide: true });
+  const { result, fallbackAttempts } = drivePythonSpawn(invokeDirect, invokeShell);
   if (result.error?.code === 'ENOENT' || result.status === 3) {
     throw new Error('P 需要现有 Python 3、Pillow（含 WebP）与 fontTools（含 brotli），未发布压缩副本。');
   }
-  requireP(result.status === 0, '压缩或字体子集核验失败：' + String(result.stderr || result.stdout || '').slice(0, 400));
-  return JSON.parse(result.stdout);
+  requireP(result.status === 0, '压缩或字体子集核验失败：' + (result.status != null && result.status !== 0 ? 'exit=' + result.status + ' ' : '') + String(result.stderr || result.stdout || '').slice(0, 400));
+  const facts = JSON.parse(result.stdout);
+  // 壳层 fallback 启用证据（Lead 裁定 2026-12-15）：素材、原始退出码、fallback 次数随
+  // 核验事实返回，由压缩报告携带——隐藏掉它会让人看不到系统级崩溃被绕过的事实。
+  if (fallbackAttempts) facts.shellFallback = { attempts: fallbackAttempts, originalExit: DLL_INIT_FAILED };
+  return facts;
 }
 
 function walk(root, prefix = '') {

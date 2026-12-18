@@ -402,6 +402,19 @@ test('E：素材尺寸、人工锁、地区动作及 H31 路径边界', () => {
     assert.equal(chain.lists.adjustments.at(-1).kind, 'semantic-wrap');
   }
   {
+    // 换行门控（2026-12-16 Lead 复查确认）：纯高度溢出（宽度装得下）的行不得 semantic-wrap——
+    // 单行盒强转 pre-wrap 会折成两行把高度撑爆。直接进 letter-spacing。
+    const chain = { tag:'en',rules:new Set(),lists:{ adjustments:[] } };
+    const target = { id:'copy', end:'pc', screen:'one', parent:'block', role:'text', fontPx:16,fontLoaded:true,overflow:true,
+      overflow:true, overflowW:false, overflowH:true, box:{ w:100,h:30 } };
+    chain.rows = [target];
+    const states = () => [{ rows:[{ ...target }] }];
+    assert.ok(planAdjustments(chain, states(), 0).length);
+    assert.equal(chain.lists.adjustments.at(-1).kind, 'letter-spacing',
+      '纯高度溢出行必须跳过 semantic-wrap（2026-12-14 规则，2026-12-16 Lead 复查）');
+    assert.ok(![...chain.rules].some((rule) => rule.includes('white-space:pre-wrap')), '不得写换行规则');
+  }
+  {
     // 四步全部用尽（有 ceiling 的行走完 0~3 四步）：round=4 停下来报人。
     const chain = { tag:'en',rules:new Set(),lists:{ adjustments:[] } };
     const target = { id:'copy', end:'pc', screen:'one', parent:'block', role:'text', fontPx:16,fontLoaded:true,overflow:true,

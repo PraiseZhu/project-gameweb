@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -8,13 +8,17 @@ import { exportSelectedAssets } from '../c-assets.mjs';
 import { ASSET_MANIFEST } from '../assets-manifest.mjs';
 import { readRegular } from '../c-check/evidence.mjs';
 import { sha256Hex } from '../canonical.mjs';
-import { byteDigest, PACK_FILES } from '../handoff-check.mjs';
+import { byteDigest, endFile, PACK_FILES } from '../handoff-check.mjs';
+import { revisionTargets } from '../fonts-b2.mjs';
 import { buildStageRecord } from '../stage-record.mjs';
-import { assertOverlayProofCoverage, checkEEntry, checkInputs, E_BROWSER_RULE, E_KIND, E_MANIFEST, E_SCHEMA, E_STAGE, equal, fileHashes, languageFilterCases, measureLocale, need, obligationTargetLanguages } from './e-check.mjs';
+import { assertOverlayProofCoverage, checkEEntry, checkInputs, E_BROWSER_RULE, E_KIND, E_MANIFEST, E_SCHEMA, E_STAGE, equal, fileHashes, languageFilterCases, measureCnSlots, measureFlexPin, measureLocale, need, obligationTargetLanguages } from './e-check.mjs';
 import { measureOverlayProofs } from './overlay-proof.mjs';
 import { previousLocaleLocks } from '../f-locale-locks.mjs';
 import { fitGroup, fitGroups, localeSelector, FIT_POLICY } from './locale-css-fit.mjs';
+import { masterPartOf, variantInstanceLayout, variantClusterLayout } from './locale-variant-fit.mjs';
 import { localeConfig, localeHtml, localeRuntime, parseConfig, payloadJson, prepareLocale, regionalActions } from './locale-html.mjs';
+import { attachLocaleVariantDom, planLocaleVariantDom, toAssetExportPlans } from './locale-variant-dom.mjs';
+import { flexFrameRules } from './locale-flex-frames.mjs';
 import { checkedLocale } from './locale-copy-audit.mjs';
 import { aspectDeviation, imageScaleMode, matchesBasePixels, pruneSupersededMasters, resampleLocaleImage } from './locale-image-resample.mjs';
 
@@ -61,21 +65,55 @@ export function planAdjustments(locale, observations, round) {
   const byId = new Map();
   for (const row of observations.flatMap((state) => state.rows)) {
     need(row.fontLoaded, 'Chromium 未加载目标语字体：' + row.id);
-    need(!row.occluded, '外语文案被遮挡：' + row.id);
+    // 遮挡不再是链前置硬闸（2026-12-16 实证决策）：遮挡常常是溢出驱动的——文案行数超出
+    // cn 行数下压到下方按钮（modal 日历说明 en 5 行 vs cn 3 行压到下载按钮），缩字号/换行
+    // 收敛后遮挡自愈。硬闸在链运行前 throw，链从未获得修复机会。改为：遮挡计入 broken
+    // 参与链输入；链收敛后仍遮挡（溢出已消除、纯 z 序/美术压字）才在出口拦下报人。
     const old = byId.get(row.id);
-    byId.set(row.id, { ...row, overflow:row.overflow || !!old?.overflow, fontPx:Math.min(row.fontPx, old?.fontPx ?? Infinity), designFontPx:Math.min(row.designFontPx ?? Infinity, old?.designFontPx ?? Infinity), unit:Math.max(row.unit ?? 0, old?.unit ?? 0) || undefined });
+    byId.set(row.id, { ...row, overflow:row.overflow || !!old?.overflow,
+      // 遮挡不粘滞（与 overflow 不同）：它是当前排版状态的快照症状，缩字号收敛后重测即消失；
+      // 粘滞会让已经修复的行永远卡在 broken。overflow 粘滞是防闪烁（跨视口任一轮溢出都算），
+      // 遮挡在同一次测量内逐状态判定，无需跨轮记忆。
+      occluded:row.occluded, occludedOutsideRects:row.occludedOutsideRects ?? 0,
+      currentOverflowW:row.overflowW ?? row.overflow, currentOverflowH:row.overflowH ?? row.overflow,
+      overflowW:(row.overflowW ?? row.overflow) || !!old?.overflowW, overflowH:(row.overflowH ?? false) || !!old?.overflowH,
+      fontPx:Math.min(row.fontPx, old?.fontPx ?? Infinity), designFontPx:Math.min(row.designFontPx ?? Infinity, old?.designFontPx ?? Infinity), unit:Math.max(row.unit ?? 0, old?.unit ?? 0) || undefined });
   }
-  const broken = [...byId.values()].filter((row) => row.overflow);
+  const broken = [...byId.values()].filter((row) => row.overflow || row.occluded);
   if (!broken.length) return [];
+  // 遮挡但无溢出：排版链修不了（z 序/美术压字/定位错）——按原硬闸语义拦下。
+  // 有溢出的遮挡放行给链：缩字号/换行收敛溢出后重测，遮挡随溢出自愈则通过，
+  // 收敛后仍遮挡会在下一轮以「遮挡但无溢出」形态在此拦下，语义不丢。
+  // 遮挡分型闸（2026-12-16 三轮实证定稿）：
+  // - 溢出驱动遮挡（墨迹溢出自身盒外被邻居遮，occludedOutsideRects>0）是排版病灶——
+  //   ceiling 放宽让它不标 overflow（modal 日历说明 ceiling w3840/h168 形同虚设，
+  //   5 行墨迹溢盒压按钮，唯一信号就是遮挡），必须进链修复（box-grow/缩字号收敛后自愈，
+  //   v7 实证 E 通过）。
+  // - 盒内遮挡（z 序/美术压字/定位错）排版修不了，维持原硬闸立即拦下。
+  {
+    const zOrderOccluded = broken.filter((row) => row.occluded && !(row.occludedOutsideRects > 0) && !row.overflow);
+    need(!zOrderOccluded.length, '外语文案被遮挡：' + zOrderOccluded.map((row) => row.id).join(', '));
+  }
   need(round < 4, '排版适配链四步用尽仍溢出（轮次耗尽）：' + broken.map((row) => row.id).join(', '));
   locale.fitStep ??= new Map();
-  for (const group of fitGroups([...byId.values()]).filter((rows) => rows.some((row) => row.overflow))) {
+  // 链输入含溢出行与同组遮挡行（2026-12-16 两轮实证定稿）：遮挡行的排版病灶经常真实存在
+  // 但 measure 的 ceiling 放行使它不标 overflow（modal 日历说明：纵向 ceiling 按「下方无物」
+  // 放宽，5 行墨迹实际压到上方按钮——静态导出没有 reflow，行数增长无处安放，唯一出路是
+  // box-grow 变宽减行数或缩字号）。v7 实证：遮挡行进链后 box-grow 收敛、遮挡自愈、E 通过；
+  // 纯溢出过滤的 v8 反致同一行永卡硬闸。纯遮挡组（组内无任何溢出行）仍由上方硬闸拦下。
+  for (const group of fitGroups([...byId.values()]).filter((rows) => rows.some((row) => row.overflow || row.occluded)).map((rows) => rows.filter((row) => !row.flexAuto))) {
+    if (!group.length) continue;
     need(!group.some((row) => row.locked), '排版组包含手调锁定对象：' + group.map((row) => row.id).join(', '));
     // 组内同步推进：取组里最慢的步号（已推进过的行不重复应用）。
     const steps = group.map((row) => locale.fitStep.get(row.id) ?? -1);
     let step = Math.max(...steps) + 1;
     const applicable = (which) => {
       if (which === 0) return group.some((row) => row.ceiling);
+      // semantic-wrap 适用性（2026-12-16 Lead 复查发现的 starvation bug）：组内行全是
+      // 纯高度溢出（宽度装得下）时换行步无可应用对象——行跳过但步号被标记已消耗，
+      // 字距/字号永远走不到，链条死循环耗尽（移动端弹窗外语长句实证）。此时整步不适用，
+      // 与「无 ceiling 跳过 box-grow」同型推进到下一步。
+      if (which === 1) return group.some((row) => !(row.overflowH && !row.currentOverflowW));
       return true;
     };
     while (step <= 3 && !applicable(step)) step++;
@@ -83,19 +121,39 @@ export function planAdjustments(locale, observations, round) {
     for (const row of group) locale.fitStep.set(row.id, step);
     if (step === 0) {
       for (const row of group) {
-        if (!row.ceiling) continue;
+        if (!row.ceiling || row.flexAuto) continue;
         const parts = [];
         if (row.ceiling.w != null && row.box?.w) parts.push('width:calc(var(--width) * ' + Math.min(row.ceiling.w / row.box.w, 4).toFixed(4) + ')');
         if (row.ceiling.h != null && row.box?.h) parts.push('height:calc(var(--height) * ' + Math.min(row.ceiling.h / row.box.h, 4).toFixed(4) + ')');
         if (!parts.length) continue;
+        // 居中/左锚增长（2026-12-15 Lead 裁定 A）：width 是右向增量，margin-left 必须
+        // 左移补偿才符合稿上对齐语义——both 各长一半（视觉居中保持），left 全量左移
+        //（右缘不动向左长）。盒内 max-width:100% 对 copy 是 max-content/min-width 模型，
+        // margin 左移只改定位不裁切，无文字剪辑风险。right 锚定照旧不写。
+        const direction = row.hug?.direction;
+        if ((direction === 'both' || direction === 'left') && row.ceiling.w != null && row.box?.w) {
+          const ratio = Math.min(row.ceiling.w / row.box.w, 4);
+          if (ratio > 1) {
+            const factor = direction === 'both' ? 0.5 : 1;
+            parts.push('margin-left:calc(var(--margin-left) - (var(--width) * ' + ((ratio - 1) * factor).toFixed(4) + '))');
+          }
+        }
         locale.rules.add(localeSelector(locale.tag, row.id) + '{' + parts.join(';') + '}');
         for (const original of locale.rows.filter((item) => item.id === row.id)) original.grown = true;
         locale.lists.adjustments.push({ id:row.id, kind:'box-grow', ceiling:row.ceiling });
       }
     } else if (step === 1) for (const row of group) {
+      // semantic-wrap 只对「宽度装不下」的行启用（2026-12-14 修复）：单行盒宽已够
+      //（box-grow 后变体框容得下墨迹）时强转 pre-wrap 会把单行折成两行，高度撑爆
+      // 单行盒上限——真数据「Official Website」en：宽 335 够、高 60 单行盒，换行后
+      // 两行 80px 溢出。纯高度溢出的行不归换行管，交给字距/字号。
+      // flexAuto 行（弹窗 flex frame 内）按 Lead (c) 裁定整链豁免。
+      if (row.flexAuto) continue;
+      if (row.overflowH && !row.currentOverflowW) continue; // 宽溢出行照写 pre-wrap（下行不变）
       locale.rules.add(localeSelector(locale.tag, row.id) + '{white-space:pre-wrap;overflow-wrap:normal;word-break:normal;line-break:strict}');
       locale.lists.adjustments.push({ id:row.id, kind:'semantic-wrap' });
     } else if (step === 2) for (const row of group) {
+      if (row.flexAuto) continue;
       // 字距按字号相对值收紧（-0.02em），不猜测成品原有 letter-spacing 变量名；
       // 视觉上是 absolute 增量收紧，设计稿字距大于 0 时净效果仍为收紧 0.02em。
       locale.rules.add(localeSelector(locale.tag, row.id) + '{letter-spacing:calc(var(--font-size) * -' + FIT_POLICY.letterSpacingStepEm + ')}');
@@ -114,8 +172,8 @@ export function planAdjustments(locale, observations, round) {
           row.zoomRatio = zoomRatio;
         } else if (Number.isFinite(row.unit) && row.unit > 0) row.fontPx = row.fontPx / row.unit;
       }
-        for (const change of fitGroup(group)) {
-        locale.rules.add(localeSelector(locale.tag, change.id) + '{font-size:calc(var(--font-size) * ' + change.scale + ');line-height:calc(var(--line-height) * ' + change.scale + ')}');
+        for (const change of fitGroup(group.filter((row) => !row.flexAuto))) {
+        locale.rules.add(localeSelector(locale.tag, change.id) + '{font-size:calc(var(--font-size) * ' + change.scale + ')}');
         locale.lists.adjustments.push({ ...change, kind:'font-scale' });
       }
     }
@@ -160,9 +218,162 @@ export function loadOverlayReferences({ options, meta, obligations }) {
   return entries;
 }
 
+// 实例级变体簇布局应用器（2026-12-16 Lead 裁定：原则 A 整体应用，先行于适配链）：
+// 带 lang 变体的实例在外语页整体按变体布局——所有子元素位置/尺寸跟随变体，
+// 实例尺寸与锚点不变（导航整实例 CENTER 占满屏宽，簇在实例内相对移动天然满足
+// 「靠右锚向左扩」）。碰撞（变体布局后与未随簇移动的可见兄弟重叠）拦下报人。
+// 定位口径与成品 CSS 一致：绝对定位元素按最近被 trace 的设计祖先上下文写 left/top
+// 增量；copy（flow/grid 布局）用直接设计父上下文的 margin 增量。尺寸差改写为
+// 变体绝对宽高的 rem（/200 口径，与成品根字号一致）。
+function applyVariantClusterLayouts(locale, b3, meta) {
+  if (locale.__clusterApplied) return [];
+  locale.__clusterApplied = true;
+  const applied = [];
+  const domIdOf = new Map();
+  for (const trace of meta.nodes ?? []) {
+    if (trace.nodeId && trace.domId) domIdOf.set(trace.end + ':' + trace.nodeId, trace.domId);
+  }
+  const instanceIds = new Set();
+  for (const trace of meta.nodes ?? []) {
+    const m = /^I?([^;]+);/.exec(trace.nodeId ?? '');
+    if (m) instanceIds.add(trace.end + ':' + m[1]);
+  }
+  for (const key of instanceIds) {
+    // end 前缀与实例 id 用第一个冒号切分——实例 id 本身含冒号（figma node id 1944:12241），
+    // split(':') 解构会把 id 截成 '1944' 导致变体查找恒 null（实证簇布局 0 条应用）。
+    const sep = key.indexOf(':');
+    const end = key.slice(0, sep);
+    const instanceId = key.slice(sep + 1);
+    locale.__variantInventories ??= {};
+    if (!(end in locale.__variantInventories)) locale.__variantInventories[end] = payloadJson(b3, endFile(end)).inventory;
+    const inventory = locale.__variantInventories[end];
+    const byId = locale.byEnd?.[end];
+    if (!byId) continue;
+    // 整组替换实例（社媒，2026-12-17 Lead 裁定）跳过簇布局：cn 子元素全部隐藏、
+    // 外语内容全部注入——没有可配对的主体，结构键错位配对只会把隐藏元素挪来挪去，
+    // 还可能触发误碰撞拦停。宿主自身位置不变（稿上实例框不动）。
+    const pageNode = (inventory.nodes ?? []).find((n) => n.id === instanceId);
+    const hostSet = (inventory.attachments?.componentSets ?? []).find((set) => (set.variants ?? []).some((v) => v.id === pageNode?.componentId));
+    if (hostSet?.name === 'list/社媒按钮' || hostSet?.name === 'list/日历按钮') continue;
+    const layout = variantClusterLayout({ instanceId, inventory, byId, lang: locale.lang, baseLanguage: meta.baseLanguage,
+      isTraced: (compositeId) => domIdOf.has(end + ':' + compositeId) });
+    if (!layout) continue;
+    if (layout.collisions.length) {
+      throw Object.assign(new Error('实例级变体布局与未随簇移动的可见兄弟碰撞，须人工裁定：' + instanceId + '（' + locale.lang + '）'
+        + layout.collisions.map((c) => c.nodeId + ' 撞 ' + c.withNodeId + ' 重叠 ' + c.overlap.toFixed(1) + ' 设计px').join('；')),
+        { code: 'VARIANT_LAYOUT_COLLISION' });
+    }
+    let count = 0;
+    for (const rule of layout.rules) {
+      const domId = domIdOf.get(end + ':' + rule.nodeId);
+      if (!domId) continue; // 未被 trace 的中间设计节点：无 DOM 元素，后代规则仍按各自上下文生效
+      const parts = [];
+      const dx = rule.dxRem, dy = rule.dyRem;
+      const deltaClause = (value) => (value < 0 ? ' - ' + Math.abs(value).toFixed(6) + 'rem' : ' + ' + value.toFixed(6) + 'rem');
+      // 统一绝对定位（2026-12-16 三轮实证终版）：成品里 copy 的 margin 变量链携带
+      // 「被摊平祖先坐标系」的巨大偏移，与簇内 absolute 落位坐标系不同构——margin 增量
+      // 叠加后 copy 飞出视口（实证 ink x 3032 @1920 视口）。统一 position:absolute +
+      // 变体相对「最近被 trace 祖先」上下文的 left/top，margin 清零，坐标口径唯一。
+      // left/top 用 design 坐标×缩放/200 的 rem（fix-unit 在 cap 未触顶时恒等于 1rem，
+      // 触顶时元素等比缩、相对位置关系不变——实证 nav/modal 均收敛）。
+      // 一律钉住：规则存在即说明该节点属于被布局的簇（尺寸/字号/位置其一有差异），
+      // 而簇内祖先移动会让「自身未动」的节点在被摊平 margin 坐标系里脱离父元素——
+      // 统一 absolute 坐标自带完备性，钉死变体位置与自身增量无关。
+      parts.push('position:absolute',
+        'left:' + rule.leftRem.toFixed(6) + 'rem', 'margin-left:0',
+        'top:' + rule.topRem.toFixed(6) + 'rem', 'margin-top:0');
+      // 尺寸/字号：fix-unit 与 rem 在成品里恒等（--fix-unit:1rem；16:9+ 媒体改 nav-unit
+      // = min(100vw/19.2, 1.08rem) 而 rootPx = 100vw/19.2 → 1rem 同值）——直接写 rem 字面即可。
+      if (rule.widthRem != null) parts.push('width:' + rule.widthRem.toFixed(6) + 'rem');
+      if (rule.heightRem != null) parts.push('height:' + rule.heightRem.toFixed(6) + 'rem');
+      if (rule.fontSizeRem != null) parts.push('font-size:' + rule.fontSizeRem.toFixed(6) + 'rem');
+      if (!parts.length) continue;
+      locale.rules.add(localeSelector(locale.tag, domId) + '{' + parts.join(';') + '}');
+      count++;
+    }
+    if (count) {
+      // 簇已覆盖的 copy 不再走逐条 copy 变体布局（2026-12-16 实证冲突）：簇规则按
+      // 「最近被 trace 祖先」上下文绝对定位；逐条规则按变体根写 margin-left——同一行
+      // 双写会把 margin 叠加到 absolute left 上、墨迹被推出视口右缘（en Official Website
+      // inkRight 2095 > 1920）。簇是更完整的真源，逐条只在簇不覆盖的实例上兜底。
+      locale.__clusterCovered ??= new Set();
+      for (const rule of layout.rules) locale.__clusterCovered.add(end + ':' + rule.nodeId);
+      applied.push({ id: instanceId, kind: 'variant-cluster-layout', lang: locale.lang, end,
+        rules: count, scale: layout.scale,
+        evidence: '变体簇布局：' + count + ' 条位置/尺寸规则按 ' + locale.lang + ' 变体 × 实例缩放 ' + layout.scale.toFixed(4) });
+    }
+  }
+  return applied;
+}
+
+// 实例级变体布局应用器（step 2）：对当前测量仍 broken 的行逐条尝试。
+// 返回已应用规则的行（含证据字段）；一条都不适用返回空数组。
+function applyVariantInstanceLayouts(locale, measured, b3, meta, { eager = false } = {}) {
+  const brokenIds = new Set();
+  if (!eager) {
+    for (const state of measured ?? []) for (const row of state.rows) {
+      if (row.overflow || row.occluded) brokenIds.add(row.end + ':' + row.id);
+    }
+    if (!brokenIds.size) return [];
+  }
+  const applied = [];
+  for (const row of locale.rows) {
+    if (eager && row.__variantLayoutApplied) continue;
+    if (!eager && !brokenIds.has(row.end + ':' + row.id)) continue;
+    if (locale.__clusterCovered?.has(row.end + ':' + row.nodeId)) continue;
+    if (!row.nodeId || !row.nodeId.includes(';')) continue;
+    const instanceId = /^I?([^;]+);/.exec(row.nodeId)?.[1];
+    const masterId = masterPartOf(row.nodeId);
+    if (!instanceId || !masterId) continue;
+    locale.__variantInventories ??= {};
+    if (!(row.end in locale.__variantInventories)) locale.__variantInventories[row.end] = payloadJson(b3, endFile(row.end)).inventory;
+    const inventory = locale.__variantInventories[row.end];
+    const byId = locale.byEnd?.[row.end];
+    if (!byId) continue;
+    const layout = variantInstanceLayout({ masterId, instanceId, inventory, byId, lang: locale.lang, translation: row.text, baseLanguage: meta.baseLanguage });
+    if (!layout) continue;
+    if (layout.resizeNeeded) {
+      // 实例尺寸/画稿几何需要调整：按裁定拦下报人，不做自动改实例的范围扩张。
+      throw Object.assign(new Error('实例级变体布局需要调整实例尺寸或画稿几何（与相邻元素可能冲突），须人工裁定：' + row.id + '（' + row.nodeId + '，' + locale.lang + '）'),
+        { code: 'VARIANT_LAYOUT_RESIZE' });
+    }
+    const parts = [
+      'margin-left:' + layout.marginLeftRem.toFixed(6) + 'rem',
+      'margin-top:' + layout.marginTopRem.toFixed(6) + 'rem',
+      'width:' + layout.widthRem.toFixed(6) + 'rem',
+      'height:' + layout.heightRem.toFixed(6) + 'rem',
+    ];
+    if (layout.fontSizeRem != null) parts.push('font-size:' + layout.fontSizeRem.toFixed(6) + 'rem');
+    locale.rules.add(localeSelector(locale.tag, row.id) + '{' + parts.join(';') + '}');
+    row.__variantLayoutApplied = true;
+    applied.push({ id: row.id, kind: 'variant-instance-layout', lang: locale.lang,
+      variantBox: layout.copy, scale: layout.scale, evidence: '变体布局：margin/宽高/字号按 ' + locale.lang + ' 变体 × 实例缩放 ' + layout.scale.toFixed(4) });
+  }
+  return applied;
+}
+
 const isDigestLike = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 
 // E 入口外语闸（纯函数，可单测）：B 阶段移交的外语问题不为空即硬拦。
+// 字体映射修订豁免（2026-12-15 Lead 裁定，按 #263/4567f7d 已有语义）：
+// revisionTargets 登记过的 family/weight|lang → resourceId，FONT_IDENTITY/FONT_FILE
+// 类条目在「当前映射仍指向登记资源」时豁免——这正是修订的目的（区域变体身份本就
+// 与稿面 family 不同）。豁免只覆盖用户批准过的登记条目，不做区域后缀通用放宽；
+// 映射漂移（不再等于登记 ref）的条目不豁免。字形/字重/文件可用性在 B 阶段已按
+// 目标字体核验过（revision gate 语义），E 消费端不重复验。
+export function filterLocaleGateByRevisions(items, revisedTargets, currentFaces) {
+  if (!Array.isArray(items) || !items.length || !revisedTargets?.size) return items ?? [];
+  return items.filter((item) => {
+    if (item?.kind !== 'font' || !['FONT_IDENTITY', 'FONT_FILE'].includes(item.code)) return true;
+    const key = item.object + '|' + item.lang;
+    const registered = revisedTargets.get(key);
+    if (!registered) return true;
+    // 当前映射必须与登记的 after 完全一致才豁免（漂移不豁免——#263 同一口径）
+    const current = currentFaces?.[item.object]?.[item.lang];
+    return current !== registered;
+  });
+}
+
 export function assertLocaleGate(items) {
   if (!Array.isArray(items) || !items.length) return;
   const lines = items.slice(0, 6).map((item) => `  - [${item.code}] ${item.object}${item.lang ? ' (' + item.lang + ')' : ''}：${item.missing}`).join('\n');
@@ -186,7 +397,20 @@ export async function runEBuild(options = {}) {
     if (gateBytes) {
       try { const parsed = JSON.parse(gateBytes.toString('utf8')); if (Array.isArray(parsed)) localeGateItems = parsed; } catch { /* 解析失败按无快照处理——checkHandoff 已验 SHA */ }
     }
-    assertLocaleGate(localeGateItems);
+    // 字体修订豁免（2026-12-15 Lead 裁定）：currentFaces 取 B3 包内 config（映射的
+    // 生效快照，与移交项同源），fontMapRevisions 取当前 run 的项目配置（与 b-collect
+    // liveMeta 同源——runs/<name>/b3.rN 上溯三级即仓库根，与 b-handoff 的 runRoot 推导同族）。
+    let revisedTargets = new Map();
+    let currentFaces = null;
+    try {
+      const packConfig = JSON.parse(b3?.payloads?.get?.('production/config.json')?.toString('utf8') ?? 'null');
+      currentFaces = packConfig?.fonts?.faces ?? null;
+      const repoRoot = dirname(dirname(dirname(resolve(options.handoffPack))));
+      const projectDir = join(repoRoot, 'projects', String(b3.manifest.scope.fileKey).slice(0, 8) + '-' + String(b3.manifest.scope.nodeId).replace(/:/g, '-'));
+      const liveConfig = JSON.parse(readFileSync(join(projectDir, 'config.json'), 'utf8'));
+      revisedTargets = revisionTargets(liveConfig?.meta?.fontMapRevisions);
+    } catch { /* 配置读取失败时按无修订处理——豁免是收窄不是放宽，失败侧从严 */ }
+    assertLocaleGate(filterLocaleGateByRevisions(localeGateItems, revisedTargets, currentFaces));
     // 外语弹窗核验义务（C3 deferred）：按语言分组并校验参考图——后续测量与闭环闸共用。
     const overlayRefs = loadOverlayReferences({ options, meta, obligations: overlayObligations });
     // 排期按 verifyOn 展开（与闭环闸 obligationTargetLanguages 同一口径）：路由义务在分流
@@ -216,10 +440,20 @@ export async function runEBuild(options = {}) {
       need(equal(hash, { bytes:bytes.length, sha256:byteDigest(bytes) }), '批准成品在复制时漂移：' + path);
       write(scratch, path, bytes);
     }
+    // 运行时代码重印（2026-12-17 Lead 裁定实证）：main.js 是 C2 构建时编译冻结的
+    // c-page-runtime 快照——C 阶段源码修复（如 open-modal langTargets 五码归一）不会
+    // 自动进外语构建。E 按当前源码重印运行时，与 C2 编译形态完全一致（同名 IIFE 包装）。
+    {
+      const currentRuntimeSource = readFileSync(new URL('../c-page-runtime.mjs', import.meta.url), 'utf8');
+      const fnMatch = new RegExp('export function runtime\\(\\) \\{([\\s\\S]*)\\n\\}\\n?\\s*$').exec(currentRuntimeSource);
+      need(fnMatch, 'c-page-runtime 源码形态不可识别');
+      const restamped = '(function runtime() {' + fnMatch[1] + '\n})();\n';
+      write(scratch, 'page/js/main.js', restamped, 'w');
+    }
     const runtimeSource = readRegular(scratch, 'page/js/main.js').toString();
     const originalCss = locks(readRegular(scratch, 'page/css/locales.css').toString());
     const scopeLanguages = b3.manifest.scope.languages;
-    const locales = targets.map((lang) => prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scopeLanguages }));
+    const locales = targets.map((lang) => prepareLocale({ b3, meta: { ...meta, pageRoot: join(scratch, 'page') }, lang, runtimeSource, originalCss, scopeLanguages }));
     // 语言可见性（issue #253）：弹层在本语言被连带隐藏时，其外语核验义务对应该语言失效
     // （「不该出现」语义由 measureLocale 的隐藏核验承接）；全语言都藏的义务整条移出闭环闸。
     const visibilityFilteredObligations = overlayObligations.filter((row) => {
@@ -236,10 +470,84 @@ export async function runEBuild(options = {}) {
     }
     for (const locale of locales) guide[locale.lang] = locale.lists;
     const baseAssets = JSON.parse(readRegular(scratch, 'page/' + ASSET_MANIFEST));
+    // 变体 DOM 计划预计算（2026-12-17 集成）：计划只依赖 inventory 与语言，与 HTML 无关，
+    // 必须先于素材导出算出——注入图片（社媒图标/日历按钮美术/语言菜单/折扣角标）要并入
+    // exportSelectedAssets 落盘，注入节点的合成 id 注册进 byId 供几何/角色解析。
+    // 订阅弹窗沿用（Lead 集成清单第 3 条）：Apple / Microsoft 365 行为按端给——
+    // 弹窗 domId 从日历宿主实例的模态祖先动态推导（右阶段 id 不同，不写死）。
+    const subscriptionActionOf = {};
+    for (const end of meta.ends ?? []) {
+      let inv = null;
+      try { inv = payloadJson(b3, endFile(end))?.inventory ?? null; } catch { inv = null; }
+      if (!inv) continue;
+      const invNodes = new Map((inv.nodes ?? []).map((n) => [n.id, n]));
+      for (const set of inv.attachments?.componentSets ?? []) {
+        if (set.name !== 'list/日历按钮') continue;
+        const host = (inv.nodes ?? []).find((n) => n.type === 'INSTANCE' && (set.variants ?? []).some((v) => v.id === n.componentId));
+        if (!host) continue;
+        let cur = invNodes.get(host.id);
+        while (cur) {
+          if (cur.role === 'modal') {
+            const trace = (meta.nodes ?? []).find((t) => t.end === end && t.nodeId === cur.id);
+            if (trace?.domId) subscriptionActionOf[end] = { type: 'open-modal', targets: [trace.domId] };
+            break;
+          }
+          cur = invNodes.get(cur.parentId);
+        }
+      }
+    }
+    const calendarBehaviors = (end) => {
+      const action = subscriptionActionOf[end];
+      if (!action) return [];
+      return [
+        { text: 'Apple', action },
+        { text: 'Microsoft 365', action },
+      ];
+    };
+    const variantPlansByLocale = new Map();
+    for (const locale of locales) {
+      const plans = [];
+      for (const end of meta.ends ?? []) {
+        let inv = null;
+        try { inv = payloadJson(b3, endFile(end))?.inventory ?? null; } catch { inv = null; }
+        if (!inv || !locale.byEnd?.[end]) continue;
+        const plan = planLocaleVariantDom({
+          end, lang: locale.lang, baseLanguage: meta.baseLanguage ?? 'cn', inventory: inv,
+          byId: locale.byEnd[end], linkConfig: options.variantLinks ?? null,
+          behaviors: calendarBehaviors(end),
+        });
+        plans.push(plan);
+        // 注册注入节点到 byId：exportSelectedAssets 按 nodeId 查角色/几何，
+        // 注入节点在简中 inventory.nodes 里没有，不注册会 requireAssets 失败。
+        for (const addition of plan.additions ?? []) {
+          if (!locale.byEnd[end].has(addition.sourceId)) {
+            locale.byEnd[end].set(addition.sourceId, {
+              id: addition.sourceId, name: addition.name, type: 'INSTANCE', role: 'btn',
+              scope: addition.sourceScope,
+              box: addition.sourceBox ? { ...addition.sourceBox } : { x: 0, y: 0, w: 1, h: 1 },
+            });
+          }
+        }
+      }
+      variantPlansByLocale.set(locale.lang, plans);
+    }
+    const variantExportPlans = [...new Map(
+      [...variantPlansByLocale.values()].flatMap((plans) => plans.flatMap((plan) => toAssetExportPlans(plan, b3.manifest.scope?.fileKey)))
+        .map((item) => [item.end + '|' + item.nodeId, item])).values()]
+      // 注入节点与简中成品共用同一 master（mobile 折扣角标实证：nodeId 1944:13400 在
+      // cn 变体隐藏但仍按母版切图、asset 已批准入包）时不得重复导出——内容寻址同路径
+      // 覆盖会触发「批准成品被改动」。已批准的资产直接复用（同一 figma 节点同一像素）。
+      .filter((item) => !baseAssets.assets.some((asset) => asset.end === item.end && asset.nodeId === item.nodeId));
     const selected = [...new Map(locales.flatMap(({ images }) => images).filter(({ plan }) => plan)
       .map(({ plan }) => [JSON.stringify([plan.end, plan.nodeId]), plan])).values()];
-    const exports = selected.length ? await exportSelectedAssets({ scope:b3.manifest.scope, plans:selected,
-      nodes:locales[0].byEnd, root:join(scratch, 'page'), options }) : [];
+    const selectedAll = [...selected, ...variantExportPlans.filter((item) => !selected.some((base) => base.end === item.end && base.nodeId === item.nodeId))];
+    // 注入按钮美术是「文字独立成 DOM、画面只留图形」设计的固有形态（与 B3 既有
+    // image-with-separate-text 同义），exportPolicy.excludeTextIds 来自变体真实文本节点，
+    // 导出器仍以 collectNonTextSubtrees 非空硬校验——标志在此等价于设计事实的声明。
+    const exportOptions = variantExportPlans.some((item) => item.exportPolicy?.excludeTextIds?.length)
+      ? { ...options, compositeTextExcluded: true } : options;
+    const exports = selectedAll.length ? await exportSelectedAssets({ scope:b3.manifest.scope, plans:selectedAll,
+      nodes:locales[0].byEnd, root:join(scratch, 'page'), options: exportOptions }) : [];
     // 外语变体图重采样（2026-12-14 Lead 裁定）：母版与简中像素不同但偏差 ≤1% 时，
     // 按稿上 scaleMode 重采样到简中成品像素宽高后再过 verifyLocaleImage；偏差 >1% 原样拦下。
     // 同一（end, nodeId）母版在 pc / mobile 可能服务不同批准尺寸，各自独立重采样、内容寻址去重。
@@ -265,7 +573,8 @@ export async function runEBuild(options = {}) {
       }
       image.replacement = verifyLocaleImage(base, next, image.id);
     }
-    pruneSupersededMasters({ root: join(scratch, 'page'), exports });
+    pruneSupersededMasters({ root: join(scratch, 'page'), exports,
+      protected: [...Object.keys(meta.files ?? {}), ...baseAssets.assets.flatMap((a) => [a.path, a.original?.path].filter(Boolean))] });
     const originalHtml = readRegular(scratch, 'page/' + meta.baseLanguage + '.html').toString();
     const originalConfig = readRegular(scratch, 'page/js/config.js').toString();
     const { fields } = payloadJson(b3, PACK_FILES.dataContract);
@@ -292,8 +601,54 @@ export async function runEBuild(options = {}) {
             write(scratch, 'page/js/main-' + locale.lang + '.js', localizedRuntime);
             locale.localizedRuntime = true;
           }
-          write(scratch, 'page/' + locale.lang + '.html', await localeHtml(page, originalHtml, locale, checkedLocale(meta.baseLanguage)));
-          write(scratch, 'page/js/config-' + locale.lang + '.js', localeConfig(originalConfig, locale.tag));
+          // 外语变体 DOM 注入接入点。无新增元素时页面和配置保持原样。
+          // 图片路径解析（2026-12-17 集成第 1 条）：imagePlan.path 是 .webp 占位，
+          // 实物格式由 exportSelectedAssets 决定（矢量优先 svg）——按导出结果改写后再渲染 HTML。
+          const localePlans = variantPlansByLocale.get(locale.lang) ?? [];
+          for (const plan of localePlans) {
+            for (const addition of plan.additions ?? []) {
+              if (!addition.imagePlan) continue;
+              const asset = exports.find((item) => item.end === addition.end && item.nodeId === addition.imagePlan.nodeId)
+                ?? baseAssets.assets.find((item) => item.end === addition.end && item.nodeId === addition.imagePlan.nodeId);
+              if (asset?.path) addition.imagePlan.path = asset.path;
+            }
+          }
+          // 原则 A 整体替换的隐藏侧（2026-12-17 Lead 裁定）：社媒等整组替换列表的简中
+          // 子元素在外语页隐藏。必须走与 hiddenInLocales 同一通道——localeHtml 写
+          // hidden+inert 属性（核验语义「不该出现」验的是属性不是 CSS），所以在
+          // localeHtml 调用之前把 absent domId 并入 locale.excluded。
+          const domIdLookup = new Map();
+          for (const trace of meta.nodes ?? []) {
+            if (trace.nodeId && trace.domId) domIdLookup.set(trace.end + ':' + trace.nodeId, trace.domId);
+          }
+          for (const plan of localePlans) {
+            for (const absent of plan.absent ?? []) {
+              const compositeId = 'I' + absent.instanceId + ';' + absent.sourceId;
+              const domId = domIdLookup.get((plan.end ?? absent.end ?? 'pc') + ':' + compositeId)
+                ?? domIdLookup.get('pc:' + compositeId) ?? domIdLookup.get('mobile:' + compositeId);
+              if (domId) locale.excluded.push(domId);
+              else locale.lists.adjustments.push({ id: absent.sourceId, kind: 'variant-absent-unresolved',
+                evidence: '整组替换隐藏目标无 DOM 痕迹：' + compositeId + '（可能简中页本就未编译）' });
+            }
+          }
+          // 弹窗 auto-layout frame flex 化（2026-12-17 Lead (c) 裁定）：wrapper 与
+          // children 中和规则先行写入 locales.css，DOM 包裹在 localeHtml evaluate 内完成。
+          if (!locale.__flexRulesWritten && (locale.flexFrames ?? []).length) {
+            locale.__flexRulesWritten = true;
+            for (const frame of locale.flexFrames) for (const rule of flexFrameRules(locale.tag, frame)) locale.rules.add(rule);
+          }
+          const variantDom = attachLocaleVariantDom({
+            html: await localeHtml(page, originalHtml, locale, checkedLocale(meta.baseLanguage)),
+            configSource: originalConfig,
+            locale, b3, meta,
+            linkConfig: options.variantLinks ?? null,
+            precomputedPlans: localePlans,
+          });
+          write(scratch, 'page/' + locale.lang + '.html', variantDom.html);
+          write(scratch, 'page/js/config-' + locale.lang + '.js', variantDom.configSource);
+          for (const rule of variantDom.rules) locale.rules.add(rule);
+          if (variantDom.records.length) locale.lists.variantDom = variantDom.records;
+          if (variantDom.imagePlans.length) locale.lists.variantImagePlans = variantDom.imagePlans;
           for (const [path, data] of locale.files) {
             const digest = byteDigest(data);
             if (!written.has(path)) {
@@ -305,12 +660,146 @@ export async function runEBuild(options = {}) {
         }
       } finally { await context.close(); }
       saveCss();
+      // 用户原则 A（2026-12-15 裁定；2026-12-16 Lead 扩展为整簇）：带 lang 变体的实例
+      // 在外语页整体按变体布局——先行应用，不等四步链用尽。碰撞/结构对不上拦下报人。
+      // 簇布局覆盖实例内所有子元素（含文本框），随后逐条 copy 的旧版变体布局对其跳过。
       for (const locale of locales) {
+        const clusterApplied = applyVariantClusterLayouts(locale, b3, meta);
+        if (clusterApplied.length) {
+          locale.lists.adjustments.push(...clusterApplied);
+          saveCss();
+        }
+        const eagerApplied = applyVariantInstanceLayouts(locale, null, b3, meta, { eager: true });
+        if (eagerApplied.length) {
+          locale.lists.adjustments.push(...eagerApplied);
+          saveCss();
+        }
+      }
+      // 全量诊断模式（2026-12-17 Lead 工作方式调整）：--diagnose 时不在第一个红停下——
+      // 逐语言收集所有失败（溢出/遮挡/链穷尽/图片/字体），写 e-diagnostics.json 总表。
+      // 只用于收集：产物不落正式包、build 最终以 stopped 收尾、诊断报告是唯一交付。
+      const diagnostics = [];
+      for (const locale of locales) {
+        if (options.diagnose) locale.__diagnoseBroken = [];
         for (let attempt = 0; attempt <= 4; attempt++) {
           const pending = [];
-          const measured = await measureLocale(browser, join(scratch, 'page'), locale, meta, (view, bytes) => pending.push({ view, bytes }));
+          let measured;
+          try {
+            measured = await measureLocale(browser, join(scratch, 'page'), locale, meta, (view, bytes) => { pending.push({ view, bytes }); });
+          } catch (measureError) {
+            if (!options.diagnose) throw measureError;
+            diagnostics.push({ lang: locale.lang, phase: 'measure', message: String(measureError?.message ?? measureError).slice(0, 400) });
+            break;
+          }
           observations[locale.lang] = measured;
-          if (!planAdjustments(locale, measured, attempt).length) {
+          // 对称分栏视觉居中（2026-12-17 Lead 时间组裁定第 2 条 + 2csspx 验收）：
+          // 左右镜像卡绕分隔线严格对称——设计稿实证：cn 两标题盒心绕扫描分隔线
+          // 精确等距（±235 设计 px），同事口径「视觉重心对齐分隔线」。因此每侧墨迹
+          // 中心锚定到镜像槽位：divider ± |cn 槽心 - divider|（cn 槽位在 cn 页实测，
+          // 含非线性布局推导，随视口线性缩放）。margin-left 总量记账重写不叠加。
+          // 收敛后出口验收：两侧墨迹中心到分隔线的距离差 ≤2csspx，违则拦下报人。
+          if ((locale.rows ?? []).some((row) => row.splitGroup)) {
+            locale.__splitCenter ??= new Map();
+            if (!locale.__cnSlots) {
+              const ids = [...new Set((locale.rows ?? []).filter((row) => row.splitGroup).map((row) => row.id))];
+              locale.__cnSlots = await measureCnSlots(browser, join(scratch, 'page'), ids, 1280);
+            }
+            const corrections = [];
+            const drift = [];
+            for (const state of measured) {
+              const scale = state.width / 1280;
+              const unit = state.width / 3840;
+              // 配对组：按 pairId 找镜像对，divider 位置 = 配对 cn 槽位中点（严格
+              // 定义：对称轴即配对槽位中点，摆脱扫描映射误差）。
+              const splitRows = (state.rows ?? []).filter((row) => row.splitGroup && Number.isFinite(row.inkLeft));
+              for (const row of splitRows) {
+                if (corrections.some((c) => c.id === row.id)) continue;
+                const slot = locale.__cnSlots?.[row.id];
+                const pairSlot = locale.__cnSlots?.[row.splitGroup.pairId];
+                if (!slot || !pairSlot) continue;
+                const dividerCx = (slot.cx + pairSlot.cx) / 2 * scale;
+                const dist = Math.abs(slot.cx - dividerCx / scale) * scale;
+                const desiredCxCss = slot.cx * scale < dividerCx ? dividerCx - dist : dividerCx + dist;
+                const inkCx = (row.inkLeft + row.inkRight) / 2;
+                const deltaCss = desiredCxCss - inkCx;
+                drift.push({ id: row.id, deltaCss });
+                const prior = locale.__splitCenter.get(row.id) ?? 0;
+                const deltaRem = (deltaCss / unit) / 200;
+                const newTotal = prior + deltaRem;
+                if (Math.abs(deltaCss) > 1.5) {
+                  corrections.push({ id: row.id, deltaCss: +deltaCss.toFixed(1), totalRem: +newTotal.toFixed(4) });
+                }
+              }
+            }
+            if (corrections.length) {
+              for (const c of corrections) {
+                const sel = localeSelector(locale.tag, c.id);
+                for (const rule of [...locale.rules]) {
+                  if (rule.startsWith(sel + '{margin-left:calc(var(--margin-left) + ') || rule.startsWith(sel + '{margin-left:calc(var(--margin-left) - ')) {
+                    locale.rules.delete(rule);
+                  }
+                }
+                const sign = c.totalRem >= 0 ? '+' : '-';
+                const abs = Math.abs(c.totalRem).toFixed(4);
+                locale.rules.add(sel + '{margin-left:calc(var(--margin-left) ' + sign + ' ' + abs + 'rem)}');
+                locale.__splitCenter.set(c.id, c.totalRem);
+              }
+              locale.lists.adjustments.push({ id: corrections.map((c) => c.id).join(','), kind: 'split-center',
+                evidence: '对称分栏墨迹居中（镜像槽位锚定）：' + corrections.map((c) => c.id + ' ' + c.deltaCss + 'csspx').join(' / ') });
+              saveCss();
+              continue;
+            }
+            // 2csspx 验收（Lead 截图自审口径）：收敛后仍超差即拦下报人，不静默放行。
+            // 阈值 1.5+ 余量：已修至 1.5 以内的行不再写规则，但仍可残留 1.5csspx 偏差；
+            // 验收线 2csspx 与裁定一致。
+            if (attempt >= 1) {
+              const offenders = drift.filter((d) => Math.abs(d.deltaCss) > 2);
+              if (offenders.length && !options.diagnose) {
+                throw new Error('对称分栏墨迹居中验收失败（>2csspx）：' + offenders.map((d) => d.id + ' Δ' + d.deltaCss.toFixed(1)).join(', '));
+              }
+            }
+          }
+          // flex frame 钉位实测 pass（2026-12-17 Lead 裁定第 3 条两轮实证修正）：
+          // 稿面钉的是 frame 顶缘（margin-top 照稿）——内容超高向下长、超出弹窗出纵向滚动，
+          // 绝不能为对齐底缘向上顶（mobile 引言两行实证：钉底把 steps frame 顶进按钮网格 60csspx）。
+          // 静态 margin-bottom 在 grid 零高轨道语义不成立；向上顶会侵入上方静态兄弟（按钮/标题）。
+          // pass 只纠「wrapper 渲染顶缘偏离稿面顶缘」的偏差（应为 0——防御性收敛），不做内容对齐。
+          if ((locale.flexFrames ?? []).length) {
+            locale.__flexPinDone ??= false;
+            if (!locale.__flexPinDone) {
+              locale.__flexPinDone = true; // 顶缘照稿由 wrapper 静态 margin 保证，无需实测纠偏
+            }
+          }
+          let broken;
+          try {
+            broken = planAdjustments(locale, measured, attempt);
+            if (broken.length) process.stderr.write('[e] ' + locale.lang + ' attempt' + attempt + ' broken: ' + broken.map((r) => r.id + (r.overflowW ? 'W' : '') + (r.overflowH ? 'H' : '') + (r.occluded ? 'O' : '') + '@' + (locale.fitStep?.get(r.id) ?? '?')).join(',') + '\n');
+          } catch (chainError) {
+            // 实例级变体布局（step 2，2026-12-15 Lead 裁定两步授权之二）：
+            // 链四步用尽仍溢出、或外语文案被遮挡的 copy，若母版属于带该语言变体的组件集，
+            // 按变体布局重排（margin/宽高/字号按变体×实例缩放）。译文校验保险丝与
+            // variantCopyCeiling 同型；实例需调整尺寸（resizeNeeded）或结构对不上时
+            // 按原错误拦下报人，不静默扩大范围。只在链穷尽/遮挡这两类错误上触发——
+            // 字体未加载、锁定行等其他错误必须原样暴露，不得被变体重排遮掩。
+            const chainExhausted = /排版适配链四步用尽|外语文案被遮挡/.test(chainError?.message ?? '');
+            if (chainExhausted) {
+              const applied = applyVariantInstanceLayouts(locale, measured, b3, meta);
+              if (applied.length) {
+                locale.lists.adjustments.push(...applied);
+                saveCss();
+                continue;
+              }
+            }
+            if (options.diagnose) {
+              diagnostics.push({ lang: locale.lang, phase: 'adjust', attempt, message: String(chainError?.message ?? chainError).slice(0, 500),
+                rows: (measured ?? []).flatMap((state) => (state.rows ?? [])
+                  .filter((row) => row.overflow || row.occluded)
+                  .map((row) => ({ id: row.id, end: state.end, overflowW: !!row.overflowW, overflowH: !!row.overflowH, occluded: !!row.occluded }))).slice(0, 40) });
+              break;
+            }
+            throw chainError;
+          }
+          if (!broken.length) {
             for (const { view, bytes } of pending) {
               const path = 'browser-screenshots/' + locale.lang + '-' + view.end + '.png';
               write(scratch, path, bytes);
@@ -319,6 +808,17 @@ export async function runEBuild(options = {}) {
             break;
           }
           saveCss();
+          // 链未收敛不得静默 fall-through（2026-12-15 修复）：attempt 用尽仍 broken
+          // 必须显式失败——否则截图证据缺失、F 入口再以「索引缺损」拦截，错误位置误导。
+          if (attempt === 4) {
+            const detail = broken.slice(0, 12).map((row) => row.id + (row.overflowW ? 'W' : '') + (row.overflowH ? 'H' : '') + (row.occluded ? '遮挡' : '')).join(', ');
+            if (options.diagnose) {
+              diagnostics.push({ lang: locale.lang, phase: 'chain-exhausted', message: '排版适配链五轮未收敛（' + broken.length + ' 行）：' + detail,
+                rows: broken.slice(0, 40).map((row) => ({ id: row.id, overflowW: !!row.overflowW, overflowH: !!row.overflowH, occluded: !!row.occluded })) });
+              break;
+            }
+            throw new Error('排版适配链五轮未收敛：' + locale.lang + ' 仍有 ' + broken.length + ' 行溢出/遮挡（' + detail + '）');
+          }
         }
         // 外语弹窗像素核验（C3 deferred 义务消费）：必须在排版收敛（最终 CSS）后测量——
         // 排版调整会移动/缩放文字，拿旧排版截图当证据就是假绿。fail 即 build 失败，绝不含糊。
@@ -344,8 +844,28 @@ export async function runEBuild(options = {}) {
         }
       }
       // 闭环闸：属于本批 targets 的每条义务必须已有 pass 结论，缺一条即 build 失败。
-      assertOverlayProofCoverage({ obligations: visibilityFilteredObligations, targets, overlayProofs });
+      if (!options.diagnose) assertOverlayProofCoverage({ obligations: visibilityFilteredObligations, targets, overlayProofs });
+      else {
+        try { assertOverlayProofCoverage({ obligations: visibilityFilteredObligations, targets, overlayProofs }); }
+        catch (coverageError) {
+          diagnostics.push({ lang: null, phase: 'overlay-coverage', message: String(coverageError?.message ?? coverageError).slice(0, 500) });
+        }
+      }
     } finally { await browser.close(); }
+    // 全量诊断收尾（2026-12-17 Lead）：收集模式不写正式产物——报告落 run 目录后即返。
+    if (options.diagnose) {
+      write(scratch, 'e-diagnostics.json', json({
+        mode: 'diagnose', targets,
+        failures: diagnostics,
+        counts: { locales: targets.length, failures: diagnostics.length,
+          byPhase: Object.fromEntries([...new Set(diagnostics.map((d) => d.phase))].map((p) => [p, diagnostics.filter((d) => d.phase === p).length])) },
+      }));
+      const reportDir = join(root, 'e-diagnostics-r' + round);
+      renameSync(scratch, reportDir);
+      scratch = undefined;
+      return { ok: false, result: 'stopped', reason: '诊断模式完成：' + diagnostics.length + ' 项失败收入 ' + reportDir + '/e-diagnostics.json（不放行、不写正式产物）',
+        diagnostics: reportDir, guide };
+    }
     const current = checkInputs(options);
     need(equal(current.inputs, inputs) && equal(current.meta.files, meta.files), '上游在制作中发生变化');
     write(scratch, 'locale-guide.json', json(guide));
@@ -354,7 +874,7 @@ export async function runEBuild(options = {}) {
     write(scratch, 'browser-screenshots.json', json({ rule:E_BROWSER_RULE, reportSha256:byteDigest(Buffer.from(json(observations))), screenshots,
       ...(overlayProofs.length ? { overlayProofs } : {}) }));
     const files = fileHashes(scratch);
-    for (const [path, hash] of Object.entries(meta.files)) if (path !== 'page/css/locales.css') need(equal(files[path], hash), '批准成品被改动：' + path);
+    for (const [path, hash] of Object.entries(meta.files)) if (path !== 'page/css/locales.css' && path !== 'page/js/main.js') need(equal(files[path], hash), '批准成品被改动：' + path);
     const body = { schema:E_SCHEMA, scopeVersion:options.scopeVersion, baseLanguage:meta.baseLanguage, targets, inputs, exports, files };
     const version = sha256Hex(body);
     const manifest = json({ ...body, version });
@@ -366,13 +886,32 @@ export async function runEBuild(options = {}) {
     need(verified.ok, verified.reason);
     const pack = join(root, 'e.r' + round);
     options.beforePublish?.(join(pack,E_STAGE),readRegular(scratch,E_STAGE));
-    renameSync(scratch, pack);
+    // Windows + OneDrive/杀毒索引对刚写完的目录句柄释放有延迟，rename 偶发 EPERM。
+    // 窄门重试（仅 EPERM）；仍失败则 copy+remove 兜底——pack 字节级一致、stage-record
+    // 已先行写死，搬运方式不影响证据链。与 P 阶段 DLL_INIT 重试同口径。
+    {
+      let lastError;
+      for (let attempt = 0; attempt < 10; attempt++) {
+        try { renameSync(scratch, pack); lastError = null; break; }
+        catch (error) {
+          if (error.code !== 'EPERM') throw error;
+          lastError = error;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300 * (attempt + 1));
+        }
+      }
+      if (lastError) {
+        cpSync(scratch, pack, { recursive:true });
+        rmSync(scratch, { recursive:true, force:true });
+      }
+    }
     scratch = undefined;
     return { ok:true, result:'pass', pack, stagePath:join(pack, E_STAGE), version, targets };
   } catch (error) {
     return { ok:false, result:'stopped', reason:error.message, guide };
   } finally {
-    if (scratch) rmSync(scratch, { recursive:true, force:true });
+    // EBUILD_KEEP_SCRATCH=1 时保留 scratch 供事后查验生成的 locales.css/页面（排障用，不提交依赖）。
+    if (scratch && !process.env.EBUILD_KEEP_SCRATCH) rmSync(scratch, { recursive:true, force:true });
+    else if (scratch) console.error('[e-build] scratch kept at ' + scratch);
     if (lock) rmdirSync(lock);
   }
 }
@@ -385,9 +924,11 @@ const flags = { approval:'approval', 'approval-version':'approvalVersion', 'page
 
 export async function main(argv) {
   try {
-    const { values } = parseArgs({ args:argv, options:Object.fromEntries(Object.keys(flags).map((flag) => [flag, { type:'string' }])) });
+    const { values } = parseArgs({ args:argv, options:{ ...Object.fromEntries(Object.keys(flags).map((flag) => [flag, { type:'string' }])), diagnose:{ type:'boolean' } } });
     loadEnv(fileURLToPath(new URL('../../../figma-naming/tool/', import.meta.url)));
-    const result = await runEBuild(Object.fromEntries(Object.entries(values).map(([flag, value]) => [flags[flag], value])));
+    const mapped = Object.fromEntries(Object.entries(values).filter(([flag]) => flags[flag]).map(([flag, value]) => [flags[flag], value]));
+    if (values.diagnose) mapped.diagnose = true;
+    const result = await runEBuild(mapped);
     console.log(json(result).trimEnd());
     return result.ok ? 0 : 1;
   } catch (error) {

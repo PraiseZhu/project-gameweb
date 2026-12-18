@@ -89,7 +89,11 @@ export function resampleLocaleImage({ root, base, next, scaleMode, options = {} 
  * （母版 path 与 cn 成品同路径说明字节一致、根本不会触发重采样，天然不在删除名单）。
  * 其它未被重采样的外语导出（同尺寸的组件集变体）仍引用各自文件，不受影响。
  */
-export function pruneSupersededMasters({ root, exports, used }) {
+export function pruneSupersededMasters({ root, exports, used, protected: protectedPaths }) {
+  // 受保护路径（已批准 cn 成品清单 meta.files / 基础语言 manifest 引用的文件）不在
+  // 删除范围——master 重采样后外语引用 rs- 副本，但母版文件本身可能仍是已批准成品
+  // 的一部分（组件集变体母版在 C1/C2 已全量导出并入清单），删了就是「批准成品被改动」。
+  const guarded = new Set([...(protectedPaths ?? [])].map((p) => String(p).replace(/^page\//, '')));
   const referenced = new Set();
   for (const asset of exports) {
     if (asset.resampled) continue;
@@ -100,7 +104,7 @@ export function pruneSupersededMasters({ root, exports, used }) {
   for (const asset of exports) {
     if (!asset.resampled) continue;
     for (const path of [asset.path, asset.original?.path].filter(Boolean)) {
-      if (!referenced.has(path) && existsSync(join(root, path))) {
+      if (!referenced.has(path) && !guarded.has(path) && existsSync(join(root, path))) {
         rmSync(join(root, path), { force: true });
         removed.push(path);
       }
