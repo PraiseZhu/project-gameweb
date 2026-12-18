@@ -148,7 +148,7 @@ export async function runAutoOnePage(input,local = {},{reconcileOnly = false} = 
         const next = active.indexOf(stageKey(step));
         need(next > position && active.slice(position + 1,next).every(item => ['P','E','F','xdsite'].includes(item)),'中断阶段与最新断点不一致');
         if (step === 'xdsite-preview') {
-          const preview = inspectRound(dirname(publication.path));
+          const preview = inspectRound(dirname(publication.path),verified.has('P') ? {pRecord:dirname(verified.get('P').entry.path),pVersion:verified.get('P').entry.version} : {});
           need(preview.manifestSha256 === publication.sha256 && preview.manifest.fingerprint === inspectSiteSource(publication.context).fingerprint,'预览与发布见证或原验收不一致');
           state.preview = {status:'pass',roundDir:preview.roundDir,manifestSha256:preview.manifestSha256};
           settle();
@@ -274,7 +274,7 @@ export async function runAutoOnePage(input,local = {},{reconcileOnly = false} = 
         if (opts.batches?.length) {
           const batches = opts.batches.map(item => boundJson(plainPath(item.path),item.sha256).value);
           const decisions = opts.decisions ? boundJson(plainPath(opts.decisions.path),opts.decisions.sha256).value : {};
-          const triage = triageComments({round:inspectRound(deploy.roundDir),batches,decisions});
+          const triage = triageComments({round:inspectRound(deploy.roundDir,verified.has('P') ? {pRecord:dirname(path('P')),pVersion:ver('P')} : {}),batches,decisions});
           if (!opts.decisions || triage.comments.some(item => item.route === 'manual')) return pause(4,step,triage);
         }
         if (!opts.confirmation || !opts.confirmationSha256) return pause(4,step,{manifestSha256:deploy.manifestSha256});

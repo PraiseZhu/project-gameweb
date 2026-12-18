@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import zlib from 'node:zlib';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -36,6 +36,7 @@ import { checkHFreeze, runHFreeze } from '../src/h-freeze/h-freeze.mjs';
 import { packZip } from '../src/h-freeze/zip-pack.mjs';
 import { verifyZip } from '../src/h-freeze/zip-verify.mjs';
 import { byteDigest, HANDOFF_CONSUMER } from '../src/handoff-check.mjs';
+import { runAutoOnePage } from '../src/orchestrator/auto-onepage.mjs';
 import { P_REPORT, runPCompress } from '../src/p-compress/p-compress.mjs';
 import { buildStageRecord } from '../src/stage-record.mjs';
 import {
@@ -2394,4 +2395,501 @@ fb.save(sys.argv[3])
   assert.throws(() => inspectRound(atkWorker.cloneDir, pOptsReal), /worker-template\.js 与确定性模板字节不符.*必须重新验收/);
   assert.throws(() => deploymentPlan(makeApproveBundle(atkWorker.cloneDir, atkWorker.manifestSha256, 'atk-worker-plan').deployArgs), /worker-template\.js 与确定性模板字节不符.*必须重新验收/);
   assert.throws(() => approveXdsite(makeApproveBundle(atkWorker.cloneDir, atkWorker.manifestSha256, 'atk-worker').approveArgs), /worker-template\.js 与确定性模板字节不符.*必须重新验收/);
+});
+
+test('SC2 编排器回归：auto-onepage 压缩轮次 xdsite-preview 中断恢复（reconcile/resume）与 batches 评论分类均自动透传外部 P 凭证，非压缩轮次行为不变', async (context) => {
+  const py = hasCompressPythonEnv();
+  if (!py) {
+    context.skip('需要 Python + Pillow + fontTools + brotli');
+    return;
+  }
+  const root = fixtureRoot(context, 'auto-onepage-compressed-');
+
+  const fontDir = join(root, 'fonts');
+  mkdirSync(fontDir, { recursive: true });
+  const fontFile = join(fontDir, 'PTestSans-Regular.ttf');
+  const noisyPngFile = join(root, 'noisy.png');
+  execFileSync(py, ['-c', `
+import math, sys
+from PIL import Image
+from fontTools.fontBuilder import FontBuilder
+from fontTools.pens.ttGlyphPen import TTGlyphPen
+
+img = Image.new('RGB', (400, 300))
+img.putdata([
+    (
+        int(128 + 110 * math.sin(x / 6.0) * math.cos(y / 7.0)),
+        int(128 + 110 * math.cos((x + y) / 9.0)),
+        int(128 + 110 * math.sin((x - y) / 5.0)),
+    )
+    for y in range(300) for x in range(400)
+])
+img.save(sys.argv[1], 'PNG')
+
+fb = FontBuilder(1000, isTTF=True)
+glyphs = ['.notdef'] + ['u%04X' % c for c in range(0x20, 0x7F)] + ['u7532', 'u4E59', 'u6D4B', 'u8BD5']
+fb.setupGlyphOrder(glyphs)
+cmap = {**{c: 'u%04X' % c for c in range(0x20, 0x7F)}, 0x7532: 'u7532', 0x4E59: 'u4E59', 0x6D4B: 'u6D4B', 0x8BD5: 'u8BD5'}
+pen = TTGlyphPen(None)
+pen.moveTo((100, 100)); pen.lineTo((400, 100)); pen.lineTo((400, 400)); pen.lineTo((100, 400)); pen.closePath()
+g = pen.glyph()
+fb.setupGlyf({name: g for name in glyphs})
+fb.setupCharacterMap(cmap)
+fb.setupHorizontalMetrics({name: (600, 0) for name in glyphs})
+fb.setupHorizontalHeader(ascent=800, descent=-200)
+fb.setupOS2(usWeightClass=400)
+fb.setupNameTable({'familyName': 'PTest Sans', 'styleName': 'Regular'})
+fb.setupPost()
+fb.setupMaxp()
+fb.save(sys.argv[2])
+`, noisyPngFile, fontFile], { stdio: 'pipe' });
+  const noisyPngBytes = readFileSync(noisyPngFile);
+  const node = (id, name, x, y, width, height, children = [], extra = {}) => ({
+    id,
+    name,
+    type: 'FRAME',
+    absoluteBoundingBox: { x, y, width, height },
+    children,
+    ...extra,
+  });
+  const noisyImg = node('30:3', 'img/主视觉', 0, 0, 400, 300, [], { fills: [{ type: 'IMAGE', imageRef: 'auto-noisy' }] });
+  const titleText = node('30:4', '标题', 20, 20, 400, 80, [], {
+    type: 'TEXT',
+    characters: '测试甲乙 Title A',
+    style: { fontFamily: 'PTest Sans', fontWeight: 400, fontSize: 32, lineHeightPx: 40 },
+    fills: [{ type: 'SOLID', color: { r: 0.1, g: 0.1, b: 0.1 } }],
+  });
+  const first = node('30:2', 'sec/1-首页', 0, 0, 3840, 2160, [noisyImg, titleText]);
+  const document = { id: '3:2', name: 'Auto Compressed', type: 'CANVAS', children: [node('30:1', 'cn_pc', 0, 0, 3840, 2160, [first])] };
+  const fetchImpl = async (address) => {
+    const url = new URL(address);
+    if (url.hostname === 'auto-p.fixture' && url.pathname === '/noisy.png') return new Response(noisyPngBytes);
+    if (url.pathname.endsWith('/nodes')) return Response.json({ version: '1', nodes: { '3:2': { document } } });
+    return Response.json({ images: { [noisyImg.id]: 'https://auto-p.fixture/noisy.png' } });
+  };
+
+  const scope = {
+    url: 'https://www.figma.com/design/S2AUTOP/fixture?node-id=3-2',
+    languages: 'cn',
+    baseLanguage: 'cn',
+    platform: 'pc',
+    runRoot: join(root, 'producer'),
+    tokenValue: 's2auto-fixture-token',
+    fetchImpl,
+  };
+  const draft = await runAScope(scope);
+  assert.equal(draft.ok, true, JSON.stringify(draft));
+  const bArgs = { ...scope, runDir: draft.runDir };
+  const aFinal = await runAScope({ ...bArgs, shownFp: draft.fingerprintPrefix, confirmQuote: '合成确认', confirmSource: 'test' });
+  assert.equal(aFinal.ok, true, JSON.stringify(aFinal));
+  const b1 = await runBExtract(bArgs);
+  assert.equal(b1.ok, true, JSON.stringify(b1));
+  const fontDiscovery = { directories: [fontDir], libraryDir: join(root, 'font-library') };
+  const b2Draft = await runBSupplement({ ...bArgs, fontDiscovery });
+  const fontCard = b2Draft.questions.find((item) => item.type === 'font-candidates');
+  assert.ok(fontCard?.options?.length, JSON.stringify(b2Draft));
+  const answersPath = join(root, 'b2-answers.json');
+  writeFileSync(answersPath, JSON.stringify([{
+    id: fontCard.id,
+    fingerprint: fontCard.fingerprint,
+    value: { confirmed: [{ id: fontCard.options[0].id, license: 'SIL Open Font License 1.1', evidence: '合成测试许可' }] },
+  }]));
+  const b2 = await runBAnswer({
+    ...bArgs,
+    fontDiscovery,
+    answers: answersPath,
+    confirmSource: 'user-explicit',
+    confirmQuote: '合成确认',
+    confirmedAt: '2026-12-18T00:00:00.000Z',
+  });
+  assert.equal(b2.result, 'pass', JSON.stringify(b2));
+  const b3 = runBHandoff({ runDir: bArgs.runDir, b2Version: JSON.parse(readFileSync(b2.supplementPath, 'utf8')).version, fontDiscovery });
+  assert.equal(b3.ok, true, JSON.stringify(b3));
+
+  const upstream = { pack: b3.pack, expectVersion: b3.version, scopeVersion: b3.scopeVersion, consumerContract: HANDOFF_CONSUMER };
+  const c1 = await runCAssets({ ...upstream, runDir: join(root, 'c1'), fetchImpl, tokenValue: scope.tokenValue, python: py });
+  assert.equal(c1.ok, true, JSON.stringify(c1));
+  const c2 = runCGenerate({ ...upstream, runDir: join(root, 'c2'), assetsPack: c1.pack, assetsVersion: c1.version, assetsSha256: c1.manifestSha256 });
+  assert.equal(c2.ok, true, JSON.stringify(c2));
+
+  const meta = JSON.parse(readFileSync(join(c2.pack, 'c2-build-meta.json'), 'utf8'));
+  const screenNode = meta.nodes.find((row) => row.role === 'sec');
+  const targetNodes = meta.nodes.filter((row) => row.role !== 'sec');
+  const c3Dir = join(root, 'c3-evidence');
+  mkdirSync(c3Dir, { recursive: true });
+  const viewport = { width: 1200, height: 675 };
+  const fullPng = makeSolidPng(viewport.width, viewport.height);
+  for (const [name, bytes] of Object.entries({
+    'reference-full.png': fullPng,
+    'actual-full.png': fullPng,
+    'diff-full.png': fullPng,
+  })) writeFileSync(join(c3Dir, name), bytes);
+  const engineMeta = { name: 'pixelmatch', version: '6.0.0' };
+  const pxBinding = '9'.repeat(64);
+  const mkPixel = (domId, reg, pngBytes, artifacts) => {
+    const sha = byteDigest(pngBytes);
+    const fingerprint = byteDigest(Buffer.from(JSON.stringify({
+      engine: engineMeta, parameters, binding: pxBinding, viewport, region: reg, referenceSha256: sha, screenshotSha256: sha, textMasks: [],
+    })));
+    return {
+      screenId: screenNode.domId, caseId: 'default', domId, status: 'pass', fingerprint, engine: engineMeta, parameters, binding: pxBinding,
+      viewport, region: reg, referenceSha256: sha, screenshotSha256: sha, textMasks: [], effectivePixels: 1000, differingPixels: 0, artifacts,
+    };
+  };
+  const pixelFileNames = ['reference-full.png', 'actual-full.png', 'diff-full.png'];
+  const localPixels = targetNodes.filter((child) => child.role !== 'text').map((child, idx) => {
+    const reg = targetRegion(meta, screenNode, child, viewport).region;
+    const pngBytes = makeSolidPng(reg[2], reg[3]);
+    const refName = `reference-local-${idx}.png`;
+    const actName = `actual-local-${idx}.png`;
+    const diffName = `diff-local-${idx}.png`;
+    writeFileSync(join(c3Dir, refName), pngBytes);
+    writeFileSync(join(c3Dir, actName), pngBytes);
+    writeFileSync(join(c3Dir, diffName), pngBytes);
+    pixelFileNames.push(refName, actName, diffName);
+    return mkPixel(child.domId, reg, pngBytes, { reference: refName, actual: actName, diff: diffName });
+  });
+  const obligationsBytes = readFileSync(join(b3.pack, 'production/obligations.json'));
+  writeFileSync(join(c3Dir, 'obligations.json'), obligationsBytes);
+  const { config: staticConfig } = auditStatic(c2.pack, meta);
+  const baseFindings = [
+    ...CHECKS.map((check) => ({ id: `${check}:coverage`, check, target: 'coverage', status: 'pass', detail: {} })),
+    { id: 'D02:handoff-binding', check: 'D02', target: 'handoff', status: 'pass', detail: {} },
+  ];
+  const obligationProof = auditObligations(obligationsBytes, meta, staticConfig, baseFindings);
+  const findings = [
+    ...baseFindings,
+    ...obligationProof.map((row) => ({
+      id: 'D13:obligation:' + row.id,
+      check: 'D13',
+      target: 'obligation:' + row.id,
+      status: row.status,
+      detail: row.status === 'n_a' ? '单屏无需分屏可见切换' : row,
+    })),
+  ];
+  const logBytes = Buffer.from(JSON.stringify({ environment: { chromium: 'synthetic' }, findings: [baseFindings[0]] }));
+  writeFileSync(join(c3Dir, 'browser-log.json'), logBytes);
+  const evidenceMap = {};
+  for (const rel of ['browser-log.json', 'obligations.json', ...pixelFileNames]) {
+    const bytes = readFileSync(join(c3Dir, rel));
+    evidenceMap[rel] = { bytes: bytes.length, sha256: byteDigest(bytes) };
+  }
+  const reportBody = {
+    schema: 'onepage-c-single-page/v1',
+    status: 'pass',
+    notRun: [],
+    round: 0,
+    pageVersion: c2.version,
+    scopeVersion: b3.scopeVersion,
+    files: meta.files,
+    findings,
+    obligations: { source: 'obligations.json', proof: obligationProof },
+    pagingSamples: [],
+    coverage: summarizeChecks(findings),
+    evidence: evidenceMap,
+    pixels: [
+      mkPixel(screenNode.domId, null, fullPng, { reference: 'reference-full.png', actual: 'actual-full.png', diff: 'diff-full.png' }),
+      ...localPixels,
+    ],
+  };
+  const checkVersion = sha256Hex(reportBody);
+  const reportBytes = Buffer.from(JSON.stringify({ ...reportBody, version: checkVersion }));
+  writeFileSync(join(c3Dir, REPORT), reportBytes);
+  const c3RecordPath = join(c3Dir, 'stage-record.json');
+  writeFileSync(
+    c3RecordPath,
+    JSON.stringify(
+      buildStageRecord({
+        stage: 'C',
+        round: 1,
+        inputs: inputBinding(meta),
+        result: 'pass',
+        output: { kind: SINGLE_PAGE, version: checkVersion, path: REPORT, digest: byteDigest(reportBytes) },
+      }),
+      null,
+      2,
+    ) + '\n',
+  );
+
+  const acceptOpts = { check: c3RecordPath, checkVersion, pagePack: c2.pack, pageVersion: c2.version, scopeVersion: b3.scopeVersion };
+  const dConfirmDir = join(root, 'd-confirm');
+  mkdirSync(dConfirmDir, { recursive: true });
+  const dConfirmPath = join(dConfirmDir, 'd-confirm.json');
+  const dConfirmBytes = Buffer.from(JSON.stringify({
+    schema: 'onepage-d-dialogue-confirmation/v1',
+    basis: 'auto-onepage 压缩轮次回归',
+    designer: '合成验收',
+    fingerprint: inspectAcceptance(acceptOpts).fingerprint,
+  }));
+  writeFileSync(dConfirmPath, dConfirmBytes);
+  const dOutDir = join(root, 'd-out');
+  mkdirSync(dOutDir, { recursive: true });
+  const dApproved = approve({
+    ...acceptOpts,
+    confirmation: dConfirmPath,
+    confirmationSha256: byteDigest(dConfirmBytes),
+    output: join(dOutDir, 'd-approved'),
+  });
+  assert.equal(dApproved.status, 'pass');
+
+  const translationsPath = join(root, 'translations.json');
+  writeFileSync(translationsPath, JSON.stringify({
+    targetLanguages: ['cn'],
+    matched: { cn: { title: '测试甲乙 Title A' } },
+    pending: {},
+  }));
+  const pRes = runPCompress({
+    approval: dApproved.record,
+    approvalVersion: dApproved.version,
+    ...acceptOpts,
+    translations: translationsPath,
+    output: join(root, 'p-copy'),
+    evidence: join(root, 'p-evidence'),
+    python: py,
+  });
+  assert.equal(pRes.status, 'pass', JSON.stringify(pRes));
+
+  const receiptEntry = (step, path, ctx = {}) => {
+    const bytes = readFileSync(path);
+    return { step, path, context: ctx, version: JSON.parse(bytes).output.version, sha256: byteDigest(bytes) };
+  };
+  const projectConfig = {
+    url: scope.url,
+    languages: scope.languages,
+    baseLanguage: scope.baseLanguage,
+    platform: scope.platform,
+    runRoot: scope.runRoot,
+  };
+  const baseReceipts = [
+    receiptEntry('A', aFinal.stagePath),
+    receiptEntry('B1', b1.stagePath),
+    receiptEntry('B2', b2.stagePath),
+    receiptEntry('B3', b3.stagePath, { scopeVersion: b3.scopeVersion, consumerContract: HANDOFF_CONSUMER }),
+    receiptEntry('C1', c1.stagePath, { scopeVersion: b3.scopeVersion }),
+    receiptEntry('C2', c2.stagePath, { scopeVersion: b3.scopeVersion }),
+    receiptEntry('C3', c3RecordPath, { pagePack: c2.pack, pageVersion: c2.version, scopeVersion: b3.scopeVersion }),
+    receiptEntry('D', dApproved.record, acceptOpts),
+  ];
+  const compressedReceipts = [
+    ...baseReceipts,
+    receiptEntry('P', pRes.stagePath, { ...acceptOpts, approval: dApproved.record, approvalVersion: dApproved.version }),
+  ];
+
+  const writeSeededState = (stateDir, receipts, extra = {}) => {
+    mkdirSync(stateDir, { recursive: true });
+    const body = {
+      schema: 'onepage-auto/v1',
+      project: projectConfig,
+      a: { runDir: draft.runDir, fingerprintPrefix: draft.fingerprintPrefix, summary: draft.summary },
+      receipts,
+      ...extra,
+    };
+    writeFileSync(join(stateDir, 'auto-onepage.json'), JSON.stringify({ ...body, digest: sha256Hex(body) }, null, 2) + '\n');
+  };
+  const writeJsonArtifact = (dir, name, obj) => {
+    mkdirSync(dir, { recursive: true });
+    const path = join(dir, name + '.json');
+    const bytes = Buffer.from(JSON.stringify(obj));
+    writeFileSync(path, bytes);
+    return { path, sha256: byteDigest(bytes) };
+  };
+  const baseStages = (previewOutput, xdsiteOut, gOut) => ({
+    A: { ...projectConfig, shownFp: draft.fingerprintPrefix, confirmQuote: '合成确认', confirmSource: 'test' },
+    B2: { fontDiscovery, answers: answersPath, confirmSource: 'user-explicit', confirmQuote: '合成确认', confirmedAt: '2026-12-18T00:00:00.000Z' },
+    C1: { runDir: join(root, 'c1') },
+    C2: { runDir: join(root, 'c2') },
+    C3: { out: c3Dir },
+    D: { output: join(dOutDir, 'd-approved'), confirmation: dConfirmPath, confirmationSha256: byteDigest(dConfirmBytes) },
+    P: { output: join(root, 'p-copy'), evidence: join(root, 'p-evidence'), translations: translationsPath, python: py },
+    E: { runDir: join(root, 'e-unused') },
+    xdsite: { previewOutput, output: xdsiteOut, python: py },
+    G: { output: gOut },
+  });
+
+  // 路径 1（auto-onepage.mjs:151）：压缩轮次 xdsite-preview 在发布后、settle 前中断 -> reconcileOnly 与正常续跑均透传 P 凭证并成功接回
+  const runInterruptedPreview = (tag) => {
+    const stateDir = join(root, 'state-' + tag);
+    const previewOutput = join(root, 'preview-' + tag);
+    const gOut = join(root, 'g-' + tag);
+    mkdirSync(previewOutput, { recursive: true });
+    mkdirSync(gOut, { recursive: true });
+    writeSeededState(stateDir, compressedReceipts);
+    const engine = { stateDir, stages: baseStages(previewOutput, join(root, 'xdsite-approved-' + tag), gOut) };
+    const moduleUrl = new URL('../src/orchestrator/auto-onepage.mjs', import.meta.url).href;
+    const childCode = String.raw`
+      import fs from 'node:fs';
+      import { syncBuiltinESMExports } from 'node:module';
+      const origRename = fs.renameSync;
+      fs.renameSync = (from, to) => {
+        const res = origRename(from, to);
+        if (typeof to === 'string' && /xdsite-deploy\.r\d+$/.test(to)) {
+          process.exit(99);
+        }
+        return res;
+      };
+      syncBuiltinESMExports();
+      const { runAutoOnePage } = await import(process.argv[1]);
+      await runAutoOnePage(JSON.parse(process.argv[2]));
+    `;
+    const crashed = spawnSync(process.execPath, ['--input-type=module', '-e', childCode, moduleUrl, JSON.stringify(engine)], {
+      encoding: 'utf8',
+    });
+    assert.equal(crashed.status, 99, `模拟 xdsite-preview 中断须以 99 退出，实际 ${crashed.status}：${crashed.stderr}`);
+    const pendingState = JSON.parse(readFileSync(join(stateDir, 'auto-onepage.json'), 'utf8'));
+    assert.equal(pendingState.inFlight?.step, 'xdsite-preview');
+    assert.ok(pendingState.inFlight?.publication?.path?.endsWith(SITE_MANIFEST));
+    const roundManifest = JSON.parse(readFileSync(pendingState.inFlight.publication.path, 'utf8'));
+    assert.equal(roundManifest.compression?.pVersion, pRes.version, '中断轮次必须是压缩轮次');
+    return { engine, stateDir, previewOutput, roundDir: dirname(pendingState.inFlight.publication.path) };
+  };
+
+  const interruptedForReconcile = runInterruptedPreview('reconcile');
+  const reconciled = await runAutoOnePage(interruptedForReconcile.engine, {}, { reconcileOnly: true });
+  assert.equal(reconciled.status, 'reconciled', JSON.stringify(reconciled));
+  assert.equal(reconciled.step, 'xdsite-preview');
+  const stateAfterReconcile = JSON.parse(readFileSync(join(interruptedForReconcile.stateDir, 'auto-onepage.json'), 'utf8'));
+  assert.equal(stateAfterReconcile.inFlight, undefined);
+  assert.equal(stateAfterReconcile.preview?.roundDir, interruptedForReconcile.roundDir);
+
+  // 路径 2（auto-onepage.mjs:151 正常续跑 + auto-onepage.mjs:277 batches 评论分类）：压缩轮次正常接回并跑通 batches -> decisions -> approveXdsite
+  const interruptedForResume = runInterruptedPreview('resume-triage');
+  const resumed = await runAutoOnePage(interruptedForResume.engine, {});
+  assert.equal(resumed.status, 'waiting', JSON.stringify(resumed));
+  assert.equal(resumed.group, 4);
+  assert.equal(resumed.step, 'xdsite');
+  assert.equal(resumed.details.roundDir, interruptedForResume.roundDir);
+
+  const { manifest, manifestSha256 } = inspectRound(resumed.details.roundDir, { pRecord: pRes.stagePath, pVersion: pRes.version });
+  assert.equal(manifest.compression?.pVersion, pRes.version);
+  const evDir = join(root, 'auto-xdsite-ev');
+  const target = {
+    siteId: 'synthetic-auto-p',
+    slug: 'synthetic-auto-p',
+    url: 'https://synthetic-auto-p.workers.xd.team/',
+    project: manifest.binding.project,
+    exposure: 'internal',
+    accessMode: 'org',
+    acl: [],
+  };
+  const attachEv = (key, obj) => {
+    const file = writeJsonArtifact(evDir, key, obj);
+    interruptedForResume.engine.stages.xdsite[key] = file.path;
+    interruptedForResume.engine.stages.xdsite[key + 'Sha256'] = file.sha256;
+  };
+  attachEv('target', { schema: 'onepage-xdsite-project-target/v1', ...target });
+  attachEv('live', { schema: 'onepage-xdsite-plugin-readback/v1', ...target, deploymentId: null });
+  attachEv('deployConfirmation', {
+    schema: 'onepage-xdsite-deploy-confirmation/v1',
+    target,
+    manifestSha256,
+    previousDeploymentId: null,
+    basis: 'auto-onepage 压缩部署确认',
+  });
+  const planned = await runAutoOnePage(interruptedForResume.engine, {});
+  assert.equal(planned.status, 'waiting', JSON.stringify(planned));
+  assert.equal(planned.details.status, 'plan-only');
+  const { plan } = planned.details;
+
+  attachEv('receipt', {
+    schema: 'onepage-xdsite-plugin-receipt/v1',
+    ok: true,
+    target,
+    previousDeploymentId: null,
+    manifestSha256,
+    verifiedFiles: plan.files,
+    previewUrl: plan.previewUrl,
+    result: {
+      status: 'succeeded',
+      site: { slug: target.slug },
+      target: { url: target.url },
+      deployment: { status: 'succeeded', id: 'auto-p-dep-1', siteId: target.siteId, buildRevision: plan.sourceRevision },
+    },
+  });
+  const commentBatch = writeJsonArtifact(evDir, 'comments', {
+    schema: 'onepage-xdsite-comments/v1',
+    version: manifest.round,
+    fingerprint: manifest.fingerprint,
+    comments: [{ commentId: 'c1', version: manifest.round, lang: 'cn', end: 'pc', screen: null, text: '压缩轮次评论分类测试' }],
+  });
+  interruptedForResume.engine.stages.xdsite.batches = [commentBatch];
+  const triaged = await runAutoOnePage(interruptedForResume.engine, {});
+  assert.equal(triaged.status, 'waiting', JSON.stringify(triaged));
+  assert.equal(triaged.group, 4);
+  assert.equal(triaged.step, 'xdsite');
+  assert.equal(triaged.details.comments[0].route, 'manual');
+
+  interruptedForResume.engine.stages.xdsite.decisions = writeJsonArtifact(evDir, 'decisions', {
+    c1: { kind: 'base-language', basis: '合成测试已确认分类' },
+  });
+  const waitFinalConfirm = await runAutoOnePage(interruptedForResume.engine, {});
+  assert.equal(waitFinalConfirm.status, 'waiting', JSON.stringify(waitFinalConfirm));
+  assert.deepEqual(waitFinalConfirm.details, { manifestSha256 });
+
+  attachEv('confirmation', {
+    schema: 'onepage-xdsite-stakeholder-dialogue/v1',
+    stakeholder: '合成需求方',
+    basis: '压缩轮次终审确认',
+    fingerprint: manifest.fingerprint,
+    manifestSha256,
+    receiptSha256: interruptedForResume.engine.stages.xdsite.receiptSha256,
+    previewUrl: plan.previewUrl,
+  });
+  const afterXdsite = await runAutoOnePage(interruptedForResume.engine, {});
+  assert.ok(['G', 'H'].includes(afterXdsite.step), '压缩轮次应已顺利通过 xdsite 终审并推进至 G/H：' + JSON.stringify(afterXdsite));
+  const finalState = JSON.parse(readFileSync(join(interruptedForResume.stateDir, 'auto-onepage.json'), 'utf8'));
+  assert.ok(finalState.receipts.some((entry) => entry.step === 'xdsite'), 'xdsite 终审阶段应已落账');
+
+  // 非压缩轮次（无 P 阶段记录）在 xdsite-preview 中断恢复路径行为不变
+  const nonCompPreviewParent = join(root, 'preview-nocomp');
+  mkdirSync(nonCompPreviewParent, { recursive: true });
+  const nonCompBuilt = buildPreviewSite({
+    approval: dApproved.record,
+    approvalVersion: dApproved.version,
+    ...acceptOpts,
+    handoffPack: b3.pack,
+    handoffVersion: b3.version,
+    consumerContract: HANDOFF_CONSUMER,
+    assetsPack: c1.pack,
+    assetsVersion: c1.version,
+    assetsSha256: c1.manifestSha256,
+    output: nonCompPreviewParent,
+  });
+  const nonCompManifestPath = join(nonCompBuilt.roundDir, SITE_MANIFEST);
+  const nonCompManifestBytes = readFileSync(nonCompManifestPath);
+  const nonCompStateDir = join(root, 'state-nocomp');
+  const nonCompStages = baseStages(nonCompPreviewParent, join(root, 'xdsite-approved-nocomp'), join(root, 'g-nocomp'));
+  delete nonCompStages.P;
+  const nonCompBinding = sha256Hex({
+    step: 'xdsite-preview',
+    options: nonCompStages.xdsite,
+    common: { consumerContract: HANDOFF_CONSUMER },
+    files: [],
+    upstream: baseReceipts,
+  });
+  writeSeededState(nonCompStateDir, baseReceipts, {
+    inFlight: {
+      step: 'xdsite-preview',
+      binding: nonCompBinding,
+      publication: {
+        step: 'xdsite-preview',
+        path: nonCompManifestPath,
+        context: {
+          ...acceptOpts,
+          assetsPack: c1.pack,
+          assetsVersion: c1.version,
+          assetsSha256: c1.manifestSha256,
+          consumerContract: HANDOFF_CONSUMER,
+          handoffPack: b3.pack,
+          handoffVersion: b3.version,
+          approval: dApproved.record,
+          approvalVersion: dApproved.version,
+        },
+        version: undefined,
+        sha256: byteDigest(nonCompManifestBytes),
+      },
+    },
+  });
+  const nonCompReconciled = await runAutoOnePage({ stateDir: nonCompStateDir, stages: nonCompStages }, {}, { reconcileOnly: true });
+  assert.equal(nonCompReconciled.status, 'reconciled', JSON.stringify(nonCompReconciled));
+  assert.equal(nonCompReconciled.step, 'xdsite-preview');
 });
