@@ -11,8 +11,8 @@ import { createSafeStaticServer } from '../../../stop1-figma-pixel/tool/src/safe
 import { compareOnePage } from '../../../stop1-figma-pixel/tool/src/one-page-pixel.mjs';
 import { sha256Hex } from '../canonical.mjs';
 import { byteDigest } from '../handoff-check.mjs';
-import { compositeOverlayReference, overlayPlacement } from '../c-check/overlay-reference.mjs';
-import { liveTextProof } from '../c-check/browser-audit.mjs';
+import { collectModalAcceptancePlan, compositeOverlayReference, judgeModalAcceptance, overlayPlacement } from '../c-check/overlay-reference.mjs';
+import { liveTextProof, probeModalEntry } from '../c-check/browser-audit.mjs';
 import { need } from './e-check.mjs';
 
 export const OVERLAY_PROOF_RULE = 'onepage-e-overlay-proof/v1';
@@ -152,6 +152,21 @@ async function proveOneOverlay({ browser, origin, lang, entry, meta, write }) {
       detail.screenshotSha256 = outcome.screenshotSha256;
       detail.binding = binding;
       if (errors.length) detail.pageErrors = errors;
+      if (outcome.status === 'pass') {
+        const plan = collectModalAcceptancePlan(meta, await page.evaluate(() => window.OnePageConfig ?? {}))
+          .filter((row) => row.modalId === entry.overlayId || row.nodeId === entry.nodeId);
+        const enforced = [];
+        for (const row of plan) {
+          if (await page.locator('#' + row.openerDomId).count() !== 1) continue;
+          const observation = await probeModalEntry(page, row, meta, entry.viewport);
+          const failures = judgeModalAcceptance(observation);
+          enforced.push({ openerDomId: row.openerDomId, failures });
+        }
+        detail.entryProof = enforced;
+        if (enforced.some((item) => item.failures.length)) {
+          return fail('外语弹窗真入口验收未通过：' + enforced.flatMap((item) => item.failures).join(','), { entryProof: enforced });
+        }
+      }
       return { overlayId: entry.overlayId, status: outcome.status, detail,
         artifacts: { referenceSha256: compositeSha, actualSha256: outcome.screenshotSha256 } };
     } catch (error) {

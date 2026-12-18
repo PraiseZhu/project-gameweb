@@ -303,6 +303,83 @@ export function vectorUnrenderable(node) {
   return fills[0]?.type ?? (hasVisibleStroke ? 'stroke' : 'unknown');
 }
 
+const VECTOR_NODE_TYPES = new Set(['VECTOR', 'BOOLEAN_OPERATION', 'RECTANGLE', 'LINE']);
+
+export function vectorGeometryKind(node) {
+  const fill = (node?.fillGeometry ?? []).some((item) => typeof item?.path === 'string' && item.path);
+  const strokePaths = (node?.strokeGeometry ?? []).some((item) => typeof item?.path === 'string' && item.path);
+  const strokePaint = (node?.style?.strokeWeight ?? 0) > 0 && Boolean(rgb(node?.style?.strokeColor));
+  if (fill && (strokePaths || strokePaint)) return 'fill+stroke';
+  if (strokePaths || strokePaint) return 'stroke';
+  return 'fill';
+}
+
+/** 内联 SVG 必须有可见笔墨：空标记、fill=none 且无描边、全透明填充都算空画布。 */
+export function vectorMarkupPainted(markup) {
+  if (typeof markup !== 'string' || !/<(?:path|rect|line|polygon|polyline)\b/i.test(markup)) return false;
+  const paintedFill = /\bfill="(?!none\b|transparent\b)[^"]+"/i.test(markup)
+    && !/\bfill="rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*0(?:\.0+)?\s*\)"/i.test(markup);
+  const paintedStroke = /\bstroke="(?!none\b|transparent\b)[^"]+"/i.test(markup)
+    && !/\bstroke-width="0(?:\.0+)?"/i.test(markup);
+  return paintedFill || paintedStroke;
+}
+
+function vectorNodeVisible(node) {
+  if (!VECTOR_NODE_TYPES.has(node?.type) || node.visible === false || node.designVisible === false) return false;
+  if (String(node.scope ?? '').startsWith('component-set:')) return false;
+  const box = node.parentBox ?? node.pageBox ?? node.box;
+  if (!(box?.w > 0) || !(box?.h > 0)) return false;
+  const style = node.style ?? {};
+  const fills = (style.fills ?? []).filter((fill) => fill && fill.visible !== false && (fill.opacity ?? fill.color?.a ?? 1) > 0.01);
+  const stroke = style.strokeWeight > 0 && Boolean(rgb(style.strokeColor));
+  return Boolean(fills.length || stroke || (node.strokeGeometry ?? []).length || (node.fillGeometry ?? []).length && fills.length);
+}
+
+/**
+ * 从页面主体与每个弹窗根递归列出可见矢量（填充路径与 strokeGeometry / 纯描边）。
+ * 不按名称过滤。output 为 inline-svg / file / missing。
+ */
+export function collectVectorManifest(nodes, { end = null, language = null } = {}) {
+  const list = Array.isArray(nodes) ? nodes : [];
+  const keyOf = (node) => (node?.scope ?? '') + ':' + (node?.id ?? '');
+  const known = new Set(list.map(keyOf));
+  const children = new Map();
+  for (const node of list) {
+    const key = (node?.scope ?? '') + ':' + (node?.parentId ?? '');
+    if (!children.has(key)) children.set(key, []);
+    children.get(key).push(node);
+  }
+  const rows = [];
+  const seen = new Set();
+  const visit = (node, modal) => {
+    if (!node || seen.has(keyOf(node))) return;
+    seen.add(keyOf(node));
+    const here = node.role === 'modal' ? node : modal;
+    if (vectorNodeVisible(node)) {
+      const markup = shapeArt(node);
+      const painted = vectorMarkupPainted(markup);
+      const file = node.exportPath || node.asset?.path || null;
+      rows.push({
+        nodeId: node.id,
+        end,
+        language: (Array.isArray(node.langs) && node.langs.length === 1 ? node.langs[0] : null) ?? language,
+        modalId: here?.role === 'modal' ? here.id : null,
+        modalName: here?.role === 'modal' ? (here.name ?? here.label ?? null) : null,
+        output: painted ? 'inline-svg' : (file ? 'file' : 'missing'),
+        position: node.parentBox ?? node.pageBox ?? node.box ?? null,
+        geometry: vectorGeometryKind(node),
+        nonempty: painted || Boolean(file),
+      });
+    }
+    for (const child of children.get(keyOf(node)) ?? []) visit(child, here);
+  };
+  const roots = list.filter((node) => node?.role === 'sec' || node?.role === 'modal'
+    || !node?.parentId || !known.has((node.scope ?? '') + ':' + node.parentId));
+  for (const root of roots) visit(root, root?.role === 'modal' ? root : null);
+  rows.sort((left, right) => String(left.nodeId).localeCompare(String(right.nodeId)));
+  return rows;
+}
+
 function linearGradient(paint, box) {
   const [start, end] = paint?.gradientHandlePositions ?? [];
   const stops = paint?.gradientStops ?? [];
@@ -496,6 +573,7 @@ const common = [
   '.menu-toggle,.variant-face,.menu-panel{display:grid;position:relative;width:100%}.variant-face,.menu-panel{min-height:inherit}.module:has(>.menu-toggle){pointer-events:none}.menu-toggle,.menu-panel{pointer-events:auto}.menu-toggle{align-self:start;height:auto;padding:0;border:0;background:none}.menu-panel{position:absolute;inset:var(--menu-offset,0px) auto auto 0;z-index:40;width:var(--menu-width,100%);height:var(--menu-height,auto);max-height:var(--menu-space,var(--viewport-height,100dvh));min-height:0;padding-block-end:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain}.menu-panel[inert]{pointer-events:none}:is([data-viewport-rail],[data-viewport-side],[data-fixed],.module):is(:has(.menu-panel:not([hidden])),:has([data-menu]:not([hidden])),.has-open-menu){z-index:45}[data-selected-art]{opacity:0}[aria-selected=true] [data-selected-art]{opacity:1}.tab-indicator{position:absolute;inset:auto 0 0;border-block-end:.03rem solid currentColor;pointer-events:none}',
   '[data-carousel]{touch-action:pan-y}.overlay{position:fixed;inset:0;margin:0;width:auto;min-height:0;display:grid;place-items:center;z-index:50;animation:overlay-in var(--panel-duration) ease;background:rgba(0,0,0,.6)}.overlay-content{position:relative;display:grid;max-height:var(--viewport-height,100dvh);overflow:auto}.overlay:not(.overlay-fullscreen)>.overlay-content>.overlay-layout{display:grid;position:relative;isolation:isolate;width:var(--overlay-width);height:var(--overlay-height);max-width:100%;max-height:var(--viewport-height,100dvh)}.overlay:not(.overlay-fullscreen)>.overlay-content>.overlay-layout>.module{grid-area:1/1}.sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap;border:0}[data-video-inline]{position:absolute;inset:0;z-index:2;background:#000}[data-video-inline] video{width:100%;height:100%;object-fit:contain;display:block}.status{pointer-events:none}.status:empty{display:none}.status:not(:empty){position:fixed;left:50%;transform:translateX(-50%);bottom:max(28px,calc(env(safe-area-inset-bottom,0px) + 20px));z-index:var(--status-layer);box-sizing:border-box;width:max-content;max-width:min(90vw,420px);padding:8px 18px;border-radius:999px;background:rgba(18,20,32,.92);color:var(--status-color);border:1px solid rgba(255,255,255,.24);box-shadow:0 6px 20px rgba(0,0,0,.45);font-size:clamp(14px,.16rem,20px);line-height:1.4;text-align:center;white-space:normal;overflow-wrap:anywhere}.page-footer-mount{max-height:var(--viewport-height,100dvh);overflow:auto;position:absolute;inset:auto 0 0;z-index:2}.is-footer-open [data-fixed],.is-footer-open [data-foreground]{visibility:hidden}@keyframes overlay-in{from{opacity:0}}',
   '@media (prefers-reduced-motion:reduce){:root{--screen-duration:0ms;--panel-duration:0ms;--hover-duration:0ms}}',
+  '[data-dialog-close]{transform:none;flex-shrink:0}.overlay-backdrop{z-index:0;pointer-events:none}.overlay-content{position:relative;z-index:1}',
   ':root{--intro-nav-delay:320ms;--intro-crystal-delay:440ms;--intro-social-delay:480ms;--intro-slogan-delay:600ms;--intro-flash-delay:700ms;--return-slogan-delay:80ms;--return-flash-delay:180ms;--intro-chrome-duration:500ms;--intro-slogan-duration:650ms;--intro-flash-duration:200ms;--intro-crystal-duration:600ms;--intro-shift:.18rem;--intro-flash-floor:.5}',
 ].join('\n');
 
@@ -755,6 +833,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     components: { footer: {}, backgroundVideo: { src: null, options: {} }, tracking: {} }, bindings: {}, actions: {} };
   const stateHosts = dataContract ? proveStateHosts({ inventories: Object.fromEntries(ends.map((end) => [end, inventories[end]])), dataContract }) : [];
   const nodesTrace = [];
+  const vectorManifest = [];
   const layouts = { pc: [], mobile: [] };
   const titles = [];
   const preloads = [];
@@ -1089,7 +1168,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         // （无 asset/text 断言对象）。
         nodesTrace.push({ end, scope: node.scope, nodeId: node.id, role: null, module: section?.id ?? null, domId: visualId,
           shapeArt: true, asset: null, text: null, designBox: node.pageBox ?? null, ancestors: node.ancestorIds ?? [] });
-        return '<span id="' + visualId + '" class="module ' + visualId + '" aria-hidden="true">' + painting + '</span>';
+        return '<span id="' + visualId + '" class="module ' + visualId + '" data-vector-node="' + escape(node.id) + '" aria-hidden="true">' + painting + '</span>';
       }
       const componentInput = componentInputs.find((item) => item.end === end && item.nodeId === node.id);
       requireAssets(node.bindings?.field?.target !== 'component-input' || componentInput, 'H25 缺组件输入接收器：' + end + ' / ' + node.id + ' / ' + node.bindings?.field?.raw);
@@ -1503,6 +1582,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       if (data) attrs += attr('data-node-key',instanceSource?.dataBinding && !confirmedData ? instanceSource.id : node.id);
       if (node.role === 'item') attrs += ' data-carousel-item' + attr('data-item-key', groupKey(node));
       if (overlay) attrs += ' data-overlay data-dismiss-backdrop hidden inert role="dialog" aria-modal="true" tabindex="-1"'
+        + attr('data-modal-key', node.id) + attr('data-modal-pair', node.name || node.label || node.id)
         + attr('aria-label',node.label || ({cn:'导航菜单',tw:'導覽選單'}[baseLanguage] ?? 'Navigation menu'));
       if (node.role === 'sec') attrs += ' tabindex="-1"' + attr('data-screen', sectionNumber(node));
       if (node.role === 'fix') attrs += ' data-fixed' + (!section ? attr('data-fixed-from', node.params?.from ?? 1) + (Number(node.params?.from) > 1 ? ' hidden inert' : '') : '');
@@ -1999,6 +2079,14 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         + (hasStroke ? (hasFill ? '+' : '') + '描边' : '') + '）');
     }
     if (coverageMisses.length) throw new Error('C2 覆盖核验失败：可见但未渲染的节点 ' + end + '：\n  ' + coverageMisses.join('\n  '));
+    const traced = new Map(nodesTrace.filter((row) => row.end === end).map((row) => [row.nodeId, row]));
+    for (const row of collectVectorManifest(nodes, { end, language: baseLanguage })) {
+      const trace = traced.get(row.nodeId);
+      if (!trace?.domId) continue;
+      const output = trace.shapeArt ? 'inline-svg' : (trace.rasterPrimitive || trace.asset ? 'file' : 'missing');
+      const nonempty = output === 'inline-svg' ? row.nonempty : output === 'file';
+      vectorManifest.push({ ...row, domId: trace.domId, output, nonempty });
+    }
     return '<div class="device" data-device="' + end + '">' + fixed + screens + '</div>';
   }).join('\n');
   const fontVariables = [...fontVariableValues].map(([alias, value]) => '--' + alias + ':' + value + ';').join('');
@@ -2015,7 +2103,8 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     + '<link rel="stylesheet" href="css/styles.css"><link rel="stylesheet" href="css/mobile.css"' + (ends[0] === 'mobile' && !dual ? '' : ' media="(max-width: 1024px)"') + '><link rel="stylesheet" href="css/locales.css">'
     + '<script src="js/config.js" defer></script><script src="js/main.js" defer></script></head><body><main class="stage" data-stage>'
     + markup + '<div id="page-footer" class="page-footer-mount" tabindex="-1" inert aria-hidden="true" aria-label="' + escape(footer) + '" hidden></div></main>'
-    + '<output class="status" id="site-status" role="status" aria-live="polite"></output></body></html>\n';
+    + '<output class="status" id="site-status" role="status" aria-live="polite"></output>'
+    + '<template id="onepage-vector-manifest">' + JSON.stringify(vectorManifest).replace(/</g, '\\u003c') + '</template></body></html>\n';
   const pcBasis = stageMetrics(inventories.pc?.nodes?.find((node) => node.role === 'sec')?.box);
   const basisCss = common.replaceAll('100vw / 19.2', '100vw / ' + pcBasis.unitW).replaceAll('100vh / 10.8', '100vh / ' + pcBasis.unitH).replaceAll('100dvh / 10.8', '100dvh / ' + pcBasis.unitH).replaceAll('min-aspect-ratio:16/9', 'min-aspect-ratio:' + pcBasis.ratio)
     // 2026-12-13 用户决定（cover 裁切模型）：比设计宽高比更扁的视口下，宽度缩放的舞台
@@ -2039,6 +2128,6 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
   // 义务合同合成的绑定不是「不确定的推断」：纳入 trace.tabBindings，
   // 供 c-check 分页审计等下游按「有 tab 合同的 switch」判定；只有
   // inferVariantTabBindings 按名字匹配出的行才标 inferred 留在渲染层内部。
-  trace: { nodes: nodesTrace, tabBindings: tabBindings.filter((item) => !item.inferred || item.source === 'component-set:variant-state'),
+  trace: { nodes: nodesTrace, vectorManifest, tabBindings: tabBindings.filter((item) => !item.inferred || item.source === 'component-set:variant-state'),
     componentInputs, diagnostics: tabBindings.diagnostics ?? [] } };
 }
