@@ -321,6 +321,7 @@ test('P：xdsite inspectRound 接受压缩副本、拒绝超预估/超预算清�
     const files = fileHashes(roundDir);
     const actualBytes = htmlCompressed.length + webpBytes.length;
     let compressionField;
+    let pOptions = {};
     if (compression) {
       const parameters = { ...(compression.parameters ?? { quality: 70 }), budgetBytes: compression.budgetBytes };
       const pReport = {
@@ -334,8 +335,13 @@ test('P：xdsite inspectRound 接受压缩副本、拒绝超预估/超预算清�
         coverage: { missing: 0, required: 0 },
         sourceFiles: { 'page/cn.html': byteDigest(origHtml), 'page/x.png': origPngSha },
       };
+      const pVersion = sha256Hex(pReport);
+      const pEvidenceDir = join(root, 'p-ev-' + Math.random().toString(36).slice(2));
+      mkdirSync(pEvidenceDir, { recursive: true });
+      writeFileSync(join(pEvidenceDir, P_REPORT), JSON.stringify({ ...pReport, subsetText: 'A', version: pVersion }));
+      pOptions = { pRecord: pEvidenceDir, pVersion };
       compressionField = {
-        pVersion: sha256Hex(pReport),
+        pVersion,
         pReport,
         actualBytes,
         mapping: { 'x.png': 'x.webp' },
@@ -346,15 +352,16 @@ test('P：xdsite inspectRound 接受压缩副本、拒绝超预估/超预算清�
     const manifest = { schema: 'onepage-xdsite-preview/v1', round: 1, binding,
       fingerprint: sha256Hex(binding), ...(compressionField ? { compression: compressionField } : {}), files };
     writeFileSync(join(roundDir, 'xdsite-manifest.json'), Buffer.from(JSON.stringify(manifest) + '\n'));
-    return roundDir;
+    return { roundDir, pOptions };
   };
   const good = make({ estimateBytes: 200, budgetBytes: 15_000_000, parameters: { quality: 70 } });
-  const checked = inspectRound(good);
+  assert.throws(() => inspectRound(good.roundDir), /禁止 manifest 自证/);
+  const checked = inspectRound(good.roundDir, good.pOptions);
   assert.equal(checked.manifest.round, 1);
   const badEstimate = make({ estimateBytes: 20, budgetBytes: 15_000_000, parameters: { quality: 70 } });
-  assert.throws(() => inspectRound(badEstimate), /超出 P 预估或预算/);
+  assert.throws(() => inspectRound(badEstimate.roundDir, badEstimate.pOptions), /超出 P 预估或预算/);
   const badBudget = make({ estimateBytes: 200, budgetBytes: 20, parameters: { quality: 70 } });
-  assert.throws(() => inspectRound(badBudget), /超出 P 预估或预算/);
+  assert.throws(() => inspectRound(badBudget.roundDir, badBudget.pOptions), /超出 P 预估或预算/);
 });
 
 

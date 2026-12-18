@@ -1,5 +1,5 @@
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
 import { readRegular } from '../c-check/evidence.mjs';
 import { validateFileManifest, verifyDeliveryFiles } from '../c-patch-fingerprint.mjs';
 import { shellFiles } from '../../qa-shell/shell-files.mjs';
@@ -156,6 +156,7 @@ export function inspectSiteSource(options) {
   let compression;
   if (options.pRecord) {
     // pRecord 允许传 stage-record.json 文件路径（与 eRecord/fRecord 同口径）或证据目录。
+    sources.push(pEvidenceRoot(options.pRecord));
     compression = readVerifiedPReport(options.pRecord, options.pVersion);
     need(compression.pReportBody.binding?.pageVersion === binding.pageVersion, 'P 报告不绑定当前成品版本');
     if (binding.c !== undefined && compression.pReportBody.binding?.checkDigest !== undefined) {
@@ -433,7 +434,10 @@ function replayCompressAssetManifest(origBytes, orderedRenames, mapping, actualP
   return Buffer.from(JSON.stringify(manifest), 'utf8');
 }
 
-function verifyPReportBinding(compression, manifest, options = {}) {
+const INTERNAL_VERIFIED_P = Symbol('internalVerifiedP');
+const ARCHIVED_PINNED_P = Symbol('archivedPinnedP');
+
+function verifyPReportBinding(compression, manifest, options = {}, roundDir = null) {
   const parsed = parseVerifiedPReportBody(compression.pReport, compression.pVersion);
   const report = parsed.pReportBody;
   need(
@@ -454,20 +458,52 @@ function verifyPReportBinding(compression, manifest, options = {}) {
   if (manifest.binding?.d?.version !== undefined && report.binding?.approvalVersion !== undefined) {
     need(report.binding.approvalVersion === manifest.binding.d.version, '压缩轮次 P 报告不绑定当前 D 验收版本；必须重新验收');
   }
-  if (options.pRecord) {
-    const ext = readVerifiedPReport(options.pRecord, options.pVersion ?? compression.pVersion);
+
+  let verifiedExternal = false;
+  if (options.pRecord !== undefined) {
+    need(
+      isDigest(options.pVersion),
+      '压缩轮次核验必须同时提供外部 --p-record 与已验 SHA-256 --p-version（禁止 manifest 自证）；必须重新验收',
+    );
+    const pRoot = pEvidenceRoot(options.pRecord);
+    if (roundDir) {
+      const resolvedRound = plainPath(roundDir);
+      need(
+        pRoot !== resolvedRound
+        && !pRoot.startsWith(resolvedRound + sep)
+        && !resolvedRound.startsWith(pRoot + sep),
+        '外部 P 报告目录不得与部署轮次目录嵌套或重叠（禁止自证）；必须重新验收',
+      );
+    }
+    const ext = readVerifiedPReport(options.pRecord, options.pVersion);
     need(
       compression.pVersion === ext.pVersion && equal(report, ext.pReportBody),
       '部署轮次压缩凭证与外部已验 P 报告不符；必须重新验收',
     );
-  } else {
-    if (options.pVersion !== undefined) {
-      need(compression.pVersion === options.pVersion, '部署轮次压缩版本与外部已验 --p-version 不符；必须重新验收');
-    }
-    if (options.pReport !== undefined) {
-      need(equal(report, options.pReport), '部署轮次内嵌 P 报告与外部已验 P 报告不符；必须重新验收');
-    }
+    verifiedExternal = true;
+  } else if (options[INTERNAL_VERIFIED_P] === true) {
+    need(
+      isDigest(options.pVersion) && options.pReport && typeof options.pReport === 'object' && !Array.isArray(options.pReport)
+      && sha256Hex(options.pReport) === options.pVersion,
+      '外部预验 P 报告凭证非法；必须重新验收',
+    );
+    need(
+      compression.pVersion === options.pVersion && equal(report, options.pReport),
+      '部署轮次压缩版本或内嵌 P 报告与外部已验 --p-version 不符；必须重新验收',
+    );
+    verifiedExternal = true;
+  } else if (roundDir === null && options[ARCHIVED_PINNED_P] === true) {
+    need(
+      isDigest(options.pinnedPVersion) && compression.pVersion === options.pinnedPVersion,
+      '归档压缩轮次版本与已钉死终审凭证 pVersion 不符；必须重新验收',
+    );
+    verifiedExternal = true;
   }
+
+  need(
+    verifiedExternal,
+    '压缩轮次核验必须提供 manifest 之外已验 P 报告凭证（--p-record 与 --p-version，禁止 manifest 自证）；必须重新验收',
+  );
   return parsed;
 }
 
@@ -705,7 +741,10 @@ function verifyBoundProductFiles(roundDir, manifest, roundFiles, options = {}) {
   }
 
   const orderedRenames = orderCompressionRenames(renamedPairs);
-  const pBinding = verifyPReportBinding(compression, manifest, options);
+  const pBindingOptions = options[INTERNAL_VERIFIED_P] === true
+    ? { [INTERNAL_VERIFIED_P]: true, pVersion: options.pVersion, pReport: options.pReport }
+    : { pRecord: options.pRecord, pVersion: options.pVersion };
+  const pBinding = verifyPReportBinding(compression, manifest, pBindingOptions, roundDir);
   const { pImagesCompressed, pImagesKept, pFontsCompressed, pSourceFiles } = pBinding;
   for (const fromRel of Object.keys(mapping)) {
     need(
@@ -876,7 +915,7 @@ function verifyBoundProductFiles(roundDir, manifest, roundFiles, options = {}) {
   }
 }
 
-export function verifyRoundAgainstSource(manifest, source) {
+export function verifyRoundAgainstSource(manifest, source, options = {}) {
   need(manifest && typeof manifest === 'object' && !Array.isArray(manifest), '轮次清单格式非法；必须重新验收');
   validateFileManifest(manifest.files, { label: 'XD Sites 轮次文件清单' });
   const expectedShell = previewShellFiles({ ...source.config, siteRound: manifest.round }, source.samples);
@@ -959,8 +998,10 @@ export function verifyRoundAgainstSource(manifest, source) {
 
   const orderedRenames = orderCompressionRenames(renamedPairs);
   const pOptions = source.compression
-    ? { pVersion: source.compression.pVersion, pReport: source.compression.pReportBody }
-    : {};
+    ? { [INTERNAL_VERIFIED_P]: true, pVersion: source.compression.pVersion, pReport: source.compression.pReportBody }
+    : options.allowArchivedP && isDigest(options.pinnedPVersion)
+      ? { [ARCHIVED_PINNED_P]: true, pinnedPVersion: options.pinnedPVersion }
+      : {};
   const pBinding = verifyPReportBinding(compression, manifest, pOptions);
   const { pImagesCompressed, pImagesKept, pFontsCompressed, pSourceFiles } = pBinding;
   for (const fromRel of Object.keys(mapping)) {
@@ -1226,7 +1267,7 @@ export function buildPreviewSite(options) {
         scratch,
         manifest,
         stagedFiles,
-        source.compression ? { pVersion:source.compression.pVersion,pReport:source.compression.pReportBody } : {},
+        source.compression ? { [INTERNAL_VERIFIED_P]: true, pVersion:source.compression.pVersion,pReport:source.compression.pReportBody } : {},
       );
       need(inspectSiteSource(options).fingerprint === source.fingerprint,'构建期间原验收凭证漂移；必须重新验收');
       options.beforePublish?.(join(roundDir,SITE_MANIFEST),bytes);

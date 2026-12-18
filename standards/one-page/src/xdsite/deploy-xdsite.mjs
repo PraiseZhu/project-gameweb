@@ -58,7 +58,6 @@ export function deploymentPlan(options) {
   const pOptions = {};
   if (options.pRecord !== undefined) pOptions.pRecord = options.pRecord;
   if (options.pVersion !== undefined) pOptions.pVersion = options.pVersion;
-  if (options.pReport !== undefined) pOptions.pReport = options.pReport;
   const round = verifyDeployRound(options.roundDir,options.manifestSha256,pOptions);
   const site = boundJson(options.target,options.targetSha256).value;
   const live = boundJson(options.live,options.liveSha256).value;

@@ -1089,6 +1089,49 @@ function makeSyntheticPReport({
   return { pReport, pVersion: sha256Hex(pReport), parameters };
 }
 
+function writeExternalPReport(parentDir, pReport, pVersion, subsetText = 'A') {
+  const pDir = join(parentDir, 'p-evidence');
+  mkdirSync(pDir, { recursive: true });
+  writeFileSync(join(pDir, P_REPORT), JSON.stringify({ ...pReport, subsetText, version: pVersion }));
+  return { pRecord: pDir, pVersion };
+}
+
+function makeDeployPlanArgs(evBaseDir, tag, roundDir, manifestSha256, project, extra = {}) {
+  const evDir = join(evBaseDir, 'deploy-ev-' + tag);
+  mkdirSync(evDir, { recursive: true });
+  const writeEv = (name, value) => {
+    const p = join(evDir, name + '.json');
+    const b = Buffer.from(JSON.stringify(value), 'utf8');
+    writeFileSync(p, b);
+    return { [name]: p, [name + 'Sha256']: byteDigest(b) };
+  };
+  const target = {
+    siteId: 'site-' + tag,
+    slug: 'preview-' + tag.replace(/[^a-z0-9-]/g, '').slice(0, 20),
+    url: 'https://preview-' + tag.replace(/[^a-z0-9-]/g, '').slice(0, 20) + '.workers.xd.team/',
+    project,
+    exposure: 'internal',
+    accessMode: 'org',
+    acl: [],
+  };
+  const live = { schema: 'onepage-xdsite-plugin-readback/v1', ...target, deploymentId: 'dep-0' };
+  const confirmation = {
+    schema: 'onepage-xdsite-deploy-confirmation/v1',
+    target,
+    manifestSha256,
+    previousDeploymentId: 'dep-0',
+    basis: '压缩部署计划硬门测试',
+  };
+  return {
+    roundDir,
+    manifestSha256,
+    ...extra,
+    ...writeEv('target', { schema: 'onepage-xdsite-project-target/v1', ...target }),
+    ...writeEv('live', live),
+    ...writeEv('confirmation', confirmation),
+  };
+}
+
 test('SC2 压缩轮次契约：XD Sites 压缩副本严格对账原绑定页面结构、重命名映射、死资产裁剪与磁盘 actualBytes', (context) => {
   const root = fixtureRoot(context, 'xdsite-compressed-');
   const buildRound = (name, mutate) => {
@@ -1128,6 +1171,7 @@ test('SC2 压缩轮次契约：XD Sites 压缩副本严格对账原绑定页面�
       mapping: { 'assets/hero.png': 'assets/hero.webp' },
       actualBytes,
     });
+    const pOptions = writeExternalPReport(join(root, name), pReport, pVersion);
     const compression = {
       pVersion,
       pReport,
@@ -1151,13 +1195,14 @@ test('SC2 压缩轮次契约：XD Sites 压缩副本严格对账原绑定页面�
     };
     const manifestBytes = Buffer.from(JSON.stringify(manifest, null, 2) + '\n');
     writeFileSync(join(roundDir, SITE_MANIFEST), manifestBytes);
-    return { roundDir, manifestSha256: byteDigest(manifestBytes) };
+    return { roundDir, manifestSha256: byteDigest(manifestBytes), pOptions };
   };
 
-  // 正例：结构完整、映射合法、未重命名文件 SHA-256 一致、actualBytes 与磁盘一致 -> 通过
+  // 正例：结构完整、映射合法、未重命名文件 SHA-256 一致、actualBytes 与磁盘一致（带外部 P 凭证）-> 通过
   const okRound = buildRound('ok');
-  assert.equal(inspectRound(okRound.roundDir).manifestSha256, okRound.manifestSha256);
-  assert.equal(verifyDeployRound(okRound.roundDir, okRound.manifestSha256).manifestSha256, okRound.manifestSha256);
+  assert.throws(() => inspectRound(okRound.roundDir), /禁止 manifest 自证.*必须重新验收/);
+  assert.equal(inspectRound(okRound.roundDir, okRound.pOptions).manifestSha256, okRound.manifestSha256);
+  assert.equal(verifyDeployRound(okRound.roundDir, okRound.manifestSha256, okRound.pOptions).manifestSha256, okRound.manifestSha256);
 
   // 反例 1：删掉 cn.html 并把 manifest.files / actualBytes 改自洽 -> 依然被原绑定结构校验硬拦
   const droppedHtml = buildRound('drop-html', ({ productDir, compression }) => {
@@ -1165,14 +1210,14 @@ test('SC2 压缩轮次契约：XD Sites 压缩副本严格对账原绑定页面�
     rmSync(join(productDir, 'cn.html'));
     compression.actualBytes -= htmlLen;
   });
-  assert.throws(() => inspectRound(droppedHtml.roundDir), /压缩副本与原绑定页面结构不一致.*缺失.*cn\.html.*必须重新验收/);
-  assert.throws(() => verifyDeployRound(droppedHtml.roundDir, droppedHtml.manifestSha256), /压缩副本与原绑定页面结构不一致.*必须重新验收/);
+  assert.throws(() => inspectRound(droppedHtml.roundDir, droppedHtml.pOptions), /压缩副本与原绑定页面结构不一致.*缺失.*cn\.html.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(droppedHtml.roundDir, droppedHtml.manifestSha256, droppedHtml.pOptions), /压缩副本与原绑定页面结构不一致.*必须重新验收/);
 
   // 反例 2：虚报 actualBytes（小于磁盘实际体积）-> 重算磁盘体积硬拦
   const liedBytes = buildRound('lied-bytes', ({ compression }) => {
     compression.actualBytes = 1;
   });
-  assert.throws(() => inspectRound(liedBytes.roundDir), /actualBytes 与磁盘实际字节数不符.*必须重新验收/);
+  assert.throws(() => inspectRound(liedBytes.roundDir, liedBytes.pOptions), /actualBytes 与磁盘实际字节数不符.*必须重新验收/);
 
   // 反例 3：非法压缩重命名映射（试图把 cn.html 改名）-> 硬拦
   const badMap = buildRound('bad-map', ({ productDir, compression }) => {
@@ -1181,13 +1226,13 @@ test('SC2 压缩轮次契约：XD Sites 压缩副本严格对账原绑定页面�
     writeFileSync(join(productDir, 'evil.html'), html);
     compression.mapping['cn.html'] = 'evil.html';
   });
-  assert.throws(() => inspectRound(badMap.roundDir), /非法路径变换.*必须重新验收/);
+  assert.throws(() => inspectRound(badMap.roundDir, badMap.pOptions), /非法路径变换.*必须重新验收/);
 
   // 反例 4：篡改未命中重命名引用的 js/main.js 1 字节并把 manifest.files 改自洽 -> 硬拦
   const tamperedJs = buildRound('tamper-js', ({ productDir }) => {
     flipLastByte(join(productDir, 'js/main.js'));
   });
-  assert.throws(() => inspectRound(tamperedJs.roundDir), /确定性重放不符.*js\/main\.js.*必须重新验收/);
+  assert.throws(() => inspectRound(tamperedJs.roundDir, tamperedJs.pOptions), /确定性重放不符.*js\/main\.js.*必须重新验收/);
 
   // 反例 5：把被引用的资产塞进 compression.pruned 试图删掉 -> 硬拦
   const badPrune = buildRound('bad-prune', ({ productDir, binding, compression }) => {
@@ -1198,7 +1243,7 @@ test('SC2 压缩轮次契约：XD Sites 压缩副本严格对账原绑定页面�
     compression.actualBytes = Object.values(snapshotDeliveryFiles(productDir).files).reduce((sum, entry) => sum + entry.bytes, 0);
     compression.pruned = ['assets/icon.svg'];
   });
-  assert.throws(() => inspectRound(badPrune.roundDir), /被页面引用的资产不可按死资产裁剪.*必须重新验收/);
+  assert.throws(() => inspectRound(badPrune.roundDir, badPrune.pOptions), /被页面引用的资产不可按死资产裁剪.*必须重新验收/);
 
   // 反例 6：retained 溯源资产若仍被页面引用，pruneDeadAssets 与 inspectRound 均硬拒绝（不得静默裁剪）
   const retainedProd = join(root, 'retained-referenced');
@@ -1216,13 +1261,13 @@ test('SC2 压缩轮次契约：XD Sites 压缩副本严格对账原绑定页面�
     compression.actualBytes = Object.values(snapshotDeliveryFiles(productDir).files).reduce((sum, entry) => sum + entry.bytes, 0);
     compression.pruned = ['assets/retained/original/foo.png'];
   });
-  assert.throws(() => inspectRound(badRetainedPrune.roundDir), /被页面引用的资产不可按死资产裁剪.*必须重新验收/);
+  assert.throws(() => inspectRound(badRetainedPrune.roundDir, badRetainedPrune.pOptions), /被页面引用的资产不可按死资产裁剪.*必须重新验收/);
 
   // 反例 7：同名 PNG + WebP 冲突（目标同时是另一未映射绑定源，或双源映射到同一目标）-> 硬拒绝
   const collideUnmapped = buildRound('collide-png-webp-unmapped', ({ binding }) => {
     binding.files['page/assets/hero.webp'] = { bytes: 20, sha256: 'c'.repeat(64) };
   });
-  assert.throws(() => inspectRound(collideUnmapped.roundDir), /目标与原绑定文件冲突.*必须重新验收/);
+  assert.throws(() => inspectRound(collideUnmapped.roundDir, collideUnmapped.pOptions), /目标与原绑定文件冲突.*必须重新验收/);
 
   const collideBothMapped = buildRound('collide-png-webp-both', ({ binding, compression }) => {
     binding.files['page/assets/hero.webp'] = { bytes: 20, sha256: 'c'.repeat(64) };
@@ -1231,7 +1276,7 @@ test('SC2 压缩轮次契约：XD Sites 压缩副本严格对账原绑定页面�
       'assets/hero.png': 'assets/hero.webp',
     };
   });
-  assert.throws(() => inspectRound(collideBothMapped.roundDir), /多源映射到同一目标.*必须重新验收/);
+  assert.throws(() => inspectRound(collideBothMapped.roundDir, collideBothMapped.pOptions), /多源映射到同一目标.*必须重新验收/);
 
   // 反例 8：同名 TTF + OTF 字体均映射到同一 .pack.woff2 -> 硬拒绝
   const collideFont = buildRound('collide-font-ttf-otf', ({ productDir, binding, compression }) => {
@@ -1244,7 +1289,7 @@ test('SC2 压缩轮次契约：XD Sites 压缩副本严格对账原绑定页面�
     compression.mapping['css/font/brand.otf'] = 'css/font/brand.pack.woff2';
     compression.actualBytes = Object.values(snapshotDeliveryFiles(productDir).files).reduce((sum, entry) => sum + entry.bytes, 0);
   });
-  assert.throws(() => inspectRound(collideFont.roundDir), /多源映射到同一目标.*必须重新验收/);
+  assert.throws(() => inspectRound(collideFont.roundDir, collideFont.pOptions), /多源映射到同一目标.*必须重新验收/);
 
   // 正例 2：原绑定含死的同名 WebP（已裁剪）+ 被引用 PNG 重压改名落到同一 WebP 目标 -> 1:1 绑定对账通过
   const prunedTargetReused = buildRound('pruned-dead-webp-reused', ({ binding, compression }) => {
@@ -1252,8 +1297,8 @@ test('SC2 压缩轮次契约：XD Sites 压缩副本严格对账原绑定页面�
     binding.files['page/assets/hero.webp'] = { bytes: deadWebp.length, sha256: byteDigest(deadWebp) };
     compression.pruned = ['assets/hero.webp'];
   });
-  assert.equal(inspectRound(prunedTargetReused.roundDir).manifestSha256, prunedTargetReused.manifestSha256);
-  assert.equal(verifyDeployRound(prunedTargetReused.roundDir, prunedTargetReused.manifestSha256).manifestSha256, prunedTargetReused.manifestSha256);
+  assert.equal(inspectRound(prunedTargetReused.roundDir, prunedTargetReused.pOptions).manifestSha256, prunedTargetReused.manifestSha256);
+  assert.equal(verifyDeployRound(prunedTargetReused.roundDir, prunedTargetReused.manifestSha256, prunedTargetReused.pOptions).manifestSha256, prunedTargetReused.manifestSha256);
 
   // 反例 9：声明裁剪的死资产未被压缩产物替换（磁盘仍残留原死资产字节）或无合法 mapping 却残留 -> 硬拒绝
   const prunedNotReplaced = buildRound('pruned-not-replaced', ({ productDir, binding, compression }) => {
@@ -1261,7 +1306,7 @@ test('SC2 压缩轮次契约：XD Sites 压缩副本严格对账原绑定页面�
     binding.files['page/assets/hero.webp'] = { bytes: currentWebp.length, sha256: byteDigest(currentWebp) };
     compression.pruned = ['assets/hero.webp'];
   });
-  assert.throws(() => inspectRound(prunedNotReplaced.roundDir), /未被压缩产物替换.*必须重新验收/);
+  assert.throws(() => inspectRound(prunedNotReplaced.roundDir, prunedNotReplaced.pOptions), /未被压缩产物替换.*必须重新验收/);
 
   const prunedLeftover = buildRound('pruned-leftover', ({ productDir, binding, compression }) => {
     const dead = Buffer.from('unused-dead-asset');
@@ -1270,7 +1315,7 @@ test('SC2 压缩轮次契约：XD Sites 压缩副本严格对账原绑定页面�
     compression.pruned = ['assets/unused.png'];
     compression.actualBytes = Object.values(snapshotDeliveryFiles(productDir).files).reduce((sum, entry) => sum + entry.bytes, 0);
   });
-  assert.throws(() => inspectRound(prunedLeftover.roundDir), /已声明裁剪的死资产仍残留在副本中.*必须重新验收/);
+  assert.throws(() => inspectRound(prunedLeftover.roundDir, prunedLeftover.pOptions), /已声明裁剪的死资产仍残留在副本中.*必须重新验收/);
 });
 
 test('SC2 压缩轮次自洽篡改硬门：含重命名引用的 HTML / CSS 改 1 字节或注脚本并同步改 manifest 仍硬阻断，原地 from===to 映射不跳过字节与 P 凭证校验', (context) => {
@@ -1312,6 +1357,7 @@ test('SC2 压缩轮次自洽篡改硬门：含重命名引用的 HTML / CSS 改 
       mapping: { 'assets/hero.png': 'assets/hero.webp' },
       actualBytes,
     });
+    const pOptions = writeExternalPReport(join(root, name), pReport, pVersion);
     const compression = {
       pVersion,
       pReport,
@@ -1338,36 +1384,40 @@ test('SC2 压缩轮次自洽篡改硬门：含重命名引用的 HTML / CSS 改 
     };
     const manifestBytes = Buffer.from(JSON.stringify(manifest, null, 2) + '\n');
     writeFileSync(join(roundDir, SITE_MANIFEST), manifestBytes);
-    return { roundDir, manifestSha256: byteDigest(manifestBytes) };
+    return { roundDir, manifestSha256: byteDigest(manifestBytes), pOptions, binding: state.binding };
   };
 
-  // 正例：含重命名引用的 HTML 与 CSS 严格匹配确定性替换重放 -> 通过
+  // 正例：含重命名引用的 HTML 与 CSS 严格匹配确定性替换重放（带外部已验 P 凭证）-> 通过
   const ok = buildTextRound('ok');
-  assert.equal(inspectRound(ok.roundDir).manifestSha256, ok.manifestSha256);
-  assert.equal(verifyDeployRound(ok.roundDir, ok.manifestSha256).manifestSha256, ok.manifestSha256);
+  assert.throws(() => inspectRound(ok.roundDir), /禁止 manifest 自证.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(ok.roundDir, ok.manifestSha256), /禁止 manifest 自证.*必须重新验收/);
+  assert.throws(() => deploymentPlan(makeDeployPlanArgs(root, 'text-ok-nop', ok.roundDir, ok.manifestSha256, ok.binding.project)), /禁止 manifest 自证.*必须重新验收/);
+  assert.equal(inspectRound(ok.roundDir, ok.pOptions).manifestSha256, ok.manifestSha256);
+  assert.equal(verifyDeployRound(ok.roundDir, ok.manifestSha256, ok.pOptions).manifestSha256, ok.manifestSha256);
+  assert.equal(deploymentPlan(makeDeployPlanArgs(root, 'text-ok', ok.roundDir, ok.manifestSha256, ok.binding.project, ok.pOptions)).status, 'plan-only');
 
   // 反例 1：篡改含 hero.webp 的 cn.html（注入脚本）并同步改自洽 manifest -> 确定性重放硬拦
   const htmlInjected = buildTextRound('tamper-html-inject', ({ productDir }) => {
     const html = readFileSync(join(productDir, 'cn.html'), 'utf8');
     writeFileSync(join(productDir, 'cn.html'), html.replace('</body>', '<script>alert(1)</script></body>'));
   });
-  assert.throws(() => inspectRound(htmlInjected.roundDir), /确定性重放不符.*cn\.html.*必须重新验收/);
-  assert.throws(() => verifyDeployRound(htmlInjected.roundDir, htmlInjected.manifestSha256), /确定性重放不符.*cn\.html.*必须重新验收/);
+  assert.throws(() => inspectRound(htmlInjected.roundDir, htmlInjected.pOptions), /确定性重放不符.*cn\.html.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(htmlInjected.roundDir, htmlInjected.manifestSha256, htmlInjected.pOptions), /确定性重放不符.*cn\.html.*必须重新验收/);
 
   // 反例 2：篡改含 hero.webp 的 cn.html 1 字节（同长度修改）并同步改自洽 manifest -> 硬拦
   const htmlFlip = buildTextRound('tamper-html-1byte', ({ productDir }) => {
     const html = readFileSync(join(productDir, 'cn.html'), 'utf8');
     writeFileSync(join(productDir, 'cn.html'), html.replace('<!doctype html>', '<!doctype htmL>'));
   });
-  assert.throws(() => inspectRound(htmlFlip.roundDir), /确定性重放不符.*cn\.html.*必须重新验收/);
+  assert.throws(() => inspectRound(htmlFlip.roundDir, htmlFlip.pOptions), /确定性重放不符.*cn\.html.*必须重新验收/);
 
   // 反例 3：篡改含 ../assets/hero.webp 的 css/styles.css 1 字节（#111 -> #112）并同步改自洽 manifest -> 硬拦
   const cssFlip = buildTextRound('tamper-css-1byte', ({ productDir }) => {
     const css = readFileSync(join(productDir, 'css/styles.css'), 'utf8');
     writeFileSync(join(productDir, 'css/styles.css'), css.replace('#111', '#112'));
   });
-  assert.throws(() => inspectRound(cssFlip.roundDir), /确定性重放不符.*css\/styles\.css.*必须重新验收/);
-  assert.throws(() => verifyDeployRound(cssFlip.roundDir, cssFlip.manifestSha256), /确定性重放不符.*css\/styles\.css.*必须重新验收/);
+  assert.throws(() => inspectRound(cssFlip.roundDir, cssFlip.pOptions), /确定性重放不符.*css\/styles\.css.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(cssFlip.roundDir, cssFlip.manifestSha256, cssFlip.pOptions), /确定性重放不符.*css\/styles\.css.*必须重新验收/);
 
   // 反例 4：伪造 textRewritePreserves 试图放行被篡改的 HTML -> 仍被原绑定 SHA-256 或前向重放硬拦
   const forgedPreserve = buildTextRound('tamper-html-preserve', ({ productDir, compression }) => {
@@ -1375,7 +1425,7 @@ test('SC2 压缩轮次自洽篡改硬门：含重命名引用的 HTML / CSS 改 
     writeFileSync(join(productDir, 'cn.html'), html.replace('assets/hero.webp', 'assets/hero.webp" data-x="1'));
     compression.textRewritePreserves = { 'cn.html': { '0': [0] } };
   });
-  assert.throws(() => inspectRound(forgedPreserve.roundDir), /确定性重放不符.*cn\.html.*必须重新验收/);
+  assert.throws(() => inspectRound(forgedPreserve.roundDir, forgedPreserve.pOptions), /确定性重放不符.*cn\.html.*必须重新验收/);
 
   // 原地映射 from === to 校验（.webp -> .webp）
   const buildInPlaceRound = (name, mutate) => {
@@ -1430,6 +1480,7 @@ test('SC2 压缩轮次自洽篡改硬门：含重命名引用的 HTML / CSS 改 
       mapping: { 'assets/hero.webp': 'assets/hero.webp' },
       actualBytes: htmlBytes.length + compressedWebp.length,
     });
+    const pOptions = writeExternalPReport(join(root, name), pReport, pVersion);
     const compression = {
       pVersion,
       pReport,
@@ -1464,12 +1515,14 @@ test('SC2 压缩轮次自洽篡改硬门：含重命名引用的 HTML / CSS 改 
     };
     const manifestBytes = Buffer.from(JSON.stringify(manifest, null, 2) + '\n');
     writeFileSync(join(roundDir, SITE_MANIFEST), manifestBytes);
-    return { roundDir, manifestSha256: byteDigest(manifestBytes) };
+    return { roundDir, manifestSha256: byteDigest(manifestBytes), pOptions, binding: state.binding };
   };
 
-  // 正例：合法缩小且有效 WEBP 容器 + 完整 P 凭证 + 确定性重建一致的 assets/manifest.json -> 通过
+  // 正例：合法缩小且有效 WEBP 容器 + 外部已验 P 凭证 + 确定性重建一致的 assets/manifest.json -> 通过
   const inPlaceOk = buildInPlaceRound('inplace-ok');
-  assert.equal(inspectRound(inPlaceOk.roundDir).manifestSha256, inPlaceOk.manifestSha256);
+  assert.throws(() => inspectRound(inPlaceOk.roundDir), /禁止 manifest 自证.*必须重新验收/);
+  assert.equal(inspectRound(inPlaceOk.roundDir, inPlaceOk.pOptions).manifestSha256, inPlaceOk.manifestSha256);
+  assert.equal(deploymentPlan(makeDeployPlanArgs(root, 'inplace-ok', inPlaceOk.roundDir, inPlaceOk.manifestSha256, inPlaceOk.binding.project, inPlaceOk.pOptions)).status, 'plan-only');
 
   // 反例 5：from === to 同长度 1 字节篡改（体积未缩小）并把 assets/manifest.json + xdsite-manifest.json 全改自洽 -> 硬拦
   const inPlaceSameSize = buildInPlaceRound('inplace-same-size', ({ productDir, origWebp, compression, writeAssetManifest }) => {
@@ -1480,8 +1533,8 @@ test('SC2 压缩轮次自洽篡改硬门：含重命名引用的 HTML / CSS 改 
     compression.inPlaceProofs['assets/hero.webp'].bytes = mutated.length;
     compression.inPlaceProofs['assets/hero.webp'].sha256 = byteDigest(mutated);
   });
-  assert.throws(() => inspectRound(inPlaceSameSize.roundDir), /未发生有效体积缩减.*必须重新验收/);
-  assert.throws(() => verifyDeployRound(inPlaceSameSize.roundDir, inPlaceSameSize.manifestSha256), /未发生有效体积缩减.*必须重新验收/);
+  assert.throws(() => inspectRound(inPlaceSameSize.roundDir, inPlaceSameSize.pOptions), /未发生有效体积缩减.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(inPlaceSameSize.roundDir, inPlaceSameSize.manifestSha256, inPlaceSameSize.pOptions), /未发生有效体积缩减.*必须重新验收/);
 
   // 反例 6：from === to 塞入更短的非 WEBP 垃圾字节并把两份 manifest 全改自洽 -> 硬拦
   const inPlaceBadMagic = buildInPlaceRound('inplace-bad-magic', ({ productDir, compression, writeAssetManifest }) => {
@@ -1491,7 +1544,7 @@ test('SC2 压缩轮次自洽篡改硬门：含重命名引用的 HTML / CSS 改 
     compression.inPlaceProofs['assets/hero.webp'].bytes = junk.length;
     compression.inPlaceProofs['assets/hero.webp'].sha256 = byteDigest(junk);
   });
-  assert.throws(() => inspectRound(inPlaceBadMagic.roundDir), /不是有效 WEBP.*必须重新验收/);
+  assert.throws(() => inspectRound(inPlaceBadMagic.roundDir, inPlaceBadMagic.pOptions), /不是有效 WEBP.*必须重新验收/);
 
   // 反例 7：from === to 缺 pVersion / pReport / inPlaceProofs 凭证试图豁免校验 -> 硬拦
   const inPlaceNoProof = buildInPlaceRound('inplace-no-proof', ({ compression }) => {
@@ -1499,22 +1552,88 @@ test('SC2 压缩轮次自洽篡改硬门：含重命名引用的 HTML / CSS 改 
     delete compression.pReport;
     delete compression.inPlaceProofs;
   });
-  assert.throws(() => inspectRound(inPlaceNoProof.roundDir), /缺少有效 P 报告版本摘要.*必须重新验收/);
+  assert.throws(() => inspectRound(inPlaceNoProof.roundDir, inPlaceNoProof.pOptions), /缺少有效 P 报告版本摘要.*必须重新验收/);
 
   // 反例 8：压缩轮次篡改 assets/manifest.json 1 字节并同步改 xdsite-manifest.json -> 硬拦
   const badAssetManifest = buildInPlaceRound('inplace-bad-asset-manifest', ({ productDir }) => {
     flipLastByte(join(productDir, 'assets/manifest.json'));
   });
-  assert.throws(() => inspectRound(badAssetManifest.roundDir), /确定性重建字节不符.*必须重新验收/);
+  assert.throws(() => inspectRound(badAssetManifest.roundDir, badAssetManifest.pOptions), /确定性重建字节不符.*必须重新验收/);
 
-  // 反例 9：原地压缩产物与 P 报告 SHA-256 不一致（仅改 webp 和 inPlaceProofs / xdsite-manifest.json）-> 硬拦
-  const mismatchedAssetManifest = buildInPlaceRound('inplace-mismatch-asset-manifest', ({ productDir, compression }) => {
-    const otherWebp = makeValidWebpBuffer(50, 0x55);
-    writeFileSync(join(productDir, 'assets/hero.webp'), otherWebp);
-    compression.inPlaceProofs['assets/hero.webp'].bytes = otherWebp.length;
-    compression.inPlaceProofs['assets/hero.webp'].sha256 = byteDigest(otherWebp);
+  // 反例 9（独立验收 r2 probe-sc2 精确复现）：from === to 压缩后 .webp 改 1 个 payload 字节（仍为合法 WEBP 且小于原件），
+  // 同时把 xdsite-manifest.json（files/actualBytes/inPlaceProofs）与 assets/manifest.json（pCompressed+自算 version）全改自洽，
+  // 甚至连 manifest 内 pReport + pVersion 一并伪造 -> 不传外部 P 或传真实外部 P 在 inspectRound / verifyDeployRound / deploymentPlan 全部硬拦！
+  const inPlaceFlipFull = buildInPlaceRound('inplace-flip-full', ({ productDir, compressedWebp, compression, writeAssetManifest }) => {
+    const mutated = Buffer.from(compressedWebp);
+    mutated[mutated.length - 1] ^= 0x01;
+    writeFileSync(join(productDir, 'assets/hero.webp'), mutated);
+    writeAssetManifest(mutated);
+    compression.inPlaceProofs['assets/hero.webp'].bytes = mutated.length;
+    compression.inPlaceProofs['assets/hero.webp'].sha256 = byteDigest(mutated);
   });
-  assert.throws(() => inspectRound(mismatchedAssetManifest.roundDir), /P 报告 SHA-256 不符.*必须重新验收/);
+  // 不传外部 P 凭证 -> 禁止 manifest 自证
+  assert.throws(() => inspectRound(inPlaceFlipFull.roundDir), /禁止 manifest 自证.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(inPlaceFlipFull.roundDir, inPlaceFlipFull.manifestSha256), /禁止 manifest 自证.*必须重新验收/);
+  assert.throws(() => deploymentPlan(makeDeployPlanArgs(root, 'flipfull-nop', inPlaceFlipFull.roundDir, inPlaceFlipFull.manifestSha256, inPlaceFlipFull.binding.project)), /禁止 manifest 自证.*必须重新验收/);
+  // 传真实外部 P 凭证 -> 磁盘字节与外部已验 P 报告 SHA-256 不符
+  assert.throws(() => inspectRound(inPlaceFlipFull.roundDir, inPlaceFlipFull.pOptions), /P 报告 SHA-256 不符.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(inPlaceFlipFull.roundDir, inPlaceFlipFull.manifestSha256, inPlaceFlipFull.pOptions), /P 报告 SHA-256 不符.*必须重新验收/);
+  assert.throws(() => deploymentPlan(makeDeployPlanArgs(root, 'flipfull-p', inPlaceFlipFull.roundDir, inPlaceFlipFull.manifestSha256, inPlaceFlipFull.binding.project, inPlaceFlipFull.pOptions)), /P 报告 SHA-256 不符.*必须重新验收/);
+
+  // 反例 10（进阶）：攻击者把 1 字节改动的 .webp 连同 manifest 内 pReport + pVersion 一并伪造重算 ->
+  // 传真实外部 P 报告时全硬拦；企图把伪造 P 报告塞进 roundDir 内部传 --p-record 也硬拦；仅传 --p-record 缺 --p-version 也硬拦！
+  const inPlaceFlipForgedP = buildInPlaceRound('inplace-flip-forged-p', ({ productDir, compressedWebp, compression, writeAssetManifest }) => {
+    const mutated = Buffer.from(compressedWebp);
+    mutated[mutated.length - 1] ^= 0x01;
+    writeFileSync(join(productDir, 'assets/hero.webp'), mutated);
+    writeAssetManifest(mutated);
+    compression.inPlaceProofs['assets/hero.webp'].bytes = mutated.length;
+    compression.inPlaceProofs['assets/hero.webp'].sha256 = byteDigest(mutated);
+    const fakeReport = structuredClone(compression.pReport);
+    fakeReport.images[0].bytes = mutated.length;
+    fakeReport.images[0].sha256 = byteDigest(mutated);
+    compression.pReport = fakeReport;
+    compression.pVersion = sha256Hex(fakeReport);
+  });
+  assert.throws(() => inspectRound(inPlaceFlipForgedP.roundDir), /禁止 manifest 自证.*必须重新验收/);
+  assert.throws(() => inspectRound(inPlaceFlipForgedP.roundDir, inPlaceFlipForgedP.pOptions), /压缩凭证与外部已验 P 报告不符.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(inPlaceFlipForgedP.roundDir, inPlaceFlipForgedP.manifestSha256, inPlaceFlipForgedP.pOptions), /压缩凭证与外部已验 P 报告不符.*必须重新验收/);
+  assert.throws(() => deploymentPlan(makeDeployPlanArgs(root, 'flipforgedp', inPlaceFlipForgedP.roundDir, inPlaceFlipForgedP.manifestSha256, inPlaceFlipForgedP.binding.project, inPlaceFlipForgedP.pOptions)), /压缩凭证与外部已验 P 报告不符.*必须重新验收/);
+  assert.throws(() => inspectRound(inPlaceFlipForgedP.roundDir, { pRecord: inPlaceFlipForgedP.pOptions.pRecord }), /同时提供外部 --p-record 与已验 SHA-256 --p-version.*必须重新验收/);
+  const forgedManifestObj = JSON.parse(readFileSync(join(inPlaceFlipForgedP.roundDir, SITE_MANIFEST), 'utf8'));
+  // 任何企图通过伪造 options 字段（requireExternalP:false / pinnedPVersion / 内存 pReport）绕过磁盘外部 P 核验均硬拦
+  assert.throws(() => inspectRound(inPlaceFlipForgedP.roundDir, { requireExternalP: false }), /禁止 manifest 自证.*必须重新验收/);
+  assert.throws(() => inspectRound(inPlaceFlipForgedP.roundDir, { pinnedPVersion: forgedManifestObj.compression.pVersion }), /禁止 manifest 自证.*必须重新验收/);
+  assert.throws(
+    () => inspectRound(inPlaceFlipForgedP.roundDir, {
+      pReport: forgedManifestObj.compression.pReport,
+      pVersion: forgedManifestObj.compression.pVersion,
+    }),
+    /禁止 manifest 自证.*必须重新验收/,
+  );
+  assert.throws(
+    () => verifyDeployRound(inPlaceFlipForgedP.roundDir, inPlaceFlipForgedP.manifestSha256, {
+      pReport: forgedManifestObj.compression.pReport,
+      pVersion: forgedManifestObj.compression.pVersion,
+    }),
+    /禁止 manifest 自证.*必须重新验收/,
+  );
+  assert.throws(
+    () => deploymentPlan(makeDeployPlanArgs(root, 'flipforgedp-mem', inPlaceFlipForgedP.roundDir, inPlaceFlipForgedP.manifestSha256, inPlaceFlipForgedP.binding.project, {
+      pReport: forgedManifestObj.compression.pReport,
+      pVersion: forgedManifestObj.compression.pVersion,
+    })),
+    /禁止 manifest 自证.*必须重新验收/,
+  );
+  const plantedPDir = join(inPlaceFlipForgedP.roundDir, 'planted-p');
+  mkdirSync(plantedPDir, { recursive: true });
+  writeFileSync(join(plantedPDir, P_REPORT), JSON.stringify({ ...forgedManifestObj.compression.pReport, subsetText: 'A', version: forgedManifestObj.compression.pVersion }));
+  assert.throws(() => inspectRound(inPlaceFlipForgedP.roundDir, { pRecord: plantedPDir, pVersion: forgedManifestObj.compression.pVersion }), /新增未登记|不得与部署轮次目录嵌套/);
+  rmSync(plantedPDir, { recursive: true, force: true });
+  const parentPFile = join(dirname(inPlaceFlipForgedP.roundDir), P_REPORT);
+  writeFileSync(parentPFile, JSON.stringify({ ...forgedManifestObj.compression.pReport, subsetText: 'A', version: forgedManifestObj.compression.pVersion }));
+  assert.throws(() => inspectRound(inPlaceFlipForgedP.roundDir, { pRecord: dirname(inPlaceFlipForgedP.roundDir), pVersion: forgedManifestObj.compression.pVersion }), /不得与部署轮次目录嵌套或重叠.*必须重新验收/);
+  rmSync(parentPFile, { force: true });
 });
 
 test('SC2 压缩轮次白名单闭合硬门（纯 Node）：字体 .pack.woff2 替换、P kept 图伪造原地压缩、assets/manifest.json 内容改写、重命名图替换与非成品越界全硬阻断', (context) => {
@@ -1617,6 +1736,7 @@ test('SC2 压缩轮次白名单闭合硬门（纯 Node）：字体 .pack.woff2 �
       ],
       mapping,
     });
+    const pOptions = writeExternalPReport(join(root, name), pReport, pVersion);
     const compression = {
       pVersion,
       pReport,
@@ -1652,27 +1772,31 @@ test('SC2 压缩轮次白名单闭合硬门（纯 Node）：字体 .pack.woff2 �
     };
     const manifestBytes = Buffer.from(JSON.stringify(manifest, null, 2) + '\n');
     writeFileSync(join(roundDir, SITE_MANIFEST), manifestBytes);
-    return { roundDir, manifestSha256: byteDigest(manifestBytes), pVersion };
+    return { roundDir, manifestSha256: byteDigest(manifestBytes), pVersion, pOptions, binding: state.binding };
   };
 
-  // 正例：含重命名图片 + 原地图片 + kept 图片 + 子集字体 + assets/manifest.json + QA 壳 + worker 全类别闭环通过
+  // 正例：含重命名图片 + 原地图片 + kept 图片 + 子集字体 + assets/manifest.json + QA 壳 + worker 全类别闭环通过（必须外传 P 凭证）
   const ok = buildFullSyntheticRound('ok');
-  assert.equal(inspectRound(ok.roundDir).manifestSha256, ok.manifestSha256);
-  assert.equal(verifyDeployRound(ok.roundDir, ok.manifestSha256, { pVersion: ok.pVersion }).manifestSha256, ok.manifestSha256);
+  assert.throws(() => inspectRound(ok.roundDir), /禁止 manifest 自证.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(ok.roundDir, ok.manifestSha256), /禁止 manifest 自证.*必须重新验收/);
+  assert.throws(() => deploymentPlan(makeDeployPlanArgs(root, 'full-ok-nop', ok.roundDir, ok.manifestSha256, ok.binding.project)), /禁止 manifest 自证.*必须重新验收/);
+  assert.equal(inspectRound(ok.roundDir, ok.pOptions).manifestSha256, ok.manifestSha256);
+  assert.equal(verifyDeployRound(ok.roundDir, ok.manifestSha256, ok.pOptions).manifestSha256, ok.manifestSha256);
+  assert.equal(deploymentPlan(makeDeployPlanArgs(root, 'full-ok', ok.roundDir, ok.manifestSha256, ok.binding.project, ok.pOptions)).status, 'plan-only');
 
   // 反例 1a（R2 缺陷 1）：把压缩字体 .pack.woff2 替换为任意垃圾字节并改自洽 manifest -> 容器校验硬拦
   const fontJunk = buildFullSyntheticRound('font-junk', ({ productDir }) => {
     writeFileSync(join(productDir, 'assets/fonts/demo.pack.woff2'), Buffer.from('TAMPERED-ARBITRARY-BYTES'));
   });
-  assert.throws(() => inspectRound(fontJunk.roundDir), /不是有效 WOFF2 容器.*必须重新验收/);
-  assert.throws(() => verifyDeployRound(fontJunk.roundDir, fontJunk.manifestSha256), /不是有效 WOFF2 容器.*必须重新验收/);
+  assert.throws(() => inspectRound(fontJunk.roundDir, fontJunk.pOptions), /不是有效 WOFF2 容器.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(fontJunk.roundDir, fontJunk.manifestSha256, fontJunk.pOptions), /不是有效 WOFF2 容器.*必须重新验收/);
 
   // 反例 1b（R2 缺陷 1）：把压缩字体 .pack.woff2 替换为另一合法 WOFF2 容器并保持 pVersion 不变、改自洽 manifest -> P 报告字体 SHA-256 硬拦
   const fontSwapped = buildFullSyntheticRound('font-swapped-woff2', ({ productDir }) => {
     writeFileSync(join(productDir, 'assets/fonts/demo.pack.woff2'), makeValidWoff2Buffer(64, 0x99));
   });
-  assert.throws(() => inspectRound(fontSwapped.roundDir), /压缩字体产物与 P 报告 SHA-256 不符.*demo\.pack\.woff2.*必须重新验收/);
-  assert.throws(() => verifyDeployRound(fontSwapped.roundDir, fontSwapped.manifestSha256), /压缩字体产物与 P 报告 SHA-256 不符.*必须重新验收/);
+  assert.throws(() => inspectRound(fontSwapped.roundDir, fontSwapped.pOptions), /压缩字体产物与 P 报告 SHA-256 不符.*demo\.pack\.woff2.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(fontSwapped.roundDir, fontSwapped.manifestSha256, fontSwapped.pOptions), /压缩字体产物与 P 报告 SHA-256 不符.*必须重新验收/);
 
   // 反例 2（R2 缺陷 2）：P 报告为 action:'kept' 的 assets/tiny.webp 伪造 mapping{webp:webp} + 自洽 inPlaceProofs + 更小合法 WEBP -> 硬拦
   const keptForged = buildFullSyntheticRound('kept-forged-inplace', ({ productDir, compression, keptTinyWebp }) => {
@@ -1686,63 +1810,63 @@ test('SC2 压缩轮次白名单闭合硬门（纯 Node）：字体 .pack.woff2 �
       sha256: byteDigest(smallerWebp),
     };
   });
-  assert.throws(() => inspectRound(keptForged.roundDir), /P 报告标记为 kept 的图片不得伪造原地压缩映射.*assets\/tiny\.webp.*必须重新验收/);
-  assert.throws(() => verifyDeployRound(keptForged.roundDir, keptForged.manifestSha256), /kept.*必须重新验收/);
+  assert.throws(() => inspectRound(keptForged.roundDir, keptForged.pOptions), /P 报告标记为 kept 的图片不得伪造原地压缩映射.*assets\/tiny\.webp.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(keptForged.roundDir, keptForged.manifestSha256, keptForged.pOptions), /kept.*必须重新验收/);
 
   // 反例 3a（R2 缺陷 3）：改写 assets/manifest.json 字段（注入任意字段 / 改 baseLanguage）并重算 version + 自洽 manifest -> 确定性重建硬拦
   const assetManifestInjected = buildFullSyntheticRound('asset-manifest-injected', ({ productDir, compressedAssetManifestBody }) => {
     const injected = { ...compressedAssetManifestBody, baseLanguage: 'evil', injected: { pwn: true } };
     writeFileSync(join(productDir, 'assets/manifest.json'), JSON.stringify({ ...injected, version: sha256Hex(injected) }));
   });
-  assert.throws(() => inspectRound(assetManifestInjected.roundDir), /assets\/manifest\.json 与确定性重建字节不符.*必须重新验收/);
-  assert.throws(() => verifyDeployRound(assetManifestInjected.roundDir, assetManifestInjected.manifestSha256), /确定性重建字节不符.*必须重新验收/);
+  assert.throws(() => inspectRound(assetManifestInjected.roundDir, assetManifestInjected.pOptions), /assets\/manifest\.json 与确定性重建字节不符.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(assetManifestInjected.roundDir, assetManifestInjected.manifestSha256, assetManifestInjected.pOptions), /确定性重建字节不符.*必须重新验收/);
 
   // 反例 3b（R2 缺陷 3）：删除 assets/manifest.json 条目并重算 version + 自洽 manifest -> 硬拦
   const assetManifestDropped = buildFullSyntheticRound('asset-manifest-dropped', ({ productDir, compressedAssetManifestBody }) => {
     const dropped = { ...compressedAssetManifestBody, fonts: [] };
     writeFileSync(join(productDir, 'assets/manifest.json'), JSON.stringify({ ...dropped, version: sha256Hex(dropped) }));
   });
-  assert.throws(() => inspectRound(assetManifestDropped.roundDir), /assets\/manifest\.json 与确定性重建字节不符.*必须重新验收/);
+  assert.throws(() => inspectRound(assetManifestDropped.roundDir, assetManifestDropped.pOptions), /assets\/manifest\.json 与确定性重建字节不符.*必须重新验收/);
 
   // 反例 3c（R2 缺陷 3）：删掉 compression.assetManifestSource 试图跳过重建校验 -> 硬拦
   const assetManifestNoWitness = buildFullSyntheticRound('asset-manifest-no-witness', ({ compression }) => {
     delete compression.assetManifestSource;
   });
-  assert.throws(() => inspectRound(assetManifestNoWitness.roundDir), /缺少原绑定素材清单见证.*必须重新验收/);
+  assert.throws(() => inspectRound(assetManifestNoWitness.roundDir, assetManifestNoWitness.pOptions), /缺少原绑定素材清单见证.*必须重新验收/);
 
   // 反例 4：重命名压缩图片目标（.png -> .webp）被替换为另一合法更小 WEBP + 自洽 manifest（保持 pVersion）-> P 报告图片 SHA-256 硬拦
   const pngTargetSwapped = buildFullSyntheticRound('png-target-swapped', ({ productDir }) => {
     writeFileSync(join(productDir, 'assets/hero.webp'), makeValidWebpBuffer(20, 0x9a));
   });
-  assert.throws(() => inspectRound(pngTargetSwapped.roundDir), /压缩图片产物与 P 报告 SHA-256 不符.*assets\/hero\.webp.*必须重新验收/);
+  assert.throws(() => inspectRound(pngTargetSwapped.roundDir, pngTargetSwapped.pOptions), /压缩图片产物与 P 报告 SHA-256 不符.*assets\/hero\.webp.*必须重新验收/);
 
   // 反例 5：篡改 pReport（不改 pVersion）或篡改 compression.parameters.quality -> 硬拦
   const tamperedPReport = buildFullSyntheticRound('tampered-p-report', ({ compression }) => {
     compression.pReport = structuredClone(compression.pReport);
     compression.pReport.fonts[0].sha256 = 'f'.repeat(64);
   });
-  assert.throws(() => inspectRound(tamperedPReport.roundDir), /内嵌 P 报告摘要与 pVersion 不符.*必须重新验收/);
+  assert.throws(() => inspectRound(tamperedPReport.roundDir, tamperedPReport.pOptions), /内嵌 P 报告摘要与 pVersion 不符.*必须重新验收/);
 
   const tamperedQuality = buildFullSyntheticRound('tampered-quality', ({ compression }) => {
     compression.parameters = { ...compression.parameters, quality: 95 };
   });
-  assert.throws(() => inspectRound(tamperedQuality.roundDir), /压缩轮次参数与已验 P 报告不一致.*必须重新验收/);
+  assert.throws(() => inspectRound(tamperedQuality.roundDir, tamperedQuality.pOptions), /压缩轮次参数与已验 P 报告不一致.*必须重新验收/);
 
   // 反例 6：非成品文件白名单闭合 —— 顶层越界文件 / 篡改 worker-template.js / 篡改 assets/qa-preview/index.html（同步改自洽 manifest.files）-> 全硬拦
   const rogueTopLevel = buildFullSyntheticRound('rogue-top-level', ({ roundDir }) => {
     writeFileSync(join(roundDir, 'rogue.html'), '<html>sneak</html>');
   });
-  assert.throws(() => inspectRound(rogueTopLevel.roundDir), /白名单目录之外的未授权文件.*rogue\.html.*必须重新验收/);
+  assert.throws(() => inspectRound(rogueTopLevel.roundDir, rogueTopLevel.pOptions), /白名单目录之外的未授权文件.*rogue\.html.*必须重新验收/);
 
   const tamperedWorker = buildFullSyntheticRound('tampered-worker', ({ roundDir }) => {
     flipLastByte(join(roundDir, 'worker-template.js'));
   });
-  assert.throws(() => inspectRound(tamperedWorker.roundDir), /worker-template\.js 与确定性模板字节不符.*必须重新验收/);
+  assert.throws(() => inspectRound(tamperedWorker.roundDir, tamperedWorker.pOptions), /worker-template\.js 与确定性模板字节不符.*必须重新验收/);
 
   const tamperedQaShell = buildFullSyntheticRound('tampered-qa-shell', ({ roundDir }) => {
     flipLastByte(join(roundDir, 'assets/qa-preview/index.html'));
   });
-  assert.throws(() => inspectRound(tamperedQaShell.roundDir), /QA 预览壳文件与确定性模板字节不符.*index\.html.*必须重新验收/);
+  assert.throws(() => inspectRound(tamperedQaShell.roundDir, tamperedQaShell.pOptions), /QA 预览壳文件与确定性模板字节不符.*index\.html.*必须重新验收/);
 });
 
 function hasCompressPythonEnv() {
@@ -2135,9 +2259,13 @@ fb.save(sys.argv[3])
     true,
   );
 
-  // 反例：对压缩轮次调用 approveXdsite 但省略 --p-record / --p-version -> 硬阻断
+  // 反例：对压缩轮次调用 inspectRound / verifyDeployRound / deploymentPlan / approveXdsite 但省略外部 --p-record / --p-version -> 全硬阻断（禁止 manifest 自证）
+  const pOptsReal = { pRecord: pRes.stagePath, pVersion: pRes.version };
   const noPBundle = makeApproveBundle(built.roundDir, built.manifestSha256, 'no-p', baseSiteInputs);
-  assert.throws(() => approveXdsite(noPBundle.approveArgs), /必须提供已验 --p-record 与 --p-version.*必须重新验收/);
+  assert.throws(() => inspectRound(built.roundDir), /禁止 manifest 自证.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(built.roundDir, built.manifestSha256), /禁止 manifest 自证.*必须重新验收/);
+  assert.throws(() => deploymentPlan(noPBundle.deployArgs), /禁止 manifest 自证.*必须重新验收/);
+  assert.throws(() => approveXdsite(noPBundle.approveArgs), /禁止 manifest 自证.*必须重新验收/);
 
   // 辅助：克隆真实已发布轮次并执行自洽 manifest 篡改（保持 binding / fingerprint / pVersion 不变，除显式改写外）
   const tamperClone = (tag, mutate) => {
@@ -2155,15 +2283,54 @@ fb.save(sys.argv[3])
     return { cloneDir, manifestSha256: byteDigest(manifestBytes) };
   };
 
-  // R2 缺陷 1 实测复现：替换真实压缩字体 .pack.woff2 为另一合法 WOFF2 容器 + 自洽 manifest -> inspectRound / verifyDeployRound / approveXdsite 全硬拦
+  // 独立验收 r2 probe-sc2 真实端到端复现：原地 from===to 压缩 .webp 改 1 payload 字节（仍为合法 WEBP 且小于原件），
+  // 同时把 xdsite-manifest.json（files/actualBytes/inPlaceProofs + 甚至连 pReport/pVersion 一起伪造）与 assets/manifest.json（含 pCompressed 与自校验 version）全改自洽 ->
+  // inspectRound / verifyDeployRound / deploymentPlan / approveXdsite 无论传不传外部 P 均全硬拦！
+  const atkInPlace1Byte = tamperClone('r2-inplace-1byte-full', (cloneDir, manifestObj) => {
+    const targetPath = join(cloneDir, 'assets/product', compressedInPlace.path);
+    const mutated = Buffer.from(readFileSync(targetPath));
+    mutated[mutated.length - 1] ^= 0x01;
+    writeFileSync(targetPath, mutated);
+    manifestObj.compression.inPlaceProofs[compressedInPlace.path].bytes = mutated.length;
+    manifestObj.compression.inPlaceProofs[compressedInPlace.path].sha256 = byteDigest(mutated);
+    const amPath = join(cloneDir, 'assets/product/assets/manifest.json');
+    const am = JSON.parse(readFileSync(amPath, 'utf8'));
+    delete am.version;
+    for (const item of am.assets ?? []) {
+      if (item.path === compressedInPlace.path) {
+        item.bytes = mutated.length;
+        item.sha256 = byteDigest(mutated);
+      }
+    }
+    am.version = sha256Hex(am);
+    writeFileSync(amPath, JSON.stringify(am));
+    const fakeReport = structuredClone(manifestObj.compression.pReport);
+    for (const row of fakeReport.images) {
+      if (row.path === compressedInPlace.path && row.action === 'compressed') {
+        row.bytes = mutated.length;
+        row.sha256 = byteDigest(mutated);
+      }
+    }
+    manifestObj.compression.pReport = fakeReport;
+    manifestObj.compression.pVersion = sha256Hex(fakeReport);
+  });
+  assert.throws(() => inspectRound(atkInPlace1Byte.cloneDir), /禁止 manifest 自证.*必须重新验收/);
+  assert.throws(() => inspectRound(atkInPlace1Byte.cloneDir, pOptsReal), /压缩凭证与外部已验 P 报告不符.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(atkInPlace1Byte.cloneDir, atkInPlace1Byte.manifestSha256, pOptsReal), /压缩凭证与外部已验 P 报告不符.*必须重新验收/);
+  assert.throws(() => deploymentPlan(makeApproveBundle(atkInPlace1Byte.cloneDir, atkInPlace1Byte.manifestSha256, 'atk-inplace-nop', baseSiteInputs).deployArgs), /禁止 manifest 自证.*必须重新验收/);
+  assert.throws(() => deploymentPlan(makeApproveBundle(atkInPlace1Byte.cloneDir, atkInPlace1Byte.manifestSha256, 'atk-inplace-p').deployArgs), /压缩凭证与外部已验 P 报告不符.*必须重新验收/);
+  assert.throws(() => approveXdsite(makeApproveBundle(atkInPlace1Byte.cloneDir, atkInPlace1Byte.manifestSha256, 'atk-inplace-approve').approveArgs), /压缩凭证与外部已验 P 报告不符.*必须重新验收/);
+
+  // R2 缺陷 1 实测复现：替换真实压缩字体 .pack.woff2 为另一合法 WOFF2 容器 + 自洽 manifest -> inspectRound / verifyDeployRound / deploymentPlan / approveXdsite 全硬拦
   const atkFont = tamperClone('r2-font-swap', (cloneDir) => {
     writeFileSync(join(cloneDir, 'assets/product', packedFont.path), makeValidWoff2Buffer(packedFont.bytes, 0xaa));
   });
-  assert.throws(() => inspectRound(atkFont.cloneDir), /压缩字体产物与 P 报告 SHA-256 不符.*必须重新验收/);
-  assert.throws(() => verifyDeployRound(atkFont.cloneDir, atkFont.manifestSha256), /压缩字体产物与 P 报告 SHA-256 不符.*必须重新验收/);
+  assert.throws(() => inspectRound(atkFont.cloneDir, pOptsReal), /压缩字体产物与 P 报告 SHA-256 不符.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(atkFont.cloneDir, atkFont.manifestSha256, pOptsReal), /压缩字体产物与 P 报告 SHA-256 不符.*必须重新验收/);
+  assert.throws(() => deploymentPlan(makeApproveBundle(atkFont.cloneDir, atkFont.manifestSha256, 'atk-font-plan').deployArgs), /压缩字体产物与 P 报告 SHA-256 不符.*必须重新验收/);
   assert.throws(() => approveXdsite(makeApproveBundle(atkFont.cloneDir, atkFont.manifestSha256, 'atk-font').approveArgs), /压缩字体产物与 P 报告 SHA-256 不符.*必须重新验收/);
 
-  // R2 缺陷 1 进阶：即使攻击者连 pReport + pVersion 一起伪造以试图过独立 inspectRound，带外部 --p-record/--p-version 的 deploymentPlan 与 approveXdsite 仍硬拦
+  // R2 缺陷 1 进阶：即使攻击者连 pReport + pVersion 一起伪造，inspectRound / verifyDeployRound / deploymentPlan / approveXdsite 均硬拦
   const atkForgedP = tamperClone('r2-font-forged-p', (cloneDir, manifestObj) => {
     const fakeWoff2 = makeValidWoff2Buffer(packedFont.bytes, 0xab);
     writeFileSync(join(cloneDir, 'assets/product', packedFont.path), fakeWoff2);
@@ -2173,8 +2340,9 @@ fb.save(sys.argv[3])
     manifestObj.compression.pReport = fakeReport;
     manifestObj.compression.pVersion = sha256Hex(fakeReport);
   });
+  assert.throws(() => inspectRound(atkForgedP.cloneDir), /禁止 manifest 自证.*必须重新验收/);
   assert.throws(() => deploymentPlan(makeApproveBundle(atkForgedP.cloneDir, atkForgedP.manifestSha256, 'atk-forged-p-plan').deployArgs), /压缩凭证与外部已验 P 报告不符.*必须重新验收/);
-  assert.throws(() => approveXdsite(makeApproveBundle(atkForgedP.cloneDir, atkForgedP.manifestSha256, 'atk-forged-p-approve').approveArgs), /压缩版本与外部已验 --p-version 不符.*必须重新验收/);
+  assert.throws(() => approveXdsite(makeApproveBundle(atkForgedP.cloneDir, atkForgedP.manifestSha256, 'atk-forged-p-approve').approveArgs), /压缩凭证与外部已验 P 报告不符.*必须重新验收/);
 
   // R2 缺陷 2 实测复现：对真实 P 报告中 action:'kept' 的图片伪造 mapping{webp:webp} + 更小合法 WEBP + 自洽 inPlaceProofs + 有效 pVersion -> 全链路硬拦
   const atkKept = tamperClone('r2-kept-inplace', (cloneDir, manifestObj) => {
@@ -2191,8 +2359,9 @@ fb.save(sys.argv[3])
       sha256: byteDigest(smallerWebp),
     };
   });
-  assert.throws(() => inspectRound(atkKept.cloneDir), /kept.*不得伪造原地压缩映射.*必须重新验收/);
-  assert.throws(() => verifyDeployRound(atkKept.cloneDir, atkKept.manifestSha256), /kept.*必须重新验收/);
+  assert.throws(() => inspectRound(atkKept.cloneDir, pOptsReal), /kept.*不得伪造原地压缩映射.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(atkKept.cloneDir, atkKept.manifestSha256, pOptsReal), /kept.*必须重新验收/);
+  assert.throws(() => deploymentPlan(makeApproveBundle(atkKept.cloneDir, atkKept.manifestSha256, 'atk-kept-plan').deployArgs), /kept.*必须重新验收/);
   assert.throws(() => approveXdsite(makeApproveBundle(atkKept.cloneDir, atkKept.manifestSha256, 'atk-kept').approveArgs), /kept.*必须重新验收/);
 
   // R2 缺陷 3 实测复现：向真实 assets/manifest.json 注入任意字段并重算 version + 自洽 xdsite-manifest.json -> 全链路硬拦
@@ -2204,8 +2373,9 @@ fb.save(sys.argv[3])
     parsed.version = sha256Hex(parsed);
     writeFileSync(amPath, JSON.stringify(parsed));
   });
-  assert.throws(() => inspectRound(atkAssetManifest.cloneDir), /assets\/manifest\.json 与确定性重建字节不符.*必须重新验收/);
-  assert.throws(() => verifyDeployRound(atkAssetManifest.cloneDir, atkAssetManifest.manifestSha256), /assets\/manifest\.json 与确定性重建字节不符.*必须重新验收/);
+  assert.throws(() => inspectRound(atkAssetManifest.cloneDir, pOptsReal), /assets\/manifest\.json 与确定性重建字节不符.*必须重新验收/);
+  assert.throws(() => verifyDeployRound(atkAssetManifest.cloneDir, atkAssetManifest.manifestSha256, pOptsReal), /assets\/manifest\.json 与确定性重建字节不符.*必须重新验收/);
+  assert.throws(() => deploymentPlan(makeApproveBundle(atkAssetManifest.cloneDir, atkAssetManifest.manifestSha256, 'atk-am-plan').deployArgs), /assets\/manifest\.json 与确定性重建字节不符.*必须重新验收/);
   assert.throws(() => approveXdsite(makeApproveBundle(atkAssetManifest.cloneDir, atkAssetManifest.manifestSha256, 'atk-am').approveArgs), /assets\/manifest\.json 与确定性重建字节不符.*必须重新验收/);
 
   // 非成品文件全类别实测复现：篡改 assets/qa-preview/config.json（保留 fingerprint/siteRound）+ 自洽 manifest -> approveXdsite 确定性再生硬拦
@@ -2217,10 +2387,11 @@ fb.save(sys.argv[3])
   });
   assert.throws(() => approveXdsite(makeApproveBundle(atkConfig.cloneDir, atkConfig.manifestSha256, 'atk-cfg').approveArgs), /QA 预览壳或 worker-template\.js 与确定性生成结果不一致.*必须重新验收/);
 
-  // 非成品文件实测复现：篡改 worker-template.js / assets/qa-preview/index.html + 自洽 manifest -> inspectRound & approveXdsite 均硬拦
+  // 非成品文件实测复现：篡改 worker-template.js / assets/qa-preview/index.html + 自洽 manifest -> inspectRound & deploymentPlan & approveXdsite 均硬拦
   const atkWorker = tamperClone('r2-worker', (cloneDir) => {
     flipLastByte(join(cloneDir, 'worker-template.js'));
   });
-  assert.throws(() => inspectRound(atkWorker.cloneDir), /worker-template\.js 与确定性模板字节不符.*必须重新验收/);
+  assert.throws(() => inspectRound(atkWorker.cloneDir, pOptsReal), /worker-template\.js 与确定性模板字节不符.*必须重新验收/);
+  assert.throws(() => deploymentPlan(makeApproveBundle(atkWorker.cloneDir, atkWorker.manifestSha256, 'atk-worker-plan').deployArgs), /worker-template\.js 与确定性模板字节不符.*必须重新验收/);
   assert.throws(() => approveXdsite(makeApproveBundle(atkWorker.cloneDir, atkWorker.manifestSha256, 'atk-worker').approveArgs), /worker-template\.js 与确定性模板字节不符.*必须重新验收/);
 });

@@ -17,11 +17,11 @@ const RECORD = XDSITE_KIND + '.json';
 const STAGE = 'stage-record.json';
 const names = ['target','live','deployConfirmation','receipt','confirmation'];
 
-function approvalBody(source, round, evidence, roundDir) {
+function approvalBody(source, round, evidence, roundDir, verifyOptions = {}) {
   const { target,live,deployConfirmation,receipt,confirmation } = Object.fromEntries(names.map((key) => [key,evidence[key].value]));
   need(round.manifest.monolingualPreview !== true, '单语预览轮不能作为终审交付：仅供简中阶段给人看，多语言交付必须先完成 E/F 验包');
   need(equal(round.manifest.binding,source.binding),'部署轮次不绑定当前原成品');
-  verifyRoundAgainstSource(round.manifest, source);
+  verifyRoundAgainstSource(round.manifest, source, verifyOptions);
   const plan = buildPlan(round,target,live,deployConfirmation);
   const deployment = checkDeployment(plan,receipt,roundDir ? { roundDir } : {});
   const evidenceSha256 = Object.fromEntries(names.map((key) => [key,byteDigest(evidence[key].bytes)]));
@@ -31,7 +31,9 @@ function approvalBody(source, round, evidence, roundDir) {
     && confirmation.receiptSha256 === evidenceSha256.receipt && confirmation.previewUrl === deployment.previewUrl,
   '缺当前原成品和已验部署的需求方终审对话确认');
   return { schema:'onepage-xdsite-stakeholder-approved/v1',binding:source.binding,round:round.manifest.round,
-    manifestSha256:round.manifestSha256,evidenceSha256,...deployment };
+    manifestSha256:round.manifestSha256,
+    ...(round.manifest.compression ? { pVersion:round.manifest.compression.pVersion } : {}),
+    evidenceSha256,...deployment };
 }
 
 export function checkXdsiteApproved(recordPath,options) {
@@ -57,13 +59,16 @@ export function checkXdsiteApproved(recordPath,options) {
       && savedRound.manifest.fingerprint === source.fingerprint && savedRound.manifestSha256 === manifest.manifestSha256,'已归档轮次清单漂移；必须重新验收');
     if (options.roundDir) {
       const pOptions = source.compression
-        ? { pVersion: source.compression.pVersion, pReport: source.compression.pReportBody }
+        ? { pRecord: options.pRecord, pVersion: source.compression.pVersion }
         : {};
       const liveRound = verifyDeployRound(options.roundDir,manifest.manifestSha256,pOptions);
       need(equal(liveRound.manifest.files,savedRound.manifest.files),'轮次目录文件清单与已归档终审清单不一致；必须重新验收');
     }
     const evidence = Object.fromEntries(names.map((key) => [key,boundJson(join(root,key + '.json'),manifest.evidenceSha256[key])]));
-    const body = approvalBody(source,savedRound,evidence,options.roundDir);
+    const body = approvalBody(source,savedRound,evidence,options.roundDir,{
+      allowArchivedP: !options.roundDir,
+      pinnedPVersion: manifest.pVersion,
+    });
     const version = sha256Hex(body);
     const record = JSON.parse(readRegular(root,STAGE));
     const expected = stage(body,version,byteDigest(bytes));
@@ -80,7 +85,7 @@ function stage(body,version,digest) {
 export function approveXdsite(options) {
   const source = inspectSiteSource(options);
   const pOptions = source.compression
-    ? { pVersion: source.compression.pVersion, pReport: source.compression.pReportBody }
+    ? { pRecord: options.pRecord, pVersion: source.compression.pVersion }
     : {};
   const round = verifyDeployRound(options.roundDir,options.manifestSha256,pOptions);
   if (round.manifest.compression) {
@@ -116,7 +121,7 @@ export function approveXdsite(options) {
 
 const inputs = 'p-record p-version python approval approval-version page-pack page-version check check-version scope-version handoff-pack handoff-version consumer-contract assets-pack assets-version assets-sha256 e-record e-version f-record f-version strip-record strip-version monolingual-preview';
 const deploy = 'round-dir manifest-sha256 target target-sha256 live live-sha256 confirmation confirmation-sha256';
-const flags = { build:inputs + ' output',deploy,triage:'round-dir manifest-sha256 comments decisions',
+const flags = { build:inputs + ' output',deploy:deploy + ' p-record p-version',triage:'round-dir manifest-sha256 comments decisions p-record p-version',
   approve:inputs + ' ' + deploy + ' deploy-confirmation deploy-confirmation-sha256 receipt receipt-sha256 output' };
 
 function readInput(path) {
@@ -135,7 +140,10 @@ export function main(mode,argv) {
     else if (mode === 'deploy') result = deploymentPlan(options);
     else if (mode === 'approve') result = approveXdsite(options);
     else {
-      const round = inspectRound(options.roundDir);
+      const pOptions = {};
+      if (options.pRecord !== undefined) pOptions.pRecord = options.pRecord;
+      if (options.pVersion !== undefined) pOptions.pVersion = options.pVersion;
+      const round = inspectRound(options.roundDir, pOptions);
       need(round.manifestSha256 === options.manifestSha256,'评论轮次 SHA-256 漂移');
       result = triageComments({ round,batches:options.comments?.map(readInput),decisions:options.decisions ? readInput(options.decisions) : {} });
     }

@@ -209,4 +209,4 @@ npm --prefix standards/one-page run c:hotfix -- --baseline-pack "<已验收基�
   - `hotfix-summary.json`（面向人审与下游消费的验收摘要）
   - `stage-record.json`（绑定 `hotfix-record.json` 摘要的 pass 凭证）
   - `build/`（C/D 阶段可重新进入验收的成品包）或 `page/`（E/F/G/xdsite 阶段新版本产物副本），以及 `check/` 或 `scoped-check.json` 复验证据。
-- **全链路交付物 SHA-256 硬门**：`d-preview.mjs`、`f-accept.mjs`、`g-package/`、`h-freeze/` 与 `xdsite/` 在验收、本地预览（启动与请求期）、打包、冻结解压与 XD Sites 构建/部署/终审前均全目录复算逐文件 `sha256`。验收通过后任意修改 1 字节、删除文件或新增未登记文件均立即硬失败阻断，并提示必须重新验收（或走 `c:hotfix` 通道重新小验收）。
+- **全链路交付物 SHA-256 硬门**：`d-preview.mjs`、`f-accept.mjs`、`g-package/`、`h-freeze/` 与 `xdsite/` 在验收、本地预览（启动与请求期）、打包、冻结解压与 XD Sites 构建/部署/终审前均全目录复算逐文件 `sha256`。压缩部署轮次在 `inspectRound` / `verifyDeployRound` / `deploymentPlan`（`xdsite:deploy`）/ `xdsite:triage` / `approveXdsite`（`xdsite:approve`）中必须外传位于轮次目录之外的已验 `--p-record` 与 `--p-version` 凭证（禁止仅凭 `xdsite-manifest.json` 自证）。验收通过后任意修改 1 字节、删除文件或新增未登记文件均立即硬失败阻断，并提示必须重新验收（或走 `c:hotfix` 通道重新小验收）。
