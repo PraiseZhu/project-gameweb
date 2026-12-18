@@ -28,6 +28,8 @@ export function runtime() {
   // 宿主身份与宿主外 inert 链暂存这里，菜单关闭后恢复宿主为当前弹层（issue #231）。
   let menuHost = null;
   let menuHostOutside = [];
+  // 父弹窗里打开的子弹窗叠在父层之上，关闭子弹窗回到父层，而不是把父层一起清掉。
+  let overlayStack = [];
   let transition = 0;
   let transitionTimer;
   let statusTimer;
@@ -272,16 +274,24 @@ export function runtime() {
     for (const node of overlayOutside) node.inert = false;
     overlayOutside = [];
     overlay = null;
+    const childTrigger = trigger;
     if (menuHost) {
       // 嵌套菜单关闭：回到宿主弹层，恢复宿主的 inert 链（宿主菜单链可同时并存多级时按最近一级恢复）。
       overlay = menuHost;
       overlayOutside = menuHostOutside;
       menuHost = null;
       menuHostOutside = [];
-    }
+    } else if (overlayStack.length) {
+      const frame = overlayStack.pop();
+      overlay = frame.overlay;
+      overlayOutside = frame.outside;
+      for (const node of overlayOutside) node.inert = true;
+      trigger = frame.trigger;
+    } else trigger = null;
+    if (overlay && previous?.hasAttribute('data-menu')) trigger = null;
     if (!overlay) root.classList.remove('is-locked');
-    if (restore && visible(trigger)) trigger.focus({ preventScroll: true });
-    trigger = null;
+    if (restore && visible(childTrigger)) childTrigger.focus({ preventScroll: true });
+    if (!overlay) trigger = null;
   }
   function fitMenu(menu, opener) {
     if (!menu || !opener) return;
@@ -339,10 +349,20 @@ export function runtime() {
     // 菜单嵌在已开弹层内（预约弹窗里的区号菜单）：宿主弹层保持打开，菜单叠加在其上。
     // 单弹层语义只对「弹层→另一个独立弹层」成立——后者不在当前弹层内才先关宿主（issue #231）。
     const nestedMenu = node.hasAttribute('data-menu') && overlay && overlay.contains(node);
+    const nestedModal = Boolean(overlay && overlay.contains(node) && !node.hasAttribute('data-menu') && !overlay.hasAttribute('data-menu'));
     if (nestedMenu) {
       // 记住宿主，但不关宿主、不解其 inert 链；菜单关闭时在 closeOverlay 恢复。
       if (!menuHost) { menuHost = overlay; menuHostOutside = overlayOutside; overlayOutside = []; }
-    } else closeOverlay(false);
+    } else if (nestedModal) {
+      overlayStack.push({ overlay, outside: overlayOutside, trigger });
+      overlayOutside = [];
+      node.style.zIndex = String(60 + overlayStack.length);
+    } else {
+      while (overlayStack.length) hide(overlayStack.pop().overlay, true);
+      menuHost = null;
+      menuHostOutside = [];
+      closeOverlay(false);
+    }
     overlay = node;
     trigger = opener;
     const menu = overlay.hasAttribute('data-menu');
@@ -693,7 +713,16 @@ export function runtime() {
     const changed = device !== next;
     const recoverFocus = changed && device.contains(document.activeElement);
     const focusedTab = recoverFocus && document.activeElement.closest('[data-tab-group]');
-    if (changed) { closeOverlay(false); finishMenuMotion(); if (footerOpen) moveFooter(false); footerUntil = 0; }
+    const preservePair = changed && overlay && !overlay.hasAttribute('data-menu') ? (overlay.dataset.modalPair || '') : '';
+    if (changed) {
+      while (overlayStack.length) hide(overlayStack.pop().overlay, true);
+      menuHost = null;
+      menuHostOutside = [];
+      closeOverlay(false);
+      finishMenuMotion();
+      if (footerOpen) moveFooter(false);
+      footerUntil = 0;
+    }
     device = next;
     for (const panel of devices) hide(panel, panel !== device);
     root.classList.add('is-aligning');
@@ -717,6 +746,10 @@ export function runtime() {
     root.getBoundingClientRect();
     root.classList.remove('is-aligning');
     root.style.setProperty('--viewport-height', Math.min(innerHeight, window.visualViewport?.height ?? innerHeight) + 'px');
+    if (preservePair) {
+      const nextModal = [...device.querySelectorAll('[data-overlay][data-modal-pair]')].find((node) => node.dataset.modalPair === preservePair);
+      if (nextModal) openOverlay(nextModal, null);
+    }
     if (overlay?.hasAttribute('data-menu')) fitMenu(overlay,trigger);
     root.style.setProperty('--vh', (innerHeight / 100) + 'px');
   }
@@ -1142,6 +1175,17 @@ export function runtime() {
     try { if (window.self !== window.top) return true; } catch { return true; }
     return new URLSearchParams(window.location.search).has('qa');
   })();
+  window.addEventListener('onepage-audit-set-language', (event) => {
+    const next = typeof event.detail === 'string' ? event.detail : '';
+    if (!next || !overlay || overlay.hasAttribute('data-menu')) return;
+    config.language = next;
+    const action = trigger ? own(config.actions, trigger.dataset.originalAction ?? trigger.id) : null;
+    if (action?.type !== 'open-modal' || !action.langTargets) return;
+    const fiveCode = { 'zh-tw': 'tw', ko: 'kr', 'zh-cn': 'cn', ja: 'jp', en: 'en' }[String(next).toLowerCase()]
+      ?? String(next).toLowerCase().slice(0, 2);
+    const dest = get(own(action.langTargets, next)) ?? get(own(action.langTargets, fiveCode));
+    if (dest && dest !== overlay) openOverlay(dest, trigger);
+  });
   window.addEventListener('resize', () => align(true));
   if (qaDrive) window.addEventListener('onepage-show-screen', (event) => {
     const screen = typeof event.detail === 'string' ? document.getElementById(event.detail) : null;

@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import { foregroundPieceBoxes, hasHiddenPaginationEvidence, pixelScope } from './pixel-scope.mjs';
 import { auditPaging, observeIndicatorCount } from './pagination-audit.mjs';
 import { fullscreenModal, soleCornerClose, visibleBackdrop } from '../c-page-render.mjs';
-import { compositeOverlayReference, overlayPlacement } from './overlay-reference.mjs';
+import { collectModalAcceptancePlan, compositeOverlayReference, judgeModalAcceptance, judgeVectorCoverage, overlayPlacement } from './overlay-reference.mjs';
 
 export const ASSET_MEDIA_TYPES = Object.freeze({ svg: 'image/svg+xml', webp: 'image/webp', png: 'image/png' });
 
@@ -2376,6 +2376,215 @@ export function judgeOverlayCoverage(overlayRefs, screenshots, deferredOverlays)
     .map((row) => row.overlayId);
 }
 
+function modalResidual(id) {
+  const node = document.getElementById(id);
+  const visible = Boolean(node && !node.hidden && node.checkVisibility({ visibilityProperty: true }));
+  return { hidden: !node || node.hidden === true, inert: !node || node.inert === true, locked: document.documentElement.classList.contains('is-locked'), visible };
+}
+
+async function clickOpener(page, openerDomId) {
+  const selector = idSelector(openerDomId);
+  if (await page.locator(selector).count() !== 1) return { hit: false, reason: 'missing-opener' };
+  const hit = await hitTarget(page, selector);
+  if (!hit.ok) return { hit: false, reason: 'opener-not-hit' };
+  await page.locator(selector).click();
+  return { hit: true };
+}
+
+async function revealOpener(page, row, meta) {
+  if (await page.locator(idSelector(row.openerDomId)).count() === 1 && (await hitTarget(page, idSelector(row.openerDomId))).ok) return;
+  const opener = (meta?.nodes ?? []).find((node) => node.domId === row.openerDomId && (!row.end || node.end === row.end));
+  const screen = opener?.module ? (meta?.nodes ?? []).find((node) => node.end === opener.end && node.role === 'sec' && node.nodeId === opener.module) : null;
+  if (screen && row.end) {
+    try { await showScreen(page, row.end, screen.domId); } catch { /* 触发器不在屏链上时仍尝试直接命中 */ }
+  }
+}
+
+/** 从真实触发按钮打开弹窗并采集关闭 / 滚动 / resize / 切端 / 切语言事实。 */
+export async function probeModalEntry(page, row, meta, viewport) {
+  if (row?.deferred) return { skipped: true, plan: row, reason: 'foreign-deferred' };
+  if (!row?.openerDomId) return { skipped: true, plan: row, reason: 'no-opener' };
+  if (row.expectClosed) {
+    await revealOpener(page, row, meta);
+    const opened = await clickOpener(page, row.openerDomId);
+    const openedModalId = await page.evaluate(() => [...document.querySelectorAll('[data-overlay]')].find((item) => !item.hidden && !item.hasAttribute('data-menu'))?.id ?? null);
+    return { plan: row, hit: opened.hit, openedModalId };
+  }
+  if (row.nestedParentDomId && row.parentOpenerDomId) {
+    await revealOpener(page, { ...row, openerDomId: row.parentOpenerDomId, nestedParentDomId: null }, meta);
+    await clickOpener(page, row.parentOpenerDomId);
+    await page.locator(idSelector(row.nestedParentDomId)).waitFor({ state: 'visible', timeout: 1000 }).catch(() => {});
+  }
+  await revealOpener(page, row, meta);
+  const opened = await clickOpener(page, row.openerDomId);
+  const modal = page.locator(idSelector(row.modalId));
+  await modal.waitFor({ state: 'visible', timeout: 1000 }).catch(() => {});
+  const visible = await modal.count() === 1 && await modal.isVisible();
+  const openedModalId = await page.evaluate((expected) => {
+    const node = document.getElementById(expected);
+    if (node && !node.hidden) return node.id;
+    return [...document.querySelectorAll('[data-overlay]')].find((item) => !item.hidden && !item.hasAttribute('data-menu'))?.id ?? null;
+  }, row.modalId);
+  const measured = visible ? await modal.evaluate((node) => {
+    const color = getComputedStyle(node).backgroundColor;
+    const parts = color.match(/rgba?\(([^)]+)\)/)?.[1].split(',').map((part) => part.trim()) ?? [];
+    const alpha = parts.length >= 4 ? Number(parts[3]) : (color === 'transparent' ? 0 : 1);
+    const content = node.querySelector(':scope > .overlay-content, .overlay-content');
+    const backdrop = node.querySelector('.overlay-backdrop');
+    const layout = node.querySelector('.overlay-layout');
+    const close = node.querySelector(':scope > [data-dialog-close], [data-dialog-close]');
+    const closeInside = Boolean(close && layout?.contains(close));
+    const scaleOf = (target) => {
+      if (!target) return 1;
+      const value = getComputedStyle(target).transform;
+      if (!value || value === 'none') return 1;
+      try { return new DOMMatrix(value).a || 1; } catch { return 1; }
+    };
+    const layoutScale = scaleOf(layout);
+    const closeScale = scaleOf(close);
+    const scroller = node.querySelector('.overlay-content');
+    const needed = Boolean(scroller && scroller.scrollHeight > scroller.clientHeight + 2);
+    if (needed) scroller.scrollTop = scroller.scrollHeight;
+    return {
+      scrimAlpha: alpha,
+      backdrop: color,
+      fullscreen: node.classList.contains('overlay-fullscreen'),
+      layered: Boolean(content && content !== node),
+      closeInside,
+      layoutScale, closeScale,
+      scroll: { needed, scrolled: needed ? scroller.scrollTop > 0 : true },
+      pair: node.dataset.modalPair || '',
+    };
+  }) : { scrimAlpha: 0, layered: false, fullscreen: false, scroll: { needed: false, scrolled: true }, closeInside: false, layoutScale: 1, closeScale: 1, pair: '' };
+  let nested = null;
+  if (row.nestedParentDomId) {
+    nested = await page.evaluate((ids) => {
+      const parent = document.getElementById(ids.parent);
+      const child = document.getElementById(ids.child);
+      const parentBox = parent?.getBoundingClientRect();
+      const childBox = child?.getBoundingClientRect();
+      const parentZ = parent ? Number(getComputedStyle(parent).zIndex) || 0 : 0;
+      const childZ = child ? Number(getComputedStyle(child).zIndex) || 0 : 0;
+      return {
+        parentOpen: Boolean(parent && !parent.hidden),
+        childOpen: Boolean(child && !child.hidden),
+        childAbove: Boolean(childBox && parentBox && childZ > parentZ),
+      };
+    }, { parent: row.nestedParentDomId, child: row.modalId });
+  }
+  const closeId = visible ? await page.evaluate((modalId) => {
+    const host = document.getElementById(modalId);
+    const marked = host?.querySelector('[data-dialog-close]');
+    if (marked?.id) return marked.id;
+    for (const button of host?.querySelectorAll('[data-action]') ?? []) {
+      const action = window.OnePageConfig?.actions?.[button.id];
+      if (['close-modal', 'close-menu'].includes(action?.type) && (action.targets ?? []).includes(modalId)) return button.id;
+    }
+    return null;
+  }, row.modalId) : null;
+  const reopen = async () => {
+    if (row.nestedParentDomId && row.parentOpenerDomId) await clickOpener(page, row.parentOpenerDomId);
+    await clickOpener(page, row.openerDomId);
+    await modal.waitFor({ state: 'visible', timeout: 1000 }).catch(() => {});
+  };
+  let close = { hasControl: Boolean(closeId), closed: true, residual: { hidden: true, visible: false, locked: false } };
+  if (closeId) {
+    const hit = await hitTarget(page, idSelector(closeId));
+    if (hit.ok) await page.locator(idSelector(closeId)).click();
+    else close = { hasControl: true, closed: false, residual: { hidden: false, visible: true, locked: true } };
+    if (hit.ok) {
+      await page.waitForTimeout(30);
+      const closed = !(await modal.isVisible().catch(() => false));
+      close = { hasControl: true, closed, residual: await page.evaluate(modalResidual, row.modalId) };
+    }
+  }
+  await reopen();
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(30);
+  const escape = { closed: !(await modal.isVisible().catch(() => false)), residual: await page.evaluate(modalResidual, row.modalId) };
+  await reopen();
+  const backdropDismiss = await page.evaluate((modalId) => {
+    const host = document.getElementById(modalId);
+    if (!host?.hasAttribute('data-dismiss-backdrop')) return { applicable: false, closed: true, residual: { hidden: true, visible: false, locked: false } };
+    const hit = document.elementFromPoint(2, 2);
+    const outside = Boolean(hit && (hit === host || hit.classList?.contains('overlay-backdrop') || hit.classList?.contains('overlay-mask')));
+    return { applicable: outside, x: 2, y: 2 };
+  }, row.modalId);
+  if (backdropDismiss.applicable) {
+    await page.mouse.click(backdropDismiss.x, backdropDismiss.y);
+    await page.waitForTimeout(30);
+    backdropDismiss.closed = !(await modal.isVisible().catch(() => false));
+    backdropDismiss.residual = await page.evaluate(modalResidual, row.modalId);
+  }
+  await reopen();
+  const width = viewport?.width ?? 1280;
+  const height = viewport?.height ?? 720;
+  await page.setViewportSize({ width, height: Math.max(320, height - 40) });
+  await page.waitForTimeout(40);
+  const resize = { open: await modal.isVisible().catch(() => false) };
+  await page.setViewportSize({ width, height });
+  let switchEnd = { applicable: false, open: true };
+  if (measured.pair && row.end) {
+    const other = row.end === 'mobile' ? 'pc' : 'mobile';
+    const otherSize = sizes[other]?.[0];
+    const paired = await page.locator('[data-device="' + other + '"] [data-modal-pair="' + measured.pair.replace(/"/g, '') + '"]').count();
+    if (paired && otherSize) {
+      switchEnd.applicable = true;
+      await page.setViewportSize({ width: otherSize[0], height: otherSize[1] });
+      await page.waitForTimeout(50);
+      switchEnd.open = await page.locator('[data-device="' + other + '"] [data-modal-pair="' + measured.pair.replace(/"/g, '') + '"]').evaluate((node) => !node.hidden).catch(() => false);
+      await page.setViewportSize({ width, height });
+      await page.waitForTimeout(30);
+    }
+  }
+  await reopen();
+  const language = (row.languages ?? []).find((lang) => lang !== 'direct');
+  let switchLanguage = { applicable: false, open: true };
+  if (language) {
+    switchLanguage.applicable = true;
+    await page.evaluate((lang) => window.dispatchEvent(new CustomEvent('onepage-audit-set-language', { detail: lang })), language);
+    await page.waitForTimeout(30);
+    switchLanguage.open = await page.evaluate(() => [...document.querySelectorAll('[data-overlay]')].some((node) => !node.hidden && !node.hasAttribute('data-menu')));
+  }
+  await page.keyboard.press('Escape').catch(() => {});
+  await page.keyboard.press('Escape').catch(() => {});
+  return {
+    plan: row,
+    hit: opened.hit,
+    openedModalId,
+    scrimAlpha: measured.scrimAlpha,
+    backdrop: measured.backdrop,
+    fullscreen: measured.fullscreen,
+    layered: measured.layered,
+    closeOwnSize: { layoutScale: measured.layoutScale, closeScale: measured.closeScale, closeInsideLayout: measured.closeInside },
+    close, escape, backdropDismiss, nested,
+    scroll: measured.scroll,
+    resize, switchEnd, switchLanguage,
+  };
+}
+
+export async function readVectorFacts(page, manifest) {
+  return page.evaluate((rows) => rows.map((row) => {
+    const host = (row.domId && document.getElementById(row.domId))
+      || document.querySelector('[data-vector-node="' + CSS.escape(String(row.nodeId)) + '"]');
+    const svg = host?.querySelector('svg.rect-art,svg.vector-art,svg') ?? (host?.matches?.('svg') ? host : null);
+    const shape = svg ? [...svg.querySelectorAll('path,rect,line,polygon')].find((item) => !item.closest('clipPath')) : null;
+    const fill = shape?.getAttribute('fill');
+    const stroke = shape?.getAttribute('stroke');
+    const transparent = !shape || ((fill == null || fill === 'none' || fill === 'transparent') && (stroke == null || stroke === 'none' || stroke === 'transparent'));
+    const box = (svg ?? host)?.getBoundingClientRect();
+    const face = host?.closest('[data-variant-value]') ?? null;
+    const stateHost = face?.closest('[data-state]') ?? null;
+    const dormant = Boolean(face && stateHost && face.dataset.variantValue !== stateHost.dataset.state);
+    const modal = host?.closest('[data-overlay]');
+    const screen = host?.closest('[data-screen]');
+    const offscreen = Boolean(screen && !screen.classList.contains('is-current') && !modal);
+    const opened = !row.modalId || Boolean(modal && !modal.hidden);
+    const visible = Boolean(host && host.checkVisibility({ visibilityProperty: true }) && box && (box.width > 0 || box.height > 0));
+    return { nodeId: row.nodeId, domId: row.domId ?? host?.id ?? null, present: Boolean(host), transparent, visible, dormant, opened, offscreen };
+  }), manifest ?? []);
+}
+
 export function pageAssetPaths(page, origin) {
   const paths = [];
   page.on('request', (request) => {
@@ -3728,6 +3937,45 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         }
       } finally { await context.close(); }
       }
+    }
+    try {
+      const modalPlan = collectModalAcceptancePlan(meta, config);
+      for (const end of meta.ends ?? []) {
+        const viewport = { width: sizes[end][0][0], height: sizes[end][0][1] };
+        const { page, context } = await setup(viewport);
+        try {
+          for (const row of modalPlan.filter((item) => !item.end || item.end === end)) {
+            const observation = await probeModalEntry(page, row, meta, viewport);
+            const failures = judgeModalAcceptance(observation);
+            add('D08', (row.openerDomId || row.modalId) + ':modal-entry:' + row.modalId, failures.length === 0, { failures });
+          }
+          const manifest = await page.evaluate(() => {
+            const node = document.getElementById('onepage-vector-manifest');
+            const text = node?.textContent ?? node?.content?.textContent ?? '';
+            if (!text.trim()) return [];
+            try { return JSON.parse(text); } catch { return []; }
+          });
+          const endManifest = (manifest ?? []).filter((row) => !row.end || row.end === end);
+          const modalIds = [...new Set(endManifest.map((row) => row.modalId).filter(Boolean))];
+          for (const modalId of modalIds) {
+            const domId = (meta.nodes ?? []).find((node) => node.end === end && node.nodeId === modalId)?.domId
+              ?? (meta.nodes ?? []).find((node) => node.end === end && node.role === 'modal' && (node.nodeId === modalId || node.domId === modalId))?.domId;
+            if (!domId) continue;
+            await page.evaluate((id) => window.dispatchEvent(new CustomEvent('onepage-audit-open-overlay', { detail: id })), domId);
+            await page.waitForTimeout(30);
+          }
+          const facts = await readVectorFacts(page, endManifest.map((row) => ({
+            ...row,
+            domId: row.domId ?? (meta.nodes ?? []).find((node) => node.end === end && node.nodeId === row.nodeId)?.domId ?? null,
+          })));
+          const vectorFailures = judgeVectorCoverage(endManifest, facts);
+          const vectorArt = await page.locator('[data-device="' + end + '"] svg.vector-art,[data-device="' + end + '"] svg.rect-art').count();
+          if (!endManifest.length && vectorArt > 0) vectorFailures.push('manifest-missing');
+          add('D08', end + ':vector-coverage', vectorFailures.length === 0, { failures: vectorFailures, total: endManifest.length });
+        } finally { await context.close(); }
+      }
+    } catch (error) {
+      add('D08', 'modal-entry', false, { error: error.message });
     }
     const missing = server.requestedPaths().filter(({ status }) => status >= 400);
     add('D01', 'runtime', errors.length === 0 && missing.length === 0, { errors, missing });

@@ -193,6 +193,17 @@ E 的 LOCALE_GATE 消费端复用 #263（4567f7d）的 revisionTargets 语义：
 - **交接契约**：`production/translations.json` 带 `tableState`/`allowEmptyLanguages`/`unconfirmed`（每条含 stage/end/nodeId/characters/byLang/confirmed:false/sourceVersion）；`handoff-check` 校验四态合法、豁免语言在目标范围内、未确认记录与行数据一致；B4 delta 参与比较。
 - **E 消费硬闸**：`assertTranslationTableContract` 拒收空表/未确认状态、缺来源版本的未确认项、超出目标范围的豁免语言；旧包（无 tableState 字段）跳过新校验保持向后兼容。
 
+## 弹窗通用规范（2026-12-18，issue #271）
+
+完整口径见 `standards/one-page/docs/modal-policy.md`。下面四条与 `c-page-render` / `c-page-runtime` / `c-check` 的校验是同一套，不能只写在对话里。
+
+1. **60% 黑遮罩**：普通弹窗打开时背景为 `rgba(0,0,0,.6)`。全屏弹窗用实底 `#0a0b10`，不再叠一层 60% 遮罩。
+2. **弹窗缩放，关闭按钮不缩放**：内容在 `.overlay-layout` 里跟随自适应缩放；`[data-dialog-close]` 留在内容层外，保持自身尺寸（`transform: none`），不跟着内容层缩小。
+3. **切端 / 切语言不意外关闭**：同一端 resize 保持当前弹窗；切到另一端时，若该端有相同 `data-modal-pair` 的弹窗就继续打开。切语言不关闭；`langTargets` 命中时换成该语言的弹窗。
+4. **内容与背景分层**：遮罩或 `.overlay-backdrop` 与 `.overlay-content` 分成两层，背景在下、内容在上，不能收成一张图。
+
+验收清单只从真实 `open-modal` 与 `@go=` 义务生成，不按弹窗名称过滤。每个弹窗从真实触发按钮打开，并核对目标 `modalId`、嵌套层级、关闭按钮 / Esc / 点遮罩外、关闭无残留、内部滚动、resize 与切端切语言。页面和每个弹窗根下的可见矢量（含填充与 `strokeGeometry` 纯描边）要有非空产出，打开后在记录的位置可见；缺勾、分隔线、加号或透明空画布直接失败。外语弹窗的这道入口门落在 `e-multilang/overlay-proof.mjs`，与已有像素证明同一阶段。
+
 ## Record keeping
 
 范围记录和 A～H 统一环节记录写在仓库根 `runs/`（不进 git）。项目配置在 `projects/`（不进 git）。token 不得出现在记录或日志里。B 起用 `checkEntry` 做开工前检查。
