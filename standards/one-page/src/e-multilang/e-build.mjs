@@ -19,7 +19,7 @@ import { masterPartOf, variantInstanceLayout, variantClusterLayout } from './loc
 import { localeConfig, localeHtml, localeRuntime, parseConfig, payloadJson, prepareLocale, regionalActions } from './locale-html.mjs';
 import { attachLocaleVariantDom, planLocaleVariantDom, toAssetExportPlans } from './locale-variant-dom.mjs';
 import { flexFrameRules } from './locale-flex-frames.mjs';
-import { checkedLocale } from './locale-copy-audit.mjs';
+import { assertTranslationTableContract, checkedLocale } from './locale-copy-audit.mjs';
 import { aspectDeviation, imageScaleMode, matchesBasePixels, pruneSupersededMasters, resampleLocaleImage } from './locale-image-resample.mjs';
 
 const json = (value) => JSON.stringify(value, null, 2) + '\n';
@@ -411,6 +411,15 @@ export async function runEBuild(options = {}) {
       revisedTargets = revisionTargets(liveConfig?.meta?.fontMapRevisions);
     } catch { /* 配置读取失败时按无修订处理——豁免是收窄不是放宽，失败侧从严 */ }
     assertLocaleGate(filterLocaleGateByRevisions(localeGateItems, revisedTargets, currentFaces));
+    // 翻译表三态合同硬闸（issue #270 轨道 C）：临时表未确认译文必须带来源版本并在
+    // 交接记录显式标出；空表/未确认无表严禁流入多语言制作，不得静默跳过文案门。
+    // 正式包一定有 translations 载荷（checkHandoff 已验）；测试替身可能不含 payloads，
+    // 缺载荷时跳过合同断言——收包检查已经拦住过缺失文件。
+    const translationsBytes = b3?.payloads?.get?.(PACK_FILES.translations);
+    if (translationsBytes) {
+      const translationsPayload = JSON.parse(translationsBytes.toString('utf8'));
+      assertTranslationTableContract(translationsPayload, { languages: targets });
+    }
     // 外语弹窗核验义务（C3 deferred）：按语言分组并校验参考图——后续测量与闭环闸共用。
     const overlayRefs = loadOverlayReferences({ options, meta, obligations: overlayObligations });
     // 排期按 verifyOn 展开（与闭环闸 obligationTargetLanguages 同一口径）：路由义务在分流

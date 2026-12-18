@@ -177,7 +177,16 @@ async function golden(root, { platform = 'pc', languages = 'cn', dynamic = false
   if (localized) writeFileSync(join(fontPath, '..', 'foreign.woff2'), foreign);
   const l10nSnapshot = translations ? join(root, 'sheet.json') : undefined;
   if (l10nSnapshot) write(l10nSnapshot, { values: translations, source: { spreadsheetToken: 'golden-sheet', range: 'golden!A1:C2' } });
-  const b2 = await runBSupplement({ runRoot: root, runDir, tokenValue, l10nSnapshot });
+  let b2 = await runBSupplement({ runRoot: root, runDir, tokenValue, l10nSnapshot });
+  // 无表受控确认（issue #270）：translations 为 null 且范围含外语时，B2 出
+  // l10n-no-table 卡——测试按合同走显式确认通道（not-claimed），不静默跳过。
+  const noTableCard = (b2.questions || []).find((row) => row.type === 'l10n-no-table');
+  if (noTableCard) {
+    const answered = await runBAnswer({ runRoot: root, runDir, tokenValue,
+      answersValue: [{ id: noTableCard.id, fingerprint: noTableCard.fingerprint, value: { choice: 'not-claimed' } }] });
+    assert.equal(answered.ok, true, JSON.stringify(answered));
+    b2 = await runBSupplement({ runRoot: root, runDir, tokenValue, l10nSnapshot });
+  }
   assert.equal(b2.ok, true, JSON.stringify({ message: b2.message, questions: b2.questions, problems: b2.problems }));
   return { runDir, configPath, fontPath, digest, foreignDigest, b2Version: json(b2.supplementPath).version, scope, b1, b2 };
 }

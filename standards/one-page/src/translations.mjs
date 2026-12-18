@@ -140,15 +140,42 @@ export function validateConfirmedColumns(header, confirmed) {
     if (!LANG_CODE_SET.has(col.lang)) {
       return { ok: false, reason: `语言码不合法：${col.lang}` };
     }
+    // 槽位豁免（issue #270）：人在语言列确认里可显式声明该语言该列允许为空
+    // （allowEmpty: true）——跨语言合法差异不算缺译。只允许外语列，cn 源列不得豁免。
+    let allowEmpty = false;
+    if (Object.hasOwn(col, 'allowEmpty')) {
+      if (col.allowEmpty !== true) return { ok: false, reason: `allowEmpty 只能是 true（列 ${index}）` };
+      if (col.lang === 'cn') return { ok: false, reason: 'cn 源列不得声明允许为空' };
+      allowEmpty = true;
+    }
     columns.push({
       index,
       lang: col.lang,
       header: header[index] != null ? String(header[index]) : col.header,
+      ...(allowEmpty ? { allowEmpty: true } : {}),
     });
   }
   const cnCount = columns.filter((col) => col.lang === 'cn').length;
   if (cnCount !== 1) return { ok: false, reason: '必须有且只有一个 cn 源列' };
   return { ok: true, columns };
+}
+
+// 槽位豁免集合：columns 里所有声明 allowEmpty 的语言。豁免语言空槽不计缺译、
+// 不出缺译待办；未豁免语言的空槽仍 fail-visible。
+export function emptyAllowedLanguages(columns = [], segments = null) {
+  const langs = new Set();
+  if (Array.isArray(segments) && segments.length) {
+    for (const seg of segments) {
+      for (const col of seg.columns ?? []) {
+        if (col.allowEmpty === true && col.lang !== 'cn') langs.add(col.lang);
+      }
+    }
+    return langs;
+  }
+  for (const col of columns) {
+    if (col?.allowEmpty === true && col.lang !== 'cn') langs.add(col.lang);
+  }
+  return langs;
 }
 
 // ---------- 按段表头（#249） ----------
@@ -216,12 +243,15 @@ export function segmentsFromConfirmed(values, confirmedColumns) {
       // 列。fallback 表头不要求是规范语言名（阶段专有列常用「1.5阶段」等命名），但必须
       // 由人明确指定，绝不自动猜。fallback 列不得与任何 primary/延续列重叠。
       const fallbacks = [...new Set(inLang.flatMap((col) => Array.isArray(col.fallback) ? col.fallback : []))];
+      // 槽位豁免（issue #270）：人在语言列确认里显式声明该语言允许为空，随段结构流转。
+      const allowEmpty = inLang.some((col) => col.allowEmpty === true);
       return {
         lang,
         // 保留确认顺序：第一列必须是表头语言格，其后是成对/附加列（表头格为空）。
         indices: [...idx],
         header: headerRow[idx[0]] != null ? String(headerRow[idx[0]]) : '',
         ...(fallbacks.length ? { fallback: fallbacks } : {}),
+        ...(allowEmpty ? { allowEmpty: true } : {}),
       };
     });
     return { row, end: rows[i + 1] ?? values.length, columns };
@@ -265,6 +295,10 @@ export function validateSegments(values, segments) {
         if (cell != null && String(cell).trim() !== '') {
           return { ok: false, reason: `延续列表头格必须为空：${seg.row} 行 ${extra} 列（${JSON.stringify(cell)}）` };
         }
+      }
+      if (Object.hasOwn(col, 'allowEmpty')) {
+        if (col.allowEmpty !== true) return { ok: false, reason: `allowEmpty 只能是 true（${col.lang}）` };
+        if (col.lang === 'cn') return { ok: false, reason: 'cn 源列不得声明允许为空' };
       }
       if (Array.isArray(col.fallback) && col.fallback.length) {
         // cn 与外语同一机制（2026-12-14 用户决办）：所有语言先看基准列、空时看人工指定的
@@ -411,6 +445,96 @@ function headerLang(cell) {
   return null;
 }
 
+// ---------- 翻译表状态与行级元数据（issue #270 轨道 C，2026-12-18） ----------
+// 四态唯一语义：formal（正式表，严格核验）/ provisional（临时表，每条带 confirmed 与
+// 来源版本，未确认项显式标出）/ missing（无表，须经人显式确认为受控 not-claimed，
+// 不得静默滑过文案门）/ empty（空表，显式报错，严禁放空文件静默跳过）。
+// 翻译表四态 + 异常态全集。missing-unconfirmed 与 invalid 不进入交接包
+//（B2 不 pass），但属于状态机的可区分取值，导出常量与状态机保持一致。
+export const L10N_TABLE_STATES = Object.freeze(['formal', 'provisional', 'missing', 'missing-unconfirmed', 'empty', 'invalid']);
+
+function isBlankText(value) {
+  return value == null || String(value).trim() === '';
+}
+
+// 空表判定（explicit）：values 为空数组、没有任何一行、或除表头外全是空白/占位符行
+// （占位符只认 /、-、—、N/A 一类记号）。空表必须显式报错，不得静默放行。
+export function isEmptyTranslationTable(values) {
+  if (!Array.isArray(values) || !values.length) return true;
+  const dataRows = values.slice(1).filter((row) => Array.isArray(row)
+    && row.some((cell) => !isBlankText(cell) && !/^\s*(\/|-|—|–|n\/a)\s*$/i.test(String(cell))));
+  return dataRows.length === 0;
+}
+
+// 行级元数据来源：快照层 rowMeta（对象按 0-based values 行号登记）
+// { "<row>": { confirmed: false, sourceVersion: "v3", allowEmpty: ["kr"] } }
+// 校验规则：confirmed 必须布尔、sourceVersion 非空字符串（confirmed:false 时必填）、
+// allowEmpty 数组只能含合法五码。行号必须落在数据区（>0 且 < values.length）。
+export function validateRowMeta(rowMeta, values) {
+  if (rowMeta == null) return { ok: true, meta: {}, unconfirmedRows: [] };
+  if (typeof rowMeta !== 'object' || Array.isArray(rowMeta)) {
+    return { ok: false, reason: 'rowMeta 必须是对象（按行号登记）' };
+  }
+  const meta = {};
+  const unconfirmedRows = [];
+  for (const [key, entry] of Object.entries(rowMeta)) {
+    const row = Number(key);
+    if (!Number.isInteger(row) || String(row) !== key || row < 1 || row >= (values?.length ?? 0)) {
+      return { ok: false, reason: `rowMeta 行号非法或越界：${key}` };
+    }
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      return { ok: false, reason: `rowMeta 第 ${key} 行必须是对象` };
+    }
+    const normalized = {};
+    if (Object.hasOwn(entry, 'confirmed')) {
+      if (typeof entry.confirmed !== 'boolean') return { ok: false, reason: `rowMeta 第 ${key} 行 confirmed 必须是布尔` };
+      normalized.confirmed = entry.confirmed;
+      if (entry.confirmed === false) unconfirmedRows.push(row);
+    }
+    if (Object.hasOwn(entry, 'sourceVersion')) {
+      if (typeof entry.sourceVersion !== 'string' || !entry.sourceVersion.trim() || entry.sourceVersion.length > 200) {
+        return { ok: false, reason: `rowMeta 第 ${key} 行 sourceVersion 必须是非空字符串` };
+      }
+      normalized.sourceVersion = entry.sourceVersion;
+    }
+    if (normalized.confirmed === false && !normalized.sourceVersion) {
+      return { ok: false, reason: `rowMeta 第 ${key} 行未确认译文必须带来源版本` };
+    }
+    if (Object.hasOwn(entry, 'allowEmpty')) {
+      if (!Array.isArray(entry.allowEmpty) || entry.allowEmpty.some((lang) => !LANG_CODE_SET.has(lang))) {
+        return { ok: false, reason: `rowMeta 第 ${key} 行 allowEmpty 只能含合法语言码` };
+      }
+      normalized.allowEmpty = [...new Set(entry.allowEmpty)].sort();
+    }
+    meta[row] = normalized;
+  }
+  return { ok: true, meta, unconfirmedRows: unconfirmedRows.sort((a, b) => a - b) };
+}
+
+// 表状态判定。入参为已解包的快照内容；仅作纯函数，不决定流程走向。
+// meta 是项目配置 meta.l10n（人确认态）。
+export function classifyTableState({ unwrapped, targetLanguages = [], meta = null }) {
+  const targets = [...targetLanguages];
+  if (unwrapped == null) {
+    // 无表：没有人确认的受控声明时，流程必须出卡问人（missing-unconfirmed），
+    // 人确认 not-claimed 后是受控无表（missing），两者都不是静默。
+    // 无外语目标：单端单语言项目根本无需翻译表，标 formal（无表正当形态），
+  // 不误标为受控无表 missing——missing 的语义是「人确认过本项目无翻译表」。
+  if (!targets.length) return { state: 'formal', controlled: true, reason: 'no-target-languages' };
+    const declared = meta?.noTable?.status === 'not-claimed';
+    return declared
+      ? { state: 'missing', controlled: true, confirmedAt: meta.noTable.at ?? null }
+      : { state: 'missing-unconfirmed', controlled: false };
+  }
+  if (isEmptyTranslationTable(unwrapped.values)) return { state: 'empty', controlled: false };
+  const checked = validateRowMeta(unwrapped.rowMeta, unwrapped.values);
+  if (!checked.ok) return { state: 'invalid', controlled: false, reason: checked.reason };
+  if (checked.unconfirmedRows.length) {
+    return { state: 'provisional', controlled: true, unconfirmedRows: checked.unconfirmedRows };
+  }
+  return { state: 'formal', controlled: true, unconfirmedRows: [] };
+}
+
 export function digestTable(values) {
   return sha256Hex(values);
 }
@@ -425,10 +549,18 @@ export function unwrapSnapshot(raw) {
         range: raw.range ?? null,
         readAt: raw.readAt ?? null,
       },
+      // 行级元数据（issue #270）：按行号登记 confirmed / sourceVersion / allowEmpty，
+      // 不属于表格内容本身，不进 digest 比较语义的可以各自携带。
+      ...(raw.rowMeta && typeof raw.rowMeta === 'object' && !Array.isArray(raw.rowMeta) ? { rowMeta: raw.rowMeta } : {}),
     };
   }
   if (raw.table && Array.isArray(raw.table.values)) {
-    return { values: raw.table.values, source: raw.source ?? {} };
+    return {
+      values: raw.table.values,
+      source: raw.source ?? {},
+      ...(raw.rowMeta && typeof raw.rowMeta === 'object' && !Array.isArray(raw.rowMeta) ? { rowMeta: raw.rowMeta }
+        : raw.table.rowMeta && typeof raw.table.rowMeta === 'object' && !Array.isArray(raw.table.rowMeta) ? { rowMeta: raw.table.rowMeta } : {}),
+    };
   }
   return null;
 }
@@ -485,6 +617,7 @@ export function identifyLanguageColumns(values, confirmed = null) {
             header: (values[seg.row] || [])[index] != null ? String((values[seg.row] || [])[index]) : col.header,
             row: seg.row,
             ...(Array.isArray(col.fallback) && col.fallback.length ? { fallbackIndex: col.fallback[0] } : {}),
+            ...(col.allowEmpty === true ? { allowEmpty: true } : {}),
           });
         }
       }
@@ -813,8 +946,61 @@ function uniqueByLangMaps(hits) {
   return [...seen.values()];
 }
 
-function applyClassified(item, hit, targetLanguages, matched, pending) {
-  const classified = classifyCompleteness(hit?.byLang || {}, targetLanguages);
+// 豁免语言过滤（issue #270）：显式声明 allowEmpty 的语言，空槽不计缺译、不产生
+// 跨语言质疑——有效目标集 = 目标语言减去「既豁免又确实无译文」的语言。豁免但有
+// 译文的语言照常核验。豁免只作用于缺译判定，绝不复用他语译文填充。
+function exemptedMissing(byLang, targetLanguages, emptyAllowed) {
+  if (!emptyAllowed?.size) return [];
+  return (targetLanguages || []).filter((lang) => emptyAllowed.has(lang)
+    && !(typeof byLang?.[lang] === 'string' && byLang[lang].trim()));
+}
+
+// 行级豁免（issue #270）：rowMeta 行级 allowEmpty 只作用于该行匹配的译文条目。
+// 命中行的豁免语言与列级豁免取并集——两处口径同源（都是显式声明），行级豁免
+// 意味着「这句在这个语言本来就不翻译」（如单语独有的品牌词）。
+function rowLevelExempted(rows, rowMeta) {
+  if (!rowMeta || !Array.isArray(rows) || !rows.length) return [];
+  const out = new Set();
+  for (const row of rows) {
+    const entry = rowMeta[row];
+    if (!Array.isArray(entry?.allowEmpty)) continue;
+    for (const lang of entry.allowEmpty) out.add(lang);
+  }
+  return [...out];
+}
+
+// 临时表行级确认状态（issue #270）：命中的所有源行都被登记为 confirmed:false 时，
+// 该译文条目携带未确认标记与来源版本，交接记录里显式标出。多行混合按已确认处理（不放大）。
+// choice 落定路径与自动匹配路径必须使用同一口径。
+export function unconfirmedMarkFor(rows, rowMeta) {
+  if (!rowMeta || !Array.isArray(rows) || !rows.length) return null;
+  const entries = rows.map((row) => rowMeta[row]).filter(Boolean);
+  if (!entries.length || !entries.every((entry) => entry.confirmed === false)) return null;
+  const versions = [...new Set(entries.map((entry) => entry.sourceVersion).filter(Boolean))];
+  return { confirmed: false, sourceVersion: versions.join(' / ') || null };
+}
+
+function applyClassified(item, hit, targetLanguages, matched, pending, options = null) {
+  const emptyAllowed = options?.emptyAllowed ?? null;
+  const rowMeta = options?.rowMeta ?? null;
+  // 列级豁免与行级豁免并集（同一显式声明语义），合成该条目的有效豁免集合。
+  const mergedEmptyAllowed = (() => {
+    const rowLevel = rowLevelExempted(hit?.rows, rowMeta);
+    if (!rowLevel.length) return emptyAllowed;
+    const merged = new Set(emptyAllowed ? [...emptyAllowed] : []);
+    for (const lang of rowLevel) merged.add(lang);
+    return merged;
+  })();
+  const exempted = exemptedMissing(hit?.byLang, targetLanguages, mergedEmptyAllowed);
+  const effectiveTargets = exempted.length
+    ? targetLanguages.filter((lang) => !exempted.includes(lang))
+    : targetLanguages;
+  const unconfirmed = unconfirmedMarkFor(hit?.rows, rowMeta);
+  const extras = {
+    ...(exempted.length ? { allowEmpty: [...exempted].sort() } : {}),
+    ...(unconfirmed ? { confirmed: false, sourceVersion: unconfirmed.sourceVersion ?? null } : {}),
+  };
+  const classified = classifyCompleteness(hit?.byLang || {}, effectiveTargets);
   if (classified.kind === 'complete') {
     matched.push({
       ...item,
@@ -823,6 +1009,7 @@ function applyClassified(item, hit, targetLanguages, matched, pending) {
       missingLanguages: [],
       basis: hit?.basis,
       rows: hit?.rows,
+      ...extras,
     });
     return classified;
   }
@@ -834,6 +1021,7 @@ function applyClassified(item, hit, targetLanguages, matched, pending) {
       missingLanguages: classified.missingLanguages,
       basis: hit?.basis,
       rows: hit?.rows,
+      ...extras,
     });
   }
   pending.push({
@@ -843,6 +1031,7 @@ function applyClassified(item, hit, targetLanguages, matched, pending) {
     missingLanguages: classified.missingLanguages,
     basis: hit?.basis,
     rows: hit?.rows,
+    ...extras,
   });
   return classified;
 }
@@ -949,6 +1138,8 @@ export function matchTranslations({
   targetLanguages,
   segments = null,
   matchOptions = null,
+  emptyAllowed: emptyAllowedInput = null,
+  rowMeta = null,
 }) {
   const cnCol = columns.find((col) => col.lang === 'cn');
   if (!cnCol) {
@@ -958,6 +1149,11 @@ export function matchTranslations({
   const targets = Array.isArray(targetLanguages)
     ? targetLanguages
     : (columns || []).map((col) => col.lang).filter((lang) => lang && lang !== 'cn');
+  // 槽位豁免集合：优先显式传入，未传时从列确认/段结构推导。
+  const emptyAllowed = emptyAllowedInput instanceof Set
+    ? emptyAllowedInput
+    : emptyAllowedLanguages(columns, Array.isArray(segments) && segments.length ? segments : lookupSegments);
+  const classifyOptions = { emptyAllowed, rowMeta };
   const rows = rowsForSelectedBatches(values, batches, selectedBatchIds)
     .filter((row) => segmentOfRow(lookupSegments, row.row));
   const matched = [];
@@ -991,17 +1187,21 @@ export function matchTranslations({
   for (const item of texts) {
     const pairHit = pairByNode.get(item.nodeId);
     if (pairHit) {
-      applyClassified(item, { byLang: pairHit.byLang, basis: pairHit.basis, rows: pairHit.rows }, targets, matched, pending);
+      applyClassified(item, { byLang: pairHit.byLang, basis: pairHit.basis, rows: pairHit.rows }, targets, matched, pending, classifyOptions);
       continue;
     }
     const hits = translationsForSource(item.characters, rows, columns, cnCol.index, targets, lookupSegments, values, matchOptions);
     const pool = [...hits.exact, ...hits.normalized];
     if (!pool.length) {
+      // 表里根本没有这句：豁免语言仍不计缺译；全部目标都豁免时缺译清单为空
+      // （该语言按设计不出现/不需译，不算缺槽），pending 保留 fail-visible 事实轨迹。
+      const exempted = exemptedMissing({}, targets, emptyAllowed);
       pending.push({
         ...item,
         status: 'pending',
         byLang: {},
-        missingLanguages: [...targets],
+        missingLanguages: targets.filter((lang) => !exempted.includes(lang)),
+        ...(exempted.length ? { allowEmpty: [...exempted].sort() } : {}),
       });
       continue;
     }
@@ -1025,7 +1225,7 @@ export function matchTranslations({
       byLang: groups[0][0].byLang,
       basis: groups[0][0].basis,
       rows: groups[0].map((hit) => hit.row),
-    }, targets, matched, pending);
+    }, targets, matched, pending, classifyOptions);
   }
   return { ok: true, matched, pending, choices };
 }

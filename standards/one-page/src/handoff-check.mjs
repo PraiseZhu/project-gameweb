@@ -293,15 +293,45 @@ function checkContents(payloads, manifest, consumer, legacy) {
   const expectedLanguages = scope.languages.filter((lang) => lang !== scope.baseLanguage);
   requireAt(same(translations.targetLanguages, expectedLanguages) && Array.isArray(translations.matched) && Array.isArray(translations.pending), PACK_FILES.translations, '译文语言或结构不符');
   rejectTestData(translations, PACK_FILES.translations);
+  // 翻译表三态交接契约（issue #270，向后兼容缺省为旧版包）：tableState 存在时必须
+  // 是四态之一且为空表/未确认无表不可能出包；临时表（provisional）的未确认项必须
+  // 带 confirmed:false 与来源版本并显式汇入 unconfirmed 交接记录；豁免语言只允许
+  // 在列确认层面声明，未豁免缺译仍 fail-visible。
+  const tableStateKnown = typeof translations.tableState === 'string';
+  if (tableStateKnown) {
+    requireAt(['formal', 'provisional', 'missing'].includes(translations.tableState), PACK_FILES.translations,
+      '翻译表状态非法或不可出包（空表/未确认无表禁止流转）：' + translations.tableState);
+    if (Array.isArray(translations.allowEmptyLanguages)) {
+      requireAt(translations.allowEmptyLanguages.every((lang) => expectedLanguages.includes(lang)), PACK_FILES.translations,
+        '豁免语言超出外语目标范围');
+    }
+    const unconfirmedRows = [...translations.matched, ...translations.pending].filter((row) => row.confirmed === false);
+    requireAt(unconfirmedRows.every((row) => typeof row.sourceVersion === 'string' && row.sourceVersion.trim()), PACK_FILES.translations,
+      '临时表未确认译文缺来源版本');
+    if (translations.tableState === 'provisional' || unconfirmedRows.length) {
+      const recorded = Array.isArray(translations.unconfirmed) ? translations.unconfirmed : [];
+      requireAt(recorded.every((row) => row.confirmed === false && typeof row.sourceVersion === 'string' && row.sourceVersion.trim()
+        && typeof row.stage === 'string' && typeof row.end === 'string' && typeof row.nodeId === 'string'), PACK_FILES.translations,
+        '临时表未确认交接记录不合式（需阶段/端别/节点/确认状态/来源版本）');
+      const rowsKey = (row) => row.end + ':' + row.nodeId;
+      requireAt(same(recorded.map(rowsKey).sort(), unconfirmedRows.map(rowsKey).sort()), PACK_FILES.translations,
+        '临时表未确认交接记录与译文条目不匹配');
+    }
+  }
   const todos = read(PACK_FILES.todos);
   requireAt(Array.isArray(todos) && todos.every((row) => row.blocking === false), PACK_FILES.todos, '待办中存在阻断项');
   const linkTodos = todos.filter((row) => row.kind === 'link-url-pending');
   requireAt(same(linkTodos, aggregateLinkTodos(inventories, read(PACK_FILES.obligations))), PACK_FILES.todos, '待填外链漏报或位置不符');
   const translationsByKey = new Map();
   for (const row of [...translations.matched, ...translations.pending]) {
+    // 缺译不变量（issue #270 修订）：豁免语言（行级 allowEmpty 或表级豁免清单）的空槽
+    // 不算缺译；未豁免语言空槽必须记入 missingLanguages，fail-visible。
+    const rowExempt = new Set([...(Array.isArray(row.allowEmpty) ? row.allowEmpty : []),
+      ...(Array.isArray(translations.allowEmptyLanguages) ? translations.allowEmptyLanguages : [])]);
+    const expectedMissing = expectedLanguages.filter((lang) => !row.byLang?.[lang] && !rowExempt.has(lang));
     requireAt(nodesByEnd[row.end]?.has(row.nodeId)
       && Object.keys(row.byLang ?? {}).every((lang) => expectedLanguages.includes(lang))
-      && same(row.missingLanguages ?? [], expectedLanguages.filter((lang) => !row.byLang?.[lang])), PACK_FILES.translations, '译文定位、目标语言或缺译标记无效');
+      && same(row.missingLanguages ?? [], expectedMissing), PACK_FILES.translations, '译文定位、目标语言或缺译标记无效');
     if (row.status === 'pending') translationsByKey.set(row.end + ':' + row.nodeId, row.missingLanguages);
   }
   for (const row of todos.filter((todo) => todo.kind === 'pending-translation')) {

@@ -202,6 +202,36 @@ function createContents({ scope, snapshot, artifacts, collected, upstream, fontB
   const { matched, pending, targetLanguages, selectedBatchIds, source } = artifacts.translations;
   const sheetSource = source && Object.fromEntries(['spreadsheetToken', 'range', 'readAt', 'revision', 'sheetId']
     .filter((key) => typeof source[key] === 'string').map((key) => [key, source[key]]));
+  // 翻译表状态与交接契约（issue #270 轨道 C）：B2 写入的 tableState 原样随包；
+  // 临时表未确认项汇成显式交接记录——每条含端别、节点 ID、原文、译文、确认状态
+  // 与来源版本。无表受控（missing）与正式表（formal）无未确认项；empty / 未确认
+  // 无表状态不可能到达 B3（B2 不 pass）。
+  // 升级前的旧成果记录没有 tableState：按内容推导，不得一律回填 missing——
+  // 有真实 matched/pending 译文或列信息的包是 formal；只有真无表（无任何译文
+  // 命中且外语 pending 均标 no-snapshot）才是 missing。伪造状态会误导消费端。
+  const tableState = typeof artifacts.translations.tableState === 'string'
+    ? artifacts.translations.tableState
+    : (() => {
+        const rows = [...(matched ?? []), ...(pending ?? [])];
+        const hasTableEvidence = (matched ?? []).length > 0
+          || rows.some((row) => row.reason !== 'no-snapshot' && Object.keys(row.byLang || {}).length > 0);
+        if (!targetLanguages?.length) return 'formal';
+        return hasTableEvidence ? 'formal' : 'missing';
+      })();
+  const unconfirmedEntries = [...(matched ?? []), ...(pending ?? [])]
+    .filter((row) => row.confirmed === false)
+    .map((row) => ({
+      stage: 'B',
+      end: row.end ?? null,
+      nodeId: row.nodeId ?? null,
+      characters: row.characters ?? null,
+      byLang: row.byLang ?? {},
+      confirmed: false,
+      sourceVersion: row.sourceVersion ?? null,
+      ...(Array.isArray(row.allowEmpty) && row.allowEmpty.length ? { allowEmpty: row.allowEmpty } : {}),
+    }));
+  failAt('B2', 'translations', !unconfirmedEntries.some((row) => typeof row.sourceVersion !== 'string' || !row.sourceVersion),
+    '临时表未确认译文缺来源版本');
   const rebind = ({ digest, ...body }, bindings) => {
     const next = { ...body, b1Version: upstream.b1.version, ...bindings };
     return { ...next, digest: sha256Hex(next) };
@@ -210,7 +240,11 @@ function createContents({ scope, snapshot, artifacts, collected, upstream, fontB
   const samples = rebind(artifacts.sampleIndex, { contractDigest: dataContract.digest });
   const dataCheck = rebind(artifacts.dataCheck, { contractDigest: dataContract.digest, sampleDigest: samples.digest });
   const contents = {
-    config, obligations:deriveObligations({ inventories, scope, config, upstream }), pairing: collected.pairing, translations: { matched, pending, targetLanguages, selectedBatchIds, source: sheetSource },
+    config, obligations:deriveObligations({ inventories, scope, config, upstream }), pairing: collected.pairing,
+    translations: { matched, pending, targetLanguages, selectedBatchIds, source: sheetSource, tableState,
+      ...(Array.isArray(artifacts.translations.allowEmptyLanguages) && artifacts.translations.allowEmptyLanguages.length
+        ? { allowEmptyLanguages: artifacts.translations.allowEmptyLanguages } : {}),
+      ...(unconfirmedEntries.length ? { unconfirmed: unconfirmedEntries } : {}) },
     dataContract, assets: assetPlan(inventories), guide: blackboxGuide(scope.scopeVersion, ends), fonts,
     samples, dataCheck, sources: upstream, todos: artifacts.todos,
     // 外语闸移交（2026-12-14 追加任务1）：B 阶段收集的外语字形/变体问题快照进包，

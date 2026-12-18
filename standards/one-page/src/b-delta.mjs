@@ -125,10 +125,12 @@ function comparableFonts(fonts) {
 }
 function comparableTranslations(value) { const next = { ...(value ?? {}) }; delete next.choices; return next; }
 
-function handoffTranslations({ matched,pending,targetLanguages,selectedBatchIds,source }) {
+function handoffTranslations({ matched,pending,targetLanguages,selectedBatchIds,source,tableState,allowEmptyLanguages,unconfirmed }) {
   const sheetSource = source && Object.fromEntries(['spreadsheetToken','range','readAt','revision','sheetId']
     .filter(key => typeof source[key] === 'string').map(key => [key,source[key]]));
-  return { matched,pending,targetLanguages,selectedBatchIds,source:sheetSource };
+  // 与 b-handoff 的出包形状保持一致（issue #270）：tableState/豁免语言/未确认交接记录
+  // 参与变化检测，缺省（旧版成果）按 undefined 对齐——canonicalJson 忽略 undefined 键。
+  return { matched,pending,targetLanguages,selectedBatchIds,source:sheetSource,tableState,allowEmptyLanguages,unconfirmed };
 }
 
 export function runBDelta(options = {}) {

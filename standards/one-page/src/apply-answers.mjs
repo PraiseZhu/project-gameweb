@@ -550,6 +550,16 @@ export function applyAnswers({ config, questions, answers, inventories, now }) {
       }
       next.meta.l10n.batches = value.batches;
       remember(next.meta, card, value, at);
+    } else if (card.type === 'l10n-no-table') {
+      // 受控无表确认（issue #270）：无表不是默认状态——必须由人显式确认本项目没有
+      // 翻译表，记为 not-claimed 受控状态。选 provide-table 不落定（等补抓快照）。
+      if (value.choice !== 'not-claimed' && value.choice !== 'provide-table') {
+        throw new StoppedError('answer-invalid', `${card.id} 需要 not-claimed 或 provide-table`);
+      }
+      if (value.choice === 'not-claimed') {
+        next.meta.l10n.noTable = { status: 'not-claimed', at };
+      }
+      remember(next.meta, card, { choice: value.choice }, at);
     } else if (card.type === 'l10n-choice') {
       const picked = (card.options || []).find((opt) => opt.id === value.choice);
       if (!picked) throw new StoppedError('answer-invalid', `${card.id} 选项无效`);
