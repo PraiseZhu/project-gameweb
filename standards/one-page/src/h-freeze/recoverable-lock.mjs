@@ -5,13 +5,25 @@ import { basename, dirname, join } from 'node:path';
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
+function windowsBootIdentity() {
+  const command = '(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToFileTimeUtc()';
+  const value = execFileSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',command],{encoding:'utf8',timeout:2000,windowsHide:true}).trim();
+  return /^\d{15,20}$/.test(value) ? value : '';
+}
+
+let bootCache;
+
 function bootIdentity() {
+  if (bootCache !== undefined) return bootCache;
   try {
     const value = process.platform === 'darwin' ? execFileSync('/usr/sbin/sysctl',['-n','kern.bootsessionuuid'],{encoding:'utf8',timeout:2000}).trim()
-      : process.platform === 'linux' ? readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim() : '';
+      : process.platform === 'linux' ? readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim()
+      : process.platform === 'win32' ? windowsBootIdentity() : '';
     const pidSpace = process.platform === 'linux' ? readlinkSync('/proc/self/ns/pid') : '';
-    return uuid.test(value) ? process.platform + ':' + value.toLowerCase() + ':' + pidSpace : null;
-  } catch { return null; }
+    const valid = process.platform === 'win32' ? Boolean(value) : uuid.test(value);
+    bootCache = valid ? process.platform + ':' + value.toLowerCase() + ':' + pidSpace : null;
+  } catch { bootCache = null; }
+  return bootCache;
 }
 
 const busy = () => Object.assign(new Error('锁仍在使用，或无法确定原持有者已经退出'),{code:'EEXIST'});
