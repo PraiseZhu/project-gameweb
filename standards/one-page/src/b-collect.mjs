@@ -6,7 +6,7 @@ import { compileOnePage } from '../../figma-naming/tool/src/onepage/compile.mjs'
 import { allNodesOf } from '../../figma-naming/tool/src/inventory.mjs';
 import { assertDesignSets } from './design-sets.mjs';
 import { pairEnds } from './same-modules.mjs';
-import { problemsFromInventories, problem } from './problems.mjs';
+import { problemsFromInventories, problem, fatalDesignProblems } from './problems.mjs';
 import {
   buildButtonQuestions,
   buildVisibilityQuestions,
@@ -1173,7 +1173,7 @@ export function collectB2({
     ...wizard.questions,
     ...dataContract.questions,
   ]);
-  const questions = numberCards(rawQuestions);
+  let questions = numberCards(rawQuestions);
 
   const designProblems = [
     ...compiled.problems.filter((item) => item.returnTo === '设计稿'),
@@ -1295,8 +1295,12 @@ export function collectB2({
   const hasB2Block = problems.some((item) => item.returnTo === 'B2');
   const hasToolBlock = problems.some((item) => item.returnTo === '工具');
   const hasDesign = problems.some((item) => item.returnTo === '设计稿');
+  const fatalDesign = fatalDesignProblems(problems);
   let result = 'pass';
-  if (questions.length > 0 || hasB2Block) result = 'needs-input';
+  if (fatalDesign.length) {
+    questions = [];
+    result = 'fail';
+  } else if (questions.length > 0 || hasB2Block) result = 'needs-input';
   else if (hasToolBlock || hasDesign) result = 'fail';
 
   return {
@@ -1320,6 +1324,7 @@ export function collectB2({
       ...langVariantsDeferred.map((item) => ({ kind: 'lang-variant', code: 'LANG_VARIANT_MISSING', object: item.object, missing: item.missing, locations: item.locations })),
     ],
     designProblems,
+    fatalDesign,
     fontAudit: buildFontAudit({
       scope,
       fonts: working.fonts,

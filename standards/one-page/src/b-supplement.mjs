@@ -17,6 +17,7 @@ import {
 import { parseArgv, prepareEnv } from './a-scope.mjs';
 import { loadProjectConfig, writeProjectConfigAtomic } from './project-config.mjs';
 import { collectB2 } from './b-collect.mjs';
+import { fatalDesignProblems } from './problems.mjs';
 import { canonicalJson, sha256Hex } from './canonical.mjs';
 import { dynamicNamingFiles } from './b-dynamic-naming.mjs';
 
@@ -75,6 +76,24 @@ function allocB2Dir(dir) {
     round += 1;
   }
   throw new StoppedError('exists', '无法分配 B2 输出目录，请重试。');
+}
+
+function latestFatalDesignExtract(dir) {
+  let best = null;
+  for (const name of readdirSync(dir)) {
+    if (!name.startsWith('stage-B-') || !name.endsWith('.json')) continue;
+    let record;
+    try {
+      record = JSON.parse(readFileSync(join(dir, name), 'utf8'));
+    } catch {
+      continue;
+    }
+    if (record?.stage !== 'B' || record.output?.kind !== 'b-extract' || record.result !== 'fail') continue;
+    const problems = Array.isArray(record.problems) ? record.problems : [];
+    if (!fatalDesignProblems(problems).length) continue;
+    if (!best || (record.round || 0) >= (best.round || 0)) best = { round: record.round || 0, problems };
+  }
+  return best;
 }
 
 function readJson(filePath) {
@@ -162,12 +181,22 @@ async function runBSupplementInner(options) {
   const existing = resolveExistingRunDir(runRoot, options);
   const dir = existing.dir;
   const secret = options.tokenValue || process.env.FIGMA_ACCESS_TOKEN || '';
-  const allocated = allocB2Dir(dir);
   const b1 = loadCurrentB1(dir);
   if (!b1.ok) {
+    const fatal = latestFatalDesignExtract(dir);
+    if (fatal) {
+      return {
+        ok: false,
+        result: 'fail',
+        questions: [],
+        problems: fatal.problems,
+        message: 'B2 发现设计稿致命结构错误（分屏缺失、分屏重号或重复屏号），已退回设计稿，不再发问答卡片。',
+      };
+    }
     const tampered = /已被改动|完整性摘要|不是合法 JSON/.test(b1.reason);
     throw new StoppedError(tampered ? 'b1-tampered' : 'b1-missing', b1.reason);
   }
+  const allocated = allocB2Dir(dir);
   const materials = loadB1Materials(b1);
   const loaded = loadProjectConfig(runRoot, materials.scope.fileKey, materials.scope.nodeId);
   const l10n = options.l10nSnapshot
@@ -215,7 +244,9 @@ async function runBSupplementInner(options) {
       ? 'B2 补充说明已齐，可以交 B3。'
       : collected.result === 'needs-input'
         ? 'B2 还有卡片未答完或字体未定，请用 Cindy 卡片确认后再跑 b:answer。'
-        : 'B2 发现须退回设计稿的问题。',
+        : collected.fatalDesign?.length
+          ? 'B2 发现设计稿致命结构错误（分屏缺失、分屏重号或重复屏号），已退回设计稿，不再发问答卡片。'
+          : 'B2 发现须退回设计稿的问题。',
   };
 }
 

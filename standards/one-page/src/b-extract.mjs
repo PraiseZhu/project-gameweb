@@ -24,7 +24,7 @@ import { fetchFigmaSnapshot, DEFAULT_TIMEOUT_MS } from './figma-access.mjs';
 import { parseArgv, prepareEnv } from './a-scope.mjs';
 import { assertDesignSets } from './design-sets.mjs';
 import { pairEnds } from './same-modules.mjs';
-import { dedupeProblems, problemFromStopped, problemsFromInventories } from './problems.mjs';
+import { dedupeProblems, fatalDesignProblems, problemFromStopped, problemsFromInventories } from './problems.mjs';
 import { loadProjectConfig } from './project-config.mjs';
 import { designHints } from './data-contract.mjs';
 
@@ -229,6 +229,9 @@ async function runBExtractInner(options) {
   } else {
     ctx.problems = derived;
   }
+  if (!ctx.stopped && fatalDesignProblems(ctx.problems).length) {
+    ctx.result = 'fail';
+  }
   const written = writeBOutputs({ dir, ctx, secret, runId: existing.runId, beforePublish:options.beforePublish });
   if (ctx.stopped) {
     return {
@@ -242,7 +245,9 @@ async function runBExtractInner(options) {
     ...written,
     message: ctx.result === 'pass'
       ? '已完成来源核对与事实抽取。'
-      : '事实抽取失败，已写入问题清单和 B 环节记录。',
+      : fatalDesignProblems(ctx.problems).length
+        ? '设计稿有无法靠 B2 回答解决的结构错误（分屏缺失、分屏重号或重复屏号），已退回设计稿。详见问题清单。'
+        : '事实抽取失败，已写入问题清单和 B 环节记录。',
   };
 }
 
