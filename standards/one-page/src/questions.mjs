@@ -157,7 +157,7 @@ function buttonOptions(inventories, style) {
     { id: 'close-modal', label: '关闭所在弹窗', suggested: '@action=close-modal', extra: ['modal'], modals: [...new Set(modals)] },
     { id: 'set-state', label: '设为指定状态', suggested: '@action=set-state', extra: ['target', 'property', 'value'] },
     // issue #236 决办：勾选框来回切换是显式的 toggle-state，与固定目标值的 set-state 分开
-    { id: 'toggle-state', label: '切换选中状态（勾选框来回切换）', suggested: '@action=toggle-state', extra: ['target', 'property'] },
+    { id: 'toggle-state', label: '切换选中状态（勾选框来回切换）', suggested: '@action=toggle-state', extra: ['target', 'property'], hint: 'target 填 self 表示每个实例切换自身；填 node: 或其他引用表示跨节点目标' },
     { id: 'play-video', label: '在弹窗内播放视频', suggested: '@action=play-video', extra: ['videoKey'] },
     { id: 'next-page', label: '轮播下一页', suggested: '@action=next-page', extra: ['switch'], switches: [...new Set(switches)] },
     { id: 'previous-page', label: '轮播上一页', suggested: '@action=previous-page', extra: ['switch'], switches: [...new Set(switches)] },

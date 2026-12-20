@@ -979,6 +979,9 @@ function serializeTree(root, scope, counts, pageBox = null, stackedSecPageBox = 
     }
     nodes.push(entry);
     (node.children || []).forEach((child, index) => {
+      // 工作区页面节点流：普通 FRAME / GROUP 里嵌套的组件定义不是页面实例。
+      // 只跳过定义子树；同层的 INSTANCE 仍进页面流，组件集仍由实例 componentId 收进 attachments。
+      if (scope === "page" && isDefinitionNode(child)) return;
       walk(child, node, `${orderKey}.${index}`, nextCtx);
     });
   };

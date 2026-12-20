@@ -219,6 +219,18 @@ export function dedupeProblems(items) {
   return out;
 }
 
+/** B2 答卡永远解决不了的设计稿结构错误：分屏缺失/重号，或双端配对里的重复屏号。 */
+export function isFatalDesignProblem(item) {
+  if (!item || typeof item !== 'object') return false;
+  if (item.code === 'SECTIONS') return true;
+  if (item.code === 'pair-ambiguous' && /（duplicate-section）/.test(String(item.missing || ''))) return true;
+  return false;
+}
+
+export function fatalDesignProblems(items) {
+  return (items || []).filter(isFatalDesignProblem);
+}
+
 export function problemsFromInventories(inventories, pairing) {
   const out = [];
   for (const end of ['pc', 'mobile']) {

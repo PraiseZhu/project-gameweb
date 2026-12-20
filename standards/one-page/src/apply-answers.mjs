@@ -2,7 +2,8 @@ import { checkObligationAnswer, flattenedRef, isTestUrl } from './obligations.mj
 import { langCodeOf } from '../../figma-naming/tool/src/onepage/language-selfnames.mjs';
 import { StoppedError } from './stopped.mjs';
 import { componentInputValid, sameC2Scope, tabSelectionValid } from './c2-contract.mjs';
-import { suggestLinkKey, linkKeyStyle, linkKeysInInventories, nodeById, ancestorsOf } from './inventory-walk.mjs';
+import { suggestLinkKey, linkKeyStyle, linkKeysInInventories, nodeById, ancestorsOf, clickNodes } from './inventory-walk.mjs';
+import { allNodesOf } from '../../figma-naming/tool/src/inventory.mjs';
 import { basename } from 'node:path';
 import { assignLibraryFont, faceKey, FONT_CONTEXT, FONT_IMAGE_EXPORT_REASON, rejectionKey, verifyCandidate, verifyManualFont } from './fonts-b2.mjs';
 import { confirmedLicenseText, copyProjectFont, registerFonts } from './font-library.mjs';
@@ -54,6 +55,137 @@ function modalTargetOf(inventories, nodeId) {
   return null;
 }
 
+function runtimeNodesOf(inventories) {
+  const out = [];
+  for (const inv of Object.values(inventories || {})) out.push(...clickNodes(inv));
+  return out;
+}
+
+function definitionNodesOf(inventories) {
+  const out = [];
+  for (const inv of Object.values(inventories || {})) {
+    for (const node of allNodesOf(inv)) {
+      if (typeof node?.scope === 'string' && (node.scope.startsWith('component:') || node.scope.startsWith('component-set:'))) out.push(node);
+    }
+  }
+  return out;
+}
+
+function sectionIdOf(inventories, node) {
+  if (!node) return null;
+  for (const inv of Object.values(inventories || {})) {
+    const byId = nodeById(inv);
+    if (!byId.has(node.id)) continue;
+    const sec = [node, ...ancestorsOf(node, byId)].find((item) => item.role === 'sec');
+    return sec?.id ?? node.scope ?? null;
+  }
+  return node.scope ?? null;
+}
+
+function resolveRuntimeTarget(inventories, reference, origin) {
+  if (typeof reference !== 'string' || !reference.trim()) return { error: '目标引用必须是非空字符串' };
+  const runtimes = runtimeNodesOf(inventories);
+  const definitions = definitionNodesOf(inventories);
+  if (reference.startsWith('node:')) {
+    const id = reference.slice(5);
+    const node = runtimes.find((item) => item.id === id);
+    if (!node) {
+      if (definitions.some((item) => item.id === id) || runtimes.some((item) => item.id === id && item.type === 'COMPONENT_SET')) {
+        return { error: `${reference} 指向组件定义节点，不能当运行时目标` };
+      }
+      return { error: `${reference} 不是当前页面或弹窗里的运行时对象` };
+    }
+    return { node };
+  }
+  if (definitions.some((item) => item.id === reference || item.type === 'COMPONENT_SET' && item.id === reference)) {
+    return { error: `${reference} 指向组件定义节点，不能当运行时目标` };
+  }
+  let candidates = runtimes;
+  let local = reference;
+  const split = reference.split('::');
+  if (split.length === 2) {
+    const match = /^sec[/]([1-9][0-9]*)$/.exec(split[0]);
+    const secs = candidates.filter((item) => item.role === 'sec' && item.scope === 'page' && String(item.label).match(/^[0-9]+/)?.[0] === match?.[1]);
+    if (!match || secs.length !== 1) return { error: `跨屏范围不唯一 ${split[0]}` };
+    candidates = candidates.filter((item) => sectionIdOf(inventories, item) === secs[0].id);
+    local = split[1];
+  } else if (split.length > 2) {
+    return { error: `无效引用 ${reference}` };
+  } else if (!origin) {
+    candidates = candidates.filter((item) => item.scope === 'page' || item.role === 'modal');
+  } else if (/^(modal|fix)[/]/.test(reference)) {
+    candidates = candidates.filter((item) => item.role === 'modal' || item.role === 'fix');
+  } else {
+    candidates = candidates.filter((item) => item.scope === origin.scope && sectionIdOf(inventories, item) === sectionIdOf(inventories, origin));
+  }
+  candidates = candidates.filter((item) => `${item.role}/${item.label}` === local);
+  if (candidates.length !== 1) return { error: `${reference} 需要唯一且类型正确的运行时对象，命中 ${candidates.length}` };
+  return { node: candidates[0] };
+}
+
+function variantOptionsOf(inventories, node, property) {
+  for (const inv of Object.values(inventories || {})) {
+    for (const set of inv.attachments?.componentSets || []) {
+      const variantIds = new Set((set.variants || []).map((item) => item.id));
+      const owns = variantIds.has(node.componentId) || variantIds.has(node.id) || set.id === node.componentId;
+      if (!owns) continue;
+      const options = set.componentPropertyDefinitions?.[property]?.variantOptions;
+      return Array.isArray(options) ? options : [];
+    }
+  }
+  if (node.componentId) return [];
+  return null;
+}
+
+function assertResolvedStateTarget(card, inventories, action, origin) {
+  const resolved = resolveRuntimeTarget(inventories, action.target, origin);
+  if (resolved.error || !resolved.node) {
+    throw new StoppedError('answer-invalid', `${card.id} ${resolved.error || '目标不可解析'}`);
+  }
+  const target = resolved.node;
+  if (target.type === 'COMPONENT' || target.type === 'COMPONENT_SET') {
+    throw new StoppedError('answer-invalid', `${card.id} 目标 ${action.target} 是组件定义节点，不能当运行时目标`);
+  }
+  if (['switch', 'modal', 'dropmenu'].includes(target.role) || ['lang', 'language', 'open'].includes(action.property)) {
+    throw new StoppedError('answer-invalid', `${card.id} 的变体属性不能绕过语言、开合或分页控制`);
+  }
+  const options = variantOptionsOf(inventories, target, action.property);
+  if (options == null) return target;
+  if (!options.length) {
+    throw new StoppedError('answer-invalid', `${card.id} 的目标没有变体属性 ${action.property}`);
+  }
+  if (action.type === 'set-state' && !options.includes(action.value)) {
+    throw new StoppedError('answer-invalid', `${card.id} 的变体值不在 ${action.property} 已画出的状态里`);
+  }
+  return target;
+}
+
+function stateActionOrigins(inventories, ref) {
+  if (typeof ref !== 'string') return [];
+  if (ref.startsWith('node:')) {
+    const node = runtimeNodesOf(inventories).find((item) => item.id === ref.slice(5));
+    return node ? [node] : [];
+  }
+  if (ref.startsWith('component:')) {
+    const id = ref.slice('component:'.length);
+    return runtimeNodesOf(inventories).filter((item) => item.componentId === id);
+  }
+  return [];
+}
+
+function assertStateActionBindings(card, inventories, action, refs) {
+  if (!inventories || typeof inventories !== 'object') {
+    throw new StoppedError('answer-invalid', `${card.id} 缺少编译上下文，不能校验目标`);
+  }
+  const origins = [];
+  for (const ref of refs) {
+    const found = stateActionOrigins(inventories, ref);
+    if (!found.length) throw new StoppedError('answer-invalid', `${card.id} 的绑定 ${ref} 对不上运行时对象`);
+    origins.push(...found);
+  }
+  for (const origin of origins) assertResolvedStateTarget(card, inventories, action, origin);
+}
+
 function applyButtonAction(config, card, value, style, inventories) {
   const choice = value.choice;
   if (choice === 'split') {
@@ -70,6 +202,23 @@ function applyButtonAction(config, card, value, style, inventories) {
       if (!modal) throw new StoppedError('answer-invalid', `${card.id} 需要所在弹窗`);
       const ref = `node:${loc.nodeId}`;
       config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'close-modal', target: modal } };
+    }
+    return;
+  }
+  if (choice === 'toggle-state' && value.target === 'self') {
+    if (typeof value.property !== 'string' || !value.property) {
+      throw new StoppedError('answer-invalid', `${card.id} 需要 target、property`);
+    }
+    if (Object.hasOwn(value, 'value')) {
+      throw new StoppedError('answer-invalid', `${card.id} toggle-state 不带 value；要固定目标值请用 set-state`);
+    }
+    const locs = (card.locations || []).filter((loc) => loc.nodeId);
+    if (!locs.length) throw new StoppedError('answer-invalid', `${card.id} 需要实例位置才能指向自身`);
+    for (const loc of locs) {
+      const ref = `node:${loc.nodeId}`;
+      assertStateActionBindings(card, inventories, { type: 'toggle-state', target: ref, property: value.property }, [ref]);
+      if (loc.componentId) delete config.bindings[`component:${loc.componentId}`];
+      config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'toggle-state', target: ref, property: value.property } };
     }
     return;
   }
@@ -122,16 +271,19 @@ function applyButtonAction(config, card, value, style, inventories) {
       if (!value.target || typeof value.property !== 'string' || !value.property || typeof value.value !== 'string' || !value.value) {
         throw new StoppedError('answer-invalid', `${card.id} 需要 target、property、value`);
       }
+      assertStateActionBindings(card, inventories, { type: 'set-state', target: value.target, property: value.property, value: value.value }, [ref]);
       config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'set-state', target: value.target, property: value.property, value: value.value } };
     } else if (choice === 'toggle-state') {
       // issue #236 决办：勾选框来回切换——显式 toggle 语义，不带固定 value；
       // 每次点击按变体轴顺序进到下一态，最后一态回到第一态。
+      // target=self 已在上方按实例展开；这里只保留显式跨节点目标。
       if (!value.target || typeof value.property !== 'string' || !value.property) {
         throw new StoppedError('answer-invalid', `${card.id} 需要 target、property`);
       }
       if (Object.hasOwn(value, 'value')) {
         throw new StoppedError('answer-invalid', `${card.id} toggle-state 不带 value；要固定目标值请用 set-state`);
       }
+      assertStateActionBindings(card, inventories, { type: 'toggle-state', target: value.target, property: value.property }, [ref]);
       config.bindings[ref] = { ...(config.bindings[ref] || {}), action: { type: 'toggle-state', target: value.target, property: value.property } };
     } else if (choice === 'play-video') {
       // issue #236 决办：弹窗内播放视频，地址走集中配置 config.videos；null 为缺值占位
@@ -354,6 +506,54 @@ function persistFonts(next, queue, at) {
   }
 }
 
+function revisionLocations(config, componentKey, value) {
+  if (Array.isArray(value.locations) && value.locations.length) return value.locations;
+  const prior = config.meta?.answers?.[componentKey];
+  if (Array.isArray(prior?.locations) && prior.locations.length) return prior.locations;
+  if (componentKey.startsWith('node:')) return [{ nodeId: componentKey.slice(5) }];
+  return [];
+}
+
+function bareComponentKey(componentKey) {
+  const bare = String(componentKey || '').split('#')[0];
+  return bare.startsWith('component:') ? bare : null;
+}
+
+function applyButtonRevision(config, value, style, inventories, at) {
+  const componentKey = value.componentKey;
+  if (typeof componentKey !== 'string' || !/^(component:|node:)/.test(componentKey)) {
+    throw new StoppedError('answer-invalid', 'button-action-revision 需要 component: 或 node: 键');
+  }
+  const bare = bareComponentKey(componentKey);
+  const before = bare ? structuredClone(config.bindings?.[bare] ?? null) : structuredClone(config.bindings?.[componentKey] ?? null);
+  if (value.choice === 'split') {
+    if (!Array.isArray(config.meta.splitKeys)) config.meta.splitKeys = [];
+    for (const key of [componentKey.split('#')[0], componentKey]) {
+      if (key && !config.meta.splitKeys.includes(key)) config.meta.splitKeys.push(key);
+    }
+    if (bare && config.bindings) delete config.bindings[bare];
+    if (!Array.isArray(config.meta.buttonActionRevisions)) config.meta.buttonActionRevisions = [];
+    config.meta.buttonActionRevisions.push({ at, componentKey, choice: 'split', before, after: null });
+    return { choice: 'split', componentKey };
+  }
+  const locations = revisionLocations(config, componentKey, value);
+  const synthetic = {
+    id: 'button-action-revision',
+    componentKey,
+    object: value.object || componentKey,
+    locations: locations.map((loc) => ({ ...loc, componentId: loc.componentId || (bare ? bare.slice('component:'.length) : null) })),
+    suggestedLinkKey: null,
+  };
+  if (value.choice === 'toggle-state' && value.target === 'self' && !synthetic.locations.some((loc) => loc.nodeId)) {
+    throw new StoppedError('answer-invalid', 'button-action-revision 指向自身时需要实例位置');
+  }
+  applyButtonAction(config, synthetic, value, style, inventories);
+  const after = bare ? structuredClone(config.bindings?.[bare] ?? null) : structuredClone(config.bindings?.[componentKey] ?? null);
+  if (!Array.isArray(config.meta.buttonActionRevisions)) config.meta.buttonActionRevisions = [];
+  config.meta.buttonActionRevisions.push({ at, componentKey, choice: value.choice, before, after });
+  return value;
+}
+
 export function applyAnswers({ config, questions, answers, inventories, now }) {
   const next = structuredClone(config || {});
   if (!next.meta) next.meta = {};
@@ -390,6 +590,19 @@ export function applyAnswers({ config, questions, answers, inventories, now }) {
           locations: [],
           options: [],
           fingerprint: 'l10n-columns-revision',
+          revision: true,
+        };
+      } else if (row.id === 'button-action-revision' && (row.value ?? row) && typeof (row.value ?? row) === 'object') {
+        // 已答按钮要改动作、或拆卡重答。保留 id `button-action-revision`，指纹固定同名。
+        // 按 componentKey / node: 覆盖；choice=split 时清掉旧的 component: 绑定。
+        card = {
+          id: 'button-action-revision',
+          type: 'button-action-revision',
+          object: '按钮动作修订',
+          componentKey: 'button-action-revision',
+          locations: [],
+          options: [],
+          fingerprint: 'button-action-revision',
           revision: true,
         };
       } else if (row.id === 'font-map-revision' && typeof (row.value ?? row).mappings === 'object') {
@@ -502,6 +715,9 @@ export function applyAnswers({ config, questions, answers, inventories, now }) {
     } else if (card.type === 'button-action') {
       applyButtonAction(next, card, value, style, inventories);
       remember(next.meta, card, value, at);
+    } else if (card.type === 'button-action-revision') {
+      const revised = applyButtonRevision(next, value, style, inventories, at);
+      remember(next.meta, { ...card, componentKey: value.componentKey || card.componentKey, locations: revisionLocations(next, value.componentKey, value) }, revised, at);
     } else if (card.type === 'carousel') {
       applyCarousel(next, card, value);
       remember(next.meta, card, value, at);

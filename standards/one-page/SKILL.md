@@ -248,3 +248,20 @@ npm --prefix standards/one-page run c:hotfix -- --baseline-pack "<已验收基�
   - `stage-record.json`（绑定 `hotfix-record.json` 摘要的 pass 凭证）
   - `build/`（C/D 阶段可重新进入验收的成品包）或 `page/`（E/F/G/xdsite 阶段新版本产物副本），以及 `check/` 或 `scoped-check.json` 复验证据。
 - **全链路交付物 SHA-256 硬门**：`d-preview.mjs`、`f-accept.mjs`、`g-package/`、`h-freeze/` 与 `xdsite/` 在验收、本地预览（启动与请求期）、打包、冻结解压与 XD Sites 构建/部署/终审前均全目录复算逐文件 `sha256`。压缩部署轮次在 `inspectRound` / `verifyDeployRound` / `deploymentPlan`（`xdsite:deploy`）/ `xdsite:triage` / `approveXdsite`（`xdsite:approve`）中必须外传位于轮次目录之外的已验 `--p-record` 与 `--p-version` 凭证（禁止仅凭 `xdsite-manifest.json` 自证）。验收通过后任意修改 1 字节、删除文件或新增未登记文件均立即硬失败阻断，并提示必须重新验收（或走 `c:hotfix` 通道重新小验收）。
+
+## B1/B2 门禁：自身切换、按钮修订与设计稿硬错误早停
+
+勾选框来回切换用 `toggle-state`。共享组件要每个实例切自己时，答案 `target` 填 `self`（卡片选项里有这句提示）。工具按卡片上的每个实例写成 `node:<id>`，目标也是 `node:<id>`，不再把组件集 ID 写进组件级绑定。显式跨节点 `target` 与 `split` 分开回答保持原样。
+
+`toggle-state` / `set-state` 在写入项目配置前必须对上当前编译结果里的运行时对象，并且变体属性真实存在。指向组件定义、不存在的节点，或没有这根变体轴，直接 `answer-invalid`，配置文件不改。
+
+已经答过的按钮要改，走修订通道，不靠把旧卡片再答一遍：
+
+- 答案 id：`button-action-revision`
+- 指纹：`button-action-revision`
+- `value.componentKey`：`component:<id>` 或 `node:<id>`
+- `value.choice`：合法按钮动作，或 `split`
+- `choice` 为 `split` 时清掉对应的 `component:<id>` 绑定，并记下拆卡，下一轮按实例重问
+- 审计在 `meta.buttonActionRevisions`
+
+分屏缺失、分屏重号（`SECTIONS`），以及双端配对里的重复屏号（`pair-ambiguous` 且原因是 `duplicate-section`），B1 直接 `fail`，B2 同样 `fail` 且不再发问答卡片。其它要人补的动作、字体、外链仍走 `needs-input`。重复模块名（`duplicate-module`）不是这条早停。
