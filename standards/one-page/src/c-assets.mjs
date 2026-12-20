@@ -220,15 +220,26 @@ function compositePngSubtrees(parentBox, layers, { python = 'python3' } = {}) {
     const specFile = join(work, 'spec.json');
     writeFileSync(specFile, JSON.stringify(manifest));
     const result = spawnSync(python, ['-B', '-c', `
-import json, sys
+import json, os, sys
 try:
     from PIL import Image
 except ImportError:
     sys.exit(3)
-spec = json.load(open(sys.argv[1]))
+def fs_path(path):
+    if os.name != 'nt':
+        return path
+    resolved = os.path.abspath(os.fspath(path))
+    sep = chr(92)
+    prefix = sep + sep + '?' + sep
+    if resolved.startswith(prefix):
+        return resolved
+    if resolved.startswith(sep + sep):
+        return prefix + 'UNC' + sep + resolved[2:]
+    return prefix + resolved
+spec = json.load(open(fs_path(sys.argv[1])))
 canvas = Image.new("RGBA", (spec["width"], spec["height"]), (0, 0, 0, 0))
 for layer in spec["layers"]:
-    img = Image.open(layer["file"]).convert("RGBA")
+    img = Image.open(fs_path(layer["file"])).convert("RGBA")
     dx, dy = layer["dx"], layer["dy"]
     sx = max(0, -dx)
     sy = max(0, -dy)
@@ -241,7 +252,7 @@ for layer in spec["layers"]:
         canvas.alpha_composite(crop, (tx, ty))
 if canvas.getextrema()[3][1] == 0:
     raise RuntimeError("composited asset is completely transparent")
-canvas.save(spec["out"], format="PNG")
+canvas.save(fs_path(spec["out"]), format="PNG")
 `, specFile], { encoding: 'utf8', timeout: 120_000, windowsHide: true });
     if (result.error?.code === 'ENOENT' || result.status === 3) {
       throw new StoppedError('encoder-unavailable', 'C1 需要现有 Python 3 和支持 WebP 的 Pillow，未发布素材包。');

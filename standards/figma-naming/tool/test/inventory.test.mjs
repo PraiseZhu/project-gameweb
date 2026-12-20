@@ -399,6 +399,76 @@ test("工作区画板：sec/ 与组件集并排时仍是页根，不因货架启
   assert.equal(check.ok, true, check.problems.join("\n"));
 });
 
+test("单屏工作区画板：单个 sec/ 加组件集与 modal/ 仍识别为工作区，不误判纯组件货架", () => {
+  const node = (id, type, name, children = [], extra = {}) => ({
+    id, type, name, children,
+    absoluteBoundingBox: extra.box || { x: 0, y: 0, width: 100, height: 100 },
+    ...extra,
+  });
+  const sets = Array.from({ length: 6 }, (_, i) => node(
+    `set${i}`, "COMPONENT_SET", `btn/按钮${i}`,
+    [node(`v${i}`, "COMPONENT", "Property 1=on", [], { componentProperties: { "Property 1": "on" } })],
+    {
+      box: { x: 5000, y: i * 40, width: 40, height: 40 },
+      componentPropertyDefinitions: {
+        "Property 1": { type: "VARIANT", defaultValue: "on", variantOptions: ["on"] },
+      },
+    },
+  ));
+  const page = node("board", "FRAME", "cn_pc", [
+    node("s1", "FRAME", "sec/1", [node("btn", "INSTANCE", "btn/按钮0", [], { componentId: "v0" })], { box: { x: 0, y: 0, width: 3840, height: 800 } }),
+    node("modal", "FRAME", "modal/pc适龄提示", [node("close", "FRAME", "btn/关闭")]),
+    ...sets,
+  ], { box: { x: 0, y: 0, width: 8000, height: 4000 } });
+
+  const { page: resolved, reason } = resolvePageRoot(page, "board");
+  assert.equal(resolved.id, "board");
+  assert.equal(reason, "requested-is-workboard-page");
+  const inv = buildInventory(page, { requestedNodeId: "board" });
+  assert.equal(inv.ok, true, JSON.stringify(inv.issues));
+  assert.deepEqual(inv.sections.map((item) => item.id), ["s1"]);
+  assert.deepEqual(inv.attachments.modals.map((item) => item.id), ["modal"]);
+  assert.deepEqual(inv.page.pageBox, { x: 0, y: 0, w: 3840, h: 800 });
+  const check = validateInventory(inv, page);
+  assert.equal(check.ok, true, check.problems.join("\n"));
+});
+
+test("纯组件货架无直接编号 sec/ 仍判为货架、返回 canvas-or-shelf-without-page", () => {
+  const node = (id, type, name, children = [], extra = {}) => ({
+    id, type, name, children,
+    absoluteBoundingBox: extra.box || { x: 0, y: 0, width: 100, height: 100 },
+    ...extra,
+  });
+  const sets = Array.from({ length: 8 }, (_, i) => node(`set${i}`, "COMPONENT_SET", `btn/按钮${i}`, [
+    node(`v${i}`, "COMPONENT", "Property 1=on", [], { componentProperties: { "Property 1": "on" } }),
+  ], {
+    componentPropertyDefinitions: {
+      "Property 1": { type: "VARIANT", defaultValue: "on", variantOptions: ["on"] },
+    },
+  }));
+  const shelf = node("shelf", "FRAME", "组件货架", sets, { box: { x: 0, y: 0, width: 8000, height: 4000 } });
+  const { page: resolved, reason } = resolvePageRoot(shelf, "shelf");
+  assert.equal(resolved, null);
+  assert.equal(reason, "canvas-or-shelf-without-page");
+});
+
+test("普通单屏非工作区帧：单个 sec/ 无组件集弹窗时不改垂直拼屏行为", () => {
+  const node = (id, type, name, children = [], extra = {}) => ({
+    id, type, name, children,
+    absoluteBoundingBox: extra.box || { x: 0, y: 0, width: 100, height: 100 },
+    ...extra,
+  });
+  const page = node("page", "FRAME", "页面内容", [
+    node("s1", "FRAME", "sec/1", [], { box: { x: 0, y: 0, width: 3840, height: 800 } }),
+  ], { box: { x: 0, y: 0, width: 3840, height: 800 } });
+  const { page: resolved, reason } = resolvePageRoot(page, "page");
+  assert.equal(resolved.id, "page");
+  assert.equal(reason, "requested-is-page");
+  const inv = buildInventory(page, { requestedNodeId: "page" });
+  assert.equal(inv.ok, true, JSON.stringify(inv.issues));
+  assert.deepEqual(inv.page.pageBox, { x: 0, y: 0, w: 3840, h: 800 });
+});
+
 test("工作区横排 sec/ 叠成竖排 x=0，不把画布间距算进页宽", () => {
   const node = (id, type, name, children = [], extra = {}) => ({
     id, type, name, children,

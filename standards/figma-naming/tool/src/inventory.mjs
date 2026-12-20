@@ -120,8 +120,9 @@ function isWorkboardPage(node) {
   if (!node || node.type !== "FRAME") return false;
   const kids = node.children || [];
   const secs = numberedDirectSecFrames(node);
-  if (secs.length < 2) return false;
+  if (secs.length < 1) return false;
   if (kids.some((child) => isDefinitionNode(child) || isModalName(child))) return true;
+  if (secs.length < 2) return false;
   return secsAreHorizontal(secs);
 }
 

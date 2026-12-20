@@ -3,7 +3,8 @@ import { combineSkip, ensureTmpDir, skipWithoutLocalFixtures, skipWithoutPlaywri
 import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { createServer } from 'node:http';
+import { extname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { foregroundAnchor, planScreenLayers } from '../src/foreground-layout.mjs';
 import { proveStateHosts } from '../src/state-hosts.mjs';
@@ -308,10 +309,26 @@ test('普通正文里的下拉菜单在超宽屏上跟内容贴合', { skip: ski
   mkdirSync(join(root, 'js'), { recursive: true });
   for (const [path, text] of Object.entries(built.files)) writeFileSync(join(root, path), text);
   const { browser } = await launchChromium(repoRoot, { headless: true });
-  const server = (await import('node:child_process')).spawn('python3', ['-m', 'http.server', '8808', '--bind', '127.0.0.1'], { cwd: root, stdio: 'ignore' });
+  const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8' };
+  const server = createServer((req, res) => {
+    const pathname = decodeURIComponent(new URL(req.url, 'http://127.0.0.1').pathname);
+    const file = join(root, pathname === '/' ? 'cn.html' : pathname.slice(1));
+    let body;
+    try {
+      body = readFileSync(file);
+    } catch {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { 'content-type': types[extname(file)] || 'application/octet-stream' });
+    res.end(body);
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
   try {
     const page = await browser.newPage({ viewport: { width: 2560, height: 720 } });
-    await page.goto('http://127.0.0.1:8808/cn.html', { waitUntil: 'load' });
+    await page.goto(`http://127.0.0.1:${address.port}/cn.html`, { waitUntil: 'load' });
     await page.locator('.menu-toggle').click();
     const gap = await page.evaluate(() => {
       const panel = document.querySelector('.menu-panel');
@@ -320,13 +337,15 @@ test('普通正文里的下拉菜单在超宽屏上跟内容贴合', { skip: ski
       const bottom = Math.max(...kids.map((rect) => rect.bottom));
       const right = Math.max(...kids.map((rect) => rect.right));
       const hit = document.elementFromPoint(box.left + box.width / 2, box.bottom - 1);
-      return { heightGap: box.bottom - bottom, widthGap: box.right - right, hitsContent: hit !== panel && panel.contains(hit) };
+      // 非交互正文模块按 #238 为 pointer-events:none，命中会落回 panel 本身。
+      const hitsContent = Boolean(hit) && (hit === panel || panel.contains(hit));
+      return { heightGap: box.bottom - bottom, widthGap: box.right - right, hitsContent };
     });
     assert.ok(gap.heightGap <= 1 && gap.widthGap <= 1 && gap.hitsContent, JSON.stringify(gap));
   } finally {
     await browser.close();
-    server.kill();
-    rmSync(root, { recursive: true, force: true });
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
 

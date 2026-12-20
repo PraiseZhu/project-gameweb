@@ -20,6 +20,7 @@ import { checkEntry } from '../src/stage-record.mjs';
 import { measureAssets } from '../src/assets-manifest.mjs';
 import { indexVisualFingerprints } from '../src/visual-fingerprint.mjs';
 import { svgFallbackReason } from '../src/svg-eligibility.mjs';
+import { inspectImage, resampleImage } from '../src/webp-encoder.mjs';
 
 const nodeId = '1:2';
 const fileKey = 'C1GOLDEN';
@@ -535,4 +536,30 @@ test('E 重导出同字节变体幂等：同内容同名不冲突，不同内容
   mutated[mutated.length - 1] ^= 0xff;
   writeFileSync(target, mutated);
   await assert.rejects(() => exportSelectedAssets(args), /EEXIST/);
+});
+
+test('Windows 长路径（>260 字符）下 PNG/WebP 校验与重采样可正常读写', () => {
+  const root = mkdtempSync(join(tmpdir(), 'onepage-longpath-'));
+  try {
+    let dir = root;
+    for (let i = 0; i < 6; i++) dir = join(dir, `segment-${i}-` + 'x'.repeat(36));
+    mkdirSync(dir, { recursive: true });
+    const source = join(dir, 'source.png');
+    const webpTarget = join(dir, 'encoded.webp');
+    const resampled = join(dir, 'resampled.webp');
+    assert.ok(source.length > 260, `expected a >260 char path, got ${source.length}`);
+    writeFileSync(source, png(0));
+    const python = pillowPython();
+    const pngInfo = inspectImage('png', source, { python });
+    assert.equal(pngInfo.width, 8);
+    assert.equal(pngInfo.hasAlpha, true);
+    const webpInfo = inspectImage('webp', source, { target: webpTarget, python });
+    assert.equal(webpInfo.width, 8);
+    assert.equal(webpInfo.lossless, true);
+    const resampleInfo = resampleImage(source, resampled, { width: 4, height: 4, scaleMode: 'FILL', python });
+    assert.equal(resampleInfo.width, 4);
+    assert.equal(resampleInfo.height, 4);
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  }
 });
