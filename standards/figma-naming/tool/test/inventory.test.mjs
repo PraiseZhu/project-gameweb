@@ -2503,3 +2503,46 @@ test("工作区画板只收合法顶层页面结构，过滤画板外游离草�
     assert.equal(normalIds.has(kept), true, "非工作台页面行为保持不变：" + kept);
   }
 });
+
+test("工作台顶层普通容器含组件集与游离文本草稿：组件集进附件、草稿不进页面流", () => {
+  const node = (id, type, name, children = [], extra = {}) => ({
+    id, type, name, children,
+    absoluteBoundingBox: extra.box || { x: 0, y: 0, width: 80, height: 40 },
+    ...extra,
+  });
+  const set = node("set-check", "COMPONENT_SET", "btn/勾选", [
+    node("v-on", "COMPONENT", "Property 1=on", [], { componentProperties: { "Property 1": "on" } }),
+    node("v-off", "COMPONENT", "Property 1=off", [node("v-off-box", "RECTANGLE", "框")], { componentProperties: { "Property 1": "off" } }),
+  ], {
+    componentPropertyDefinitions: {
+      "Property 1": { type: "VARIANT", defaultValue: "off", variantOptions: ["on", "off"] },
+    },
+  });
+  const board = node("board", "FRAME", "cn_pc", [
+    node("s1", "FRAME", "sec/1", [
+      node("use", "INSTANCE", "btn/勾选", [], { componentId: "v-on", box: { x: 0, y: 0, width: 40, height: 40 } }),
+    ], { box: { x: 0, y: 0, width: 800, height: 400 } }),
+    node("s2", "FRAME", "sec/2", [], { box: { x: 900, y: 0, width: 800, height: 400 } }),
+    node("modal", "FRAME", "modal/说明", []),
+    node("shelf-container", "FRAME", "组件货架容器", [
+      set,
+      node("draft-copy", "TEXT", "游离草稿文案"),
+      node("draft-group", "GROUP", "Group 2", [node("draft-inner", "TEXT", "嵌套草稿")]),
+    ], { box: { x: 0, y: 500, width: 400, height: 200 } }),
+  ], { box: { x: 0, y: 0, width: 1800, height: 800 } });
+
+  const inv = buildInventory(board, { requestedNodeId: "board" });
+  assert.equal(inv.ok, true, JSON.stringify(inv.issues));
+  const ids = new Set(inv.nodes.map((item) => item.id));
+  assert.equal(ids.has("use"), true);
+  assert.equal(ids.has("draft-copy"), false, "容器内游离文本草稿不得渗进页面流");
+  assert.equal(ids.has("draft-group"), false);
+  assert.equal(ids.has("draft-inner"), false);
+  assert.equal(ids.has("set-check"), false);
+  const attached = inv.attachments.componentSets.find((item) => item.id === "set-check");
+  assert.ok(attached, "容器内被引用的组件集必须完整进入 attachments.componentSets");
+  assert.ok(attached.variants.some((item) => item.id === "v-on"));
+  assert.ok(attached.nodes.some((item) => item.id === "v-off-box"));
+  const check = validateInventory(inv, board);
+  assert.equal(check.ok, true, check.problems.join("\n"));
+});

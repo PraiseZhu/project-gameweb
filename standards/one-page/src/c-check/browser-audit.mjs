@@ -2478,6 +2478,10 @@ async function revealOpener(page, row, meta) {
 }
 
 /** 从真实触发按钮打开弹窗并采集关闭 / 滚动 / resize / 切端 / 切语言事实。 */
+export function unreachableModalFinding(row, target) {
+  return finding('D08', target, 'n_a', '父弹窗没有可达页面入口链：' + row.nestedParentDomId);
+}
+
 export async function probeModalEntry(page, row, meta, viewport) {
   if (row?.deferred) return { skipped: true, plan: row, reason: 'foreign-deferred' };
   if (row?.unreachableParent) return { skipped: true, plan: row, reason: 'unreachable-parent' };
@@ -4046,7 +4050,7 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
           for (const row of modalPlan.filter((item) => !item.end || item.end === end)) {
             const target = (row.openerDomId || row.modalId) + ':modal-entry:' + row.modalId;
             if (row.unreachableParent) {
-              results.push(finding('D08', target, 'n_a', { unreachableParent: true, parent: row.nestedParentDomId, reason: '父弹窗没有可达页面入口链' }));
+              results.push(unreachableModalFinding(row, target));
               continue;
             }
             const observation = await probeModalEntry(page, row, meta, viewport);

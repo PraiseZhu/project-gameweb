@@ -13,10 +13,16 @@ import {
   planFullscreenDialogs,
   probeModalEntry,
   readVectorManifest,
+  unreachableModalFinding,
 } from '../src/c-check/browser-audit.mjs';
-import { auditSource } from '../src/c-check/source-audit.mjs';
-import { endFile, PACK_FILES } from '../src/handoff-check.mjs';
-import { deriveObligations, flattenedRef } from '../src/obligations.mjs';
+import { auditObligations, auditSource } from '../src/c-check/source-audit.mjs';
+import { checkSinglePageEntry } from '../src/c-check/evidence.mjs';
+import { byteDigest, endFile, PACK_FILES } from '../src/handoff-check.mjs';
+import { deriveObligations, flattenedRef, OBLIGATIONS_RULE } from '../src/obligations.mjs';
+import { sha256Hex } from '../src/canonical.mjs';
+import { judgeOverlayEntryProof } from '../src/e-multilang/overlay-proof.mjs';
+import { buildAcceptanceFixture } from './helpers/acceptance-fixture.mjs';
+import { rmSync } from 'node:fs';
 import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
 import { skipWithoutPlaywright } from './helpers/env.mjs';
 
@@ -209,6 +215,131 @@ test('SC4 source-audit 内联原语宿主展开校验支持 modal: 作用域，�
   assert.equal(trace.status, 'pass', JSON.stringify(trace));
 });
 
+// ── 复审补强：n_a detail 协议、E 段零入口、openChain 顺序/环路、D13 owner 隔离 ──
+test('复审 HIGH：unreachableParent 的 n_a 行 detail 必须为非空字符串并通过 checkSinglePageEntry', () => {
+  const { meta, config } = reachabilityFixture();
+  const rowY = collectModalAcceptancePlan(meta, config).find((row) => row.openerDomId === 'openY');
+  const target = 'open-y:modal-entry:dom-modalY';
+  const entry = unreachableModalFinding(rowY, target);
+  assert.equal(entry.status, 'n_a');
+  assert.equal(typeof entry.detail, 'string');
+  assert.ok(entry.detail.trim());
+  const good = buildAcceptanceFixture({ extraFindings: [entry] });
+  try {
+    const out = checkSinglePageEntry(good.stageRecord, {
+      expectedStage: 'C', expectedOutputVersion: good.checkVersion,
+      pagePack: good.pack, pageVersion: good.pageVersion, scopeVersion: good.scopeVersion,
+    });
+    assert.ok(out.ok, '字符串 detail 的 n_a 行必须通过正式验收：' + (out.reason ?? ''));
+  } finally { rmSync(good.root, { recursive: true, force: true }); }
+  const bad = buildAcceptanceFixture({ extraFindings: [{ ...entry, detail: { unreachableParent: true } }] });
+  try {
+    const out = checkSinglePageEntry(bad.stageRecord, {
+      expectedStage: 'C', expectedOutputVersion: bad.checkVersion,
+      pagePack: bad.pack, pageVersion: bad.pageVersion, scopeVersion: bad.scopeVersion,
+    });
+    assert.equal(out.ok, false, '对象 detail 的 n_a 行必须被正式验收拒绝');
+    assert.match(out.reason, /报告缺证|未通过/);
+  } finally { rmSync(bad.root, { recursive: true, force: true }); }
+});
+
+test('复审 MEDIUM：E 段外语弹窗所有 opener 均为不可达父弹窗时不得静默 pass', () => {
+  assert.equal(judgeOverlayEntryProof({ enforced: [], skipped: [] }).ok, true, '无跳过项保持原有兼容');
+  assert.equal(judgeOverlayEntryProof({ enforced: [{ openerDomId: 'open', failures: [] }], skipped: [] }).ok, true);
+  const { meta, config } = reachabilityFixture();
+  const planRows = collectModalAcceptancePlan(meta, config).filter((row) => row.modalId === 'dom-modalY');
+  assert.equal(planRows.length, 1);
+  assert.equal(planRows[0].unreachableParent, true, 'Y 的唯一 opener 位于不可达父弹窗 X 内');
+  const skippedFromPlan = planRows.map((row) => ({ openerDomId: row.openerDomId,
+    reason: row.unreachableParent ? 'unreachable-parent' : 'missing-opener' }));
+  const allUnreachable = judgeOverlayEntryProof({ enforced: [], skipped: [
+    ...skippedFromPlan,
+    { openerDomId: 'open-y-2', reason: 'missing-opener' },
+  ] });
+  assert.equal(allUnreachable.ok, false);
+  assert.match(allUnreachable.reason, /无实际验证入口/);
+  assert.match(allUnreachable.reason, /unreachable-parent/);
+  assert.match(allUnreachable.reason, /missing-opener/);
+  const failed = judgeOverlayEntryProof({ enforced: [{ openerDomId: 'open', failures: ['wrong-modal'] }], skipped: [] });
+  assert.equal(failed.ok, false);
+  assert.match(failed.reason, /wrong-modal/);
+});
+
+test('复审 MEDIUM：openChain BFS 不受行顺序影响，页面级直达优先且 A↔B 环路不成环', () => {
+  const modal = (id) => ({ role: 'modal', domId: 'dom-' + id, nodeId: id, end: 'pc' });
+  const btn = (id, ancestors = []) => ({ role: 'btn', domId: id, nodeId: 'n-' + id, end: 'pc', ancestors, module: 'sec' });
+  const meta = { nodes: [
+    { role: 'sec', domId: 'sec', nodeId: 'sec', end: 'pc' },
+    // 弹窗内 opener 有意排在页面级 opener 之前（按 domId 排序也是 a- 在前）
+    btn('a-open-a-from-b', ['modalA', 'modalB']),
+    btn('m-open-b-from-a', ['modalA']),
+    btn('z-open-a-page', []),
+    modal('modalA'), modal('modalB'),
+  ] };
+  const config = { language: 'cn', actions: {
+    'a-open-a-from-b': { type: 'open-modal', targets: ['dom-modalA'] },
+    'm-open-b-from-a': { type: 'open-modal', targets: ['dom-modalB'] },
+    'z-open-a-page': { type: 'open-modal', targets: ['dom-modalA'] },
+  } };
+  const plan = collectModalAcceptancePlan(meta, config);
+  const pageRow = plan.find((row) => row.openerDomId === 'z-open-a-page');
+  const openB = plan.find((row) => row.openerDomId === 'm-open-b-from-a');
+  const cycleBackA = plan.find((row) => row.openerDomId === 'a-open-a-from-b');
+  assert.equal(pageRow.unreachableParent, false);
+  assert.equal(pageRow.openChain ?? undefined, undefined, '页面级直达 opener 不需要父链');
+  assert.equal(openB.unreachableParent, false);
+  assert.deepEqual(openB.openChain, [{ openerDomId: 'z-open-a-page', modalId: 'dom-modalA' }]);
+  assert.equal(cycleBackA.unreachableParent, false);
+  assert.deepEqual(cycleBackA.openChain, [
+    { openerDomId: 'z-open-a-page', modalId: 'dom-modalA' },
+    { openerDomId: 'm-open-b-from-a', modalId: 'dom-modalB' },
+  ], 'A↔B 环路必须选页面级直达 A 的无环链，不能选到自身 opener');
+});
+
+test('复审 MEDIUM：D13 variant-action / logical-state 按 evidence.owner 隔离，页面动作不得替弹窗假绿', () => {
+  const makeBytes = (rows) => {
+    const body = { ruleVersion: OBLIGATIONS_RULE, obligations: rows };
+    const source = { ...body, digest: sha256Hex(body) };
+    const bytes = Buffer.from(JSON.stringify(source));
+    return { bytes, meta: { digest: source.digest, version: source.ruleVersion, sha256: byteDigest(bytes) } };
+  };
+  const metaNodes = [
+    { end: 'pc', scope: 'page', nodeId: 'dm', domId: 'dom-dm-page', role: 'dropmenu', ancestors: [] },
+    { end: 'pc', scope: 'modal:m1', nodeId: 'dm', domId: 'dom-dm-modal', role: 'dropmenu', ancestors: ['m1'] },
+    { end: 'pc', scope: 'component-set:set-1', nodeId: 'row-a', domId: 'leaf-dom-dm-page', role: 'btn', ancestors: [], panelState: { value: 'on' } },
+    { end: 'pc', scope: 'component-set:set-1', nodeId: 'row-a', domId: 'leaf-dom-dm-modal', role: 'btn', ancestors: [] },
+  ];
+  const owner = { id: 'dm', scope: 'modal:m1' };
+  const subject = { id: 'row-a', scope: 'component-set:set-1' };
+  const variantRow = {
+    id: 'variant-modal', basis: 'b1', status: 'determined', kind: 'variant-action', end: 'pc',
+    subject, evidence: { owner }, contract: { action: { type: 'open-link', key: 'demo', url: 'https://assets.synthetic.io/a' } },
+  };
+  const vBytes = makeBytes([variantRow]);
+  const vMeta = { obligations: vBytes.meta, nodes: metaNodes };
+  const vConfig = {
+    actions: { 'leaf-dom-dm-page': { type: 'open-link', key: 'demo' } },
+    links: { demo: 'https://assets.synthetic.io/a' },
+  };
+  const vBrowser = [{ status: 'pass', target: 'leaf-dom-dm-page:open-link' }];
+  assert.equal(auditObligations(vBytes.bytes, vMeta, vConfig, vBrowser)[0].status, 'fail',
+    '仅页面实例有动作时弹窗实例义务必须 fail');
+  const vGoodConfig = { ...vConfig, actions: { ...vConfig.actions, 'leaf-dom-dm-modal': { type: 'open-link', key: 'demo' } } };
+  const vGoodBrowser = [...vBrowser, { status: 'pass', target: 'leaf-dom-dm-modal:open-link' }];
+  assert.equal(auditObligations(vBytes.bytes, vMeta, vGoodConfig, vGoodBrowser)[0].status, 'pass');
+
+  const logicalRow = {
+    id: 'logical-modal', basis: 'b2', status: 'determined', kind: 'logical-state', end: 'pc',
+    subject, evidence: { owner }, contract: { logicalKey: 'on', activator: { kind: 'toggle', control: owner }, panel: subject },
+  };
+  const lBytes = makeBytes([logicalRow]);
+  const lMeta = { obligations: lBytes.meta, nodes: metaNodes };
+  assert.equal(auditObligations(lBytes.bytes, lMeta, vConfig, [])[0].status, 'fail',
+    '仅页面实例有 panelState 时弹窗 logical-state 义务必须 fail');
+  const lGoodNodes = metaNodes.map((node) => node.domId === 'leaf-dom-dm-modal' ? { ...node, panelState: { value: 'on' } } : node);
+  assert.equal(auditObligations(lBytes.bytes, { ...lMeta, nodes: lGoodNodes }, vConfig, [])[0].status, 'pass');
+});
+
 // ── SC5：弹窗传递可达性与不可达父弹窗标记 ─────────────────────────────
 function reachabilityFixture() {
   const modal = (id) => ({ role: 'modal', domId: 'dom-' + id, nodeId: id, end: 'pc' });
@@ -218,31 +349,24 @@ function reachabilityFixture() {
     btn('openA'),
     btn('openB', ['modalA']),
     btn('openC', ['modalA', 'modalB']),
-    btn('openX', ['modalX']),
-    btn('openY', ['modalX', 'modalY']),
+    btn('openX', ['modalZ']),
+    btn('openY', ['modalX']),
     btn('closeB', ['modalA', 'modalB']),
-    modal('modalA'), modal('modalB'), modal('modalC'), modal('modalX'), modal('modalY'), modal('modalEn'),
+    modal('modalA'), modal('modalB'), modal('modalC'), modal('modalX'), modal('modalY'), modal('modalZ'), modal('modalEn'),
   ] };
   const config = { language: 'cn', actions: {
     openA: { type: 'open-modal', targets: ['dom-modalA'], langTargets: { cn: 'dom-modalA', en: 'dom-modalEn' } },
     openB: { type: 'open-modal', targets: ['dom-modalB'] },
     openC: { type: 'open-modal', targets: ['dom-modalC'] },
+    // modalZ 没有页面级入口：openX 位于不可达父 modalZ 内打开 modalX，
+    // openY 位于 modalX 内打开 modalY，形成真实不可达父子链。
     openX: { type: 'open-modal', targets: ['dom-modalX'] },
     openY: { type: 'open-modal', targets: ['dom-modalY'] },
   } };
-  // 人为构造：不存在页面级触发器打开 modalX，因此 modalX / modalY 不可达。
-  // 把 openX 放在不可达弹窗 modalZ 内，再让 modalX 由 modalZ 打开，形成不可达父链。
-  meta.nodes.push(modal('modalZ'));
-  meta.nodes.find((row) => row.domId === 'openX').ancestors = ['modalZ'];
-  meta.nodes.push(btn('openZ', ['modalZ']));
-  // 让 openZ 所在 modalZ 无页面入口：删除该 action，openX 仍由 modalZ 打开 modalX。
-  delete config.actions.openX;
-  config.actions.openX = { type: 'open-modal', targets: ['dom-modalX'] };
-  config.actions.openY = { type: 'open-modal', targets: ['dom-modalY'] };
   return { meta, config };
 }
 
-test('SC5 传递可达集合与 unreachableParent：多层嵌套链可达，不可达父弹窗内触发器标 n_a', async () => {
+test('SC5 传递可达集合与 unreachableParent：多层嵌套链可达，不可达父子链逐层标 n_a', async () => {
   const { meta, config } = reachabilityFixture();
   const reachable = reachableModalIds(meta, config, null, 'pc');
   assert.equal(reachable.has('dom-modalA'), true);
@@ -255,12 +379,15 @@ test('SC5 传递可达集合与 unreachableParent：多层嵌套链可达，不�
   const rowA = plan.find((row) => row.openerDomId === 'openA' && row.modalId === 'dom-modalA');
   const rowB = plan.find((row) => row.openerDomId === 'openB');
   const rowC = plan.find((row) => row.openerDomId === 'openC');
+  const rowX = plan.find((row) => row.openerDomId === 'openX');
   const rowY = plan.find((row) => row.openerDomId === 'openY');
   assert.equal(rowA.unreachableParent, false);
   assert.equal(rowB.unreachableParent, false);
   assert.equal(rowC.unreachableParent, false);
+  assert.equal(rowX.unreachableParent, true);
+  assert.equal(rowX.nestedParentDomId, 'dom-modalZ');
   assert.equal(rowY.unreachableParent, true);
-  assert.equal(rowY.nestedParentDomId, 'dom-modalY');
+  assert.equal(rowY.nestedParentDomId, 'dom-modalX');
   assert.deepEqual(rowC.openChain, [
     { openerDomId: 'openA', modalId: 'dom-modalA' },
     { openerDomId: 'openB', modalId: 'dom-modalB' },

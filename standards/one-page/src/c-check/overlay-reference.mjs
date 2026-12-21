@@ -246,30 +246,6 @@ function buildModalAcceptanceRows(meta, config, obligations = null) {
       missingModal: !modal,
     });
   }
-  for (const row of rows) {
-    if (!row.nestedParentDomId || row.parentOpenerDomId) continue;
-    const parent = rows.find((item) => item.modalId === row.nestedParentDomId && item.end === row.end && item.openerDomId
-      && !item.deferred && !item.expectClosed);
-    if (parent) row.parentOpenerDomId = parent.openerDomId;
-  }
-  const parentRowOf = (row) => rows.find((item) => item.modalId === row.nestedParentDomId && item.end === row.end
-    && item.openerDomId && !item.deferred && !item.expectClosed);
-  for (const row of rows) {
-    if (!row.nestedParentDomId || !row.openerDomId) continue;
-    const chain = [];
-    const seenParents = new Set();
-    let current = row;
-    while (current?.nestedParentDomId && chain.length < 32) {
-      const key = String(current.nestedParentDomId) + '|' + String(current.end ?? '');
-      if (seenParents.has(key)) break;
-      seenParents.add(key);
-      const parent = parentRowOf(current);
-      if (!parent) break;
-      chain.unshift({ openerDomId: parent.openerDomId, modalId: parent.modalId });
-      current = parent;
-    }
-    if (chain.length) row.openChain = chain;
-  }
   rows.sort((left, right) => String(left.end).localeCompare(String(right.end))
     || String(left.openerDomId).localeCompare(String(right.openerDomId))
     || String(left.modalId).localeCompare(String(right.modalId)));
@@ -279,35 +255,59 @@ function buildModalAcceptanceRows(meta, config, obligations = null) {
 function annotateModalReachability(meta, rows) {
   const nodes = Array.isArray(meta?.nodes) ? meta.nodes : [];
   const reachableByEnd = new Map();
-  const setOf = (end) => {
-    const key = String(end ?? '');
-    if (!reachableByEnd.has(key)) reachableByEnd.set(key, new Set());
-    return reachableByEnd.get(key);
-  };
-  const add = (end, modalId) => {
-    if (!modalId) return false;
-    const set = setOf(end);
-    if (set.has(modalId)) return false;
-    set.add(modalId);
-    return true;
-  };
   const hostOf = (row) => modalOpenerHost(nodes, row.openerDomId, row.end);
-  for (const row of rows) {
-    if (row.deferred || row.expectClosed || !row.modalId || !row.openerDomId) continue;
-    const host = hostOf(row);
-    if (!host) add(row.end, row.modalId);
-  }
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (const row of rows) {
-      if (row.deferred || row.expectClosed || !row.modalId || !row.openerDomId) continue;
+  const activeRows = rows.filter((row) => !row.deferred && !row.expectClosed && row.modalId && row.openerDomId);
+  const byEnd = Map.groupBy(activeRows, (row) => String(row.end ?? ''));
+  for (const [end, endRows] of byEnd) {
+    const visited = new Set();
+    const openSteps = new Map();
+    const byHost = new Map();
+    for (const row of endRows) {
       const host = hostOf(row);
-      if (host && setOf(row.end).has(host) && add(row.end, row.modalId)) changed = true;
+      if (!byHost.has(host)) byHost.set(host, []);
+      byHost.get(host).push(row);
+    }
+    const queue = [];
+    const visit = (host) => {
+      for (const row of byHost.get(host) ?? []) {
+        if (visited.has(row.modalId)) continue;
+        const prefix = host ? openSteps.get(host) ?? [] : [];
+        const steps = [...prefix, { openerDomId: row.openerDomId, modalId: row.modalId }];
+        visited.add(row.modalId);
+        openSteps.set(row.modalId, steps);
+        queue.push(row.modalId);
+      }
+    };
+    visit(null);
+    while (queue.length) visit(queue.shift());
+    reachableByEnd.set(end, visited);
+    for (const row of rows) {
+      if (String(row.end ?? '') !== end) continue;
+      if (row.deferred || row.expectClosed || !row.modalId || !row.openerDomId) {
+        row.unreachableParent = false;
+        continue;
+      }
+      const host = hostOf(row);
+      const hostReachable = !host || visited.has(host);
+      row.unreachableParent = !hostReachable;
+      if (!hostReachable) {
+        delete row.openChain;
+        delete row.parentOpenerDomId;
+        continue;
+      }
+      const steps = host ? openSteps.get(host) ?? [] : [];
+      if (steps.length) row.openChain = steps;
+      else delete row.openChain;
+      const parentOpener = steps.at(-1)?.openerDomId;
+      if (parentOpener) row.parentOpenerDomId = parentOpener;
+      else delete row.parentOpenerDomId;
     }
   }
   for (const row of rows) {
-    row.unreachableParent = Boolean(row.nestedParentDomId && !setOf(row.end).has(row.nestedParentDomId));
+    if (byEnd.has(String(row.end ?? ''))) continue;
+    row.unreachableParent = false;
+    delete row.openChain;
+    delete row.parentOpenerDomId;
   }
   return reachableByEnd;
 }

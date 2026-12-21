@@ -196,11 +196,12 @@ export function buildAcceptanceFixture(overrides = {}) {
   const obligationProof = [{ id: obligationRow.id, basis: obligationRow.basis, status: 'pass', domIds: ['btn-a'], findings: ['D04:sec-a'] }];
   findings.push({ id: 'D13:obligation:' + obligationRow.id, check: 'D13', target: 'obligation:' + obligationRow.id, status: 'pass', detail: obligationProof[0] });
   findings.push({ id: 'D04:sec-a', check: 'D04', target: 'btn-a', status: 'pass', detail: { actionId: 'btn-a' } });
+  if (Array.isArray(overrides.extraFindings)) findings.push(...overrides.extraFindings);
 
   write(evidence, 'obligations.json', obligationsJson);
   // overrides.extraWaiverRows：往清单追加行（例如同 target 的重复行，验收必须拒绝）。
   write(evidence, 'waivers.json', jsonBytes([waiverInputRow, ...(overrides.extraWaiverRows ?? [])]));
-  const log = { environment: { chromium: 'synthetic' }, findings: [findings[findings.length - 1]] };
+  const log = { environment: { chromium: 'synthetic' }, findings: [findings.find((row) => row.id === 'D04:sec-a')] };
   const logBytes = jsonBytes(log);
   write(evidence, 'browser-log.json', logBytes);
 

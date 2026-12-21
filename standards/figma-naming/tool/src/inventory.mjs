@@ -803,15 +803,25 @@ function isPageContentChild(node, workboard = false) {
   if (workboard) {
     const parsed = parseName(node.name);
     const prefix = parsed.prefix ?? (parsed.prefixRaw ? parsed.prefixRaw.toLowerCase() : null);
-    // 含组件定义子树的普通容器仍是货架/定义容器，不能当游离草稿滤掉。
-    if (!prefix || !WORKBOARD_PAGE_CHILD_PREFIXES.has(prefix)) return subtreeHasDefinition(node);
+    if (!prefix || !WORKBOARD_PAGE_CHILD_PREFIXES.has(prefix)) return false;
   }
   return true;
 }
 
 function contentRootOf(page) {
   if (!isWorkboardPage(page)) return page;
-  const children = (page.children || []).filter((node) => isPageContentChild(node, true));
+  const children = [];
+  for (const node of page.children || []) {
+    if (isPageContentChild(node, true)) {
+      children.push(node);
+      continue;
+    }
+    // 含组件定义子树的顶层普通容器只保留无子层的壳：内部定义由实例引用收进
+    // attachments，同容器里夹带的游离文本/草稿不得渗进页面流。
+    if (!isDefinitionNode(node) && !isModalName(node) && subtreeHasDefinition(node)) {
+      children.push({ ...node, children: [] });
+    }
+  }
   return { ...page, children };
 }
 
