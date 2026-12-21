@@ -9,8 +9,8 @@ import {
   fileCoversWeight,
 } from './font-identity.mjs';
 import {
-  productNodes,
-  nodeById,
+  scopeNodes,
+  clickNodes,
   sectionNumberOf,
   insideRole,
   textCharacters,
@@ -56,10 +56,64 @@ export function parseFaceKey(key) {
   return { family, weight };
 }
 
-function usableTextNodes(inv) {
-  const byId = nodeById(inv);
+function componentSetNodesOf(set) {
+  const seen = new Set();
   const out = [];
-  for (const node of inv?.nodes || []) {
+  for (const node of [
+    ...(set?.nodes || []),
+    ...(set?.variants || []).flatMap((variant) => variant.nodes || []),
+  ]) {
+    if (node?.id != null) {
+      if (seen.has(node.id)) continue;
+      seen.add(node.id);
+    }
+    out.push(node);
+  }
+  return out;
+}
+
+// 仅收页面/弹窗里 INSTANCE 实际引用的组件集（含其变体内实例继续引用的嵌套集），
+// 不扫描未被引用的孤立组件定义库。
+function referencedComponentSetNodes(inv) {
+  const sets = inv?.attachments?.componentSets || [];
+  const variantToSet = new Map();
+  for (const set of sets) {
+    variantToSet.set(set?.id, set);
+    for (const variant of set?.variants || []) variantToSet.set(variant?.id, set);
+  }
+  const queue = [];
+  for (const node of scopeNodes(inv)) if (node?.componentId) queue.push(node.componentId);
+  const visited = new Set();
+  const selected = [];
+  while (queue.length) {
+    const id = queue.shift();
+    if (id == null || visited.has(id)) continue;
+    visited.add(id);
+    const set = variantToSet.get(id);
+    if (!set || selected.includes(set)) continue;
+    selected.push(set);
+    for (const node of componentSetNodesOf(set)) if (node?.componentId) queue.push(node.componentId);
+  }
+  return selected.flatMap((set) => componentSetNodesOf(set));
+}
+
+function fontNodeIndex(inv) {
+  const nodes = [];
+  const byId = new Map();
+  for (const node of [...scopeNodes(inv), ...referencedComponentSetNodes(inv)]) {
+    if (node?.id != null) {
+      if (byId.has(node.id)) continue;
+      byId.set(node.id, node);
+    }
+    nodes.push(node);
+  }
+  return { nodes, byId };
+}
+
+export function usableTextNodes(inv) {
+  const { nodes, byId } = fontNodeIndex(inv);
+  const out = [];
+  for (const node of nodes) {
     const isText = node.type === 'TEXT' || node.text?.characters != null || node.text?.fontFamily != null;
     if (!isText) continue;
     if (insideRole(node, byId, ['bg', 'kv'])) continue;
@@ -118,7 +172,7 @@ export function collectFaces(inventories) {
   for (const end of ['pc', 'mobile']) {
     const inv = inventories[end];
     if (!inv) continue;
-    const byId = nodeById(inv);
+    const { byId } = fontNodeIndex(inv);
     for (const node of usableTextNodes(inv)) {
       const section = sectionNumberOf(node, byId);
       const name = node.name || textCharacters(node).slice(0, 20);
@@ -953,7 +1007,7 @@ export function buildFontAudit({
       const nodes = [];
       const seen = new Set();
       for (const location of face.locations) {
-        const node = nodeById(inventories?.[location.end]).get(location.nodeId);
+        const node = fontNodeIndex(inventories?.[location.end]).byId.get(location.nodeId);
         const ref = location.end + ':' + location.nodeId;
         if (!node || seen.has(ref)) continue;
         seen.add(ref);
@@ -988,9 +1042,9 @@ export function missingLangVariants(inventories, languages) {
   for (const end of ['pc', 'mobile']) {
     const inv = inventories[end];
     if (!inv) continue;
-    const byId = nodeById(inv);
+    const byId = fontNodeIndex(inv).byId;
     const sets = new Map();
-    for (const node of inv.nodes || []) {
+    for (const node of scopeNodes(inv)) {
       if (node.type !== 'COMPONENT_SET' && node.role !== 'img') continue;
       if (node.type === 'COMPONENT_SET' || (node.role === 'img' && node.componentId)) {
         const id = node.type === 'COMPONENT_SET' ? node.id : node.componentId;
@@ -1018,7 +1072,7 @@ export function missingLangVariants(inventories, languages) {
       }
       setOffers.set(set.id, offered);
     }
-    for (const node of productNodes(inv)) {
+    for (const node of clickNodes(inv)) {
       if (node.role !== 'img') continue;
       const langs = node.langs || [];
       if (!langs.length) continue;

@@ -1,8 +1,17 @@
-function scopeNodes(inv) {
-  return [
+export function scopeNodes(inv) {
+  const seen = new Set();
+  const out = [];
+  for (const node of [
     ...(inv?.nodes || []),
     ...(inv?.attachments?.modals || []).flatMap((item) => item.nodes || []),
-  ];
+  ]) {
+    if (node?.id != null) {
+      if (seen.has(node.id)) continue;
+      seen.add(node.id);
+    }
+    out.push(node);
+  }
+  return out;
 }
 
 export function productNodes(inv) {
@@ -11,14 +20,7 @@ export function productNodes(inv) {
 
 // 出卡、问题列表、答卡写回共用：页面节点加上弹窗节点。页面层逻辑仍走 productNodes。
 export function clickNodes(inv) {
-  const seen = new Set();
-  const out = [];
-  for (const node of scopeNodes(inv)) {
-    if (!node?.id || seen.has(node.id)) continue;
-    seen.add(node.id);
-    if (node.status === 'determined' && node.role && node.role !== 'ref') out.push(node);
-  }
-  return out;
+  return scopeNodes(inv).filter((node) => node?.id && node.status === 'determined' && node.role && node.role !== 'ref');
 }
 
 export function nodeById(inv) {

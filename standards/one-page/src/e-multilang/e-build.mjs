@@ -8,6 +8,7 @@ import { exportSelectedAssets } from '../c-assets.mjs';
 import { ASSET_MANIFEST } from '../assets-manifest.mjs';
 import { readRegular } from '../c-check/evidence.mjs';
 import { sha256Hex } from '../canonical.mjs';
+import { scopeNodes } from '../inventory-walk.mjs';
 import { byteDigest, endFile, PACK_FILES } from '../handoff-check.mjs';
 import { revisionTargets } from '../fonts-b2.mjs';
 import { buildStageRecord } from '../stage-record.mjs';
@@ -252,7 +253,7 @@ function applyVariantClusterLayouts(locale, b3, meta) {
     // 整组替换实例（社媒，2026-12-17 Lead 裁定）跳过簇布局：cn 子元素全部隐藏、
     // 外语内容全部注入——没有可配对的主体，结构键错位配对只会把隐藏元素挪来挪去，
     // 还可能触发误碰撞拦停。宿主自身位置不变（稿上实例框不动）。
-    const pageNode = (inventory.nodes ?? []).find((n) => n.id === instanceId);
+    const pageNode = scopeNodes(inventory).find((n) => n.id === instanceId);
     const hostSet = (inventory.attachments?.componentSets ?? []).find((set) => (set.variants ?? []).some((v) => v.id === pageNode?.componentId));
     if (hostSet?.name === 'list/社媒按钮' || hostSet?.name === 'list/日历按钮') continue;
     const layout = variantClusterLayout({ instanceId, inventory, byId, lang: locale.lang, baseLanguage: meta.baseLanguage,
@@ -383,6 +384,26 @@ export function assertLocaleGate(items) {
   );
 }
 
+export function modalSubscriptionActionForEnd({ inv, meta, end }) {
+  const allNodes = scopeNodes(inv);
+  const invNodes = new Map(allNodes.map((n) => [n.id, n]));
+  for (const set of inv?.attachments?.componentSets ?? []) {
+    if (set.name !== 'list/日历按钮') continue;
+    const host = allNodes.find((n) => n.type === 'INSTANCE' && (set.variants ?? []).some((v) => v.id === n.componentId));
+    if (!host) continue;
+    let cur = invNodes.get(host.id);
+    while (cur) {
+      if (cur.role === 'modal') {
+        const trace = (meta.nodes ?? []).find((t) => t.end === end && t.nodeId === cur.id);
+        if (trace?.domId) return { type: 'open-modal', targets: [trace.domId] };
+        break;
+      }
+      cur = invNodes.get(cur.parentId);
+    }
+  }
+  return null;
+}
+
 export async function runEBuild(options = {}) {
   let scratch;
   let lock;
@@ -489,21 +510,8 @@ export async function runEBuild(options = {}) {
       let inv = null;
       try { inv = payloadJson(b3, endFile(end))?.inventory ?? null; } catch { inv = null; }
       if (!inv) continue;
-      const invNodes = new Map((inv.nodes ?? []).map((n) => [n.id, n]));
-      for (const set of inv.attachments?.componentSets ?? []) {
-        if (set.name !== 'list/日历按钮') continue;
-        const host = (inv.nodes ?? []).find((n) => n.type === 'INSTANCE' && (set.variants ?? []).some((v) => v.id === n.componentId));
-        if (!host) continue;
-        let cur = invNodes.get(host.id);
-        while (cur) {
-          if (cur.role === 'modal') {
-            const trace = (meta.nodes ?? []).find((t) => t.end === end && t.nodeId === cur.id);
-            if (trace?.domId) subscriptionActionOf[end] = { type: 'open-modal', targets: [trace.domId] };
-            break;
-          }
-          cur = invNodes.get(cur.parentId);
-        }
-      }
+      const action = modalSubscriptionActionForEnd({ inv, meta, end });
+      if (action) subscriptionActionOf[end] = action;
     }
     const calendarBehaviors = (end) => {
       const action = subscriptionActionOf[end];
