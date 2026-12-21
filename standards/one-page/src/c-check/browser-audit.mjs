@@ -2663,15 +2663,9 @@ export async function readVectorManifest(page) {
 }
 
 export async function readVectorFacts(page, manifest) {
-  return page.evaluate((rows) => rows.map((row) => {
+  return page.evaluate(async (rows) => Promise.all(rows.map(async (row) => {
     const host = (row.domId && document.getElementById(row.domId))
       || document.querySelector('[data-vector-node="' + CSS.escape(String(row.nodeId)) + '"]');
-    const svg = host?.querySelector('svg.rect-art,svg.vector-art,svg') ?? (host?.matches?.('svg') ? host : null);
-    const shape = svg ? [...svg.querySelectorAll('path,rect,line,polygon')].find((item) => !item.closest('clipPath')) : null;
-    const fill = shape?.getAttribute('fill');
-    const stroke = shape?.getAttribute('stroke');
-    const transparent = !shape || ((fill == null || fill === 'none' || fill === 'transparent') && (stroke == null || stroke === 'none' || stroke === 'transparent'));
-    const box = (svg ?? host)?.getBoundingClientRect();
     const face = host?.closest('[data-variant-value]') ?? null;
     const stateHost = face?.closest('[data-state]') ?? null;
     const dormant = Boolean(face && stateHost && face.dataset.variantValue !== stateHost.dataset.state);
@@ -2679,9 +2673,51 @@ export async function readVectorFacts(page, manifest) {
     const screen = host?.closest('[data-screen]');
     const offscreen = Boolean(screen && !screen.classList.contains('is-current') && !modal);
     const opened = !row.modalId || Boolean(modal && !modal.hidden);
+    if (row.output === 'file') {
+      const img = host?.matches?.('img') ? host : (host?.querySelector('img.art,img.cover,img.raster-art,img') ?? null);
+      const box = (img ?? host)?.getBoundingClientRect();
+      const src = img?.getAttribute('src')?.trim() || '';
+      const dataSrc = img?.getAttribute('data-src')?.trim() || '';
+      const hasSource = Boolean(img && (img.currentSrc || src || dataSrc));
+      const active = Boolean(!dormant && !offscreen && opened);
+      let transparent = false;
+      if (!img) {
+        transparent = true;
+      } else if (active) {
+        if ((src || img.currentSrc) && !img.complete) {
+          img.loading = 'eager';
+          await new Promise((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              img.removeEventListener('load', finish);
+              img.removeEventListener('error', finish);
+              resolve();
+            };
+            const timer = setTimeout(finish, 2000);
+            img.addEventListener('load', finish, { once: true });
+            img.addEventListener('error', finish, { once: true });
+            if (img.complete) finish();
+          });
+        }
+        transparent = !(img.complete && img.naturalWidth > 0 && img.naturalHeight > 0);
+      } else if (!hasSource || ((src || img.currentSrc) && img.complete && !(img.naturalWidth > 0 && img.naturalHeight > 0))) {
+        transparent = true;
+      }
+      const visible = Boolean(host && host.checkVisibility({ visibilityProperty: true }) && box && (box.width > 0 || box.height > 0));
+      return { nodeId: row.nodeId, domId: row.domId ?? host?.id ?? null, modalId: row.modalId ?? null, present: Boolean(host), transparent, visible, dormant, opened, offscreen };
+    }
+    const svg = host?.querySelector('svg.rect-art,svg.vector-art,svg') ?? (host?.matches?.('svg') ? host : null);
+    const shape = svg ? [...svg.querySelectorAll('path,rect,line,polygon')].find((item) => !item.closest('clipPath')) : null;
+    const fill = shape?.getAttribute('fill');
+    const stroke = shape?.getAttribute('stroke');
+    const transparent = !shape || ((fill == null || fill === 'none' || fill === 'transparent') && (stroke == null || stroke === 'none' || stroke === 'transparent'));
+    const box = (svg ?? host)?.getBoundingClientRect();
     const visible = Boolean(host && host.checkVisibility({ visibilityProperty: true }) && box && (box.width > 0 || box.height > 0));
-    return { nodeId: row.nodeId, domId: row.domId ?? host?.id ?? null, present: Boolean(host), transparent, visible, dormant, opened, offscreen };
-  }), manifest ?? []);
+    return { nodeId: row.nodeId, domId: row.domId ?? host?.id ?? null, modalId: row.modalId ?? null, present: Boolean(host), transparent, visible, dormant, opened, offscreen };
+  })), manifest ?? []);
 }
 
 export function pageAssetPaths(page, origin) {
@@ -3878,17 +3914,20 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         // 菜单开合动作覆盖证据：通过 menu-hit 实测过的 toggle/菜单项记入 actionId 覆盖，
         // 否则落在弹层里的 toggle-menu/open-link 会被判 not_run（issue #231 决办覆盖）。
         for (const menu of plan ?? []) {
-          const tested = !fact.problems.some((problem) => problem.includes(menu.id));
+          const tested = !fact.problems.some((problem) => problem.endsWith(':' + menu.id));
           if (!tested) continue;
           add('D08', width + 'x' + height + ':' + menu.toggleId + ':menu-toggle', true, { actionId: menu.toggleId, checked: true });
           for (const spec of menu.items ?? []) {
-            if (!fact.problems.some((problem) => problem.endsWith(':' + spec.id))) {
+            const itemFailed = fact.problems.some((problem) => problem.endsWith(':' + spec.id)
+              || problem.startsWith('menu-action:' + spec.id + ':')
+              || problem.startsWith('menu-select:' + spec.id + ':'));
+            if (!itemFailed) {
               add('D08', width + 'x' + height + ':' + spec.id + ':menu-item', true, { actionId: spec.id, checked: true });
             }
           }
         }
         for (const row of fact.menuSelects ?? []) {
-          add('D08', width + 'x' + height + ':' + row.id + ':menu-select', row.ok, row);
+          add('D08', width + 'x' + height + ':' + row.id + ':menu-select', row.ok, { ...row, actionId: row.id });
         }
       } finally { await context.close(); }
     }
@@ -4059,18 +4098,35 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
           }
           const manifest = await readVectorManifest(page);
           const endManifest = (manifest ?? []).filter((row) => !row.end || row.end === end);
-          const modalIds = [...new Set(endManifest.map((row) => row.modalId).filter(Boolean))];
-          for (const modalId of modalIds) {
-            const domId = (meta.nodes ?? []).find((node) => node.end === end && node.nodeId === modalId)?.domId
-              ?? (meta.nodes ?? []).find((node) => node.end === end && node.role === 'modal' && (node.nodeId === modalId || node.domId === modalId))?.domId;
-            if (!domId) continue;
-            await page.evaluate((id) => window.dispatchEvent(new CustomEvent('onepage-audit-open-overlay', { detail: id })), domId);
-            await page.waitForTimeout(30);
-          }
-          const facts = await readVectorFacts(page, endManifest.map((row) => ({
+          const resolveVectorRow = (row) => ({
             ...row,
             domId: row.domId ?? (meta.nodes ?? []).find((node) => node.end === end && node.nodeId === row.nodeId)?.domId ?? null,
-          })));
+          });
+          await page.evaluate(() => new Promise((resolve) => {
+            window.dispatchEvent(new Event('onepage-load-images'));
+            requestAnimationFrame(() => resolve());
+          }));
+          const pageRows = endManifest.filter((row) => !row.modalId).map(resolveVectorRow);
+          const facts = pageRows.length ? [...await readVectorFacts(page, pageRows)] : [];
+          const modalIds = [...new Set(endManifest.map((row) => row.modalId).filter(Boolean))];
+          for (const modalId of modalIds) {
+            const modalNode = (meta.nodes ?? []).find((node) => node.end === end && node.nodeId === modalId)
+              ?? (meta.nodes ?? []).find((node) => node.end === end && node.role === 'modal' && (node.nodeId === modalId || node.domId === modalId));
+            const domId = modalNode?.domId;
+            if (domId) {
+              const chain = (modalNode.ancestors ?? [])
+                .map((ancestorId) => (meta.nodes ?? []).find((node) => node.end === end && node.nodeId === ancestorId && node.role === 'modal')?.domId)
+                .filter((id) => id && id !== domId);
+              await page.evaluate(({ overlayId, chain: overlayChain }) => {
+                window.dispatchEvent(new CustomEvent('onepage-audit-open-overlay', { detail: overlayChain.length ? { overlayId, chain: overlayChain } : { overlayId } }));
+                window.dispatchEvent(new Event('onepage-load-images'));
+              }, { overlayId: domId, chain });
+              await page.waitForTimeout(30);
+              await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => resolve())));
+            }
+            const modalRows = endManifest.filter((row) => row.modalId === modalId).map(resolveVectorRow);
+            if (modalRows.length) facts.push(...await readVectorFacts(page, modalRows));
+          }
           const vectorFailures = judgeVectorCoverage(endManifest, facts);
           const vectorArt = await page.locator('[data-device="' + end + '"] svg.vector-art,[data-device="' + end + '"] svg.rect-art').count();
           if (!endManifest.length && vectorArt > 0) vectorFailures.push('manifest-missing');
