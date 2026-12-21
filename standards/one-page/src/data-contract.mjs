@@ -7,6 +7,7 @@ import { fingerprintOf } from './questions.mjs';
 import {
   ancestorsOf,
   productNodes,
+  scopeNodes,
   nodeById,
   sectionNumberOf,
 } from './inventory-walk.mjs';
@@ -79,7 +80,7 @@ export function collectDataFields(inventories, { languages = [] } = {}) {
     const byId = nodeById(inv);
     // 分页属 switch；按分页合同指向的 list 反查 perPage
     const perPageByListId = new Map();
-    for (const n of (inv.nodes || [])) {
+    for (const n of scopeNodes(inv)) {
       if (n.pagination?.kind === 'cards' && n.pagination.list?.id) {
         const raw = n.pagination.perPage;
         perPageByListId.set(n.pagination.list.id, raw && typeof raw === 'object' ? raw[end] : raw);
@@ -659,7 +660,7 @@ export function buildDataContractResult({ inventories, config, languages, baseLa
   const projected = (obligations?.obligations ?? []).filter(row => row.kind === 'panel-data'
     && row.status === 'determined' && row.evidence.projection && row.contract.fields);
   inventories = Object.fromEntries(Object.entries(inventories).map(([end,inventory]) => {
-    const byNodeId = new Map((inventory.nodes ?? []).map((node) => [node.id, node]));
+    const byNodeId = new Map(scopeNodes(inventory).map((node) => [node.id, node]));
     const inferred = projected.filter(row => row.end === end).flatMap(row => row.contract.fields.map(
       binding => inferDataBinding(binding, row.evidence?.projection, row.screen,
         // 清单内能查到的节点按其角色补 target 提示（copy→text、img→image）；查不到的保守留空。

@@ -5,6 +5,7 @@
 // 底缘钉在设计位置向上长。BOTTOM 锚定 margin 上移方案整体废除。
 import { pageDomId } from './locale-variant-dom.mjs';
 import { localeSelector } from './locale-css-fit.mjs';
+import { scopeNodes } from '../inventory-walk.mjs';
 
 const LAYOUT_MODES = new Set(['VERTICAL', 'HORIZONTAL']);
 
@@ -23,7 +24,7 @@ function isInsideInstance(node) {
  * @returns 每个命中 frame 的检测记录（frameId/layout/box/grpBox/children/domIds）。
  */
 export function collectModalFlexFrames({ end, inventory, byId }) {
-  const nodes = byId instanceof Map ? [...byId.values()] : (inventory?.nodes ?? []);
+  const nodes = byId instanceof Map ? [...byId.values()] : scopeNodes(inventory);
   const lookup = byId instanceof Map ? byId : new Map(nodes.map((node) => [node.id, node]));
   const out = [];
   for (const node of nodes) {

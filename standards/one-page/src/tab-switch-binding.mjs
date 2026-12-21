@@ -1,3 +1,5 @@
+import { scopeNodes } from './inventory-walk.mjs';
+
 /**
  * tab/switch 结构对应分析（已确认决定 6/7/10，consumer-assumptions.md A4）：
  *
@@ -39,8 +41,7 @@ const refOf = (node) => node ? { id: node.id, scope: node.scope ?? 'page' } : nu
  * }}
  */
 export function analyzeTabSwitch(inventory, hostOwner, tabRef) {
-  const nodes = [];
-  for (const node of inventory.nodes ?? []) nodes.push(node);
+  const nodes = scopeNodes(inventory);
   for (const set of inventory.attachments?.componentSets ?? []) {
     for (const node of set.nodes ?? []) if (!nodes.some((item) => item.id === node.id)) nodes.push(node);
   }
@@ -169,8 +170,7 @@ export function analyzeTabSwitch(inventory, hostOwner, tabRef) {
  * }}
  */
 export function resolveTabControl(inventory, hostOwner, control, analysis) {
-  const nodes = [];
-  for (const node of inventory.nodes ?? []) nodes.push(node);
+  const nodes = scopeNodes(inventory);
   for (const set of inventory.attachments?.componentSets ?? []) {
     for (const node of set.nodes ?? []) if (!nodes.some((item) => item.id === node.id)) nodes.push(node);
   }
