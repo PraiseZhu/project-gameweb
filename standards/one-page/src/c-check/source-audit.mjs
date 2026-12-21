@@ -182,9 +182,30 @@ export function auditObligations(bytes, meta, config, browser) {
     const ownerNodes = meta.nodes.filter((node) => node.end === row.end && node.nodeId === owner.id
       && (node.scope ?? 'page') === ownerScope);
     const domIds = new Set(ownerNodes.map((node) => node.domId).filter(Boolean));
+    const panelDomIds = new Set();
+    for (const domId of domIds) {
+      const panels = config?.bindings?.[domId]?.pagination?.panels;
+      for (const entry of Array.isArray(panels) ? panels : []) {
+        if (typeof entry === 'string') panelDomIds.add(entry);
+        else if (entry && typeof entry === 'object') {
+          const id = entry.domId ?? (typeof entry.id === 'string' ? entry.id : null);
+          if (id) panelDomIds.add(id);
+        }
+      }
+    }
+    for (const node of meta.nodes) {
+      if (node.end !== row.end) continue;
+      if ((node.panelState && domIds.has(node.panelState.owner)) || domIds.has(node.panelOwnerDomId)) {
+        if (node.domId) panelDomIds.add(node.domId);
+      }
+    }
     return (node) => {
       if (!node) return false;
       if (domIds.has(node.domId)) return true;
+      if (panelDomIds.has(node.domId)) return true;
+      for (const pid of panelDomIds) {
+        if (String(node.domId ?? '').endsWith('-' + pid)) return true;
+      }
       if (domIds.size) {
         for (const domId of domIds) {
           if (String(node.domId ?? '').endsWith('-' + domId)) return true;

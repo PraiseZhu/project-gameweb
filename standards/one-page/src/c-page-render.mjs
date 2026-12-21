@@ -1761,6 +1761,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           const sameSet = inventory.relations.some((row) => row.kind === 'component-set-has-variant' && row.status === 'determined'
             && ref(row.to) === ref(variantRoot) && row.from.id === cs?.id);
           const panelTrace = { end, scope: variantRoot.scope, nodeId: variantRoot.id, role: variantRoot.role ?? null, module: section?.id ?? null, domId: panelId,
+            panelOwnerDomId: id,
             asset: assets.get(variantRoot.id)?.path ?? null, text: null, designBox: variantRoot.pageBox ?? null, ancestors: variantRoot.ancestorIds ?? [] };
           if (hostRef && sameSet && node.pageBox && section) {
             panelTrace.pageDesignBox = instancePageBox(variantRoot, variantRoot, node, originOf);

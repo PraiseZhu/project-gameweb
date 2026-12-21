@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { compileOnePage } from '../../figma-naming/tool/src/onepage/compile.mjs';
 import { buildPage, collectVectorManifest } from '../src/c-page-render.mjs';
 import {
   collectModalAcceptancePlan,
@@ -525,4 +526,81 @@ test('一审 SC4+SC5：不可达弹窗内义务统一 n_a（非空字符串 deta
     });
     assert.ok(out.ok, '不可达弹窗义务 n_a 必须通过正式验收：' + (out.reason ?? ''));
   } finally { rmSync(fx.root, { recursive: true, force: true }); }
+});
+
+
+test('二审 HIGH：可达弹窗内 switch（无 panelState）的 logical-state / variant-action 精确命中 panel-* 与 btn-*-panel-*', () => {
+  const box = (x = 0, y = 0, width = 200, height = 100) => ({ x, y, width, height });
+  const frame = (id, name, children = [], extra = {}) => ({
+    id, name, type: 'FRAME', absoluteBoundingBox: extra.absoluteBoundingBox ?? box(), children, ...extra,
+  });
+  const btn = (id, name, bounds) => frame(id, name, [], { absoluteBoundingBox: bounds });
+  const set = frame('20:1', 'switch/面板', [
+    frame('20:2', 'Property 1=甲', [
+      frame('20:4', 'grp/内容', [btn('20:5', 'btn/选项A@link=demo', box(10, 10, 100, 40))], { absoluteBoundingBox: box(0, 0, 180, 80) }),
+    ], { absoluteBoundingBox: box(0, 0, 180, 80), type: 'COMPONENT', componentProperties: { 'Property 1': { value: '甲' } } }),
+    frame('20:3', 'Property 1=乙', [
+      frame('20:6', 'grp/内容', [btn('20:7', 'btn/选项B@link=demo', box(10, 10, 100, 40))], { absoluteBoundingBox: box(200, 0, 180, 80) }),
+    ], { absoluteBoundingBox: box(200, 0, 180, 80), type: 'COMPONENT', componentProperties: { 'Property 1': { value: '乙' } } }),
+  ], {
+    type: 'COMPONENT_SET', absoluteBoundingBox: box(3000, 0, 400, 100),
+    componentPropertyDefinitions: { 'Property 1': { type: 'VARIANT', defaultValue: '甲', variantOptions: ['甲', '乙'] } },
+  });
+  const sw = frame('30:1', 'switch/面板', [frame('30:2', 'grp/占位', [], { absoluteBoundingBox: box(20, 20, 100, 50) })],
+    { type: 'INSTANCE', componentId: '20:2', absoluteBoundingBox: box(1500, 700, 180, 80) });
+  const modal = frame('10:5', 'modal/说明', [sw], { absoluteBoundingBox: box(1500, 700, 400, 300) });
+  const sec = frame('10:2', 'sec/1-首页', [btn('10:4', 'btn/打开@go=modal/说明', box(100, 100, 120, 40))],
+    { absoluteBoundingBox: box(0, 0, 1920, 1080) });
+  const page = frame('10:1', 'cn_pc', [sec, modal], { absoluteBoundingBox: box(0, 0, 1920, 1080) });
+  const document = { id: '1:2', name: 'Canvas', type: 'CANVAS', children: [page, set] };
+  const scope = { scopeVersion: 'a'.repeat(64), fileVersion: '1', languages: ['cn'], baseLanguage: 'cn' };
+  const config = {
+    links: { demo: { url: 'https://assets.synthetic.io/a' } },
+    bindings: { 'node:30:1': { pagination: { kind: 'panels', panels: ['node:20:2', 'node:20:3'] } } },
+  };
+  const inventory = compileOnePage(document, { config });
+  assert.equal(inventory.ok, true, JSON.stringify(inventory.issues));
+  const obligations = deriveObligations({ scope, inventories: { pc: inventory }, config });
+  const built = buildPage({ baseLanguage: 'cn', ends: ['pc'], manifest: { fonts: [], assets: [] }, pairing: {},
+    inventories: { pc: inventory }, obligations });
+  const metaNodes = built.trace.nodes;
+  const panels = metaNodes.filter((row) => row.domId?.startsWith('panel-'));
+  assert.equal(panels.length, 2, '弹窗内 switch 应产出两个 panel-* trace');
+  assert.ok(panels.every((row) => !row.panelState), 'section=null 的弹窗面板不得写入 panelState（不污染 pixel-scope）');
+  const switchTrace = metaNodes.find((row) => row.nodeId === '30:1');
+  assert.ok(switchTrace?.domId, 'switch 宿主需有 trace domId');
+  assert.ok(panels.every((row) => row.panelOwnerDomId === switchTrace.domId), 'panelTrace 必须写入 panelOwnerDomId');
+  const controls = metaNodes.filter((row) => /btn-.*-panel-/.test(row.domId ?? ''));
+  assert.equal(controls.length, 2, '面板内按钮 domId 应为 btn-*-panel-*');
+  const builtConfig = JSON.parse(JSON.parse(built.files['js/config.js'].match(/JSON\.parse\((.*)\);/)[1]));
+  assert.deepEqual([...builtConfig.bindings[switchTrace.domId].pagination.panels].sort(), panels.map((row) => row.domId).sort());
+  const bytes = Buffer.from(JSON.stringify(obligations));
+  const meta = { nodes: metaNodes, obligations: { digest: obligations.digest, version: obligations.ruleVersion, sha256: byteDigest(bytes) } };
+  const runtime = [
+    { check: 'D08', status: 'pass', target: switchTrace.domId + ':overlay', detail: { owner: switchTrace.domId } },
+    ...controls.map((row) => ({ check: 'D08', status: 'pass', target: row.domId + ':open-link', detail: { actionId: row.domId } })),
+  ];
+  const audited = auditObligations(bytes, meta, builtConfig, runtime);
+  const logical = audited.filter((row) => row.basis && obligations.obligations.find((item) => item.id === row.id)?.kind === 'logical-state');
+  const variants = audited.filter((row) => obligations.obligations.find((item) => item.id === row.id)?.kind === 'variant-action');
+  assert.equal(logical.length, 2);
+  assert.ok(logical.every((row) => row.status === 'pass'), JSON.stringify(logical));
+  assert.deepEqual(logical.flatMap((row) => row.domIds).sort(), panels.map((row) => row.domId).sort());
+  assert.equal(variants.length, 2);
+  assert.ok(variants.every((row) => row.status === 'pass'), JSON.stringify(variants));
+  assert.deepEqual(variants.flatMap((row) => row.domIds).sort(), controls.map((row) => row.domId).sort());
+  const withoutRuntime = auditObligations(bytes, meta, builtConfig, []);
+  assert.ok(withoutRuntime.filter((row) => obligations.obligations.find((item) => item.id === row.id)?.kind === 'variant-action')
+    .every((row) => row.status === 'fail'), '缺运行证据时 variant-action 必须 fail');
+  const controlIds = new Set([...Object.keys(builtConfig.actions).filter((id) => id.includes('-panel-'))]);
+  const missingActionConfig = {
+    ...builtConfig,
+    actions: Object.fromEntries(Object.entries(builtConfig.actions).filter(([id]) => !controlIds.has(id))),
+  };
+  const missingAction = auditObligations(bytes, meta, missingActionConfig, runtime);
+  const missingVariants = missingAction.filter((row) => obligations.obligations.find((item) => item.id === row.id)?.kind === 'variant-action');
+  assert.equal(missingVariants.length, 2);
+  assert.ok(missingVariants.every((row) => row.status === 'fail'), '缺控件动作时 variant-action 必须 fail');
+  const logicalMissingAction = missingAction.filter((row) => obligations.obligations.find((item) => item.id === row.id)?.kind === 'logical-state');
+  assert.ok(logicalMissingAction.every((row) => row.status === 'pass'), '可达弹窗 logical-state 不依赖控件动作，保持 pass');
 });
