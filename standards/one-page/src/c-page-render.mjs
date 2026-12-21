@@ -330,15 +330,15 @@ export function vectorMarkupPainted(markup) {
 
 function vectorNodeVisible(node) {
   if (!VECTOR_NODE_TYPES.has(node?.type) || node.visible === false || node.designVisible === false) return false;
-  if (node.role === 'hot') return false;
   if (['ref', 'invisible', 'slice-child', 'fixed-asset-child'].includes(node.why)) return false;
   if (String(node.scope ?? '').startsWith('component-set:')) return false;
   const box = node.parentBox ?? node.pageBox ?? node.box;
   if (!(box?.w > 0) || !(box?.h > 0)) return false;
   const style = node.style ?? {};
-  const fills = (style.fills ?? []).filter((fill) => fill && fill.visible !== false && (fill.opacity ?? fill.color?.a ?? 1) > 0.01);
-  const stroke = style.strokeWeight > 0 && Boolean(rgb(style.strokeColor));
-  return Boolean(fills.length || stroke || (node.strokeGeometry ?? []).length || (node.fillGeometry ?? []).length && fills.length);
+  const fills = (style.fills ?? []).filter((fill) => fill && fill.visible !== false
+    && (fill.opacity ?? 1) * (fill.color?.a ?? 1) > 0.01);
+  const stroke = style.strokeWeight > 0 && Boolean(rgb(style.strokeColor)) && (style.strokeColor?.a ?? 1) > 0.01;
+  return Boolean(fills.length || stroke);
 }
 
 /**
@@ -2094,8 +2094,9 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       // 豁免只认页内栅格化宿主；组件集整集 asset 是变体底图后备，不代表内部原语已覆盖。
       if ((node.ancestorIds ?? []).some((aid) => coveredAssetIds.has(aid) && !String(nodes.find((entry) => entry.id === aid)?.scope ?? '').startsWith('component-set:'))) continue;
       const style = node.style ?? {};
-      const hasFill = (style.fills ?? []).some((fill) => fill.visible !== false && (fill.opacity ?? fill.color?.a ?? 1) > 0.01);
-      const hasStroke = style.strokeWeight > 0 && Boolean(rgb(style.strokeColor));
+      const hasFill = (style.fills ?? []).some((fill) => fill.visible !== false
+        && (fill.opacity ?? 1) * (fill.color?.a ?? 1) > 0.01);
+      const hasStroke = style.strokeWeight > 0 && Boolean(rgb(style.strokeColor)) && (style.strokeColor?.a ?? 1) > 0.01;
       if (!hasFill && !hasStroke) continue;
       coverageMisses.push(node.id + ' ' + (node.name ?? node.type) + '（' + node.type + '，'
         + (hasFill ? '填充 ' + ((style.fills ?? []).find((fill) => fill.visible !== false)?.type ?? '?') : '')
@@ -2106,7 +2107,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     for (const row of collectVectorManifest(nodes, { end, language: baseLanguage })) {
       const trace = traced.get(row.nodeId);
       if (!trace?.domId) continue;
-      const output = trace.shapeArt ? 'inline-svg' : (trace.rasterPrimitive || trace.asset ? 'file' : 'missing');
+      const output = (trace.shapeArt || trace.hotPaint === 'painted') ? 'inline-svg' : (trace.rasterPrimitive || trace.asset ? 'file' : 'missing');
       const nonempty = output === 'inline-svg' ? row.nonempty : output === 'file';
       vectorManifest.push({ ...row, domId: trace.domId, output, nonempty });
     }

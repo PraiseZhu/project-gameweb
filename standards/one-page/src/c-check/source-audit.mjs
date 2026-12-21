@@ -7,6 +7,7 @@ import { observed } from './static-audit.mjs';
 import { inspectC2Contract } from '../c2-contract.mjs';
 import { normalizePanelBinding } from '../data-contract.mjs';
 import { resolveTabBindings } from '../c-page-render.mjs';
+import { reachableModalIds } from './overlay-reference.mjs';
 
 const identity = ({ end, scope, nodeId }) => JSON.stringify([end, scope, nodeId]);
 const sameRef = (left, right) => left?.id === right.id && left?.scope === right.scope;
@@ -207,10 +208,48 @@ export function auditObligations(bytes, meta, config, browser) {
   };
   const paths = (declaration) => typeof declaration === 'string' ? parseDataPath(declaration).tokens : declaration;
   const fieldPath = (actual, expected) => canonicalJson(actual ?? null) === canonicalJson(expected ?? null);
+  const reachableByEnd = new Map();
+  const reachableOf = (end) => {
+    const key = String(end ?? '');
+    if (!reachableByEnd.has(key)) reachableByEnd.set(key, reachableModalIds(meta, config ?? {}, null, end));
+    return reachableByEnd.get(key);
+  };
+  const modalDomId = (row, scope) => {
+    const text = String(scope ?? '');
+    if (!text.startsWith('modal:')) return null;
+    const id = text.slice('modal:'.length);
+    const modal = meta.nodes.find((node) => node.end === row.end && node.role === 'modal'
+      && (node.nodeId === id || node.scope === text || node.domId === id));
+    return modal?.domId ?? id;
+  };
+  const nodeModalDomId = (row, node) => {
+    if (!node) return null;
+    if (node.role === 'modal') return node.domId;
+    for (const id of [...(node.ancestors ?? [])].reverse()) {
+      const modal = meta.nodes.find((item) => item.end === row.end && item.role === 'modal' && item.nodeId === id);
+      if (modal) return modal.domId;
+    }
+    return modalDomId(row, node.scope);
+  };
   return source.obligations.map((row) => {
     const subject = matches(row,row.subject,{ ownerScoped: ['variant-action','logical-state'].includes(row.kind) });
     const contract = row.contract ?? {};
     const host = matches(row,row.evidence.owner);
+    const obligationModalIds = new Set();
+    for (const scope of [row.subject?.scope, row.evidence?.owner?.scope]) {
+      const modal = modalDomId(row, scope);
+      if (modal) obligationModalIds.add(modal);
+    }
+    for (const node of [...subject, ...host]) {
+      const modal = nodeModalDomId(row, node);
+      if (modal) obligationModalIds.add(modal);
+    }
+    const unreachableModal = [...obligationModalIds].find((id) => !reachableOf(row.end).has(id));
+    if (unreachableModal) {
+      return { id: row.id, basis: row.basis, status: 'n_a',
+        reason: '所在弹层没有可达页面入口，义务不可达：' + unreachableModal,
+        domIds: [], findings: [] };
+    }
     const actionIds = subject.map((node) => node.domId);
     const fieldPaths = [];
     let exact = false;

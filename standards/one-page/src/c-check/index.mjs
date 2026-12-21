@@ -323,7 +323,7 @@ async function auditRound(options, round) {
       obligations = {source:write('obligations.json',obligationBytes),proof};
       for (const entry of proof) {
         findings.push(finding('D13','obligation:'+entry.id,entry.status,
-          entry.status === 'n_a' ? 'B3 确认不适用' : entry));
+          entry.status === 'n_a' ? (entry.reason || 'B3 确认不适用') : entry));
       }
     } catch (error) { findings.push(finding('D13','obligations','fail',error.message)); }
   } else {

@@ -2466,7 +2466,7 @@ test("工作区画板只收合法顶层页面结构，过滤画板外游离草�
     ...extra,
   });
   const board = node("board", "FRAME", "cn_pc", [
-    node("s1", "FRAME", "sec/1-首屏", [node("s1-copy", "TEXT", "首屏文案")], { box: { x: 0, y: 0, width: 750, height: 1000 } }),
+    node("s1", "FRAME", "sec/1-首屏", [node("s1-copy", "TEXT", "首屏文案", [], { style: { fontFamily: "Fixture", fontWeight: 400, fontSize: 16 } })], { box: { x: 0, y: 0, width: 750, height: 1000 } }),
     node("nav", "FRAME", "nav/顶栏", [], { box: { x: 0, y: 0, width: 750, height: 60 } }),
     node("footer", "FRAME", "footer/页脚", [], { box: { x: 0, y: 1000, width: 750, height: 80 } }),
     node("bg", "FRAME", "bg/背景", [], { box: { x: 0, y: 0, width: 750, height: 1080 } }),
@@ -2487,6 +2487,8 @@ test("工作区画板只收合法顶层页面结构，过滤画板外游离草�
     assert.equal(ids.has(stray), false, "工作台游离节点不得进页面流：" + stray);
   }
   assert.equal(inv.attachments.modals.some((item) => item.id === "modal"), true);
+  const boardCheck = validateInventory(inv, board);
+  assert.equal(boardCheck.ok, true, boardCheck.problems.join("\n"));
 
   const normal = node("page", "FRAME", "页面内容", [
     node("s1", "FRAME", "sec/1-首屏", [], { box: { x: 0, y: 0, width: 3840, height: 800 } }),

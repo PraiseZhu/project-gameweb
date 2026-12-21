@@ -116,10 +116,12 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
     const sections = page.filter((node) => node.role === 'sec');
     const relations = (inventory.relations ?? []).filter((row) => row.status === 'determined');
     const sourceSection = (node) => node?.role === 'sec' ? node : node && ancestorsOf(node,byId).find((parent) => parent.role === 'sec');
+    const sourceModal = (node) => node?.role === 'modal' ? node : node && ancestorsOf(node,byId).find((parent) => parent.role === 'modal');
+    const sourceHost = (node) => sourceSection(node) ?? sourceModal(node);
     const variant = (node) => relations.find((row) => row.kind === 'instance-uses-variant' && row.from.id === node.id)?.to;
     const variantSets = new Map((inventory.attachments?.componentSets ?? []).map((set) => [set.id,set]));
     const sourceOf = (node) => variant(node) ?? ref(node);
-    const add = (kind, node, status, evidence, contract = null, screen = sourceSection(node), discriminator = null) => {
+    const add = (kind, node, status, evidence, contract = null, screen = sourceHost(node), discriminator = null) => {
       const subject = ref(node);
       const id = kind + ':' + sha256Hex([end,subject,discriminator]).slice(0,24);
       const confirmation = config.dataContract?.obligations?.[id];
@@ -357,7 +359,7 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
       for (const panelRef of panelRefs) {
         const panel = byId.get(panelRef.id);
         if (!panel) {
-          add('logical-state',owner,'needs_b2',{panel:panelRef},null,sourceSection(owner),panelRef.id);
+          add('logical-state',owner,'needs_b2',{panel:panelRef},null,sourceHost(owner),panelRef.id);
           continue;
         }
         const logicalKey = keyOfPanel(panel.id);
@@ -368,7 +370,7 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
           activator:owner.role === 'dropmenu' ? {kind:'toggle',control:ref(owner)}
             : tab ? {kind:'tab',control:ref(tab)} : {kind:'pagination',owner:ref(owner)} };
         const stable = Boolean(logicalKey && keys.get(logicalKey)?.length === 1 && panelRefs.some((item) => item.id === defaultId));
-        add('logical-state',panel,stable ? 'determined' : 'needs_b2',state,stable ? state : null,sourceSection(owner),owner.id);
+        add('logical-state',panel,stable ? 'determined' : 'needs_b2',state,stable ? state : null,sourceHost(owner),owner.id);
         const content = nested(nodes,panel).filter(visible);
         const declaredFields = content.filter((node) => node.bindings?.field || node.dataBinding || node.params?.field || node.params?.data);
         const fields = (state.initial && defaultFields.length ? defaultFields : declaredFields)
@@ -382,7 +384,7 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
           const candidates = content.filter((node) => possible.includes(node) || needs && ['copy','img','btn','hot'].includes(node.role));
           const projection = needs ? panelBindingProjection(nested(nodes,panel).filter(node => node.designVisible !== false && node.visible !== false),defaultFields) : null;
           add('panel-data',panel, needs ? 'needs_b2' : fields.length ? 'determined' : 'not_applicable',
-            {...state,candidates:candidates.map(ref),fields,...(projection ? {projection} : {})},!needs && fields.length ? {fields} : null,sourceSection(owner),owner.id);
+            {...state,candidates:candidates.map(ref),fields,...(projection ? {projection} : {})},!needs && fields.length ? {fields} : null,sourceHost(owner),owner.id);
         }
         for (const control of content.filter((node) => ['btn','hot'].includes(node.role) && !insideButton(node))) {
           const from = control.action ? control : byId.get(variant(control)?.id);
@@ -429,7 +431,7 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
           add('variant-action',control,declared ? 'determined' : 'needs_b2',
             {...state,identity:sourceOf(control),action:safe ? action : null,...(choices ? {choices} : {}),
               ...(menuSelect ? {menuSelect} : {}),...tabEvidence},
-            declared,sourceSection(owner),[owner.id,panel.id]);
+            declared,sourceHost(owner),[owner.id,panel.id]);
         }
       }
     }
@@ -449,10 +451,15 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
         return (set.variants || []).some((item) => item.id === node.componentId)
           || (set.nodes || []).some((item) => item.id === node.componentId && item.type === 'COMPONENT');
       };
+      const indicatorHost = sourceHost(indicator);
       const paginationCandidates = definition ? scopeVisible.filter(node => node.pagination?.kind === 'panels'
         && node.pagination.panels.some(panel => panel.scope === indicator.scope && indicator.ancestorIds?.includes(panel.id))
         && variant(node)?.scope === indicator.scope)
-        : scopeVisible.filter(node => node.pagination && sourceSection(node)?.id === sourceSection(indicator)?.id);
+        : scopeVisible.filter(node => {
+          if (!node.pagination || !indicatorHost) return false;
+          const host = sourceHost(node);
+          return Boolean(host && host.id === indicatorHost.id && host.scope === indicatorHost.scope);
+        });
       const seen = new Set();
       const candidates = [];
       for (const node of paginationCandidates) {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { collectVectorManifest } from '../src/c-page-render.mjs';
+import { buildPage, collectVectorManifest } from '../src/c-page-render.mjs';
 import {
   collectModalAcceptancePlan,
   judgeModalAcceptance,
@@ -101,18 +101,18 @@ test('SC2 planFullscreenDialogs 全屏目标改校验实底 #0a0b10，judgeFulls
 });
 
 // ── SC3：矢量清单排除透明热区与跳过原因节点，真实可见矢量继续收录 ─────
-test('SC3 collectVectorManifest 排除 hot/ 热区与 ref/invisible/slice-child/fixed-asset-child', () => {
+test('SC3 collectVectorManifest 排除透明 hot 与 ref/invisible/slice-child/fixed-asset-child', () => {
   const vector = (id, extra = {}) => ({
     id, type: 'VECTOR', scope: 'page', parentId: 'sec', visible: true,
     parentBox: { x: 0, y: 0, w: 24, h: 24 }, localSize: { w: 24, h: 24 },
     style: { fills: [{ type: 'SOLID', color: { r: 0, g: 0, b: 0 }, opacity: 1, visible: true }] },
-    fillGeometry: [{ path: 'M0 0L24 0L24 24L0 24Z', windingRule: 'NONZERO' }],
+    fillGeometry: [{ path: 'M0 0L24 0L24 24Z', windingRule: 'NONZERO' }],
     ...extra,
   });
   const nodes = [
     { id: 'sec', role: 'sec', scope: 'page', type: 'FRAME', parentBox: { x: 0, y: 0, w: 200, h: 200 } },
     vector('real'),
-    vector('hot-zone', { role: 'hot' }),
+    vector('hot-zone', { role: 'hot', style: { fills: [{ type: 'SOLID', color: { r: 0, g: 0, b: 0, a: 0 }, opacity: 1, visible: true }] } }),
     vector('ref-node', { why: 'ref' }),
     vector('invisible-node', { why: 'invisible' }),
     vector('slice-node', { why: 'slice-child' }),
@@ -304,6 +304,8 @@ test('复审 MEDIUM：D13 variant-action / logical-state 按 evidence.owner 隔�
     return { bytes, meta: { digest: source.digest, version: source.ruleVersion, sha256: byteDigest(bytes) } };
   };
   const metaNodes = [
+    { end: 'pc', scope: 'page', nodeId: 'open-modal', domId: 'dom-open-modal', role: 'btn', ancestors: [] },
+    { end: 'pc', scope: 'modal:m1', nodeId: 'm1', domId: 'dom-m1', role: 'modal', ancestors: [] },
     { end: 'pc', scope: 'page', nodeId: 'dm', domId: 'dom-dm-page', role: 'dropmenu', ancestors: [] },
     { end: 'pc', scope: 'modal:m1', nodeId: 'dm', domId: 'dom-dm-modal', role: 'dropmenu', ancestors: ['m1'] },
     { end: 'pc', scope: 'component-set:set-1', nodeId: 'row-a', domId: 'leaf-dom-dm-page', role: 'btn', ancestors: [], panelState: { value: 'on' } },
@@ -318,7 +320,10 @@ test('复审 MEDIUM：D13 variant-action / logical-state 按 evidence.owner 隔�
   const vBytes = makeBytes([variantRow]);
   const vMeta = { obligations: vBytes.meta, nodes: metaNodes };
   const vConfig = {
-    actions: { 'leaf-dom-dm-page': { type: 'open-link', key: 'demo' } },
+    actions: {
+      'dom-open-modal': { type: 'open-modal', targets: ['dom-m1'] },
+      'leaf-dom-dm-page': { type: 'open-link', key: 'demo' },
+    },
     links: { demo: 'https://assets.synthetic.io/a' },
   };
   const vBrowser = [{ status: 'pass', target: 'leaf-dom-dm-page:open-link' }];
@@ -396,4 +401,128 @@ test('SC5 传递可达集合与 unreachableParent：多层嵌套链可达，不�
   assert.equal(skipped.skipped, true);
   assert.equal(skipped.reason, 'unreachable-parent');
   assert.deepEqual(judgeModalAcceptance(skipped), []);
+});
+
+
+// ── 一审新增：painted hot 矢量可见性、弹窗跨宿主隔离、不可达弹窗义务 n_a ──
+test('一审 SC3：透明 hot 不进矢量清单；painted hot 保留并输出 inline-svg', () => {
+  const rect = (x, y, w, h) => ({ x, y, w, h });
+  const font = { sha256: '9'.repeat(64), faces: ['Face/400'], path: 'css/font/' + '9'.repeat(64) + '.woff2' };
+  const screen = {
+    id: 's1', role: 'sec', type: 'FRAME', name: 'sec/1', label: '1', status: 'determined', scope: 'page',
+    parentId: null, box: rect(0, 0, 750, 1624), parentBox: rect(0, 0, 750, 1624), pageBox: rect(0, 0, 750, 1624), ancestorIds: [],
+  };
+  const hotBase = {
+    role: 'hot', type: 'RECTANGLE', name: 'hot/视频播放区域', status: 'determined', scope: 'page',
+    parentId: 's1', box: rect(100, 100, 640, 360), parentBox: rect(100, 100, 640, 360), pageBox: rect(100, 100, 640, 360),
+    ancestorIds: ['s1'], action: { type: 'play-video', key: 'pv', targets: [] },
+  };
+  const clearHot = {
+    ...hotBase, id: 'hot-clear',
+    style: {
+      fills: [{ type: 'SOLID', visible: true, opacity: 1, color: { r: 0, g: 0, b: 0, a: 0 } }],
+      strokeWeight: 2, strokeColor: { r: 1, g: 1, b: 1, a: 0 },
+    },
+  };
+  const paintedHot = {
+    ...hotBase, id: 'hot-painted',
+    style: {
+      fills: [{ type: 'SOLID', visible: true, opacity: 1, color: { r: 0.19, g: 0.19, b: 0.19, a: 1 } }],
+      strokeWeight: 1, strokeColor: { r: 1, g: 1, b: 1, a: 1 }, strokeAlign: 'INSIDE',
+    },
+  };
+  const manifest = collectVectorManifest([screen, clearHot, paintedHot], { end: 'pc', language: 'cn' });
+  assert.deepEqual(manifest.map((row) => row.nodeId), ['hot-painted'], '透明 hot 不得进入清单，painted hot 必须保留');
+  assert.equal(manifest[0].nonempty, true);
+  const inv = { nodes: [screen, clearHot, paintedHot], attachments: {}, fonts: { resources: { face: { digest: 'sha256:' + font.sha256, axes: { wght: { min: 100, max: 900 } } } } }, relations: [] };
+  const built = buildPage({ baseLanguage: 'cn', ends: ['pc'], manifest: { fonts: [font], assets: [] }, pairing: {}, inventories: { pc: inv } });
+  const row = (built.trace.vectorManifest ?? []).find((item) => item.nodeId === 'hot-painted');
+  assert.ok(row, 'rendered vectorManifest 必须包含 painted hot');
+  assert.equal(row.output, 'inline-svg');
+  assert.equal(row.nonempty, true);
+  assert.equal((built.trace.vectorManifest ?? []).some((item) => item.nodeId === 'hot-clear'), false);
+  assert.match(built.files['cn.html'], /<svg class="art rect-art"/);
+});
+
+test('一审 SC4：跨两个无关弹窗的 indicator 不会错配彼此分页 switch，modal 义务 screen 归属宿主', () => {
+  const scope = { scopeVersion: 'a'.repeat(64), fileVersion: '1', languages: ['cn'], baseLanguage: 'cn' };
+  const modalScope = (id) => 'modal:' + id;
+  const m1 = { id: 'm1', scope: modalScope('m1'), role: 'modal', status: 'determined', type: 'FRAME', parentId: null };
+  const m2 = { id: 'm2', scope: modalScope('m2'), role: 'modal', status: 'determined', type: 'FRAME', parentId: null };
+  const panel = (id, setId) => ({
+    id, scope: 'component-set:' + setId, role: null, status: 'determined', type: 'COMPONENT', parentId: setId,
+    name: 'Property 1=on',
+  });
+  const switchNode = (id, modalId, panelId, setId) => ({
+    id, scope: modalScope(modalId), role: 'switch', status: 'determined', type: 'INSTANCE', parentId: modalId,
+    ancestorIds: [modalId], pagination: { kind: 'panels', panels: [{ id: panelId, scope: 'component-set:' + setId }] },
+  });
+  const indicator = (id, modalId) => ({
+    id, scope: modalScope(modalId), role: 'ind', status: 'determined', type: 'FRAME', parentId: modalId,
+    ancestorIds: [modalId], indicatorMode: 'interactive',
+  });
+  const p1 = panel('panel1', 'set1');
+  const p2 = panel('panel2', 'set2');
+  const sw1 = switchNode('sw1', 'm1', 'panel1', 'set1');
+  const sw2 = switchNode('sw2', 'm2', 'panel2', 'set2');
+  const ind1 = indicator('ind1', 'm1');
+  const ind2 = indicator('ind2', 'm2');
+  const inventory = {
+    nodes: [{ id: 'sec', scope: 'page', role: 'sec', label: '1', status: 'determined', type: 'FRAME', parentId: null }],
+    relations: [],
+    attachments: {
+      modals: [
+        { id: 'm1', nodes: [m1, sw1, ind1, p1] },
+        { id: 'm2', nodes: [m2, sw2, ind2, p2] },
+      ],
+    },
+  };
+  const derived = deriveObligations({ scope, inventories: { pc: inventory }, config: {} });
+  const indicatorRows = derived.obligations.filter((row) => row.kind === 'indicator');
+  const ownersOf = (id) => indicatorRows.find((row) => row.subject.id === id)?.evidence.owners.map((ref) => ref.id).sort();
+  assert.deepEqual(ownersOf('ind1'), ['sw1'], 'ind1 只能归属 modal:m1 的 switch');
+  assert.deepEqual(ownersOf('ind2'), ['sw2'], 'ind2 只能归属 modal:m2 的 switch');
+  assert.equal(indicatorRows.find((row) => row.subject.id === 'ind1')?.screen?.id, 'm1');
+  assert.equal(indicatorRows.find((row) => row.subject.id === 'ind2')?.screen?.id, 'm2');
+  const logicalRows = derived.obligations.filter((row) => row.kind === 'logical-state');
+  assert.ok(logicalRows.some((row) => row.evidence.owner.id === 'sw1' && row.screen?.id === 'm1'));
+  assert.ok(logicalRows.some((row) => row.evidence.owner.id === 'sw2' && row.screen?.id === 'm2'));
+});
+
+test('一审 SC4+SC5：不可达弹窗内义务统一 n_a（非空字符串 detail）并通过 checkSinglePageEntry', () => {
+  const rows = [
+    { id: 'logical:modal', basis: 'b1', status: 'determined', kind: 'logical-state', end: 'pc',
+      subject: { id: 'panel1', scope: 'component-set:set1' },
+      evidence: { owner: { id: 'dm1', scope: 'modal:m1' } },
+      contract: { logicalKey: 'on', activator: { kind: 'toggle', control: { id: 'dm1', scope: 'modal:m1' } }, panel: { id: 'panel1', scope: 'component-set:set1' } } },
+    { id: 'variant:modal', basis: 'b2', status: 'determined', kind: 'variant-action', end: 'pc',
+      subject: { id: 'row-a', scope: 'component-set:set1' },
+      evidence: { owner: { id: 'dm1', scope: 'modal:m1' } },
+      contract: { action: { type: 'open-link', key: 'demo', url: 'https://assets.synthetic.io/a' } } },
+  ];
+  const body = { ruleVersion: OBLIGATIONS_RULE, obligations: rows };
+  const source = { ...body, digest: sha256Hex(body) };
+  const bytes = Buffer.from(JSON.stringify(source));
+  const meta = {
+    obligations: { digest: source.digest, version: source.ruleVersion, sha256: byteDigest(bytes) },
+    nodes: [{ end: 'pc', role: 'modal', domId: 'dom-m1', nodeId: 'm1', scope: 'modal:m1' }],
+  };
+  const proof = auditObligations(bytes, meta, { language: 'cn', actions: {}, links: {} }, []);
+  assert.equal(proof.length, 2);
+  for (const row of proof) {
+    assert.equal(row.status, 'n_a');
+    assert.equal(typeof row.reason, 'string');
+    assert.ok(row.reason.trim());
+    assert.match(row.reason, /dom-m1/);
+  }
+  const fixtureProof = rows.map((row) => ({ id: row.id, basis: row.basis, status: 'n_a',
+    reason: '所在弹层没有可达页面入口，义务不可达：m1', domIds: [], findings: [] }));
+  const fx = buildAcceptanceFixture({ obligationRows: rows, obligationProof: fixtureProof });
+  try {
+    const out = checkSinglePageEntry(fx.stageRecord, {
+      expectedStage: 'C', expectedOutputVersion: fx.checkVersion,
+      pagePack: fx.pack, pageVersion: fx.pageVersion, scopeVersion: fx.scopeVersion,
+    });
+    assert.ok(out.ok, '不可达弹窗义务 n_a 必须通过正式验收：' + (out.reason ?? ''));
+  } finally { rmSync(fx.root, { recursive: true, force: true }); }
 });
