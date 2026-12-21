@@ -124,7 +124,9 @@ export function resolveActionHostModal(meta, actionId) {
     }
     const container = current.hiddenOverlay?.container;
     if (typeof container === 'string' && container) {
-      const owner = sameEnd((row) => row.domId === container);
+      const containerBase = container.endsWith('-expanded') ? container.slice(0, -'-expanded'.length) : container;
+      const owner = sameEnd((row) => row.domId === container)
+        ?? (containerBase !== container ? sameEnd((row) => row.domId === containerBase) : null);
       if (owner) directOwners.push(owner);
     }
     const opener = current.hiddenOverlay?.opener;

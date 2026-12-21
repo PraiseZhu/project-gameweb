@@ -2672,13 +2672,18 @@ export async function readVectorFacts(page, manifest, options = {}) {
     const face = host?.closest('[data-variant-value]') ?? null;
     const stateHost = face?.closest('[data-state]') ?? null;
     const dormant = Boolean(face && stateHost && face.dataset.variantValue !== stateHost.dataset.state);
-    const modal = host?.closest('[data-overlay]');
+    const modal = host?.closest('[data-overlay]:not([data-menu])') ?? null;
     const screen = host?.closest('[data-screen]');
     const offscreen = Boolean(screen && !screen.classList.contains('is-current') && !modal);
     const opened = !row.modalId || Boolean(modal && !modal.hidden);
     if (row.output === 'file') {
+      const hiddenOverlayAncestor = host?.parentElement?.closest('[data-overlay]:not([data-menu])[hidden]') ?? null;
       const ancestor = host?.parentElement?.closest('[hidden],[inert]') ?? null;
-      const hiddenAncestor = Boolean(ancestor && ancestor !== modal);
+      const hiddenAncestor = Boolean(
+        ancestor
+        && !ancestor.matches('[data-overlay]:not([data-menu])')
+        && (!hiddenOverlayAncestor || hiddenOverlayAncestor === modal),
+      );
       const img = host?.matches?.('img') ? host : (host?.querySelector('img.art,img.cover,img.raster-art,img') ?? null);
       const box = (img ?? host)?.getBoundingClientRect();
       const src = img?.getAttribute('src')?.trim() || '';
@@ -2781,6 +2786,35 @@ export async function collectVectorFactsByModal(page, endManifest, meta, end, op
     }, { overlayId: domId, chain });
     await page.waitForTimeout(30);
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => resolve())));
+    const openedOk = await page.evaluate(({ overlayId, chain: overlayChain, targetEnd }) => {
+      const ids = [...overlayChain, overlayId];
+      for (const id of ids) {
+        const el = document.getElementById(id);
+        if (!el || el.hidden) return false;
+        const device = el.closest('[data-device]');
+        if (device && device.getAttribute('data-device') !== targetEnd) return false;
+      }
+      const target = document.getElementById(overlayId);
+      if (!target) return false;
+      const hiddenParentOverlay = target.parentElement?.closest('[data-overlay]:not([data-menu])[hidden]');
+      return !hiddenParentOverlay;
+    }, { overlayId: domId, chain, targetEnd: end });
+    if (!openedOk) {
+      for (const row of modalRows) {
+        facts.push({
+          nodeId: row.nodeId,
+          domId: null,
+          modalId: row.modalId,
+          present: false,
+          transparent: false,
+          visible: false,
+          dormant: false,
+          opened: false,
+          offscreen: false,
+        });
+      }
+      continue;
+    }
     facts.push(...await readVectorFacts(page, modalRows, options));
   }
   return facts;
@@ -2814,15 +2848,22 @@ export function menuHitFindings(plan, fact, viewportLabel) {
       if (spec.action?.type !== 'menu-select' || reportedSelects.has(spec.id)) continue;
       reportedSelects.add(spec.id);
       const row = selectById.get(spec.id);
+      const matchedProblems = [...menuProblems, ...itemProblemsOf(spec.id)];
+      const ok = Boolean(row?.ok) && matchedProblems.length === 0;
       if (row) {
-        add(viewportLabel + ':' + row.id + ':menu-select', Boolean(row.ok), { ...row, actionId: row.id });
+        add(viewportLabel + ':' + row.id + ':menu-select', ok, {
+          ...row,
+          ok,
+          actionId: row.id,
+          ...(matchedProblems.length ? { problems: matchedProblems } : {}),
+        });
       } else {
         add(viewportLabel + ':' + spec.id + ':menu-select', false, {
           id: spec.id,
           actionId: spec.id,
           ok: false,
           checked: false,
-          problems: [...menuProblems, ...itemProblemsOf(spec.id)],
+          problems: matchedProblems,
         });
       }
     }
