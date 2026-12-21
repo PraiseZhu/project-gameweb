@@ -11,6 +11,7 @@ import { buildStageRecord } from '../stage-record.mjs';
 import { auditStatic, finding, usesData } from './static-audit.mjs';
 import { auditObligations, auditSource, handoffObligations } from './source-audit.mjs';
 import { auditBrowser, planFullscreenDialogs } from './browser-audit.mjs';
+import { reachableModalIds } from './overlay-reference.mjs';
 import { assertSeparated, CHECKS, inputBinding, readRegular, REPORT, SINGLE_PAGE, summarizeChecks } from './evidence.mjs';
 import { runRepairLoop } from './repair-loop.mjs';
 import { criticalModules, pixelScope, targetRegion } from './pixel-scope.mjs';
@@ -295,9 +296,7 @@ async function auditRound(options, round) {
       const domId = id.endsWith('-toggle') ? id.slice(0, -'-toggle'.length) : id;
       const node = (meta.nodes ?? []).find((row) => row.domId === domId);
       const host = (node?.ancestors ?? []).map((nodeId) => (meta.nodes ?? []).find((row) => row.end === node?.end && row.nodeId === nodeId && row.role === 'modal')).filter(Boolean).at(-1);
-      const opensHost = (item) => item?.type === 'open-modal' && ((item.targets ?? []).includes(host?.domId)
-        || Object.values(item.langTargets ?? {}).includes(host?.domId));
-      const reachable = !host || Object.values(config.actions).some(opensHost);
+      const reachable = !host || reachableModalIds(meta, config, null, node?.end).has(host.domId);
       findings.push(reachable
         ? finding('D08', id + ':action', 'not_run', '未能进入并实测已声明动作：' + action.type)
         : finding('D08', id + ':action', 'n_a', '所在弹层没有打开它的动作，控件不可达：' + host.domId));

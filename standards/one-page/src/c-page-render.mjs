@@ -330,6 +330,8 @@ export function vectorMarkupPainted(markup) {
 
 function vectorNodeVisible(node) {
   if (!VECTOR_NODE_TYPES.has(node?.type) || node.visible === false || node.designVisible === false) return false;
+  if (node.role === 'hot') return false;
+  if (['ref', 'invisible', 'slice-child', 'fixed-asset-child'].includes(node.why)) return false;
   if (String(node.scope ?? '').startsWith('component-set:')) return false;
   const box = node.parentBox ?? node.pageBox ?? node.box;
   if (!(box?.w > 0) || !(box?.h > 0)) return false;

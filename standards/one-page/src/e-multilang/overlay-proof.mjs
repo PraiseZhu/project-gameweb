@@ -157,6 +157,7 @@ async function proveOneOverlay({ browser, origin, lang, entry, meta, write }) {
           .filter((row) => row.modalId === entry.overlayId || row.nodeId === entry.nodeId);
         const enforced = [];
         for (const row of plan) {
+          if (row.unreachableParent) continue;
           if (await page.locator('#' + row.openerDomId).count() !== 1) continue;
           const observation = await probeModalEntry(page, row, meta, entry.viewport);
           const failures = judgeModalAcceptance(observation);

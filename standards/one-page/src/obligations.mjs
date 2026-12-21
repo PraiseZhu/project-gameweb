@@ -3,7 +3,7 @@ import { LANG_CODES } from './validate-inputs.mjs';
 import { allNodesOf } from '../../figma-naming/tool/src/inventory.mjs';
 import { canonicalJson, sha256Hex } from './canonical.mjs';
 import { parseDataPath } from '../../figma-naming/tool/src/onepage/paths.mjs';
-import { ancestorsOf } from './inventory-walk.mjs';
+import { ancestorsOf, scopeNodes } from './inventory-walk.mjs';
 import { analyzeTabSwitch, resolveTabControl, TAB_VARIANT_MISMATCH } from './tab-switch-binding.mjs';
 import { langCodeOf, localeOfSelfName } from '../../figma-naming/tool/src/onepage/language-selfnames.mjs';
 
@@ -112,6 +112,7 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
     const nodes = allNodesOf(inventory);
     const byId = new Map(nodes.map((node) => [node.id,node]));
     const page = (inventory.nodes ?? []).filter(visible);
+    const scopeVisible = scopeNodes(inventory).filter(visible);
     const sections = page.filter((node) => node.role === 'sec');
     const relations = (inventory.relations ?? []).filter((row) => row.status === 'determined');
     const sourceSection = (node) => node?.role === 'sec' ? node : node && ancestorsOf(node,byId).find((parent) => parent.role === 'sec');
@@ -343,7 +344,7 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
       }
       return refs;
     };
-    for (const owner of page.filter((node) => node.pagination?.kind === 'panels' || node.role === 'dropmenu')) {
+    for (const owner of scopeVisible.filter((node) => node.pagination?.kind === 'panels' || node.role === 'dropmenu')) {
       const source = variant(owner);
       const set = variantSets.get(source?.componentSetId);
       const menuDyn = owner.role === 'dropmenu' ? dropmenuDynRefs(owner, set) : [];
@@ -387,7 +388,7 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
           const from = control.action ? control : byId.get(variant(control)?.id);
           // 语言行（lang-option 自称表认出的 / 人工指定 locale 的）：subject 是展平页实例，
           // 而变体内控件是组件集叶子；先按展平引用反查，再按叶子 id 回退。
-          const flattenedSubject = owner.role === 'dropmenu' ? flattenedRef(owner.id, control.id) : null;
+          const flattenedSubject = owner.role === 'dropmenu' ? flattenedRef(owner.id, control.id, owner.scope ?? 'page') : null;
           const language = owner.role === 'dropmenu' && obligations.find(row => row.end === end
             && row.kind === 'language-action' && row.status === 'determined'
             && ((flattenedSubject && row.subject.id === flattenedSubject.id && row.subject.scope === flattenedSubject.scope)
@@ -448,10 +449,10 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
         return (set.variants || []).some((item) => item.id === node.componentId)
           || (set.nodes || []).some((item) => item.id === node.componentId && item.type === 'COMPONENT');
       };
-      const paginationCandidates = definition ? page.filter(node => node.pagination?.kind === 'panels'
+      const paginationCandidates = definition ? scopeVisible.filter(node => node.pagination?.kind === 'panels'
         && node.pagination.panels.some(panel => panel.scope === indicator.scope && indicator.ancestorIds?.includes(panel.id))
         && variant(node)?.scope === indicator.scope)
-        : page.filter(node => node.pagination && sourceSection(node)?.id === sourceSection(indicator)?.id);
+        : scopeVisible.filter(node => node.pagination && sourceSection(node)?.id === sourceSection(indicator)?.id);
       const seen = new Set();
       const candidates = [];
       for (const node of paginationCandidates) {
@@ -459,7 +460,7 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
         seen.add(node.id);
         candidates.push(node);
       }
-      if (definition) for (const node of page) {
+      if (definition) for (const node of scopeVisible) {
         if (!inSet(node) || seen.has(node.id)) continue;
         seen.add(node.id);
         candidates.push(node);
@@ -468,9 +469,9 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
         {owner:ownerRef ?? null,mode,owners:candidates.map(ref)},
         owner?.pagination && mode ? {owner:ownerRef,mode} : null);
     }
-    for (const list of page.filter((node) => node.dataBinding?.kind === 'list')) {
-      const descendants = nested(page,list);
-      const owner = page.find((node) => node.pagination?.list?.id === list.id);
+    for (const list of scopeVisible.filter((node) => node.dataBinding?.kind === 'list')) {
+      const descendants = nested(scopeVisible,list);
+      const owner = scopeVisible.find((node) => node.pagination?.list?.id === list.id);
       // evidence 里记录每个空态节点的宿主变体（变体画法时），校验时按 facts 成对校验 node 与 variant。
       const empty = relations.filter((row) => row.kind === 'empty' && [list.id,owner?.id].includes(row.to.id)).map((row) => {
         const emptyNode = byId.get(row.from.id);
@@ -568,7 +569,7 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
       const owner = row.evidence?.owner;
       const inventory = byEndInventory.get(row.end);
       if (!leafId || !owner?.id || !inventory) continue;
-      const subjectRef = flattenedRef(owner.id, leafId);
+      const subjectRef = flattenedRef(owner.id, leafId, owner.scope ?? 'page');
       const flatNode = allNodesOf(inventory).find((node) => node.id === subjectRef.id && (node.scope ?? 'page') === subjectRef.scope);
       const subject = flatNode ? { id: flatNode.id, scope: flatNode.scope ?? 'page' } : subjectRef;
       candidates.push({ row, subject, language: row.contract.action.language, key: languageLinkKey(subject), inventory });

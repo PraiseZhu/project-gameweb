@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import { foregroundPieceBoxes, hasHiddenPaginationEvidence, pixelScope } from './pixel-scope.mjs';
 import { auditPaging, observeIndicatorCount } from './pagination-audit.mjs';
 import { fullscreenModal, soleCornerClose, visibleBackdrop } from '../c-page-render.mjs';
-import { collectModalAcceptancePlan, compositeOverlayReference, judgeModalAcceptance, judgeVectorCoverage, overlayPlacement } from './overlay-reference.mjs';
+import { collectModalAcceptancePlan, compositeOverlayReference, judgeModalAcceptance, judgeVectorCoverage, overlayPlacement, sameColor, MODAL_ACCEPTANCE_RULE } from './overlay-reference.mjs';
 
 export const ASSET_MEDIA_TYPES = Object.freeze({ svg: 'image/svg+xml', webp: 'image/webp', png: 'image/png' });
 
@@ -47,8 +47,8 @@ export function planFullscreenDialogs(inventories) {
       const row = group.targets.get(targetKey) ?? {
         scope: target.scope ?? modal.scope, targetNodeId: target.id,
         needsClose: Boolean(soleCornerClose(children, modal, childrenOf)),
-        // issue #237 决办：所有弹窗统一 60% 黑色遮罩，不依赖设计稿，核验不再有「稿上自带遮罩」豁免
-        needsScrim: true, openers: [],
+        // issue #237 决办：普通弹窗统一 60% 黑色遮罩；全屏弹窗按 modal-policy 用实底 #0a0b10，不叠第二层遮罩。
+        needsScrim: false, needsFullscreenBackdrop: true, openers: [],
       };
       if (!row.openers.some((item) => (item.id ?? item) === opener.id)) row.openers.push({ id: opener.id, scope: opener.scope });
       group.targets.set(targetKey, row);
@@ -84,6 +84,13 @@ export function judgeFullscreenDialogs(groups, observed) {
       if (!fact.domFullscreen || !fact.metaFullscreen) failures.push(target.targetNodeId + ':fullscreen');
       if (target.needsScrim && (!fact.scrim || !(fact.alpha >= 0.55 && fact.alpha <= 0.65))) failures.push(target.targetNodeId + ':scrim');
       if (target.needsScrim && fact.scrimCovers === false) failures.push(target.targetNodeId + ':scrim-cover');
+      if (target.needsFullscreenBackdrop) {
+        if (!fact.backdrop || !sameColor(fact.backdrop, MODAL_ACCEPTANCE_RULE.fullscreenBackdrop)) {
+          failures.push(target.targetNodeId + ':fullscreen-backdrop');
+        }
+        if (fact.scrimCovers === false) failures.push(target.targetNodeId + ':scrim-cover');
+        if (fact.contentStayed === false) failures.push(target.targetNodeId + ':content');
+      }
       // issue #236 决办：弹窗内容必须按 modal 帧设计尺寸布局，核验相对视口的绝对位置，防止收缩后居中偏移
       if (fact.contentPosition && !fact.contentPosition.ok) failures.push(target.targetNodeId + ':position');
       if (target.needsClose && (!fact.close || fact.anchored === false)) failures.push(target.targetNodeId + ':close');
@@ -2473,18 +2480,27 @@ async function revealOpener(page, row, meta) {
 /** 从真实触发按钮打开弹窗并采集关闭 / 滚动 / resize / 切端 / 切语言事实。 */
 export async function probeModalEntry(page, row, meta, viewport) {
   if (row?.deferred) return { skipped: true, plan: row, reason: 'foreign-deferred' };
+  if (row?.unreachableParent) return { skipped: true, plan: row, reason: 'unreachable-parent' };
   if (!row?.openerDomId) return { skipped: true, plan: row, reason: 'no-opener' };
+  const openAncestors = async () => {
+    const chain = Array.isArray(row.openChain) && row.openChain.length
+      ? row.openChain
+      : (row.nestedParentDomId && row.parentOpenerDomId
+        ? [{ openerDomId: row.parentOpenerDomId, modalId: row.nestedParentDomId }]
+        : []);
+    for (const step of chain) {
+      await revealOpener(page, { ...row, openerDomId: step.openerDomId, nestedParentDomId: null }, meta);
+      await clickOpener(page, step.openerDomId);
+      await page.locator(idSelector(step.modalId)).waitFor({ state: 'visible', timeout: 1000 }).catch(() => {});
+    }
+  };
   if (row.expectClosed) {
     await revealOpener(page, row, meta);
     const opened = await clickOpener(page, row.openerDomId);
     const openedModalId = await page.evaluate(() => [...document.querySelectorAll('[data-overlay]')].find((item) => !item.hidden && !item.hasAttribute('data-menu'))?.id ?? null);
     return { plan: row, hit: opened.hit, openedModalId };
   }
-  if (row.nestedParentDomId && row.parentOpenerDomId) {
-    await revealOpener(page, { ...row, openerDomId: row.parentOpenerDomId, nestedParentDomId: null }, meta);
-    await clickOpener(page, row.parentOpenerDomId);
-    await page.locator(idSelector(row.nestedParentDomId)).waitFor({ state: 'visible', timeout: 1000 }).catch(() => {});
-  }
+  await openAncestors();
   await revealOpener(page, row, meta);
   const opened = await clickOpener(page, row.openerDomId);
   const modal = page.locator(idSelector(row.modalId));
@@ -2553,7 +2569,7 @@ export async function probeModalEntry(page, row, meta, viewport) {
     return null;
   }, row.modalId) : null;
   const reopen = async () => {
-    if (row.nestedParentDomId && row.parentOpenerDomId) await clickOpener(page, row.parentOpenerDomId);
+    await openAncestors();
     await clickOpener(page, row.openerDomId);
     await modal.waitFor({ state: 'visible', timeout: 1000 }).catch(() => {});
   };
@@ -2631,6 +2647,15 @@ export async function probeModalEntry(page, row, meta, viewport) {
     scroll: measured.scroll,
     resize, switchEnd, switchLanguage,
   };
+}
+
+export async function readVectorManifest(page) {
+  return page.evaluate(() => {
+    const node = document.getElementById('onepage-vector-manifest');
+    const text = node?.content?.textContent || node?.textContent || '';
+    if (!text.trim()) return [];
+    try { return JSON.parse(text); } catch { return []; }
+  });
 }
 
 export async function readVectorFacts(page, manifest) {
@@ -2797,7 +2822,7 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
                 const observed = [];
                 for (const target of group.targets) {
                   const dialog = meta.nodes.find((row) => row.end === end && row.scope === target.scope && row.nodeId === target.targetNodeId);
-                  const fact = { end, scope: target.scope, targetNodeId: target.targetNodeId, domFullscreen: false, metaFullscreen: dialog?.fullscreen === true, scrim: false, alpha: 0, close: false, anchored: false, contentStayed: !target.needsScrim, openerFocus: {} };
+                  const fact = { end, scope: target.scope, targetNodeId: target.targetNodeId, domFullscreen: false, metaFullscreen: dialog?.fullscreen === true, scrim: false, alpha: 0, backdrop: null, close: false, anchored: false, contentStayed: !(target.needsScrim || target.needsFullscreenBackdrop), openerFocus: {} };
                   for (const openerRef of target.openers) {
                     const openerId = openerRef?.id ?? openerRef;
                     const openerNode = meta.nodes.find((row) => row.end === end && row.nodeId === openerId && (!openerRef?.scope || row.scope === openerRef.scope));
@@ -2833,19 +2858,20 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
                       }
                       return { domFullscreen: node.classList.contains('overlay-fullscreen') && !node.hidden,
                         close: Boolean(box?.width), gap: box ? innerWidth - box.right : null, expected,
-                        scrim: alpha >= 0.55 && alpha <= 0.65, alpha, contentPosition,
+                        scrim: alpha >= 0.55 && alpha <= 0.65, alpha, backdrop: color, contentPosition,
                         scrimCovers: own.width >= innerWidth - 1 && own.height >= innerHeight - 1 };
                     }) : null;
                     if (measured) {
                       fact.domFullscreen = measured.domFullscreen;
                       fact.scrim = measured.scrim;
                       fact.alpha = measured.alpha;
+                      fact.backdrop = measured.backdrop;
                       fact.close = measured.close;
                       fact.contentPosition = measured.contentPosition;
                       fact.scrimCovers = measured.scrimCovers;
                       fact.anchored = !target.needsClose || (measured.close && measured.expected != null && Math.abs((measured.gap ?? 99) - measured.expected) <= 1);
                     }
-                    if (hit.ok && target.needsScrim && dialog) {
+                    if (hit.ok && (target.needsScrim || target.needsFullscreenBackdrop) && dialog) {
                       const point = await page.locator(idSelector(dialog.domId)).evaluate((node) => {
                         const child = node.querySelector('.overlay-layout > .module:not(.overlay-backdrop):not([data-dialog-close])');
                         const box = child?.getBoundingClientRect();
@@ -4018,16 +4044,16 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         const { page, context } = await setup(viewport);
         try {
           for (const row of modalPlan.filter((item) => !item.end || item.end === end)) {
+            const target = (row.openerDomId || row.modalId) + ':modal-entry:' + row.modalId;
+            if (row.unreachableParent) {
+              results.push(finding('D08', target, 'n_a', { unreachableParent: true, parent: row.nestedParentDomId, reason: '父弹窗没有可达页面入口链' }));
+              continue;
+            }
             const observation = await probeModalEntry(page, row, meta, viewport);
             const failures = judgeModalAcceptance(observation);
-            add('D08', (row.openerDomId || row.modalId) + ':modal-entry:' + row.modalId, failures.length === 0, { failures });
+            add('D08', target, failures.length === 0, { failures });
           }
-          const manifest = await page.evaluate(() => {
-            const node = document.getElementById('onepage-vector-manifest');
-            const text = node?.textContent ?? node?.content?.textContent ?? '';
-            if (!text.trim()) return [];
-            try { return JSON.parse(text); } catch { return []; }
-          });
+          const manifest = await readVectorManifest(page);
           const endManifest = (manifest ?? []).filter((row) => !row.end || row.end === end);
           const modalIds = [...new Set(endManifest.map((row) => row.modalId).filter(Boolean))];
           for (const modalId of modalIds) {

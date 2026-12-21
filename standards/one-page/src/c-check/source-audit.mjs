@@ -92,7 +92,8 @@ export function auditSource(handoff, meta, manifest, revised = [], leaves = []) 
       })();
       const renderedRows = meta.nodes.filter((entry) => entry.end === row.end && !entry.shapeArt && !entry.rasterPrimitive);
       const hostInstanceRendered = (instanceId) => renderedRows.some((entry) => String(entry.nodeId) === instanceId);
-      if (langsOk && String(original.scope ?? '') === 'page') {
+      const originalScope = String(original.scope ?? '');
+      if (langsOk && (originalScope === 'page' || originalScope.startsWith('modal:'))) {
         // 展平实例后代（'I{instance};{leaf}'）：宿主实例在本端 meta 有渲染行（变体面、
         // dropmenu、分页面板、普通实例内容都计入——原语跟随宿主树的全部展开面）。
         const flattened = /^I([^;]+);/.exec(String(original.id));
