@@ -1,11 +1,26 @@
 import json
 import math
+import os
 import re
 import sys
 import xml.etree.ElementTree as ET
 
 
+def fs_path(path):
+    if os.name != 'nt':
+        return path
+    resolved = os.path.abspath(os.fspath(path))
+    sep = chr(92)
+    prefix = sep + sep + '?' + sep
+    if resolved.startswith(prefix):
+        return resolved
+    if resolved.startswith(sep + sep):
+        return prefix + 'UNC' + sep + resolved[2:]
+    return prefix + resolved
+
+
 def svg(path):
+    path = fs_path(path)
     raw = open(path, encoding='utf-8').read()
     if re.search(r'<!|<\?', raw):
         raise ValueError()
@@ -44,6 +59,8 @@ def webp(source, target, force_lossless):
 
     if not features.check('webp'):
         raise ImportError()
+    source = fs_path(source)
+    target = fs_path(target)
     with Image.open(source) as image:
         if image.format != 'PNG' or getattr(image, 'n_frames', 1) != 1:
             raise ValueError()
@@ -66,6 +83,7 @@ def webp(source, target, force_lossless):
 def png(source):
     from PIL import Image
 
+    source = fs_path(source)
     with Image.open(source) as image:
         if image.format != 'PNG' or getattr(image, 'n_frames', 1) != 1:
             raise ValueError()
@@ -84,6 +102,8 @@ def resample(source, target, width, height, mode):
     width, height = int(width), int(height)
     if width < 1 or height < 1 or mode not in ('cover', 'contain'):
         raise ValueError()
+    source = fs_path(source)
+    target = fs_path(target)
     with Image.open(source) as image:
         if image.format != 'PNG' or getattr(image, 'n_frames', 1) != 1:
             raise ValueError()
@@ -117,6 +137,7 @@ def dividers(source):
     # the local horizontal baseline, is thin (1-4px), and vertically uniform.
     from io import BytesIO
     from PIL import Image
+    source = fs_path(source)
     im = Image.open(source).convert('RGB')
     w, h = im.size
     if w < 8 or h < 8:
