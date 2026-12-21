@@ -1,4 +1,5 @@
 import { slotContract } from './foreground-layout.mjs';
+import { scopeNodes } from './inventory-walk.mjs';
 
 export const DEBUG_ADAPTER_SCHEMA = 'onepage-debug-adapter/v1';
 const MAX_ROWS = 64;
@@ -80,7 +81,7 @@ export function panelScalarFields(obligations, inventories) {
   const fields = [];
   for (const row of obligations?.obligations ?? []) {
     if (row?.status !== 'determined' || row.kind !== 'panel-data' || !inventories?.[row.end]) continue;
-    const nodes = [...(inventories[row.end].nodes ?? []), ...(inventories[row.end].attachments?.componentSets ?? []).flatMap((set) => set.nodes ?? [])];
+    const nodes = [...scopeNodes(inventories[row.end]), ...(inventories[row.end].attachments?.componentSets ?? []).flatMap((set) => set.nodes ?? [])];
     const owner = row.evidence?.owner;
     const panel = row.evidence?.panel;
     for (const field of row.contract?.fields ?? []) {

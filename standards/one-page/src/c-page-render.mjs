@@ -5,6 +5,7 @@ import { selectedIndicator, viewportRail } from './viewport-layout.mjs';
 import { readRgba } from './foreground-bitmap.mjs';
 import { bitmapToDesign, bottomAnchorCandidate, bottomAnchorHits, canSplitForeground, designScale, foregroundAnchor, heroKvCover, opaquePixelBox, pieceArtOffset, pieceGridStable, planScreenLayers, sameAnchor, sideFix, splitTransparentIslands, stageMetrics } from './foreground-layout.mjs';
 import { proveStateHosts } from './state-hosts.mjs';
+import { scopeNodes } from './inventory-walk.mjs';
 import { parseDataPath } from '../../figma-naming/tool/src/onepage/paths.mjs';
 import { requireAssets } from './assets-manifest.mjs';
 import { sha256Hex } from './canonical.mjs';
@@ -503,9 +504,10 @@ export function resolveTabBindings(inventories, declarations = [], baseLanguage,
           // 渲染匹配按页实例展平 id；绑定优先用展平节点（initial 面板那条 tab 条的
           // 按钮），组件集叶子只在没有展平节点时兜底。
           const leafId = row.evidence?.tabBinding?.leafId ?? row.subject.id;
-          const leaf = inventory.nodes.find((node) => String(node.id).endsWith(';' + leafId))
+          const scopedNodes = scopeNodes(inventory);
+          const leaf = scopedNodes.find((node) => String(node.id).endsWith(';' + leafId))
             ?? [...(inventory.attachments?.componentSets ?? []).flatMap((set) => set.nodes ?? [])].find((node) => node.id === leafId)
-            ?? inventory.nodes.find((node) => node.id === row.subject.id);
+            ?? scopedNodes.find((node) => node.id === row.subject.id);
           const panel = { id: row.contract.action.panel?.id ?? row.contract.action.panel, scope: row.contract.action.panel?.scope ?? 'page' };
           const slot = [panel.id, leaf?.id ?? row.subject.id].join(':');
           if (seen.has(slot) || !panel.id) continue;

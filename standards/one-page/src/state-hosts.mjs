@@ -1,3 +1,5 @@
+import { scopeNodes } from './inventory-walk.mjs';
+
 function refOf(node) {
   return node?.scope + '\0' + node?.id;
 }
@@ -22,7 +24,7 @@ function setsOf(inventory) {
 }
 
 function findNode(inventory, id, scope) {
-  const pages = inventory.nodes ?? [];
+  const pages = scopeNodes(inventory);
   const nested = setsOf(inventory).flatMap((set) => set.nodes ?? []);
   return [...pages, ...nested].find((node) => node.id === id && (!scope || node.scope === scope));
 }

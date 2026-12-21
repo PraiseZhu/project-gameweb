@@ -16,6 +16,7 @@ import { fetchFigmaRenderBatch } from './figma-access.mjs';
 import { byteDigest, checkHandoff, endFile, HANDOFF_CONSUMER, isDigest, PACK_FILES, safeRelative } from './handoff-check.mjs';
 import { caseTargetRegion, criticalModules, initialPaginationPages, overlayCases, overlayExceptions, overlayViewport, panelGeometry, pixelScope, REFERENCE_VIEWPORTS } from './c-check/pixel-scope.mjs';
 import { allNodesOf } from '../../figma-naming/tool/src/inventory.mjs';
+import { scopeNodes } from './inventory-walk.mjs';
 
 export { REFERENCE_VIEWPORTS };
 
@@ -307,6 +308,13 @@ function resolvePhysicalTarget(targetPath) {
   return join(physical, ...missing);
 }
 
+// 弹窗直接可渲染的生产子层：排除 ref/ 说明子树、不可见层与零尺寸层。
+export function overlayProductionChildrenOf(inventory, modalNodeId) {
+  return scopeNodes(inventory).filter((node) => node.parentId === modalNodeId
+    && node.visible !== false && !/^ref\//i.test(node.name ?? '')
+    && node.box?.w > 0 && node.box?.h > 0);
+}
+
 export async function runCReferences(options = {}) {
   const handoffDir = options.handoff ? resolve(options.handoff) : null;
   const packDir = options.pack ? resolve(options.pack) : null;
@@ -354,9 +362,7 @@ export async function runCReferences(options = {}) {
   const overlayProductionChildren = new Map();
   for (const row of overlayRows) {
     const inventory = inventories[row.end];
-    const children = (inventory?.nodes ?? []).filter((node) => node.parentId === row.nodeId
-      && node.visible !== false && !/^ref\//i.test(node.name ?? '')
-      && node.box?.w > 0 && node.box?.h > 0);
+    const children = overlayProductionChildrenOf(inventory, row.nodeId);
     if (!children.length) fail('弹窗缺可渲染的生产子层（全部直接子层都是 ref/ 参考稿或不可见）：' + row.overlayId);
     overlayProductionChildren.set(row.nodeId, children);
     for (const child of children) addRender(viewportFor(row.end).scale, child.id);
