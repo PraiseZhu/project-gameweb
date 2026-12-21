@@ -10,7 +10,8 @@ import { runBSupplement } from '../src/b-supplement.mjs';
 import { runBHandoff } from '../src/b-handoff.mjs';
 import { runCAssets } from '../src/c-assets.mjs';
 import { runCGenerate } from '../src/c-page-generate.mjs';
-import { runCReferences } from '../src/c-references.mjs';
+import { overlayProductionChildrenOf, runCReferences } from '../src/c-references.mjs';
+import { skipWithoutPngjs } from './helpers/env.mjs';
 import { byteDigest, endFile, HANDOFF_CONSUMER } from '../src/handoff-check.mjs';
 import { projectConfigPath, writeProjectConfigAtomic } from '../src/project-config.mjs';
 import { proveStateHosts } from '../src/state-hosts.mjs';
@@ -91,7 +92,7 @@ function nodeBoxes(document) {
   return map;
 }
 
-test('SC1 c:references 弹窗生产子层仅存在于 attachments.modals[].nodes 时仍产出参考图并排除 ref/', async (context) => {
+test('SC1 c:references 弹窗生产子层仅存在于 attachments.modals[].nodes 时仍产出参考图并排除 ref/', { skip: skipWithoutPngjs() }, async (context) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'onepage-286-')));
   context.after(() => rmSync(root, { recursive: true, force: true }));
   const producer = join(root, 'producer');
@@ -222,6 +223,42 @@ test('SC1 c:references 弹窗生产子层仅存在于 attachments.modals[].nodes
   assert.ok(overlay.viewport.width > 0 && overlay.viewport.height > 0);
   assert.equal(fetchedIds.includes('10:6'), false, 'ref/ 参考层不得被导出或烘进参考图');
   assert.ok(fetchedIds.includes('10:7'), '可见生产子层参与合成');
+});
+
+test('SC1 overlayProductionChildrenOf 纯 JS：弹窗附件子层过滤且页面节点路径不受影响', () => {
+  const pageModal = { id: 'modal-in-page', scope: 'page', role: 'modal', status: 'determined', type: 'FRAME', parentId: null };
+  const inventory = {
+    nodes: [
+      { id: 'sec-1', scope: 'page', role: 'sec', label: '1', status: 'determined', type: 'FRAME', parentId: null },
+      pageModal,
+      { id: 'page-prod', scope: 'page', parentId: 'modal-in-page', name: 'grp/页面弹窗子层',
+        visible: true, box: { x: 0, y: 0, w: 40, h: 30 } },
+      { id: 'page-ref', scope: 'page', parentId: 'modal-in-page', name: 'ref/页面说明',
+        visible: true, box: { x: 0, y: 0, w: 40, h: 30 } },
+    ],
+    attachments: {
+      modals: [{
+        id: 'modal-1',
+        nodes: [
+          { id: 'modal-1', scope: 'page', role: 'modal', status: 'determined', type: 'FRAME', parentId: null },
+          { id: 'modal-prod', scope: 'page', parentId: 'modal-1', name: 'grp/prod',
+            visible: true, box: { x: 0, y: 0, w: 100, h: 50 } },
+          { id: 'modal-ref', scope: 'page', parentId: 'modal-1', name: 'ref/说明',
+            visible: true, box: { x: 0, y: 0, w: 100, h: 50 } },
+          { id: 'modal-hidden', scope: 'page', parentId: 'modal-1', name: 'grp/hidden',
+            visible: false, box: { x: 0, y: 0, w: 100, h: 50 } },
+          { id: 'modal-zero-w', scope: 'page', parentId: 'modal-1', name: 'grp/zero-w',
+            visible: true, box: { x: 0, y: 0, w: 0, h: 50 } },
+          { id: 'modal-zero-h', scope: 'page', parentId: 'modal-1', name: 'grp/zero-h',
+            visible: true, box: { x: 0, y: 0, w: 100, h: 0 } },
+          { id: 'other-page', scope: 'page', parentId: 'sec-1', name: 'grp/页面节点',
+            visible: true, box: { x: 0, y: 0, w: 100, h: 50 } },
+        ],
+      }],
+    },
+  };
+  assert.deepEqual(overlayProductionChildrenOf(inventory, 'modal-1').map((node) => node.id), ['modal-prod']);
+  assert.deepEqual(overlayProductionChildrenOf(inventory, 'modal-in-page').map((node) => node.id), ['page-prod']);
 });
 
 // ── SC2：其余 6 处下游修复点的合成单测 ──────────────────────────────
