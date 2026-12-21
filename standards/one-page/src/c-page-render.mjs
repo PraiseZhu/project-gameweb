@@ -16,6 +16,9 @@ import { tabChangeMotion } from './motion-auto.mjs';
 import { runtime } from './c-page-runtime.mjs';
 import { authoredDisabledArrow, c2NodeView } from './c2-contract.mjs';
 import { variantPropertyName, variantPropertyPairs, variantPropertyRaw } from '../../figma-naming/tool/src/lang-axis.mjs';
+import { rejectStructuralOverride } from './variant-overrides.mjs';
+
+export { rejectStructuralOverride } from './variant-overrides.mjs';
 
 const escape = (value) => String(value).replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 const attr = (name, value) => value == null ? '' : ' ' + name + '="' + escape(value) + '"';
@@ -782,12 +785,6 @@ export function rejectVariantCycle(chain, setId, source) {
   if (setId && chain?.has(setId)) throw new Error('状态变体无法展开：' + source + ' / ' + setId);
 }
 
-export function rejectStructuralOverride(fields, names, allowed, source) {
-  const textual = new Set(['name', 'characters', 'characterStyleOverrides', 'styleOverrideTable', 'pluginData', 'sharedPluginData']);
-  if ([...names].some((name) => allowed.size && !allowed.has(name)) || [...fields].some((field) => !textual.has(field))) {
-    throw new Error('状态变体无法展开：' + source + '：结构覆写无法还原');
-  }
-}
 
 export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, tabDeclarations = [], componentInputs = [], obligations = null, assetsRoot = '', dataContract = null }) {
   const tabBindings = resolveTabBindings(Object.fromEntries(ends.map((end) => [end, inventories[end]])), tabDeclarations, baseLanguage, obligations);
@@ -1926,7 +1923,8 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         const menu = node.role === 'dropmenu';
         const overrideFields = (node.instanceOverrides?.overrides ?? []).flatMap((row) => row.overriddenFields ?? []);
         const overrideNames = Object.keys(node.instanceOverrides?.componentProperties ?? {});
-        const allowedNames = new Set(Object.keys((inventory.attachments?.componentSets ?? []).find((set) => set.id === variantSet)?.componentPropertyDefinitions ?? {}));
+        const componentSet = (inventory.attachments?.componentSets ?? []).find((set) => set.id === variantSet);
+        const allowedNames = componentSet ? new Set(Object.keys(componentSet.componentPropertyDefinitions ?? {})) : null;
         rejectStructuralOverride(overrideFields, overrideNames, allowedNames, end + ' / ' + (section ? sectionNumber(section) : '') + ' / ' + node.id + ' / ' + (variantSet ?? ''));
         requireAssets(!node.bindings?.field, '缺状态变体上字段对应关系：' + end + ' / ' + node.id);
         const request = menu ? { wanted:['off','on'] } : requests.get(ref(node));

@@ -190,7 +190,7 @@ async function runBSupplementInner(options) {
         result: 'fail',
         questions: [],
         problems: fatal.problems,
-        message: 'B2 发现设计稿致命结构错误（分屏缺失、分屏重号或重复屏号），已退回设计稿，不再发问答卡片。',
+        message: 'B2 发现设计稿致命结构错误（分屏缺失、分屏重号、重复屏号或状态变体结构覆写），已退回设计稿，不再发问答卡片。',
       };
     }
     const tampered = /已被改动|完整性摘要|不是合法 JSON/.test(b1.reason);
@@ -245,7 +245,7 @@ async function runBSupplementInner(options) {
       : collected.result === 'needs-input'
         ? 'B2 还有卡片未答完或字体未定，请用 Cindy 卡片确认后再跑 b:answer。'
         : collected.fatalDesign?.length
-          ? 'B2 发现设计稿致命结构错误（分屏缺失、分屏重号或重复屏号），已退回设计稿，不再发问答卡片。'
+          ? 'B2 发现设计稿致命结构错误（分屏缺失、分屏重号、重复屏号或状态变体结构覆写），已退回设计稿，不再发问答卡片。'
           : 'B2 发现须退回设计稿的问题。',
   };
 }

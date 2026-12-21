@@ -1,4 +1,5 @@
 import { canonicalJson } from './canonical.mjs';
+import { structuralOverrideFindings } from './variant-overrides.mjs';
 
 const B2_CODES = new Set([
   'ACTION_MISSING',
@@ -223,12 +224,33 @@ export function dedupeProblems(items) {
 export function isFatalDesignProblem(item) {
   if (!item || typeof item !== 'object') return false;
   if (item.code === 'SECTIONS') return true;
+  if (item.code === 'VARIANT_OVERRIDE') return true;
   if (item.code === 'pair-ambiguous' && /（duplicate-section）/.test(String(item.missing || ''))) return true;
   return false;
 }
 
 export function fatalDesignProblems(items) {
   return (items || []).filter(isFatalDesignProblem);
+}
+
+export function structuralOverrideProblems(inventories) {
+  const out = [];
+  for (const end of ['pc', 'mobile']) {
+    const inv = inventories?.[end];
+    if (!inv) continue;
+    for (const finding of structuralOverrideFindings(end, inv)) {
+      out.push(problem({
+        end: finding.end,
+        section: finding.section,
+        nodeId: finding.nodeId,
+        object: finding.object,
+        missing: finding.missing,
+        code: 'VARIANT_OVERRIDE',
+        returnTo: '设计稿',
+      }));
+    }
+  }
+  return out;
 }
 
 export function problemsFromInventories(inventories, pairing) {
@@ -240,6 +262,7 @@ export function problemsFromInventories(inventories, pairing) {
       out.push(problemFromIssue(end, issue));
     }
   }
+  out.push(...structuralOverrideProblems(inventories));
   out.push(...problemsFromPairing(pairing));
   return dedupeProblems(out);
 }
