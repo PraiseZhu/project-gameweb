@@ -7,6 +7,7 @@ import { observed } from './static-audit.mjs';
 import { inspectC2Contract } from '../c2-contract.mjs';
 import { normalizePanelBinding } from '../data-contract.mjs';
 import { resolveTabBindings } from '../c-page-render.mjs';
+import { reachableModalIds } from './overlay-reference.mjs';
 
 const identity = ({ end, scope, nodeId }) => JSON.stringify([end, scope, nodeId]);
 const sameRef = (left, right) => left?.id === right.id && left?.scope === right.scope;
@@ -92,7 +93,8 @@ export function auditSource(handoff, meta, manifest, revised = [], leaves = []) 
       })();
       const renderedRows = meta.nodes.filter((entry) => entry.end === row.end && !entry.shapeArt && !entry.rasterPrimitive);
       const hostInstanceRendered = (instanceId) => renderedRows.some((entry) => String(entry.nodeId) === instanceId);
-      if (langsOk && String(original.scope ?? '') === 'page') {
+      const originalScope = String(original.scope ?? '');
+      if (langsOk && (originalScope === 'page' || originalScope.startsWith('modal:'))) {
         // 展平实例后代（'I{instance};{leaf}'）：宿主实例在本端 meta 有渲染行（变体面、
         // dropmenu、分页面板、普通实例内容都计入——原语跟随宿主树的全部展开面）。
         const flattened = /^I([^;]+);/.exec(String(original.id));
@@ -173,16 +175,102 @@ export function auditObligations(bytes, meta, config, browser) {
     || meta.obligations?.digest !== digest || meta.obligations?.version !== source.ruleVersion
     || meta.obligations?.sha256 !== byteDigest(bytes)
     || new Set(source.obligations.map((row) => row.id)).size !== source.obligations.length) throw new Error('B3 义务规则或摘要不符');
-  const matches = (row, target) => !target ? [] : meta.nodes.filter((node) => node.end === row.end && (
-    node.scope === target.scope && node.nodeId === target.id
-    || node.sourceNodeId === target.id && node.sourceScope === target.scope
-    || String(target.scope).startsWith('component-set:') && node.nodeId.endsWith(';'+target.id)));
+  const ownerMatcher = (row) => {
+    const owner = row.evidence?.owner;
+    if (!owner) return null;
+    const ownerScope = owner.scope ?? 'page';
+    const ownerNodes = meta.nodes.filter((node) => node.end === row.end && node.nodeId === owner.id
+      && (node.scope ?? 'page') === ownerScope);
+    const domIds = new Set(ownerNodes.map((node) => node.domId).filter(Boolean));
+    const panelDomIds = new Set();
+    for (const domId of domIds) {
+      const panels = config?.bindings?.[domId]?.pagination?.panels;
+      for (const entry of Array.isArray(panels) ? panels : []) {
+        if (typeof entry === 'string') panelDomIds.add(entry);
+        else if (entry && typeof entry === 'object') {
+          const id = entry.domId ?? (typeof entry.id === 'string' ? entry.id : null);
+          if (id) panelDomIds.add(id);
+        }
+      }
+    }
+    for (const node of meta.nodes) {
+      if (node.end !== row.end) continue;
+      if ((node.panelState && domIds.has(node.panelState.owner)) || domIds.has(node.panelOwnerDomId)) {
+        if (node.domId) panelDomIds.add(node.domId);
+      }
+    }
+    return (node) => {
+      if (!node) return false;
+      if (domIds.has(node.domId)) return true;
+      if (panelDomIds.has(node.domId)) return true;
+      for (const pid of panelDomIds) {
+        if (String(node.domId ?? '').endsWith('-' + pid)) return true;
+      }
+      if (domIds.size) {
+        for (const domId of domIds) {
+          if (String(node.domId ?? '').endsWith('-' + domId)) return true;
+          if (node.panelState?.owner === domId || node.panelOwnerDomId === domId) return true;
+        }
+      } else if (node.domId && String(node.domId).endsWith('-' + owner.id)) return true;
+      if ((node.scope ?? 'page') !== ownerScope) return false;
+      if ((node.ancestors ?? []).includes(owner.id)) return true;
+      if (String(node.nodeId ?? '').startsWith('I' + owner.id + ';')) return true;
+      return node.sourceNodeId === owner.id && (node.sourceScope ?? 'page') === ownerScope;
+    };
+  };
+  const matches = (row, target, { ownerScoped = false } = {}) => {
+    if (!target) return [];
+    const inOwner = ownerScoped ? ownerMatcher(row) : null;
+    return meta.nodes.filter((node) => node.end === row.end && (
+      node.scope === target.scope && node.nodeId === target.id
+      || node.sourceNodeId === target.id && node.sourceScope === target.scope
+      || String(target.scope).startsWith('component-set:') && node.nodeId.endsWith(';'+target.id))
+      && (!inOwner || inOwner(node)));
+  };
   const paths = (declaration) => typeof declaration === 'string' ? parseDataPath(declaration).tokens : declaration;
   const fieldPath = (actual, expected) => canonicalJson(actual ?? null) === canonicalJson(expected ?? null);
+  const reachableByEnd = new Map();
+  const reachableOf = (end) => {
+    const key = String(end ?? '');
+    if (!reachableByEnd.has(key)) reachableByEnd.set(key, reachableModalIds(meta, config ?? {}, null, end));
+    return reachableByEnd.get(key);
+  };
+  const modalDomId = (row, scope) => {
+    const text = String(scope ?? '');
+    if (!text.startsWith('modal:')) return null;
+    const id = text.slice('modal:'.length);
+    const modal = meta.nodes.find((node) => node.end === row.end && node.role === 'modal'
+      && (node.nodeId === id || node.scope === text || node.domId === id));
+    return modal?.domId ?? id;
+  };
+  const nodeModalDomId = (row, node) => {
+    if (!node) return null;
+    if (node.role === 'modal') return node.domId;
+    for (const id of [...(node.ancestors ?? [])].reverse()) {
+      const modal = meta.nodes.find((item) => item.end === row.end && item.role === 'modal' && item.nodeId === id);
+      if (modal) return modal.domId;
+    }
+    return modalDomId(row, node.scope);
+  };
   return source.obligations.map((row) => {
-    const subject = matches(row,row.subject);
+    const subject = matches(row,row.subject,{ ownerScoped: ['variant-action','logical-state'].includes(row.kind) });
     const contract = row.contract ?? {};
     const host = matches(row,row.evidence.owner);
+    const obligationModalIds = new Set();
+    for (const scope of [row.subject?.scope, row.evidence?.owner?.scope]) {
+      const modal = modalDomId(row, scope);
+      if (modal) obligationModalIds.add(modal);
+    }
+    for (const node of [...subject, ...host]) {
+      const modal = nodeModalDomId(row, node);
+      if (modal) obligationModalIds.add(modal);
+    }
+    const unreachableModal = [...obligationModalIds].find((id) => !reachableOf(row.end).has(id));
+    if (unreachableModal) {
+      return { id: row.id, basis: row.basis, status: 'n_a',
+        reason: '所在弹层没有可达页面入口，义务不可达：' + unreachableModal,
+        domIds: [], findings: [] };
+    }
     const actionIds = subject.map((node) => node.domId);
     const fieldPaths = [];
     let exact = false;

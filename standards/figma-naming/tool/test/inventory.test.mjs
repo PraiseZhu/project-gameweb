@@ -2458,3 +2458,93 @@ test("TEXT 采集可见阴影、描边、非首个填充与透明度，过滤隐
   assert.deepEqual(copy.text.strokes, [{ type: "SOLID", visible: true, color: { r: 0, g: 0, b: 0, a: 1 } }]);
   assert.equal(copy.text.strokeWeight, 2);
 });
+
+test("工作区画板只收合法顶层页面结构，过滤画板外游离草稿/文本/组/img", () => {
+  const node = (id, type, name, children = [], extra = {}) => ({
+    id, type, name, children,
+    absoluteBoundingBox: extra.box || { x: 0, y: 0, width: 100, height: 100 },
+    ...extra,
+  });
+  const board = node("board", "FRAME", "cn_pc", [
+    node("s1", "FRAME", "sec/1-首屏", [node("s1-copy", "TEXT", "首屏文案", [], { style: { fontFamily: "Fixture", fontWeight: 400, fontSize: 16 } })], { box: { x: 0, y: 0, width: 750, height: 1000 } }),
+    node("nav", "FRAME", "nav/顶栏", [], { box: { x: 0, y: 0, width: 750, height: 60 } }),
+    node("footer", "FRAME", "footer/页脚", [], { box: { x: 0, y: 1000, width: 750, height: 80 } }),
+    node("bg", "FRAME", "bg/背景", [], { box: { x: 0, y: 0, width: 750, height: 1080 } }),
+    node("fix", "FRAME", "fix/悬浮按钮", [], { box: { x: 660, y: 960, width: 60, height: 60 } }),
+    node("modal", "FRAME", "modal/说明", [node("close", "FRAME", "btn/关闭")]),
+    node("stray-group", "GROUP", "Group 1", [], { box: { x: 900, y: 0, width: 100, height: 100 } }),
+    node("stray-text", "TEXT", "画板外草稿文案", [], { box: { x: 900, y: 200, width: 200, height: 30 } }),
+    node("stray-img", "RECTANGLE", "img/游离图", [], { box: { x: 900, y: 300, width: 120, height: 80 } }),
+    node("stray-grp", "FRAME", "grp/游离组", [], { box: { x: 900, y: 400, width: 120, height: 80 } }),
+  ], { box: { x: 0, y: 0, width: 1400, height: 1400 } });
+
+  const inv = buildInventory(board, { requestedNodeId: "board" });
+  assert.equal(inv.ok, true, JSON.stringify(inv.issues));
+  assert.equal(inv.page.reason, undefined);
+  const ids = new Set(inv.nodes.map((item) => item.id));
+  for (const legal of ["s1", "nav", "footer", "bg", "fix"]) assert.equal(ids.has(legal), true, legal);
+  for (const stray of ["stray-group", "stray-text", "stray-img", "stray-grp"]) {
+    assert.equal(ids.has(stray), false, "工作台游离节点不得进页面流：" + stray);
+  }
+  assert.equal(inv.attachments.modals.some((item) => item.id === "modal"), true);
+  const boardCheck = validateInventory(inv, board);
+  assert.equal(boardCheck.ok, true, boardCheck.problems.join("\n"));
+
+  const normal = node("page", "FRAME", "页面内容", [
+    node("s1", "FRAME", "sec/1-首屏", [], { box: { x: 0, y: 0, width: 3840, height: 800 } }),
+    node("stray-group", "GROUP", "Group 1", [], { box: { x: 0, y: 900, width: 100, height: 100 } }),
+    node("stray-text", "TEXT", "画板外草稿文案", [], { box: { x: 0, y: 1100, width: 200, height: 30 } }),
+    node("stray-img", "RECTANGLE", "img/游离图", [], { box: { x: 0, y: 1200, width: 120, height: 80 } }),
+  ], { box: { x: 0, y: 0, width: 3840, height: 2000 } });
+  const { reason } = resolvePageRoot(normal, "page");
+  assert.equal(reason, "requested-is-page");
+  const normalInv = buildInventory(normal, { requestedNodeId: "page" });
+  assert.equal(normalInv.ok, true, JSON.stringify(normalInv.issues));
+  const normalIds = new Set(normalInv.nodes.map((item) => item.id));
+  for (const kept of ["stray-group", "stray-text", "stray-img"]) {
+    assert.equal(normalIds.has(kept), true, "非工作台页面行为保持不变：" + kept);
+  }
+});
+
+test("工作台顶层普通容器含组件集与游离文本草稿：组件集进附件、草稿不进页面流", () => {
+  const node = (id, type, name, children = [], extra = {}) => ({
+    id, type, name, children,
+    absoluteBoundingBox: extra.box || { x: 0, y: 0, width: 80, height: 40 },
+    ...extra,
+  });
+  const set = node("set-check", "COMPONENT_SET", "btn/勾选", [
+    node("v-on", "COMPONENT", "Property 1=on", [], { componentProperties: { "Property 1": "on" } }),
+    node("v-off", "COMPONENT", "Property 1=off", [node("v-off-box", "RECTANGLE", "框")], { componentProperties: { "Property 1": "off" } }),
+  ], {
+    componentPropertyDefinitions: {
+      "Property 1": { type: "VARIANT", defaultValue: "off", variantOptions: ["on", "off"] },
+    },
+  });
+  const board = node("board", "FRAME", "cn_pc", [
+    node("s1", "FRAME", "sec/1", [
+      node("use", "INSTANCE", "btn/勾选", [], { componentId: "v-on", box: { x: 0, y: 0, width: 40, height: 40 } }),
+    ], { box: { x: 0, y: 0, width: 800, height: 400 } }),
+    node("s2", "FRAME", "sec/2", [], { box: { x: 900, y: 0, width: 800, height: 400 } }),
+    node("modal", "FRAME", "modal/说明", []),
+    node("shelf-container", "FRAME", "组件货架容器", [
+      set,
+      node("draft-copy", "TEXT", "游离草稿文案"),
+      node("draft-group", "GROUP", "Group 2", [node("draft-inner", "TEXT", "嵌套草稿")]),
+    ], { box: { x: 0, y: 500, width: 400, height: 200 } }),
+  ], { box: { x: 0, y: 0, width: 1800, height: 800 } });
+
+  const inv = buildInventory(board, { requestedNodeId: "board" });
+  assert.equal(inv.ok, true, JSON.stringify(inv.issues));
+  const ids = new Set(inv.nodes.map((item) => item.id));
+  assert.equal(ids.has("use"), true);
+  assert.equal(ids.has("draft-copy"), false, "容器内游离文本草稿不得渗进页面流");
+  assert.equal(ids.has("draft-group"), false);
+  assert.equal(ids.has("draft-inner"), false);
+  assert.equal(ids.has("set-check"), false);
+  const attached = inv.attachments.componentSets.find((item) => item.id === "set-check");
+  assert.ok(attached, "容器内被引用的组件集必须完整进入 attachments.componentSets");
+  assert.ok(attached.variants.some((item) => item.id === "v-on"));
+  assert.ok(attached.nodes.some((item) => item.id === "v-off-box"));
+  const check = validateInventory(inv, board);
+  assert.equal(check.ok, true, check.problems.join("\n"));
+});

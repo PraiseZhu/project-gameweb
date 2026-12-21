@@ -786,17 +786,42 @@ function modalsForPage(shelf, page) {
   });
 }
 
+/** 工作区顶层的合法页面结构前缀；工作台画板外的游离草稿/文本/组不得进页面流。 */
+const WORKBOARD_PAGE_CHILD_PREFIXES = new Set(["sec", "fix", "nav", "footer", "bg"]);
+
+function subtreeHasDefinition(node) {
+  if (!node) return false;
+  if (isDefinitionNode(node)) return true;
+  return (node.children || []).some(subtreeHasDefinition);
+}
+
 /** 工作区上的 COMPONENT / COMPONENT_SET 不当页面子层，只当货架定义。 */
-function isPageContentChild(node) {
+function isPageContentChild(node, workboard = false) {
   if (!node) return false;
   if (isDefinitionNode(node)) return false;
   if (isModalName(node)) return false;
+  if (workboard) {
+    const parsed = parseName(node.name);
+    const prefix = parsed.prefix ?? (parsed.prefixRaw ? parsed.prefixRaw.toLowerCase() : null);
+    if (!prefix || !WORKBOARD_PAGE_CHILD_PREFIXES.has(prefix)) return false;
+  }
   return true;
 }
 
 function contentRootOf(page) {
   if (!isWorkboardPage(page)) return page;
-  const children = (page.children || []).filter(isPageContentChild);
+  const children = [];
+  for (const node of page.children || []) {
+    if (isPageContentChild(node, true)) {
+      children.push(node);
+      continue;
+    }
+    // 含组件定义子树的顶层普通容器只保留无子层的壳：内部定义由实例引用收进
+    // attachments，同容器里夹带的游离文本/草稿不得渗进页面流。
+    if (!isDefinitionNode(node) && !isModalName(node) && subtreeHasDefinition(node)) {
+      children.push({ ...node, children: [] });
+    }
+  }
   return { ...page, children };
 }
 

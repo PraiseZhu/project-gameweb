@@ -56,6 +56,17 @@ export function judgeOverlayGeometry(geometry, expectedW, expectedH, viewport) {
       : geometry.y >= -2 && geometry.y <= 2);
 }
 
+/** 外语弹窗真入口验收判定：无实际执行入口且有跳过/不可达项时不得静默 pass。 */
+export function judgeOverlayEntryProof({ enforced = [], skipped = [] } = {}) {
+  const failures = [...new Set(enforced.flatMap((item) => item.failures ?? []))];
+  if (failures.length) return { ok: false, reason: '外语弹窗真入口验收未通过：' + failures.join(',') };
+  if (!enforced.length && skipped.length) {
+    const detail = skipped.map((item) => (item.openerDomId ?? '(unknown)') + ':' + item.reason).join(',');
+    return { ok: false, reason: '外语弹窗真入口无实际验证入口：' + detail };
+  }
+  return { ok: true, reason: null };
+}
+
 /**
  * 单个外语弹窗义务的像素核验。entry 是 C3 报告 deferredOverlayProofs 行附加参考图 bytes：
  * { overlayId, end, nodeId, languages, viewport, figmaReferenceSha256, reference(bytes) }。
@@ -156,16 +167,25 @@ async function proveOneOverlay({ browser, origin, lang, entry, meta, write }) {
         const plan = collectModalAcceptancePlan(meta, await page.evaluate(() => window.OnePageConfig ?? {}))
           .filter((row) => row.modalId === entry.overlayId || row.nodeId === entry.nodeId);
         const enforced = [];
+        const skipped = [];
         for (const row of plan) {
-          if (await page.locator('#' + row.openerDomId).count() !== 1) continue;
+          if (row.deferred || row.expectClosed) continue;
+          if (row.unreachableParent) {
+            skipped.push({ openerDomId: row.openerDomId, reason: 'unreachable-parent' });
+            continue;
+          }
+          if (await page.locator('#' + row.openerDomId).count() !== 1) {
+            skipped.push({ openerDomId: row.openerDomId, reason: 'missing-opener' });
+            continue;
+          }
           const observation = await probeModalEntry(page, row, meta, entry.viewport);
           const failures = judgeModalAcceptance(observation);
           enforced.push({ openerDomId: row.openerDomId, failures });
         }
         detail.entryProof = enforced;
-        if (enforced.some((item) => item.failures.length)) {
-          return fail('外语弹窗真入口验收未通过：' + enforced.flatMap((item) => item.failures).join(','), { entryProof: enforced });
-        }
+        if (skipped.length) detail.entryProofSkipped = skipped;
+        const verdict = judgeOverlayEntryProof({ enforced, skipped });
+        if (!verdict.ok) return fail(verdict.reason, { entryProof: enforced, ...(skipped.length ? { entryProofSkipped: skipped } : {}) });
       }
       return { overlayId: entry.overlayId, status: outcome.status, detail,
         artifacts: { referenceSha256: compositeSha, actualSha256: outcome.screenshotSha256 } };

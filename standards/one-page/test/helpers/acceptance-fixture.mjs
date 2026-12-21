@@ -92,10 +92,11 @@ export function buildAcceptanceFixture(overrides = {}) {
     evidence: {},
     contract: { key: 'site', url: 'https://example.test/' },
   };
+  const obligationRows = Array.isArray(overrides.obligationRows) ? overrides.obligationRows : [obligationRow];
   const obligationsBody = {
     schema: OBLIGATIONS_SCHEMA, ruleVersion: OBLIGATIONS_RULE,
     source: { scopeVersion: hex(2), fileVersion: 'fx', b1Version: null, b2Version: null, frozenPackSha256: null },
-    obligations: [obligationRow],
+    obligations: obligationRows,
   };
   const obligationsJson = jsonBytes({ ...obligationsBody, digest: sha256Hex(obligationsBody) });
 
@@ -193,14 +194,19 @@ export function buildAcceptanceFixture(overrides = {}) {
   findings.push({ id: 'D02:handoff-binding', check: 'D02', target: 'handoff', status: 'pass', detail: {} });
   findings.push({ id: 'D04:' + TARGET, check: 'D04', target: TARGET, status: 'pass', detail: { waiver: findingMarker } });
   // D13 覆盖行：与 auditObligations 行逐字同构
-  const obligationProof = [{ id: obligationRow.id, basis: obligationRow.basis, status: 'pass', domIds: ['btn-a'], findings: ['D04:sec-a'] }];
-  findings.push({ id: 'D13:obligation:' + obligationRow.id, check: 'D13', target: 'obligation:' + obligationRow.id, status: 'pass', detail: obligationProof[0] });
+  const obligationProof = Array.isArray(overrides.obligationProof) ? overrides.obligationProof
+    : [{ id: obligationRow.id, basis: obligationRow.basis, status: 'pass', domIds: ['btn-a'], findings: ['D04:sec-a'] }];
+  for (const proofRow of obligationProof) {
+    findings.push({ id: 'D13:obligation:' + proofRow.id, check: 'D13', target: 'obligation:' + proofRow.id,
+      status: proofRow.status, detail: proofRow.status === 'n_a' ? (proofRow.reason || 'B3 确认不适用') : proofRow });
+  }
   findings.push({ id: 'D04:sec-a', check: 'D04', target: 'btn-a', status: 'pass', detail: { actionId: 'btn-a' } });
+  if (Array.isArray(overrides.extraFindings)) findings.push(...overrides.extraFindings);
 
   write(evidence, 'obligations.json', obligationsJson);
   // overrides.extraWaiverRows：往清单追加行（例如同 target 的重复行，验收必须拒绝）。
   write(evidence, 'waivers.json', jsonBytes([waiverInputRow, ...(overrides.extraWaiverRows ?? [])]));
-  const log = { environment: { chromium: 'synthetic' }, findings: [findings[findings.length - 1]] };
+  const log = { environment: { chromium: 'synthetic' }, findings: [findings.find((row) => row.id === 'D04:sec-a')] };
   const logBytes = jsonBytes(log);
   write(evidence, 'browser-log.json', logBytes);
 
