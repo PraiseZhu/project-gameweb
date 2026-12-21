@@ -363,9 +363,9 @@ test('SC2 tab-switch-binding analyzeTabSwitch/resolveTabControl 可解析弹窗�
   }
 });
 
-function resolveTabBindingFixture({ inModal = false } = {}) {
+function resolveTabBindingFixture({ inModal = false, subjectFallback = false } = {}) {
   const pScope = 'component-set:pset';
-  const leaf = { id: 'Ihost;tab0;leaf-a', scope: 'page', parentId: 'tab0', ancestorIds: ['tab0'],
+  const leaf = { id: subjectFallback ? 'leaf-pure' : 'Ihost;tab0;leaf-a', scope: 'page', parentId: 'tab0', ancestorIds: ['tab0'],
     role: 'btn', name: 'btn/甲', label: '甲', type: 'FRAME', status: 'determined' };
   const inventory = {
     nodes: [
@@ -395,21 +395,25 @@ function resolveTabBindingFixture({ inModal = false } = {}) {
   };
   const obligations = { obligations: [{
     id: 'va1', end: 'pc', kind: 'variant-action', status: 'determined',
-    subject: leaf,
+    subject: { id: leaf.id, scope: leaf.scope },
     contract: { action: { type: 'switch-tab', owner: { id: 'sw' }, panel: { id: 'pv0', scope: pScope }, source: 'component-set:variant-state' } },
-    evidence: { tabBinding: { leafId: 'leaf-a' } },
+    evidence: subjectFallback ? {} : { tabBinding: { leafId: 'leaf-a' } },
   }] };
   return { inventory, obligations };
 }
 
 test('SC2 c-page-render resolveTabBindings 叶子和 subject 可从弹窗附件定位，页面路径保持', () => {
   for (const inModal of [true, false]) {
-    const { inventory, obligations } = resolveTabBindingFixture({ inModal });
-    const bindings = resolveTabBindings({ pc: inventory }, [], 'cn', obligations);
-    assert.equal(bindings.length, 1, 'inModal=' + inModal);
-    assert.equal(bindings[0].tab.id, 'Ihost;tab0;leaf-a');
-    assert.equal(bindings[0].tab.role, 'btn');
-    assert.equal(bindings[0].panel.id, 'pv0');
+    for (const subjectFallback of [false, true]) {
+      const { inventory, obligations } = resolveTabBindingFixture({ inModal, subjectFallback });
+      const bindings = resolveTabBindings({ pc: inventory }, [], 'cn', obligations);
+      const expectedId = subjectFallback ? 'leaf-pure' : 'Ihost;tab0;leaf-a';
+      assert.equal(bindings.length, 1, `inModal=${inModal}, subjectFallback=${subjectFallback}`);
+      assert.equal(bindings[0].tab.id, expectedId);
+      assert.equal(bindings[0].tab.role, 'btn', '必须命中附件里的真实节点，不能回退纯引用 subject');
+      assert.equal(bindings[0].tab.name, 'btn/甲');
+      assert.equal(bindings[0].panel.id, 'pv0');
+    }
   }
 });
 
