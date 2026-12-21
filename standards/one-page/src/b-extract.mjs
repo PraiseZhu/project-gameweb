@@ -246,7 +246,7 @@ async function runBExtractInner(options) {
     message: ctx.result === 'pass'
       ? '已完成来源核对与事实抽取。'
       : fatalDesignProblems(ctx.problems).length
-        ? '设计稿有无法靠 B2 回答解决的结构错误（分屏缺失、分屏重号或重复屏号），已退回设计稿。详见问题清单。'
+        ? '设计稿有无法靠 B2 回答解决的结构错误（分屏缺失、分屏重号、重复屏号或状态变体结构覆写），已退回设计稿。详见问题清单。'
         : '事实抽取失败，已写入问题清单和 B 环节记录。',
   };
 }
