@@ -102,7 +102,7 @@ export function resolveActionHostModal(meta, actionId) {
   while (queue.length) {
     const current = queue.shift();
     if (!current) continue;
-    const key = current.nodeId ?? current.domId;
+    const key = current.domId ?? current.nodeId;
     if (key && visited.has(key)) continue;
     if (key) visited.add(key);
     if (current.role === 'modal') return current;
@@ -116,20 +116,47 @@ export function resolveActionHostModal(meta, actionId) {
       const scopeModal = sameEnd((row) => row.nodeId === scopeId && row.role === 'modal');
       if (scopeModal) return scopeModal;
     }
-    const ownerNodeId = current.hiddenOverlay?.ownerNodeId;
-    if (ownerNodeId) {
-      const owner = sameEnd((row) => row.nodeId === ownerNodeId);
-      if (owner) queue.push(owner);
-    }
+    // 严格优先无歧义 domId 指针，禁止先用裸 nodeId 跨 scope 猜宿主。
+    const directOwners = [];
     if (current.panelOwnerDomId) {
       const owner = sameEnd((row) => row.domId === current.panelOwnerDomId);
-      if (owner) queue.push(owner);
+      if (owner) directOwners.push(owner);
+    }
+    const container = current.hiddenOverlay?.container;
+    if (typeof container === 'string' && container) {
+      const owner = sameEnd((row) => row.domId === container);
+      if (owner) directOwners.push(owner);
     }
     const opener = current.hiddenOverlay?.opener;
     if (typeof opener === 'string' && opener) {
       const openerBase = opener.endsWith('-toggle') ? opener.slice(0, -'-toggle'.length) : opener;
       const openerNode = sameEnd((row) => row.domId === openerBase || row.domId === opener);
-      if (openerNode) queue.push(openerNode);
+      if (openerNode) directOwners.push(openerNode);
+    }
+    if (directOwners.length) {
+      queue.push(...directOwners);
+      continue;
+    }
+    const ownerNodeId = current.hiddenOverlay?.ownerNodeId;
+    if (ownerNodeId) {
+      const candidates = nodes.filter((row) => row.end === end && row.nodeId === ownerNodeId);
+      if (candidates.length === 1) {
+        queue.push(candidates[0]);
+      } else if (candidates.length > 1) {
+        const byDomId = current.domId
+          ? candidates.filter((row) => row.domId && current.domId.includes(row.domId))
+          : [];
+        if (byDomId.length === 1) {
+          queue.push(byDomId[0]);
+        } else if (typeof current.scope === 'string' && current.scope && !current.scope.startsWith('component-set:')) {
+          const byScope = candidates.filter((row) => row.scope === current.scope);
+          if (byScope.length === 1) queue.push(byScope[0]);
+          else return null;
+        } else {
+          // 多候选无法唯一定位时保守返回 null，不误判可达动作 n_a。
+          return null;
+        }
+      }
     }
   }
   return null;
