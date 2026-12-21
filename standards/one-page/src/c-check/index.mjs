@@ -89,6 +89,98 @@ export function applyWaiver(waiver, findings, pixels) {
 
 export const notRunOf = (findings) => CHECKS.filter((check) => findings.some((row) => row.check === check && row.status === 'not_run'))
   .map((check) => ({ check, targets: [...new Set(findings.filter((row) => row.check === check && row.status === 'not_run').map((row) => row.target.split(':').slice(0, 2).join(':')))].slice(0, 8) }));
+
+export function resolveActionHostModal(meta, actionId) {
+  const nodes = meta?.nodes ?? [];
+  const domId = actionId.endsWith('-toggle') ? actionId.slice(0, -'-toggle'.length) : actionId;
+  const start = nodes.find((row) => row.domId === domId) ?? nodes.find((row) => row.domId === actionId);
+  if (!start) return null;
+  const end = start.end;
+  const sameEnd = (predicate) => nodes.find((row) => row.end === end && predicate(row));
+  const visited = new Set();
+  const queue = [start];
+  while (queue.length) {
+    const current = queue.shift();
+    if (!current) continue;
+    const key = current.domId ?? current.nodeId;
+    if (key && visited.has(key)) continue;
+    if (key) visited.add(key);
+    if (current.role === 'modal') return current;
+    const ancestorModal = (current.ancestors ?? [])
+      .map((nodeId) => sameEnd((row) => row.nodeId === nodeId && row.role === 'modal'))
+      .filter(Boolean)
+      .at(-1);
+    if (ancestorModal) return ancestorModal;
+    if (typeof current.scope === 'string' && current.scope.startsWith('modal:')) {
+      const scopeId = current.scope.slice('modal:'.length);
+      const scopeModal = sameEnd((row) => row.nodeId === scopeId && row.role === 'modal');
+      if (scopeModal) return scopeModal;
+    }
+    // 严格优先无歧义 domId 指针，禁止先用裸 nodeId 跨 scope 猜宿主。
+    const directOwners = [];
+    if (current.panelOwnerDomId) {
+      const owner = sameEnd((row) => row.domId === current.panelOwnerDomId);
+      if (owner) directOwners.push(owner);
+    }
+    const container = current.hiddenOverlay?.container;
+    if (typeof container === 'string' && container) {
+      const containerBase = container.endsWith('-expanded') ? container.slice(0, -'-expanded'.length) : container;
+      const owner = sameEnd((row) => row.domId === container)
+        ?? (containerBase !== container ? sameEnd((row) => row.domId === containerBase) : null);
+      if (owner) directOwners.push(owner);
+    }
+    const opener = current.hiddenOverlay?.opener;
+    if (typeof opener === 'string' && opener) {
+      const openerBase = opener.endsWith('-toggle') ? opener.slice(0, -'-toggle'.length) : opener;
+      const openerNode = sameEnd((row) => row.domId === openerBase || row.domId === opener);
+      if (openerNode) directOwners.push(openerNode);
+    }
+    if (directOwners.length) {
+      queue.push(...directOwners);
+      continue;
+    }
+    const ownerNodeId = current.hiddenOverlay?.ownerNodeId;
+    if (ownerNodeId) {
+      const candidates = nodes.filter((row) => row.end === end && row.nodeId === ownerNodeId);
+      if (candidates.length === 1) {
+        queue.push(candidates[0]);
+      } else if (candidates.length > 1) {
+        const byDomId = current.domId
+          ? candidates.filter((row) => row.domId && current.domId.includes(row.domId))
+          : [];
+        if (byDomId.length === 1) {
+          queue.push(byDomId[0]);
+        } else if (typeof current.scope === 'string' && current.scope && !current.scope.startsWith('component-set:')) {
+          const byScope = candidates.filter((row) => row.scope === current.scope);
+          if (byScope.length === 1) queue.push(byScope[0]);
+          else return null;
+        } else {
+          // 多候选无法唯一定位时保守返回 null，不误判可达动作 n_a。
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+export function actionCoverageFindings(meta, config, existingFindings = [], expectedPaging = []) {
+  const out = [];
+  const supported = ['go-section', 'next-section', 'open-modal', 'open-menu', 'toggle-menu', 'close-modal', 'close-menu',
+    'menu-select', 'next-page', 'previous-page', 'open-link', 'show-target', 'hide-target', 'set-state', 'toggle-state', 'copy-text', 'play-video'];
+  for (const [id, action] of Object.entries(config?.actions ?? {})) {
+    const covered = ['next-page', 'previous-page'].includes(action.type) ? expectedPaging.some((row) => row.actionId === id)
+      : existingFindings.some((row) => row.detail?.actionId === id);
+    if (!supported.includes(action.type) || !covered) {
+      const host = resolveActionHostModal(meta, id);
+      const reachable = !host || reachableModalIds(meta, config, null, host.end).has(host.domId);
+      out.push(reachable
+        ? finding('D08', id + ':action', 'not_run', '未能进入并实测已声明动作：' + action.type)
+        : finding('D08', id + ':action', 'n_a', '所在弹层没有打开它的动作，控件不可达：' + host.domId));
+    }
+  }
+  return out;
+}
 async function auditRound(options, round) {
   const { pack, scopeVersion, expectVersion, out } = options;
   const product = checkPage({ pack, scopeVersion, expectVersion });
@@ -287,21 +379,7 @@ async function auditRound(options, round) {
   for (const scope of expectedPaging) if (!hasPagingResult(browser.results, scope)) {
     findings.push(finding('D08', pagingKey(scope) + ':pagination-coverage', 'not_run', scope));
   }
-  for (const [id, action] of Object.entries(config?.actions ?? {})) {
-    const supported = ['go-section', 'next-section', 'open-modal', 'open-menu', 'toggle-menu', 'close-modal', 'close-menu',
-      'next-page', 'previous-page', 'open-link', 'show-target', 'hide-target', 'set-state', 'toggle-state', 'copy-text', 'play-video'];
-    const covered = ['next-page','previous-page'].includes(action.type) ? expectedPaging.some((row) => row.actionId === id)
-      : findings.some((row) => row.detail?.actionId === id);
-    if (!supported.includes(action.type) || !covered) {
-      const domId = id.endsWith('-toggle') ? id.slice(0, -'-toggle'.length) : id;
-      const node = (meta.nodes ?? []).find((row) => row.domId === domId);
-      const host = (node?.ancestors ?? []).map((nodeId) => (meta.nodes ?? []).find((row) => row.end === node?.end && row.nodeId === nodeId && row.role === 'modal')).filter(Boolean).at(-1);
-      const reachable = !host || reachableModalIds(meta, config, null, node?.end).has(host.domId);
-      findings.push(reachable
-        ? finding('D08', id + ':action', 'not_run', '未能进入并实测已声明动作：' + action.type)
-        : finding('D08', id + ':action', 'n_a', '所在弹层没有打开它的动作，控件不可达：' + host.domId));
-    }
-  }
+  findings.push(...actionCoverageFindings(meta, config, findings, expectedPaging));
   for (const { owner,sampleId } of requiredTouchPaging(meta,config,samples)) {
     const target=owner + ':touch:' + sampleId;
     if (!findings.some((row) => row.check === 'D08' && row.target === target)) {

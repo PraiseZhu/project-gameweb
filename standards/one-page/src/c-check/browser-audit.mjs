@@ -2662,26 +2662,218 @@ export async function readVectorManifest(page) {
   });
 }
 
-export async function readVectorFacts(page, manifest) {
-  return page.evaluate((rows) => rows.map((row) => {
+export async function readVectorFacts(page, manifest, options = {}) {
+  const timeoutMs = Number.isFinite(Number(options?.timeoutMs)) && Number(options.timeoutMs) > 0
+    ? Number(options.timeoutMs)
+    : 2000;
+  return page.evaluate(async ({ rows, waitMs }) => Promise.all(rows.map(async (row) => {
     const host = (row.domId && document.getElementById(row.domId))
       || document.querySelector('[data-vector-node="' + CSS.escape(String(row.nodeId)) + '"]');
+    const face = host?.closest('[data-variant-value]') ?? null;
+    const stateHost = face?.closest('[data-state]') ?? null;
+    const dormant = Boolean(face && stateHost && face.dataset.variantValue !== stateHost.dataset.state);
+    const modal = host?.closest('[data-overlay]:not([data-menu])') ?? null;
+    const screen = host?.closest('[data-screen]');
+    const offscreen = Boolean(screen && !screen.classList.contains('is-current') && !modal);
+    const opened = !row.modalId || Boolean(modal && !modal.hidden);
+    if (row.output === 'file') {
+      const hiddenOverlayAncestor = host?.parentElement?.closest('[data-overlay]:not([data-menu])[hidden]') ?? null;
+      const ancestor = host?.parentElement?.closest('[hidden],[inert]') ?? null;
+      const hiddenAncestor = Boolean(
+        ancestor
+        && !ancestor.matches('[data-overlay]:not([data-menu])')
+        && (!hiddenOverlayAncestor || hiddenOverlayAncestor === modal),
+      );
+      const img = host?.matches?.('img') ? host : (host?.querySelector('img.art,img.cover,img.raster-art,img') ?? null);
+      const box = (img ?? host)?.getBoundingClientRect();
+      const src = img?.getAttribute('src')?.trim() || '';
+      const dataSrc = img?.getAttribute('data-src')?.trim() || '';
+      const hasSource = Boolean(img && (img.currentSrc || src || dataSrc));
+      const active = Boolean(!dormant && !offscreen && !hiddenAncestor && opened);
+      let transparent = false;
+      if (!img) {
+        transparent = true;
+      } else if (active) {
+        if ((src || img.currentSrc) && !img.complete) {
+          img.loading = 'eager';
+          await new Promise((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(timer);
+              img.removeEventListener('load', finish);
+              img.removeEventListener('error', finish);
+              resolve();
+            };
+            const timer = setTimeout(finish, waitMs);
+            img.addEventListener('load', finish, { once: true });
+            img.addEventListener('error', finish, { once: true });
+            if (img.complete) finish();
+          });
+        }
+        transparent = !(img.complete && img.naturalWidth > 0 && img.naturalHeight > 0);
+      } else if (!hasSource || ((src || img.currentSrc) && img.complete && !(img.naturalWidth > 0 && img.naturalHeight > 0))) {
+        transparent = true;
+      }
+      const visible = Boolean(host && host.checkVisibility({ visibilityProperty: true }) && box && (box.width > 0 || box.height > 0));
+      return {
+        nodeId: row.nodeId,
+        domId: row.domId ?? host?.id ?? null,
+        modalId: row.modalId ?? null,
+        present: Boolean(host),
+        transparent,
+        visible,
+        dormant: Boolean(dormant || hiddenAncestor),
+        hiddenAncestor,
+        opened,
+        offscreen,
+      };
+    }
     const svg = host?.querySelector('svg.rect-art,svg.vector-art,svg') ?? (host?.matches?.('svg') ? host : null);
     const shape = svg ? [...svg.querySelectorAll('path,rect,line,polygon')].find((item) => !item.closest('clipPath')) : null;
     const fill = shape?.getAttribute('fill');
     const stroke = shape?.getAttribute('stroke');
     const transparent = !shape || ((fill == null || fill === 'none' || fill === 'transparent') && (stroke == null || stroke === 'none' || stroke === 'transparent'));
     const box = (svg ?? host)?.getBoundingClientRect();
-    const face = host?.closest('[data-variant-value]') ?? null;
-    const stateHost = face?.closest('[data-state]') ?? null;
-    const dormant = Boolean(face && stateHost && face.dataset.variantValue !== stateHost.dataset.state);
-    const modal = host?.closest('[data-overlay]');
-    const screen = host?.closest('[data-screen]');
-    const offscreen = Boolean(screen && !screen.classList.contains('is-current') && !modal);
-    const opened = !row.modalId || Boolean(modal && !modal.hidden);
     const visible = Boolean(host && host.checkVisibility({ visibilityProperty: true }) && box && (box.width > 0 || box.height > 0));
-    return { nodeId: row.nodeId, domId: row.domId ?? host?.id ?? null, present: Boolean(host), transparent, visible, dormant, opened, offscreen };
-  }), manifest ?? []);
+    return { nodeId: row.nodeId, domId: row.domId ?? host?.id ?? null, modalId: row.modalId ?? null, present: Boolean(host), transparent, visible, dormant, opened, offscreen };
+  })), { rows: manifest ?? [], waitMs: timeoutMs });
+}
+
+export async function collectVectorFactsByModal(page, endManifest, meta, end, options = {}) {
+  const nodes = meta?.nodes ?? [];
+  const resolveVectorRow = (row) => ({
+    ...row,
+    domId: row.domId ?? nodes.find((node) => node.end === end && node.nodeId === row.nodeId)?.domId ?? null,
+  });
+  await page.evaluate(() => new Promise((resolve) => {
+    window.dispatchEvent(new Event('onepage-load-images'));
+    requestAnimationFrame(() => resolve());
+  }));
+  const pageRows = (endManifest ?? []).filter((row) => !row.modalId).map(resolveVectorRow);
+  const facts = pageRows.length ? [...await readVectorFacts(page, pageRows, options)] : [];
+  const modalIds = [...new Set((endManifest ?? []).map((row) => row.modalId).filter(Boolean))];
+  for (const modalId of modalIds) {
+    const modalRows = (endManifest ?? []).filter((row) => row.modalId === modalId).map(resolveVectorRow);
+    if (!modalRows.length) continue;
+    const modalNode = nodes.find((node) => node.end === end && node.nodeId === modalId)
+      ?? nodes.find((node) => node.end === end && node.role === 'modal' && (node.nodeId === modalId || node.domId === modalId));
+    const domId = modalNode?.domId;
+    if (!domId) {
+      // 未知 modalId fail-closed：绝不按未开层静默放行。
+      for (const row of modalRows) {
+        facts.push({
+          nodeId: row.nodeId,
+          domId: null,
+          modalId: row.modalId,
+          present: false,
+          transparent: false,
+          visible: false,
+          dormant: false,
+          opened: false,
+          offscreen: false,
+        });
+      }
+      continue;
+    }
+    const chain = (modalNode.ancestors ?? [])
+      .map((ancestorId) => nodes.find((node) => node.end === end && node.nodeId === ancestorId && node.role === 'modal')?.domId)
+      .filter((id) => id && id !== domId);
+    await page.evaluate(({ overlayId, chain: overlayChain }) => {
+      window.dispatchEvent(new CustomEvent('onepage-audit-open-overlay', { detail: overlayChain.length ? { overlayId, chain: overlayChain } : { overlayId } }));
+      window.dispatchEvent(new Event('onepage-load-images'));
+    }, { overlayId: domId, chain });
+    await page.waitForTimeout(30);
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => resolve())));
+    const openedOk = await page.evaluate(({ overlayId, chain: overlayChain, targetEnd }) => {
+      const ids = [...overlayChain, overlayId];
+      for (const id of ids) {
+        const el = document.getElementById(id);
+        if (!el || el.hidden) return false;
+        const device = el.closest('[data-device]');
+        if (device && device.getAttribute('data-device') !== targetEnd) return false;
+      }
+      const target = document.getElementById(overlayId);
+      if (!target) return false;
+      const hiddenParentOverlay = target.parentElement?.closest('[data-overlay]:not([data-menu])[hidden]');
+      return !hiddenParentOverlay;
+    }, { overlayId: domId, chain, targetEnd: end });
+    if (!openedOk) {
+      for (const row of modalRows) {
+        facts.push({
+          nodeId: row.nodeId,
+          domId: null,
+          modalId: row.modalId,
+          present: false,
+          transparent: false,
+          visible: false,
+          dormant: false,
+          opened: false,
+          offscreen: false,
+        });
+      }
+      continue;
+    }
+    facts.push(...await readVectorFacts(page, modalRows, options));
+  }
+  return facts;
+}
+
+export function menuHitFindings(plan, fact, viewportLabel) {
+  const out = [];
+  const problems = Array.isArray(fact?.problems) ? fact.problems : [];
+  const menuSelects = Array.isArray(fact?.menuSelects) ? fact.menuSelects : [];
+  const add = (target, ok, detail) => out.push(observed('D08', target, ok, detail));
+  add('menu-hit:' + viewportLabel, problems.length === 0 && fact.checkedMenus === fact.expectedMenus && fact.checkedItems >= fact.expectedItems, fact);
+  const selectById = new Map();
+  for (const row of menuSelects) {
+    if (row?.id && !selectById.has(row.id)) selectById.set(row.id, row);
+  }
+  const itemProblemsOf = (id) => problems.filter((problem) => problem.endsWith(':' + id)
+    || problem.startsWith('menu-action:' + id + ':')
+    || problem.startsWith('menu-select:' + id + ':'));
+  const reportedSelects = new Set();
+  for (const menu of plan ?? []) {
+    const menuProblems = problems.filter((problem) => problem.endsWith(':' + menu.id));
+    if (menuProblems.length === 0) {
+      add(viewportLabel + ':' + menu.toggleId + ':menu-toggle', true, { actionId: menu.toggleId, checked: true });
+      for (const spec of menu.items ?? []) {
+        if (itemProblemsOf(spec.id).length === 0) {
+          add(viewportLabel + ':' + spec.id + ':menu-item', true, { actionId: spec.id, checked: true });
+        }
+      }
+    }
+    for (const spec of menu.items ?? []) {
+      if (spec.action?.type !== 'menu-select' || reportedSelects.has(spec.id)) continue;
+      reportedSelects.add(spec.id);
+      const row = selectById.get(spec.id);
+      const matchedProblems = [...menuProblems, ...itemProblemsOf(spec.id)];
+      const ok = Boolean(row?.ok) && matchedProblems.length === 0;
+      if (row) {
+        add(viewportLabel + ':' + row.id + ':menu-select', ok, {
+          ...row,
+          ok,
+          actionId: row.id,
+          ...(matchedProblems.length ? { problems: matchedProblems } : {}),
+        });
+      } else {
+        add(viewportLabel + ':' + spec.id + ':menu-select', false, {
+          id: spec.id,
+          actionId: spec.id,
+          ok: false,
+          checked: false,
+          problems: matchedProblems,
+        });
+      }
+    }
+  }
+  for (const row of menuSelects) {
+    if (!row?.id || reportedSelects.has(row.id)) continue;
+    reportedSelects.add(row.id);
+    add(viewportLabel + ':' + row.id + ':menu-select', Boolean(row.ok), { ...row, actionId: row.id });
+  }
+  return out;
 }
 
 export function pageAssetPaths(page, origin) {
@@ -3874,22 +4066,7 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
       try {
         const plan = menuPlan(meta, width >= 1024 ? 'pc' : 'mobile', config?.actions);
         const fact = await page.evaluate(readMenuHits, plan);
-        add('D08', 'menu-hit:' + width + 'x' + height, fact.problems.length === 0 && fact.checkedMenus === fact.expectedMenus && fact.checkedItems >= fact.expectedItems, fact);
-        // 菜单开合动作覆盖证据：通过 menu-hit 实测过的 toggle/菜单项记入 actionId 覆盖，
-        // 否则落在弹层里的 toggle-menu/open-link 会被判 not_run（issue #231 决办覆盖）。
-        for (const menu of plan ?? []) {
-          const tested = !fact.problems.some((problem) => problem.includes(menu.id));
-          if (!tested) continue;
-          add('D08', width + 'x' + height + ':' + menu.toggleId + ':menu-toggle', true, { actionId: menu.toggleId, checked: true });
-          for (const spec of menu.items ?? []) {
-            if (!fact.problems.some((problem) => problem.endsWith(':' + spec.id))) {
-              add('D08', width + 'x' + height + ':' + spec.id + ':menu-item', true, { actionId: spec.id, checked: true });
-            }
-          }
-        }
-        for (const row of fact.menuSelects ?? []) {
-          add('D08', width + 'x' + height + ':' + row.id + ':menu-select', row.ok, row);
-        }
+        results.push(...menuHitFindings(plan, fact, width + 'x' + height));
       } finally { await context.close(); }
     }
     // 内联形状原语运行时核验（真实稿 C3 修复）：初始页里弹层未开、非初始变体面隐藏
@@ -4059,18 +4236,7 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
           }
           const manifest = await readVectorManifest(page);
           const endManifest = (manifest ?? []).filter((row) => !row.end || row.end === end);
-          const modalIds = [...new Set(endManifest.map((row) => row.modalId).filter(Boolean))];
-          for (const modalId of modalIds) {
-            const domId = (meta.nodes ?? []).find((node) => node.end === end && node.nodeId === modalId)?.domId
-              ?? (meta.nodes ?? []).find((node) => node.end === end && node.role === 'modal' && (node.nodeId === modalId || node.domId === modalId))?.domId;
-            if (!domId) continue;
-            await page.evaluate((id) => window.dispatchEvent(new CustomEvent('onepage-audit-open-overlay', { detail: id })), domId);
-            await page.waitForTimeout(30);
-          }
-          const facts = await readVectorFacts(page, endManifest.map((row) => ({
-            ...row,
-            domId: row.domId ?? (meta.nodes ?? []).find((node) => node.end === end && node.nodeId === row.nodeId)?.domId ?? null,
-          })));
+          const facts = await collectVectorFactsByModal(page, endManifest, meta, end);
           const vectorFailures = judgeVectorCoverage(endManifest, facts);
           const vectorArt = await page.locator('[data-device="' + end + '"] svg.vector-art,[data-device="' + end + '"] svg.rect-art').count();
           if (!endManifest.length && vectorArt > 0) vectorFailures.push('manifest-missing');

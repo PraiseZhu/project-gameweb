@@ -348,7 +348,11 @@ export function judgeVectorCoverage(manifest, facts) {
     if (seen.has(key)) continue;
     seen.add(key);
     if (!row.nonempty || row.output === 'missing') failures.push(row.nodeId + ':empty');
-    const fact = (facts ?? []).find((item) => item.nodeId === row.nodeId || (row.domId && item.domId === row.domId));
+    const rowModalId = row.modalId ?? null;
+    const fact = (facts ?? []).find((item) => item.nodeId === row.nodeId
+      && (item.modalId === undefined || item.modalId === rowModalId))
+      ?? (row.domId ? (facts ?? []).find((item) => item.domId === row.domId
+        && (item.modalId === undefined || item.modalId === rowModalId)) : undefined);
     if (!fact?.present) {
       failures.push(row.nodeId + ':missing-dom');
       continue;
