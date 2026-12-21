@@ -41,7 +41,6 @@ import {
   L10N_TABLE_STATES,
 } from './translations.mjs';
 import {
-  productNodes,
   clickNodes,
   nodeById,
   sectionNumberOf,
@@ -92,7 +91,7 @@ function autoLinks(inventories, config) {
   const links = object(config?.links) ? { ...config.links } : {};
   const added = [];
   for (const inv of Object.values(inventories || {})) {
-    for (const node of productNodes(inv)) {
+    for (const node of clickNodes(inv)) {
       const key = node.params?.link;
       if (!key) continue;
       if (!Object.hasOwn(links, key)) {
@@ -224,7 +223,7 @@ function collectCopyTexts(inventories) {
     const inv = inventories[end];
     if (!inv) continue;
     const byId = nodeById(inv);
-    for (const node of productNodes(inv)) {
+    for (const node of clickNodes(inv)) {
       const characters = textCharacters(node);
       if (!characters) continue;
       if (insideRole(node, byId, ['img', 'bg', 'kv'])) continue;
