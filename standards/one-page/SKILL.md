@@ -264,4 +264,4 @@ npm --prefix standards/one-page run c:hotfix -- --baseline-pack "<已验收基�
 - `choice` 为 `split` 时清掉对应的 `component:<id>` 绑定，并记下拆卡，下一轮按实例重问
 - 审计在 `meta.buttonActionRevisions`
 
-分屏缺失、分屏重号（`SECTIONS`），以及双端配对里的重复屏号（`pair-ambiguous` 且原因是 `duplicate-section`），B1 直接 `fail`，B2 同样 `fail` 且不再发问答卡片。其它要人补的动作、字体、外链仍走 `needs-input`。重复模块名（`duplicate-module`）不是这条早停。
+分屏缺失、分屏重号（`SECTIONS`），双端配对里的重复屏号（`pair-ambiguous` 且原因是 `duplicate-section`），以及必然或已绑定状态变体展开的组件实例（`dropmenu/*`、`toggle-state`/`set-state` 目标、多值 `tab` 实例）带了非白名单结构覆写或未声明的组件属性（`VARIANT_OVERRIDE`），B1 直接 `fail`，B2 同样 `fail` 且不再发问答卡片。其它要人补的动作、字体、外链仍走 `needs-input`。重复模块名（`duplicate-module`）不是这条早停。

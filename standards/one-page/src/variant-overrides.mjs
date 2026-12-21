@@ -1,5 +1,5 @@
 // 状态变体展开（c-page-render 的 isVariantSwapped）能否还原实例的结构覆写。
-// 白名单与报错共用这一份，避免 C2 渲染与 B1/B2 早停两处漂移。
+// 白名单与触发判定共用这一份，避免 C2 渲染与 B1/B2 早停两处漂移。
 export const STRUCTURAL_OVERRIDE_TEXTUAL_FIELDS = Object.freeze([
   'name',
   'characters',
@@ -71,7 +71,30 @@ function componentSetOf(node, inventory) {
   return sets.find((set) => (set.variants ?? []).some((variant) => variant.id === node.componentId)) ?? null;
 }
 
-function expandedVariantRefs(inventory, nodes) {
+/** 页签条变体值口径与 C2 渲染一致：取「=」后的值并去掉「切换按钮/按钮」后缀。 */
+export function normalizeTabVariantName(name) {
+  const tail = String(name ?? '').split('=').at(-1).trim();
+  return tail.replace(/(?:切换)?按钮$/u, '').trim();
+}
+
+/** 页签条实例对应的组件集变体值；非 INSTANCE 或没有组件集时为空。 */
+export function tabInstanceVariantValues(inventory, node) {
+  if (node?.type !== 'INSTANCE') return [];
+  const set = componentSetOf(node, inventory);
+  return (set?.variants ?? []).map((variant) => normalizeTabVariantName(variant.name));
+}
+
+/** C2 requests 与 B1/B2 早停共用：kind === 'tab' 且 INSTANCE 且组件集有多个变体值。 */
+export function isTabExpandedInstance(inventory, node) {
+  if (node?.type !== 'INSTANCE') return false;
+  const relation = (inventory?.relations ?? []).find((row) => row.kind === 'tab' && row.status === 'determined'
+    && row.from?.id === node.id
+    && (row.from?.scope ?? null) === (node.scope ?? null));
+  if (!relation) return false;
+  return tabInstanceVariantValues(inventory, node).length > 1;
+}
+
+function expandedVariantRefs(nodes) {
   const keys = new Set();
   for (const node of nodes) {
     if (node?.bindings?.state) keys.add(refKey(node));
@@ -84,11 +107,6 @@ function expandedVariantRefs(inventory, nodes) {
       if (target.scope === undefined) keys.add(JSON.stringify([null, target.id]));
     }
   }
-  for (const node of nodes) {
-    if (!node?.id) continue;
-    if (keys.has(refKey(node))) continue;
-    if (node.bindings?.state) keys.add(refKey(node));
-  }
   return keys;
 }
 
@@ -97,14 +115,9 @@ function isExpandedVariantInstance(node, inventory, expandedKeys) {
   if (expandedKeys.has(refKey(node))) return true;
   // target 只写 id 时按页面/弹窗同 id 兜底。
   if (expandedKeys.has(JSON.stringify([null, node?.id]))) return true;
+  if (isTabExpandedInstance(inventory, node)) return true;
   if (node?.params?.state) {
-    const relation = (inventory?.relations ?? []).find((row) => row.status === 'determined'
-      && row.kind === 'instance-uses-variant'
-      && row.from?.id === node?.id
-      && (row.from?.scope ?? null) === (node?.scope ?? null));
-    const set = relation?.to?.componentSetId
-      ? (inventory?.attachments?.componentSets ?? []).find((item) => item.id === relation.to.componentSetId)
-      : null;
+    const set = componentSetOf(node, inventory);
     if (set && (set.componentPropertyDefinitions ? Object.values(set.componentPropertyDefinitions).some((def) => def?.type === 'VARIANT') : false)) {
       return true;
     }
@@ -148,7 +161,7 @@ export function structuralOverrideFindings(end, inventory) {
   if (!inventory) return [];
   const nodes = nodeList(inventory);
   const byId = new Map(nodes.map((node) => [node.id, node]));
-  const expandedKeys = expandedVariantRefs(inventory, nodes);
+  const expandedKeys = expandedVariantRefs(nodes);
   const out = [];
   for (const node of nodes) {
     if (!node?.instanceOverrides) continue;

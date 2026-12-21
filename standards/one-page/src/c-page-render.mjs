@@ -16,7 +16,7 @@ import { tabChangeMotion } from './motion-auto.mjs';
 import { runtime } from './c-page-runtime.mjs';
 import { authoredDisabledArrow, c2NodeView } from './c2-contract.mjs';
 import { variantPropertyName, variantPropertyPairs, variantPropertyRaw } from '../../figma-naming/tool/src/lang-axis.mjs';
-import { rejectStructuralOverride } from './variant-overrides.mjs';
+import { isTabExpandedInstance, rejectStructuralOverride, tabInstanceVariantValues } from './variant-overrides.mjs';
 
 export { rejectStructuralOverride } from './variant-overrides.mjs';
 
@@ -951,13 +951,9 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     const listFor = (node) => stateHosts.find((host) => host.end === end && host.listRef?.id === node.id && host.listRef?.scope === node.scope);
     for (const binding of tabBindings.filter((item) => item.end === end && item.tab?.type === 'INSTANCE')) {
       const instance = binding.tab;
-      const panelRef = inventory.relations.find((relation) => relation.kind === 'instance-uses-variant' && ref(relation.from) === ref(instance))?.to;
-      const setRef = panelRef && inventory.relations.find((relation) => relation.kind === 'component-set-has-variant' && ref(relation.to) === ref(panelRef))?.from;
-      const set = setRef && (inventory.attachments?.componentSets ?? []).find((item) => item.id === setRef.id);
-      const values = set?.variants?.map((variant) => normalizeVariantName(variant.name)) ?? [];
-      if (values.length > 1) {
-        need(instance, null, values);
-      }
+      if (!isTabExpandedInstance(inventory, instance)) continue;
+      const values = tabInstanceVariantValues(inventory, instance);
+      if (values.length > 1) need(instance, null, values);
     }
     const tabGroupMaps = new Map();
     const externalTabOpeners = new Map();

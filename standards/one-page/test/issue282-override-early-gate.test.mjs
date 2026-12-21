@@ -86,6 +86,28 @@ function dropmenuDesign({ overrides = [], componentProperties = { 'Property 1': 
   ]);
 }
 
+function tabDesign({ overrides = [] } = {}) {
+  const variantA = { id: '10:31', name: 'prop=甲', type: 'COMPONENT', absoluteBoundingBox: box, children: [] };
+  const variantB = { id: '10:32', name: 'prop=乙', type: 'COMPONENT', absoluteBoundingBox: box, children: [] };
+  const setNode = {
+    id: '10:30', name: 'tab/切换', type: 'COMPONENT_SET', absoluteBoundingBox: box,
+    children: [variantA, variantB],
+    componentPropertyDefinitions: { prop: { type: 'VARIANT', variantOptions: ['甲', '乙'] } },
+  };
+  const instance = {
+    id: '10:40', name: 'tab/切换', type: 'INSTANCE', componentId: '10:31',
+    componentProperties: { prop: { value: '甲', type: 'VARIANT' } },
+    absoluteBoundingBox: box, children: [],
+    ...(overrides.length ? { overrides } : {}),
+  };
+  const switchNode = frame('10:50', 'switch/内容', [instance]);
+  return frame('10:1', 'cn_pc', [
+    frame('10:2', 'sec/1-首页', [switchNode]),
+    frame('10:3', 'sec/2-末屏', []),
+    setNode,
+  ]);
+}
+
 function checkboxDoc(overrides = []) {
   const variantOn = { id: 'v-on', name: 'selected=on', type: 'COMPONENT', absoluteBoundingBox: box, children: [] };
   const variantOff = { id: 'v-off', name: 'selected=off', type: 'COMPONENT', absoluteBoundingBox: box, children: [] };
@@ -131,7 +153,9 @@ test('SC1/SC3 dropmenu 实例覆写 fills/visible：B1 失败并写明节点与�
   assert.equal(supplemented.result, 'fail');
   assert.equal(supplemented.questions.length, 0);
   assert.match(supplemented.message, /不再发问答卡片/);
-  assert.ok(supplemented.problems.some((item) => item.code === 'VARIANT_OVERRIDE' && item.nodeId === '10:20' && item.missing.includes('fills')));
+  const hits = supplemented.problems.filter((item) => item.code === 'VARIANT_OVERRIDE');
+  assert.equal(hits.length, 1, 'B2 不得重复产出同一条 VARIANT_OVERRIDE');
+  assert.ok(hits.some((item) => item.nodeId === '10:20' && item.missing.includes('fills')));
 });
 
 test('SC1/SC4 绑定 toggle-state 的变体实例覆写 fills：B2 直接失败且不发卡', () => {
@@ -143,12 +167,27 @@ test('SC1/SC4 绑定 toggle-state 的变体实例覆写 fills：B2 直接失败�
   });
   assert.equal(result.result, 'fail');
   assert.equal(result.questions.length, 0);
+  assert.equal(result.problems.filter((item) => item.code === 'VARIANT_OVERRIDE').length, 1, 'B2 problems 不得重复');
+  assert.equal(result.designProblems.filter((item) => item.code === 'VARIANT_OVERRIDE').length, 1, 'B2 designProblems 不得重复');
   const hit = result.problems.find((item) => item.code === 'VARIANT_OVERRIDE');
   assert.ok(hit, JSON.stringify(result.problems));
   assert.equal(hit.end, 'pc');
   assert.equal(hit.nodeId, 'a');
   assert.match(hit.missing, /fills/);
   assert.match(hit.missing, /btn\/勾选/);
+});
+
+test('SC1/SC4 kind=tab 的多变体 INSTANCE 覆写 fills：B1 提前拦截', async () => {
+  const confirmed = await confirmA({
+    body: canvasBody([tabDesign({ overrides: [{ id: '10:40', overriddenFields: ['fills'] }] })]),
+  });
+  const extracted = await runBExtract({ runRoot: tmp, runDir: confirmed.runDir, tokenValue: STUB, fetchImpl: confirmed.fetchImpl });
+  assert.equal(extracted.result, 'fail');
+  const hit = readJson(extracted.problemsPath).find((item) => item.code === 'VARIANT_OVERRIDE');
+  assert.ok(hit, JSON.stringify(readJson(extracted.problemsPath)));
+  assert.equal(hit.nodeId, '10:40');
+  assert.match(hit.missing, /fills/);
+  assert.match(hit.missing, /tab\/切换/);
 });
 
 test('SC2/SC4 dropmenu 仅覆写 characters 文案：正常放行', async () => {

@@ -6,7 +6,7 @@ import { compileOnePage } from '../../figma-naming/tool/src/onepage/compile.mjs'
 import { allNodesOf } from '../../figma-naming/tool/src/inventory.mjs';
 import { assertDesignSets } from './design-sets.mjs';
 import { pairEnds } from './same-modules.mjs';
-import { problemsFromInventories, problem, fatalDesignProblems, structuralOverrideProblems } from './problems.mjs';
+import { problemsFromInventories, problem, fatalDesignProblems } from './problems.mjs';
 import {
   buildButtonQuestions,
   buildVisibilityQuestions,
@@ -1176,7 +1176,6 @@ export function collectB2({
   let questions = numberCards(rawQuestions);
 
   const designProblems = [
-    ...structuralOverrideProblems(compiled.inventories),
     ...compiled.problems.filter((item) => item.returnTo === '设计稿'),
     ...langVariants.map((item) => problem({
       end: item.locations?.[0]?.end ?? null,
