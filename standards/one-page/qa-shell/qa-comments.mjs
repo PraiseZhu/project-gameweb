@@ -431,6 +431,7 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
         row.resolved = !row.resolved;
         row.updatedAt = Date.now();
         pendingIds.add(row.commentId);
+        syncGeneration += 1;
         persistRows();
         renderNotes();
         refresh();
@@ -540,78 +541,130 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
   }
 
   let syncGeneration = 0;
+  let lastPollIntervalMs = DEFAULT_POLL_MS;
   const postSeqById = new Map();
+  const inFlightPostById = new Map();
+  const needsFollowUpPost = new Set();
 
-  async function pushComment(row) {
-    if (!apiUrl || authPaused || destroyed) return false;
-    const seq = (postSeqById.get(row.commentId) ?? 0) + 1;
-    postSeqById.set(row.commentId, seq);
-    syncGeneration += 1;
-    try {
-      const response = await fetchWithTimeout(apiUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(toWireComment(row, pageKey)),
-      });
-      if (postSeqById.get(row.commentId) !== seq) {
-        // A newer local write for this same comment superseded this POST receipt.
-        return false;
-      }
-      if (response.status === 401 || response.status === 403) {
-        authPaused = true;
-        setSyncStatus('登录已失效，未同步记录已暂存本地', { showRetry: true, tone: 'warn' });
-        return false;
-      }
-      if (!response.ok) {
-        setSyncStatus('离线/本地缓存（等待重试同步）', { showRetry: true, tone: 'warn' });
-        scheduleRetry();
-        return false;
-      }
-      const data = await response.json();
-      if (postSeqById.get(row.commentId) !== seq) return false;
-      if (data?.durable !== true || !data.comment) {
-        setSyncStatus('共享存储暂不可用，已回退本地保存', { showRetry: true, tone: 'warn' });
-        scheduleRetry();
-        return false;
-      }
-      pendingIds.delete(row.commentId);
-      syncGeneration += 1;
-      const serverRow = normalizeCommentRow(data.comment, defaults);
-      if (serverRow) {
-        const idx = rows.findIndex((item) => item.commentId === row.commentId);
-        if (idx >= 0) rows[idx] = serverRow;
-        else rows.push(serverRow);
-        rows.sort((a, b) => a.createdAt - b.createdAt || a.commentId.localeCompare(b.commentId));
-      } else {
-        rows = mergeCommentLists([data.comment], rows, { pendingIds, defaults });
-      }
-      persistRows();
-      renderNotes();
-      retryAttempt = 0;
-      setSyncStatus('已同步共享评论', { tone: 'ok' });
-      broadcast();
-      return true;
-    } catch {
-      if (postSeqById.get(row.commentId) !== seq) return false;
-      setSyncStatus('离线/本地缓存（将自动重试）', { showRetry: true, tone: 'warn' });
-      scheduleRetry();
-      return false;
+  function pushComment(rowOrId) {
+    if (!apiUrl || authPaused || destroyed) return Promise.resolve('stopped');
+    const id = typeof rowOrId === 'string' ? rowOrId : rowOrId?.commentId;
+    if (!id) return Promise.resolve('stopped');
+    // Serialize writes per commentId so an older POST can never reach KV after a newer one.
+    if (inFlightPostById.has(id)) {
+      needsFollowUpPost.add(id);
+      return inFlightPostById.get(id);
     }
+    const run = (async () => {
+      try {
+        while (!destroyed && !authPaused) {
+          needsFollowUpPost.delete(id);
+          const current = rows.find((item) => item.commentId === id);
+          if (!current) {
+            pendingIds.delete(id);
+            return 'ok';
+          }
+          const writeSeq = (postSeqById.get(id) ?? 0) + 1;
+          postSeqById.set(id, writeSeq);
+          syncGeneration += 1;
+          const response = await fetchWithTimeout(apiUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(toWireComment(current, pageKey)),
+          });
+          if (destroyed) return 'stopped';
+          const supersededBeforeJson = needsFollowUpPost.has(id) || postSeqById.get(id) !== writeSeq;
+          if (response.status === 401 || response.status === 403) {
+            if (supersededBeforeJson) continue;
+            authPaused = true;
+            setSyncStatus('登录已失效，未同步记录已暂存本地', { showRetry: true, tone: 'warn' });
+            return 'auth';
+          }
+          if (!response.ok) {
+            if (supersededBeforeJson) continue;
+            setSyncStatus('离线/本地缓存（等待重试同步）', { showRetry: true, tone: 'warn' });
+            scheduleRetry();
+            return 'failed';
+          }
+          let data;
+          try {
+            data = await response.json();
+          } catch {
+            if (destroyed) return 'stopped';
+            if (needsFollowUpPost.has(id) || postSeqById.get(id) !== writeSeq) continue;
+            setSyncStatus('共享存储返回异常，已回退本地保存', { showRetry: true, tone: 'warn' });
+            scheduleRetry();
+            return 'failed';
+          }
+          if (destroyed) return 'stopped';
+          if (needsFollowUpPost.has(id) || postSeqById.get(id) !== writeSeq) {
+            // A newer local change occurred while this POST was in flight; keep pendingIds and push latest state next.
+            continue;
+          }
+          if (data?.durable !== true || !data.comment) {
+            setSyncStatus('共享存储暂不可用，已回退本地保存', { showRetry: true, tone: 'warn' });
+            scheduleRetry();
+            return 'failed';
+          }
+          pendingIds.delete(id);
+          syncGeneration += 1;
+          const serverRow = normalizeCommentRow(data.comment, defaults);
+          if (serverRow) {
+            const idx = rows.findIndex((item) => item.commentId === id);
+            if (idx >= 0) rows[idx] = serverRow;
+            else rows.push(serverRow);
+            rows.sort((a, b) => a.createdAt - b.createdAt || a.commentId.localeCompare(b.commentId));
+          } else {
+            rows = mergeCommentLists([data.comment], rows, { pendingIds, defaults });
+          }
+          persistRows();
+          renderNotes();
+          retryAttempt = 0;
+          setSyncStatus('已同步共享评论', { tone: 'ok' });
+          broadcast();
+          schedulePoll(lastPollIntervalMs);
+          if (!needsFollowUpPost.has(id)) return 'ok';
+        }
+        return 'stopped';
+      } catch {
+        if (destroyed) return 'stopped';
+        if (!authPaused) {
+          setSyncStatus('离线/本地缓存（将自动重试）', { showRetry: true, tone: 'warn' });
+          scheduleRetry();
+        }
+        return 'failed';
+      } finally {
+        inFlightPostById.delete(id);
+      }
+    })();
+    inFlightPostById.set(id, run);
+    return run;
   }
 
   async function syncNow() {
     if (!apiUrl || syncInFlight || authPaused || destroyed) return;
     syncInFlight = true;
+    let getGen = null;
     try {
       // Flush any unsynced local rows first so remote read never obscures them.
       for (const id of [...pendingIds]) {
         const localRow = rows.find((item) => item.commentId === id);
         if (!localRow) { pendingIds.delete(id); continue; }
-        const ok = await pushComment(localRow);
-        if (!ok) return;
+        const status = await pushComment(id);
+        if (destroyed) return;
+        if (status !== 'ok') {
+          if (status === 'stopped' && !authPaused) schedulePoll(lastPollIntervalMs);
+          return;
+        }
       }
-      const getGen = syncGeneration;
+      getGen = syncGeneration;
+      const isStaleGet = () => destroyed || getGen !== syncGeneration;
       const response = await fetchWithTimeout(apiUrl, { method: 'GET' });
+      // Check generation/destroyed BEFORE any status, authPaused, UI, or retry side effects!
+      if (isStaleGet()) {
+        if (!destroyed && !authPaused) schedulePoll(lastPollIntervalMs);
+        return;
+      }
       if (response.status === 401 || response.status === 403) {
         authPaused = true;
         setSyncStatus('请先登录后同步共享评论', { showRetry: true, tone: 'warn' });
@@ -622,24 +675,43 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
         scheduleRetry();
         return;
       }
-      const data = await response.json();
+      let data;
+      try {
+        data = await response.json();
+      } catch {
+        if (isStaleGet()) {
+          if (!destroyed && !authPaused) schedulePoll(lastPollIntervalMs);
+          return;
+        }
+        setSyncStatus('共享存储返回异常，已回退本地模式', { showRetry: true, tone: 'warn' });
+        scheduleRetry();
+        return;
+      }
+      if (isStaleGet()) {
+        if (!destroyed && !authPaused) schedulePoll(lastPollIntervalMs);
+        return;
+      }
       if (data?.durable !== true || !Array.isArray(data.comments)) {
         setSyncStatus('共享存储返回异常，已回退本地模式', { showRetry: true, tone: 'warn' });
         scheduleRetry();
         return;
       }
-      // If any local mutation or POST completed while this GET was in flight, discard this stale snapshot.
-      if (getGen !== syncGeneration) {
-        schedulePoll(data.pollIntervalMs);
-        return;
+      if (Number.isFinite(Number(data.pollIntervalMs)) && Number(data.pollIntervalMs) > 0) {
+        lastPollIntervalMs = Number(data.pollIntervalMs);
       }
       rows = mergeCommentLists(data.comments, rows, { pendingIds, defaults });
       persistRows();
       renderNotes();
       retryAttempt = 0;
       setSyncStatus('共享评论已连接', { tone: 'ok' });
-      schedulePoll(data.pollIntervalMs);
+      schedulePoll(lastPollIntervalMs);
     } catch {
+      if (destroyed) return;
+      // Ignore stale GET network failures when a newer mutation/POST already updated state.
+      if (getGen !== null && getGen !== syncGeneration) {
+        if (!authPaused) schedulePoll(lastPollIntervalMs);
+        return;
+      }
       setSyncStatus('离线/本地缓存（将自动重试）', { showRetry: true, tone: 'warn' });
       scheduleRetry();
     } finally {
@@ -693,6 +765,7 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
     }
     rows.push(row);
     pendingIds.add(commentId);
+    syncGeneration += 1;
     persistRows();
     // Clear unsent draft immediately so beforeunload does not fire after submit.
     fields.comment.value = '';

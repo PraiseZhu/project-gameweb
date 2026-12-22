@@ -688,6 +688,260 @@ test('SC1：在途旧 GET 返回不得回滚已成功 POST 的解决状态，更
   assert.equal(comments.getPinNumbers().get('race_comment_01'), 1);
 });
 
+test('SC1：在途旧 GET 返回 401/403/503/坏 JSON/异常体/网络异常均不得污染状态或锁死 authPaused；当前 401 仍正常暂停', async (t) => {
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevLocalStorage = globalThis.localStorage;
+  const prevSessionStorage = globalThis.sessionStorage;
+  const prevFetch = globalThis.fetch;
+
+  t.after(() => {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.localStorage = prevLocalStorage;
+    globalThis.sessionStorage = prevSessionStorage;
+    globalThis.fetch = prevFetch;
+  });
+
+  const cases = [
+    { label: '401', respond: () => new Response('unauthorized', { status: 401 }) },
+    { label: '403', respond: () => new Response('forbidden', { status: 403 }) },
+    { label: '503', respond: () => new Response('unavailable', { status: 503 }) },
+    { label: 'bad-json', respond: () => new Response('{not-json', { status: 200, headers: { 'Content-Type': 'application/json' } }) },
+    { label: 'non-durable', respond: () => Response.json({ durable: false, comments: [] }) },
+    { label: 'network-error', respond: () => { throw new Error('offline'); } },
+  ];
+
+  for (const tc of cases) {
+    const storageMap = new Map();
+    storageMap.set('onepage-qa-queue:onepage-stale-' + tc.label, JSON.stringify({
+      rows: [{
+        commentId: 'stale_err_01',
+        version: 1,
+        lang: 'cn',
+        end: 'pc',
+        screen: 'sec-1',
+        location: null,
+        text: '旧 GET 异常隔离 ' + tc.label,
+        resolved: false,
+        replies: [],
+        createdAt: 100,
+        updatedAt: 100,
+      }],
+      pendingIds: [],
+    }));
+    let releaseGet;
+    const gate = new Promise((resolve) => { releaseGet = resolve; });
+    let getIdx = 0;
+
+    globalThis.localStorage = {
+      getItem: (k) => storageMap.get(k) ?? null,
+      setItem: (k, v) => storageMap.set(k, String(v)),
+      removeItem: (k) => storageMap.delete(k),
+    };
+    globalThis.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+    globalThis.window = { addEventListener() {} };
+    globalThis.document = { hidden: false, createElement: (tag) => makeEl(tag), getElementById: () => null };
+    globalThis.fetch = async (url, init = {}) => {
+      if ((init.method || 'GET') === 'GET') {
+        getIdx += 1;
+        if (getIdx === 1) {
+          await gate;
+          return tc.respond();
+        }
+        return Response.json({
+          durable: true,
+          pollIntervalMs: 60000,
+          comments: [{ ...makeWire({ id: 'stale_err_01', body: '旧 GET 异常隔离 ' + tc.label, resolved: true }), createdAt: 100, updatedAt: 250 }],
+        });
+      }
+      const body = JSON.parse(init.body);
+      return Response.json({ durable: true, comment: { ...body, createdAt: 100, updatedAt: 200 } });
+    };
+
+    const panel = makeEl('aside');
+    const syncBar = makeEl('div');
+    panel.querySelector = (sel) => (sel === '.qc-sync-bar' ? syncBar : null);
+    const fields = {
+      product: { src: 'https://preview.invalid/product/real/cn.html', contentDocument: { querySelectorAll: () => [], getElementById: () => null } },
+      comment: makeEl('textarea'),
+      comments: makeEl('form'),
+      location: makeEl('output'),
+      clear: makeEl('button'),
+      notes: makeEl('ol'),
+      export: makeEl('button'),
+      'comment-panel': panel,
+      'close-comments': makeEl('button'),
+      'toggle-comments': makeEl('button'),
+      'comment-count': makeEl('span'),
+    };
+    fields['toggle-comments'].setAttribute('aria-expanded', 'false');
+
+    const comments = createQaComments({
+      fields,
+      config: { fingerprint: FP_A, siteRound: 1, language: 'cn', commentApi: '/api/qa-comments', commentPageId: 'onepage-stale-' + tc.label },
+      focus: () => {},
+    });
+    // Resolve while GET #1 is in flight -> POST succeeds
+    fields.notes.children[0].children[1].dispatch('click');
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(comments.getRows()[0].resolved, true, tc.label + ' POST 应已解决');
+    assert.equal(syncBar.dataset.tone, 'ok', tc.label + ' POST 后状态应为 ok');
+
+    // Release stale GET failure -> MUST NOT lock authPaused or overwrite ok status!
+    releaseGet();
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(comments.getRows()[0].resolved, true, tc.label + ' 旧 GET 不得回滚解决状态');
+    assert.equal(syncBar.dataset.tone, 'ok', tc.label + ' 旧 GET 不得覆盖 ok 状态条');
+
+    // Subsequent poll MUST still work (not locked by authPaused!)
+    await comments.syncNow();
+    assert.equal(getIdx >= 2, true, tc.label + ' 后续轮询必须正常发起');
+    assert.equal(syncBar.dataset.tone, 'ok', tc.label + ' 后续轮询成功状态应保持 ok');
+    comments.destroy();
+  }
+
+  // Current (non-stale) 401 MUST still pause auth and display warning status.
+  globalThis.fetch = async () => new Response('unauthorized', { status: 401 });
+  const panel = makeEl('aside');
+  const syncBar = makeEl('div');
+  panel.querySelector = (sel) => (sel === '.qc-sync-bar' ? syncBar : null);
+  const cAuth = createQaComments({
+    fields: {
+      product: { src: 'https://preview.invalid/product/real/cn.html', contentDocument: { querySelectorAll: () => [], getElementById: () => null } },
+      comment: makeEl('textarea'),
+      comments: makeEl('form'),
+      location: makeEl('output'),
+      clear: makeEl('button'),
+      notes: makeEl('ol'),
+      export: makeEl('button'),
+      'comment-panel': panel,
+      'close-comments': makeEl('button'),
+      'toggle-comments': makeEl('button'),
+      'comment-count': makeEl('span'),
+    },
+    config: { fingerprint: FP_A, siteRound: 1, language: 'cn', commentApi: '/api/qa-comments', commentPageId: 'onepage-real-401' },
+    focus: () => {},
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(syncBar.dataset.tone, 'warn', '当前有效 401 必须进入 warn/暂停重试状态');
+  cAuth.destroy();
+});
+
+test('SC1：按 commentId 串行化 POST 队列，阻塞第一笔解决后快速重开，最终 KV/GET/UI 以重开为准且不并发覆盖', async (t) => {
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevLocalStorage = globalThis.localStorage;
+  const prevSessionStorage = globalThis.sessionStorage;
+  const prevFetch = globalThis.fetch;
+
+  const storageMap = new Map();
+  storageMap.set('onepage-qa-queue:onepage-serial-r1', JSON.stringify({
+    rows: [{
+      commentId: 'serial_000001',
+      version: 1,
+      lang: 'cn',
+      end: 'pc',
+      screen: 'sec-1',
+      location: null,
+      text: '串行写验证',
+      resolved: false,
+      replies: [],
+      createdAt: 100,
+      updatedAt: 100,
+    }],
+    pendingIds: [],
+  }));
+
+  const kvState = new Map([['serial_000001', { ...makeWire({ id: 'serial_000001', body: '串行写验证', resolved: false }), createdAt: 100, updatedAt: 100 }]]);
+  let inFlightPosts = 0;
+  let maxConcurrentPosts = 0;
+  let postCall = 0;
+  let releaseFirstPost;
+  const firstPostGate = new Promise((resolve) => { releaseFirstPost = resolve; });
+
+  globalThis.localStorage = {
+    getItem: (k) => storageMap.get(k) ?? null,
+    setItem: (k, v) => storageMap.set(k, String(v)),
+    removeItem: (k) => storageMap.delete(k),
+  };
+  globalThis.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+  globalThis.window = { addEventListener() {} };
+  globalThis.document = { hidden: false, createElement: (tag) => makeEl(tag), getElementById: () => null };
+  globalThis.fetch = async (url, init = {}) => {
+    const method = init.method || 'GET';
+    if (method === 'GET') {
+      return Response.json({ durable: true, pollIntervalMs: 60000, comments: [...kvState.values()] });
+    }
+    inFlightPosts += 1;
+    maxConcurrentPosts = Math.max(maxConcurrentPosts, inFlightPosts);
+    const n = ++postCall;
+    try {
+      const payload = JSON.parse(init.body);
+      if (n === 1) {
+        // Block first write (resolve=true) BEFORE persisting to KV.
+        await firstPostGate;
+      }
+      const saved = { ...payload, createdAt: 100, updatedAt: 100 + n * 100 };
+      kvState.set(payload.id, saved);
+      return Response.json({ durable: true, comment: saved });
+    } finally {
+      inFlightPosts -= 1;
+    }
+  };
+
+  t.after(() => {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.localStorage = prevLocalStorage;
+    globalThis.sessionStorage = prevSessionStorage;
+    globalThis.fetch = prevFetch;
+  });
+
+  const fields = {
+    product: { src: 'https://preview.invalid/product/real/cn.html', contentDocument: { querySelectorAll: () => [], getElementById: () => null } },
+    comment: makeEl('textarea'),
+    comments: makeEl('form'),
+    location: makeEl('output'),
+    clear: makeEl('button'),
+    notes: makeEl('ol'),
+    export: makeEl('button'),
+    'comment-panel': makeEl('aside'),
+    'close-comments': makeEl('button'),
+    'toggle-comments': makeEl('button'),
+    'comment-count': makeEl('span'),
+  };
+  fields['toggle-comments'].setAttribute('aria-expanded', 'false');
+
+  const comments = createQaComments({
+    fields,
+    config: { fingerprint: FP_A, siteRound: 1, language: 'cn', commentApi: '/api/qa-comments', commentPageId: 'onepage-serial-r1' },
+    focus: () => {},
+  });
+  t.after(() => comments.destroy());
+
+  await new Promise((r) => setTimeout(r, 10));
+  // Click Resolve (blocks POST #1 before KV write), then immediately click Reopen!
+  fields.notes.children[0].children[1].dispatch('click');
+  await new Promise((r) => setTimeout(r, 10));
+  fields.notes.children[0].children[1].dispatch('click');
+
+  // Even while blocked, concurrent POSTs for the same commentId MUST stay 1!
+  assert.equal(maxConcurrentPosts, 1, '同一 commentId 不得并发发出两笔 POST');
+  assert.equal(comments.getRows()[0].resolved, false, '本地 UI 应保持最新重开状态');
+
+  // Release first POST gate -> serialized queue must follow up with POST #2 (resolved=false)
+  releaseFirstPost();
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(postCall, 2, '队列必须在第一笔完成后补发最新状态');
+  assert.equal(maxConcurrentPosts, 1, '全程不得出现同一 commentId 并发 POST');
+  assert.equal(kvState.get('serial_000001').resolved, false, '最终 KV 必须以最后一次重开操作为准');
+  await comments.syncNow();
+  assert.equal(comments.getRows()[0].resolved, false, '随后 GET 与 UI 必须保持重开状态');
+  assert.equal(comments.getPinNumbers().get('serial_000001'), 1, '重开后编号图钉应为 1');
+});
+
 test('SC4：inspectRound 严格校验证书产包 API 配置并拒绝 worker-template/config/qa-comments 1 字节篡改', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'xdsite-295-tamper-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
