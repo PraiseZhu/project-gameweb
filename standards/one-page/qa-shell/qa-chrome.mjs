@@ -1,4 +1,4 @@
-import { createQaComments, framePoint, locateComment } from './qa-comments.mjs';
+import { createQaComments, framePoint, locateComment, locateElement } from './qa-comments.mjs';
 import { createQaDebug, visualAddress } from './qa-debug.mjs';
 import { attachImageEditor, mountCanvasEdit } from './qa-visual.mjs';
 import { currentScreen, frameState, restoreFrame, restoreScreen } from './locale-switcher.mjs';
@@ -247,6 +247,293 @@ export function bootQaChrome(config, presets) {
     const doc = view.contentDocument;
     if (view.src && doc && doc.readyState === 'complete') queueMicrotask(handler);
   }
+  let hoverState = null;
+  const pinObservers = new Map();
+  let highlightTimer = null;
+  let jumpToken = 0;
+
+  function ensureCanvasLayer(container, className) {
+    let layer = container.querySelector('.' + className);
+    if (!layer) {
+      layer = document.createElement('div');
+      layer.className = className;
+      container.append(layer);
+    }
+    return layer;
+  }
+
+  function frameScale(view) {
+    const rect = view.getBoundingClientRect();
+    const win = view.contentWindow;
+    if (!rect.width || !rect.height || !win?.innerWidth || !win.innerHeight) return null;
+    return { sx: rect.width / win.innerWidth, sy: rect.height / win.innerHeight };
+  }
+
+  function canvasForView(view) {
+    if (view === frame) return canvas;
+    if (comparison?.peer === view) return comparison.canvas;
+    return null;
+  }
+
+  function hideHoverBox() {
+    hoverState = null;
+    for (const container of [canvas, comparison?.canvas].filter(Boolean)) {
+      container.querySelector('.qa-hover-box')?.remove();
+      container.querySelector('.qa-picker-bar')?.remove();
+    }
+  }
+
+  function renderHoverBox(view, point, parentSteps = 0) {
+    const container = canvasForView(view);
+    if (!container) return null;
+    const hit = locateElement(view, point, config, { parentSteps });
+    hideHoverBox();
+    if (!hit) return null;
+    const scale = frameScale(view);
+    if (!scale) return null;
+    const rect = hit.element.getBoundingClientRect();
+    const box = document.createElement('div');
+    box.className = 'qa-hover-box' + (hit.overlayId ? ' is-modal-box' : '');
+    Object.assign(box.style, {
+      left: (rect.left * scale.sx) + 'px',
+      top: (rect.top * scale.sy) + 'px',
+      width: Math.max(2, rect.width * scale.sx) + 'px',
+      height: Math.max(2, rect.height * scale.sy) + 'px',
+    });
+    const tag = document.createElement('span');
+    tag.className = 'qa-hover-tag';
+    tag.textContent = hit.node.domId + (hit.overlayId ? ' · 弹窗' : '');
+    box.append(tag);
+    container.append(box);
+
+    const bar = document.createElement('div');
+    bar.className = 'qa-picker-bar';
+    const info = document.createElement('span');
+    info.textContent = hit.node.domId;
+    bar.append(info);
+    if (hit.canExpand) {
+      const expand = document.createElement('button');
+      expand.type = 'button';
+      expand.className = 'qa-expand-parent';
+      expand.textContent = '扩大到父级';
+      expand.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        renderHoverBox(view, point, hit.depth + 1);
+      });
+      bar.append(expand);
+    }
+    if (hit.depth > 0) {
+      const shrink = document.createElement('button');
+      shrink.type = 'button';
+      shrink.className = 'qa-shrink-child';
+      shrink.textContent = '缩小';
+      shrink.addEventListener('click', (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        renderHoverBox(view, point, hit.depth - 1);
+      });
+      bar.append(shrink);
+    }
+    container.append(bar);
+    hoverState = { view, point, parentSteps: hit.depth, element: hit.element, canExpand: hit.canExpand };
+    return hit;
+  }
+
+  function flashElementHighlight(view, element) {
+    const container = canvasForView(view);
+    const scale = frameScale(view);
+    if (!container || !scale || !element) return;
+    container.querySelector('.qc-jump-highlight')?.remove();
+    const rect = element.getBoundingClientRect();
+    if (!rect.width && !rect.height) return;
+    const box = document.createElement('div');
+    box.className = 'qc-jump-highlight';
+    Object.assign(box.style, {
+      left: (rect.left * scale.sx) + 'px',
+      top: (rect.top * scale.sy) + 'px',
+      width: Math.max(4, rect.width * scale.sx) + 'px',
+      height: Math.max(4, rect.height * scale.sy) + 'px',
+    });
+    container.append(box);
+    if (highlightTimer) clearTimeout(highlightTimer);
+    highlightTimer = setTimeout(() => {
+      box.remove();
+      highlightTimer = null;
+    }, 1800);
+  }
+
+  function currentFrameLang(view) {
+    if (!config.languages) return config.language;
+    try { return new URL(view.src).pathname.split('/').at(-1).split('.')[0]; } catch { return config.language; }
+  }
+
+  function renderPinsForView(view) {
+    const container = canvasForView(view);
+    const doc = view?.contentDocument;
+    const scale = frameScale(view);
+    const state = frameState(view);
+    if (!container || !doc || !scale || !state) return;
+    const layer = ensureCanvasLayer(container, 'qc-pin-layer');
+    layer.replaceChildren();
+    const rows = comments.getRows?.() ?? [];
+    const numbers = comments.getPinNumbers?.() ?? new Map();
+    const viewLang = currentFrameLang(view);
+    const winW = view.contentWindow?.innerWidth || 0;
+    const winH = view.contentWindow?.innerHeight || 0;
+    for (const row of rows) {
+      if (row.resolved) continue;
+      const num = numbers.get(row.commentId);
+      if (!num) continue;
+      const loc = row.location;
+      const domId = loc?.target?.domId;
+      if (!domId) continue;
+      const rowEnd = row.end ?? loc.target.end;
+      if (rowEnd && state.end && rowEnd !== state.end) continue;
+      if (config.languages && row.lang && viewLang && row.lang !== viewLang) continue;
+      const overlayId = row.overlayId ?? loc.overlayId ?? null;
+      if (overlayId) {
+        const overlay = doc.getElementById(overlayId);
+        if (!overlay || overlay.hidden || overlay.inert || !overlay.getClientRects().length) continue;
+      } else if (row.screen && state.screen && row.screen !== state.screen) {
+        continue;
+      }
+      const target = doc.getElementById(domId);
+      if (!target || target.closest('[hidden],[inert]') || !target.getClientRects().length) continue;
+      const rect = target.getBoundingClientRect();
+      let x = rect.left + rect.width * 0.5;
+      let y = rect.top + Math.min(20, rect.height * 0.5);
+      if (Number.isFinite(loc.point?.x) && Number.isFinite(loc.point?.y) && !overlayId) {
+        const inside = loc.point.x >= rect.left - 8 && loc.point.x <= rect.right + 8
+          && loc.point.y >= rect.top - 8 && loc.point.y <= rect.bottom + 8;
+        if (inside) { x = loc.point.x; y = loc.point.y; }
+      }
+      if (x < -8 || y < -8 || x > winW + 8 || y > winH + 8) continue;
+      const pin = document.createElement('button');
+      pin.type = 'button';
+      pin.className = 'qc-pin' + (overlayId ? ' is-modal-pin' : '');
+      pin.dataset.commentId = row.commentId;
+      pin.textContent = String(num);
+      pin.title = domId + '：' + row.text;
+      pin.setAttribute('aria-label', '查看评论 ' + num + '：' + row.text.slice(0, 30));
+      pin.style.left = Math.max(10, Math.min(winW * scale.sx - 10, x * scale.sx)) + 'px';
+      pin.style.top = Math.max(10, Math.min(winH * scale.sy - 10, y * scale.sy)) + 'px';
+      pin.addEventListener('click', (event) => {
+        event.stopPropagation();
+        comments.selectComment?.(row.commentId);
+        flashElementHighlight(view, target);
+      });
+      layer.append(pin);
+    }
+  }
+
+  function refreshAllPins() {
+    renderPinsForView(frame);
+    if (comparison?.peer) renderPinsForView(comparison.peer);
+  }
+
+  function watchPins(view) {
+    pinObservers.get(view)?.disconnect();
+    const doc = view.contentDocument;
+    if (!doc?.body) return;
+    let queued = false;
+    const schedule = () => {
+      if (queued) return;
+      queued = true;
+      requestAnimationFrame(() => {
+        queued = false;
+        renderPinsForView(view);
+      });
+    };
+    const observer = new MutationObserver(schedule);
+    observer.observe(doc.body, { subtree: true, attributes: true, attributeFilter: ['hidden', 'inert', 'class', 'style', 'aria-selected'] });
+    pinObservers.set(view, observer);
+    view.contentWindow?.addEventListener('scroll', schedule, { passive: true });
+    doc.addEventListener('scroll', schedule, { passive: true, capture: true });
+    schedule();
+  }
+
+  async function waitForFrameReady(view, timeoutMs = 6000) {
+    const deadline = performance.now() + timeoutMs;
+    while (performance.now() < deadline) {
+      if (view === frame && frame.dataset.localeState === 'ready' && currentScreen(view)) return true;
+      if (view !== frame && currentScreen(view) && view.contentDocument?.documentElement?.dataset?.dataState !== 'loading') return true;
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    }
+    return false;
+  }
+
+  async function jumpToComment(row) {
+    const token = ++jumpToken;
+    const loc = row.location;
+    const targetEnd = row.end ?? loc?.target?.end ?? null;
+    const targetLang = row.lang ?? config.language;
+    const targetScreen = row.screen ?? loc?.screen ?? null;
+    const overlayId = row.overlayId ?? loc?.overlayId ?? null;
+    const domId = loc?.target?.domId ?? null;
+
+    let needReload = false;
+    if (targetEnd && (devices[Number(fields.devices.value)].width > 1024 ? 'pc' : 'mobile') !== targetEnd) {
+      const idx = devices.findIndex(({ width }) => (width > 1024) === (targetEnd === 'pc'));
+      if (idx >= 0) {
+        fields.devices.value = String(idx);
+        changeDevice();
+      }
+    }
+    if (config.languages && targetLang && config.languages.includes(targetLang) && languages.value !== targetLang) {
+      languages.value = targetLang;
+      needReload = true;
+    }
+    if (needReload) {
+      escapeProduct(frame, 'Escape');
+      load({ screen: targetScreen ?? undefined });
+    }
+    const ready = await waitForFrameReady(frame);
+    if (token !== jumpToken || !ready) {
+      if (token === jumpToken) fields.status.textContent = '目标视图尚未就绪，请稍后重试定位';
+      return;
+    }
+    const doc = frame.contentDocument;
+    if (targetScreen && currentScreen(frame) !== targetScreen) {
+      try {
+        if (doc?.querySelector('[data-overlay]:not([hidden]):not([inert]),html.is-footer-open')) escapeProduct(frame, 'Escape');
+        await restoreScreen(frame, targetScreen, (key) => escapeProduct(frame, key));
+      } catch {}
+    }
+    if (token !== jumpToken) return;
+
+    const target = domId ? doc?.getElementById(domId) : null;
+    if (target) {
+      const ownerOverlay = overlayId ? doc.getElementById(overlayId) : target.closest('[data-overlay]');
+      if (!ownerOverlay && doc?.querySelector('[data-overlay]:not([hidden]):not([inert]),html.is-footer-open')) {
+        escapeProduct(frame, 'Escape');
+      }
+      if (ownerOverlay?.hidden) {
+        const actions = frame.contentWindow?.OnePageConfig?.actions ?? {};
+        const opener = [...doc.querySelectorAll('[data-action]')].find((button) =>
+          !button.closest('[hidden],[inert]') && actions[button.id]?.targets?.includes(ownerOverlay.id));
+        opener?.click();
+        const modalDeadline = performance.now() + 1500;
+        while ((ownerOverlay.hidden || ownerOverlay.inert) && performance.now() < modalDeadline) {
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+        }
+      }
+      for (const tab of doc.querySelectorAll('[data-tab-group][data-tab-target]')) {
+        const panel = doc.getElementById(tab.dataset.tabTarget);
+        if (panel?.contains(target) && !tab.closest('[hidden],[inert]') && tab.getAttribute('aria-selected') !== 'true') {
+          tab.click();
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+        }
+      }
+      if (token !== jumpToken) return;
+      target.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+      await new Promise((resolve) => setTimeout(resolve, 180));
+      if (token !== jumpToken) return;
+      flashElementHighlight(frame, target);
+    }
+    refreshAllPins();
+  }
+
   function installView(view, overlay) {
     onViewLoad(view, () => {
       const doc = view.contentDocument;
@@ -254,14 +541,38 @@ export function bootQaChrome(config, presets) {
       doc?.addEventListener('error', (event) => {
         if (event.target?.dataset?.imageFailed === '1') fields.status.textContent = '上传图片已失效';
       }, true);
-      view.contentWindow?.addEventListener('resize', () => syncDeviceControls());
+      view.contentWindow?.addEventListener('resize', () => { syncDeviceControls(); renderPinsForView(view); });
       watchScreens(view);
+      watchPins(view);
       syncDeviceControls();
+    });
+    overlay.addEventListener('pointermove', (event) => {
+      if (overlay.hidden) return;
+      const point = framePoint(view, event.clientX, event.clientY);
+      if (!point) { hideHoverBox(); return; }
+      renderHoverBox(view, point, 0);
+    });
+    overlay.addEventListener('pointerleave', () => {
+      if (!hoverState?.canExpand) hideHoverBox();
+    });
+    overlay.addEventListener('keydown', (event) => {
+      if (overlay.hidden || !hoverState || hoverState.view !== view) return;
+      if (event.key === 'ArrowUp' || event.key === '[') {
+        event.preventDefault();
+        renderHoverBox(view, hoverState.point, hoverState.parentSteps + 1);
+      } else if (event.key === 'ArrowDown' || event.key === ']') {
+        event.preventDefault();
+        renderHoverBox(view, hoverState.point, Math.max(0, hoverState.parentSteps - 1));
+      }
     });
     overlay.addEventListener('click',(event) => {
       activate(view);
+      const useHover = hoverState?.view === view ? hoverState : null;
       const point = event.detail ? framePoint(view,event.clientX,event.clientY) : null;
-      comments.setLocation(locateComment(view,point,config));
+      const located = useHover
+        ? locateComment(view, useHover.point, config, { parentSteps: useHover.parentSteps, targetElement: useHover.element })
+        : locateComment(view, point, config);
+      comments.setLocation(located);
       setPicking(false);
       comments.open();
       fields.comment.focus();
@@ -327,7 +638,14 @@ export function bootQaChrome(config, presets) {
       frame.contentDocument.body.focus({ preventScroll:true });
     }
   }
-  const comments = createQaComments({ fields, config, focus:focusProduct, getFrame:() => activeFrame });
+  const comments = createQaComments({
+    fields,
+    config,
+    focus: focusProduct,
+    getFrame: () => activeFrame,
+    onJump: jumpToComment,
+    onRowsChange: () => refreshAllPins(),
+  });
   const debug = createQaDebug({ fields, config, comments, reload:() => load({ forceReload: true }), useDebugRoute, attachImageEditor });
   window.addEventListener('message', (event) => {
     if (event.origin !== location.origin || event.data?.type !== 'onepage-debug-image' || event.data.ok !== false) return;
@@ -369,6 +687,7 @@ export function bootQaChrome(config, presets) {
   }
   function setPicking(active) {
     if (active && fields['debug-panel']?.getAttribute('aria-hidden') === 'false') debug.close?.();
+    if (!active) hideHoverBox();
     picker.hidden = !active;
     if (comparison) comparison.overlay.hidden = !active;
     fields.locate.setAttribute('aria-pressed',String(active));
@@ -432,6 +751,7 @@ export function bootQaChrome(config, presets) {
     if (comparison) fit(comparison.element,comparison.canvas,comparison.peer,deviceSize(comparison.device),comparison.device.name);
     syncDeviceControls();
     visual?.refresh?.();
+    refreshAllPins();
   }
   function authoritativeSnapshot(preferred) {
     if (preferred) return preferred;

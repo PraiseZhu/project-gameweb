@@ -1,5 +1,9 @@
 import { frameState } from './locale-switcher.mjs';
 
+const SYNC_BACKOFF_MS = [1000, 2000, 4000, 8000, 16000, 30000];
+const DEFAULT_POLL_MS = 1000;
+const REQUEST_TIMEOUT_MS = 10000;
+
 function resolveNodeElements(root, domId) {
   const owner = root?.querySelector?.('#' + CSS.escape(domId));
   if (!owner) return [];
@@ -7,47 +11,224 @@ function resolveNodeElements(root, domId) {
   return [owner];
 }
 
+function clamp01(value) {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(1, value));
+}
+
+function safeId(value) {
+  if (typeof value === 'string' && /^[a-zA-Z0-9_-]{8,100}$/.test(value)) return value;
+  try {
+    if (typeof globalThis.crypto?.randomUUID === 'function') return globalThis.crypto.randomUUID();
+  } catch {}
+  return 'c_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+}
+
+export function resolveCommentApiUrl(commentApi, pageKey) {
+  if (typeof commentApi !== 'string' || !commentApi.trim()) return null;
+  const raw = commentApi.trim();
+  if (!raw.startsWith('/') || raw.startsWith('//')) return null;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)) return null;
+  const key = typeof pageKey === 'string' ? pageKey.trim() : '';
+  if (!key || key.length > 300) return null;
+  const origin = typeof location !== 'undefined' && location.origin && location.origin !== 'null'
+    ? location.origin : 'https://same-origin.invalid';
+  const url = new URL(raw, origin);
+  url.hash = '';
+  url.searchParams.set('pageKey', key);
+  return url.pathname + url.search;
+}
+
+export function assignPinNumbers(rows) {
+  const numbers = new Map();
+  let next = 1;
+  for (const row of rows || []) {
+    if (!row || row.resolved) continue;
+    const id = row.commentId || row.id;
+    if (id) numbers.set(id, next++);
+  }
+  return numbers;
+}
+
+export function normalizeCommentRow(raw, defaults = {}) {
+  if (!raw || typeof raw !== 'object') return null;
+  const text = typeof raw.text === 'string' ? raw.text : typeof raw.body === 'string' ? raw.body : '';
+  if (!text.trim()) return null;
+  const commentId = raw.commentId || raw.id || safeId();
+  const location = raw.location ?? raw.meta?.location ?? null;
+  const overlayId = raw.overlayId ?? raw.meta?.overlayId ?? location?.overlayId ?? null;
+  const end = raw.end ?? raw.meta?.end ?? location?.target?.end ?? null;
+  const screen = raw.screen ?? raw.meta?.screen ?? location?.screen ?? null;
+  const lang = raw.lang ?? raw.meta?.lang ?? raw.context?.lang ?? defaults.lang ?? undefined;
+  const version = raw.version ?? raw.meta?.version ?? defaults.version ?? undefined;
+  const debugDraftDigest = raw.debugDraftDigest ?? raw.meta?.debugDraftDigest ?? undefined;
+  const createdAt = Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : Date.now();
+  const updatedAt = Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : createdAt;
+  const resolved = Boolean(raw.resolved);
+  const replies = Array.isArray(raw.replies) ? raw.replies : [];
+  const author = raw.author && typeof raw.author === 'object' ? raw.author : null;
+  return {
+    commentId,
+    ...(version !== undefined ? { version } : {}),
+    ...(lang !== undefined ? { lang } : {}),
+    ...(end !== null ? { end } : raw.end === null ? { end: null } : {}),
+    ...(screen !== null ? { screen } : raw.screen === null ? { screen: null } : {}),
+    ...(overlayId ? { overlayId } : {}),
+    ...(debugDraftDigest ? { debugDraftDigest } : {}),
+    location,
+    text: text.trim(),
+    resolved,
+    replies,
+    ...(author ? { author } : {}),
+    createdAt,
+    updatedAt,
+  };
+}
+
+export function toWireComment(row, pageKey) {
+  const location = row.location ?? null;
+  const target = location?.target;
+  const path = target
+    ? [target.end, target.module, target.nodeId, target.domId].filter((part) => typeof part === 'string' && part.length > 0)
+    : ['unlocated'];
+  const vw = Number(location?.viewport?.width);
+  const vh = Number(location?.viewport?.height);
+  const px = Number(location?.point?.x);
+  const py = Number(location?.point?.y);
+  const u = vw > 0 && Number.isFinite(px) ? clamp01(px / vw) : 0;
+  const v = vh > 0 && Number.isFinite(py) ? clamp01(py / vh) : 0;
+  const meta = {
+    ...(row.version != null ? { version: row.version } : {}),
+    ...(row.lang != null ? { lang: String(row.lang) } : {}),
+    ...(row.end === 'pc' || row.end === 'mobile' ? { end: row.end } : {}),
+    ...(typeof row.screen === 'string' ? { screen: row.screen } : {}),
+    ...(typeof row.overlayId === 'string' && row.overlayId ? { overlayId: row.overlayId } : {}),
+    ...(typeof row.debugDraftDigest === 'string' && /^[a-f0-9]{8}$/.test(row.debugDraftDigest) ? { debugDraftDigest: row.debugDraftDigest } : {}),
+    ...(location ? { location } : {}),
+  };
+  return {
+    id: row.commentId,
+    pageKey,
+    body: row.text,
+    context: {
+      lang: String(row.lang ?? ''),
+      region: String(row.end ?? ''),
+      state: String(location?.sampleId ?? ''),
+      composition: String(row.screen ?? ''),
+    },
+    anchor: {
+      path: path.length ? path : ['unlocated'],
+      u,
+      v,
+    },
+    viewport: vw > 0 && vh > 0 ? { width: vw, height: vh } : null,
+    resolved: Boolean(row.resolved),
+    replies: Array.isArray(row.replies) ? row.replies : [],
+    meta,
+  };
+}
+
+export function mergeCommentLists(remoteRows, localRows, { pendingIds = new Set(), defaults = {} } = {}) {
+  const byId = new Map();
+  for (const raw of remoteRows || []) {
+    const row = normalizeCommentRow(raw, defaults);
+    if (!row) continue;
+    const prev = byId.get(row.commentId);
+    if (!prev || row.updatedAt >= prev.updatedAt) byId.set(row.commentId, row);
+  }
+  for (const raw of localRows || []) {
+    const row = normalizeCommentRow(raw, defaults);
+    if (!row) continue;
+    const existing = byId.get(row.commentId);
+    // Never overwrite unsynced local records or local pending updates.
+    if (!existing || pendingIds.has(row.commentId)) {
+      byId.set(row.commentId, row);
+    }
+  }
+  return [...byId.values()].sort((a, b) => a.createdAt - b.createdAt || a.commentId.localeCompare(b.commentId));
+}
+
 export function framePoint(frame, clientX, clientY) {
   const { left, top, width, height } = frame.getBoundingClientRect();
   const view = frame.contentWindow;
   if (!width || !height || !view?.innerWidth || !view.innerHeight || !Number.isFinite(clientX) || !Number.isFinite(clientY)) return null;
   const fitScale = width / view.innerWidth;
-  const point = { x:(clientX - left) / fitScale, y:(clientY - top) / (height / view.innerHeight) };
+  const point = { x: (clientX - left) / fitScale, y: (clientY - top) / (height / view.innerHeight) };
   return point.x >= 0 && point.y >= 0 && point.x < view.innerWidth && point.y < view.innerHeight ? point : null;
 }
 
-export function locateComment(frame, point, config) {
-  if (!point) return null;
+function matchNode(element, config) {
+  return config.nodes.get(element?.id) ?? config.nodes.get(element?.dataset?.motionRef) ?? null;
+}
+
+export function locateElement(frame, point, config, { parentSteps = 0, targetElement = null } = {}) {
   const document = frame.contentDocument;
   const state = frameState(frame);
-  if (!state) return null;
-  let element = document.elementFromPoint(point.x,point.y);
-  const passive = [...(element?.querySelectorAll('[id]') ?? [])].filter((node) => {
-    if (!config.nodes.has(node.id) || node.closest('[hidden],[inert]')) return false;
-    if (frame.contentWindow.getComputedStyle(node).pointerEvents !== 'none') return false;
-    const box = node.getBoundingClientRect();
-    return point.x >= box.left && point.x < box.right && point.y >= box.top && point.y < box.bottom;
-  });
-  if (passive.length) {
-    const styles = passive.map((node) => [node.style.getPropertyValue('pointer-events'),node.style.getPropertyPriority('pointer-events')]);
-    try {
-      for (const node of passive) node.style.setProperty('pointer-events','auto','important');
-      const hit = document.elementFromPoint(point.x,point.y);
-      if (element.contains(hit)) element = hit;
-    } finally {
-      passive.forEach((node,index) => node.style.setProperty('pointer-events',...styles[index]));
+  if (!document || !state) return null;
+  let element = targetElement;
+  if (!element) {
+    if (!point) return null;
+    element = document.elementFromPoint(point.x, point.y);
+    const passive = [...(element?.querySelectorAll('[id]') ?? [])].filter((node) => {
+      if (!config.nodes.has(node.id) || node.closest('[hidden],[inert]')) return false;
+      if (frame.contentWindow.getComputedStyle(node).pointerEvents !== 'none') return false;
+      const box = node.getBoundingClientRect();
+      return point.x >= box.left && point.x < box.right && point.y >= box.top && point.y < box.bottom;
+    });
+    if (passive.length) {
+      const styles = passive.map((node) => [node.style.getPropertyValue('pointer-events'), node.style.getPropertyPriority('pointer-events')]);
+      try {
+        for (const node of passive) node.style.setProperty('pointer-events', 'auto', 'important');
+        const hit = document.elementFromPoint(point.x, point.y);
+        if (element.contains(hit)) element = hit;
+      } finally {
+        passive.forEach((node, index) => node.style.setProperty('pointer-events', ...styles[index]));
+      }
     }
   }
-  const item = element?.closest('[data-carousel-item]');
+  if (!element) return null;
+  const item = element.closest?.('[data-carousel-item]') ?? null;
   const stableRow = item?.dataset.rowKey ?? null;
-  const pieceOwner = element?.closest?.('[data-foreground-group]');
+  const pieceOwner = element.closest?.('[data-foreground-group]') ?? null;
   if (pieceOwner && resolveNodeElements(document, pieceOwner.id).includes(element)) element = pieceOwner;
-  while (element && !config.nodes.has(element.id) && !config.nodes.has(element.dataset.motionRef)) element = element.parentElement;
-  const node = config.nodes.get(element?.id) ?? config.nodes.get(element?.dataset.motionRef);
-  if (!node || element.closest('[hidden],[inert]')) return null;
+
   const screen = config.nodes.get(state.screen);
-  if (!screen || node.end !== screen.end || (node.module !== screen.nodeId && node.domId !== state.screen)) return null;
-  const { end,module,nodeId,domId,role } = node;
+  if (!screen) return null;
+  const chain = [];
+  let cursor = element;
+  while (cursor) {
+    const candidate = matchNode(cursor, config);
+    if (candidate && !cursor.closest('[hidden],[inert]')
+      && candidate.end === screen.end
+      && (candidate.module === screen.nodeId || candidate.domId === state.screen)) {
+      chain.push({ element: cursor, node: candidate });
+    }
+    cursor = cursor.parentElement;
+  }
+  if (!chain.length) return null;
+  const steps = Math.max(0, Math.min(parentSteps, chain.length - 1));
+  const picked = chain[steps];
+  const overlayEl = picked.element.closest?.('[data-overlay]:not([hidden]):not([inert])') ?? null;
+  const overlayId = overlayEl?.id || null;
+  return {
+    element: picked.element,
+    node: picked.node,
+    state,
+    item,
+    stableRow,
+    overlayId,
+    canExpand: steps < chain.length - 1,
+    depth: steps,
+    maxDepth: chain.length - 1,
+  };
+}
+
+export function locateComment(frame, point, config, options = {}) {
+  const hit = locateElement(frame, point, config, options);
+  if (!hit) return null;
+  const { element, node, state, item, stableRow, overlayId } = hit;
+  const document = frame.contentDocument;
+  const { end, module, nodeId, domId, role } = node;
   const candidates = config.cases.filter((row) => row.screen === state.screen);
   const panels = candidates.filter((row) => row.evidenceType === 'variant-panel' && state.panels.includes(row.panelDomId));
   const selected = state.tabs.map((tab) => tab.id).sort().join(' ');
@@ -56,45 +237,218 @@ export function locateComment(frame, point, config) {
   const containing = panels.filter((row) => document.getElementById(row.panelDomId)?.contains(element));
   const exact = containing.length === 1 ? containing[0] : panels.length === 1 ? panels[0]
     : panels.length === 0 && tabMatches.length === 1 ? tabMatches[0] : null;
-  if (!exact) return null;
-  const sampleId = new URL(frame.src).pathname.split('/')[2];
-  return {target:{end,module,nodeId,domId},role,screen:state.screen,caseId:exact.caseId,
-    point,viewport:{width:frame.contentWindow.innerWidth,height:frame.contentWindow.innerHeight},
-    sampleId, ...(stableRow !== null ? {rowKey:stableRow} : item?.dataset.rowIndex !== undefined ? {rowIndex:Number(item.dataset.rowIndex)} : {})};
+  if (!exact && !overlayId) return null;
+  const rect = element.getBoundingClientRect();
+  const anchorPoint = point ?? { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  const sampleId = (() => {
+    try { return new URL(frame.src).pathname.split('/')[2]; } catch { return 'real'; }
+  })();
+  return {
+    target: { end, module, nodeId, domId },
+    role,
+    screen: state.screen,
+    caseId: exact?.caseId ?? null,
+    ...(overlayId ? { overlayId } : {}),
+    point: anchorPoint,
+    viewport: { width: frame.contentWindow.innerWidth, height: frame.contentWindow.innerHeight },
+    sampleId,
+    ...(stableRow !== null ? { rowKey: stableRow } : item?.dataset.rowIndex !== undefined ? { rowIndex: Number(item.dataset.rowIndex) } : {}),
+  };
 }
 
-export function createQaComments({ fields, config, focus, getFrame = () => fields.product }) {
+export function createQaComments({ fields, config, focus, getFrame = () => fields.product, onJump, onRowsChange }) {
   let location = null;
-  const key = 'onepage-qa-draft:' + config.fingerprint;
+  let activeCommentId = null;
+  let destroyed = false;
+  let pollTimer = null;
+  let retryTimer = null;
+  let retryAttempt = 0;
+  let authPaused = false;
+  let syncInFlight = false;
+  const defaults = { lang: config.language, version: config.siteRound };
+  const draftKey = 'onepage-qa-draft:' + config.fingerprint;
+  const pageKey = config.commentPageId || (config.siteRound ? 'onepage-' + String(config.fingerprint || 'preview').slice(0, 24) + '-r' + config.siteRound : null);
+  const apiUrl = resolveCommentApiUrl(config.commentApi, pageKey);
+  const queueKey = 'onepage-qa-queue:' + (pageKey || config.fingerprint);
+
   let rows = [];
+  const pendingIds = new Set();
+
+  function safeStorageGet(storage, key) {
+    try { return storage.getItem(key); } catch { return null; }
+  }
+  function safeStorageSet(storage, key, value) {
+    try { storage.setItem(key, value); return true; } catch { return false; }
+  }
+  function safeStorageRemove(storage, key) {
+    try { storage.removeItem(key); return true; } catch { return false; }
+  }
+
+  // Load unsent draft (text only) without letting submitted rows trigger beforeunload.
+  let legacyRows = [];
   try {
-    const draft = JSON.parse(localStorage.getItem(key));
-    if (Array.isArray(draft?.rows)) rows = draft.rows.filter((row) => typeof row?.text === 'string');
-    if (typeof draft?.text === 'string') fields.comment.value = draft.text;
+    const rawDraft = safeStorageGet(localStorage, draftKey);
+    if (rawDraft) {
+      const parsed = JSON.parse(rawDraft);
+      if (typeof parsed?.text === 'string') fields.comment.value = parsed.text;
+      if (Array.isArray(parsed?.rows)) legacyRows = parsed.rows.map((row) => normalizeCommentRow(row, defaults)).filter(Boolean);
+    }
   } catch {}
+
+  try {
+    const rawQueue = safeStorageGet(localStorage, queueKey);
+    if (rawQueue) {
+      const parsed = JSON.parse(rawQueue);
+      if (Array.isArray(parsed?.rows)) {
+        rows = parsed.rows.map((row) => normalizeCommentRow(row, defaults)).filter(Boolean);
+      }
+      if (Array.isArray(parsed?.pendingIds)) {
+        for (const id of parsed.pendingIds) if (typeof id === 'string') pendingIds.add(id);
+      }
+    }
+  } catch {}
+
+  if (legacyRows.length) {
+    rows = mergeCommentLists(rows, legacyRows, { pendingIds, defaults });
+  }
+
   const panel = fields['comment-panel'];
   const toggle = fields['toggle-comments'];
   const closeButton = fields['close-comments'];
   const savedTabOrder = new Map();
-  let dirty = Boolean(rows.length || fields.comment.value.trim());
+
+  // Optional sync status bar inserted lazily inside comment panel.
+  let syncBar = panel.querySelector('.qc-sync-bar');
+  if (!syncBar) {
+    syncBar = document.createElement('div');
+    syncBar.className = 'qc-sync-bar';
+    syncBar.hidden = true;
+    const head = panel.querySelector('.qc-head');
+    if (head?.nextSibling) panel.insertBefore(syncBar, head.nextSibling);
+    else panel.prepend(syncBar);
+  }
+  function setSyncStatus(message, { showRetry = false, tone = 'info' } = {}) {
+    if (!message) {
+      syncBar.hidden = true;
+      syncBar.replaceChildren();
+      return;
+    }
+    syncBar.hidden = false;
+    syncBar.dataset.tone = tone;
+    const text = document.createElement('span');
+    text.textContent = message;
+    syncBar.replaceChildren(text);
+    if (showRetry) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'qc-btn qc-sync-retry';
+      button.textContent = '立即重试同步';
+      button.addEventListener('click', () => {
+        authPaused = false;
+        retryAttempt = 0;
+        syncNow();
+      });
+      syncBar.append(button);
+    }
+  }
+
+  const hasUnsentDraft = () => fields.comment.value.trim().length > 0;
   const isOpen = () => toggle.getAttribute('aria-expanded') === 'true';
+
+  function persistDraft() {
+    if (hasUnsentDraft()) {
+      safeStorageSet(localStorage, draftKey, JSON.stringify({ text: fields.comment.value }));
+    } else {
+      safeStorageRemove(localStorage, draftKey);
+    }
+  }
+
+  function persistRows() {
+    safeStorageSet(localStorage, queueKey, JSON.stringify({
+      rows,
+      pendingIds: [...pendingIds],
+    }));
+  }
+
   function refresh() {
-    fields['comment-count'].textContent = rows.length;
+    const unresolvedCount = rows.filter((row) => !row.resolved).length;
+    fields['comment-count'].textContent = unresolvedCount;
     for (const control of panel.querySelectorAll('button,textarea,select,input,summary,a[href]')) {
       if (!isOpen()) {
-        if (!savedTabOrder.has(control)) savedTabOrder.set(control,control.getAttribute('tabindex'));
+        if (!savedTabOrder.has(control)) savedTabOrder.set(control, control.getAttribute('tabindex'));
         control.tabIndex = -1;
       } else if (savedTabOrder.has(control)) {
         const original = savedTabOrder.get(control);
         if (original === null) control.removeAttribute('tabindex');
-        else control.setAttribute('tabindex',original);
+        else control.setAttribute('tabindex', original);
         savedTabOrder.delete(control);
       }
     }
   }
+
+  function renderNotes() {
+    const numbers = assignPinNumbers(rows);
+    fields.notes.replaceChildren();
+    for (const row of rows) {
+      const li = document.createElement('li');
+      li.dataset.commentId = row.commentId;
+      li.classList.toggle('is-resolved', Boolean(row.resolved));
+      li.classList.toggle('is-active', row.commentId === activeCommentId);
+
+      const jump = document.createElement('button');
+      jump.type = 'button';
+      jump.className = 'qc-note-jump';
+      const badge = document.createElement('span');
+      badge.className = 'qc-note-num';
+      const num = numbers.get(row.commentId);
+      badge.textContent = row.resolved ? '已解决' : String(num);
+      const label = document.createElement('span');
+      label.className = 'qc-note-text';
+      label.textContent = (row.location?.target?.domId ?? '未定位') + '：' + row.text;
+      jump.append(badge, label);
+      const metaParts = [];
+      if (row.author?.name) metaParts.push(row.author.name);
+      if (row.end) metaParts.push(row.end === 'pc' ? 'PC' : 'Mobile');
+      if (row.lang) metaParts.push(row.lang);
+      if (row.overlayId || row.location?.overlayId) metaParts.push('弹窗');
+      if (metaParts.length) {
+        const meta = document.createElement('span');
+        meta.className = 'qc-note-meta';
+        meta.textContent = metaParts.join(' · ');
+        jump.append(meta);
+      }
+      jump.addEventListener('click', () => {
+        activeCommentId = row.commentId;
+        renderNotes();
+        onJump?.(row);
+      });
+
+      const resolveBtn = document.createElement('button');
+      resolveBtn.type = 'button';
+      resolveBtn.className = 'qc-note-resolve';
+      resolveBtn.textContent = row.resolved ? '重开' : '解决';
+      resolveBtn.addEventListener('click', () => {
+        row.resolved = !row.resolved;
+        row.updatedAt = Date.now();
+        pendingIds.add(row.commentId);
+        persistRows();
+        renderNotes();
+        refresh();
+        onRowsChange?.(rows, assignPinNumbers(rows));
+        if (apiUrl) pushComment(row);
+        broadcast();
+      });
+
+      li.append(jump, resolveBtn);
+      fields.notes.append(li);
+    }
+    refresh();
+    onRowsChange?.(rows, numbers);
+  }
+
   function setOpen(open) {
-    toggle.setAttribute('aria-expanded',String(open));
-    panel.setAttribute('aria-hidden',String(!open));
+    toggle.setAttribute('aria-expanded', String(open));
+    panel.setAttribute('aria-hidden', String(!open));
     refresh();
   }
   const open = () => setOpen(true);
@@ -103,75 +457,294 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
     toggle.focus();
     close();
   }
-  toggle.addEventListener('click',()=>isOpen() ? dismiss() : (open(),closeButton.focus()));
-  closeButton.addEventListener('click',dismiss);
-  // Direct focus on the existing editor also reveals the drawer, including after a reload.
-  panel.addEventListener('focusin',open);
-  setOpen(dirty);
-  function store() {
-    dirty = Boolean(rows.length || fields.comment.value.trim());
-    try {
-      if (dirty) localStorage.setItem(key,JSON.stringify({rows,text:fields.comment.value}));
-      else localStorage.removeItem(key);
-    } catch {}
-  }
-  function listItem(row) {
-    const li = document.createElement('li');
-    li.textContent = (row.location?.target.domId ?? '未定位') + '：' + row.text;
-    fields.notes.append(li);
-  }
-  rows.forEach(listItem);
-  fields.comment.addEventListener('input',store);
-  window.addEventListener('beforeunload',(event) => {
-    if (dirty) { event.preventDefault(); event.returnValue = ''; }
+  toggle.addEventListener('click', () => isOpen() ? dismiss() : (open(), closeButton.focus()));
+  closeButton.addEventListener('click', dismiss);
+  panel.addEventListener('focusin', open);
+  setOpen(hasUnsentDraft());
+
+  fields.comment.addEventListener('input', persistDraft);
+  window.addEventListener('beforeunload', (event) => {
+    if (hasUnsentDraft()) {
+      event.preventDefault();
+      event.returnValue = '';
+    }
   });
+
   function setLocation(next) {
     location = next;
-    fields.location.textContent = next ? next.target.domId + ' · ' + next.point.x.toFixed(1) + ', ' + next.point.y.toFixed(1) : '未定位';
+    if (!next) {
+      fields.location.textContent = '未定位';
+      return;
+    }
+    const overlayTag = next.overlayId ? ' [弹窗]' : '';
+    fields.location.textContent = next.target.domId + overlayTag + ' · ' + next.point.x.toFixed(1) + ', ' + next.point.y.toFixed(1);
   }
   fields.clear.addEventListener('click', () => setLocation(null));
+
+  let channel = null;
+  try {
+    if (typeof BroadcastChannel === 'function') {
+      channel = new BroadcastChannel('onepage-qa-comments:' + (pageKey || config.fingerprint));
+      channel.addEventListener('message', () => {
+        if (apiUrl) {
+          syncNow();
+        } else {
+          try {
+            const parsed = JSON.parse(safeStorageGet(localStorage, queueKey) || '{}');
+            if (Array.isArray(parsed.rows)) {
+              rows = mergeCommentLists(parsed.rows, rows, { pendingIds, defaults });
+              renderNotes();
+            }
+          } catch {}
+        }
+      });
+    }
+  } catch {}
+  function broadcast() {
+    try { channel?.postMessage({ type: 'updated', at: Date.now() }); } catch {}
+  }
+
+  async function fetchWithTimeout(url, init = {}) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    try {
+      return await fetch(url, { ...init, credentials: 'include', signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function scheduleRetry() {
+    if (destroyed || authPaused || !apiUrl) return;
+    if (retryTimer) clearTimeout(retryTimer);
+    const delay = SYNC_BACKOFF_MS[Math.min(retryAttempt, SYNC_BACKOFF_MS.length - 1)];
+    retryAttempt += 1;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      syncNow();
+    }, delay);
+  }
+
+  function schedulePoll(intervalMs = DEFAULT_POLL_MS) {
+    if (destroyed || authPaused || !apiUrl) return;
+    if (pollTimer) clearTimeout(pollTimer);
+    const wait = Math.max(DEFAULT_POLL_MS, Number(intervalMs) || DEFAULT_POLL_MS);
+    pollTimer = setTimeout(() => {
+      pollTimer = null;
+      if (typeof document !== 'undefined' && document.hidden) {
+        schedulePoll(wait);
+        return;
+      }
+      syncNow();
+    }, wait);
+  }
+
+  async function pushComment(row) {
+    if (!apiUrl || authPaused || destroyed) return false;
+    try {
+      const response = await fetchWithTimeout(apiUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(toWireComment(row, pageKey)),
+      });
+      if (response.status === 401 || response.status === 403) {
+        authPaused = true;
+        setSyncStatus('登录已失效，未同步记录已暂存本地', { showRetry: true, tone: 'warn' });
+        return false;
+      }
+      if (!response.ok) {
+        setSyncStatus('离线/本地缓存（等待重试同步）', { showRetry: true, tone: 'warn' });
+        scheduleRetry();
+        return false;
+      }
+      const data = await response.json();
+      if (data?.durable !== true || !data.comment) {
+        setSyncStatus('共享存储暂不可用，已回退本地保存', { showRetry: true, tone: 'warn' });
+        scheduleRetry();
+        return false;
+      }
+      pendingIds.delete(row.commentId);
+      rows = mergeCommentLists([data.comment], rows, { pendingIds, defaults });
+      persistRows();
+      renderNotes();
+      retryAttempt = 0;
+      setSyncStatus('已同步共享评论', { tone: 'ok' });
+      broadcast();
+      return true;
+    } catch {
+      setSyncStatus('离线/本地缓存（将自动重试）', { showRetry: true, tone: 'warn' });
+      scheduleRetry();
+      return false;
+    }
+  }
+
+  async function syncNow() {
+    if (!apiUrl || syncInFlight || authPaused || destroyed) return;
+    syncInFlight = true;
+    try {
+      // Flush any unsynced local rows first so remote read never obscures them.
+      for (const id of [...pendingIds]) {
+        const localRow = rows.find((item) => item.commentId === id);
+        if (!localRow) { pendingIds.delete(id); continue; }
+        const ok = await pushComment(localRow);
+        if (!ok) return;
+      }
+      const response = await fetchWithTimeout(apiUrl, { method: 'GET' });
+      if (response.status === 401 || response.status === 403) {
+        authPaused = true;
+        setSyncStatus('请先登录后同步共享评论', { showRetry: true, tone: 'warn' });
+        return;
+      }
+      if (!response.ok) {
+        setSyncStatus('共享存储暂不可用，已回退本地模式', { showRetry: true, tone: 'warn' });
+        scheduleRetry();
+        return;
+      }
+      const data = await response.json();
+      if (data?.durable !== true || !Array.isArray(data.comments)) {
+        setSyncStatus('共享存储返回异常，已回退本地模式', { showRetry: true, tone: 'warn' });
+        scheduleRetry();
+        return;
+      }
+      rows = mergeCommentLists(data.comments, rows, { pendingIds, defaults });
+      persistRows();
+      renderNotes();
+      retryAttempt = 0;
+      setSyncStatus('共享评论已连接', { tone: 'ok' });
+      schedulePoll(data.pollIntervalMs);
+    } catch {
+      setSyncStatus('离线/本地缓存（将自动重试）', { showRetry: true, tone: 'warn' });
+      scheduleRetry();
+    } finally {
+      syncInFlight = false;
+    }
+  }
+
   fields.comments.addEventListener('submit', (event) => {
     event.preventDefault();
     const text = fields.comment.value.trim();
     if (!text) return;
     const frame = getFrame();
-    const lang = config.languages ? frame.src.split('/').at(-1).split('.')[0] : undefined;
-    if (config.siteRound) {
-      const screen = frameState(frame)?.screen ?? null;
-      const end = frameState(frame)?.end ?? null;
-      const anchor = location?.screen === screen && location.target.end === end ? location : null;
-      rows.push({ commentId:crypto.randomUUID(),version:config.siteRound,lang:lang ?? config.language,end,screen,location:anchor,text });
-    } else rows.push(lang ? { text, location, lang } : { text, location });
+    const lang = config.languages ? frame.src.split('/').at(-1).split('.')[0] : config.language;
+    const state = frameState(frame);
+    const screen = state?.screen ?? null;
+    const end = state?.end ?? null;
+    const now = Date.now();
+    const commentId = safeId();
+    const anchor = config.siteRound
+      ? (location?.screen === screen && location?.target?.end === end ? location : null)
+      : location;
+    const overlayId = anchor?.overlayId ?? null;
+    const row = {
+      commentId,
+      ...(config.siteRound ? { version: config.siteRound } : {}),
+      ...(lang ? { lang } : {}),
+      end,
+      screen,
+      ...(overlayId ? { overlayId } : {}),
+      location: anchor,
+      text,
+      resolved: false,
+      replies: [],
+      createdAt: now,
+      updatedAt: now,
+    };
     const language = lang ?? config.language;
-    const active = sessionStorage.getItem('onepage-debug-active:' + config.fingerprint + ':' + language + ':main');
+    const active = safeStorageGet(sessionStorage, 'onepage-debug-active:' + config.fingerprint + ':' + language + ':main');
     const raw = document.getElementById('simulation')?.textContent.startsWith('自定义调试数据')
-      ? sessionStorage.getItem('onepage-debug:' + config.fingerprint + ':' + language + ':' + active + ':main') : null;
+      ? safeStorageGet(sessionStorage, 'onepage-debug:' + config.fingerprint + ':' + language + ':' + active + ':main') : null;
     if (raw) {
-      const text = JSON.stringify(JSON.parse(raw));
-      let hash = 0x811c9dc5;
-      for (let index = 0; index < text.length; index += 1) { hash ^= text.charCodeAt(index); hash = Math.imul(hash, 0x01000193); }
-      rows.at(-1).debugDraftDigest = (hash >>> 0).toString(16).padStart(8,'0');
+      try {
+        const canonical = JSON.stringify(JSON.parse(raw));
+        let hash = 0x811c9dc5;
+        for (let index = 0; index < canonical.length; index += 1) {
+          hash ^= canonical.charCodeAt(index);
+          hash = Math.imul(hash, 0x01000193);
+        }
+        row.debugDraftDigest = (hash >>> 0).toString(16).padStart(8, '0');
+      } catch {}
     }
-    listItem(rows.at(-1));
-    refresh();
+    rows.push(row);
+    pendingIds.add(commentId);
+    persistRows();
+    // Clear unsent draft immediately so beforeunload does not fire after submit.
     fields.comment.value = '';
-    store();
+    persistDraft();
+    renderNotes();
     setLocation(null);
     focus();
+    broadcast();
+    if (apiUrl) pushComment(row);
   });
+
   fields.export.addEventListener('click', () => {
-    const bundle = config.siteRound ? { schema:'onepage-xdsite-comments/v1',version:config.siteRound,fingerprint:config.fingerprint,comments:rows }
-      : { schema:'onepage-d-comments/v1', base:config.base, fingerprint:config.fingerprint,
-        located:rows.filter((row) => row.location && !row.debugDraftDigest), unlocated:rows.filter((row) => !row.location && !row.debugDraftDigest),
-        debug:rows.filter((row) => row.debugDraftDigest) };
-    const url = URL.createObjectURL(new Blob([JSON.stringify(bundle, null, 2)], { type:'application/json' }));
+    const exportedRows = rows.map((row) => {
+      if (!config.siteRound) {
+        const out = { text: row.text, location: row.location };
+        if (row.lang) out.lang = row.lang;
+        if (row.debugDraftDigest) out.debugDraftDigest = row.debugDraftDigest;
+        if (row.resolved) out.resolved = true;
+        return out;
+      }
+      return {
+        commentId: row.commentId,
+        version: row.version ?? config.siteRound,
+        lang: row.lang ?? config.language,
+        end: row.end ?? null,
+        screen: row.screen ?? null,
+        location: row.location ?? null,
+        text: row.text,
+        ...(row.debugDraftDigest ? { debugDraftDigest: row.debugDraftDigest } : {}),
+      };
+    });
+    const bundle = config.siteRound
+      ? { schema: 'onepage-xdsite-comments/v1', version: config.siteRound, fingerprint: config.fingerprint, comments: exportedRows }
+      : {
+          schema: 'onepage-d-comments/v1',
+          base: config.base,
+          fingerprint: config.fingerprint,
+          located: exportedRows.filter((row) => row.location && !row.debugDraftDigest),
+          unlocated: exportedRows.filter((row) => !row.location && !row.debugDraftDigest),
+          debug: exportedRows.filter((row) => row.debugDraftDigest),
+        };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' }));
     const link = document.createElement('a');
     link.href = url;
     link.download = config.siteRound ? 'onepage-xdsite-comments.json' : 'onepage-d-comments.json';
     link.click();
-    try { localStorage.removeItem(key); } catch {}
-    dirty = false;
+    // Exporting submitted comments must NOT erase any unsent draft text.
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
-  return { setLocation,open,close,isOpen,refresh };
+
+  function selectComment(commentId) {
+    activeCommentId = commentId;
+    renderNotes();
+    open();
+    const item = fields.notes.querySelector('[data-comment-id="' + CSS.escape(commentId) + '"]');
+    item?.scrollIntoView?.({ block: 'nearest' });
+  }
+
+  function destroy() {
+    destroyed = true;
+    if (pollTimer) clearTimeout(pollTimer);
+    if (retryTimer) clearTimeout(retryTimer);
+    try { channel?.close(); } catch {}
+  }
+
+  renderNotes();
+  if (apiUrl) syncNow();
+
+  return {
+    setLocation,
+    open,
+    close,
+    isOpen,
+    refresh,
+    selectComment,
+    getRows: () => rows.slice(),
+    getPinNumbers: () => assignPinNumbers(rows),
+    hasUnsentDraft,
+    syncNow,
+    destroy,
+  };
 }

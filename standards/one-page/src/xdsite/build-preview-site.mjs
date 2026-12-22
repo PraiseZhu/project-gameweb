@@ -18,8 +18,17 @@ export const json = (value) => Buffer.from(JSON.stringify(value,null,2) + '\n');
 
 export function previewShellFiles(config,samples) {
   // entry 进壳 HTML：产品 iframe 初始 src 与 config.json 预取（xdsite-first-load 去串行链）。
-  const files = shellFiles({remote:true,entry:config?.entry});
-  files.set('config.json',json(config));
+  // 同源共享评论配置：commentApi 固定走同源相对路径，commentPageId 稳定隔离页面与轮次。
+  const normalizedConfig = config && typeof config === 'object' ? {
+    ...config,
+    commentApi: typeof config.commentApi === 'string' && config.commentApi.startsWith('/') && !config.commentApi.startsWith('//')
+      ? config.commentApi : '/api/qa-comments',
+    commentPageId: typeof config.commentPageId === 'string' && config.commentPageId.trim()
+      ? config.commentPageId.trim()
+      : 'onepage-' + String(config.fingerprint || 'preview').slice(0, 24) + (config.siteRound ? '-r' + config.siteRound : ''),
+  } : config;
+  const files = shellFiles({remote:true,entry:normalizedConfig?.entry});
+  files.set('config.json',json(normalizedConfig));
   files.set('samples.json',json(samples));
   return files;
 }

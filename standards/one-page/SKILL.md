@@ -265,3 +265,13 @@ npm --prefix standards/one-page run c:hotfix -- --baseline-pack "<已验收基�
 - 审计在 `meta.buttonActionRevisions`
 
 分屏缺失、分屏重号（`SECTIONS`），双端配对里的重复屏号（`pair-ambiguous` 且原因是 `duplicate-section`），以及必然或已绑定状态变体展开的组件实例（`dropmenu/*`、`toggle-state`/`set-state` 目标、多值 `tab` 实例）带了非白名单结构覆写或未声明的组件属性（`VARIANT_OVERRIDE`），B1 直接 `fail`，B2 同样 `fail` 且不再发问答卡片。其它要人补的动作、字体、外链仍走 `needs-input`。重复模块名（`duplicate-module`）不是这条早停。
+
+## XD Sites 预览壳：共享评论、蓝框点选跳回与仅草稿离开提示
+
+XD Sites 预览站（`xdsite/worker-template.js` + `src/xdsite/build-preview-site.mjs` + `qa-shell/`）内置同源共享评论与可视化标注能力：
+
+- **同源共享评论 API**：`GET/POST /api/qa-comments?pageKey=` 由 `worker-template.js` 提供，按独立 KV 键（`qa-comments/v3/<sha256(pageKey)>/` 及回复子键 `/r/<replyId>`）持久化，返回 `{ durable: true }`。通过动态 `import('@xd-cell/worker-sdk')` 读取 `getCurrentUser`（SSO 校验，未登录返回 `401`）与 `createRuntime({ request, env }).kv`（托管 KV）；缺少 SDK 或 KV 时严格返回 `503 shared_storage_unavailable`，不做内存假共享。
+- **页面与轮次隔离**：`previewShellFiles` 确定性写入同源相对路径 `commentApi: "/api/qa-comments"` 与隔离键 `commentPageId`（基于指纹与轮次派生），保持 `renderWorkerTemplate` / `verifyRoundNonProductFiles` / SHA-256 校验确定性且无环境分叉。
+- **离线回退与同步保护**：客户端支持 `localStorage` 队列与自动退避重试（`401/403` 暂停并显示「立即重试同步」），同步去重合并时保留本地未同步记录与状态变更，不覆盖草稿，兼容 `onepage-xdsite-comments/v1` / `onepage-d-comments/v1` 导出与调试摘要。
+- **蓝框点选、图钉与跳回高亮**：点选模式悬停显示蓝框并支持「扩大到父级」（按钮或 `ArrowUp`/`[`）；页面及已打开弹窗顶层同步渲染编号图钉（已解决项不占编号、不画钉）；点击评论条目自动恢复端别/语言/屏/弹窗状态，等待目标帧就绪后滚动定位并短时高亮。
+- **仅草稿离开提示**：`beforeunload` 仅在评论输入框存在非空未发送草稿时触发；提交成功立即清空草稿，导出已提交评论不会抹掉未发草稿。
