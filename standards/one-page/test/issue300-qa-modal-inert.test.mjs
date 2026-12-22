@@ -291,6 +291,53 @@ test('issue300 单元：locateElement 匹配 module:null 弹窗子树、父级�
   assert.equal(pageHit?.overlayId, null);
 });
 
+test('issue300 单元：全屏弹窗壳层（overlay-content/overlay-layout/overlay 根）不得被命中或纳入父级链', () => {
+  const screen = makeEl({
+    tag: 'section', id: 'sec-1', classes: ['is-current'], dataset: { screen: '1' },
+    hidden: false, inert: true, visible: true,
+  });
+  const layout = makeEl({ id: 'full-layout', classes: ['overlay-layout'] });
+  const card = makeEl({ id: 'modal-full-card' });
+  const inner = makeEl({ tag: 'button', id: 'modal-full-inner' });
+  card.children.push(inner);
+  inner.parentElement = card;
+  layout.children.push(card);
+  card.parentElement = layout;
+  const content = makeEl({ id: 'full-content', classes: ['overlay-content'], dataset: { overlayContent: '' }, children: [layout] });
+  layout.parentElement = content;
+  const overlay = makeEl({ id: 'modal-full', dataset: { overlay: '' }, hidden: false, inert: false, visible: true, children: [content] });
+  content.parentElement = overlay;
+  const device = makeEl({ tag: 'div', dataset: { device: 'pc' }, visible: true, children: [screen, overlay] });
+  const doc = makeDoc(device);
+  const hits = new Map();
+  doc.elementFromPoint = (x, y) => hits.get(x + ',' + y) ?? null;
+  const nodes = new Map([
+    ['sec-1', { domId: 'sec-1', nodeId: 'sec-node', module: 'sec-node', end: 'pc', role: 'sec' }],
+    ['modal-full', { domId: 'modal-full', nodeId: 'm-full', module: null, end: 'pc', role: 'modal' }],
+    ['modal-full-card', { domId: 'modal-full-card', nodeId: 'm-full-card', module: null, end: 'pc', role: 'panel' }],
+    ['modal-full-inner', { domId: 'modal-full-inner', nodeId: 'm-full-inner', module: null, end: 'pc', role: 'btn' }],
+  ]);
+  const frame = {
+    contentDocument: doc,
+    contentWindow: { innerWidth: 1920, innerHeight: 1080, getComputedStyle: () => ({ pointerEvents: 'auto' }) },
+  };
+  const config = { nodes };
+
+  hits.set('10,10', layout);
+  assert.equal(locateElement(frame, { x: 10, y: 10 }, config), null, '命中 .overlay-layout 空白遮罩不得出蓝框');
+  hits.set('20,20', content);
+  assert.equal(locateElement(frame, { x: 20, y: 20 }, config), null, '命中 .overlay-content 空白遮罩不得出蓝框');
+  hits.set('30,30', overlay);
+  assert.equal(locateElement(frame, { x: 30, y: 30 }, config), null, '命中全屏弹窗根不得框住整个遮罩');
+
+  hits.set('100,100', inner);
+  const hit0 = locateElement(frame, { x: 100, y: 100 }, config, { parentSteps: 0 });
+  assert.equal(hit0?.node.domId, 'modal-full-inner');
+  assert.equal(hit0?.maxDepth, 1, '全屏弹窗根带 data-overlay-content 壳层，不得纳入父级链');
+  const hitBeyond = locateElement(frame, { x: 100, y: 100 }, config, { parentSteps: 99 });
+  assert.equal(hitBeyond?.node.domId, 'modal-full-card');
+});
+
 // ── 真实结构 Chromium E2E：buildPage + c-page-runtime + d-preview config.json ──
 
 function modalFixtureInventory() {
@@ -313,6 +360,10 @@ function modalFixtureInventory() {
       node('open-b', 'page', 'btn', 'sec-1', ['sec-1'], box(400, 100, 200, 70), {
         label: 'Open B', action: { type: 'open-modal', targets: [{ id: 'modal-b', scope: 'modal:b' }] },
         style: { fills: [fill(160, 80, 40)] },
+      }),
+      node('open-full', 'page', 'btn', 'sec-1', ['sec-1'], box(700, 100, 200, 70), {
+        label: 'Open Full', action: { type: 'open-modal', targets: [{ id: 'modal-full', scope: 'modal:full' }] },
+        style: { fills: [fill(90, 60, 130)] },
       }),
       node('page-target', 'page', 'btn', 'sec-1', ['sec-1'], box(100, 300, 240, 70), {
         label: 'Page Target', style: { fills: [fill(60, 140, 90)] },
@@ -342,6 +393,20 @@ function modalFixtureInventory() {
             }),
             node('modal-b-inner', 'modal:b', 'btn', 'modal-b-card', ['modal-b', 'modal-b-card'], box(100, 120, 260, 70), {
               label: 'Inner B', style: { fills: [fill(150, 110, 80)] },
+            }),
+          ],
+        },
+        {
+          id: 'full',
+          nodes: [
+            node('modal-full', 'modal:full', 'modal', null, [], pcStage, {
+              style: { fills: [fill(10, 11, 16)] },
+            }),
+            node('modal-full-card', 'modal:full', 'panel', 'modal-full', ['modal-full'], box(560, 300, 800, 450), {
+              name: 'card', style: { fills: [fill(70, 90, 130)] },
+            }),
+            node('modal-full-inner', 'modal:full', 'btn', 'modal-full-card', ['modal-full', 'modal-full-card'], box(100, 120, 260, 70), {
+              label: 'Inner Full', style: { fills: [fill(130, 90, 70)] },
             }),
           ],
         },
@@ -377,8 +442,11 @@ test('issue300 真实结构 Chromium：弹窗 inert 底屏下背景图钉隐藏�
     secPc: domId('sec-1'), openA: domId('open-a'), openB: domId('open-b'), pageTarget: domId('page-target'),
     modalA: domId('modal-a'), modalACard: domId('modal-a-card'), modalAInner: domId('modal-a-inner'),
     modalB: domId('modal-b'), modalBInner: domId('modal-b-inner'),
+    openFull: domId('open-full'), modalFull: domId('modal-full'),
+    modalFullCard: domId('modal-full-card'), modalFullInner: domId('modal-full-inner'),
     secMobile: domId('sec-m'),
   };
+  assert.equal(byNodeId.get('modal-full').fullscreen, true, '不透明满铺弹窗应判为全屏实底');
 
   const packRoot = mkdtempSync(join(tmpdir(), 'onepage-300-preview-'));
   t.after(() => rmSync(packRoot, { recursive: true, force: true }));
@@ -405,6 +473,7 @@ test('issue300 真实结构 Chromium：弹窗 inert 底屏下背景图钉隐藏�
   const configNode = (nodeId) => config.nodes.find((row) => row.domId === domId(nodeId));
   assert.equal(configNode('modal-a').module, null, '真实预览 config.json 中弹窗根节点 module 应为 null');
   assert.equal(configNode('modal-a-inner').module, null, '真实预览 config.json 中弹窗子节点 module 应为 null');
+  assert.equal(configNode('modal-full').module, null, '真实预览 config.json 中全屏弹窗根节点 module 应为 null');
 
   const { browser } = await launchChromium();
   t.after(() => browser.close());
@@ -547,6 +616,46 @@ test('issue300 真实结构 Chromium：弹窗 inert 底屏下背景图钉隐藏�
   assert.equal(await pinsAfterA.count(), 1);
   assert.equal(await pinsAfterA.getAttribute('data-comment-id'), modalACommentId);
   assert.equal(await page.locator('.qc-pin:not(.is-modal-pin)').count(), 0);
+
+  // 全屏不透明弹窗：壳层空白不得框住整个遮罩，父级扩大不得扩到全屏 modal 根
+  await page.keyboard.press('Escape');
+  await frame.locator('#' + ids.modalA).waitFor({ state: 'hidden', timeout: 5000 });
+  await frame.locator('#' + ids.openFull).click();
+  await frame.locator('#' + ids.modalFull).waitFor({ state: 'visible', timeout: 5000 });
+  assert.equal(await frame.locator('#' + ids.modalFull).evaluate((el) => el.classList.contains('overlay-fullscreen')), true,
+    '全屏不透明弹窗 DOM 必须带 .overlay-fullscreen');
+  assert.equal(await frame.locator('#' + ids.secPc).evaluate((el) => el.inert === true), true,
+    '全屏弹窗打开时底屏也必须被置 inert');
+  const cornerHit = await frame.locator('body').evaluate(() => {
+    const el = document.elementFromPoint(innerWidth * 0.04, innerHeight * 0.04);
+    return { id: el?.id ?? null, classes: String(el?.className ?? '') };
+  });
+  assert.match(cornerHit.classes, /overlay-layout|overlay-content/,
+    '全屏弹窗 4% 空白角落应由 .overlay-layout/.overlay-content 命中：' + JSON.stringify(cornerHit));
+  await page.locator('#locate').click();
+  const fullBox = await frame.locator('#' + ids.modalFull).boundingBox();
+  assert.ok(fullBox);
+  await page.mouse.move(fullBox.x + fullBox.width * 0.04, fullBox.y + fullBox.height * 0.04);
+  await page.waitForTimeout(120);
+  assert.equal(await page.locator('.qa-hover-box').count(), 0, '全屏弹窗 4% 空白角落不得出现蓝框');
+  const fullInnerBox = await frame.locator('#' + ids.modalFullInner).boundingBox();
+  assert.ok(fullInnerBox);
+  await page.mouse.move(fullInnerBox.x + fullInnerBox.width / 2, fullInnerBox.y + fullInnerBox.height / 2);
+  await page.locator('.qa-hover-box.is-modal-box').waitFor({ timeout: 5000 });
+  assert.match(await page.locator('.qa-hover-tag').textContent(), new RegExp(ids.modalFullInner));
+  let fullExpanded = false;
+  for (let index = 0; index < 6; index += 1) {
+    const expand = page.locator('.qa-expand-parent');
+    if (await expand.count() === 0) break;
+    fullExpanded = true;
+    await expand.click();
+    const tag = ((await page.locator('.qa-hover-tag').textContent()) ?? '').split(' · ')[0];
+    assert.notEqual(tag, ids.modalFull, '全屏弹窗父级扩大不得命中全屏 modal 根');
+    assert.notEqual(tag, ids.secPc, '全屏弹窗父级扩大不得越界到背景屏');
+    assert.equal(await page.locator('.qa-hover-box.is-modal-box').count(), 1);
+  }
+  assert.equal(fullExpanded, true, '全屏弹窗内卡片元素应可扩大到父级');
+  assert.equal(await page.locator('.qa-hover-box.is-modal-box').count(), 1);
 
   assert.equal(errors.length, 0, '无未捕获异常：' + errors.join(' | '));
 });

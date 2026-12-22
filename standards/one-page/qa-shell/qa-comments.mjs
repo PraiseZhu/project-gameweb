@@ -195,6 +195,7 @@ export function locateElement(frame, point, config, { parentSteps = 0, targetEle
   const screenEl = document.getElementById(state.screen);
   const device = screenEl?.closest?.('[data-device]') ?? null;
   const activeOverlay = activeOverlayIn(document, device);
+  const hasOverlayShell = Boolean(activeOverlay?.querySelector?.('[data-overlay-content]'));
   let element = targetElement;
   if (!element) {
     if (!point) return null;
@@ -222,7 +223,7 @@ export function locateElement(frame, point, config, { parentSteps = 0, targetEle
   if (activeOverlay) {
     if (!activeOverlay.contains(element)) return null;
     if (!targetElement && (element.classList?.contains('overlay-backdrop')
-      || (element === activeOverlay && activeOverlay.querySelector('[data-overlay-content]')))) return null;
+      || (hasOverlayShell && (element === activeOverlay || element.matches?.('[data-overlay-content], .overlay-content, .overlay-layout'))))) return null;
   }
   const item = element.closest?.('[data-carousel-item]') ?? null;
   const stableRow = item?.dataset.rowKey ?? null;
@@ -235,7 +236,7 @@ export function locateElement(frame, point, config, { parentSteps = 0, targetEle
   let cursor = element;
   if (activeOverlay) {
     while (cursor && activeOverlay.contains(cursor)) {
-      if (!cursor.classList?.contains('overlay-backdrop')) {
+      if (!cursor.classList?.contains('overlay-backdrop') && !(hasOverlayShell && cursor === activeOverlay)) {
         const candidate = matchNode(cursor, config);
         if (candidate && !cursor.closest('[hidden],[inert]')
           && candidate.end === screen.end

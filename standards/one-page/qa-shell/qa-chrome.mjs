@@ -564,7 +564,11 @@ export function bootQaChrome(config, presets) {
         }
         if (token !== jumpToken) return;
         if (ownerOverlay.hidden || ownerOverlay.inert) {
-          await openOwnerOverlay(frame, ownerOverlay);
+          const opened = await openOwnerOverlay(frame, ownerOverlay);
+          if (!opened) {
+            refreshAllPins();
+            return;
+          }
         }
       }
       if (token !== jumpToken) return;
