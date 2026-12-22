@@ -1667,7 +1667,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       if (data) attrs += attr('data-node-key',instanceSource?.dataBinding && !confirmedData ? instanceSource.id : node.id);
       if (node.role === 'item') attrs += ' data-carousel-item' + attr('data-item-key', groupKey(node));
       if (overlay) attrs += ' data-overlay data-dismiss-backdrop hidden inert role="dialog" aria-modal="true" tabindex="-1"'
-        + (canvasOverlay && !fullOverlay ? ' data-overlay-canvas' : '')
+        + (!fullOverlay ? attr('data-overlay-canvas', canvasOverlay ? '1' : '0') : '')
         + attr('data-modal-key', node.id) + attr('data-modal-pair', node.name || node.label || node.id)
         + attr('aria-label',node.label || ({cn:'导航菜单',tw:'導覽選單'}[baseLanguage] ?? 'Navigation menu'));
       if (node.role === 'sec') attrs += ' tabindex="-1"' + attr('data-screen', sectionNumber(node));

@@ -1048,10 +1048,12 @@ test('#298 生产 buildPage 真 Chromium: 透明全画布弹窗高位被动 img/
   await fullEl.waitFor({ state: 'visible', timeout: 3000 });
   const fullFacts = await fullEl.evaluate((el) => ({
     hasFullscreen: el.classList.contains('overlay-fullscreen'),
+    canvasAttr: el.getAttribute('data-overlay-canvas'),
     bg: getComputedStyle(el).backgroundColor,
     closeOutside: Boolean(el.querySelector('[data-dialog-close]') && !el.querySelector('.overlay-layout')?.contains(el.querySelector('[data-dialog-close]'))),
   }));
   assert.equal(fullFacts.hasFullscreen, true);
+  assert.equal(fullFacts.canvasAttr, null, '真全屏弹窗不得带 data-overlay-canvas 属性');
   assert.equal(fullFacts.bg, 'rgb(10, 11, 16)');
   assert.equal(fullFacts.closeOutside, true);
   const fullPx = pixelAt(await page.screenshot({ animations: 'allow', scale: 'css' }), 20, 20);
@@ -1372,11 +1374,11 @@ test('#298 复审2 真 Chromium: 宽而矮紧凑纯信息弹窗不误关，满�
   const wideEl = page.locator('#' + modalWideDom);
   await wideEl.waitFor({ state: 'visible', timeout: 3000 });
   const wideFacts = await wideEl.evaluate((el, { wideCardDom }) => ({
-    hasCanvas: el.hasAttribute('data-overlay-canvas'),
+    canvasAttr: el.getAttribute('data-overlay-canvas'),
     hasFullscreen: el.classList.contains('overlay-fullscreen'),
     cardPointerEvents: getComputedStyle(el.querySelector('#' + wideCardDom)).pointerEvents,
   }), { wideCardDom });
-  assert.equal(wideFacts.hasCanvas, false, '1850×400 宽而矮紧凑弹窗不得标 data-overlay-canvas');
+  assert.equal(wideFacts.canvasAttr, '0', '1850×400 宽而矮紧凑弹窗必须显式标 data-overlay-canvas="0"');
   assert.equal(wideFacts.hasFullscreen, false);
   assert.equal(wideFacts.cardPointerEvents, 'none');
   await clickCenter('#' + wideCardDom);
@@ -1394,7 +1396,7 @@ test('#298 复审2 真 Chromium: 宽而矮紧凑纯信息弹窗不误关，满�
     const layout = el.querySelector('.overlay-layout');
     const close = el.querySelector('#' + nestedCloseDom);
     return {
-      hasCanvas: el.hasAttribute('data-overlay-canvas'),
+      canvasAttr: el.getAttribute('data-overlay-canvas'),
       hasFullscreen: el.classList.contains('overlay-fullscreen'),
       closeOutsideLayout: Boolean(close && layout && !layout.contains(close) && close.hasAttribute('data-dialog-close')),
       pointerEvents: {
@@ -1404,7 +1406,7 @@ test('#298 复审2 真 Chromium: 宽而矮紧凑纯信息弹窗不误关，满�
       },
     };
   }, { nestedShellDom, nestedCardDom, nestedTitleDom, nestedCloseDom });
-  assert.equal(nestedFacts.hasCanvas, true, '1920×1080 透明弹窗必须带 data-overlay-canvas');
+  assert.equal(nestedFacts.canvasAttr, '1', '1920×1080 透明弹窗必须显式标 data-overlay-canvas="1"');
   assert.equal(nestedFacts.hasFullscreen, false);
   assert.equal(nestedFacts.closeOutsideLayout, true);
   assert.deepEqual(nestedFacts.pointerEvents, { shell: 'none', card: 'none', title: 'none' });
@@ -1506,12 +1508,12 @@ test('#298 移动端 375×812 真 Chromium: 全宽短非满屏透明纯信息弹
   const modalEl = page.locator('#' + modalDom);
   await modalEl.waitFor({ state: 'visible', timeout: 3000 });
   const facts = await modalEl.evaluate((el, { cardDom, copyDom }) => ({
-    hasCanvas: el.hasAttribute('data-overlay-canvas'),
+    canvasAttr: el.getAttribute('data-overlay-canvas'),
     hasFullscreen: el.classList.contains('overlay-fullscreen'),
     cardPointerEvents: getComputedStyle(el.querySelector('#' + cardDom)).pointerEvents,
     copyPointerEvents: getComputedStyle(el.querySelector('#' + copyDom)).pointerEvents,
   }), { cardDom, copyDom });
-  assert.equal(facts.hasCanvas, false, '移动端 750×600 全宽短弹窗不得标 data-overlay-canvas');
+  assert.equal(facts.canvasAttr, '0', '移动端 750×600 全宽短弹窗必须显式标 data-overlay-canvas="0"');
   assert.equal(facts.hasFullscreen, false);
   assert.equal(facts.cardPointerEvents, 'none');
   assert.equal(facts.copyPointerEvents, 'none');
@@ -1525,4 +1527,188 @@ test('#298 移动端 375×812 真 Chromium: 全宽短非满屏透明纯信息弹
   await page.mouse.click(20, 20);
   await modalEl.waitFor({ state: 'hidden', timeout: 3000 });
   assert.equal(await page.evaluate(() => document.documentElement.classList.contains('is-locked')), false, '移动端全宽短弹窗遮罩关闭后不得残留 is-locked');
+});
+
+// ── #298 收口 1: 满画布被动组内非裁剪卡片溢出 .module 子元素仍算命中 ──
+
+test('#298 收口1 真 Chromium: 满画布被动组内未裁剪卡片伸出的可见 .module 子元素点击不误关，外围遮罩可关', { skip: skipWithoutPlaywright() }, async (t) => {
+  const pcStage = { x: 0, y: 0, w: 1920, h: 1080 };
+  const cardFill = { type: 'SOLID', color: { r: 0.2, g: 0.3, b: 0.5, a: 1 }, opacity: 1, visible: true };
+  const badgeFill = { type: 'SOLID', color: { r: 0.6, g: 0.25, b: 0.2, a: 1 }, opacity: 1, visible: true };
+  const makeBox = (x, y, w, h) => ({ x, y, w, h });
+  const det = { status: 'determined', visible: true, designVisible: true };
+
+  const inventory = {
+    nodes: [
+      { ...det, id: 'sec-1', scope: 'page', role: 'sec', name: 'sec/1', label: '1', type: 'FRAME', parentId: null, ancestorIds: [],
+        box: pcStage, pageBox: pcStage, parentBox: pcStage },
+      { ...det, id: 'open-overflow', scope: 'page', role: 'btn', name: 'btn/open-overflow', label: 'Open overflow', type: 'FRAME',
+        parentId: 'sec-1', ancestorIds: ['sec-1'],
+        box: makeBox(80, 80, 240, 60), pageBox: makeBox(80, 80, 240, 60), parentBox: makeBox(80, 80, 240, 60),
+        action: { type: 'open-modal', targets: [{ id: 'modal-overflow', scope: 'modal:overflow' }] }, style: { fills: [cardFill] } },
+    ],
+    relations: [],
+    fonts: { resources: {} },
+    attachments: {
+      modals: [
+        {
+          id: 'overflow',
+          nodes: [
+            { ...det, id: 'modal-overflow', scope: 'modal:overflow', role: 'modal', name: 'modal/overflow', type: 'FRAME',
+              parentId: null, ancestorIds: [], box: pcStage, pageBox: pcStage, parentBox: pcStage },
+            { ...det, id: 'overflow-shell', scope: 'modal:overflow', role: 'grp', name: 'grp/shell', type: 'FRAME',
+              parentId: 'modal-overflow', ancestorIds: ['modal-overflow'],
+              box: makeBox(0, 0, 1920, 1080), pageBox: makeBox(0, 0, 1920, 1080), parentBox: makeBox(0, 0, 1920, 1080) },
+            { ...det, id: 'overflow-card', scope: 'modal:overflow', role: 'grp', name: 'grp/info-card', type: 'FRAME',
+              parentId: 'overflow-shell', ancestorIds: ['modal-overflow', 'overflow-shell'],
+              box: makeBox(660, 340, 600, 400), parentBox: makeBox(660, 340, 600, 400), pageBox: makeBox(660, 340, 600, 400),
+              style: { fills: [cardFill] } },
+            { ...det, id: 'overflow-badge', scope: 'modal:overflow', role: 'grp', name: 'grp/overflow-badge', type: 'FRAME',
+              parentId: 'overflow-card', ancestorIds: ['modal-overflow', 'overflow-shell', 'overflow-card'],
+              box: makeBox(1110, 590, 300, 200), parentBox: makeBox(450, 250, 300, 200), pageBox: makeBox(1110, 590, 300, 200),
+              style: { fills: [badgeFill] } },
+          ],
+        },
+      ],
+    },
+  };
+
+  const built = buildPage({
+    baseLanguage: 'cn', ends: ['pc'], inventories: { pc: inventory },
+    manifest: { assets: [], fonts: [] }, pairing: {},
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'onepage-298-overflow-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const [relPath, content] of Object.entries(built.files)) {
+    const full = join(dir, relPath);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, content);
+  }
+  const domId = (nodeId) => built.trace.nodes.find((node) => node.nodeId === nodeId)?.domId;
+  const openDom = domId('open-overflow');
+  const modalDom = domId('modal-overflow');
+  const shellDom = domId('overflow-shell');
+  const cardDom = domId('overflow-card');
+  const badgeDom = domId('overflow-badge');
+  for (const value of [openDom, modalDom, shellDom, cardDom, badgeDom]) assert.ok(value, '每个节点都必须产出 trace.domId');
+
+  const server = createSafeStaticServer(dir);
+  const origin = await server.listen();
+  t.after(() => server.close());
+  const { browser } = await launchChromium();
+  t.after(() => browser.close());
+  const context = await browser.newContext({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1, reducedMotion: 'reduce' });
+  const page = await context.newPage();
+  await page.goto(origin + '/cn.html', { waitUntil: 'load' });
+
+  await page.click('#' + openDom);
+  const modalEl = page.locator('#' + modalDom);
+  await modalEl.waitFor({ state: 'visible', timeout: 3000 });
+  const facts = await modalEl.evaluate((el, { shellDom, cardDom, badgeDom }) => ({
+    canvasAttr: el.getAttribute('data-overlay-canvas'),
+    shellPointerEvents: getComputedStyle(el.querySelector('#' + shellDom)).pointerEvents,
+    cardPointerEvents: getComputedStyle(el.querySelector('#' + cardDom)).pointerEvents,
+    badgePointerEvents: getComputedStyle(el.querySelector('#' + badgeDom)).pointerEvents,
+  }), { shellDom, cardDom, badgeDom });
+  assert.equal(facts.canvasAttr, '1');
+  assert.deepEqual([facts.shellPointerEvents, facts.cardPointerEvents, facts.badgePointerEvents], ['none', 'none', 'none']);
+
+  const cardBox = await page.locator('#' + cardDom).boundingBox();
+  const badgeBox = await page.locator('#' + badgeDom).boundingBox();
+  assert.ok(cardBox && badgeBox);
+  const outsideCardX = (cardBox.x + cardBox.width + badgeBox.x + badgeBox.width) / 2;
+  const outsideCardY = badgeBox.y + badgeBox.height / 2;
+  assert.ok(outsideCardX > cardBox.x + cardBox.width && outsideCardX < badgeBox.x + badgeBox.width, '点击点必须落在卡片外、溢出子元素内');
+  assert.ok(outsideCardY >= badgeBox.y && outsideCardY <= badgeBox.y + badgeBox.height);
+  await page.mouse.click(outsideCardX, outsideCardY);
+  assert.equal(await modalEl.isVisible(), true, '点击伸出卡片外的可见被动 .module 子元素不得误关弹窗');
+  assert.equal(await modalEl.evaluate((el) => el.hidden), false);
+
+  await page.mouse.click(20, 20);
+  await modalEl.waitFor({ state: 'hidden', timeout: 3000 });
+  assert.equal(await page.evaluate(() => document.documentElement.classList.contains('is-locked')), false, '溢出子元素弹窗遮罩关闭后不得残留 is-locked');
+});
+
+// ── #298 收口 2: 短视口 1920×400 下 1850×400 紧凑弹窗依赖显式属性=0 ──
+
+test('#298 收口2 真 Chromium: 短视口 1920×400 下 1850×400 紧凑纯信息弹窗标 0，点卡片中心/下半部不误关', { skip: skipWithoutPlaywright() }, async (t) => {
+  const pcStage = { x: 0, y: 0, w: 1920, h: 1080 };
+  const cardFill = { type: 'SOLID', color: { r: 0.2, g: 0.3, b: 0.5, a: 1 }, opacity: 1, visible: true };
+  const makeBox = (x, y, w, h) => ({ x, y, w, h });
+  const det = { status: 'determined', visible: true, designVisible: true };
+
+  const inventory = {
+    nodes: [
+      { ...det, id: 'sec-1', scope: 'page', role: 'sec', name: 'sec/1', label: '1', type: 'FRAME', parentId: null, ancestorIds: [],
+        box: pcStage, pageBox: pcStage, parentBox: pcStage },
+      { ...det, id: 'open-short', scope: 'page', role: 'btn', name: 'btn/open-short', label: 'Open short', type: 'FRAME',
+        parentId: 'sec-1', ancestorIds: ['sec-1'],
+        box: makeBox(80, 80, 240, 60), pageBox: makeBox(80, 80, 240, 60), parentBox: makeBox(80, 80, 240, 60),
+        action: { type: 'open-modal', targets: [{ id: 'modal-short', scope: 'modal:short' }] }, style: { fills: [cardFill] } },
+    ],
+    relations: [],
+    fonts: { resources: {} },
+    attachments: {
+      modals: [
+        {
+          id: 'short',
+          nodes: [
+            { ...det, id: 'modal-short', scope: 'modal:short', role: 'modal', name: 'modal/short', type: 'FRAME',
+              parentId: null, ancestorIds: [], box: makeBox(0, 0, 1850, 400), pageBox: makeBox(0, 0, 1850, 400), parentBox: makeBox(0, 0, 1850, 400) },
+            { ...det, id: 'short-card', scope: 'modal:short', role: 'grp', name: 'grp/short-card', type: 'FRAME',
+              parentId: 'modal-short', ancestorIds: ['modal-short'],
+              box: makeBox(0, 0, 1850, 400), pageBox: makeBox(0, 0, 1850, 400), parentBox: makeBox(0, 0, 1850, 400),
+              style: { fills: [cardFill] } },
+          ],
+        },
+      ],
+    },
+  };
+
+  const built = buildPage({
+    baseLanguage: 'cn', ends: ['pc'], inventories: { pc: inventory },
+    manifest: { assets: [], fonts: [] }, pairing: {},
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'onepage-298-short-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const [relPath, content] of Object.entries(built.files)) {
+    const full = join(dir, relPath);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, content);
+  }
+  const domId = (nodeId) => built.trace.nodes.find((node) => node.nodeId === nodeId)?.domId;
+  const openDom = domId('open-short');
+  const modalDom = domId('modal-short');
+  const cardDom = domId('short-card');
+  for (const value of [openDom, modalDom, cardDom]) assert.ok(value, '每个节点都必须产出 trace.domId');
+
+  const server = createSafeStaticServer(dir);
+  const origin = await server.listen();
+  t.after(() => server.close());
+  const { browser } = await launchChromium();
+  t.after(() => browser.close());
+  const context = await browser.newContext({ viewport: { width: 1920, height: 400 }, deviceScaleFactor: 1, reducedMotion: 'reduce' });
+  const page = await context.newPage();
+  await page.goto(origin + '/cn.html', { waitUntil: 'load' });
+
+  await page.click('#' + openDom);
+  const modalEl = page.locator('#' + modalDom);
+  await modalEl.waitFor({ state: 'visible', timeout: 3000 });
+  const facts = await modalEl.evaluate((el, { cardDom }) => ({
+    canvasAttr: el.getAttribute('data-overlay-canvas'),
+    hasFullscreen: el.classList.contains('overlay-fullscreen'),
+    cardPointerEvents: getComputedStyle(el.querySelector('#' + cardDom)).pointerEvents,
+  }), { cardDom });
+  assert.equal(facts.canvasAttr, '0', '短视口 1850×400 紧凑弹窗必须显式标 data-overlay-canvas="0"');
+  assert.equal(facts.hasFullscreen, false);
+  assert.equal(facts.cardPointerEvents, 'none');
+
+  const cardBox = await page.locator('#' + cardDom).boundingBox();
+  assert.ok(cardBox);
+  await page.mouse.click(cardBox.x + cardBox.width / 2, cardBox.y + cardBox.height / 2);
+  assert.equal(await modalEl.isVisible(), true, '短视口紧凑弹窗点击卡片中心不得误关');
+  assert.equal(await modalEl.evaluate((el) => el.hidden), false);
+  await page.mouse.click(cardBox.x + cardBox.width / 2, cardBox.y + cardBox.height * 0.85);
+  assert.equal(await modalEl.isVisible(), true, '短视口紧凑弹窗点击卡片下半部空白区域不得误关');
+  assert.equal(await modalEl.evaluate((el) => el.hidden), false);
 });

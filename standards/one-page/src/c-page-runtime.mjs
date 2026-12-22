@@ -774,18 +774,27 @@ export function runtime() {
     const hostBox = host.getBoundingClientRect();
     const layoutBox = layout.getBoundingClientRect();
     const fullscreen = host.classList.contains('overlay-fullscreen');
-    const fullCanvasModal = host.hasAttribute('data-overlay-canvas')
-      || (hostBox.width > 0 && hostBox.height > 0
+    const canvasAttr = host.getAttribute('data-overlay-canvas');
+    const fullCanvasModal = canvasAttr !== null
+      ? canvasAttr === '1'
+      : (hostBox.width > 0 && hostBox.height > 0
         && layoutBox.width >= hostBox.width * 0.95 && layoutBox.height >= hostBox.height * 0.95);
     const isFullCanvasPassive = (el, box) => !fullscreen && fullCanvasModal
       && getComputedStyle(el).pointerEvents === 'none'
       && layoutBox.width > 0 && layoutBox.height > 0
       && box.width >= layoutBox.width * 0.95 && box.height >= layoutBox.height * 0.95;
-    const hits = (parent) => [...parent.querySelectorAll(':scope > .module:not(.overlay-backdrop):not([data-dialog-close])')].some((child) => {
+    const clipsOverflow = (el) => {
+      const style = getComputedStyle(el);
+      return (style.overflowX === 'hidden' || style.overflowX === 'clip')
+        && (style.overflowY === 'hidden' || style.overflowY === 'clip');
+    };
+    const hits = (parent) => [...parent.querySelectorAll(':scope > .module:not(.overlay-backdrop):not([data-dialog-close]):not(.overlay):not([data-overlay])')].some((child) => {
+      if (child.hidden || getComputedStyle(child).visibility === 'hidden') return false;
       const box = child.getBoundingClientRect();
       if (!(box.width > 0 && box.height > 0)) return false;
       if (isFullCanvasPassive(child, box)) return hits(child);
-      return point.x >= box.left && point.x <= box.right && point.y >= box.top && point.y <= box.bottom;
+      if (point.x >= box.left && point.x <= box.right && point.y >= box.top && point.y <= box.bottom) return true;
+      return !clipsOverflow(child) && hits(child);
     });
     return hits(layout);
   }
