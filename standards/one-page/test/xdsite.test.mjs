@@ -24,11 +24,12 @@ const confirmation = { schema:'onepage-xdsite-deploy-confirmation/v1',target,man
 
 // worker-template.js 的 qaFiles 白名单由 build 按实际产出文件派生（占位符替换）；
 // 测试必须消费「渲染后」的 worker——原始模板的白名单占位是故意不完整的。
-async function renderedWorker(shellNames) {
+async function renderedWorker(shellNames, getSdk) {
   const dir = mkdtempSync(join(tmpdir(),'xdsite-worker-'));
   const file = join(dir,'worker.mjs');
   writeFileSync(file,renderWorkerTemplate(shellNames ?? previewShellFiles({ entry:'cn.html',language:'cn',fingerprint:manifestSha256,siteRound:1,nodes:[],cases:[],states:[] },[]).keys()));
-  return (await import(pathToFileURL(file))).default;
+  const worker = await import(pathToFileURL(file));
+  return getSdk ? worker.createWorker({ getSdk }) : worker.default;
 }
 
 test('xdsite：固定项目、可信目标读回、SSO 和部署基线缺一拒绝',() => {
@@ -237,6 +238,7 @@ test('xdsite QA 壳白名单对账：所有被 import / 被 index.html 引用的
   const whitelist = /const qaFiles = new Set\(\[([^\]]*)\]\)/.exec(rendered)?.[1] ?? '';
   const whitelisted = new Set([...whitelist.matchAll(/"([^"]+)"/g)].map((m) => m[1]));
   for (const name of emitted) assert.ok(whitelisted.has(name),'worker 白名单缺产物文件：' + name);
+  assert.ok(emitted.has('qa-icon.svg'),'同源 favicon 必须在产物清单内');
   assert.ok(rendered.includes('"qa-waivers.mjs"'),'qa-waivers.mjs 必须在白名单（2026-12-13 线上事故）');
   assert.ok(!rendered.includes('/*QA_FILES*/'),'占位符必须被替换');
   // (a) 模块图闭包 + index.html 引用 ⊆ 产物清单
@@ -270,15 +272,20 @@ test('xdsite QA 壳 boot：本机起渲染后 worker，/qa-preview/ 设备下拉
   const config = { entry:'cn.html',language:'cn',fingerprint:manifestSha256,siteRound:1,
     nodes:[{ end:'pc',role:'sec',domId:'first',nodeId:'1:2',module:'1:2' }],cases:[],
     states:[{ id:'real',label:'真实配置' },{ id:'sample-0',label:'空态' }] };
-  const files = new Map([...previewShellFiles(config,[sample])].map(([name,data]) => ['/qa-preview/' + name,data]));
+  const shell = previewShellFiles(config,[sample]);
+  const files = new Map([...shell].map(([name,data]) => ['/qa-preview/' + name,data]));
   files.set('/product/cn.html','<!doctype html><html lang="zh-CN"><title>boot 合成</title><div data-device="pc"><section id="first" class="is-current" data-screen="1">boot</section></div>');
-  const types = { html:'text/html',css:'text/css',mjs:'text/javascript',js:'text/javascript',json:'application/json' };
+  const types = { html:'text/html',css:'text/css',mjs:'text/javascript',js:'text/javascript',json:'application/json',svg:'image/svg+xml' };
   const ASSETS = { fetch(request) {
     const path = new URL(request.url).pathname;
     if (!files.has(path)) return new Response(null,{ status:404 });
     return new Response(files.get(path),{ headers:{ 'Content-Type':types[path.split('.').at(-1)] } });
   } };
-  const worker = await renderedWorker();
+  // 模拟已登录的空评论页，保留所有控制台错误。
+  const worker = await renderedWorker(shell.keys(), async () => ({
+    getCurrentUser: () => ({ id:'viewer' }),
+    createRuntime: () => ({ kv:{ get:async () => null, put:async () => {}, list:async () => ({ keys:[],list_complete:true }) } }),
+  }));
   const server = createServer(async (request,response) => {
     try {
       const result = await worker.fetch(new Request('http://127.0.0.1:' + server.address().port + request.url),{ ASSETS });
@@ -291,16 +298,28 @@ test('xdsite QA 壳 boot：本机起渲染后 worker，/qa-preview/ 设备下拉
     ({ browser } = await launchChromium());
     const page = await browser.newPage({ viewport:{ width:1450,height:900 } });
     const qaMisses = [];
-    page.on('response',(res) => { if (res.url().includes('/qa-preview/') && res.status() >= 400) qaMisses.push(res.status() + ' ' + res.url().split('/qa-preview/')[1]); });
+    const consoleErrors = [];
+    const iconResponses = [];
+    page.on('response',(res) => {
+      if (res.url().includes('/qa-preview/') && res.status() >= 400) qaMisses.push(res.status() + ' ' + res.url().split('/qa-preview/')[1]);
+      if (res.url().endsWith('/qa-preview/qa-icon.svg')) iconResponses.push({ status:res.status(),type:res.headers()['content-type'] ?? '' });
+    });
+    page.on('console',(message) => { if (message.type() === 'error') consoleErrors.push({ text:message.text(), url:message.location()?.url ?? '' }); });
     const pageErrors = [];
     page.on('pageerror',(err) => pageErrors.push(String(err).slice(0,120)));
+    const iconResponsePromise = page.waitForResponse((res) => res.url().endsWith('/qa-preview/qa-icon.svg'),{ timeout:10000 });
     await page.goto('http://127.0.0.1:' + server.address().port + '/qa-preview/?v=' + manifestSha256.slice(0,12));
     // 事故形态1：设备下拉空——qa-devices.json 或模块图加载失败时 options 永远为空
     await page.waitForFunction(() => document.getElementById('devices')?.options.length > 0,null,{ timeout:20000 });
     // 事故形态2：画布黑——产品 iframe 必须真正加载出页面内容
     await page.frameLocator('#product').locator('#first').waitFor({ timeout:20000 });
+    // 图标为同源 SVG，浏览器实际请求可达且 MIME 正确（CSP default-src self 下不能退回 data:）。
+    assert.equal(await page.locator('link[rel=icon]').getAttribute('href'),'qa-icon.svg');
+    assert.equal((await iconResponsePromise).status(),200);
+    assert.ok(iconResponses.some((row) => row.status === 200 && /^image\/svg\+xml/.test(row.type)),'图标 MIME 必须为 SVG：' + JSON.stringify(iconResponses));
     // 事故形态3：无报错显示——壳资源不得有 4xx（这正是 qa-waivers.mjs 404 的形态）
     assert.deepEqual(qaMisses,[],'qa-preview 壳资源有 4xx/5xx（模块图会静默全灭）：' + qaMisses.join(','));
+    assert.deepEqual(consoleErrors,[],'控制台不得有 error：' + JSON.stringify(consoleErrors));
     assert.deepEqual(pageErrors,[],'页面级 JS 异常：' + pageErrors.join(' | '));
   } finally {
     try { await browser?.close(); } finally { await new Promise((resolve) => server.close(resolve)); }

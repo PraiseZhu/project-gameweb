@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{title}}</title>
-{{preload}}<link rel="stylesheet" href="qa.css">
+{{preload}}<link rel="icon" href="qa-icon.svg"><link rel="stylesheet" href="qa.css">
 <header class="bar">
   <div class="row">
     <strong class="title"><b>{{title}}</b></strong>
@@ -33,6 +33,7 @@
     <button class="btn" id="visual-edit" type="button" aria-pressed="false">画布直编</button>
     <input id="visual-file" type="file" accept="image/png,image/jpeg,image/webp" hidden>
     <label class="grp" id="language-field" hidden><span class="lbl">语言</span><select id="languages"></select></label>
+    <button class="btn" id="retry-language" type="button" hidden>重试当前语言</button>
     <button class="btn" id="tile" type="button" aria-pressed="false">平铺对比</button>
     <button class="btn" id="share" type="button">复制分享链接</button>
     <button class="btn" id="return" type="button">回到产品</button>
