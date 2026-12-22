@@ -1,4 +1,4 @@
-import { frameState } from './locale-switcher.mjs';
+import { activeOverlayIn, frameState } from './locale-switcher.mjs';
 
 const SYNC_BACKOFF_MS = [1000, 2000, 4000, 8000, 16000, 30000];
 const DEFAULT_POLL_MS = 1000;
@@ -192,12 +192,18 @@ export function locateElement(frame, point, config, { parentSteps = 0, targetEle
   const document = frame.contentDocument;
   const state = frameState(frame);
   if (!document || !state) return null;
+  const screenEl = document.getElementById(state.screen);
+  const device = screenEl?.closest?.('[data-device]') ?? null;
+  const activeOverlay = activeOverlayIn(document, device);
+  const hasOverlayShell = Boolean(activeOverlay?.querySelector?.('[data-overlay-content]'));
   let element = targetElement;
   if (!element) {
     if (!point) return null;
     element = document.elementFromPoint(point.x, point.y);
     const passive = [...(element?.querySelectorAll('[id]') ?? [])].filter((node) => {
       if (!config.nodes.has(node.id) || node.closest('[hidden],[inert]')) return false;
+      if (node.classList?.contains('overlay-backdrop')) return false;
+      if (activeOverlay && !activeOverlay.contains(node)) return false;
       if (frame.contentWindow.getComputedStyle(node).pointerEvents !== 'none') return false;
       const box = node.getBoundingClientRect();
       return point.x >= box.left && point.x < box.right && point.y >= box.top && point.y < box.bottom;
@@ -214,6 +220,11 @@ export function locateElement(frame, point, config, { parentSteps = 0, targetEle
     }
   }
   if (!element) return null;
+  if (activeOverlay) {
+    if (!activeOverlay.contains(element)) return null;
+    if (!targetElement && (element.classList?.contains('overlay-backdrop')
+      || (hasOverlayShell && (element === activeOverlay || element.matches?.('[data-overlay-content], .overlay-content, .overlay-layout'))))) return null;
+  }
   const item = element.closest?.('[data-carousel-item]') ?? null;
   const stableRow = item?.dataset.rowKey ?? null;
   const pieceOwner = element.closest?.('[data-foreground-group]') ?? null;
@@ -223,14 +234,30 @@ export function locateElement(frame, point, config, { parentSteps = 0, targetEle
   if (!screen) return null;
   const chain = [];
   let cursor = element;
-  while (cursor) {
-    const candidate = matchNode(cursor, config);
-    if (candidate && !cursor.closest('[hidden],[inert]')
-      && candidate.end === screen.end
-      && (candidate.module === screen.nodeId || candidate.domId === state.screen)) {
-      chain.push({ element: cursor, node: candidate });
+  if (activeOverlay) {
+    while (cursor && activeOverlay.contains(cursor)) {
+      if (!cursor.classList?.contains('overlay-backdrop') && !(hasOverlayShell && cursor === activeOverlay)) {
+        const candidate = matchNode(cursor, config);
+        if (candidate && !cursor.closest('[hidden],[inert]')
+          && candidate.end === screen.end
+          && (candidate.module == null || candidate.module === screen.nodeId || candidate.domId === activeOverlay.id)) {
+          chain.push({ element: cursor, node: candidate });
+        }
+      }
+      cursor = cursor.parentElement;
     }
-    cursor = cursor.parentElement;
+  } else {
+    while (cursor) {
+      if (!cursor.closest?.('[data-overlay]')) {
+        const candidate = matchNode(cursor, config);
+        if (candidate && !cursor.closest('[hidden],[inert]')
+          && candidate.end === screen.end
+          && (candidate.module === screen.nodeId || candidate.domId === state.screen)) {
+          chain.push({ element: cursor, node: candidate });
+        }
+      }
+      cursor = cursor.parentElement;
+    }
   }
   if (!chain.length) return null;
   const steps = Math.max(0, Math.min(parentSteps, chain.length - 1));

@@ -1,5 +1,18 @@
+export function openOverlaysIn(doc, device = null) {
+  const root = device ?? doc;
+  if (!doc || !root) return [];
+  const found = root.querySelectorAll ? [...root.querySelectorAll('[data-overlay]:not([hidden]):not([inert])')] : [];
+  return found.filter((el) => !el.closest('[hidden],[inert]') && el.getClientRects().length > 0);
+}
+
+export function activeOverlayIn(doc, device = null) {
+  const opened = openOverlaysIn(doc, device);
+  const leaves = opened.filter((el) => !opened.some((other) => other !== el && el.contains(other)));
+  return leaves.at(-1) ?? null;
+}
+
 export function currentScreen(frame) {
-  return [...(frame.contentDocument?.querySelectorAll('[data-screen].is-current') ?? [])].find(live)?.id;
+  return [...(frame.contentDocument?.querySelectorAll('[data-screen].is-current') ?? [])].find(isScreenActive)?.id;
 }
 
 const restoreTokens = new WeakMap();
@@ -25,19 +38,39 @@ export async function restoreScreen(frame, target, sendKey) {
 }
 
 const live = (node) => node && !node.closest('[hidden],[inert]') && node.getClientRects().length;
+
+function isScreenActive(node) {
+  if (!node) return false;
+  if (live(node)) return true;
+  if (node.closest('[hidden]') || !node.getClientRects().length) return false;
+  const device = node.closest('[data-device]');
+  if (device && device.closest('[hidden],[inert]')) return false;
+  return openOverlaysIn(node.ownerDocument, device).length > 0;
+}
+
+function visibleInsideScreen(node, screen) {
+  if (!node || !node.getClientRects().length) return false;
+  if (screen.closest('[hidden]')) return false;
+  for (let cursor = node; cursor && cursor !== screen; cursor = cursor.parentElement) {
+    if (cursor.matches?.('[hidden],[inert]')) return false;
+  }
+  return true;
+}
+
 export function frameState(frame) {
   const doc = frame.contentDocument;
   const screen = doc?.getElementById(currentScreen(frame));
   if (!screen) return null;
-  const tabs = [...screen.querySelectorAll('[data-tab-group][aria-selected=true]')].filter(live);
-  const panels = [...screen.querySelectorAll('[role=tabpanel],[data-carousel-item]')].filter(live);
+  const visible = live(screen) ? live : (node) => visibleInsideScreen(node, screen);
+  const tabs = [...screen.querySelectorAll('[data-tab-group][aria-selected=true]')].filter(visible);
+  const panels = [...screen.querySelectorAll('[role=tabpanel],[data-carousel-item]')].filter(visible);
   const pages = [...screen.querySelectorAll('[data-carousel]')].flatMap((owner) => {
-    if (!live(owner)) return [];
+    if (!visible(owner)) return [];
     const paging = frame.contentWindow?.OnePageConfig?.bindings?.[owner.id]?.pagination;
     const host = doc.getElementById(paging?.list);
     const items = host ? [...host.querySelectorAll('[data-carousel-item]')]
       : (paging?.panels ?? []).map((id) => doc.getElementById(id)).filter(Boolean);
-    const index = items.findIndex(live);
+    const index = items.findIndex(visible);
     if (index < 0) return [];
     return [{group:owner.dataset.carousel,index:Math.floor(index/(host ? paging.perPage : 1)),anchor:items[index].dataset.itemKey}];
   });
