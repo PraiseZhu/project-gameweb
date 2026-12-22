@@ -621,6 +621,8 @@ export function bootQaChrome(config, presets) {
       if (comparison) {
         visual?.unwatch(comparison.peer);
         observers.get(comparison.peer)?.disconnect();
+        pinObservers.get(comparison.peer)?.disconnect();
+        pinObservers.delete(comparison.peer);
         comparison.element.remove();
         comparison = undefined;
       }

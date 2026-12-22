@@ -8,6 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
 import { browserCaseMs } from './browser-test-budget.mjs';
 import { skipWithoutPlaywright } from './helpers/env.mjs';
+import { shellFiles } from '../qa-shell/shell-files.mjs';
 import { inspectRound, previewShellFiles, renderWorkerTemplate } from '../src/xdsite/build-preview-site.mjs';
 import { sha256Hex } from '../src/canonical.mjs';
 import { byteDigest } from '../src/handoff-check.mjs';
@@ -688,6 +689,171 @@ test('SC1：在途旧 GET 返回不得回滚已成功 POST 的解决状态，更
   assert.equal(comments.getPinNumbers().get('race_comment_01'), 1);
 });
 
+test('SC3/D单语导出契约：onepage-d-comments/v1 单语无 languages 时不写入 lang，unlocated 严格 { text, location: null }', async (t) => {
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevLocalStorage = globalThis.localStorage;
+  const prevSessionStorage = globalThis.sessionStorage;
+  const prevURL = globalThis.URL;
+
+  const storageMap = new Map();
+  let lastBlob = null;
+  globalThis.localStorage = {
+    getItem: (k) => storageMap.get(k) ?? null,
+    setItem: (k, v) => storageMap.set(k, String(v)),
+    removeItem: (k) => storageMap.delete(k),
+  };
+  globalThis.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+  globalThis.window = { addEventListener() {} };
+  globalThis.document = { hidden: false, createElement: (tag) => makeEl(tag), getElementById: () => null };
+  globalThis.URL = Object.assign(class extends prevURL {}, {
+    createObjectURL: (blob) => { lastBlob = blob; return 'blob:d-export'; },
+    revokeObjectURL: () => {},
+  });
+  t.after(() => {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.localStorage = prevLocalStorage;
+    globalThis.sessionStorage = prevSessionStorage;
+    globalThis.URL = prevURL;
+  });
+
+  const fields = {
+    product: { src: 'http://127.0.0.1/product/real/cn.html', contentDocument: { querySelectorAll: () => [], getElementById: () => null } },
+    comment: makeEl('textarea'),
+    comments: makeEl('form'),
+    location: makeEl('output'),
+    clear: makeEl('button'),
+    notes: makeEl('ol'),
+    export: makeEl('button'),
+    'comment-panel': makeEl('aside'),
+    'close-comments': makeEl('button'),
+    'toggle-comments': makeEl('button'),
+    'comment-count': makeEl('span'),
+  };
+  fields['toggle-comments'].setAttribute('aria-expanded', 'false');
+
+  const comments = createQaComments({
+    fields,
+    config: { fingerprint: FP_A, language: 'cn', base: 'd-base' },
+    focus: () => {},
+  });
+  t.after(() => comments.destroy());
+
+  fields.comment.value = '未定位意见';
+  fields.comments.dispatch('submit');
+  assert.equal('lang' in comments.getRows()[0], false, 'D 单语行不得附加 lang');
+
+  fields.export.dispatch('click');
+  const exported = JSON.parse(await lastBlob.text());
+  assert.equal(exported.schema, 'onepage-d-comments/v1');
+  assert.deepEqual(exported.unlocated, [{ text: '未定位意见', location: null }]);
+});
+
+test('SC1/D旧草稿迁移：重复无 ID 行稳定去重、epoch 0 不覆盖已解决、连续 reload、写失败保护草稿不丢旧记录', async (t) => {
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevLocalStorage = globalThis.localStorage;
+  const prevSessionStorage = globalThis.sessionStorage;
+
+  const storageMap = new Map();
+  let failQueueWrite = false;
+  globalThis.localStorage = {
+    getItem: (k) => storageMap.get(k) ?? null,
+    setItem: (k, v) => {
+      if (failQueueWrite && k.startsWith('onepage-qa-queue:')) throw new Error('quota exceeded');
+      storageMap.set(k, String(v));
+    },
+    removeItem: (k) => storageMap.delete(k),
+  };
+  globalThis.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+  globalThis.window = { addEventListener() {} };
+  globalThis.document = { hidden: false, createElement: (tag) => makeEl(tag), getElementById: () => null };
+  t.after(() => {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.localStorage = prevLocalStorage;
+    globalThis.sessionStorage = prevSessionStorage;
+  });
+
+  const makeFields = () => {
+    const fields = {
+      product: { src: 'http://127.0.0.1/product/real/cn.html', contentDocument: { querySelectorAll: () => [], getElementById: () => null } },
+      comment: makeEl('textarea'),
+      comments: makeEl('form'),
+      location: makeEl('output'),
+      clear: makeEl('button'),
+      notes: makeEl('ol'),
+      export: makeEl('button'),
+      'comment-panel': makeEl('aside'),
+      'close-comments': makeEl('button'),
+      'toggle-comments': makeEl('button'),
+      'comment-count': makeEl('span'),
+    };
+    fields['toggle-comments'].setAttribute('aria-expanded', 'false');
+    return fields;
+  };
+
+  const draftKey = 'onepage-qa-draft:' + FP_A;
+  const queueKey = 'onepage-qa-queue:' + FP_A;
+
+  // 1. Storage write failure: typing new draft MUST NOT erase sole legacy rows copy
+  failQueueWrite = true;
+  storageMap.set(draftKey, JSON.stringify({
+    rows: [{ text: '重复旧意见', location: null }, { text: '重复旧意见', location: null }],
+    text: '旧草稿',
+  }));
+  const fFail = makeFields();
+  const cFail = createQaComments({ fields: fFail, config: { fingerprint: FP_A, language: 'cn' }, focus: () => {} });
+  assert.equal(cFail.getRows().length, 2, '合法重复旧行必须保留两条');
+  assert.notEqual(cFail.getRows()[0].commentId, cFail.getRows()[1].commentId, '重复旧行 ID 必须可区分');
+  assert.equal(cFail.getRows()[0].updatedAt, 0, '缺时间戳旧行必须固定为 epoch 0');
+  fFail.comment.value = '失败期新草稿';
+  fFail.comment.dispatch('input');
+  assert.equal(JSON.parse(storageMap.get(draftKey)).rows.length, 2, '队列写失败时输入草稿不得抹掉唯一旧 rows');
+  cFail.destroy();
+
+  // 2. Storage recovers: next input migrates once and normalizes draftKey to text-only
+  failQueueWrite = false;
+  const fRec = makeFields();
+  const cRec = createQaComments({ fields: fRec, config: { fingerprint: FP_A, language: 'cn' }, focus: () => {} });
+  const ids1 = cRec.getRows().map((r) => r.commentId);
+  assert.equal(ids1.length, 2);
+  assert.equal('rows' in JSON.parse(storageMap.get(draftKey)), false, '迁移成功后 draftKey 应规范为只留 text');
+  assert.equal(JSON.parse(storageMap.get(draftKey)).text, '失败期新草稿');
+  cRec.destroy();
+
+  // 3. Continuous reload & typing new draft -> no duplication, IDs stable
+  const fReload = makeFields();
+  const cReload = createQaComments({ fields: fReload, config: { fingerprint: FP_A, language: 'cn' }, focus: () => {} });
+  assert.deepEqual(cReload.getRows().map((r) => r.commentId), ids1, '连续 reload 后旧行 ID 必须稳定不重复');
+  fReload.comment.value = '新草稿文本';
+  fReload.comment.dispatch('input');
+  cReload.destroy();
+
+  const fReload2 = makeFields();
+  const cReload2 = createQaComments({ fields: fReload2, config: { fingerprint: FP_A, language: 'cn' }, focus: () => {} });
+  assert.equal(cReload2.getRows().length, 2);
+  assert.equal(fReload2.comment.value, '新草稿文本');
+  cReload2.destroy();
+
+  // 4. Existing queue resolved:true (updatedAt: 500) MUST NOT be overwritten by legacy unresolved row (epoch 0)
+  const existingId = ids1[0];
+  storageMap.set(queueKey, JSON.stringify({
+    rows: [{ commentId: existingId, text: '重复旧意见', location: null, resolved: true, createdAt: 100, updatedAt: 500 }],
+    pendingIds: [],
+  }));
+  storageMap.set(draftKey, JSON.stringify({
+    rows: [{ commentId: existingId, text: '重复旧意见', location: null, resolved: false }],
+    text: '',
+  }));
+  const fMerge = makeFields();
+  const cMerge = createQaComments({ fields: fMerge, config: { fingerprint: FP_A, language: 'cn' }, focus: () => {} });
+  assert.equal(cMerge.getRows()[0].resolved, true, '已有队列已解决状态不得被旧未解决行覆盖');
+  assert.equal(cMerge.getRows()[0].updatedAt, 500);
+  cMerge.destroy();
+});
+
 test('SC1：在途旧 GET 返回 401/403/503/坏 JSON/异常体/网络异常均不得污染状态或锁死 authPaused；当前 401 仍正常暂停', async (t) => {
   const prevWindow = globalThis.window;
   const prevDocument = globalThis.document;
@@ -1226,6 +1392,91 @@ test('SC1/SC2/SC3 Chromium：悬停蓝框、扩大父级、页面/弹窗图钉�
     await page2.locator('#product[data-locale-state=ready]').waitFor({ timeout: 20000 });
     await page2.waitForFunction(() => document.querySelectorAll('#notes li').length === 2, null, { timeout: 10000 });
     assert.equal(pageErrors.length, 0, '浏览器无未捕获 JS 异常：' + pageErrors.join(' | '));
+  } finally {
+    try { await browser?.close(); } finally { await new Promise((resolve) => server.close(resolve)); }
+  }
+});
+
+test('SC3/D单语壳 Chromium：真实提交有定位与未定位评论并下载解析 onepage-d-comments/v1 精确断言', { skip: skipWithoutPlaywright(), timeout: browserCaseMs }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'd-shell-export-295-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = {
+    entry: 'cn.html',
+    language: 'cn',
+    base: 'd-base',
+    fingerprint: FP_B,
+    nodes: [
+      { end: 'pc', role: 'sec', domId: 'sec-1', nodeId: '1:1', module: '1:1' },
+      { end: 'pc', role: 'img', domId: 'art-box', nodeId: '1:2', module: '1:1' },
+    ],
+    cases: [
+      { screen: 'sec-1', caseId: 'default', evidenceType: 'static', selectedTabs: [] },
+    ],
+    states: [{ id: 'real', label: '真实设计态' }],
+  };
+  const files = new Map([...shellFiles({ remote: false, entry: 'cn.html' })].map(([name, buf]) => ['/qa-preview/' + name, buf]));
+  files.set('/qa-preview/config.json', Buffer.from(JSON.stringify(config, null, 2) + '\n'));
+  files.set('/product/real/cn.html', Buffer.from(
+    '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><style>'
+    + 'html,body{margin:0;height:100%}'
+    + '[data-screen]{width:100vw;height:100vh;padding:40px;box-sizing:border-box}'
+    + '#art-box{width:240px;height:120px;background:#ef4444}'
+    + '</style></head><body><div data-device="pc"><section id="sec-1" class="is-current" data-screen="1">'
+    + '<div id="art-box">合成图块</div></section></div></body></html>',
+  ));
+  const types = { html: 'text/html', css: 'text/css', mjs: 'text/javascript', js: 'text/javascript', json: 'application/json' };
+  const server = createServer((req, res) => {
+    const pathname = new URL(req.url, 'http://127.0.0.1').pathname;
+    if (pathname === '/') {
+      res.writeHead(302, { Location: '/qa-preview/' }).end();
+      return;
+    }
+    const key = pathname === '/qa-preview/' ? '/qa-preview/index.html' : pathname;
+    if (!files.has(key)) {
+      res.writeHead(404).end();
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': types[key.split('.').at(-1)] || 'application/octet-stream' }).end(files.get(key));
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  let browser;
+  try {
+    ({ browser } = await launchChromium());
+    const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, acceptDownloads: true });
+    const errors = [];
+    page.on('pageerror', (err) => errors.push(String(err)));
+    await page.goto(origin + '/qa-preview/');
+    await page.locator('#product[data-locale-state=ready]').waitFor({ timeout: 20000 });
+
+    // Submit located comment on #art-box
+    await page.locator('#locate').click();
+    const box = await page.frameLocator('#product').locator('#art-box').boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    await page.locator('#comment').fill('调低不透明度');
+    await page.locator('#comments [type=submit]').click();
+
+    // Submit unlocated comment
+    await page.locator('#comment').fill('未定位意见');
+    await page.locator('#comments [type=submit]').click();
+
+    // Trigger real browser download and verify exact exported JSON shape
+    const downloadPromise = page.waitForEvent('download');
+    await page.locator('#export').click();
+    const download = await downloadPromise;
+    assert.equal(download.suggestedFilename(), 'onepage-d-comments.json');
+    const saved = join(dir, 'comments.json');
+    await download.saveAs(saved);
+    const exported = JSON.parse(readFileSync(saved, 'utf8'));
+    assert.equal(exported.schema, 'onepage-d-comments/v1');
+    assert.equal(exported.fingerprint, FP_B);
+    assert.equal(exported.located.length, 1);
+    assert.equal(exported.located[0].location.target.domId, 'art-box');
+    assert.equal(exported.located[0].location.caseId, 'default');
+    assert.equal('lang' in exported.located[0], false, 'D 单语导出 located 不得额外写 lang');
+    assert.deepEqual(exported.unlocated, [{ text: '未定位意见', location: null }]);
+    assert.equal(errors.length, 0, '无未捕获异常：' + errors.join(' | '));
   } finally {
     try { await browser?.close(); } finally { await new Promise((resolve) => server.close(resolve)); }
   }

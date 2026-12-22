@@ -16,16 +16,21 @@ export const SITE_MANIFEST = 'xdsite-manifest.json';
 const preview = new URL('../../xdsite/',import.meta.url);
 export const json = (value) => Buffer.from(JSON.stringify(value,null,2) + '\n');
 
+function normalizePreviewCommentConfig(config) {
+  const commentApi = typeof config?.commentApi === 'string' && config.commentApi.startsWith('/') && !config.commentApi.startsWith('//')
+    ? config.commentApi : '/api/qa-comments';
+  const commentPageId = typeof config?.commentPageId === 'string' && config.commentPageId.trim()
+    ? config.commentPageId.trim()
+    : 'onepage-' + String(config?.fingerprint || 'preview').slice(0, 24) + (config?.siteRound ? '-r' + config.siteRound : '');
+  return { commentApi, commentPageId };
+}
+
 export function previewShellFiles(config,samples) {
   // entry 进壳 HTML：产品 iframe 初始 src 与 config.json 预取（xdsite-first-load 去串行链）。
   // 同源共享评论配置：commentApi 固定走同源相对路径，commentPageId 稳定隔离页面与轮次。
   const normalizedConfig = config && typeof config === 'object' ? {
     ...config,
-    commentApi: typeof config.commentApi === 'string' && config.commentApi.startsWith('/') && !config.commentApi.startsWith('//')
-      ? config.commentApi : '/api/qa-comments',
-    commentPageId: typeof config.commentPageId === 'string' && config.commentPageId.trim()
-      ? config.commentPageId.trim()
-      : 'onepage-' + String(config.fingerprint || 'preview').slice(0, 24) + (config.siteRound ? '-r' + config.siteRound : ''),
+    ...normalizePreviewCommentConfig(config),
   } : config;
   const files = shellFiles({remote:true,entry:normalizedConfig?.entry});
   files.set('config.json',json(normalizedConfig));
@@ -556,6 +561,11 @@ function verifyRoundNonProductFiles(roundDir, manifest, roundFiles, options = {}
   need(
     config?.fingerprint === manifest.fingerprint && config?.siteRound === manifest.round,
     '部署轮次 QA 预览壳 config.json 与清单指纹或轮次不符；必须重新验收',
+  );
+  const expectedComments = normalizePreviewCommentConfig({ fingerprint: manifest.fingerprint, siteRound: manifest.round });
+  need(
+    config.commentApi === expectedComments.commentApi && config.commentPageId === expectedComments.commentPageId,
+    '部署轮次 QA 预览壳 commentApi 或 commentPageId 与确定性配置不符；必须重新验收',
   );
   const expectedStaticShell = shellFiles({ remote: true, entry: config.entry });
   const expectedQaNames = [...expectedStaticShell.keys(), 'config.json', 'samples.json'].sort();

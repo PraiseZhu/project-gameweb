@@ -50,6 +50,29 @@ export function assignPinNumbers(rows) {
   return numbers;
 }
 
+function fnv1aHex(input) {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+function legacyCommentId(raw, index, fingerprint) {
+  if (typeof raw?.commentId === 'string' && /^[a-zA-Z0-9_-]{8,100}$/.test(raw.commentId)) return raw.commentId;
+  if (typeof raw?.id === 'string' && /^[a-zA-Z0-9_-]{8,100}$/.test(raw.id)) return raw.id;
+  const sig = JSON.stringify([
+    String(fingerprint ?? ''),
+    index,
+    typeof raw?.text === 'string' ? raw.text : typeof raw?.body === 'string' ? raw.body : '',
+    raw?.location ?? null,
+    raw?.lang ?? null,
+    raw?.debugDraftDigest ?? null,
+  ]);
+  return 'legacy_' + index + '_' + fnv1aHex(sig);
+}
+
 export function normalizeCommentRow(raw, defaults = {}) {
   if (!raw || typeof raw !== 'object') return null;
   const text = typeof raw.text === 'string' ? raw.text : typeof raw.body === 'string' ? raw.body : '';
@@ -59,18 +82,22 @@ export function normalizeCommentRow(raw, defaults = {}) {
   const overlayId = raw.overlayId ?? raw.meta?.overlayId ?? location?.overlayId ?? null;
   const end = raw.end ?? raw.meta?.end ?? location?.target?.end ?? null;
   const screen = raw.screen ?? raw.meta?.screen ?? location?.screen ?? null;
-  const lang = raw.lang ?? raw.meta?.lang ?? raw.context?.lang ?? defaults.lang ?? undefined;
+  const hasExplicitLang = raw.lang !== undefined || raw.meta?.lang !== undefined || (raw.context?.lang !== undefined && raw.context.lang !== '');
+  const lang = hasExplicitLang ? (raw.lang ?? raw.meta?.lang ?? raw.context?.lang) : defaults.lang;
   const version = raw.version ?? raw.meta?.version ?? defaults.version ?? undefined;
   const debugDraftDigest = raw.debugDraftDigest ?? raw.meta?.debugDraftDigest ?? undefined;
-  const createdAt = Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : Date.now();
-  const updatedAt = Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : createdAt;
+  const fallbackTs = Number.isFinite(defaults.fallbackTimestamp) ? defaults.fallbackTimestamp : Date.now();
+  const createdAt = Number.isFinite(raw.createdAt) ? Number(raw.createdAt)
+    : (typeof raw.createdAt === 'string' && raw.createdAt.trim() !== '' && Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : fallbackTs);
+  const updatedAt = Number.isFinite(raw.updatedAt) ? Number(raw.updatedAt)
+    : (typeof raw.updatedAt === 'string' && raw.updatedAt.trim() !== '' && Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : createdAt);
   const resolved = Boolean(raw.resolved);
   const replies = Array.isArray(raw.replies) ? raw.replies : [];
   const author = raw.author && typeof raw.author === 'object' ? raw.author : null;
   return {
     commentId,
     ...(version !== undefined ? { version } : {}),
-    ...(lang !== undefined ? { lang } : {}),
+    ...(lang !== undefined && lang !== null && lang !== '' ? { lang } : {}),
     ...(end !== null ? { end } : raw.end === null ? { end: null } : {}),
     ...(screen !== null ? { screen } : raw.screen === null ? { screen: null } : {}),
     ...(overlayId ? { overlayId } : {}),
@@ -265,7 +292,10 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
   let retryAttempt = 0;
   let authPaused = false;
   let syncInFlight = false;
-  const defaults = { lang: config.language, version: config.siteRound };
+  const defaults = {
+    ...(config.languages || config.siteRound ? { lang: config.language } : {}),
+    ...(config.siteRound ? { version: config.siteRound } : {}),
+  };
   const draftKey = 'onepage-qa-draft:' + config.fingerprint;
   const pageKey = config.commentPageId || (config.siteRound ? 'onepage-' + String(config.fingerprint || 'preview').slice(0, 24) + '-r' + config.siteRound : null);
   const apiUrl = resolveCommentApiUrl(config.commentApi, pageKey);
@@ -284,14 +314,23 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
     try { storage.removeItem(key); return true; } catch { return false; }
   }
 
-  // Load unsent draft (text only) without letting submitted rows trigger beforeunload.
+  // Load unsent draft (text only) and collect any legacy rows for lossless one-time migration.
+  let legacyRawRows = null;
   let legacyRows = [];
+  const legacyDefaults = { ...defaults, fallbackTimestamp: 0 };
   try {
     const rawDraft = safeStorageGet(localStorage, draftKey);
     if (rawDraft) {
       const parsed = JSON.parse(rawDraft);
       if (typeof parsed?.text === 'string') fields.comment.value = parsed.text;
-      if (Array.isArray(parsed?.rows)) legacyRows = parsed.rows.map((row) => normalizeCommentRow(row, defaults)).filter(Boolean);
+      if (Array.isArray(parsed?.rows) && parsed.rows.length > 0) {
+        legacyRawRows = parsed.rows;
+        legacyRows = parsed.rows.map((row, index) => {
+          if (!row || typeof row !== 'object') return null;
+          const id = legacyCommentId(row, index, config.fingerprint);
+          return normalizeCommentRow({ ...row, commentId: id }, legacyDefaults);
+        }).filter(Boolean);
+      }
     }
   } catch {}
 
@@ -308,7 +347,9 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
     }
   } catch {}
 
+  let legacyMigrationPending = legacyRawRows !== null;
   if (legacyRows.length) {
+    // Queue and remote records always take precedence over migrated legacy rows (which use epoch 0).
     rows = mergeCommentLists(rows, legacyRows, { pendingIds, defaults });
   }
 
@@ -356,6 +397,16 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
   const isOpen = () => toggle.getAttribute('aria-expanded') === 'true';
 
   function persistDraft() {
+    if (legacyMigrationPending) {
+      // Retry persisting migrated queue before normalizing draftKey; never discard the sole legacy rows copy.
+      if (persistRows()) {
+        legacyMigrationPending = false;
+        legacyRawRows = null;
+      } else {
+        safeStorageSet(localStorage, draftKey, JSON.stringify({ rows: legacyRawRows, text: fields.comment.value }));
+        return;
+      }
+    }
     if (hasUnsentDraft()) {
       safeStorageSet(localStorage, draftKey, JSON.stringify({ text: fields.comment.value }));
     } else {
@@ -364,10 +415,23 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
   }
 
   function persistRows() {
-    safeStorageSet(localStorage, queueKey, JSON.stringify({
+    return safeStorageSet(localStorage, queueKey, JSON.stringify({
       rows,
       pendingIds: [...pendingIds],
     }));
+  }
+
+  if (legacyMigrationPending) {
+    if (persistRows()) {
+      legacyMigrationPending = false;
+      legacyRawRows = null;
+      // Normalize draftKey immediately after queue write succeeds so submitted rows are migrated once.
+      if (hasUnsentDraft()) {
+        safeStorageSet(localStorage, draftKey, JSON.stringify({ text: fields.comment.value }));
+      } else {
+        safeStorageRemove(localStorage, draftKey);
+      }
+    }
   }
 
   function refresh() {
@@ -724,7 +788,9 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
     const text = fields.comment.value.trim();
     if (!text) return;
     const frame = getFrame();
-    const lang = config.languages ? frame.src.split('/').at(-1).split('.')[0] : config.language;
+    const lang = config.languages
+      ? frame.src.split('/').at(-1).split('.')[0]
+      : (config.siteRound ? config.language : undefined);
     const state = frameState(frame);
     const screen = state?.screen ?? null;
     const end = state?.end ?? null;
@@ -781,7 +847,7 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
     const exportedRows = rows.map((row) => {
       if (!config.siteRound) {
         const out = { text: row.text, location: row.location };
-        if (row.lang) out.lang = row.lang;
+        if (config.languages && row.lang) out.lang = row.lang;
         if (row.debugDraftDigest) out.debugDraftDigest = row.debugDraftDigest;
         if (row.resolved) out.resolved = true;
         return out;
