@@ -504,3 +504,236 @@ test('#293 生产 buildPage 端到端 Chromium: 透明全画布普通弹窗 60% 
   await fullEl.waitFor({ state: 'hidden', timeout: 3000 });
   assert.equal(await page.evaluate(() => document.documentElement.classList.contains('is-locked')), false, '点击全屏锚点关闭按钮后不得残留 is-locked');
 });
+
+// ── #294 一审补强：兄弟替换 vs 真 DOM 嵌套 + 可达失败全分支真断言 ────────────
+
+function nestedEHtml({ lang, domNested, parentFill = '#334466', extraBody = '', extraScript = '', actions }) {
+  const childHtml = `<div id="modal-child" class="overlay" style="z-index:60" data-overlay data-dismiss-backdrop hidden inert role="dialog" aria-modal="true" tabindex="-1">
+    <div class="overlay-content" data-overlay-content><div class="overlay-layout" style="--overlay-width:400px;--overlay-height:300px">
+      <div class="module" style="position:absolute;inset:0;pointer-events:none"></div>
+    </div></div>
+  </div>`;
+  const parentHtml = `<div id="modal-parent" class="overlay" style="z-index:50" data-overlay data-dismiss-backdrop hidden inert role="dialog" aria-modal="true" tabindex="-1">
+    <div class="overlay-content" data-overlay-content><div class="overlay-layout" style="--overlay-width:400px;--overlay-height:300px">
+      <div class="module" style="position:absolute;left:100px;top:70px;width:200px;height:160px;background:${parentFill};pointer-events:auto">
+        <button id="open-child" type="button" style="width:120px;height:40px">Open Child</button>
+      </div>
+    </div></div>
+    ${domNested ? childHtml : ''}
+  </div>`;
+  return `<!doctype html><html><head><meta charset="utf-8"><style>
+    html,body{margin:0;width:100%;height:100%;background:#ffffff}
+    [hidden]{display:none!important}
+    .overlay{position:fixed;inset:0;margin:0;width:auto;min-height:0;display:grid;place-items:center;background:rgba(0,0,0,.6)}
+    .overlay:not(.overlay-fullscreen)>.overlay-content{position:relative;display:grid;max-height:100dvh;overflow:auto;pointer-events:none}
+    .overlay:not(.overlay-fullscreen)>.overlay-content>.overlay-layout{display:grid;position:relative;width:var(--overlay-width,400px);height:var(--overlay-height,300px);pointer-events:none}
+    .overlay:not(.overlay-fullscreen)>.overlay-content>.overlay-layout>.module{grid-area:1/1}
+    button{cursor:pointer}
+  </style></head><body>
+    <main data-device="pc">
+      <button id="open-parent" type="button" style="position:absolute;left:10px;top:10px;width:100px;height:36px">Open Parent</button>
+      ${extraBody}
+      ${parentHtml}
+      ${domNested ? '' : childHtml}
+    </main>
+    <script>
+      window.OnePageConfig = { language: ${JSON.stringify(lang)}, actions: ${JSON.stringify(actions)} };
+      const stack = [];
+      const syncLock = () => document.documentElement.classList.toggle('is-locked', stack.length > 0);
+      const hideEl = (el) => { el.hidden = true; el.inert = true; };
+      const openOverlay = (id) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        const top = stack.at(-1);
+        if (top === el) return;
+        const nested = Boolean(top && top.contains(el));
+        if (!nested && top) {
+          while (stack.length) hideEl(stack.pop());
+        }
+        el.hidden = false; el.inert = false;
+        stack.push(el);
+        syncLock();
+      };
+      const closeTop = () => {
+        const top = stack.pop();
+        if (top) hideEl(top);
+        syncLock();
+      };
+      document.getElementById('open-parent')?.addEventListener('click', () => openOverlay('modal-parent'));
+      document.getElementById('open-child')?.addEventListener('click', () => openOverlay('modal-child'));
+      for (const id of ['modal-parent', 'modal-child']) {
+        const el = document.getElementById(id);
+        el?.addEventListener('click', (e) => { if (e.target === el) closeTop(); });
+      }
+      document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeTop(); });
+      window.addEventListener('onepage-audit-open-overlay', (e) => openOverlay(e.detail));
+      ${extraScript}
+    </script>
+  </body></html>`;
+}
+
+function nestedMetaFixture() {
+  return {
+    baseLanguage: 'cn',
+    ends: ['pc'],
+    nodes: [
+      { role: 'sec', domId: 'sec-1', nodeId: 'sec-1', end: 'pc' },
+      { role: 'btn', domId: 'open-parent', nodeId: 'n-open-parent', end: 'pc', ancestors: [], module: 'sec-1' },
+      { role: 'btn', domId: 'open-child', nodeId: 'n-open-child', end: 'pc', ancestors: ['mp'], module: 'sec-1' },
+      { role: 'modal', domId: 'modal-parent', nodeId: 'mp', end: 'pc', fullscreen: false },
+      { role: 'modal', domId: 'modal-child', nodeId: 'mc', end: 'pc', fullscreen: false },
+    ],
+  };
+}
+
+test('#294 judgeModalAcceptance 区分真实 DOM 堆叠与兄弟替换，不普遍放宽 nested', () => {
+  const base = {
+    plan: { modalId: 'modal-child', nestedParentDomId: 'modal-parent' },
+    hit: true, openedModalId: 'modal-child', fullscreen: false, expectedFullscreen: false,
+    backdrop: 'rgba(0, 0, 0, 0.6)', scrimAlpha: 0.6, layered: true,
+    closeOwnSize: { layoutScale: 1, closeScale: 1, closeInsideLayout: false },
+    close: { hasControl: false, closed: true },
+    escape: { closed: true, residual: { hidden: true, visible: false, locked: false } },
+    backdropDismiss: { applicable: true, closed: true, residual: { hidden: true, visible: false, locked: false } },
+  };
+  assert.deepEqual(judgeModalAcceptance({
+    ...base, nested: { domNested: false, parentChainOk: true, parentOpen: false, childOpen: true, childAbove: true },
+  }), []);
+  assert.ok(judgeModalAcceptance({
+    ...base, nested: { domNested: false, parentChainOk: false, parentOpen: false, childOpen: true, childAbove: true },
+  }).includes('parent-chain'));
+  assert.ok(judgeModalAcceptance({
+    ...base, nested: { domNested: true, parentChainOk: true, parentOpen: false, childOpen: true, childAbove: true },
+  }).includes('nested'));
+  assert.ok(judgeModalAcceptance({
+    ...base, nested: { domNested: true, parentChainOk: true, parentOpen: true, childOpen: true, childAbove: false },
+  }).includes('nested'));
+  assert.deepEqual(judgeModalAcceptance({
+    ...base, nested: { domNested: true, parentChainOk: true, parentOpen: true, childOpen: true, childAbove: true },
+  }), []);
+});
+
+test('#294 measureOverlayProofs Chromium: jp 兄弟替换与真 DOM 嵌套均 pass，en 显式 excluded，可达缺失/不可点/错目标/父链断裂均 fail', { skip: skipWithoutPlaywright() }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'onepage-294-nested-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { browser } = await launchChromium();
+  t.after(() => browser.close());
+  const transparentRef = solidPng(400, 300, [0, 0, 0, 0]);
+  const childEntry = {
+    overlayId: 'modal-child', end: 'pc', nodeId: 'mc', languages: ['jp'],
+    viewport: { width: 400, height: 300 }, figmaReferenceSha256: '1'.repeat(64), reference: transparentRef,
+  };
+  const baseActions = {
+    'open-parent': { type: 'open-modal', langTargets: { jp: 'modal-parent' } },
+    'open-child': { type: 'open-modal', targets: ['modal-child'] },
+  };
+  const meta = nestedMetaFixture();
+
+  // 1) jp 兄弟 DOM 替换：像素 + 真入口 pass
+  writeFileSync(join(dir, 'jp-sib.html'), nestedEHtml({ lang: 'jp', domNested: false, actions: baseActions }));
+  const sibPass = await measureOverlayProofs({
+    browser, pageRoot: dir, lang: 'jp-sib', deferredEntries: [childEntry], meta, write: () => 'unused.png',
+  });
+  assert.equal(sibPass[0].status, 'pass', 'jp 兄弟替换嵌套弹窗应通过: ' + JSON.stringify(sibPass[0].detail.reason));
+
+  // 2) jp 真 DOM 嵌套：先强开父层再截底图，像素 + 真入口 pass
+  writeFileSync(join(dir, 'jp-nest.html'), nestedEHtml({ lang: 'jp', domNested: true, actions: baseActions }));
+  const nestPass = await measureOverlayProofs({
+    browser, pageRoot: dir, lang: 'jp-nest', deferredEntries: [childEntry], meta, write: () => 'unused.png',
+  });
+  assert.equal(nestPass[0].status, 'pass', 'jp 真 DOM 嵌套弹窗应通过: ' + JSON.stringify(nestPass[0].detail.reason));
+
+  // 3) en 非目标语种：显式 excluded（unreachable-parent）
+  writeFileSync(join(dir, 'en.html'), nestedEHtml({ lang: 'en', domNested: false, actions: baseActions }));
+  const enExcluded = await measureOverlayProofs({
+    browser, pageRoot: dir, lang: 'en', deferredEntries: [childEntry], meta, write: () => 'unused.png',
+  });
+  assert.equal(enExcluded[0].status, 'excluded');
+  assert.equal(enExcluded[0].detail.exclusionReason, 'unreachable-parent');
+
+  // 4) 父链断裂（父按钮未打开父弹窗）-> fail parent-chain
+  writeFileSync(join(dir, 'jp-broken-parent.html'), nestedEHtml({
+    lang: 'jp', domNested: false, actions: baseActions,
+    extraScript: `document.getElementById('open-parent').replaceWith(document.getElementById('open-parent').cloneNode(true));`,
+  }));
+  const brokenParent = await measureOverlayProofs({
+    browser, pageRoot: dir, lang: 'jp-broken-parent', deferredEntries: [childEntry], meta, write: () => 'unused.png',
+  });
+  assert.equal(brokenParent[0].status, 'fail');
+  assert.match(brokenParent[0].detail.reason, /parent-chain/);
+
+  // 5) 可达多入口其中一路缺 DOM（open-a-missing），即使另一路 open-a 成功仍必须 fail missing-opener
+  const multiMeta = {
+    baseLanguage: 'cn', ends: ['pc'],
+    nodes: [
+      { role: 'sec', domId: 'sec-1', nodeId: 'sec-1', end: 'pc' },
+      { role: 'btn', domId: 'open-a', nodeId: 'n-open-a', end: 'pc', ancestors: [], module: 'sec-1' },
+      { role: 'btn', domId: 'open-a-missing', nodeId: 'n-open-a-missing', end: 'pc', ancestors: [], module: 'sec-1' },
+      { role: 'modal', domId: 'modal-a', nodeId: 'ma', end: 'pc', fullscreen: false },
+    ],
+  };
+  const modalAEntry = {
+    overlayId: 'modal-a', end: 'pc', nodeId: 'ma', languages: ['jp'],
+    viewport: { width: 400, height: 300 }, figmaReferenceSha256: '2'.repeat(64), reference: transparentRef,
+  };
+  const makeSimplePage = ({ extraBody = '', openTarget = 'modal-a', actions }) => `<!doctype html><html><head><meta charset="utf-8"><style>
+    html,body{margin:0;width:100%;height:100%;background:#ffffff}[hidden]{display:none!important}
+    .overlay{position:fixed;inset:0;display:grid;place-items:center;background:rgba(0,0,0,.6)}
+    .overlay>.overlay-content{pointer-events:none}.overlay>.overlay-content>.overlay-layout{width:400px;height:300px;pointer-events:none}
+  </style></head><body><main data-device="pc">
+    <button id="open-a" type="button" style="position:absolute;left:10px;top:10px;width:100px;height:36px">Open A</button>
+    ${extraBody}
+    <div id="modal-a" class="overlay" data-overlay data-dismiss-backdrop hidden inert role="dialog" aria-modal="true" tabindex="-1">
+      <div class="overlay-content"><div class="overlay-layout"></div></div>
+    </div>
+    <div id="modal-wrong" class="overlay" data-overlay data-dismiss-backdrop hidden inert role="dialog" aria-modal="true" tabindex="-1">
+      <div class="overlay-content"><div class="overlay-layout"></div></div>
+    </div>
+  </main><script>
+    window.OnePageConfig = { language: 'jp', actions: ${JSON.stringify(actions)} };
+    const show = (id) => { const el = document.getElementById(id); el.hidden = false; el.inert = false; };
+    const hideAll = () => { for (const el of document.querySelectorAll('[data-overlay]')) { el.hidden = true; el.inert = true; } };
+    document.getElementById('open-a').addEventListener('click', () => show(${JSON.stringify(openTarget)}));
+    for (const el of document.querySelectorAll('[data-overlay]')) el.addEventListener('click', (e) => { if (e.target === el) hideAll(); });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') hideAll(); });
+    window.addEventListener('onepage-audit-open-overlay', (e) => show(e.detail));
+  </script></body></html>`;
+
+  writeFileSync(join(dir, 'jp-missing-opener.html'), makeSimplePage({
+    actions: {
+      'open-a': { type: 'open-modal', targets: ['modal-a'] },
+      'open-a-missing': { type: 'open-modal', targets: ['modal-a'] },
+    },
+  }));
+  const missingOpener = await measureOverlayProofs({
+    browser, pageRoot: dir, lang: 'jp-missing-opener', deferredEntries: [modalAEntry], meta: multiMeta, write: () => 'unused.png',
+  });
+  assert.equal(missingOpener[0].status, 'fail');
+  assert.match(missingOpener[0].detail.reason, /missing-opener/);
+
+  // 6) 可达按钮不可点（被遮挡）-> fail opener-not-hit
+  const singleMeta = {
+    ...multiMeta,
+    nodes: multiMeta.nodes.filter((n) => n.domId !== 'open-a-missing'),
+  };
+  writeFileSync(join(dir, 'jp-blocked.html'), makeSimplePage({
+    extraBody: '<div style="position:absolute;left:0;top:0;width:140px;height:60px;z-index:5;background:rgba(0,0,0,0)"></div>',
+    actions: { 'open-a': { type: 'open-modal', targets: ['modal-a'] } },
+  }));
+  const blocked = await measureOverlayProofs({
+    browser, pageRoot: dir, lang: 'jp-blocked', deferredEntries: [modalAEntry], meta: singleMeta, write: () => 'unused.png',
+  });
+  assert.equal(blocked[0].status, 'fail');
+  assert.match(blocked[0].detail.reason, /opener-not-hit/);
+
+  // 7) 可达按钮打开错目标 -> fail wrong-modal
+  writeFileSync(join(dir, 'jp-wrong.html'), makeSimplePage({
+    openTarget: 'modal-wrong',
+    actions: { 'open-a': { type: 'open-modal', targets: ['modal-a'] } },
+  }));
+  const wrong = await measureOverlayProofs({
+    browser, pageRoot: dir, lang: 'jp-wrong', deferredEntries: [modalAEntry], meta: singleMeta, write: () => 'unused.png',
+  });
+  assert.equal(wrong[0].status, 'fail');
+  assert.match(wrong[0].detail.reason, /wrong-modal/);
+});

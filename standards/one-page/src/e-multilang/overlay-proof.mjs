@@ -110,7 +110,39 @@ async function proveOneOverlay({ browser, origin, lang, entry, meta, write }) {
           detail: { ...detail, excluded: true, exclusionReason, reachable: false }, artifacts: null };
       }
     }
-    // 开层前整视口截图：非全屏弹窗合成的唯一实测底（与 C3 同口径）。
+    // 嵌套链准备：按当前端与语言配置求出可达打开链。
+    // 若子弹窗 DOM 真实嵌套在父弹窗内，强开前先逐层打开父链并在父层可见后截取底图（真实父层）；
+    // 若子弹窗是兄弟 DOM 替换（运行时会关闭父层），底图取底层页面再强开子层。
+    const reachabilityPlan = hasReachabilitySource
+      ? collectModalAcceptancePlan(meta, reachabilityConfig)
+        .filter((row) => (row.modalId === entry.overlayId || row.nodeId === entry.nodeId) && (!row.end || row.end === entry.end))
+      : [];
+    const activeOpenRow = reachabilityPlan.find((row) => !row.deferred && !row.expectClosed && !row.unreachableParent && Array.isArray(row.openChain) && row.openChain.length)
+      ?? reachabilityPlan.find((row) => !row.deferred && !row.expectClosed && !row.unreachableParent)
+      ?? null;
+    const ancestorChain = activeOpenRow
+      ? (Array.isArray(activeOpenRow.openChain) && activeOpenRow.openChain.length
+        ? activeOpenRow.openChain
+        : (activeOpenRow.nestedParentDomId && activeOpenRow.parentOpenerDomId
+          ? [{ openerDomId: activeOpenRow.parentOpenerDomId, modalId: activeOpenRow.nestedParentDomId }]
+          : []))
+      : [];
+    const isDomNested = activeOpenRow?.nestedParentDomId
+      ? await page.evaluate(({ parentId, childId }) => {
+        const parent = document.getElementById(parentId);
+        const child = document.getElementById(childId);
+        return Boolean(parent && child && parent.contains(child));
+      }, { parentId: activeOpenRow.nestedParentDomId, childId: entry.overlayId })
+      : false;
+    if (isDomNested && ancestorChain.length) {
+      for (const step of ancestorChain) {
+        await page.evaluate((id) => window.dispatchEvent(new CustomEvent('onepage-audit-open-overlay', { detail: id })), step.modalId);
+        const parentLocator = page.locator('#' + step.modalId);
+        await parentLocator.waitFor({ state: 'visible', timeout: 3000 }).catch(() => {});
+        if (!await parentLocator.isVisible()) return fail('嵌套父弹窗无法打开：' + step.modalId);
+      }
+    }
+    // 开层前整视口截图：非全屏弹窗合成的唯一实测底（与 C3 同口径；真 DOM 嵌套时反映真实父层）。
     const baseScreenshot = await page.screenshot({ animations: 'allow', scale: 'css' });
     await page.evaluate((id) => window.dispatchEvent(new CustomEvent('onepage-audit-open-overlay', { detail: id })), entry.overlayId);
     const overlayLocator = page.locator('#' + entry.overlayId);
@@ -200,8 +232,23 @@ async function proveOneOverlay({ browser, origin, lang, entry, meta, write }) {
       detail.binding = binding;
       if (errors.length) detail.pageErrors = errors;
       if (outcome.status === 'pass') {
-        // 像素核验期间弹层处于强开态，遮盖整屏触发器；真入口核验前先收起弹层回到可点击态。
-        await page.keyboard.press('Escape').catch(() => {});
+        // 像素核验期间弹层（及真嵌套父层）处于强开态，遮盖触发器；真入口核验前清完所有层回到可点击态。
+        const clearAllOverlays = async () => {
+          const openIds = () => page.evaluate(() => [...document.querySelectorAll('[data-overlay]')]
+            .filter((node) => !node.hidden && !node.hasAttribute('data-menu'))
+            .map((node) => node.id || '(anonymous)'));
+          const maxSteps = await page.evaluate(() => document.querySelectorAll('[data-overlay]').length);
+          for (let step = 0; step < maxSteps; step += 1) {
+            if (!(await openIds()).length) return [];
+            await page.keyboard.press('Escape').catch(() => {});
+            await page.waitForTimeout(30);
+          }
+          return openIds();
+        };
+        const residualAfterPixel = await clearAllOverlays();
+        if (residualAfterPixel.length) {
+          return fail('真入口核验前无法清空已开弹层：' + residualAfterPixel.join(','));
+        }
         await overlayLocator.waitFor({ state: 'hidden', timeout: 1000 }).catch(() => {});
         const plan = collectModalAcceptancePlan(meta, reachabilityConfig)
           .filter((row) => (row.modalId === entry.overlayId || row.nodeId === entry.nodeId) && (!row.end || row.end === entry.end));
@@ -216,6 +263,11 @@ async function proveOneOverlay({ browser, origin, lang, entry, meta, write }) {
           if (await page.locator('#' + row.openerDomId).count() !== 1) {
             // 可达入口在 DOM 缺失时严禁记入 skipped 被另一路掩盖，必须 fail。
             enforced.push({ openerDomId: row.openerDomId, failures: ['missing-opener'] });
+            continue;
+          }
+          const residualBeforeEntry = await clearAllOverlays();
+          if (residualBeforeEntry.length) {
+            enforced.push({ openerDomId: row.openerDomId, failures: ['residual-overlay:' + residualBeforeEntry.join(',')] });
             continue;
           }
           const observation = await probeModalEntry(page, row, meta, entry.viewport);

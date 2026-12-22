@@ -2497,11 +2497,18 @@ export async function probeModalEntry(page, row, meta, viewport) {
       : (row.nestedParentDomId && row.parentOpenerDomId
         ? [{ openerDomId: row.parentOpenerDomId, modalId: row.nestedParentDomId }]
         : []);
+    if (!chain.length) return { ok: true, steps: [] };
+    const steps = [];
     for (const step of chain) {
       await revealOpener(page, { ...row, openerDomId: step.openerDomId, nestedParentDomId: null }, meta);
-      await clickOpener(page, step.openerDomId);
+      const stepOpen = await clickOpener(page, step.openerDomId);
       await page.locator(idSelector(step.modalId)).waitFor({ state: 'visible', timeout: 1000 }).catch(() => {});
+      const stepVisible = await page.locator(idSelector(step.modalId)).count() === 1
+        && await page.locator(idSelector(step.modalId)).isVisible().catch(() => false);
+      steps.push({ ...step, hit: stepOpen.hit, reason: stepOpen.reason ?? null, opened: stepVisible });
+      if (!stepOpen.hit || !stepVisible) break;
     }
+    return { ok: steps.length === chain.length && steps.every((s) => s.hit && s.opened), steps };
   };
   if (row.expectClosed) {
     await revealOpener(page, row, meta);
@@ -2509,7 +2516,7 @@ export async function probeModalEntry(page, row, meta, viewport) {
     const openedModalId = await page.evaluate(() => [...document.querySelectorAll('[data-overlay]')].find((item) => !item.hidden && !item.hasAttribute('data-menu'))?.id ?? null);
     return { plan: row, hit: opened.hit, openedModalId };
   }
-  await openAncestors();
+  const parentChain = await openAncestors();
   await revealOpener(page, row, meta);
   const opened = await clickOpener(page, row.openerDomId);
   const modal = page.locator(idSelector(row.modalId));
@@ -2560,12 +2567,16 @@ export async function probeModalEntry(page, row, meta, viewport) {
       const childBox = child?.getBoundingClientRect();
       const parentZ = parent ? Number(getComputedStyle(parent).zIndex) || 0 : 0;
       const childZ = child ? Number(getComputedStyle(child).zIndex) || 0 : 0;
+      const domNested = Boolean(parent && child && parent.contains(child));
       return {
+        domNested,
         parentOpen: Boolean(parent && !parent.hidden),
         childOpen: Boolean(child && !child.hidden),
         childAbove: Boolean(childBox && parentBox && childZ > parentZ),
       };
     }, { parent: row.nestedParentDomId, child: row.modalId });
+    nested.parentChainOk = parentChain.ok;
+    nested.parentChainSteps = parentChain.steps;
   }
   const closeId = visible ? await page.evaluate((modalId) => {
     const host = document.getElementById(modalId);
