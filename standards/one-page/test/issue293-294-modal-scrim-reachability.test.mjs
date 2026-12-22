@@ -1246,3 +1246,183 @@ test('#298 复审 真 Chromium: 透明全画布弹窗点纯信息卡片/标题�
   await compactEl.waitFor({ state: 'hidden', timeout: 3000 });
   assert.equal(await page.evaluate(() => document.documentElement.classList.contains('is-locked')), false, '紧凑弹窗遮罩点击关闭后不得残留 is-locked');
 });
+
+// ── #298 复审 146fc8e2 返修: 宽而矮紧凑弹窗 + 满画布被动包组嵌套信息卡片 ──
+
+test('#298 复审2 真 Chromium: 宽而矮紧凑纯信息弹窗不误关，满画布被动 grp 包组内嵌卡片/标题栏不误关且外围遮罩可关', { skip: skipWithoutPlaywright() }, async (t) => {
+  const pcStage = { x: 0, y: 0, w: 1920, h: 1080 };
+  const cardFill = { type: 'SOLID', color: { r: 0.2, g: 0.3, b: 0.5, a: 1 }, opacity: 1, visible: true };
+  const titleFill = { type: 'SOLID', color: { r: 0.1, g: 0.15, b: 0.25, a: 1 }, opacity: 1, visible: true };
+  const font = { sha256: 'e'.repeat(64), faces: ['Fixture/400'], path: 'css/font/' + 'e'.repeat(64) + '.woff2' };
+  const makeBox = (x, y, w, h) => ({ x, y, w, h });
+  const det = { status: 'determined', visible: true, designVisible: true };
+  const textStyle = { fontFamily: 'Fixture', fontWeight: 400, fontSize: 36, lineHeight: 44, color: { r: 1, g: 1, b: 1, a: 1 } };
+
+  const inventory = {
+    nodes: [
+      { ...det, id: 'sec-1', scope: 'page', role: 'sec', name: 'sec/1', label: '1', type: 'FRAME', parentId: null, ancestorIds: [],
+        box: pcStage, pageBox: pcStage, parentBox: pcStage },
+      { ...det, id: 'open-wide', scope: 'page', role: 'btn', name: 'btn/open-wide', label: 'Open wide', type: 'FRAME',
+        parentId: 'sec-1', ancestorIds: ['sec-1'],
+        box: makeBox(80, 80, 240, 60), pageBox: makeBox(80, 80, 240, 60), parentBox: makeBox(80, 80, 240, 60),
+        action: { type: 'open-modal', targets: [{ id: 'modal-wide', scope: 'modal:wide' }] }, style: { fills: [cardFill] } },
+      { ...det, id: 'open-nested', scope: 'page', role: 'btn', name: 'btn/open-nested', label: 'Open nested', type: 'FRAME',
+        parentId: 'sec-1', ancestorIds: ['sec-1'],
+        box: makeBox(360, 80, 240, 60), pageBox: makeBox(360, 80, 240, 60), parentBox: makeBox(360, 80, 240, 60),
+        action: { type: 'open-modal', targets: [{ id: 'modal-nested', scope: 'modal:nested' }] }, style: { fills: [cardFill] } },
+    ],
+    relations: [],
+    fonts: { resources: {} },
+    attachments: {
+      modals: [
+        {
+          id: 'wide',
+          nodes: [
+            { ...det, id: 'modal-wide', scope: 'modal:wide', role: 'modal', name: 'modal/wide', type: 'FRAME',
+              parentId: null, ancestorIds: [], box: makeBox(0, 0, 1850, 400), pageBox: makeBox(0, 0, 1850, 400), parentBox: makeBox(0, 0, 1850, 400) },
+            { ...det, id: 'wide-card', scope: 'modal:wide', role: 'grp', name: 'grp/wide-card', type: 'FRAME',
+              parentId: 'modal-wide', ancestorIds: ['modal-wide'],
+              box: makeBox(0, 0, 1850, 400), pageBox: makeBox(0, 0, 1850, 400), parentBox: makeBox(0, 0, 1850, 400),
+              style: { fills: [cardFill] } },
+            { ...det, id: 'wide-copy', scope: 'modal:wide', role: 'copy', name: 'copy/body', type: 'TEXT',
+              parentId: 'wide-card', ancestorIds: ['modal-wide', 'wide-card'],
+              box: makeBox(40, 40, 1600, 100), parentBox: makeBox(40, 40, 1600, 100), pageBox: makeBox(40, 40, 1600, 100),
+              text: { characters: 'Wide info copy', ...textStyle } },
+          ],
+        },
+        {
+          id: 'nested',
+          nodes: [
+            { ...det, id: 'modal-nested', scope: 'modal:nested', role: 'modal', name: 'modal/nested', type: 'FRAME',
+              parentId: null, ancestorIds: [], box: pcStage, pageBox: pcStage, parentBox: pcStage },
+            { ...det, id: 'nested-close', scope: 'modal:nested', role: 'btn', name: 'btn/close', label: 'Close', type: 'FRAME',
+              parentId: 'modal-nested', ancestorIds: ['modal-nested'],
+              box: makeBox(1820, 40, 60, 60), pageBox: makeBox(1820, 40, 60, 60), parentBox: makeBox(1820, 40, 60, 60),
+              action: { type: 'close-modal', targets: [{ id: 'modal-nested', scope: 'modal:nested' }] }, style: { fills: [cardFill] } },
+            { ...det, id: 'nested-shell', scope: 'modal:nested', role: 'grp', name: 'grp/shell', type: 'FRAME',
+              parentId: 'modal-nested', ancestorIds: ['modal-nested'],
+              box: makeBox(0, 0, 1920, 1080), pageBox: makeBox(0, 0, 1920, 1080), parentBox: makeBox(0, 0, 1920, 1080) },
+            { ...det, id: 'nested-card', scope: 'modal:nested', role: 'grp', name: 'grp/info-card', type: 'FRAME',
+              parentId: 'nested-shell', ancestorIds: ['modal-nested', 'nested-shell'],
+              box: makeBox(660, 340, 600, 400), parentBox: makeBox(660, 340, 600, 400), pageBox: makeBox(660, 340, 600, 400),
+              style: { fills: [cardFill] } },
+            { ...det, id: 'nested-card-copy', scope: 'modal:nested', role: 'copy', name: 'copy/body', type: 'TEXT',
+              parentId: 'nested-card', ancestorIds: ['modal-nested', 'nested-shell', 'nested-card'],
+              box: makeBox(40, 40, 520, 120), parentBox: makeBox(40, 40, 520, 120), pageBox: makeBox(700, 380, 520, 120),
+              text: { characters: 'Nested card copy', ...textStyle } },
+            { ...det, id: 'nested-title', scope: 'modal:nested', role: 'grp', name: 'grp/info-title', type: 'FRAME',
+              parentId: 'nested-shell', ancestorIds: ['modal-nested', 'nested-shell'],
+              box: makeBox(120, 120, 480, 60), parentBox: makeBox(120, 120, 480, 60), pageBox: makeBox(120, 120, 480, 60),
+              style: { fills: [titleFill] } },
+            { ...det, id: 'nested-title-copy', scope: 'modal:nested', role: 'copy', name: 'copy/title', type: 'TEXT',
+              parentId: 'nested-title', ancestorIds: ['modal-nested', 'nested-shell', 'nested-title'],
+              box: makeBox(0, 0, 480, 60), parentBox: makeBox(0, 0, 480, 60), pageBox: makeBox(120, 120, 480, 60),
+              text: { characters: 'Nested title', ...textStyle } },
+          ],
+        },
+      ],
+    },
+  };
+
+  const built = buildPage({
+    baseLanguage: 'cn', ends: ['pc'], inventories: { pc: inventory },
+    manifest: { assets: [], fonts: [font] }, pairing: {},
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'onepage-298-recheck2-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const [relPath, content] of Object.entries(built.files)) {
+    const full = join(dir, relPath);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, content);
+  }
+  const domId = (nodeId) => built.trace.nodes.find((node) => node.nodeId === nodeId)?.domId;
+  const openWideDom = domId('open-wide');
+  const openNestedDom = domId('open-nested');
+  const modalWideDom = domId('modal-wide');
+  const modalNestedDom = domId('modal-nested');
+  const wideCardDom = domId('wide-card');
+  const nestedShellDom = domId('nested-shell');
+  const nestedCardDom = domId('nested-card');
+  const nestedCardCopyDom = domId('nested-card-copy');
+  const nestedTitleDom = domId('nested-title');
+  const nestedTitleCopyDom = domId('nested-title-copy');
+  const nestedCloseDom = domId('nested-close');
+  for (const value of [openWideDom, openNestedDom, modalWideDom, modalNestedDom, wideCardDom, nestedShellDom, nestedCardDom, nestedCardCopyDom, nestedTitleDom, nestedTitleCopyDom, nestedCloseDom]) {
+    assert.ok(value, '每个节点都必须产出 trace.domId');
+  }
+  assert.equal(built.trace.nodes.find((node) => node.nodeId === 'modal-wide').fullscreen, undefined);
+  assert.equal(built.trace.nodes.find((node) => node.nodeId === 'modal-nested').fullscreen, undefined);
+
+  const server = createSafeStaticServer(dir);
+  const origin = await server.listen();
+  t.after(() => server.close());
+  const { browser } = await launchChromium();
+  t.after(() => browser.close());
+  const context = await browser.newContext({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1, reducedMotion: 'reduce' });
+  const page = await context.newPage();
+  const clickCenter = async (selector) => {
+    const box = await page.locator(selector).boundingBox();
+    assert.ok(box && box.width > 0 && box.height > 0, '待点击元素必须有可见几何: ' + selector);
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  };
+  await page.goto(origin + '/cn.html', { waitUntil: 'load' });
+
+  // 1) 宽而矮紧凑纯信息弹窗（1850×400）：无 data-overlay-canvas / overlay-fullscreen，点卡片不误关，外围遮罩可关
+  await page.click('#' + openWideDom);
+  const wideEl = page.locator('#' + modalWideDom);
+  await wideEl.waitFor({ state: 'visible', timeout: 3000 });
+  const wideFacts = await wideEl.evaluate((el, { wideCardDom }) => ({
+    hasCanvas: el.hasAttribute('data-overlay-canvas'),
+    hasFullscreen: el.classList.contains('overlay-fullscreen'),
+    cardPointerEvents: getComputedStyle(el.querySelector('#' + wideCardDom)).pointerEvents,
+  }), { wideCardDom });
+  assert.equal(wideFacts.hasCanvas, false, '1850×400 宽而矮紧凑弹窗不得标 data-overlay-canvas');
+  assert.equal(wideFacts.hasFullscreen, false);
+  assert.equal(wideFacts.cardPointerEvents, 'none');
+  await clickCenter('#' + wideCardDom);
+  assert.equal(await wideEl.isVisible(), true, '宽而矮紧凑纯信息弹窗点击卡片中心不得误关');
+  assert.equal(await wideEl.evaluate((el) => el.hidden), false);
+  await page.mouse.click(20, 20);
+  await wideEl.waitFor({ state: 'hidden', timeout: 3000 });
+  assert.equal(await page.evaluate(() => document.documentElement.classList.contains('is-locked')), false, '宽而矮弹窗遮罩关闭后不得残留 is-locked');
+
+  // 2) 满画布被动包组嵌套纯信息卡片/标题栏：带 data-overlay-canvas，点内嵌卡片/文案/标题栏均不误关
+  await page.click('#' + openNestedDom);
+  const nestedEl = page.locator('#' + modalNestedDom);
+  await nestedEl.waitFor({ state: 'visible', timeout: 3000 });
+  const nestedFacts = await nestedEl.evaluate((el, { nestedShellDom, nestedCardDom, nestedTitleDom, nestedCloseDom }) => {
+    const layout = el.querySelector('.overlay-layout');
+    const close = el.querySelector('#' + nestedCloseDom);
+    return {
+      hasCanvas: el.hasAttribute('data-overlay-canvas'),
+      hasFullscreen: el.classList.contains('overlay-fullscreen'),
+      closeOutsideLayout: Boolean(close && layout && !layout.contains(close) && close.hasAttribute('data-dialog-close')),
+      pointerEvents: {
+        shell: getComputedStyle(el.querySelector('#' + nestedShellDom)).pointerEvents,
+        card: getComputedStyle(el.querySelector('#' + nestedCardDom)).pointerEvents,
+        title: getComputedStyle(el.querySelector('#' + nestedTitleDom)).pointerEvents,
+      },
+    };
+  }, { nestedShellDom, nestedCardDom, nestedTitleDom, nestedCloseDom });
+  assert.equal(nestedFacts.hasCanvas, true, '1920×1080 透明弹窗必须带 data-overlay-canvas');
+  assert.equal(nestedFacts.hasFullscreen, false);
+  assert.equal(nestedFacts.closeOutsideLayout, true);
+  assert.deepEqual(nestedFacts.pointerEvents, { shell: 'none', card: 'none', title: 'none' });
+  await clickCenter('#' + nestedCardDom);
+  assert.equal(await nestedEl.isVisible(), true, '满画布被动包组内嵌纯信息卡片点击不得误关');
+  assert.equal(await nestedEl.evaluate((el) => el.hidden), false);
+  await clickCenter('#' + nestedCardCopyDom);
+  assert.equal(await nestedEl.isVisible(), true, '满画布被动包组内嵌卡片文案点击不得误关');
+  await clickCenter('#' + nestedTitleDom);
+  assert.equal(await nestedEl.isVisible(), true, '满画布被动包组内嵌标题栏点击不得误关');
+  await clickCenter('#' + nestedTitleCopyDom);
+  assert.equal(await nestedEl.isVisible(), true, '满画布被动包组内嵌标题栏文案点击不得误关');
+  await page.mouse.click(20, 20);
+  await nestedEl.waitFor({ state: 'hidden', timeout: 3000 });
+  assert.equal(await page.evaluate(() => document.documentElement.classList.contains('is-locked')), false, '满画布包组弹窗遮罩关闭后不得残留 is-locked');
+  await page.click('#' + openNestedDom);
+  await nestedEl.waitFor({ state: 'visible', timeout: 3000 });
+  await page.click('#' + nestedCloseDom);
+  await nestedEl.waitFor({ state: 'hidden', timeout: 3000 });
+  assert.equal(await page.evaluate(() => document.documentElement.classList.contains('is-locked')), false, '满画布包组弹窗关闭按钮点击后不得残留 is-locked');
+});

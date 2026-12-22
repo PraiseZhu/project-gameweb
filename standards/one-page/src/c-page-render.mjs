@@ -1341,7 +1341,13 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const overlay = node.role === 'modal';
       const stageBox = section?.box ?? sections[0]?.box;
       const fullOverlay = fullscreenModal(node, children, stageBox, collectChildren);
-      const anchorClose = fullOverlay || coversCanvas(node.parentBox ?? node.box, stageBox);
+      const frameBox = node.parentBox ?? node.box;
+      const canvasOverlay = overlay && Boolean(
+        coversCanvas(frameBox, stageBox)
+        || (frameBox && stageBox && stageBox.w > 0 && stageBox.h > 0
+          && frameBox.w >= stageBox.w * 0.95 && frameBox.h >= stageBox.h * 0.95)
+      );
+      const anchorClose = fullOverlay || coversCanvas(frameBox, stageBox);
       const cornerClose = anchorClose ? soleCornerClose(children, node, collectChildren) : null;
       const centeredDialog = Boolean(fullOverlay && cornerClose && panelIsCentered(children.filter((child) => child !== cornerClose.child && child.role !== 'bg'), node));
       if (cornerClose && cornerClose.child.parentId !== node.id) skipClose.add(cornerClose.child.id);
@@ -1661,6 +1667,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       if (data) attrs += attr('data-node-key',instanceSource?.dataBinding && !confirmedData ? instanceSource.id : node.id);
       if (node.role === 'item') attrs += ' data-carousel-item' + attr('data-item-key', groupKey(node));
       if (overlay) attrs += ' data-overlay data-dismiss-backdrop hidden inert role="dialog" aria-modal="true" tabindex="-1"'
+        + (canvasOverlay && !fullOverlay ? ' data-overlay-canvas' : '')
         + attr('data-modal-key', node.id) + attr('data-modal-pair', node.name || node.label || node.id)
         + attr('aria-label',node.label || ({cn:'导航菜单',tw:'導覽選單'}[baseLanguage] ?? 'Navigation menu'));
       if (node.role === 'sec') attrs += ' tabindex="-1"' + attr('data-screen', sectionNumber(node));
