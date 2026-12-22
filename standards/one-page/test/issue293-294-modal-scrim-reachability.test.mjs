@@ -1426,3 +1426,103 @@ test('#298 复审2 真 Chromium: 宽而矮紧凑纯信息弹窗不误关，满�
   await nestedEl.waitFor({ state: 'hidden', timeout: 3000 });
   assert.equal(await page.evaluate(() => document.documentElement.classList.contains('is-locked')), false, '满画布包组弹窗关闭按钮点击后不得残留 is-locked');
 });
+
+// ── #298 补充: 移动端全宽短纯信息弹窗不误关 ──
+
+test('#298 移动端 375×812 真 Chromium: 全宽短非满屏透明纯信息弹窗点卡片/文案不误关，外围遮罩可关', { skip: skipWithoutPlaywright() }, async (t) => {
+  const mobileStage = { x: 0, y: 0, w: 750, h: 1600 };
+  const cardFill = { type: 'SOLID', color: { r: 0.2, g: 0.3, b: 0.5, a: 1 }, opacity: 1, visible: true };
+  const font = { sha256: 'f'.repeat(64), faces: ['Fixture/400'], path: 'css/font/' + 'f'.repeat(64) + '.woff2' };
+  const makeBox = (x, y, w, h) => ({ x, y, w, h });
+  const det = { status: 'determined', visible: true, designVisible: true };
+  const textStyle = { fontFamily: 'Fixture', fontWeight: 400, fontSize: 36, lineHeight: 44, color: { r: 1, g: 1, b: 1, a: 1 } };
+
+  const inventory = {
+    nodes: [
+      { ...det, id: 'sec-m1', scope: 'page', role: 'sec', name: 'sec/1', label: '1', type: 'FRAME', parentId: null, ancestorIds: [],
+        box: mobileStage, pageBox: mobileStage, parentBox: mobileStage },
+      { ...det, id: 'open-mobile-info', scope: 'page', role: 'btn', name: 'btn/open-mobile-info', label: 'Open info', type: 'FRAME',
+        parentId: 'sec-m1', ancestorIds: ['sec-m1'],
+        box: makeBox(80, 80, 240, 60), pageBox: makeBox(80, 80, 240, 60), parentBox: makeBox(80, 80, 240, 60),
+        action: { type: 'open-modal', targets: [{ id: 'modal-mobile-info', scope: 'modal:mobile-info' }] }, style: { fills: [cardFill] } },
+    ],
+    relations: [],
+    fonts: { resources: {} },
+    attachments: {
+      modals: [
+        {
+          id: 'mobile-info',
+          nodes: [
+            { ...det, id: 'modal-mobile-info', scope: 'modal:mobile-info', role: 'modal', name: 'modal/mobile-info', type: 'FRAME',
+              parentId: null, ancestorIds: [], box: makeBox(0, 0, 750, 600), pageBox: makeBox(0, 0, 750, 600), parentBox: makeBox(0, 0, 750, 600) },
+            { ...det, id: 'mobile-info-card', scope: 'modal:mobile-info', role: 'grp', name: 'grp/mobile-info-card', type: 'FRAME',
+              parentId: 'modal-mobile-info', ancestorIds: ['modal-mobile-info'],
+              box: makeBox(0, 0, 750, 600), pageBox: makeBox(0, 0, 750, 600), parentBox: makeBox(0, 0, 750, 600),
+              style: { fills: [cardFill] } },
+            { ...det, id: 'mobile-info-copy', scope: 'modal:mobile-info', role: 'copy', name: 'copy/body', type: 'TEXT',
+              parentId: 'mobile-info-card', ancestorIds: ['modal-mobile-info', 'mobile-info-card'],
+              box: makeBox(40, 40, 600, 100), parentBox: makeBox(40, 40, 600, 100), pageBox: makeBox(40, 40, 600, 100),
+              text: { characters: 'Mobile info copy', ...textStyle } },
+          ],
+        },
+      ],
+    },
+  };
+
+  const built = buildPage({
+    baseLanguage: 'cn', ends: ['mobile'], inventories: { mobile: inventory },
+    manifest: { assets: [], fonts: [font] }, pairing: {},
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'onepage-298-mobile-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const [relPath, content] of Object.entries(built.files)) {
+    const full = join(dir, relPath);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, content);
+  }
+  const domId = (nodeId) => built.trace.nodes.find((node) => node.nodeId === nodeId)?.domId;
+  const openDom = domId('open-mobile-info');
+  const modalDom = domId('modal-mobile-info');
+  const cardDom = domId('mobile-info-card');
+  const copyDom = domId('mobile-info-copy');
+  for (const value of [openDom, modalDom, cardDom, copyDom]) assert.ok(value, '每个节点都必须产出 trace.domId');
+  assert.equal(built.trace.nodes.find((node) => node.nodeId === 'modal-mobile-info').fullscreen, undefined);
+
+  const server = createSafeStaticServer(dir);
+  const origin = await server.listen();
+  t.after(() => server.close());
+  const { browser } = await launchChromium();
+  t.after(() => browser.close());
+  const context = await browser.newContext({ viewport: { width: 375, height: 812 }, deviceScaleFactor: 1, reducedMotion: 'reduce' });
+  const page = await context.newPage();
+  const clickCenter = async (selector) => {
+    const box = await page.locator(selector).boundingBox();
+    assert.ok(box && box.width > 0 && box.height > 0, '待点击元素必须有可见几何: ' + selector);
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  };
+  await page.goto(origin + '/cn.html', { waitUntil: 'load' });
+
+  await page.click('#' + openDom);
+  const modalEl = page.locator('#' + modalDom);
+  await modalEl.waitFor({ state: 'visible', timeout: 3000 });
+  const facts = await modalEl.evaluate((el, { cardDom, copyDom }) => ({
+    hasCanvas: el.hasAttribute('data-overlay-canvas'),
+    hasFullscreen: el.classList.contains('overlay-fullscreen'),
+    cardPointerEvents: getComputedStyle(el.querySelector('#' + cardDom)).pointerEvents,
+    copyPointerEvents: getComputedStyle(el.querySelector('#' + copyDom)).pointerEvents,
+  }), { cardDom, copyDom });
+  assert.equal(facts.hasCanvas, false, '移动端 750×600 全宽短弹窗不得标 data-overlay-canvas');
+  assert.equal(facts.hasFullscreen, false);
+  assert.equal(facts.cardPointerEvents, 'none');
+  assert.equal(facts.copyPointerEvents, 'none');
+
+  await clickCenter('#' + cardDom);
+  assert.equal(await modalEl.isVisible(), true, '移动端全宽短弹窗点击卡片中心不得误关');
+  assert.equal(await modalEl.evaluate((el) => el.hidden), false);
+  await clickCenter('#' + copyDom);
+  assert.equal(await modalEl.isVisible(), true, '移动端全宽短弹窗点击卡片被动文案不得误关');
+  assert.equal(await modalEl.evaluate((el) => el.hidden), false);
+  await page.mouse.click(20, 20);
+  await modalEl.waitFor({ state: 'hidden', timeout: 3000 });
+  assert.equal(await page.evaluate(() => document.documentElement.classList.contains('is-locked')), false, '移动端全宽短弹窗遮罩关闭后不得残留 is-locked');
+});
