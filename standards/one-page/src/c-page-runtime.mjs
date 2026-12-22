@@ -772,6 +772,9 @@ export function runtime() {
     const layout = host.querySelector('.overlay-layout');
     if (!layout) return false;
     return [...layout.querySelectorAll(':scope > .module:not(.overlay-backdrop):not([data-dialog-close])')].some((child) => {
+      // 透明普通弹窗里的被动装饰层 pointer-events:none 不接收点击，也不得把外围遮罩点击误判成命中内容；
+      // 全屏弹窗保持既有语义。
+      if (!host.classList.contains('overlay-fullscreen') && getComputedStyle(child).pointerEvents === 'none') return false;
       const box = child.getBoundingClientRect();
       return box.width > 0 && box.height > 0 && point.x >= box.left && point.x <= box.right && point.y >= box.top && point.y <= box.bottom;
     });

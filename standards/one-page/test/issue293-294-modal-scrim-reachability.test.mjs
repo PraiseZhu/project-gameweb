@@ -8,7 +8,7 @@ import { createSafeStaticServer } from '../../stop1-figma-pixel/tool/src/safe-se
 import { launchChromium, resolveModule } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
 import { skipWithoutPlaywright } from './helpers/env.mjs';
 import { buildPage, fullscreenModal, hasOpaqueFill } from '../src/c-page-render.mjs';
-import { planFullscreenDialogs } from '../src/c-check/browser-audit.mjs';
+import { interactionChecks, planFullscreenDialogs, probeModalEntry } from '../src/c-check/browser-audit.mjs';
 import {
   collectModalAcceptancePlan,
   compositeOverlayReference,
@@ -185,6 +185,9 @@ test('#293 BASE_CSS 保留透明框点透关闭与通用关闭按钮锚定', () 
   assert.match(renderSource, /\.overlay:not\(\.overlay-fullscreen\)>\.overlay-content\{pointer-events:none\}/);
   assert.match(renderSource, /\.overlay:not\(\.overlay-fullscreen\)>\.overlay-content>\.overlay-layout\{[^}]*pointer-events:none/);
   assert.match(renderSource, /\.overlay > \[data-dialog-close\]\{position:absolute;/);
+  assert.match(renderSource, /:where\(\.overlay:not\(\.overlay-fullscreen\)>\.overlay-content>\.overlay-layout>\.module:not\(\.overlay-backdrop\)\)\{pointer-events:auto\}/);
+  assert.equal(renderSource.includes('.overlay:not(.overlay-fullscreen)>.overlay-content>.overlay-layout>.module:not(.overlay-backdrop){pointer-events:auto}'), false,
+    '透明弹窗直接子模块必须用 :where(...) 零特异性，不得覆盖被动装饰层的 pointer-events:none');
 });
 
 test('#293 compositeOverlayReference: 非全屏按底图*0.4+参考alpha合成，全屏用 #0a0b10', { skip: skipWithoutPlaywright() }, () => {
@@ -781,4 +784,282 @@ test('#294 measureOverlayProofs Chromium: jp 兄弟替换与真 DOM 嵌套均 pa
   });
   assert.equal(wrong[0].status, 'fail');
   assert.match(wrong[0].detail.reason, /wrong-modal/);
+});
+
+// ── #298: 透明全画布弹窗内高位被动装饰层不得拦截交互 ─────────────────────
+
+test('#298 生产 buildPage 真 Chromium: 透明全画布弹窗高位被动 img/grp 点透，关闭/外链/交互审计全部通过', { skip: skipWithoutPlaywright() }, async (t) => {
+  const pcStage = { x: 0, y: 0, w: 1920, h: 1080 };
+  const baseRgb = { r: 200, g: 120, b: 80 };
+  const baseFill = { type: 'SOLID', color: { r: baseRgb.r / 255, g: baseRgb.g / 255, b: baseRgb.b / 255, a: 1 }, opacity: 1, visible: true };
+  const cardFill = { type: 'SOLID', color: { r: 0.2, g: 0.3, b: 0.5, a: 1 }, opacity: 1, visible: true };
+  const fullFill = { type: 'SOLID', color: { r: 0x0a / 255, g: 0x0b / 255, b: 0x10 / 255, a: 1 }, opacity: 1, visible: true };
+  const closeFill = { type: 'SOLID', color: { r: 0.9, g: 0.9, b: 0.9, a: 1 }, opacity: 1, visible: true };
+  const partnerUrl = 'https://partner.example/landing';
+  const font = { sha256: 'c'.repeat(64), faces: ['Fixture/400'], path: 'css/font/' + 'c'.repeat(64) + '.woff2' };
+  const makeBox = (x, y, w, h) => ({ x, y, w, h });
+  const det = { status: 'determined', visible: true, designVisible: true };
+  const textStyle = { fontFamily: 'Fixture', fontWeight: 400, fontSize: 36, lineHeight: 44, color: { r: 1, g: 1, b: 1, a: 1 } };
+
+  const inventory = {
+    nodes: [
+      { ...det, id: 'sec-1', scope: 'page', role: 'sec', name: 'sec/1', label: '1', type: 'FRAME', parentId: null, ancestorIds: [],
+        box: pcStage, pageBox: pcStage, parentBox: pcStage, style: { fills: [baseFill] } },
+      { ...det, id: 'open-normal', scope: 'page', role: 'btn', name: 'btn/open-normal', label: 'Open normal', type: 'FRAME',
+        parentId: 'sec-1', ancestorIds: ['sec-1'],
+        box: makeBox(80, 80, 200, 60), pageBox: makeBox(80, 80, 200, 60), parentBox: makeBox(80, 80, 200, 60),
+        action: { type: 'open-modal', targets: [{ id: 'modal-normal', scope: 'modal:normal' }] }, style: { fills: [cardFill] } },
+      { ...det, id: 'open-full', scope: 'page', role: 'btn', name: 'btn/open-full', label: 'Open full', type: 'FRAME',
+        parentId: 'sec-1', ancestorIds: ['sec-1'],
+        box: makeBox(320, 80, 200, 60), pageBox: makeBox(320, 80, 200, 60), parentBox: makeBox(320, 80, 200, 60),
+        action: { type: 'open-modal', targets: [{ id: 'modal-full', scope: 'modal:full' }] }, style: { fills: [cardFill] } },
+    ],
+    relations: [],
+    fonts: { resources: {} },
+    attachments: {
+      modals: [
+        {
+          id: 'normal',
+          nodes: [
+            { ...det, id: 'modal-normal', scope: 'modal:normal', role: 'modal', name: 'modal/normal', type: 'FRAME',
+              parentId: null, ancestorIds: [], box: pcStage, pageBox: pcStage, parentBox: pcStage },
+            { ...det, id: 'normal-card', scope: 'modal:normal', role: 'grp', name: 'grp/card', type: 'FRAME',
+              parentId: 'modal-normal', ancestorIds: ['modal-normal'],
+              box: makeBox(660, 340, 600, 400), pageBox: makeBox(660, 340, 600, 400), parentBox: makeBox(660, 340, 600, 400),
+              style: { fills: [cardFill] } },
+            { ...det, id: 'normal-close', scope: 'modal:normal', role: 'btn', name: 'btn/close', label: 'Close', type: 'FRAME',
+              parentId: 'modal-normal', ancestorIds: ['modal-normal'],
+              box: makeBox(1200, 340, 60, 60), pageBox: makeBox(1200, 340, 60, 60), parentBox: makeBox(1200, 340, 60, 60),
+              action: { type: 'close-modal', targets: [{ id: 'modal-normal', scope: 'modal:normal' }] }, style: { fills: [closeFill] } },
+            { ...det, id: 'normal-deco-img', scope: 'modal:normal', role: 'img', name: 'img/decor', type: 'RECTANGLE',
+              parentId: 'modal-normal', ancestorIds: ['modal-normal'],
+              box: makeBox(5, 5, 1910, 1067), pageBox: makeBox(5, 5, 1910, 1067), parentBox: makeBox(5, 5, 1910, 1067) },
+            { ...det, id: 'normal-deco-grp', scope: 'modal:normal', role: 'grp', name: 'grp/decor', type: 'FRAME',
+              parentId: 'modal-normal', ancestorIds: ['modal-normal'],
+              box: makeBox(0, 0, 1920, 1080), pageBox: makeBox(0, 0, 1920, 1080), parentBox: makeBox(0, 0, 1920, 1080) },
+            { ...det, id: 'normal-card-title', scope: 'modal:normal', role: 'copy', name: 'copy/title', type: 'TEXT',
+              parentId: 'normal-card', ancestorIds: ['modal-normal', 'normal-card'],
+              box: makeBox(40, 50, 320, 44), parentBox: makeBox(40, 50, 320, 44), pageBox: makeBox(700, 390, 320, 44),
+              text: { characters: 'Panel caption', ...textStyle } },
+            { ...det, id: 'normal-link', scope: 'modal:normal', role: 'btn', name: 'btn/partner', label: 'Open partner', type: 'FRAME',
+              parentId: 'normal-card', ancestorIds: ['modal-normal', 'normal-card'],
+              box: makeBox(60, 180, 320, 70), parentBox: makeBox(60, 180, 320, 70), pageBox: makeBox(720, 520, 320, 70),
+              action: { type: 'open-link', key: 'partner', url: partnerUrl }, style: { fills: [closeFill] } },
+            { ...det, id: 'normal-link-label', scope: 'modal:normal', role: 'copy', name: 'copy/label', type: 'TEXT',
+              parentId: 'normal-link', ancestorIds: ['modal-normal', 'normal-card', 'normal-link'],
+              box: makeBox(0, 0, 320, 70), parentBox: makeBox(0, 0, 320, 70), pageBox: makeBox(720, 520, 320, 70),
+              text: { characters: 'Open partner', ...textStyle } },
+          ],
+        },
+        {
+          id: 'full',
+          nodes: [
+            { ...det, id: 'modal-full', scope: 'modal:full', role: 'modal', name: 'modal/full', type: 'FRAME',
+              parentId: null, ancestorIds: [], box: pcStage, pageBox: pcStage, parentBox: pcStage,
+              style: { fills: [fullFill] } },
+            { ...det, id: 'full-card', scope: 'modal:full', role: 'panel', name: 'panel/card', type: 'FRAME',
+              parentId: 'modal-full', ancestorIds: ['modal-full'],
+              box: makeBox(660, 340, 600, 400), pageBox: makeBox(660, 340, 600, 400), parentBox: makeBox(660, 340, 600, 400),
+              style: { fills: [cardFill] } },
+            { ...det, id: 'full-close', scope: 'modal:full', role: 'btn', name: 'btn/close', label: 'Close', type: 'FRAME',
+              parentId: 'modal-full', ancestorIds: ['modal-full'],
+              box: makeBox(1820, 40, 60, 60), pageBox: makeBox(1820, 40, 60, 60), parentBox: makeBox(1820, 40, 60, 60),
+              action: { type: 'close-modal', targets: [{ id: 'modal-full', scope: 'modal:full' }] }, style: { fills: [closeFill] } },
+          ],
+        },
+      ],
+    },
+  };
+
+  const obligations = {
+    schema: 'onepage-obligations/v1',
+    source: { frozenPackSha256: null },
+    obligations: [{
+      end: 'pc', kind: 'external-link', status: 'determined',
+      subject: { id: 'normal-link', scope: 'modal:normal' },
+      contract: { key: 'partner', url: partnerUrl, language: null, identity: 'partner' },
+      evidence: {},
+    }],
+  };
+  const built = buildPage({
+    baseLanguage: 'cn', ends: ['pc'], inventories: { pc: inventory },
+    manifest: { assets: [], fonts: [font] }, pairing: {}, obligations,
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'onepage-298-overlay-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const [relPath, content] of Object.entries(built.files)) {
+    const full = join(dir, relPath);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, content);
+  }
+  const css = built.files['css/styles.css'];
+  const ruleFor = (domId) => css.split('.' + domId + '{')[1]?.split('}')[0] ?? '';
+  const domId = (nodeId) => built.trace.nodes.find((node) => node.nodeId === nodeId)?.domId;
+  const secDom = domId('sec-1');
+  const openNormalDom = domId('open-normal');
+  const openFullDom = domId('open-full');
+  const modalNormalDom = domId('modal-normal');
+  const modalFullDom = domId('modal-full');
+  const cardDom = domId('normal-card');
+  const linkDom = domId('normal-link');
+  const closeDom = domId('normal-close');
+  const decoImgDom = domId('normal-deco-img');
+  const decoGrpDom = domId('normal-deco-grp');
+  const fullCloseDom = domId('full-close');
+  for (const value of [secDom, openNormalDom, openFullDom, modalNormalDom, modalFullDom, cardDom, linkDom, closeDom, decoImgDom, decoGrpDom, fullCloseDom]) {
+    assert.ok(value, '每个节点都必须产出 trace.domId');
+  }
+  assert.match(ruleFor(decoImgDom), /pointer-events:none/, '装饰 img 必须生成 pointer-events:none');
+  assert.match(ruleFor(decoGrpDom), /pointer-events:none/, '被动 grp 必须生成 pointer-events:none');
+  assert.doesNotMatch(ruleFor(cardDom), /pointer-events:none/, '含交互子树的卡片不得 pointer-events:none');
+  assert.doesNotMatch(ruleFor(closeDom), /pointer-events:none/, '关闭按钮不得 pointer-events:none');
+  assert.doesNotMatch(ruleFor(linkDom), /pointer-events:none/, '外链按钮不得 pointer-events:none');
+  assert.equal(built.trace.nodes.find((node) => node.nodeId === 'modal-normal').fullscreen, undefined, '透明全画布普通弹窗不得有 fullscreen trace');
+  assert.equal(built.trace.nodes.find((node) => node.nodeId === 'modal-full').fullscreen, true, '真全屏实底弹窗必须标 fullscreen');
+  const config = JSON.parse(JSON.parse(built.files['js/config.js'].match(/JSON\.parse\((.*)\)/)[1]));
+  assert.equal(config.links.partner, partnerUrl);
+
+  const server = createSafeStaticServer(dir);
+  const origin = await server.listen();
+  t.after(() => server.close());
+  const { browser } = await launchChromium();
+  t.after(() => browser.close());
+  const context = await browser.newContext({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1, reducedMotion: 'reduce' });
+  await context.addInitScript(() => {
+    window.c3Opened = [];
+    window.open = (url, target, features) => { window.c3Opened.push({ url, target, features }); return null; };
+  });
+  const page = await context.newPage();
+  const PNG = loadPng();
+  const pixelAt = (pngBytes, x, y) => {
+    const img = PNG.sync.read(pngBytes);
+    const idx = (y * img.width + x) * 4;
+    return [img.data[idx], img.data[idx + 1], img.data[idx + 2], img.data[idx + 3]];
+  };
+  await page.goto(origin + '/cn.html', { waitUntil: 'load' });
+  await page.evaluate(({ r, g, b }) => { document.body.style.background = `rgb(${r},${g},${b})`; }, baseRgb);
+  const basePx = pixelAt(await page.screenshot({ animations: 'allow', scale: 'css' }), 20, 20);
+  assert.ok(Math.abs(basePx[0] - baseRgb.r) <= 2 && Math.abs(basePx[1] - baseRgb.g) <= 2 && Math.abs(basePx[2] - baseRgb.b) <= 2,
+    '底层基准像素与预期不符: ' + JSON.stringify(basePx));
+
+  // 1) 打开透明全画布普通弹窗：命中属性、遮罩色与外围遮罩像素
+  await page.click('#' + openNormalDom);
+  const normalEl = page.locator('#' + modalNormalDom);
+  await normalEl.waitFor({ state: 'visible', timeout: 3000 });
+  const normalFacts = await normalEl.evaluate((el, { cardDom, linkDom, closeDom, decoImgDom, decoGrpDom }) => {
+    const layout = el.querySelector('.overlay-layout');
+    const close = el.querySelector('#' + closeDom);
+    return {
+      hasFullscreen: el.classList.contains('overlay-fullscreen'),
+      bg: getComputedStyle(el).backgroundColor,
+      closeInsideLayout: Boolean(close && layout?.contains(close)),
+      pointerEvents: {
+        decoImg: getComputedStyle(el.querySelector('#' + decoImgDom)).pointerEvents,
+        decoGrp: getComputedStyle(el.querySelector('#' + decoGrpDom)).pointerEvents,
+        card: getComputedStyle(el.querySelector('#' + cardDom)).pointerEvents,
+        close: getComputedStyle(el.querySelector('#' + closeDom)).pointerEvents,
+        link: getComputedStyle(el.querySelector('#' + linkDom)).pointerEvents,
+      },
+    };
+  }, { cardDom, linkDom, closeDom, decoImgDom, decoGrpDom });
+  assert.equal(normalFacts.hasFullscreen, false);
+  assert.equal(isBlackScrimColor(normalFacts.bg), true, '透明全画布普通弹窗 computed backgroundColor 必须是 60% 黑色: ' + normalFacts.bg);
+  assert.equal(normalFacts.closeInsideLayout, true, '卡片内非角标关闭按钮必须直接留在 .overlay-layout 内');
+  assert.deepEqual(normalFacts.pointerEvents, {
+    decoImg: 'none', decoGrp: 'none', card: 'auto', close: 'auto', link: 'auto',
+  });
+  const outerHit = await page.evaluate((modalId) => document.elementFromPoint(20, 20)?.id === modalId, modalNormalDom);
+  assert.equal(outerHit, true, '弹窗外围透明区应命中遮罩 overlay 本身，而不是高位被动装饰层');
+  const normalPx = pixelAt(await page.screenshot({ animations: 'allow', scale: 'css' }), 20, 20);
+  const expectedDim = [Math.round(basePx[0] * 0.4), Math.round(basePx[1] * 0.4), Math.round(basePx[2] * 0.4)];
+  assert.ok(
+    Math.abs(normalPx[0] - expectedDim[0]) <= 3 && Math.abs(normalPx[1] - expectedDim[1]) <= 3 && Math.abs(normalPx[2] - expectedDim[2]) <= 3,
+    `普通弹窗外围遮罩像素应为底图*0.4 (${expectedDim.join(',')})，实测 (${normalPx.slice(0, 3).join(',')})`,
+  );
+
+  // 2) 点卡片区域不关闭，点外围透明遮罩关闭且无 is-locked 残留
+  const cardBox = await page.locator('#' + cardDom).boundingBox();
+  await page.mouse.click(cardBox.x + cardBox.width * 0.8, cardBox.y + cardBox.height * 0.12);
+  assert.equal(await normalEl.isVisible(), true, '点击卡片内容区不应关闭弹窗');
+  await page.mouse.click(20, 20);
+  await normalEl.waitFor({ state: 'hidden', timeout: 3000 });
+  assert.equal(await page.evaluate(() => document.documentElement.classList.contains('is-locked')), false, '点击外围遮罩关闭后不得残留 is-locked');
+
+  // 3) 重开后点击内部外链按钮真实触发外链，点击关闭按钮真实关闭
+  await page.click('#' + openNormalDom);
+  await normalEl.waitFor({ state: 'visible', timeout: 3000 });
+  await page.evaluate(() => window.c3Opened.splice(0));
+  await page.click('#' + linkDom);
+  const openedLinks = await page.evaluate(() => window.c3Opened.splice(0));
+  assert.equal(openedLinks.length, 1, '点击内部外链按钮必须触发一次外链');
+  assert.equal(openedLinks[0].url, new URL(partnerUrl).href);
+  assert.equal(openedLinks[0].target, '_blank');
+  assert.match(String(openedLinks[0].features), /noopener/);
+  await page.click('#' + closeDom);
+  await normalEl.waitFor({ state: 'hidden', timeout: 3000 });
+  assert.equal(await page.evaluate(() => document.documentElement.classList.contains('is-locked')), false, '点击关闭按钮后不得残留 is-locked');
+
+  // 4) interactionChecks 真浏览器核验 overlay-space / modal-link / close
+  const meta = {
+    baseLanguage: 'cn', ends: ['pc'], obligations: { obligations: [] }, tabBindings: [],
+    nodes: [
+      { role: 'sec', domId: secDom, nodeId: 'sec-1', end: 'pc' },
+      { role: 'btn', domId: openNormalDom, nodeId: 'open-normal', end: 'pc', ancestors: [], module: 'sec-1' },
+      { role: 'btn', domId: openFullDom, nodeId: 'open-full', end: 'pc', ancestors: [], module: 'sec-1' },
+      { role: 'modal', domId: modalNormalDom, nodeId: 'modal-normal', end: 'pc', fullscreen: false },
+      { role: 'modal', domId: modalFullDom, nodeId: 'modal-full', end: 'pc', fullscreen: true },
+      { role: 'btn', domId: linkDom, nodeId: 'normal-link', end: 'pc', ancestors: ['normal-card', 'modal-normal'], module: 'sec-1' },
+      { role: 'btn', domId: closeDom, nodeId: 'normal-close', end: 'pc', ancestors: ['modal-normal'], module: 'sec-1' },
+    ],
+  };
+  const findings = [];
+  await interactionChecks(page, meta, 'pc', { domId: secDom, nodeId: 'sec-1' }, config,
+    (check, target, ok, detail) => findings.push({ check, target, ok, detail }));
+  const named = (check, target) => findings.find((row) => row.check === check && row.target === target);
+  const overlaySpace = named('D08', `${secDom}:${openNormalDom}:overlay-space`);
+  assert.ok(overlaySpace?.ok === true, 'D08 overlay-space 必须 PASS: ' + JSON.stringify(overlaySpace));
+  const modalLink = named('D10', `${secDom}:modal-link:${linkDom}`);
+  assert.ok(modalLink?.ok === true, 'D10 modal-link 必须 PASS: ' + JSON.stringify(modalLink));
+  const closeCheck = named('D08', `${secDom}:${closeDom}:close`);
+  assert.ok(closeCheck?.ok === true, 'D08 close 必须 PASS: ' + JSON.stringify(closeCheck));
+  const fullSpaceCheck = named('D08', `${secDom}:${openFullDom}:overlay-space`);
+  assert.ok(fullSpaceCheck?.ok === true, '全屏弹窗 D08 overlay-space 必须 PASS: ' + JSON.stringify(fullSpaceCheck));
+  const fullCloseCheck = named('D08', `${secDom}:${fullCloseDom}:close`);
+  assert.ok(fullCloseCheck?.ok === true, '全屏弹窗 D08 close 必须 PASS: ' + JSON.stringify(fullCloseCheck));
+  const openerOverlay = named('D08', `${secDom}:${openNormalDom}:overlay`);
+  assert.ok(openerOverlay?.ok === true, 'D08 overlay 必须 PASS: ' + JSON.stringify(openerOverlay));
+
+  // 5) probeModalEntry + judgeModalAcceptance 真入口核验普通与全屏弹窗
+  const rows = collectModalAcceptancePlan(meta, config, null);
+  const normalRow = rows.find((row) => row.modalId === modalNormalDom);
+  const fullRow = rows.find((row) => row.modalId === modalFullDom);
+  assert.ok(normalRow && fullRow, '弹窗验收清单必须覆盖普通与全屏两个弹窗');
+  const normalProbe = await probeModalEntry(page, normalRow, meta, { width: 1280, height: 720 });
+  assert.equal(normalProbe.expectedFullscreen, false);
+  assert.deepEqual(judgeModalAcceptance(normalProbe), [], '普通弹窗入口实测必须零失败: ' + JSON.stringify(normalProbe));
+  const fullProbe = await probeModalEntry(page, fullRow, meta, { width: 1280, height: 720 });
+  assert.equal(fullProbe.expectedFullscreen, true);
+  assert.deepEqual(judgeModalAcceptance(fullProbe), [], '全屏弹窗入口实测必须零失败: ' + JSON.stringify(fullProbe));
+
+  // 6) 真全屏实底弹窗无退化：overlay-fullscreen / #0a0b10 / 锚点关闭可点
+  await page.waitForTimeout(50);
+  await page.click('#' + openFullDom);
+  const fullEl = page.locator('#' + modalFullDom);
+  await fullEl.waitFor({ state: 'visible', timeout: 3000 });
+  const fullFacts = await fullEl.evaluate((el) => ({
+    hasFullscreen: el.classList.contains('overlay-fullscreen'),
+    bg: getComputedStyle(el).backgroundColor,
+    closeOutside: Boolean(el.querySelector('[data-dialog-close]') && !el.querySelector('.overlay-layout')?.contains(el.querySelector('[data-dialog-close]'))),
+  }));
+  assert.equal(fullFacts.hasFullscreen, true);
+  assert.equal(fullFacts.bg, 'rgb(10, 11, 16)');
+  assert.equal(fullFacts.closeOutside, true);
+  const fullPx = pixelAt(await page.screenshot({ animations: 'allow', scale: 'css' }), 20, 20);
+  assert.ok(
+    Math.abs(fullPx[0] - 0x0a) <= 2 && Math.abs(fullPx[1] - 0x0b) <= 2 && Math.abs(fullPx[2] - 0x10) <= 2,
+    `真全屏弹窗外围像素应为实底 (10,11,16)，实测 (${fullPx.slice(0, 3).join(',')})`,
+  );
+  await page.click('#' + fullCloseDom);
+  await fullEl.waitFor({ state: 'hidden', timeout: 3000 });
+  assert.equal(await page.evaluate(() => document.documentElement.classList.contains('is-locked')), false);
 });
