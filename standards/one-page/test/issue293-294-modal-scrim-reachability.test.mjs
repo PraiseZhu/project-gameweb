@@ -79,6 +79,51 @@ test('#293 fullscreenModal: 不透明填充、非 ref 满铺不透明背景或�
   assert.equal(fullscreenModal(transparentFrame, [closeBtn, navGroup], stage, (n) => n === navGroup ? navItems.slice(0, 1) : []), false);
 });
 
+test('#293 style.opacity 与 node.opacity 参与容器、填充、渐变、IMAGE 与满铺 bg 的不透明乘积判定', () => {
+  const transparentFrame = { role: 'modal', parentBox: stage, box: stage };
+  const solidOpaque = opaqueFill(1, 1);
+
+  // 容器自身 style.opacity: 0 / 0.6 / 1（保留显式 0，不得回退为 1）
+  assert.equal(hasOpaqueFill({ ...transparentFrame, style: { opacity: 0, fills: [solidOpaque] } }), false);
+  assert.equal(hasOpaqueFill({ ...transparentFrame, style: { opacity: 0.6, fills: [solidOpaque] } }), false);
+  assert.equal(hasOpaqueFill({ ...transparentFrame, style: { opacity: 1, fills: [solidOpaque] } }), true);
+  assert.equal(fullscreenModal({ ...transparentFrame, style: { opacity: 0, fills: [solidOpaque] } }, [], stage), false);
+  assert.equal(fullscreenModal({ ...transparentFrame, style: { opacity: 0.6, fills: [solidOpaque] } }, [], stage), false);
+  assert.equal(fullscreenModal({ ...transparentFrame, style: { opacity: 1, fills: [solidOpaque] } }, [], stage), true);
+
+  // 兼容 node.opacity，优先 style.opacity（显式 0 覆盖 node.opacity: 1）
+  assert.equal(hasOpaqueFill({ ...transparentFrame, opacity: 0.5, style: { fills: [solidOpaque] } }), false);
+  assert.equal(hasOpaqueFill({ ...transparentFrame, opacity: 1, style: { opacity: 0, fills: [solidOpaque] } }), false);
+
+  // 自身带填充的 bg
+  const bgFill = (styleOpacity, fill = solidOpaque) => [{ role: 'bg', parentBox: { x: 0, y: 0, w: 1920, h: 1080 }, style: { opacity: styleOpacity, fills: [fill] } }];
+  assert.equal(fullscreenModal(transparentFrame, bgFill(0), stage), false);
+  assert.equal(fullscreenModal(transparentFrame, bgFill(0.6), stage), false);
+  assert.equal(fullscreenModal(transparentFrame, bgFill(1), stage), true);
+
+  // 无 fills 的 bg（style.opacity 优先、兼容 child.opacity、transparent 排除）
+  const bareBg = (extra) => [{ role: 'bg', parentBox: { x: 0, y: 0, w: 1920, h: 1080 }, ...extra }];
+  assert.equal(fullscreenModal(transparentFrame, bareBg({ style: { opacity: 0 } }), stage), false);
+  assert.equal(fullscreenModal(transparentFrame, bareBg({ style: { opacity: 0.6 } }), stage), false);
+  assert.equal(fullscreenModal(transparentFrame, bareBg({ style: { opacity: 1 } }), stage), true);
+  assert.equal(fullscreenModal(transparentFrame, bareBg({ opacity: 0.5 }), stage), false);
+  assert.equal(fullscreenModal(transparentFrame, bareBg({ opacity: 1, style: { opacity: 0 } }), stage), false);
+  assert.equal(fullscreenModal(transparentFrame, bareBg({ style: { opacity: 1 }, transparent: true }), stage), false);
+
+  // 父层 modal 半透明/透明 + 子 bg 自身不透明 → 整体乘积低于阈值，不得判全屏实底
+  assert.equal(fullscreenModal({ ...transparentFrame, style: { opacity: 0.6 } }, bgFill(1), stage), false);
+  assert.equal(fullscreenModal({ ...transparentFrame, style: { opacity: 0 } }, bareBg({ style: { opacity: 1 } }), stage), false);
+  assert.equal(fullscreenModal({ ...transparentFrame, opacity: 0.6 }, bareBg({ opacity: 1 }), stage), false);
+
+  // 乘积低于阈值（SOLID / GRADIENT / IMAGE）
+  assert.equal(hasOpaqueFill({ ...transparentFrame, style: { opacity: 0.99, fills: [opaqueFill(0.99, 1)] } }), false);
+  const gradFill = { type: 'GRADIENT_LINEAR', opacity: 1, visible: true, gradientStops: [{ color: { r: 0, g: 0, b: 0, a: 1 } }, { color: { r: 0, g: 0, b: 0, a: 0.95 } }] };
+  assert.equal(hasOpaqueFill({ ...transparentFrame, style: { opacity: 1, fills: [gradFill] } }), false);
+  const imageFill = { type: 'IMAGE', opacity: 1, visible: true };
+  assert.equal(hasOpaqueFill({ ...transparentFrame, style: { opacity: 0.9, fills: [imageFill] } }), false);
+  assert.equal(hasOpaqueFill({ ...transparentFrame, style: { opacity: 1, fills: [imageFill] } }), true);
+});
+
 test('#293 planFullscreenDialogs 排除透明全画布普通弹窗，保留真全屏实底弹窗', () => {
   const inventory = {
     nodes: [

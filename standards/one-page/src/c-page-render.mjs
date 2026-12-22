@@ -727,38 +727,48 @@ export function coversCanvas(box, stage) {
     && Math.abs(box.x + box.w - stage.w) <= 1 && Math.abs(box.y + box.h - stage.h) <= 1);
 }
 
-function isOpaqueFill(fill) {
+function nodeOpacityOf(node) {
+  if (Number.isFinite(node?.style?.opacity)) return node.style.opacity;
+  if (Number.isFinite(node?.opacity)) return node.opacity;
+  return 1;
+}
+
+function isOpaqueFill(fill, nodeOpacity = 1) {
   if (!fill || fill.visible === false) return false;
-  const opacity = Number.isFinite(fill.opacity) ? fill.opacity : 1;
+  const fillOpacity = Number.isFinite(fill.opacity) ? fill.opacity : 1;
+  const effectiveOpacity = nodeOpacity * fillOpacity;
   if (fill.type === 'SOLID') {
     const colorAlpha = Number.isFinite(fill.color?.a) ? fill.color.a : 1;
-    return opacity * colorAlpha >= 0.99;
+    return effectiveOpacity * colorAlpha >= 0.99;
   }
   if (Array.isArray(fill.gradientStops) && fill.gradientStops.length > 0) {
-    return fill.gradientStops.every((stop) => opacity * (Number.isFinite(stop?.color?.a) ? stop.color.a : 1) >= 0.99);
+    return fill.gradientStops.every((stop) => effectiveOpacity * (Number.isFinite(stop?.color?.a) ? stop.color.a : 1) >= 0.99);
   }
-  if (fill.type === 'IMAGE') return opacity >= 0.99;
+  if (fill.type === 'IMAGE') return effectiveOpacity >= 0.99;
   const colorAlpha = Number.isFinite(fill.color?.a) ? fill.color.a : 1;
-  return opacity * colorAlpha >= 0.99;
+  return effectiveOpacity * colorAlpha >= 0.99;
 }
 
-export function hasOpaqueFill(node) {
+export function hasOpaqueFill(node, parentOpacity = 1) {
   if (!node) return false;
+  const effectiveOpacity = parentOpacity * nodeOpacityOf(node);
+  if (effectiveOpacity < 0.99) return false;
   const fills = [...(node.fills ?? []), ...(node.style?.fills ?? [])];
-  return fills.some(isOpaqueFill);
+  return fills.some((fill) => isOpaqueFill(fill, effectiveOpacity));
 }
 
-function isOpaqueCanvasBg(child, frame, stage) {
+function isOpaqueCanvasBg(child, frame, stage, modalOpacity = 1) {
   if (!child || child.role !== 'bg' || child.why === 'ref') return false;
   if (child.visible === false || child.designVisible === false) return false;
   const box = child.parentBox && frame
     ? { x: frame.x + child.parentBox.x, y: frame.y + child.parentBox.y, w: child.parentBox.w, h: child.parentBox.h }
     : null;
   if (!coversCanvas(box, stage)) return false;
+  const effectiveOpacity = modalOpacity * nodeOpacityOf(child);
+  if (effectiveOpacity < 0.99) return false;
   const fills = [...(child.fills ?? []), ...(child.style?.fills ?? [])];
-  if (fills.length > 0) return fills.some(isOpaqueFill);
-  const nodeOpacity = Number.isFinite(child.opacity) ? child.opacity : 1;
-  return nodeOpacity >= 0.99 && child.transparent !== true;
+  if (fills.length > 0) return fills.some((fill) => isOpaqueFill(fill, effectiveOpacity));
+  return child.transparent !== true;
 }
 
 function isFullscreenNavDialog(node, children = [], collectChildren = null) {
@@ -774,10 +784,11 @@ function isFullscreenNavDialog(node, children = [], collectChildren = null) {
 export function fullscreenModal(node, children = [], stage, collectChildren = null) {
   if (node?.role !== 'modal' || !stage) return false;
   const frame = node.parentBox ?? node.box;
+  const modalOpacity = nodeOpacityOf(node);
   // ref/ 参照层不参与判定：ref/背景 是设计稿画遮罩的参照矩形，渲染时被跳过。
   // 透明全画布框本身也不足以判为全屏实底，必须具备：自身不透明填充、
-  // 非 ref/ 满铺不透明背景层，或明确的全屏导航弹窗语义（close-modal + >=2 go-section 垂直导航组）。
-  if (children.some((child) => isOpaqueCanvasBg(child, frame, stage))) return true;
+  // 非 ref/ 满铺不透明背景层（均需乘入节点与父级 style.opacity），或明确的全屏导航弹窗语义。
+  if (children.some((child) => isOpaqueCanvasBg(child, frame, stage, modalOpacity))) return true;
   if (!coversCanvas(frame, stage)) return false;
   if (hasOpaqueFill(node)) return true;
   return isFullscreenNavDialog(node, children, collectChildren);
