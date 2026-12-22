@@ -427,7 +427,17 @@ test('issue302 Chromium：四语种弹窗跨语种背景/弹窗跳回、延迟HT
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1450, height: 960 } });
   const errors = [];
+  const consoleErrors = [];
+  const iconMisses = [];
+  const iconResponses = [];
   page.on('pageerror', (error) => errors.push(String(error)));
+  page.on('console', (message) => { if (message.type() === 'error') consoleErrors.push(message.text()); });
+  page.on('response', (response) => {
+    const url = response.url();
+    if (!url.endsWith('/qa-preview/qa-icon.svg') && !url.endsWith('/favicon.ico')) return;
+    if (response.status() >= 400) iconMisses.push(response.status() + ' ' + url);
+    if (url.endsWith('/qa-preview/qa-icon.svg')) iconResponses.push({ status: response.status(), type: response.headers()['content-type'] ?? '' });
+  });
   t.after(() => page.close().catch(() => {}));
 
   let delayJa = false;
@@ -474,9 +484,35 @@ test('issue302 Chromium：四语种弹窗跨语种背景/弹窗跳回、延迟HT
     await frame.locator('#' + ids.openA).click();
     await frame.locator('#' + ids.modalA).waitFor({ state: 'visible', timeout: 5000 });
   };
+  const retryNavigation = async (lang, action) => {
+    const url = '**/product/real/' + lang + '.html';
+    const [request, response] = await Promise.all([
+      page.waitForRequest(url, { timeout: 15000 }),
+      page.waitForResponse(url, { timeout: 25000 }),
+      action(),
+    ]);
+    assert.ok(request.isNavigationRequest());
+    assert.equal(response.request(), request);
+    assert.equal(response.status(), 200);
+    await waitLang(lang, 25000);
+  };
+  const markOldHighlight = async () => {
+    const old = page.locator('.qc-jump-highlight');
+    if (await old.count()) await old.evaluateAll((nodes) => nodes.forEach((node) => { node.dataset.staleHighlight = '1'; }));
+  };
+  const assertFreshHighlight = async () => {
+    await page.locator('.qc-jump-highlight:not([data-stale-highlight])').waitFor({ state: 'visible', timeout: 5000 });
+    assert.equal(await page.locator('.qc-jump-highlight[data-stale-highlight]').count(), 0, '旧高亮必须移除');
+  };
 
+  const iconResponsePromise = page.waitForResponse((response) => response.url().endsWith('/qa-preview/qa-icon.svg'), { timeout: 10000 });
   await page.goto(preview.url);
   await page.locator('#product[data-locale-state=ready]').waitFor({ timeout: 20000 });
+  assert.equal((await iconResponsePromise).status(), 200);
+  assert.ok(iconResponses.some((row) => row.status === 200 && /^image\/svg\+xml/.test(row.type)), '同源图标必须实际可达且为 SVG：' + JSON.stringify(iconResponses));
+  assert.deepEqual(iconMisses, [], '初访图标/favicon 不得 404：' + iconMisses.join(','));
+  assert.deepEqual(consoleErrors, [], '初访不得有 console.error：' + consoleErrors.join(' | '));
+  assert.deepEqual(errors, [], '初访不得有 pageerror：' + errors.join(' | '));
 
   // 合成四个语种的评论：en 背景、ja 弹窗、ko 弹窗。
   await page.locator('#languages').selectOption('en');
@@ -582,5 +618,119 @@ test('issue302 Chromium：四语种弹窗跨语种背景/弹窗跳回、延迟HT
   await clickNote('背景en');
   await page.locator('#product[data-locale-state=error]').waitFor({ state: 'attached', timeout: 5000 });
   assert.match(await page.locator('#status').textContent(), /无法加载语言页.*en/);
+  assert.equal(await page.locator('#retry-language').isVisible(), true);
+  assert.equal(await page.locator('#retry-language').isEnabled(), true);
+  await page.unroute('**/product/real/en.html');
+
+  // en 背景评论：unroute 后同一条评论再点，等待新导航请求与 200，恢复 en 背景目标高亮、准确图钉且弹窗隐藏。
+  await markOldHighlight();
+  await retryNavigation('en', () => clickNote('背景en'));
+  await frame.locator('#' + ids.modalA).waitFor({ state: 'hidden', timeout: 5000 });
+  await assertFreshHighlight();
+  await page.locator('.qc-pin:not(.is-modal-pin)[data-comment-id="' + bgId + '"]').waitFor({ timeout: 5000 });
+  assert.equal(await page.locator('.qc-pin.is-modal-pin').count(), 0);
+  assert.equal(await page.locator('#retry-language').isVisible(), false);
+  assert.doesNotMatch(await page.locator('#status').textContent(), /尚未就绪|无法加载/);
+
+  // ja 弹窗评论：abort 后 5s 内进入清晰错误，unroute 后同一条评论再点恢复真实语种、弹窗、高亮与准确图钉。
+  await page.unroute('**/product/real/ja.html');
+  await page.route('**/product/real/ja.html', (route) => route.abort());
+  await ensureCommentsOpen();
+  await clickNote('弹窗ja');
+  await page.locator('#product[data-locale-state=error]').waitFor({ state: 'attached', timeout: 5000 });
+  assert.match(await page.locator('#status').textContent(), /无法加载语言页.*ja/);
+  assert.equal(await page.locator('#retry-language').isVisible(), true);
+  await page.unroute('**/product/real/ja.html');
+  await markOldHighlight();
+  await retryNavigation('ja', () => clickNote('弹窗ja'));
+  await frame.locator('#' + ids.modalA).waitFor({ state: 'visible', timeout: 5000 });
+  await assertFreshHighlight();
+  const jaRetryPins = page.locator('.qc-pin.is-modal-pin');
+  await jaRetryPins.waitFor({ timeout: 5000 });
+  assert.equal(await jaRetryPins.getAttribute('data-comment-id'), jaId);
+  assert.equal(await page.locator('.qc-pin:not(.is-modal-pin)').count(), 0);
+  assert.equal(await page.locator('#retry-language').isVisible(), false);
+  assert.doesNotMatch(await page.locator('#status').textContent(), /尚未就绪|无法加载/);
+
+  // 错误态重试当前语言按钮：同 URL 强制重载，loading/ready 隐藏。
+  await page.route('**/product/real/ko.html', (route) => route.abort());
+  await page.locator('#languages').selectOption('ko');
+  await page.locator('#product[data-locale-state=error]').waitFor({ state: 'attached', timeout: 5000 });
+  assert.equal(await page.locator('#languages').inputValue(), 'ko');
+  assert.match(await page.locator('#status').textContent(), /无法加载语言页.*ko/);
+  const koFailure = page.locator('#languages option[data-locale-failure]');
+  assert.equal(await koFailure.count(), 1, '错误态只允许一个临时失败项');
+  assert.equal(await koFailure.getAttribute('value'), 'ko');
+  assert.equal(await koFailure.evaluate((node) => node.disabled && node.hidden), true, '临时失败项必须 disabled + hidden');
+  assert.equal(await page.locator('#languages').inputValue(), 'ko', '选中临时项仍保留 languages.value');
+  assert.deepEqual(await page.locator('#languages').evaluate((select) => {
+    select.value = 'ko';
+    const chosen = select.selectedOptions[0];
+    return { value: select.value, failure: chosen?.dataset.localeFailure === '1', text: chosen?.textContent };
+  }), { value: 'ko', failure: false, text: 'ko' }, '同 value 程序化赋值必须选回原项');
+  await page.unroute('**/product/real/ko.html');
+  await page.route('**/product/real/ko.html', async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    await route.continue();
+  });
+  const retry = page.locator('#retry-language');
+  await retryNavigation('ko', async () => {
+    await retry.click();
+    await page.locator('#product[data-locale-state=loading]').waitFor({ state: 'attached', timeout: 1000 });
+    assert.equal(await retry.isVisible(), false, 'loading 时重试按钮必须隐藏');
+  });
+  assert.equal(await retry.isVisible(), false, 'ready 时重试按钮必须隐藏');
+  assert.equal(await page.locator('#languages').inputValue(), 'ko');
+  assert.equal(await page.locator('#languages option[data-locale-failure]').count(), 0, '离开 error 必须移除临时失败项');
+  await page.unroute('**/product/real/ko.html');
+
+  // 原生同语重选：错误态临时失败项紧邻原项，focus + ArrowUp 选回原项并真实触发 change 重试同 URL。
+  await page.route('**/product/real/en.html', (route) => route.abort());
+  await page.locator('#languages').selectOption('en');
+  await page.locator('#product[data-locale-state=error]').waitFor({ state: 'attached', timeout: 5000 });
+  assert.match(await page.locator('#status').textContent(), /无法加载语言页.*en/);
+  const enFailure = page.locator('#languages option[data-locale-failure]');
+  assert.equal(await enFailure.count(), 1);
+  assert.equal(await enFailure.getAttribute('value'), 'en');
+  assert.equal(await page.locator('#languages').inputValue(), 'en');
+  await page.unroute('**/product/real/en.html');
+  await page.locator('#languages').focus();
+  await retryNavigation('en', () => page.keyboard.press('ArrowUp'));
+  assert.equal(await page.locator('#languages').inputValue(), 'en');
+  assert.equal(await page.locator('#languages option[data-locale-failure]').count(), 0);
+  assert.equal(await page.locator('#retry-language').isVisible(), false);
+
+  // 同语重试被快速另一语评论覆盖：迟到的 ja 载入不得覆盖后发出的 ko 评论跳转。
+  await page.route('**/product/real/ja.html', (route) => route.abort());
+  await page.locator('#languages').selectOption('ja');
+  await page.locator('#product[data-locale-state=error]').waitFor({ state: 'attached', timeout: 5000 });
+  assert.match(await page.locator('#status').textContent(), /无法加载语言页.*ja/);
+  await page.unroute('**/product/real/ja.html');
+  await ensureCommentsOpen();
+  let release;
+  const blocked = new Promise((resolve) => { release = resolve; });
+  await page.route('**/product/real/ja.html', async (route) => {
+    await blocked;
+    await route.continue();
+  });
+  try {
+    await Promise.all([page.waitForRequest('**/product/real/ja.html'), clickNote('弹窗ja')]);
+    await clickNote('弹窗ko');
+    await waitLang('ko', 20000);
+  } finally {
+    release();
+  }
+  await frame.locator('#' + ids.modalA).waitFor({ state: 'visible', timeout: 5000 });
+  const koOverridePins = page.locator('.qc-pin.is-modal-pin');
+  await koOverridePins.waitFor({ timeout: 5000 });
+  assert.equal(await koOverridePins.getAttribute('data-comment-id'), koId);
+  assert.equal(await page.locator('.qc-pin:not(.is-modal-pin)').count(), 0);
+  await page.unrouteAll({ behavior: 'wait' });
+  await page.waitForTimeout(300);
+  assert.equal(await page.locator('#languages').inputValue(), 'ko');
+  await frame.locator('#' + ids.modalA).waitFor({ state: 'visible', timeout: 5000 });
+  assert.equal(await koOverridePins.getAttribute('data-comment-id'), koId);
+  assert.doesNotMatch(await page.locator('#status').textContent(), /尚未就绪|无法加载/);
+  assert.deepEqual(iconMisses, [], '图标/favicon 请求不得失败：' + iconMisses.join(','));
   assert.equal(errors.length, 0, '无未捕获异常：' + errors.join(' | '));
 });

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 
-const shared = ['qa-chrome.mjs','qa-comments.mjs','qa-debug.mjs','qa-visual.mjs','qa-devices.json','qa.css','locale-switcher.mjs','multilang-guide.mjs','qa-waivers.mjs'];
+const shared = ['qa-chrome.mjs','qa-comments.mjs','qa-debug.mjs','qa-visual.mjs','qa-devices.json','qa.css','qa-icon.svg','locale-switcher.mjs','multilang-guide.mjs','qa-waivers.mjs'];
 // 首访性能（xdsite-first-load）：entry 已知时把产品 iframe 的初始 src 直接写进壳 HTML，
 // 并预取 config.json——产品不再等壳 JS + 配置 + 设备列表的串行链跑完才开始加载。
 // entry 未知（本地 d:preview 启动时尚未绑定成品）时退回空 src，行为与原版一致；

@@ -66,7 +66,7 @@ export function bootQaChrome(config, presets) {
   const ids = ['data-menu','dimensions','share','tile','devices','states','previous','next','return','simulation','status','review','stage','canvas','product','picker',
     'comment','comments','location','locate','clear','notes','export','comment-panel','close-comments','toggle-comments','comment-count',
     'locale-guide-button','device-groups','viewport-width','viewport-height','viewport-range','portrait','landscape','fit','scale-readout','screens',
-    'debug-data','debug-panel','debug-body','close-debug','reset-debug','apply-debug'];
+    'debug-data','debug-panel','debug-body','close-debug','reset-debug','apply-debug','retry-language'];
   const fields = Object.fromEntries(ids.map((id) => [id, document.getElementById(id)]));
   const { stage, canvas, product:frame, picker } = fields;
   const mainCard = canvas.closest('.card');
@@ -553,14 +553,16 @@ export function bootQaChrome(config, presets) {
       }
     }
     const wasLoading = frame.dataset.localeState === 'loading';
+    const wasError = frame.dataset.localeState === 'error';
     if (config.languages && targetLang && config.languages.includes(targetLang) && languages.value !== targetLang) {
       languages.value = targetLang;
       needReload = true;
     }
+    if (wasError) needReload = true;
     const loadingSameLanguage = wasLoading && !needReload;
     if (needReload) {
       escapeProduct(frame, 'Escape');
-      load({ screen: targetScreen ?? undefined });
+      load({ screen: targetScreen ?? undefined, forceReload: wasError });
     }
     const waitStatus = await waitForFrameReady(frame, {
       timeoutMs: needReload || loadingSameLanguage ? 25000 : 6000,
@@ -786,9 +788,30 @@ export function bootQaChrome(config, presets) {
   }
   const languages = document.getElementById('languages');
   const guide = document.getElementById('locale-guide');
+  // 原生 select 重选当前项不会触发 change。失败时保留语言值，让原选项可再次选中。
+  let failureOption = null;
   let pending;
   let lastSnapshot;
   let loadGeneration = 0;
+  function clearFailureOption() {
+    if (!failureOption) return;
+    if (failureOption.selected) languages.value = failureOption.value;
+    failureOption.remove();
+    failureOption = null;
+  }
+  function installFailureOption() {
+    if (failureOption || !config.languages) return;
+    const lang = languages.value;
+    const original = languages.selectedOptions[0];
+    if (!original) return;
+    const temporary = new Option(lang + ' · 加载失败', lang);
+    temporary.disabled = true;
+    temporary.hidden = true;
+    temporary.dataset.localeFailure = '1';
+    original.after(temporary);
+    failureOption = temporary;
+    temporary.selected = true;
+  }
   function viewDocumentMatchesUrl(view, url) {
     try {
       const want = new URL(url, location.href);
@@ -797,8 +820,12 @@ export function bootQaChrome(config, presets) {
     } catch { return false; }
   }
   function setLocaleState(state) {
+    if (state === 'error') installFailureOption();
+    else clearFailureOption();
     frame.dataset.localeState = state;
     fields.states.disabled = languages.disabled = state === 'loading';
+    fields['retry-language'].hidden = state !== 'error';
+    fields['retry-language'].disabled = state !== 'error';
     for (const control of [fields.devices,fields.next,fields.previous,fields.return,fields.locate]) control.disabled = state !== 'ready';
     guide.inert = state !== 'ready';
     fields['locale-guide-button'].disabled = state !== 'ready';
@@ -880,6 +907,8 @@ export function bootQaChrome(config, presets) {
   }
   function load(destination = {}) {
     const generation = ++loadGeneration;
+    // 失败页仍保留目标 src，重试时必须重新赋值。
+    const forceReload = destination.forceReload || frame.dataset.localeState === 'error';
     debug.replayLanguage?.(config.languages ? languages.value : config.language);
     if (debug.active()) fields.states.value = 'debug';
     const state = fields.states.value;
@@ -900,10 +929,10 @@ export function bootQaChrome(config, presets) {
     activate(frame);
     // forceReload（xdsite-first-load）：debug 应用/回滚/重置靠同 URL 重载让产品重新
     // 协商数据——这是语义性重载，不属于壳启动期的重复导航，必须强制执行。
-    pending.navigating = navigate(frame, targetUrl, { force: Boolean(destination.forceReload) });
+    pending.navigating = navigate(frame, targetUrl, { force: forceReload });
     if (comparison) {
       comparison.pending = snapshot;
-      navigate(comparison.peer, targetUrl, { force: Boolean(destination.forceReload) });
+      navigate(comparison.peer, targetUrl, { force: forceReload });
     }
   }
   function changeScreen(key) {
@@ -987,6 +1016,11 @@ export function bootQaChrome(config, presets) {
       fields.status.textContent = error.message;
       setLocaleState('error');
     }
+  });
+  fields['retry-language'].addEventListener('click', () => {
+    if (frame.dataset.localeState !== 'error') return;
+    escapeProduct(frame,'Escape');
+    load({ restoreFocus:true, forceReload:true });
   });
   document.addEventListener('keydown', (event) => handleEscape(event, false));
   fields.locate.addEventListener('click', () => {
