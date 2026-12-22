@@ -2,13 +2,14 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
 import { readRegular } from './c-check/evidence.mjs';
 import { byteDigest, checkHandoff, endFile, HANDOFF_CONSUMER, PACK_FILES } from './handoff-check.mjs';
 import { inspectAcceptance, requireD } from './d-proof.mjs';
 import { previewCases } from './d-proof.mjs';
 import { shellFiles } from '../qa-shell/shell-files.mjs';
 import { adapterSource, buildDebugUi, compactContract } from './debug-data.mjs';
-import { verifyDeliveryFiles } from './c-patch-fingerprint.mjs';
+import { readRegularFileBytes, verifyDeliveryFiles } from './c-patch-fingerprint.mjs';
 
 const imageSessions = new Map();
 let imageBytes = 0;
@@ -123,6 +124,93 @@ function debugPresentation(options, page) {
     obligations: JSON.parse(handoff.payloads.get(PACK_FILES.obligations)), inventories, page });
 }
 
+const STATIC_BASELINE_LIMIT = 256 * 1024 * 1024;
+
+function comparePreviewFile(path, expected, scratch) {
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size !== expected.length) return false;
+    for (let offset = 0; offset < expected.length; offset += scratch.length) {
+      const chunk = expected.subarray(offset, offset + scratch.length);
+      if (readSync(fd, scratch, 0, chunk.length, offset) !== chunk.length
+        || !scratch.subarray(0, chunk.length).equals(chunk)) return false;
+    }
+    return readSync(fd, scratch, 0, 1, expected.length) === 0;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// Startup has validated the manifest. Derive exact directory membership from it,
+// never from a later (potentially modified) snapshot of the product.
+function createStaticSubresourceGate(root, files) {
+  const dirs = new Map();
+  let total = 0;
+  for (const [key, row] of Object.entries(files)) {
+    total += row.bytes;
+    let dir = '';
+    for (const name of key.slice('page/'.length).split('/')) {
+      if (!dirs.has(dir)) dirs.set(dir, new Set());
+      dirs.get(dir).add(name);
+      dir = dir ? dir + '/' + name : name;
+    }
+  }
+  const scratch = Buffer.allocUnsafe(64 * 1024);
+  let baseline;
+  let batch;
+
+  function verify() {
+    if (total > STATIC_BASELINE_LIMIT) {
+      verifyDeliveryFiles(root, files, { prefix: 'page/', label: 'QA 预览成品目录' });
+      return;
+    }
+    // Timestamps can collide or be restored. Compare all bytes against a private
+    // SHA-256-verified copy and publish it only after a successful complete walk.
+    const next = baseline ?? new Map();
+    for (const [dir, children] of dirs) {
+      const path = join(root, dir);
+      if (!lstatSync(path).isDirectory()) throw new Error('交付目录类型异常：' + dir);
+      const names = readdirSync(path);
+      if (names.length !== children.size || names.some((name) => !children.has(name))) {
+        throw new Error('交付目录存在新增未登记或缺失的条目：page/' + dir);
+      }
+      for (const name of children) {
+        const rel = dir ? dir + '/' + name : name;
+        if (dirs.has(rel)) continue;
+        const expected = files['page/' + rel];
+        if (!baseline) {
+          const bytes = readRegularFileBytes(root, rel);
+          if (bytes.length !== expected.bytes || byteDigest(bytes) !== expected.sha256) {
+            throw new Error('交付文件 SHA-256 校验失败：' + rel);
+          }
+          next.set(rel, bytes);
+        } else {
+          const file = join(path, name);
+          if (!lstatSync(file).isFile() || !comparePreviewFile(file, baseline.get(rel), scratch)) {
+            throw new Error('交付文件已变更：' + rel);
+          }
+        }
+      }
+    }
+    baseline = next;
+  }
+
+  // Only requests already waiting when the scan starts may share that scan.
+  return () => {
+    batch ??= new Promise((resolve, reject) => setImmediate(() => {
+      batch = undefined;
+      try {
+        verify();
+        resolve();
+      } catch (error) {
+        reject(new Error(error.message + '；必须重新验收', { cause: error }));
+      }
+    }));
+    return batch;
+  };
+}
+
 export async function startPreview(options) {
   const accepted = inspectAcceptance(options);
   verifyDeliveryFiles(join(options.pagePack, 'page'), accepted.binding.files, {
@@ -136,8 +224,10 @@ export async function servePreview(options, accepted) {
   const { binding, page, fingerprint } = accepted;
   const productRoot = join(options.pagePack, 'page');
   const enforceManifest = Object.keys(binding.files ?? {}).length > 0;
+  let staticGate = null;
   if (enforceManifest) {
     verifyDeliveryFiles(productRoot, binding.files, { prefix: 'page/', label: 'QA 预览成品目录' });
+    staticGate = createStaticSubresourceGate(productRoot, binding.files);
   }
   const samples = samplesFor(options, page);
   const byState = new Map(samples.map((sample, index) => ['sample-' + index, sample]));
@@ -241,7 +331,8 @@ export async function servePreview(options, accepted) {
         return send(status, JSON.stringify(sample.data ?? null), types.get('json'));
       }
       if (enforceManifest) {
-        verifyDeliveryFiles(productRoot, binding.files, { prefix: 'page/', label: 'QA 预览成品目录' });
+        if (/\.html?$/i.test(path)) verifyDeliveryFiles(productRoot, binding.files, { prefix: 'page/', label: 'QA 预览成品目录' });
+        else await staticGate();
       }
       if (search || !Object.hasOwn(binding.files, 'page/' + path)) return send(404);
       let bytes = readRegular(productRoot, path);
