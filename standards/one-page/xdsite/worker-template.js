@@ -531,22 +531,256 @@ export async function handleComments(request, kv, user) {
   return commentJson({ comment, durable: true });
 }
 
-let cachedWorkerSdk = null;
-async function loadWorkerSdk() {
-  if (cachedWorkerSdk) return cachedWorkerSdk;
-  try {
-    const mod = await import('@xd-cell/worker-sdk');
-    if (typeof mod?.createRuntime === 'function' && typeof mod?.getCurrentUser === 'function') {
-      cachedWorkerSdk = mod;
-      return mod;
-    }
+const INTERNAL_GATEWAY_ORIGIN = 'https://pages-kv-gateway.local';
+const KV_CAPABILITY_HEADER = 'CF-Platform-KV-Capability';
+const DATA_SITE_CAPABILITY_HEADER = 'CF-Platform-Data-Site-Capability';
+const PLATFORM_AUTH_HEADER = 'CF-Platform-Auth';
+const PLATFORM_USER_HEADER = 'CF-Platform-User';
+const PLATFORM_SITE_ID_HEADER = 'CF-Platform-Site-Id';
+const PLATFORM_SITE_SLUG_HEADER = 'CF-Platform-Site-Slug';
+const PLATFORM_VERSION_HEADER = 'CF-Platform-Version';
+const PLATFORM_TRACE_ID_HEADER = 'CF-Platform-Trace-Id';
+const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const SITE_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,48}[a-z0-9]$/;
+const SITE_UUID_RE = /^[0-9a-f]{32}$/;
+const GATEWAY_BINDING_NAMES = ['XD_CELL_KV_GATEWAY', 'XD_PAGES_KV_GATEWAY'];
+const SITE_DATA_CAPABILITY_BINDINGS = ['XD_CELL_DATA_SITE_CAPABILITY', 'XD_PAGES_DATA_SITE_CAPABILITY'];
+const LEGACY_KV_CAPABILITY_BINDINGS = ['XD_CELL_KV_CAPABILITY', 'XD_PAGES_KV_CAPABILITY'];
+const DATA_SITE_PATHS = {
+  get: '/v1/data/site/get',
+  list: '/v1/data/site/list',
+  set: '/v1/data/site/set',
+};
+const LEGACY_KV_PATHS = {
+  get: '/v1/kv/get',
+  list: '/v1/kv/list',
+  set: '/v1/kv/set',
+};
+
+function isPlainRecord(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function platformError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+function decodeBase64Url(value) {
+  if (typeof value !== 'string' || /[^A-Za-z0-9_-]/.test(value)) {
+    throw platformError('INVALID_PLATFORM_CONTEXT', 'Invalid base64url');
+  }
+  const padded = value.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(value.length / 4) * 4, '=');
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return new TextDecoder().decode(bytes);
+}
+
+function readSafeClaim(payload, name) {
+  const value = payload[name];
+  if (typeof value !== 'string' || !SAFE_ID_RE.test(value)) {
+    throw platformError('INVALID_PLATFORM_CONTEXT', 'Invalid platform claim ' + name);
+  }
+  return value;
+}
+
+function readOptionalTextClaim(payload, name, maxLength) {
+  const value = payload[name];
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string' || value.length === 0 || value.length > maxLength || /[\u0000-\u001f\u007f]/.test(value)) {
     return null;
-  } catch {
-    return null;
+  }
+  return value;
+}
+
+function requirePlatformHeader(headers, name, expected) {
+  if (expected === null || headers.get(name) !== expected) {
+    throw platformError('INVALID_PLATFORM_CONTEXT', 'Platform header ' + name + ' mismatch');
   }
 }
 
-export function createWorker({ getSdk = loadWorkerSdk } = {}) {
+function readPlatformUser(request) {
+  const token = request.headers.get(PLATFORM_AUTH_HEADER);
+  if (!token) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3 || parts.some((part) => part === '')) {
+    throw platformError('INVALID_PLATFORM_CONTEXT', 'Malformed platform token');
+  }
+  let payload;
+  try {
+    payload = JSON.parse(decodeBase64Url(parts[1]));
+  } catch {
+    throw platformError('INVALID_PLATFORM_CONTEXT', 'Malformed platform token payload');
+  }
+  if (!isPlainRecord(payload) || payload.purpose !== 'internal_worker_jwt') {
+    throw platformError('INVALID_PLATFORM_CONTEXT', 'Invalid platform token purpose');
+  }
+  if (typeof payload.anonymous !== 'boolean') {
+    throw platformError('INVALID_PLATFORM_CONTEXT', 'Invalid anonymous claim');
+  }
+  const anonymous = payload.anonymous;
+  const subject = readSafeClaim(payload, 'sub');
+  if (anonymous && subject !== 'anonymous') {
+    throw platformError('INVALID_PLATFORM_CONTEXT', 'Invalid anonymous subject');
+  }
+  const siteId = readSafeClaim(payload, 'siteId');
+  const siteUuid = payload.siteUuid;
+  if (typeof siteUuid !== 'string' || !SITE_UUID_RE.test(siteUuid)) {
+    throw platformError('INVALID_PLATFORM_CONTEXT', 'Invalid siteUuid claim');
+  }
+  const siteSlug = payload.slug;
+  if (typeof siteSlug !== 'string' || !SITE_SLUG_RE.test(siteSlug)) {
+    throw platformError('INVALID_PLATFORM_CONTEXT', 'Invalid slug claim');
+  }
+  readSafeClaim(payload, 'routeId');
+  const versionId = readSafeClaim(payload, 'versionId');
+  if (!Number.isInteger(payload.policyVersion) || payload.policyVersion < 1) {
+    throw platformError('INVALID_PLATFORM_CONTEXT', 'Invalid policyVersion claim');
+  }
+  const traceId = readSafeClaim(payload, 'traceId');
+  readSafeClaim(payload, 'env');
+
+  requirePlatformHeader(request.headers, PLATFORM_USER_HEADER, anonymous ? 'anonymous' : subject);
+  requirePlatformHeader(request.headers, PLATFORM_SITE_ID_HEADER, siteId);
+  requirePlatformHeader(request.headers, PLATFORM_SITE_SLUG_HEADER, siteSlug);
+  requirePlatformHeader(request.headers, PLATFORM_VERSION_HEADER, versionId);
+  requirePlatformHeader(request.headers, PLATFORM_TRACE_ID_HEADER, traceId);
+
+  if (anonymous) {
+    if (payload.user !== undefined && payload.user !== null) {
+      throw platformError('INVALID_PLATFORM_CONTEXT', 'Anonymous user must be empty');
+    }
+    return null;
+  }
+  if (payload.user === undefined) {
+    return { id: subject, email: null, accountId: null, name: null, departments: [], employeeStatus: 'unknown' };
+  }
+  if (!isPlainRecord(payload.user)) {
+    throw platformError('INVALID_PLATFORM_CONTEXT', 'Invalid user claim');
+  }
+  const userId = readSafeClaim(payload.user, 'id');
+  if (userId !== subject) {
+    throw platformError('INVALID_PLATFORM_CONTEXT', 'User id does not match subject');
+  }
+  const status = payload.user.employeeStatus;
+  return {
+    id: userId,
+    email: readOptionalTextClaim(payload.user, 'email', 320),
+    accountId: readOptionalTextClaim(payload.user, 'accountId', 256),
+    name: readOptionalTextClaim(payload.user, 'name', 256),
+    departments: Array.isArray(payload.user.departments)
+      ? payload.user.departments.filter((item) => typeof item === 'string' && item.length > 0 && item.length <= 256 && !/[\u0000-\u001f\u007f]/.test(item)).slice(0, 64)
+      : [],
+    employeeStatus: status === 'active' || status === 'disabled' || status === 'left' || status === 'unknown' ? status : 'unknown',
+  };
+}
+
+function readStringBinding(env, names) {
+  if (!env || typeof env !== 'object') return undefined;
+  for (const name of names) {
+    const value = env[name];
+    if (typeof value === 'string' && value.length > 0) return value;
+  }
+  return undefined;
+}
+
+function createPlatformKv(request, env) {
+  let gateway = null;
+  if (env && typeof env === 'object') {
+    for (const name of GATEWAY_BINDING_NAMES) {
+      const candidate = env[name];
+      if (candidate && typeof candidate === 'object' && typeof candidate.fetch === 'function') {
+        gateway = candidate;
+        break;
+      }
+    }
+  }
+  if (!gateway) {
+    throw platformError('INVALID_PLATFORM_CONTEXT', 'KV gateway binding is missing');
+  }
+  const readEndpoint = () => {
+    const requestSiteCap = request?.headers?.get(DATA_SITE_CAPABILITY_HEADER);
+    if (requestSiteCap) return { capability: requestSiteCap, paths: DATA_SITE_PATHS };
+    const siteCap = readStringBinding(env, SITE_DATA_CAPABILITY_BINDINGS);
+    if (siteCap) return { capability: siteCap, paths: DATA_SITE_PATHS };
+    const legacyCap = readStringBinding(env, LEGACY_KV_CAPABILITY_BINDINGS) || request?.headers?.get(KV_CAPABILITY_HEADER);
+    if (legacyCap) return { capability: legacyCap, paths: LEGACY_KV_PATHS };
+    throw platformError('INVALID_PLATFORM_CONTEXT', 'Site data capability is missing');
+  };
+  const post = async (path, body, capability) => {
+    const response = await gateway.fetch(new Request(INTERNAL_GATEWAY_ORIGIN + path, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer ' + capability,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(body),
+    }));
+    let envelope;
+    try {
+      envelope = await response.json();
+    } catch {
+      throw platformError('INVALID_RUNTIME_RESPONSE', 'Invalid runtime response');
+    }
+    if (!isPlainRecord(envelope) || typeof envelope.ok !== 'boolean') {
+      throw platformError('INVALID_RUNTIME_RESPONSE', 'Invalid runtime response');
+    }
+    if (!envelope.ok) {
+      const err = isPlainRecord(envelope.error) ? envelope.error : undefined;
+      throw platformError(typeof err?.code === 'string' ? err.code : 'INVALID_RUNTIME_RESPONSE', typeof err?.message === 'string' ? err.message : 'Runtime request failed');
+    }
+    return envelope;
+  };
+  return {
+    async get(key, getOptions = {}) {
+      const endpoint = readEndpoint();
+      const envelope = await post(endpoint.paths.get, { key, type: getOptions.type ?? 'text' }, endpoint.capability);
+      if (typeof envelope.found !== 'boolean') throw platformError('INVALID_RUNTIME_RESPONSE', 'Invalid runtime response');
+      return envelope.found ? envelope.value : null;
+    },
+    async put(key, value, setOptions = {}) {
+      const body = { key, value, type: setOptions.type ?? 'text' };
+      if (setOptions.expirationTtl !== undefined) body.expirationTtl = setOptions.expirationTtl;
+      if (setOptions.expiration !== undefined) body.expiration = setOptions.expiration;
+      if (setOptions.metadata !== undefined) body.metadata = setOptions.metadata;
+      const endpoint = readEndpoint();
+      await post(endpoint.paths.set, body, endpoint.capability);
+    },
+    async list(options = {}) {
+      const body = {};
+      if (options.prefix !== undefined) body.prefix = options.prefix;
+      if (options.limit !== undefined) body.limit = options.limit;
+      if (options.cursor !== undefined) body.cursor = options.cursor;
+      const endpoint = readEndpoint();
+      const envelope = await post(endpoint.paths.list, body, endpoint.capability);
+      if (!Array.isArray(envelope.keys) || typeof envelope.list_complete !== 'boolean') {
+        throw platformError('INVALID_RUNTIME_RESPONSE', 'Invalid runtime response');
+      }
+      const keys = envelope.keys.map((item) => {
+        if (!isPlainRecord(item) || typeof item.name !== 'string') {
+          throw platformError('INVALID_RUNTIME_RESPONSE', 'Invalid runtime response');
+        }
+        return { name: item.name, ...(typeof item.expiration === 'number' ? { expiration: item.expiration } : {}), ...(item.metadata !== undefined ? { metadata: item.metadata } : {}) };
+      });
+      return {
+        keys,
+        list_complete: envelope.list_complete,
+        ...(typeof envelope.cursor === 'string' ? { cursor: envelope.cursor } : {}),
+      };
+    },
+  };
+}
+
+function defaultWorkerSdk() {
+  return {
+    getCurrentUser: readPlatformUser,
+    createRuntime: ({ request, env }) => ({ kv: createPlatformKv(request, env) }),
+  };
+}
+
+export function createWorker({ getSdk = async () => defaultWorkerSdk() } = {}) {
   return {
     async fetch(request, env) {
       const url = new URL(request.url);

@@ -336,7 +336,14 @@ export function bootQaChrome(config, presets) {
       bar.append(shrink);
     }
     container.append(bar);
-    hoverState = { view, point, parentSteps: hit.depth, element: hit.element, canExpand: hit.canExpand };
+    hoverState = {
+      view,
+      point,
+      parentSteps: hit.depth,
+      element: hit.element,
+      canExpand: hit.canExpand,
+      expanded: hit.depth > 0,
+    };
     return hit;
   }
 
@@ -381,6 +388,9 @@ export function bootQaChrome(config, presets) {
     const viewLang = currentFrameLang(view);
     const winW = view.contentWindow?.innerWidth || 0;
     const winH = view.contentWindow?.innerHeight || 0;
+    const openOverlays = [...doc.querySelectorAll('[data-overlay]:not([hidden]):not([inert])')]
+      .filter((el) => el.getClientRects().length > 0);
+    const hasOpenOverlay = openOverlays.length > 0;
     for (const row of rows) {
       if (row.resolved) continue;
       const num = numbers.get(row.commentId);
@@ -395,8 +405,10 @@ export function bootQaChrome(config, presets) {
       if (overlayId) {
         const overlay = doc.getElementById(overlayId);
         if (!overlay || overlay.hidden || overlay.inert || !overlay.getClientRects().length) continue;
-      } else if (row.screen && state.screen && row.screen !== state.screen) {
-        continue;
+      } else {
+        // Do not render background page pins above an open modal overlay.
+        if (hasOpenOverlay) continue;
+        if (row.screen && state.screen && row.screen !== state.screen) continue;
       }
       const target = doc.getElementById(domId);
       if (!target || target.closest('[hidden],[inert]') || !target.getClientRects().length) continue;
@@ -525,6 +537,20 @@ export function bootQaChrome(config, presets) {
           await new Promise((resolve) => requestAnimationFrame(resolve));
         }
       }
+      const carouselItem = target.closest('[data-carousel-item]');
+      const carouselOwner = carouselItem?.closest('[data-carousel]');
+      if (carouselOwner && (carouselItem.hidden || !carouselItem.getClientRects().length)) {
+        const targetIndex = Number.isInteger(loc?.rowIndex) ? loc.rowIndex
+          : (carouselItem.dataset.rowIndex !== undefined ? Number(carouselItem.dataset.rowIndex) : NaN);
+        if (Number.isInteger(targetIndex)) {
+          const pageBtn = [...doc.querySelectorAll('[data-carousel-page]')].find((btn) =>
+            btn.dataset.carouselTarget === carouselOwner.id && Number(btn.dataset.carouselPage) === targetIndex);
+          if (pageBtn) {
+            pageBtn.click();
+            await new Promise((resolve) => requestAnimationFrame(resolve));
+          }
+        }
+      }
       if (token !== jumpToken) return;
       target.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
       await new Promise((resolve) => setTimeout(resolve, 180));
@@ -550,6 +576,14 @@ export function bootQaChrome(config, presets) {
       if (overlay.hidden) return;
       const point = framePoint(view, event.clientX, event.clientY);
       if (!point) { hideHoverBox(); return; }
+      // Preserve an explicitly expanded parent selection while the pointer remains inside it.
+      if (hoverState?.expanded && hoverState.view === view && hoverState.element?.isConnected) {
+        const rect = hoverState.element.getBoundingClientRect();
+        if (point.x >= rect.left && point.x <= rect.right && point.y >= rect.top && point.y <= rect.bottom) {
+          hoverState.point = point;
+          return;
+        }
+      }
       renderHoverBox(view, point, 0);
     });
     overlay.addEventListener('pointerleave', () => {
@@ -569,8 +603,9 @@ export function bootQaChrome(config, presets) {
       activate(view);
       const useHover = hoverState?.view === view ? hoverState : null;
       const point = event.detail ? framePoint(view,event.clientX,event.clientY) : null;
+      // useHover.element is already resolved at hoverState.parentSteps; pass parentSteps: 0 so we do not walk up twice.
       const located = useHover
-        ? locateComment(view, useHover.point, config, { parentSteps: useHover.parentSteps, targetElement: useHover.element })
+        ? locateComment(view, useHover.point, config, { parentSteps: 0, targetElement: useHover.element })
         : locateComment(view, point, config);
       comments.setLocation(located);
       setPicking(false);

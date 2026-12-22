@@ -83,18 +83,125 @@ function makeWire(overrides = {}) {
   };
 }
 
-test('SC1：渲染后 worker 产包在无 @xd-cell/worker-sdk 时可直接 import 且返回 503（禁止假共享）', async (t) => {
+function b64url(obj) {
+  return Buffer.from(JSON.stringify(obj)).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function makePlatformHeaders({ userId = 'u1', name = '测试甲', anonymous = false, siteId = 'site-1', siteUuid = '0123456789abcdef0123456789abcdef', slug = 'preview-test', versionId = 'ver-1', traceId = 'trace-1', overrideUserHeader } = {}) {
+  const payload = {
+    purpose: 'internal_worker_jwt',
+    anonymous,
+    sub: anonymous ? 'anonymous' : userId,
+    siteId,
+    siteUuid,
+    slug,
+    routeId: 'route-1',
+    versionId,
+    policyVersion: 1,
+    traceId,
+    env: 'prod',
+    ...(anonymous ? {} : { user: { id: userId, name, email: null, employeeStatus: 'active' } }),
+  };
+  const token = b64url({ alg: 'none', typ: 'JWT' }) + '.' + b64url(payload) + '.sig';
+  return {
+    'CF-Platform-Auth': token,
+    'CF-Platform-User': overrideUserHeader ?? (anonymous ? 'anonymous' : userId),
+    'CF-Platform-Site-Id': siteId,
+    'CF-Platform-Site-Slug': slug,
+    'CF-Platform-Version': versionId,
+    'CF-Platform-Trace-Id': traceId,
+  };
+}
+
+function makeGatewayEnv(kv, capability = 'cap-site-1') {
+  return {
+    XD_CELL_DATA_SITE_CAPABILITY: capability,
+    XD_CELL_KV_GATEWAY: {
+      async fetch(request) {
+        const auth = request.headers.get('Authorization');
+        if (auth !== 'Bearer ' + capability) {
+          return Response.json({ ok: false, error: { code: 'UNAUTHORIZED', message: 'bad cap' } }, { status: 401 });
+        }
+        const path = new URL(request.url).pathname;
+        const body = await request.json();
+        if (path === '/v1/data/site/get') {
+          const val = await kv.get(body.key, { type: body.type });
+          return Response.json({ ok: true, found: val !== null, value: val });
+        }
+        if (path === '/v1/data/site/set') {
+          await kv.put(body.key, body.value, { type: body.type });
+          return Response.json({ ok: true });
+        }
+        if (path === '/v1/data/site/list') {
+          const res = await kv.list(body);
+          return Response.json({ ok: true, ...res });
+        }
+        return Response.json({ ok: false, error: { code: 'NOT_FOUND', message: 'unknown' } }, { status: 404 });
+      },
+    },
+  };
+}
+
+test('SC1：渲染后单文件 worker 无裸依赖，default fetch 经真实平台绑定/JWT 头读写、拒匿名与伪造头、缺存储 503', async (t) => {
   const mod = await loadRenderedWorkerModule(t);
   assert.equal(typeof mod.default?.fetch, 'function');
   assert.equal(typeof mod.createWorker, 'function');
   assert.equal(typeof mod.handleComments, 'function');
 
-  const req = new Request('https://preview.invalid/api/qa-comments?pageKey=onepage-fixture-r1', { method: 'GET' });
-  const res = await mod.default.fetch(req, { ASSETS: { fetch: () => new Response(null, { status: 404 }) } });
-  assert.equal(res.status, 503);
-  assert.equal(res.headers.get('cache-control'), 'no-store');
-  const body = await res.json();
-  assert.equal(body.error, 'shared_storage_unavailable');
+  const kv = makeMemoryKv();
+  const env = { ...makeGatewayEnv(kv), ASSETS: { fetch: () => new Response(null, { status: 404 }) } };
+  const noKvEnv = { ASSETS: { fetch: () => new Response(null, { status: 404 }) } };
+
+  // No auth header -> 401
+  const rNoAuth = await mod.default.fetch(new Request('https://preview.invalid/api/qa-comments?pageKey=onepage-fixture-r1'), env);
+  assert.equal(rNoAuth.status, 401);
+
+  // Bare spoofed CF-Platform-User header without CF-Platform-Auth JWT -> 401
+  const rSpoof = await mod.default.fetch(new Request('https://preview.invalid/api/qa-comments?pageKey=onepage-fixture-r1', {
+    headers: { 'CF-Platform-User': 'spoofed-admin' },
+  }), env);
+  assert.equal(rSpoof.status, 401);
+
+  // Anonymous JWT -> 401
+  const rAnon = await mod.default.fetch(new Request('https://preview.invalid/api/qa-comments?pageKey=onepage-fixture-r1', {
+    headers: makePlatformHeaders({ anonymous: true }),
+  }), env);
+  assert.equal(rAnon.status, 401);
+
+  // Mismatched CF-Platform-User vs JWT sub -> 503
+  const rMismatch = await mod.default.fetch(new Request('https://preview.invalid/api/qa-comments?pageKey=onepage-fixture-r1', {
+    headers: makePlatformHeaders({ userId: 'u1', overrideUserHeader: 'u2' }),
+  }), env);
+  assert.equal(rMismatch.status, 503);
+
+  // Authenticated but missing gateway/capability -> 503 (no fake sharing)
+  const rNoKv = await mod.default.fetch(new Request('https://preview.invalid/api/qa-comments?pageKey=onepage-fixture-r1', {
+    headers: makePlatformHeaders({ userId: 'u1', name: '测试甲' }),
+  }), noKvEnv);
+  assert.equal(rNoKv.status, 503);
+  assert.equal(rNoKv.headers.get('cache-control'), 'no-store');
+  assert.equal((await rNoKv.json()).error, 'shared_storage_unavailable');
+
+  // Authenticated + real gateway binding -> POST & GET succeed via default.fetch (NO getSdk mock!)
+  const authHeaders = makePlatformHeaders({ userId: 'u1', name: '测试甲' });
+  const rPost = await mod.default.fetch(new Request('https://preview.invalid/api/qa-comments?pageKey=onepage-fixture-r1', {
+    method: 'POST',
+    headers: { ...authHeaders, 'Content-Type': 'application/json' },
+    body: JSON.stringify(makeWire({ id: 'comment_default_01', body: '默认产包直写验证' })),
+  }), env);
+  assert.equal(rPost.status, 200);
+  const postJson = await rPost.json();
+  assert.equal(postJson.durable, true);
+  assert.equal(postJson.comment.author.id, 'u1');
+
+  const rGet = await mod.default.fetch(new Request('https://preview.invalid/api/qa-comments?pageKey=onepage-fixture-r1', {
+    headers: makePlatformHeaders({ userId: 'u2', name: '测试乙' }),
+  }), env);
+  assert.equal(rGet.status, 200);
+  const getJson = await rGet.json();
+  assert.equal(getJson.durable, true);
+  assert.equal(getJson.comments.length, 1);
+  assert.equal(getJson.comments[0].body, '默认产包直写验证');
 });
 
 test('SC1：worker SSO 401、缺 KV 503 与非法子路径 404', async (t) => {
@@ -467,6 +574,120 @@ test('SC3 & SC1：仅非空未发送草稿触发 beforeunload，提交清空，�
   assert.equal(exported.comments.length, 1);
 });
 
+test('SC1：在途旧 GET 返回不得回滚已成功 POST 的解决状态，更新的远端版本仍正常合并', async (t) => {
+  const storageMap = new Map();
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevLocalStorage = globalThis.localStorage;
+  const prevSessionStorage = globalThis.sessionStorage;
+  const prevFetch = globalThis.fetch;
+
+  let resolveStaleGet;
+  const staleGetPromise = new Promise((resolve) => { resolveStaleGet = resolve; });
+  let getCount = 0;
+
+  globalThis.localStorage = {
+    getItem: (k) => storageMap.get(k) ?? null,
+    setItem: (k, v) => storageMap.set(k, String(v)),
+    removeItem: (k) => storageMap.delete(k),
+  };
+  globalThis.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+  globalThis.window = { addEventListener() {} };
+  globalThis.document = { hidden: false, createElement: (tag) => makeEl(tag), getElementById: () => null };
+  globalThis.fetch = async (url, init = {}) => {
+    const method = init.method || 'GET';
+    if (method === 'GET') {
+      getCount += 1;
+      if (getCount === 1) {
+        // First GET stays in flight while user resolves the comment via POST.
+        await staleGetPromise;
+        return Response.json({
+          durable: true,
+          pollIntervalMs: 60000,
+          comments: [{ ...makeWire({ id: 'race_comment_01', body: '竞态测试', resolved: false }), createdAt: 100, updatedAt: 100 }],
+        });
+      }
+      return Response.json({
+        durable: true,
+        pollIntervalMs: 60000,
+        comments: [{ ...makeWire({ id: 'race_comment_01', body: '竞态测试', resolved: false }), createdAt: 100, updatedAt: 300 }],
+      });
+    }
+    // POST succeeds immediately with authoritative updatedAt: 200
+    const body = JSON.parse(init.body);
+    return Response.json({
+      durable: true,
+      comment: { ...body, createdAt: 100, updatedAt: 200 },
+    });
+  };
+
+  t.after(() => {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.localStorage = prevLocalStorage;
+    globalThis.sessionStorage = prevSessionStorage;
+    globalThis.fetch = prevFetch;
+  });
+
+  // Seed initial local row so user can resolve it while initial GET is in flight.
+  storageMap.set('onepage-qa-queue:onepage-race-r1', JSON.stringify({
+    rows: [{
+      commentId: 'race_comment_01',
+      version: 1,
+      lang: 'cn',
+      end: 'pc',
+      screen: 'sec-1',
+      location: null,
+      text: '竞态测试',
+      resolved: false,
+      replies: [],
+      createdAt: 100,
+      updatedAt: 100,
+    }],
+    pendingIds: [],
+  }));
+
+  const fields = {
+    product: { src: 'https://preview.invalid/product/real/cn.html', contentDocument: { querySelectorAll: () => [], getElementById: () => null } },
+    comment: makeEl('textarea'),
+    comments: makeEl('form'),
+    location: makeEl('output'),
+    clear: makeEl('button'),
+    notes: makeEl('ol'),
+    export: makeEl('button'),
+    'comment-panel': makeEl('aside'),
+    'close-comments': makeEl('button'),
+    'toggle-comments': makeEl('button'),
+    'comment-count': makeEl('span'),
+  };
+  fields['toggle-comments'].setAttribute('aria-expanded', 'false');
+
+  const comments = createQaComments({
+    fields,
+    config: { fingerprint: FP_A, siteRound: 1, language: 'cn', commentApi: '/api/qa-comments', commentPageId: 'onepage-race-r1' },
+    focus: () => {},
+  });
+  t.after(() => comments.destroy());
+
+  // 1. User clicks Resolve while GET #1 is still in flight -> POST succeeds, clears pendingIds
+  const resolveBtn = fields.notes.children[0].children[1];
+  resolveBtn.dispatch('click');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(comments.getRows()[0].resolved, true);
+  assert.equal(comments.getPinNumbers().size, 0);
+
+  // 2. Now release the stale GET #1 (resolved: false, updatedAt: 100) -> MUST NOT roll back!
+  resolveStaleGet();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(comments.getRows()[0].resolved, true, '旧 GET 返回不得回滚已解决状态');
+  assert.equal(comments.getPinNumbers().size, 0, '旧 GET 返回后图钉不得复现');
+
+  // 3. Newer remote update (updatedAt: 300, resolved: false) -> MUST apply cleanly!
+  await comments.syncNow();
+  assert.equal(comments.getRows()[0].resolved, false, '更新的远端版本仍应正常合并');
+  assert.equal(comments.getPinNumbers().get('race_comment_01'), 1);
+});
+
 test('SC4：inspectRound 严格校验证书产包 API 配置并拒绝 worker-template/config/qa-comments 1 字节篡改', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'xdsite-295-tamper-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -663,7 +884,7 @@ test('SC1/SC2/SC3 Chromium：悬停蓝框、扩大父级、页面/弹窗图钉�
     await page.goto(origin + '/qa-preview/?v=' + FP_A.slice(0, 12));
     await page.locator('#product[data-locale-state=ready]').waitFor({ timeout: 20000 });
 
-    // 1. Hover blue box & expand to parent (#card-btn -> #card-wrap)
+    // 1. Hover blue box & expand to parent (#card-btn -> #card-wrap), then move mouse back over canvas!
     await page.locator('#locate').click();
     const btnBox = await page.frameLocator('#product').locator('#card-btn').boundingBox();
     await page.mouse.move(btnBox.x + btnBox.width / 2, btnBox.y + btnBox.height / 2);
@@ -671,13 +892,21 @@ test('SC1/SC2/SC3 Chromium：悬停蓝框、扩大父级、页面/弹窗图钉�
     assert.equal(await page.locator('.qa-hover-tag').textContent(), 'card-btn');
     await page.locator('.qa-expand-parent').click();
     assert.equal(await page.locator('.qa-hover-tag').textContent(), 'card-wrap');
+    // Move pointer back over #card-btn inside #card-wrap -> MUST keep card-wrap (NOT reset to card-btn)!
+    await page.mouse.move(btnBox.x + btnBox.width / 2, btnBox.y + btnBox.height / 2);
+    assert.equal(await page.locator('.qa-hover-tag').textContent(), 'card-wrap', '移回画布后必须保留扩大后的父级选区');
 
-    // Submit comment #1 on page (cn / pc)
+    // Submit comment #1 on expanded parent -> MUST save EXACTLY card-wrap (NOT card-btn, NOT grandparent sec-1-pc)!
     await page.mouse.click(btnBox.x + btnBox.width / 2, btnBox.y + btnBox.height / 2);
     await page.locator('#comment').fill('第一屏卡片意见');
     await page.locator('#comments button[type=submit]').click();
     await page.locator('.qc-pin').first().waitFor({ timeout: 5000 });
     assert.equal(await page.locator('.qc-pin').first().textContent(), '1');
+    const savedList1 = await page.evaluate(async () => {
+      const res = await fetch('/api/qa-comments?pageKey=onepage-e2e-295-r1');
+      return (await res.json()).comments;
+    });
+    assert.equal(savedList1[0].meta.location.target.domId, 'card-wrap', '提交保存的锚点 domId 必须精确为 card-wrap');
 
     // Submit clears draft -> beforeunload NOT prevented
     assert.equal(await page.evaluate(() => {
@@ -686,9 +915,10 @@ test('SC1/SC2/SC3 Chromium：悬停蓝框、扩大父级、页面/弹窗图钉�
       return ev.defaultPrevented;
     }), false, '提交后无草稿不得触发 beforeunload');
 
-    // 2. Open modal, pick #modal-inner, verify top-layer modal pin renders and hides on Escape
+    // 2. Open modal, verify background page pin hides (no occlusion), pick #modal-inner, verify top-layer modal pin renders and hides on Escape
     await page.frameLocator('#product').locator('#open-modal').click();
     await page.frameLocator('#product').locator('#modal-info:not([hidden])').waitFor({ timeout: 5000 });
+    await page.waitForFunction(() => document.querySelectorAll('.qc-pin:not(.is-modal-pin)').length === 0, null, { timeout: 5000 });
     await page.locator('#locate').click();
     const modalBox = await page.frameLocator('#product').locator('#modal-inner').boundingBox();
     await page.mouse.move(modalBox.x + modalBox.width / 2, modalBox.y + modalBox.height / 2);
