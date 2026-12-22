@@ -299,7 +299,11 @@ async function serveEPage(t) {
   // 运行时直接内联进页面：与真实 E 产物（cn/en.html 引用 js/main.js）同一驱动体系，
   // ?qa=1 时 onepage-audit-open-overlay 监听注册，懒加载经运行时完整路径完成。
   const runtimeScript = '<script>(' + runtime.toString() + ')();<' + '/script>';
-  writeFileSync(join(dir, 'en.html'), pageHtml(overlayDom('modal-en')).replace('</body>', runtimeScript + '</body>'));
+  const enHtml = pageHtml(overlayDom('modal-en'))
+    .replace('language:"cn"', 'language:"en"')
+    .replace('<p style="margin:0">base page</p>', '<p style="margin:0">base page</p><button id="btn-open" type="button" data-action="btn-open" style="position:absolute;right:0;bottom:0">Open</button>')
+    .replace('</body>', runtimeScript + '</body>');
+  writeFileSync(join(dir, 'en.html'), enHtml);
   writeFileSync(join(dir, 'half-red.png'), artBytes);
   return dir;
 }

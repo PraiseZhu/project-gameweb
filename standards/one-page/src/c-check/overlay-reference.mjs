@@ -365,6 +365,17 @@ export function judgeVectorCoverage(manifest, facts) {
   return failures;
 }
 
+export function isBlackScrimColor(backdrop, scrimAlpha) {
+  const min = MODAL_ACCEPTANCE_RULE.scrimAlpha - MODAL_ACCEPTANCE_RULE.scrimTolerance;
+  const max = MODAL_ACCEPTANCE_RULE.scrimAlpha + MODAL_ACCEPTANCE_RULE.scrimTolerance;
+  if (typeof backdrop === 'string' && backdrop.trim()) {
+    const parsed = parseCssColor(backdrop);
+    if (!parsed) return false;
+    return parsed.r === 0 && parsed.g === 0 && parsed.b === 0 && parsed.a >= min && parsed.a <= max;
+  }
+  return scrimAlpha >= min && scrimAlpha <= max;
+}
+
 /** 把一次真入口实测收成失败原因。observation.skipped 只用于页面上根本没有该触发器的像素补验。 */
 export function judgeModalAcceptance(observation) {
   if (!observation || observation.skipped || observation.plan?.deferred) return [];
@@ -377,12 +388,17 @@ export function judgeModalAcceptance(observation) {
   if (plan.missingModal) failures.push('missing-modal');
   if (!observation.hit) failures.push('opener-not-hit');
   if (observation.openedModalId !== plan.modalId) failures.push('wrong-modal');
-  if (observation.fullscreen) {
+  const hasExpected = typeof observation.expectedFullscreen === 'boolean';
+  const domFullscreen = Boolean(observation.fullscreen);
+  if (hasExpected && domFullscreen !== observation.expectedFullscreen) {
+    failures.push('fullscreen-mismatch');
+  }
+  const isFullscreen = hasExpected ? observation.expectedFullscreen : domFullscreen;
+  if (isFullscreen) {
     if (!observation.backdrop || !sameColor(observation.backdrop, MODAL_ACCEPTANCE_RULE.fullscreenBackdrop)) {
       failures.push('fullscreen-backdrop');
     }
-  } else if (!(observation.scrimAlpha >= MODAL_ACCEPTANCE_RULE.scrimAlpha - MODAL_ACCEPTANCE_RULE.scrimTolerance
-    && observation.scrimAlpha <= MODAL_ACCEPTANCE_RULE.scrimAlpha + MODAL_ACCEPTANCE_RULE.scrimTolerance)) {
+  } else if (!isBlackScrimColor(observation.backdrop, observation.scrimAlpha)) {
     failures.push('scrim');
   }
   if (!observation.layered) failures.push('content-backdrop-flattened');

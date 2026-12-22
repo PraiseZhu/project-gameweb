@@ -71,19 +71,32 @@ export function deferredOverlayObligations(check) {
   return report.deferredOverlayProofs;
 }
 
+export const OVERLAY_EXCLUSION_REASONS = Object.freeze(['unreachable-parent', 'not-target-locale', 'unreachable-modal']);
+
 /**
- * 闭环闸：属于 targets 语言的每条 deferred 义务必须在 overlayProofs 观测里有 pass 结论。
+ * 闭环闸：属于 targets 语言的每条 deferred 义务必须在 overlayProofs 观测里有 pass 结论，
+ * 或在 overlayExclusions 中有显式排除原因（unreachable-parent / not-target-locale / unreachable-modal）。
  * 缺一条或存在 fail 即拒绝——义务绝不允许静默跳过。
  */
-export function assertOverlayProofCoverage({ obligations, targets, overlayProofs }) {
+export function assertOverlayProofCoverage({ obligations, targets, overlayProofs, overlayExclusions = [] }) {
   const proofs = overlayProofs ?? [];
+  const exclusions = overlayExclusions ?? [];
   for (const row of obligations) {
     for (const lang of (row.__verifyLangs ?? obligationTargetLanguages(row, targets))) {
       const proof = proofs.find((item) => item.overlayId === row.overlayId && item.lang === lang);
-      need(proof, '外语弹窗核验义务未覆盖：' + row.overlayId + ' / ' + lang);
-      need(proof.status === 'pass', '外语弹窗像素核验未通过：' + row.overlayId + ' / ' + lang
-        + (proof.detail?.reason ? '（' + proof.detail.reason + '）' : '')
-        + (proof.detail?.differingPixels != null ? '（diff ' + proof.detail.differingPixels + ' / ' + proof.detail.effectivePixels + ' px）' : ''));
+      if (proof) {
+        need(proof.status === 'pass', '外语弹窗像素核验未通过：' + row.overlayId + ' / ' + lang
+          + (proof.detail?.reason ? '（' + proof.detail.reason + '）' : '')
+          + (proof.detail?.differingPixels != null ? '（diff ' + proof.detail.differingPixels + ' / ' + proof.detail.effectivePixels + ' px）' : ''));
+        continue;
+      }
+      const excluded = exclusions.find((item) => item.overlayId === row.overlayId && item.lang === lang);
+      if (excluded) {
+        need(excluded.status === 'excluded' && OVERLAY_EXCLUSION_REASONS.includes(excluded.reason),
+          '外语弹窗排除记录不合式：' + row.overlayId + ' / ' + lang);
+        continue;
+      }
+      need(false, '外语弹窗核验义务未覆盖：' + row.overlayId + ' / ' + lang);
     }
   }
 }
@@ -160,7 +173,7 @@ export function checkEEntry(recordPath, { expectedStage, expectedOutputVersion, 
       if (obligations.length) {
         need(Array.isArray(obligationTargets) && obligationTargets.length, '校验外语弹窗义务必须提供目标语言清单');
         const shots = readJson(root, 'browser-screenshots.json');
-        assertOverlayProofCoverage({ obligations, targets: obligationTargets, overlayProofs: shots.overlayProofs });
+        assertOverlayProofCoverage({ obligations, targets: obligationTargets, overlayProofs: shots.overlayProofs, overlayExclusions: shots.overlayExclusions });
       }
     }
     return { ok:true, manifest:{ version, ...body }, record:{ version:recordVersion, ...record } };

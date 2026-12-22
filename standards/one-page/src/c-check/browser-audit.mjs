@@ -39,7 +39,7 @@ export function planFullscreenDialogs(inventories) {
       if (screen?.role !== 'sec') continue;
       const stage = { w: screen.box?.w, h: screen.box?.h };
       const children = childrenOf(modal);
-      if (!fullscreenModal(modal, children, stage)) continue;
+      if (!fullscreenModal(modal, children, stage, childrenOf)) continue;
       const variant = String(modal.variant ?? '');
       const key = [end, screen.id, variant].join('\n');
       const group = groups.get(key) ?? { end, screenId: screen.id, variant, targets: new Map() };
@@ -2350,16 +2350,21 @@ export async function auditOverlayReference({ page, context, overlayRef, hostScr
   }
   const expectedW = overlayRef.frameWidth;
   const expectedH = overlayRef.frameHeight;
+  const overlayMeta = (meta?.nodes ?? []).find((row) => row.domId === overlayRef.overlayId && row.end === overlayRef.end);
+  const expectedFullscreen = overlayMeta ? overlayMeta.fullscreen === true : geometry.fullscreen;
+  if (overlayMeta && geometry.fullscreen !== expectedFullscreen) {
+    add('D04', target + ':fullscreen-mismatch', false, { expectedFullscreen, domFullscreen: geometry.fullscreen });
+  }
   const geometryOk = Math.abs(geometry.width - expectedW) <= 1 && Math.abs(geometry.height - expectedH) <= 1
     && Math.abs(geometry.x - Math.max(0, (overlayRef.viewport.width - expectedW) / 2)) <= 2
-    && (!geometry.fullscreen ? Math.abs(geometry.y - Math.max(0, (overlayRef.viewport.height - expectedH) / 2)) <= 2
+    && (!expectedFullscreen ? Math.abs(geometry.y - Math.max(0, (overlayRef.viewport.height - expectedH) / 2)) <= 2
       : geometry.y >= -2 && geometry.y <= 2);
   add('D04', target + ':geometry', geometryOk, {
     expected: { width: expectedW, height: expectedH },
     actual: { x: geometry.x, y: geometry.y, width: geometry.width, height: geometry.height },
-    fullscreen: geometry.fullscreen });
+    fullscreen: expectedFullscreen, domFullscreen: geometry.fullscreen });
   const placement = overlayPlacement({ frameWidth: expectedW, frameHeight: expectedH,
-    viewport: overlayRef.viewport, fullscreen: geometry.fullscreen });
+    viewport: overlayRef.viewport, fullscreen: expectedFullscreen });
   // 外语分流弹窗（foreign-target）像素核验延后到 E（issue #251 后续批）：外语文字
   // 只在对应语言页有正确字体与文案语境；基础语言页上字形必然回落系统字体，
   // liveTextProof 的元素盒遮罩验证会炸，且即使遮住文字区，遮罩外围的笔画出血/字距
@@ -2415,7 +2420,7 @@ export async function auditOverlayReference({ page, context, overlayRef, hostScr
       liveTextError: liveTextError ?? undefined,
       figmaReferenceSha256: overlayRef.sha256, referenceSha256: overlayRef.sha256,
       referencePath: overlayRef.path ?? null, viewport: overlayRef.viewport,
-      placement, fullscreen: geometry.fullscreen, geometryOk,
+      placement, fullscreen: expectedFullscreen, domFullscreen: geometry.fullscreen, geometryOk,
       reason: routed
         ? '外语分流弹窗只在对应语言页具备真实字体与文案语境，C3 完成结构核验，像素核验移交 E'
         : liveTextError
@@ -2427,13 +2432,13 @@ export async function auditOverlayReference({ page, context, overlayRef, hostScr
     return results;
   }
   const overlayScreenshot = await page.screenshot({ animations: 'allow', scale: 'css' });
-  const composite = compositeOverlayReference({ baseScreenshot: geometry.fullscreen ? null : baseScreenshot,
-    overlayPng: overlayRef.reference, placement, viewport: overlayRef.viewport, fullscreen: geometry.fullscreen });
+  const composite = compositeOverlayReference({ baseScreenshot: expectedFullscreen ? null : baseScreenshot,
+    overlayPng: overlayRef.reference, placement, viewport: overlayRef.viewport, fullscreen: expectedFullscreen });
   liveText = await liveTextProof(page, context, { ...overlayRef, overlayNodeId: overlayRef.nodeId, nodeId: null }, meta);
   const compositeSha = createHash('sha256').update(composite).digest('hex');
   const overlayProof = { overlayId: overlayRef.overlayId, languages: overlayRef.languages, verifyIn: overlayRef.verifyIn,
-    figmaReferenceSha256: overlayRef.sha256, baseScreenshotSha256: geometry.fullscreen ? null : createHash('sha256').update(baseScreenshot).digest('hex'),
-    placement, fullscreen: geometry.fullscreen, compositeSha256: compositeSha, lazy };
+    figmaReferenceSha256: overlayRef.sha256, baseScreenshotSha256: expectedFullscreen ? null : createHash('sha256').update(baseScreenshot).digest('hex'),
+    placement, fullscreen: expectedFullscreen, domFullscreen: geometry.fullscreen, compositeSha256: compositeSha, lazy };
   screenshots.push(...await capture({ ...overlayRef, reference: composite, sha256: compositeSha,
     local: [], textMasks: [], approved: [], requiredLocal: [], hiddenOverlays: [], skippedLocal: [] },
     overlayScreenshot, { ...ready, chromium, liveText, overlayProof }, results));
@@ -2638,6 +2643,8 @@ export async function probeModalEntry(page, row, meta, viewport) {
   }
   await page.keyboard.press('Escape').catch(() => {});
   await page.keyboard.press('Escape').catch(() => {});
+  const modalMeta = (meta?.nodes ?? []).find((item) => item.domId === row.modalId && (!row.end || item.end === row.end));
+  const expectedFullscreen = modalMeta ? modalMeta.fullscreen === true : undefined;
   return {
     plan: row,
     hit: opened.hit,
@@ -2645,6 +2652,7 @@ export async function probeModalEntry(page, row, meta, viewport) {
     scrimAlpha: measured.scrimAlpha,
     backdrop: measured.backdrop,
     fullscreen: measured.fullscreen,
+    ...(expectedFullscreen !== undefined ? { expectedFullscreen } : {}),
     layered: measured.layered,
     closeOwnSize: { layoutScale: measured.layoutScale, closeScale: measured.closeScale, closeInsideLayout: measured.closeInside },
     close, escape, backdropDismiss, nested,
@@ -3052,9 +3060,10 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
                             && Math.abs(widthVar - layoutBox.width) / Math.max(1, widthVar) < 0.05 || widthVar >= innerWidth - 2,
                         };
                       }
+                      const rgbOk = parts.length >= 3 && Number(parts[0]) === 0 && Number(parts[1]) === 0 && Number(parts[2]) === 0;
                       return { domFullscreen: node.classList.contains('overlay-fullscreen') && !node.hidden,
                         close: Boolean(box?.width), gap: box ? innerWidth - box.right : null, expected,
-                        scrim: alpha >= 0.55 && alpha <= 0.65, alpha, backdrop: color, contentPosition,
+                        scrim: rgbOk && alpha >= 0.55 && alpha <= 0.65, alpha, backdrop: color, contentPosition,
                         scrimCovers: own.width >= innerWidth - 1 && own.height >= innerHeight - 1 };
                     }) : null;
                     if (measured) {

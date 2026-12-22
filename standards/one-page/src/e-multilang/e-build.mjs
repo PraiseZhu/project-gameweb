@@ -603,6 +603,7 @@ export async function runEBuild(options = {}) {
     const observations = {};
     const screenshots = [];
     const overlayProofs = [];
+    const overlayExclusions = [];
     try {
       const context = await browser.newContext({ serviceWorkers:'block' });
       try {
@@ -851,6 +852,11 @@ export async function runEBuild(options = {}) {
             } });
           for (const [path, bytes] of artifactFiles) write(scratch, path, bytes);
           for (const proof of proofs) {
+            if (proof.status === 'excluded') {
+              overlayExclusions.push({ lang: locale.lang, overlayId: proof.overlayId, end: proof.detail.end, nodeId: proof.detail.nodeId,
+                status: 'excluded', reason: proof.detail.exclusionReason, detail: proof.detail });
+              continue;
+            }
             overlayProofs.push({ lang: locale.lang, overlayId: proof.overlayId, end: proof.detail.end, nodeId: proof.detail.nodeId,
               status: proof.status, figmaReferenceSha256: proof.detail.figmaReferenceSha256,
               compositeSha256: proof.detail.compositeSha256 ?? null, fingerprint: proof.detail.fingerprint ?? null,
@@ -860,10 +866,10 @@ export async function runEBuild(options = {}) {
           }
         }
       }
-      // 闭环闸：属于本批 targets 的每条义务必须已有 pass 结论，缺一条即 build 失败。
-      if (!options.diagnose) assertOverlayProofCoverage({ obligations: visibilityFilteredObligations, targets, overlayProofs });
+      // 闭环闸：属于本批 targets 的每条义务必须已有 pass 结论或显式排除原因，缺一条即 build 失败。
+      if (!options.diagnose) assertOverlayProofCoverage({ obligations: visibilityFilteredObligations, targets, overlayProofs, overlayExclusions });
       else {
-        try { assertOverlayProofCoverage({ obligations: visibilityFilteredObligations, targets, overlayProofs }); }
+        try { assertOverlayProofCoverage({ obligations: visibilityFilteredObligations, targets, overlayProofs, overlayExclusions }); }
         catch (coverageError) {
           diagnostics.push({ lang: null, phase: 'overlay-coverage', message: String(coverageError?.message ?? coverageError).slice(0, 500) });
         }
@@ -889,7 +895,8 @@ export async function runEBuild(options = {}) {
     write(scratch, 'locale-adjustments.json', json(Object.fromEntries(locales.map(({ lang, lists, locked }) => [lang, { locks:locked, adjustments:lists.adjustments }]))));
     write(scratch, 'browser-checks.json', json(observations));
     write(scratch, 'browser-screenshots.json', json({ rule:E_BROWSER_RULE, reportSha256:byteDigest(Buffer.from(json(observations))), screenshots,
-      ...(overlayProofs.length ? { overlayProofs } : {}) }));
+      ...(overlayProofs.length ? { overlayProofs } : {}),
+      ...(overlayExclusions.length ? { overlayExclusions } : {}) }));
     const files = fileHashes(scratch);
     for (const [path, hash] of Object.entries(meta.files)) if (path !== 'page/css/locales.css' && path !== 'page/js/main.js') need(equal(files[path], hash), '批准成品被改动：' + path);
     const body = { schema:E_SCHEMA, scopeVersion:options.scopeVersion, baseLanguage:meta.baseLanguage, targets, inputs, exports, files };

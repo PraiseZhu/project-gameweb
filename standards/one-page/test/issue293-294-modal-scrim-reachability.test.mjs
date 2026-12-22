@@ -1,0 +1,506 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createRequire } from 'node:module';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { createSafeStaticServer } from '../../stop1-figma-pixel/tool/src/safe-server.mjs';
+import { launchChromium, resolveModule } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
+import { skipWithoutPlaywright } from './helpers/env.mjs';
+import { buildPage, fullscreenModal, hasOpaqueFill } from '../src/c-page-render.mjs';
+import { planFullscreenDialogs } from '../src/c-check/browser-audit.mjs';
+import {
+  collectModalAcceptancePlan,
+  compositeOverlayReference,
+  isBlackScrimColor,
+  judgeModalAcceptance,
+  reachableModalIds,
+} from '../src/c-check/overlay-reference.mjs';
+import { assertOverlayProofCoverage } from '../src/e-multilang/e-check.mjs';
+import { measureOverlayProofs } from '../src/e-multilang/overlay-proof.mjs';
+
+const stage = { x: 0, y: 0, w: 1920, h: 1080 };
+const opaqueFill = (opacity = 1, a = 1) => ({ type: 'SOLID', color: { r: 0.04, g: 0.04, b: 0.06, a }, opacity, visible: true });
+
+function loadPng() {
+  const path = resolveModule('pngjs');
+  return createRequire(path)(path).PNG;
+}
+
+function solidPng(width, height, [r, g, b, a]) {
+  const PNG = loadPng();
+  const img = new PNG({ width, height });
+  for (let i = 0; i < width * height; i += 1) {
+    const at = i * 4;
+    img.data[at] = r;
+    img.data[at + 1] = g;
+    img.data[at + 2] = b;
+    img.data[at + 3] = a;
+  }
+  return PNG.sync.write(img);
+}
+
+// ── #293: 透明全画布框 vs 真全屏实底判定 ──────────────────────────────────
+
+test('#293 fullscreenModal: 透明全画布框与仅含 ref/背景 的框不得判为全屏实底', () => {
+  const transparentFrame = { role: 'modal', parentBox: stage, box: stage };
+  assert.equal(hasOpaqueFill(transparentFrame), false);
+  assert.equal(fullscreenModal(transparentFrame, [], stage), false);
+
+  const translucentFrame = { role: 'modal', parentBox: stage, box: stage, style: { fills: [opaqueFill(0.6, 1)] } };
+  assert.equal(fullscreenModal(translucentFrame, [], stage), false);
+
+  const hiddenFillFrame = { role: 'modal', parentBox: stage, box: stage, style: { fills: [{ ...opaqueFill(1, 1), visible: false }] } };
+  assert.equal(fullscreenModal(hiddenFillFrame, [], stage), false);
+
+  const refOnlyBg = [{ role: 'bg', why: 'ref', parentBox: { x: 0, y: 0, w: 1920, h: 1080 }, style: { fills: [opaqueFill(1, 1)] } }];
+  assert.equal(fullscreenModal(transparentFrame, refOnlyBg, stage), false);
+
+  const translucentBg = [{ role: 'bg', parentBox: { x: 0, y: 0, w: 1920, h: 1080 }, style: { fills: [opaqueFill(0.6, 1)] } }];
+  assert.equal(fullscreenModal(transparentFrame, translucentBg, stage), false);
+});
+
+test('#293 fullscreenModal: 不透明填充、非 ref 满铺不透明背景或明确全屏导航语义判为全屏实底', () => {
+  const opaqueFrame = { role: 'modal', parentBox: stage, box: stage, style: { fills: [opaqueFill(1, 1)] } };
+  assert.equal(hasOpaqueFill(opaqueFrame), true);
+  assert.equal(fullscreenModal(opaqueFrame, [], stage), true);
+
+  const nonRefOpaqueBg = [{ role: 'bg', parentBox: { x: 0, y: 0, w: 1920, h: 1080 }, style: { fills: [opaqueFill(1, 1)] } }];
+  const transparentFrame = { role: 'modal', parentBox: stage, box: stage };
+  assert.equal(fullscreenModal(transparentFrame, nonRefOpaqueBg, stage), true);
+
+  const navGroup = { id: 'nav-group', layout: { layoutMode: 'VERTICAL', itemSpacing: 16 } };
+  const closeBtn = { id: 'close-btn', action: { type: 'close-modal' } };
+  const navItems = [
+    { id: 'go-1', action: { type: 'go-section' } },
+    { id: 'go-2', action: { type: 'go-section' } },
+  ];
+  assert.equal(fullscreenModal(transparentFrame, [closeBtn, navGroup], stage, (n) => n === navGroup ? navItems : []), true);
+  assert.equal(fullscreenModal(transparentFrame, [closeBtn, navGroup], stage, (n) => n === navGroup ? navItems.slice(0, 1) : []), false);
+});
+
+test('#293 planFullscreenDialogs 排除透明全画布普通弹窗，保留真全屏实底弹窗', () => {
+  const inventory = {
+    nodes: [
+      { id: 'sec', scope: 'page', role: 'sec', type: 'FRAME', parentId: null, box: stage },
+      { id: 'open-normal', scope: 'page', role: 'btn', type: 'FRAME', parentId: 'sec', box: stage,
+        action: { type: 'open-modal', targets: [{ id: 'modal-normal', scope: 'modal:normal' }] } },
+      { id: 'open-full', scope: 'page', role: 'btn', type: 'FRAME', parentId: 'sec', box: stage,
+        action: { type: 'open-modal', targets: [{ id: 'modal-full', scope: 'modal:full' }] } },
+      { id: 'modal-normal', scope: 'modal:normal', role: 'modal', type: 'FRAME', parentId: null, box: stage, parentBox: stage },
+      { id: 'modal-full', scope: 'modal:full', role: 'modal', type: 'FRAME', parentId: null, box: stage, parentBox: stage,
+        style: { fills: [opaqueFill(1, 1)] } },
+    ],
+    attachments: { modals: [{ id: 'normal', nodes: [] }, { id: 'full', nodes: [] }] },
+  };
+  const groups = planFullscreenDialogs({ pc: inventory });
+  const targetIds = groups.flatMap((g) => g.targets.map((t) => t.targetNodeId));
+  assert.deepEqual(targetIds, ['modal-full']);
+});
+
+test('#293 isBlackScrimColor 与 judgeModalAcceptance 校验黑色 0.55–0.65 并防 DOM 全屏自证', () => {
+  assert.equal(isBlackScrimColor('rgba(0, 0, 0, 0.6)'), true);
+  assert.equal(isBlackScrimColor('rgba(0, 0, 0, 0.55)'), true);
+  assert.equal(isBlackScrimColor('rgba(0, 0, 0, 0.65)'), true);
+  assert.equal(isBlackScrimColor('rgba(0, 0, 0, 0.54)'), false);
+  assert.equal(isBlackScrimColor('rgba(0, 0, 0, 0.66)'), false);
+  assert.equal(isBlackScrimColor('rgb(0, 0, 0)'), false);
+  assert.equal(isBlackScrimColor('rgba(10, 11, 16, 0.6)'), false);
+
+  const base = {
+    plan: { modalId: 'modal-normal' },
+    hit: true,
+    openedModalId: 'modal-normal',
+    layered: true,
+    closeOwnSize: { layoutScale: 1, closeScale: 1, closeInsideLayout: false },
+    close: { hasControl: true, closed: true, residual: { hidden: true, visible: false, locked: false } },
+    escape: { closed: true, residual: { hidden: true, visible: false, locked: false } },
+    backdropDismiss: { applicable: true, closed: true, residual: { hidden: true, visible: false, locked: false } },
+  };
+  assert.deepEqual(judgeModalAcceptance({
+    ...base, expectedFullscreen: false, fullscreen: false, backdrop: 'rgba(0, 0, 0, 0.6)', scrimAlpha: 0.6,
+  }), []);
+  const spoofedFullscreen = judgeModalAcceptance({
+    ...base, expectedFullscreen: false, fullscreen: true, backdrop: 'rgb(10, 11, 16)', scrimAlpha: 1,
+  });
+  assert.ok(spoofedFullscreen.includes('fullscreen-mismatch'));
+  assert.ok(spoofedFullscreen.includes('scrim'));
+  const wrongColorScrim = judgeModalAcceptance({
+    ...base, expectedFullscreen: false, fullscreen: false, backdrop: 'rgba(10, 11, 16, 0.6)', scrimAlpha: 0.6,
+  });
+  assert.ok(wrongColorScrim.includes('scrim'));
+  const missingFullscreenClass = judgeModalAcceptance({
+    ...base, expectedFullscreen: true, fullscreen: false, backdrop: 'rgb(10, 11, 16)', scrimAlpha: 1,
+  });
+  assert.ok(missingFullscreenClass.includes('fullscreen-mismatch'));
+});
+
+test('#293 BASE_CSS 保留透明框点透关闭与通用关闭按钮锚定', () => {
+  const renderSource = readFileSync(new URL('../src/c-page-render.mjs', import.meta.url), 'utf8');
+  assert.match(renderSource, /\.overlay:not\(\.overlay-fullscreen\)>\.overlay-content\{pointer-events:none\}/);
+  assert.match(renderSource, /\.overlay:not\(\.overlay-fullscreen\)>\.overlay-content>\.overlay-layout\{[^}]*pointer-events:none/);
+  assert.match(renderSource, /\.overlay > \[data-dialog-close\]\{position:absolute;/);
+});
+
+test('#293 compositeOverlayReference: 非全屏按底图*0.4+参考alpha合成，全屏用 #0a0b10', { skip: skipWithoutPlaywright() }, () => {
+  const PNG = loadPng();
+  const base = solidPng(4, 4, [200, 100, 50, 255]);
+  const overlay = solidPng(4, 4, [0, 0, 0, 0]);
+  const scrimOut = PNG.sync.read(compositeOverlayReference({
+    baseScreenshot: base, overlayPng: overlay, placement: { x: 0, y: 0 }, viewport: { width: 4, height: 4 }, fullscreen: false,
+  }));
+  assert.deepEqual([...scrimOut.data.slice(0, 4)], [80, 40, 20, 255]);
+  const fullOut = PNG.sync.read(compositeOverlayReference({
+    baseScreenshot: null, overlayPng: overlay, placement: { x: 0, y: 0 }, viewport: { width: 4, height: 4 }, fullscreen: true,
+  }));
+  assert.deepEqual([...fullOut.data.slice(0, 4)], [0x0a, 0x0b, 0x10, 255]);
+});
+
+// ── #294: 多语言弹窗可达性闭包与显式排除 ──────────────────────────────────
+
+function multilangReachabilityFixture() {
+  const modal = (id) => ({ role: 'modal', domId: 'modal-' + id, nodeId: id, end: 'pc' });
+  const btn = (id, ancestors = []) => ({ role: 'btn', domId: id, nodeId: 'n-' + id, end: 'pc', ancestors, module: 'sec' });
+  const meta = {
+    baseLanguage: 'cn',
+    ends: ['pc'],
+    nodes: [
+      { role: 'sec', domId: 'sec', nodeId: 'sec', end: 'pc' },
+      btn('open-shared-jp', []),
+      btn('open-jp-child', ['shared-jp']),
+      btn('open-orphan-child', ['orphan-parent']),
+      modal('shared-jp'),
+      modal('jp-child'),
+      modal('orphan-parent'),
+      modal('orphan-child'),
+    ],
+  };
+  const configFor = (language) => ({
+    language,
+    actions: {
+      'open-shared-jp': { type: 'open-modal', langTargets: { jp: 'modal-shared-jp' } },
+      'open-jp-child': { type: 'open-modal', targets: ['modal-jp-child'] },
+      'open-orphan-child': { type: 'open-modal', targets: ['modal-orphan-child'] },
+    },
+  });
+  return { meta, configFor };
+}
+
+test('#294 reachableModalIds: 仅目标语种可达的嵌套子弹窗与全站不可达父子链准确分流', () => {
+  const { meta, configFor } = multilangReachabilityFixture();
+  const jpReach = reachableModalIds(meta, configFor('jp'), null, 'pc');
+  const enReach = reachableModalIds(meta, configFor('en'), null, 'pc');
+  assert.equal(jpReach.has('modal-shared-jp'), true);
+  assert.equal(jpReach.has('modal-jp-child'), true);
+  assert.equal(jpReach.has('modal-orphan-parent'), false);
+  assert.equal(jpReach.has('modal-orphan-child'), false);
+  assert.equal(enReach.has('modal-shared-jp'), false);
+  assert.equal(enReach.has('modal-jp-child'), false);
+  assert.equal(enReach.has('modal-orphan-child'), false);
+
+  const enPlan = collectModalAcceptancePlan(meta, configFor('en'));
+  const childRow = enPlan.find((row) => row.modalId === 'modal-jp-child');
+  assert.equal(childRow.unreachableParent, true);
+});
+
+test('#294 assertOverlayProofCoverage 兼容 overlayExclusions 并拒绝未覆盖/非法排除', () => {
+  const obligations = [
+    { overlayId: 'modal-jp-child', verifyOn: ['jp', 'en'], languages: ['jp', 'en'] },
+  ];
+  assert.doesNotThrow(() => assertOverlayProofCoverage({
+    obligations,
+    targets: ['jp', 'en'],
+    overlayProofs: [{ overlayId: 'modal-jp-child', lang: 'jp', status: 'pass' }],
+    overlayExclusions: [{ overlayId: 'modal-jp-child', lang: 'en', status: 'excluded', reason: 'unreachable-parent' }],
+  }));
+  assert.throws(() => assertOverlayProofCoverage({
+    obligations,
+    targets: ['jp', 'en'],
+    overlayProofs: [{ overlayId: 'modal-jp-child', lang: 'jp', status: 'pass' }],
+    overlayExclusions: [],
+  }), /未覆盖/);
+  assert.throws(() => assertOverlayProofCoverage({
+    obligations,
+    targets: ['jp', 'en'],
+    overlayProofs: [{ overlayId: 'modal-jp-child', lang: 'jp', status: 'pass' }],
+    overlayExclusions: [{ overlayId: 'modal-jp-child', lang: 'en', status: 'excluded', reason: 'dom-missing' }],
+  }), /不合式/);
+});
+
+test('#293+#294 浏览器回归: 透明全画布框遮罩/点击关闭/Esc/嵌套/关闭按钮不缩放，E 分流与可达缺失入口必败', { skip: skipWithoutPlaywright() }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'onepage-293-294-'));
+  const { browser } = await launchChromium();
+  try {
+    const html = `<!doctype html><html><head><meta charset="utf-8"><style>
+      html,body{margin:0;width:100%;height:100%}
+      .overlay{position:fixed;inset:0;margin:0;width:auto;min-height:0;display:grid;place-items:center;z-index:50;background:rgba(0,0,0,.6)}
+      .overlay:not(.overlay-fullscreen)>.overlay-content{pointer-events:none;position:relative;display:grid;max-height:100dvh;overflow:auto;z-index:1}
+      .overlay:not(.overlay-fullscreen)>.overlay-content>.overlay-layout{display:grid;position:relative;width:400px;height:300px;pointer-events:none}
+      .overlay:not(.overlay-fullscreen)>.overlay-content>.overlay-layout>.module{grid-area:1/1}
+      .overlay:not(.overlay-fullscreen)>.overlay-content>.overlay-layout>.module:not(.overlay-backdrop){pointer-events:auto}
+      .overlay>[data-dialog-close]{position:absolute;z-index:4;top:16px;right:16px;transform:none;flex-shrink:0}
+      [hidden]{display:none!important}
+      .card{width:160px;height:120px;margin:auto;background:#334466}
+    </style></head><body>
+      <div data-device="pc">
+        <button id="open-a">Open A</button>
+        <div id="modal-a" class="overlay" data-overlay data-dismiss-backdrop hidden inert>
+          <button id="close-a" data-dialog-close>X</button>
+          <div class="overlay-content"><div class="overlay-layout">
+            <div class="module card"><button id="open-b">Open B</button></div>
+          </div></div>
+        </div>
+        <div id="modal-b" class="overlay" style="z-index:60" data-overlay data-dismiss-backdrop hidden inert>
+          <div class="overlay-content"><div class="overlay-layout"><div class="module card">Child</div></div></div>
+        </div>
+      </div>
+      <script>
+        window.OnePageConfig = {
+          language: 'en',
+          actions: {
+            'open-a': { type: 'open-modal', targets: ['modal-a'] },
+            'open-b': { type: 'open-modal', targets: ['modal-b'] },
+            'open-a-missing': { type: 'open-modal', targets: ['modal-a'] },
+            'open-orphan-child': { type: 'open-modal', targets: ['modal-orphan-child'] }
+          }
+        };
+        const show = (id) => { const el = document.getElementById(id); el.hidden = false; el.inert = false; document.documentElement.classList.add('is-locked'); };
+        const hide = (id) => { const el = document.getElementById(id); el.hidden = true; el.inert = true; if (![...document.querySelectorAll('[data-overlay]')].some(x => !x.hidden)) document.documentElement.classList.remove('is-locked'); };
+        document.getElementById('open-a').onclick = () => show('modal-a');
+        document.getElementById('open-b').onclick = () => show('modal-b');
+        document.getElementById('close-a').onclick = () => hide('modal-a');
+        document.getElementById('modal-a').onclick = (e) => { if (e.target === e.currentTarget) hide('modal-a'); };
+        document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { if (!document.getElementById('modal-b').hidden) hide('modal-b'); else hide('modal-a'); } });
+        window.addEventListener('onepage-audit-open-overlay', (e) => show(e.detail));
+      </script>
+    </body></html>`;
+    writeFileSync(join(dir, 'en.html'), html);
+
+    const context = await browser.newContext({ viewport: { width: 400, height: 300 } });
+    const page = await context.newPage();
+    await page.setContent(html);
+    await page.click('#open-a');
+    assert.equal(await page.locator('#modal-a').isVisible(), true);
+    const bg = await page.locator('#modal-a').evaluate((el) => getComputedStyle(el).backgroundColor);
+    assert.equal(isBlackScrimColor(bg), true, 'expected 60% black scrim, got ' + bg);
+    const closeInfo = await page.locator('#modal-a').evaluate((el) => {
+      const close = el.querySelector('[data-dialog-close]');
+      const layout = el.querySelector('.overlay-layout');
+      return { inside: Boolean(layout?.contains(close)), transform: getComputedStyle(close).transform };
+    });
+    assert.equal(closeInfo.inside, false);
+    assert.equal(closeInfo.transform, 'none');
+    await page.mouse.click(10, 10);
+    assert.equal(await page.locator('#modal-a').isVisible(), false);
+    assert.equal(await page.evaluate(() => document.documentElement.classList.contains('is-locked')), false);
+    await page.click('#open-a');
+    await page.setViewportSize({ width: 400, height: 260 });
+    assert.equal(await page.locator('#modal-a').isVisible(), true);
+    await page.click('#open-b');
+    assert.equal(await page.locator('#modal-b').isVisible(), true);
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('#modal-b').isVisible(), false);
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('#modal-a').isVisible(), false);
+    assert.equal(await page.evaluate(() => document.documentElement.classList.contains('is-locked')), false);
+    await context.close();
+
+    const meta = {
+      baseLanguage: 'cn',
+      ends: ['pc'],
+      nodes: [
+        { role: 'sec', domId: 'sec', nodeId: 'sec', end: 'pc' },
+        { role: 'btn', domId: 'open-a', nodeId: 'n-open-a', end: 'pc', ancestors: [], module: 'sec' },
+        { role: 'btn', domId: 'open-a-missing', nodeId: 'n-open-a-missing', end: 'pc', ancestors: [], module: 'sec' },
+        { role: 'btn', domId: 'open-orphan-child', nodeId: 'n-open-orphan', end: 'pc', ancestors: ['orphan-parent'], module: 'sec' },
+        { role: 'modal', domId: 'modal-a', nodeId: 'modal-a', end: 'pc', fullscreen: false },
+        { role: 'modal', domId: 'modal-orphan-parent', nodeId: 'orphan-parent', end: 'pc', fullscreen: false },
+        { role: 'modal', domId: 'modal-orphan-child', nodeId: 'orphan-child', end: 'pc', fullscreen: false },
+      ],
+    };
+    const orphanEntry = {
+      overlayId: 'modal-orphan-child', end: 'pc', nodeId: 'orphan-child', languages: ['jp'],
+      viewport: { width: 400, height: 300 }, figmaReferenceSha256: '0'.repeat(64), reference: solidPng(400, 300, [0, 0, 0, 0]),
+    };
+    const proofs = await measureOverlayProofs({
+      browser, pageRoot: dir, lang: 'en', deferredEntries: [orphanEntry], meta, write: () => 'unused.png',
+    });
+    assert.equal(proofs.length, 1);
+    assert.equal(proofs[0].status, 'excluded');
+    assert.equal(proofs[0].detail.exclusionReason, 'unreachable-parent');
+  } finally {
+    await browser.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('#293 生产 buildPage 端到端 Chromium: 透明全画布普通弹窗 60% 遮罩像素+点透关闭，真全屏不透明实底 #0a0b10+锚点关闭', { skip: skipWithoutPlaywright() }, async (t) => {
+  const pcStage = { x: 0, y: 0, w: 1920, h: 1080 };
+  const baseRgb = { r: 220, g: 120, b: 80 };
+  const baseFill = { type: 'SOLID', color: { r: baseRgb.r / 255, g: baseRgb.g / 255, b: baseRgb.b / 255, a: 1 }, opacity: 1, visible: true };
+  const cardFill = { type: 'SOLID', color: { r: 0.2, g: 0.3, b: 0.5, a: 1 }, opacity: 1, visible: true };
+  const fullFill = { type: 'SOLID', color: { r: 0x0a / 255, g: 0x0b / 255, b: 0x10 / 255, a: 1 }, opacity: 1, visible: true };
+  const closeFill = { type: 'SOLID', color: { r: 0.9, g: 0.9, b: 0.9, a: 1 }, opacity: 1, visible: true };
+
+  const makeBox = (x, y, w, h) => ({ x, y, w, h });
+  const det = { status: 'determined', visible: true, designVisible: true };
+  const inventory = {
+    nodes: [
+      { ...det, id: 'sec-1', scope: 'page', role: 'sec', name: 'sec/1', type: 'FRAME', parentId: null, ancestorIds: [],
+        box: pcStage, pageBox: pcStage, parentBox: pcStage, style: { fills: [baseFill] } },
+      { ...det, id: 'open-normal', scope: 'page', role: 'btn', name: 'btn/normal', label: 'Open Normal', type: 'FRAME',
+        parentId: 'sec-1', ancestorIds: ['sec-1'],
+        box: makeBox(80, 80, 200, 60), pageBox: makeBox(80, 80, 200, 60), parentBox: makeBox(80, 80, 200, 60),
+        action: { type: 'open-modal', targets: [{ id: 'modal-normal', scope: 'modal:normal' }] },
+        style: { fills: [cardFill] } },
+      { ...det, id: 'open-full', scope: 'page', role: 'btn', name: 'btn/full', label: 'Open Full', type: 'FRAME',
+        parentId: 'sec-1', ancestorIds: ['sec-1'],
+        box: makeBox(320, 80, 200, 60), pageBox: makeBox(320, 80, 200, 60), parentBox: makeBox(320, 80, 200, 60),
+        action: { type: 'open-modal', targets: [{ id: 'modal-full', scope: 'modal:full' }] },
+        style: { fills: [cardFill] } },
+    ],
+    relations: [],
+    attachments: {
+      modals: [
+        {
+          id: 'normal',
+          nodes: [
+            { ...det, id: 'modal-normal', scope: 'modal:normal', role: 'modal', name: 'modal/normal', type: 'FRAME',
+              parentId: null, ancestorIds: [], box: pcStage, pageBox: pcStage, parentBox: pcStage },
+            { ...det, id: 'normal-card', scope: 'modal:normal', role: 'panel', name: 'card', type: 'FRAME',
+              parentId: 'modal-normal', ancestorIds: ['modal-normal'],
+              box: makeBox(660, 340, 600, 400), pageBox: makeBox(660, 340, 600, 400), parentBox: makeBox(660, 340, 600, 400),
+              style: { fills: [cardFill] } },
+            { ...det, id: 'normal-close', scope: 'modal:normal', role: 'btn', name: 'btn/close', label: 'Close', type: 'FRAME',
+              parentId: 'modal-normal', ancestorIds: ['modal-normal'],
+              box: makeBox(1820, 40, 60, 60), pageBox: makeBox(1820, 40, 60, 60), parentBox: makeBox(1820, 40, 60, 60),
+              action: { type: 'close-modal', targets: [{ id: 'modal-normal', scope: 'modal:normal' }] }, style: { fills: [closeFill] } },
+          ],
+        },
+        {
+          id: 'full',
+          nodes: [
+            { ...det, id: 'modal-full', scope: 'modal:full', role: 'modal', name: 'modal/full', type: 'FRAME',
+              parentId: null, ancestorIds: [], box: pcStage, pageBox: pcStage, parentBox: pcStage,
+              style: { fills: [fullFill] } },
+            { ...det, id: 'full-card', scope: 'modal:full', role: 'panel', name: 'card', type: 'FRAME',
+              parentId: 'modal-full', ancestorIds: ['modal-full'],
+              box: makeBox(660, 340, 600, 400), pageBox: makeBox(660, 340, 600, 400), parentBox: makeBox(660, 340, 600, 400),
+              style: { fills: [cardFill] } },
+            { ...det, id: 'full-close', scope: 'modal:full', role: 'btn', name: 'btn/close', label: 'Close', type: 'FRAME',
+              parentId: 'modal-full', ancestorIds: ['modal-full'],
+              box: makeBox(1820, 40, 60, 60), pageBox: makeBox(1820, 40, 60, 60), parentBox: makeBox(1820, 40, 60, 60),
+              action: { type: 'close-modal', targets: [{ id: 'modal-full', scope: 'modal:full' }] }, style: { fills: [closeFill] } },
+          ],
+        },
+      ],
+    },
+  };
+
+  const built = buildPage({
+    baseLanguage: 'cn',
+    ends: ['pc'],
+    inventories: { pc: inventory },
+    manifest: { assets: [], fonts: [] },
+    pairing: {},
+  });
+
+  const dir = mkdtempSync(join(tmpdir(), 'onepage-293-buildpage-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const [relPath, content] of Object.entries(built.files)) {
+    const full = join(dir, relPath);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, content);
+  }
+
+  const normalTrace = built.trace.nodes.find((n) => n.nodeId === 'modal-normal');
+  const fullTrace = built.trace.nodes.find((n) => n.nodeId === 'modal-full');
+  const openNormalTrace = built.trace.nodes.find((n) => n.nodeId === 'open-normal');
+  const openFullTrace = built.trace.nodes.find((n) => n.nodeId === 'open-full');
+  assert.ok(normalTrace && fullTrace && openNormalTrace && openFullTrace);
+  assert.equal(Boolean(normalTrace.fullscreen), false, '透明全画布普通弹窗 trace.fullscreen 必须为 falsy');
+  assert.equal(fullTrace.fullscreen, true, '不透明满铺全屏弹窗 trace.fullscreen 必须为 true');
+
+  const server = createSafeStaticServer(dir);
+  const origin = await server.listen();
+  t.after(() => server.close());
+
+  const { browser } = await launchChromium();
+  t.after(() => browser.close());
+  const context = await browser.newContext({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1, reducedMotion: 'reduce' });
+  const page = await context.newPage();
+  const PNG = loadPng();
+  const pixelAt = (pngBytes, x, y) => {
+    const img = PNG.sync.read(pngBytes);
+    const idx = (y * img.width + x) * 4;
+    return [img.data[idx], img.data[idx + 1], img.data[idx + 2], img.data[idx + 3]];
+  };
+
+  await page.goto(origin + '/cn.html', { waitUntil: 'load' });
+  // 将底层页面 body 设为高对比亮底色（不改任何 .overlay 样式），用于实测 60% 黑遮罩是否透出底图 vs 真全屏实底覆盖
+  await page.evaluate(({ r, g, b }) => { document.body.style.background = `rgb(${r},${g},${b})`; }, baseRgb);
+  const basePx = pixelAt(await page.screenshot({ animations: 'allow', scale: 'css' }), 20, 20);
+  assert.ok(Math.abs(basePx[0] - baseRgb.r) <= 2 && Math.abs(basePx[1] - baseRgb.g) <= 2 && Math.abs(basePx[2] - baseRgb.b) <= 2,
+    '底层基准像素与预期不符: ' + JSON.stringify(basePx));
+
+  // 1) 透明全画布普通弹窗：无 overlay-fullscreen 类，背景 rgba(0,0,0,.6)，外围像素=底图*0.4，点外围遮罩关闭
+  await page.click('#' + openNormalTrace.domId);
+  const normalEl = page.locator('#' + normalTrace.domId);
+  await normalEl.waitFor({ state: 'visible', timeout: 3000 });
+  const normalState = await normalEl.evaluate((el) => {
+    const close = el.querySelector('[data-dialog-close]');
+    const layout = el.querySelector('.overlay-layout');
+    return {
+      hasFullscreen: el.classList.contains('overlay-fullscreen'),
+      bg: getComputedStyle(el).backgroundColor,
+      closeOutside: Boolean(close && !layout?.contains(close)),
+      closeTransform: close ? getComputedStyle(close).transform : null,
+    };
+  });
+  assert.equal(normalState.hasFullscreen, false, '透明全画布普通弹窗不得带 overlay-fullscreen 类');
+  assert.equal(isBlackScrimColor(normalState.bg), true, '透明全画布普通弹窗 computed backgroundColor 必须是 60% 黑色: ' + normalState.bg);
+  assert.equal(normalState.closeOutside, true, '全画布外框普通弹窗角标关闭按钮必须留在 .overlay-layout 外');
+  assert.equal(normalState.closeTransform, 'none', '关闭按钮不得随内容缩放');
+
+  const normalPx = pixelAt(await page.screenshot({ animations: 'allow', scale: 'css' }), 20, 20);
+  const expectedDim = [Math.round(basePx[0] * 0.4), Math.round(basePx[1] * 0.4), Math.round(basePx[2] * 0.4)];
+  assert.ok(
+    Math.abs(normalPx[0] - expectedDim[0]) <= 3 && Math.abs(normalPx[1] - expectedDim[1]) <= 3 && Math.abs(normalPx[2] - expectedDim[2]) <= 3,
+    `普通弹窗外围遮罩像素应为底图*0.4 (${expectedDim.join(',')})，实测 (${normalPx.slice(0, 3).join(',')})`,
+  );
+
+  await page.mouse.click(20, 20);
+  await normalEl.waitFor({ state: 'hidden', timeout: 3000 });
+  assert.equal(await page.evaluate(() => document.documentElement.classList.contains('is-locked')), false, '点击遮罩关闭后不得残留 is-locked');
+
+  // 2) 不透明填充真全屏弹窗：带 overlay-fullscreen 类，背景 #0a0b10，外围像素=实底 [10,11,16]，锚点关闭按钮可关闭
+  await page.click('#' + openFullTrace.domId);
+  const fullEl = page.locator('#' + fullTrace.domId);
+  await fullEl.waitFor({ state: 'visible', timeout: 3000 });
+  const fullState = await fullEl.evaluate((el) => {
+    const close = el.querySelector('[data-dialog-close]');
+    const layout = el.querySelector('.overlay-layout');
+    return {
+      hasFullscreen: el.classList.contains('overlay-fullscreen'),
+      bg: getComputedStyle(el).backgroundColor,
+      closeOutside: Boolean(close && !layout?.contains(close)),
+      closeTransform: close ? getComputedStyle(close).transform : null,
+      closeId: close?.id ?? null,
+    };
+  });
+  assert.equal(fullState.hasFullscreen, true, '不透明填充真全屏弹窗必须带 overlay-fullscreen 类');
+  assert.equal(fullState.bg, 'rgb(10, 11, 16)', '真全屏弹窗 computed backgroundColor 必须是 #0a0b10');
+  assert.equal(fullState.closeOutside, true, '真全屏弹窗关闭按钮必须锚定在 .overlay-layout 外');
+  assert.equal(fullState.closeTransform, 'none', '真全屏弹窗关闭按钮不得随内容缩放');
+  assert.ok(fullState.closeId, '真全屏弹窗必须渲染可点击关闭按钮');
+
+  const fullPx = pixelAt(await page.screenshot({ animations: 'allow', scale: 'css' }), 20, 20);
+  assert.ok(
+    Math.abs(fullPx[0] - 0x0a) <= 2 && Math.abs(fullPx[1] - 0x0b) <= 2 && Math.abs(fullPx[2] - 0x10) <= 2,
+    `真全屏弹窗外围像素应为实底 (10,11,16)，实测 (${fullPx.slice(0, 3).join(',')})`,
+  );
+
+  await page.click('#' + fullState.closeId);
+  await fullEl.waitFor({ state: 'hidden', timeout: 3000 });
+  assert.equal(await page.evaluate(() => document.documentElement.classList.contains('is-locked')), false, '点击全屏锚点关闭按钮后不得残留 is-locked');
+});
