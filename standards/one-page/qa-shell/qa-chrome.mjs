@@ -1,7 +1,7 @@
 import { createQaComments, framePoint, locateComment, locateElement } from './qa-comments.mjs';
 import { createQaDebug, visualAddress } from './qa-debug.mjs';
 import { attachImageEditor, mountCanvasEdit } from './qa-visual.mjs';
-import { currentScreen, frameState, restoreFrame, restoreScreen } from './locale-switcher.mjs';
+import { activeOverlayIn, currentScreen, frameState, openOverlaysIn, restoreFrame, restoreScreen } from './locale-switcher.mjs';
 import { showGuide } from './multilang-guide.mjs';
 
 export function qaFitScale(availW, availH, viewW, viewH, fit = true) {
@@ -380,7 +380,11 @@ export function bootQaChrome(config, presets) {
     const doc = view?.contentDocument;
     const scale = frameScale(view);
     const state = frameState(view);
-    if (!container || !doc || !scale || !state) return;
+    if (!container) return;
+    if (!doc || !scale || !state) {
+      container.querySelector('.qc-pin-layer')?.replaceChildren();
+      return;
+    }
     const layer = ensureCanvasLayer(container, 'qc-pin-layer');
     layer.replaceChildren();
     const rows = comments.getRows?.() ?? [];
@@ -388,9 +392,9 @@ export function bootQaChrome(config, presets) {
     const viewLang = currentFrameLang(view);
     const winW = view.contentWindow?.innerWidth || 0;
     const winH = view.contentWindow?.innerHeight || 0;
-    const openOverlays = [...doc.querySelectorAll('[data-overlay]:not([hidden]):not([inert])')]
-      .filter((el) => el.getClientRects().length > 0);
-    const hasOpenOverlay = openOverlays.length > 0;
+    const screenEl = doc.getElementById(state.screen);
+    const deviceEl = screenEl?.closest('[data-device]') ?? null;
+    const activeOverlay = activeOverlayIn(doc, deviceEl);
     for (const row of rows) {
       if (row.resolved) continue;
       const num = numbers.get(row.commentId);
@@ -402,16 +406,15 @@ export function bootQaChrome(config, presets) {
       if (rowEnd && state.end && rowEnd !== state.end) continue;
       if (config.languages && row.lang && viewLang && row.lang !== viewLang) continue;
       const overlayId = row.overlayId ?? loc.overlayId ?? null;
-      if (overlayId) {
-        const overlay = doc.getElementById(overlayId);
-        if (!overlay || overlay.hidden || overlay.inert || !overlay.getClientRects().length) continue;
+      if (activeOverlay) {
+        if (overlayId !== activeOverlay.id) continue;
       } else {
-        // Do not render background page pins above an open modal overlay.
-        if (hasOpenOverlay) continue;
+        if (overlayId) continue;
         if (row.screen && state.screen && row.screen !== state.screen) continue;
       }
       const target = doc.getElementById(domId);
       if (!target || target.closest('[hidden],[inert]') || !target.getClientRects().length) continue;
+      if (activeOverlay && !activeOverlay.contains(target)) continue;
       const rect = target.getBoundingClientRect();
       let x = rect.left + rect.width * 0.5;
       let y = rect.top + Math.min(20, rect.height * 0.5);
@@ -475,6 +478,39 @@ export function bootQaChrome(config, presets) {
     return false;
   }
 
+  async function dismissOverlays(view, { stopAt = null } = {}) {
+    const doc = view?.contentDocument;
+    if (!doc) return;
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const screenEl = doc.getElementById(currentScreen(view));
+      const deviceEl = screenEl?.closest('[data-device]') ?? null;
+      const active = activeOverlayIn(doc, deviceEl);
+      const keeps = (overlay) => Boolean(stopAt && (overlay === stopAt || overlay.contains(stopAt)));
+      const footerOpen = doc.documentElement?.classList?.contains?.('is-footer-open');
+      if (active ? keeps(active) : (!footerOpen || stopAt)) return;
+      escapeProduct(view, 'Escape');
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    }
+  }
+
+  async function openOwnerOverlay(view, overlay) {
+    const doc = view.contentDocument;
+    if (!overlay || (!overlay.hidden && !overlay.inert)) return true;
+    const outer = overlay.parentElement?.closest?.('[data-overlay]') ?? null;
+    if (outer && outer !== overlay && (outer.hidden || outer.inert)) {
+      if (!(await openOwnerOverlay(view, outer))) return false;
+    }
+    const actions = view.contentWindow?.OnePageConfig?.actions ?? {};
+    const opener = [...doc.querySelectorAll('[data-action]')].find((button) =>
+      !button.closest('[hidden],[inert]') && actions[button.id]?.targets?.includes(overlay.id));
+    opener?.click();
+    const deadline = performance.now() + 1500;
+    while ((overlay.hidden || overlay.inert || overlay.getClientRects().length === 0) && performance.now() < deadline) {
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    }
+    return !overlay.hidden && !overlay.inert && overlay.getClientRects().length > 0;
+  }
+
   async function jumpToComment(row) {
     const token = ++jumpToken;
     const loc = row.location;
@@ -485,7 +521,7 @@ export function bootQaChrome(config, presets) {
     const domId = loc?.target?.domId ?? null;
 
     let needReload = false;
-    if (targetEnd && (devices[Number(fields.devices.value)].width > 1024 ? 'pc' : 'mobile') !== targetEnd) {
+    if (targetEnd && (sizeOf().width > 1024 ? 'pc' : 'mobile') !== targetEnd) {
       const idx = devices.findIndex(({ width }) => (width > 1024) === (targetEnd === 'pc'));
       if (idx >= 0) {
         fields.devices.value = String(idx);
@@ -508,7 +544,7 @@ export function bootQaChrome(config, presets) {
     const doc = frame.contentDocument;
     if (targetScreen && currentScreen(frame) !== targetScreen) {
       try {
-        if (doc?.querySelector('[data-overlay]:not([hidden]):not([inert]),html.is-footer-open')) escapeProduct(frame, 'Escape');
+        await dismissOverlays(frame);
         await restoreScreen(frame, targetScreen, (key) => escapeProduct(frame, key));
       } catch {}
     }
@@ -517,19 +553,21 @@ export function bootQaChrome(config, presets) {
     const target = domId ? doc?.getElementById(domId) : null;
     if (target) {
       const ownerOverlay = overlayId ? doc.getElementById(overlayId) : target.closest('[data-overlay]');
-      if (!ownerOverlay && doc?.querySelector('[data-overlay]:not([hidden]):not([inert]),html.is-footer-open')) {
-        escapeProduct(frame, 'Escape');
-      }
-      if (ownerOverlay?.hidden) {
-        const actions = frame.contentWindow?.OnePageConfig?.actions ?? {};
-        const opener = [...doc.querySelectorAll('[data-action]')].find((button) =>
-          !button.closest('[hidden],[inert]') && actions[button.id]?.targets?.includes(ownerOverlay.id));
-        opener?.click();
-        const modalDeadline = performance.now() + 1500;
-        while ((ownerOverlay.hidden || ownerOverlay.inert) && performance.now() < modalDeadline) {
-          await new Promise((resolve) => requestAnimationFrame(resolve));
+      if (!ownerOverlay) {
+        await dismissOverlays(frame);
+      } else {
+        const screenEl = doc.getElementById(currentScreen(frame));
+        const deviceEl = screenEl?.closest('[data-device]') ?? null;
+        const active = activeOverlayIn(doc, deviceEl);
+        if (active && active !== ownerOverlay && !active.contains(ownerOverlay)) {
+          await dismissOverlays(frame, { stopAt: ownerOverlay });
+        }
+        if (token !== jumpToken) return;
+        if (ownerOverlay.hidden || ownerOverlay.inert) {
+          await openOwnerOverlay(frame, ownerOverlay);
         }
       }
+      if (token !== jumpToken) return;
       for (const tab of doc.querySelectorAll('[data-tab-group][data-tab-target]')) {
         const panel = doc.getElementById(tab.dataset.tabTarget);
         if (panel?.contains(target) && !tab.closest('[hidden],[inert]') && tab.getAttribute('aria-selected') !== 'true') {
