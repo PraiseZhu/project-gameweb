@@ -11,7 +11,7 @@ import { createSafeStaticServer } from '../../../stop1-figma-pixel/tool/src/safe
 import { compareOnePage } from '../../../stop1-figma-pixel/tool/src/one-page-pixel.mjs';
 import { sha256Hex } from '../canonical.mjs';
 import { byteDigest } from '../handoff-check.mjs';
-import { collectModalAcceptancePlan, compositeOverlayReference, judgeModalAcceptance, overlayPlacement } from '../c-check/overlay-reference.mjs';
+import { collectModalAcceptancePlan, compositeOverlayReference, isBlackScrimColor, judgeModalAcceptance, MODAL_ACCEPTANCE_RULE, overlayPlacement, reachableModalIds, sameColor } from '../c-check/overlay-reference.mjs';
 import { liveTextProof, probeModalEntry } from '../c-check/browser-audit.mjs';
 import { need } from './e-check.mjs';
 
@@ -40,12 +40,14 @@ const lazyProbe = async (id) => {
   return { total: images.length, pendingSrc, unfinished };
 };
 
-// 与 C3 同口径的 overlay-layout 几何读取。
+// 与 C3 同口径的 overlay-layout 几何与背景读取。
 const geometryProbe = (node) => {
   const layout = node.querySelector('.overlay-layout');
   const box = layout?.getBoundingClientRect();
   return box ? { x: box.x, y: box.y, width: box.width, height: box.height,
-    fullscreen: node.classList.contains('overlay-fullscreen'), viewport: { width: innerWidth, height: innerHeight } } : null;
+    fullscreen: node.classList.contains('overlay-fullscreen'),
+    backgroundColor: getComputedStyle(node).backgroundColor,
+    viewport: { width: innerWidth, height: innerHeight } } : null;
 };
 
 // 几何容差与 C3 auditOverlayReference 完全同口径。
@@ -86,7 +88,61 @@ async function proveOneOverlay({ browser, origin, lang, entry, meta, write }) {
     page.on('pageerror', (error) => errors.push(error.message));
     await page.goto(origin + '/' + lang + '.html?qa=1', { waitUntil: 'load' });
     await page.waitForFunction(() => document.fonts.status === 'loaded');
-    // 开层前整视口截图：非全屏弹窗合成的唯一实测底（与 C3 同口径）。
+    // issue #294：强制开层/像素/真入口核验前，先按本语言与本端的真实配置求页面触发器传递闭包。
+    // 不可达弹窗或仅属于他语种的子弹窗显式排除并记录原因，不误拦；不通过 DOM 缺失推断不可达。
+    const pageConfig = await page.evaluate(() => window.OnePageConfig ?? null);
+    const reachabilityConfig = { ...(pageConfig ?? {}), language: lang || pageConfig?.language };
+    const hasReachabilitySource = Boolean(
+      (pageConfig && typeof pageConfig.actions === 'object' && pageConfig.actions !== null)
+      || (meta?.nodes ?? []).some((node) => node.action?.type === 'open-modal'),
+    );
+    if (hasReachabilitySource) {
+      const reachable = reachableModalIds(meta, reachabilityConfig, null, entry.end);
+      if (!reachable.has(entry.overlayId)) {
+        const planRows = collectModalAcceptancePlan(meta, reachabilityConfig)
+          .filter((row) => (row.modalId === entry.overlayId || row.nodeId === entry.nodeId) && (!row.end || row.end === entry.end));
+        const exclusionReason = planRows.some((row) => row.unreachableParent)
+          ? 'unreachable-parent'
+          : planRows.some((row) => row.expectClosed || row.deferred)
+            ? 'not-target-locale'
+            : 'unreachable-modal';
+        return { overlayId: entry.overlayId, status: 'excluded',
+          detail: { ...detail, excluded: true, exclusionReason, reachable: false }, artifacts: null };
+      }
+    }
+    // 嵌套链准备：按当前端与语言配置求出可达打开链。
+    // 若子弹窗 DOM 真实嵌套在父弹窗内，强开前先逐层打开父链并在父层可见后截取底图（真实父层）；
+    // 若子弹窗是兄弟 DOM 替换（运行时会关闭父层），底图取底层页面再强开子层。
+    const reachabilityPlan = hasReachabilitySource
+      ? collectModalAcceptancePlan(meta, reachabilityConfig)
+        .filter((row) => (row.modalId === entry.overlayId || row.nodeId === entry.nodeId) && (!row.end || row.end === entry.end))
+      : [];
+    const activeOpenRow = reachabilityPlan.find((row) => !row.deferred && !row.expectClosed && !row.unreachableParent && Array.isArray(row.openChain) && row.openChain.length)
+      ?? reachabilityPlan.find((row) => !row.deferred && !row.expectClosed && !row.unreachableParent)
+      ?? null;
+    const ancestorChain = activeOpenRow
+      ? (Array.isArray(activeOpenRow.openChain) && activeOpenRow.openChain.length
+        ? activeOpenRow.openChain
+        : (activeOpenRow.nestedParentDomId && activeOpenRow.parentOpenerDomId
+          ? [{ openerDomId: activeOpenRow.parentOpenerDomId, modalId: activeOpenRow.nestedParentDomId }]
+          : []))
+      : [];
+    const isDomNested = activeOpenRow?.nestedParentDomId
+      ? await page.evaluate(({ parentId, childId }) => {
+        const parent = document.getElementById(parentId);
+        const child = document.getElementById(childId);
+        return Boolean(parent && child && parent.contains(child));
+      }, { parentId: activeOpenRow.nestedParentDomId, childId: entry.overlayId })
+      : false;
+    if (isDomNested && ancestorChain.length) {
+      for (const step of ancestorChain) {
+        await page.evaluate((id) => window.dispatchEvent(new CustomEvent('onepage-audit-open-overlay', { detail: id })), step.modalId);
+        const parentLocator = page.locator('#' + step.modalId);
+        await parentLocator.waitFor({ state: 'visible', timeout: 3000 }).catch(() => {});
+        if (!await parentLocator.isVisible()) return fail('嵌套父弹窗无法打开：' + step.modalId);
+      }
+    }
+    // 开层前整视口截图：非全屏弹窗合成的唯一实测底（与 C3 同口径；真 DOM 嵌套时反映真实父层）。
     const baseScreenshot = await page.screenshot({ animations: 'allow', scale: 'css' });
     await page.evaluate((id) => window.dispatchEvent(new CustomEvent('onepage-audit-open-overlay', { detail: id })), entry.overlayId);
     const overlayLocator = page.locator('#' + entry.overlayId);
@@ -126,30 +182,42 @@ async function proveOneOverlay({ browser, origin, lang, entry, meta, write }) {
     if (!geometry) return fail('弹层缺 overlay-layout 尺寸容器');
     const expectedW = entry.viewport.width;
     const expectedH = entry.viewport.height;
-    detail.geometry = { x: geometry.x, y: geometry.y, width: geometry.width, height: geometry.height, fullscreen: geometry.fullscreen };
-    detail.geometryOk = judgeOverlayGeometry(geometry, expectedW, expectedH, entry.viewport);
+    const overlayHost = meta.nodes.find((row) => row.domId === entry.overlayId && row.end === entry.end);
+    const expectedFullscreen = overlayHost ? overlayHost.fullscreen === true : geometry.fullscreen;
+    detail.geometry = { x: geometry.x, y: geometry.y, width: geometry.width, height: geometry.height,
+      fullscreen: expectedFullscreen, domFullscreen: geometry.fullscreen, backgroundColor: geometry.backgroundColor };
+    if (overlayHost && geometry.fullscreen !== expectedFullscreen) {
+      return fail('弹层 fullscreen 标记与设计判定不符', { expectedFullscreen, domFullscreen: geometry.fullscreen });
+    }
+    if (expectedFullscreen) {
+      if (!sameColor(geometry.backgroundColor, MODAL_ACCEPTANCE_RULE.fullscreenBackdrop)) {
+        return fail('全屏弹窗实底背景颜色不符', { expected: MODAL_ACCEPTANCE_RULE.fullscreenBackdrop, actual: geometry.backgroundColor });
+      }
+    } else if (!isBlackScrimColor(geometry.backgroundColor)) {
+      return fail('普通弹窗遮罩必须为 60% 黑色半透明（0.55–0.65）', { actual: geometry.backgroundColor });
+    }
+    detail.geometryOk = judgeOverlayGeometry({ ...geometry, fullscreen: expectedFullscreen }, expectedW, expectedH, entry.viewport);
     if (!detail.geometryOk) return fail('弹层几何与设计不符', { expected: { width: expectedW, height: expectedH } });
     const overlayScreenshot = await page.screenshot({ animations: 'allow', scale: 'css' });
     const placement = overlayPlacement({ frameWidth: expectedW, frameHeight: expectedH,
-      viewport: entry.viewport, fullscreen: geometry.fullscreen });
-    const composite = compositeOverlayReference({ baseScreenshot: geometry.fullscreen ? null : baseScreenshot,
-      overlayPng: entry.reference, placement, viewport: entry.viewport, fullscreen: geometry.fullscreen });
+      viewport: entry.viewport, fullscreen: expectedFullscreen });
+    const composite = compositeOverlayReference({ baseScreenshot: expectedFullscreen ? null : baseScreenshot,
+      overlayPng: entry.reference, placement, viewport: entry.viewport, fullscreen: expectedFullscreen });
     // 外语页字体已加载，liveTextProof 走正常墨迹遮罩路径——回落即炸，绝不放宽。
     const liveText = await liveTextProof(page, context, { end: entry.end, nodeId: null, overlayNodeId: entry.nodeId, textMasks: [] }, meta);
     detail.liveText = liveText.length;
     const compositeSha = createHash('sha256').update(composite).digest('hex');
     detail.compositeSha256 = compositeSha;
-    detail.baseScreenshotSha256 = geometry.fullscreen ? null : byteDigest(baseScreenshot);
+    detail.baseScreenshotSha256 = expectedFullscreen ? null : byteDigest(baseScreenshot);
     detail.placement = placement;
-    detail.fullscreen = geometry.fullscreen;
+    detail.fullscreen = expectedFullscreen;
     // 绑定囊括义务身份与实测输入，遮罩证据与像素指纹均锚定同一绑定（与 C3 机器可核同型）。
     const binding = sha256Hex({ rule: OVERLAY_PROOF_RULE, lang, overlayId: entry.overlayId, end: entry.end,
       nodeId: entry.nodeId, figmaReferenceSha256: entry.figmaReferenceSha256, viewport: entry.viewport,
-      compositeSha256: compositeSha, placement, fullscreen: geometry.fullscreen });
+      compositeSha256: compositeSha, placement, fullscreen: expectedFullscreen });
     const textMasks = liveText.map((proof) => ({ rect: proof.rect,
       evidence: { binding, kind: 'live-text', result: 'pass', domId: proof.domId, digest: sha256Hex(proof) } }));
     // 弹窗后代 live 文本同为「区域自身文字」（与 C3 弹窗整帧复比同口径），不计外来遮罩面积上限。
-    const overlayHost = meta.nodes.find((row) => row.domId === entry.overlayId && row.end === entry.end);
     const ownTextDomIds = overlayHost
       ? meta.nodes.filter((row) => row.end === entry.end && row.text?.trim() && (row.ancestors ?? []).includes(overlayHost.nodeId)).map((row) => row.domId)
       : [];
@@ -164,8 +232,26 @@ async function proveOneOverlay({ browser, origin, lang, entry, meta, write }) {
       detail.binding = binding;
       if (errors.length) detail.pageErrors = errors;
       if (outcome.status === 'pass') {
-        const plan = collectModalAcceptancePlan(meta, await page.evaluate(() => window.OnePageConfig ?? {}))
-          .filter((row) => row.modalId === entry.overlayId || row.nodeId === entry.nodeId);
+        // 像素核验期间弹层（及真嵌套父层）处于强开态，遮盖触发器；真入口核验前清完所有层回到可点击态。
+        const clearAllOverlays = async () => {
+          const openIds = () => page.evaluate(() => [...document.querySelectorAll('[data-overlay]')]
+            .filter((node) => !node.hidden && !node.hasAttribute('data-menu'))
+            .map((node) => node.id || '(anonymous)'));
+          const maxSteps = await page.evaluate(() => document.querySelectorAll('[data-overlay]').length);
+          for (let step = 0; step < maxSteps; step += 1) {
+            if (!(await openIds()).length) return [];
+            await page.keyboard.press('Escape').catch(() => {});
+            await page.waitForTimeout(30);
+          }
+          return openIds();
+        };
+        const residualAfterPixel = await clearAllOverlays();
+        if (residualAfterPixel.length) {
+          return fail('真入口核验前无法清空已开弹层：' + residualAfterPixel.join(','));
+        }
+        await overlayLocator.waitFor({ state: 'hidden', timeout: 1000 }).catch(() => {});
+        const plan = collectModalAcceptancePlan(meta, reachabilityConfig)
+          .filter((row) => (row.modalId === entry.overlayId || row.nodeId === entry.nodeId) && (!row.end || row.end === entry.end));
         const enforced = [];
         const skipped = [];
         for (const row of plan) {
@@ -175,7 +261,13 @@ async function proveOneOverlay({ browser, origin, lang, entry, meta, write }) {
             continue;
           }
           if (await page.locator('#' + row.openerDomId).count() !== 1) {
-            skipped.push({ openerDomId: row.openerDomId, reason: 'missing-opener' });
+            // 可达入口在 DOM 缺失时严禁记入 skipped 被另一路掩盖，必须 fail。
+            enforced.push({ openerDomId: row.openerDomId, failures: ['missing-opener'] });
+            continue;
+          }
+          const residualBeforeEntry = await clearAllOverlays();
+          if (residualBeforeEntry.length) {
+            enforced.push({ openerDomId: row.openerDomId, failures: ['residual-overlay:' + residualBeforeEntry.join(',')] });
             continue;
           }
           const observation = await probeModalEntry(page, row, meta, entry.viewport);

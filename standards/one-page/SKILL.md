@@ -197,12 +197,12 @@ E 的 LOCALE_GATE 消费端复用 #263（4567f7d）的 revisionTargets 语义：
 
 完整口径见 `standards/one-page/docs/modal-policy.md`。下面四条与 `c-page-render` / `c-page-runtime` / `c-check` 的校验是同一套，不能只写在对话里。
 
-1. **60% 黑遮罩**：普通弹窗打开时背景为 `rgba(0,0,0,.6)`。全屏弹窗用实底 `#0a0b10`，不再叠一层 60% 遮罩。
-2. **弹窗缩放，关闭按钮不缩放**：内容在 `.overlay-layout` 里跟随自适应缩放；`[data-dialog-close]` 留在内容层外，保持自身尺寸（`transform: none`），不跟着内容层缩小。
+1. **60% 黑遮罩**：普通弹窗（含**背景透明但外框尺寸等于整屏画布**的居中弹窗）打开时背景统一为 `rgba(0,0,0,.6)`（核验黑色 RGB `0,0,0` 与透明度 `0.55–0.65`），像素合成按「实测底图 + 60% 黑 + 参考图 alpha」比对；仅具备自身不透明填充、非 `ref/` 满铺不透明背景层或明确全屏导航语义（`close-modal` + ≥2 个 `go-section` 垂直导航组）的弹窗才判为 `overlay-fullscreen` 实底 `#0a0b10`，不得仅凭画布尺寸或 DOM 类名自证全屏。
+2. **弹窗缩放，关闭按钮不缩放**：内容在 `.overlay-layout` 里跟随自适应缩放；`[data-dialog-close]` 留在内容层外（全屏及全画布外框弹窗均保留角标锚定），保持自身尺寸（`transform: none`），不跟着内容层缩小。
 3. **切端 / 切语言不意外关闭**：同一端 resize 保持当前弹窗；切到另一端时，若该端有相同 `data-modal-pair` 的弹窗就继续打开。切语言不关闭；`langTargets` 命中时换成该语言的弹窗。
-4. **内容与背景分层**：遮罩或 `.overlay-backdrop` 与 `.overlay-content` 分成两层，背景在下、内容在上，不能收成一张图。
+4. **内容与背景分层**：遮罩或 `.overlay-backdrop` 与 `.overlay-content` 分成两层，背景在下、内容在上，不能收成一张图；透明全画布普通弹窗的外围空白区必须可点透至 `.overlay` 关闭。
 
-验收清单只从真实 `open-modal` 与 `@go=` 义务生成，不按弹窗名称过滤。每个弹窗从真实触发按钮打开，并核对目标 `modalId`、嵌套层级、关闭按钮 / Esc / 点遮罩外、关闭无残留、内部滚动、resize 与切端切语言。页面和每个弹窗根下的可见矢量（含填充与 `strokeGeometry` 纯描边）要有非空产出，打开后在记录的位置可见；缺勾、分隔线、加号或透明空画布直接失败。外语弹窗的这道入口门落在 `e-multilang/overlay-proof.mjs`，与已有像素证明同一阶段。
+验收清单只从真实 `open-modal` 与 `@go=` 义务生成，不按弹窗名称过滤。每个弹窗从真实触发按钮打开，并核对目标 `modalId`、嵌套层级、关闭按钮 / Esc / 点遮罩外、关闭无残留、内部滚动、resize 与切端切语言。页面和每个弹窗根下的可见矢量（含填充与 `strokeGeometry` 纯描边）要有非空产出，打开后在记录的位置可见；缺勾、分隔线、加号或透明空画布直接失败。外语弹窗核验（`e-multilang/overlay-proof.mjs`）在强制开层/像素/真入口检查前复用 `reachableModalIds` 按端与目标语种的真实页面配置求页面触发器传递闭包：对无可达入口或仅属他语种的弹窗显式写入 `browser-screenshots.json` 的 `overlayExclusions`（记录 `unreachable-parent` / `not-target-locale` / `unreachable-modal` 原因，不放进 `overlayProofs` 以兼容下游 `f-proof` 与旧版 C3 `deferredOverlayProofs` 直接续跑 E）；不得通过 DOM 缺失推断不可达，确实可达的弹窗若入口缺失、不可点或打开目标错误，即使另一路入口成功也必须 fail。
 
 ## Record keeping
 

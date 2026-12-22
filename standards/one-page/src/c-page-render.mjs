@@ -573,12 +573,12 @@ const common = [
   '.nav-selection{visibility:hidden;pointer-events:none}[data-nav-control][aria-current=true]>.nav-selection{visibility:visible}',
   '[data-fixed-from]{position:fixed;padding-block-end:var(--safe-bottom)}.overlay:popover-open{display:grid;position:fixed;inset:0;width:100%;height:100%;max-width:none;max-height:none;border:0;padding:0;background:rgba(0,0,0,.6);color:inherit}.menu-panel,.overlay-content,.page-footer-mount{padding-block-end:var(--safe-bottom)}[data-nav-control]{font-size:var(--nav-unit)}',
   '.module[data-viewport-rail]{position:fixed;left:0;right:auto;width:100%}.module[data-viewport-rail="top"]{top:0;bottom:auto}.module[data-viewport-rail="bottom"]{top:calc(100dvh - var(--height) + clamp(0px,calc(var(--stage-height) - 100dvh),1px));bottom:auto}',
-  '[data-nav-dialog]{--nav-excess:max(0px,calc(var(--nav-content-bottom) - var(--viewport-height,100dvh)));--nav-lift:min(var(--nav-excess),var(--nav-top-room));--nav-gap-cut:min(var(--nav-original-gap),calc((var(--nav-excess) - var(--nav-lift)) / var(--nav-gaps)));--nav-shrink:calc(var(--nav-gap-cut)*var(--nav-gaps))}[data-nav-dialog] .overlay-layout{height:min(var(--overlay-height),max(var(--viewport-height,100dvh),calc(var(--nav-content-bottom) - var(--nav-lift) - var(--nav-shrink))))}.overlay-fullscreen > [data-dialog-close]{position:absolute;z-index:4;top:var(--dialog-close-top);left:auto;right:max(env(safe-area-inset-right, 0px), var(--dialog-close-right));margin:0}[data-nav-dialog] [data-dialog-nav]{margin-top:calc(var(--nav-layout-y) - var(--nav-lift));gap:calc(var(--nav-original-gap) - var(--nav-gap-cut));height:calc(var(--height) - var(--nav-shrink))}[data-nav-dialog] [data-dialog-follow]{margin-top:calc(var(--nav-layout-y) - var(--nav-lift) - var(--nav-shrink))}',
+  '[data-nav-dialog]{--nav-excess:max(0px,calc(var(--nav-content-bottom) - var(--viewport-height,100dvh)));--nav-lift:min(var(--nav-excess),var(--nav-top-room));--nav-gap-cut:min(var(--nav-original-gap),calc((var(--nav-excess) - var(--nav-lift)) / var(--nav-gaps)));--nav-shrink:calc(var(--nav-gap-cut)*var(--nav-gaps))}[data-nav-dialog] .overlay-layout{height:min(var(--overlay-height),max(var(--viewport-height,100dvh),calc(var(--nav-content-bottom) - var(--nav-lift) - var(--nav-shrink))))}.overlay > [data-dialog-close]{position:absolute;z-index:4;top:var(--dialog-close-top);left:auto;right:max(env(safe-area-inset-right, 0px), var(--dialog-close-right));margin:0}[data-nav-dialog] [data-dialog-nav]{margin-top:calc(var(--nav-layout-y) - var(--nav-lift));gap:calc(var(--nav-original-gap) - var(--nav-gap-cut));height:calc(var(--height) - var(--nav-shrink))}[data-nav-dialog] [data-dialog-follow]{margin-top:calc(var(--nav-layout-y) - var(--nav-lift) - var(--nav-shrink))}',
   '[data-single-indicator][data-ind-single]{display:grid;place-items:center}[data-ind-active]{position:relative;width:var(--indicator-width);height:var(--indicator-height);pointer-events:none;display:block}',
   ':root{--track-duration:420ms}.carousel-viewport{position:relative;overflow:clip;min-width:0;width:100%;grid-area:1/1}.carousel-track{display:flex;width:100%}.carousel-page{flex:0 0 100%;min-width:0;justify-content:center;box-sizing:border-box}',
   '.menu-panel,.overlay-content,.page-footer-mount{scrollbar-width:none;overflow-x:hidden}.menu-panel::-webkit-scrollbar,.overlay-content::-webkit-scrollbar,.page-footer-mount::-webkit-scrollbar{display:none;width:0;height:0}',
   '.menu-toggle,.variant-face,.menu-panel{display:grid;position:relative;width:100%}.variant-face,.menu-panel{min-height:inherit}.module:has(>.menu-toggle){pointer-events:none}.menu-toggle,.menu-panel{pointer-events:auto}.menu-toggle{align-self:start;height:auto;padding:0;border:0;background:none}.menu-panel{position:absolute;inset:var(--menu-offset,0px) auto auto 0;z-index:40;width:var(--menu-width,100%);height:var(--menu-height,auto);max-height:var(--menu-space,var(--viewport-height,100dvh));min-height:0;padding-block-end:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain}.menu-panel[inert]{pointer-events:none}:is([data-viewport-rail],[data-viewport-side],[data-fixed],.module):is(:has(.menu-panel:not([hidden])),:has([data-menu]:not([hidden])),.has-open-menu){z-index:45}[data-selected-art]{opacity:0}[aria-selected=true] [data-selected-art]{opacity:1}.tab-indicator{position:absolute;inset:auto 0 0;border-block-end:.03rem solid currentColor;pointer-events:none}',
-  '[data-carousel]{touch-action:pan-y}.overlay{position:fixed;inset:0;margin:0;width:auto;min-height:0;display:grid;place-items:center;z-index:50;animation:overlay-in var(--panel-duration) ease;background:rgba(0,0,0,.6)}.overlay-content{position:relative;display:grid;max-height:var(--viewport-height,100dvh);overflow:auto}.overlay:not(.overlay-fullscreen)>.overlay-content>.overlay-layout{display:grid;position:relative;isolation:isolate;width:var(--overlay-width);height:var(--overlay-height);max-width:100%;max-height:var(--viewport-height,100dvh)}.overlay:not(.overlay-fullscreen)>.overlay-content>.overlay-layout>.module{grid-area:1/1}.sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap;border:0}[data-video-inline]{position:absolute;inset:0;z-index:2;background:#000}[data-video-inline] video{width:100%;height:100%;object-fit:contain;display:block}.status{pointer-events:none}.status:empty{display:none}.status:not(:empty){position:fixed;left:50%;transform:translateX(-50%);bottom:max(28px,calc(env(safe-area-inset-bottom,0px) + 20px));z-index:var(--status-layer);box-sizing:border-box;width:max-content;max-width:min(90vw,420px);padding:8px 18px;border-radius:999px;background:rgba(18,20,32,.92);color:var(--status-color);border:1px solid rgba(255,255,255,.24);box-shadow:0 6px 20px rgba(0,0,0,.45);font-size:clamp(14px,.16rem,20px);line-height:1.4;text-align:center;white-space:normal;overflow-wrap:anywhere}.page-footer-mount{max-height:var(--viewport-height,100dvh);overflow:auto;position:absolute;inset:auto 0 0;z-index:2}.is-footer-open [data-fixed],.is-footer-open [data-foreground]{visibility:hidden}@keyframes overlay-in{from{opacity:0}}',
+  '[data-carousel]{touch-action:pan-y}.overlay{position:fixed;inset:0;margin:0;width:auto;min-height:0;display:grid;place-items:center;z-index:50;animation:overlay-in var(--panel-duration) ease;background:rgba(0,0,0,.6)}.overlay-content{position:relative;display:grid;max-height:var(--viewport-height,100dvh);overflow:auto}.overlay:not(.overlay-fullscreen)>.overlay-content{pointer-events:none}.overlay:not(.overlay-fullscreen)>.overlay-content>.overlay-layout{display:grid;position:relative;isolation:isolate;width:var(--overlay-width);height:var(--overlay-height);max-width:100%;max-height:var(--viewport-height,100dvh);pointer-events:none}.overlay:not(.overlay-fullscreen)>.overlay-content>.overlay-layout>.module{grid-area:1/1}.overlay:not(.overlay-fullscreen)>.overlay-content>.overlay-layout>.module:not(.overlay-backdrop){pointer-events:auto}.sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap;border:0}[data-video-inline]{position:absolute;inset:0;z-index:2;background:#000}[data-video-inline] video{width:100%;height:100%;object-fit:contain;display:block}.status{pointer-events:none}.status:empty{display:none}.status:not(:empty){position:fixed;left:50%;transform:translateX(-50%);bottom:max(28px,calc(env(safe-area-inset-bottom,0px) + 20px));z-index:var(--status-layer);box-sizing:border-box;width:max-content;max-width:min(90vw,420px);padding:8px 18px;border-radius:999px;background:rgba(18,20,32,.92);color:var(--status-color);border:1px solid rgba(255,255,255,.24);box-shadow:0 6px 20px rgba(0,0,0,.45);font-size:clamp(14px,.16rem,20px);line-height:1.4;text-align:center;white-space:normal;overflow-wrap:anywhere}.page-footer-mount{max-height:var(--viewport-height,100dvh);overflow:auto;position:absolute;inset:auto 0 0;z-index:2}.is-footer-open [data-fixed],.is-footer-open [data-foreground]{visibility:hidden}@keyframes overlay-in{from{opacity:0}}',
   '@media (prefers-reduced-motion:reduce){:root{--screen-duration:0ms;--panel-duration:0ms;--hover-duration:0ms}}',
   '[data-dialog-close]{transform:none;flex-shrink:0}.overlay-backdrop{z-index:0;pointer-events:none}.overlay-content{position:relative;z-index:1}',
   ':root{--intro-nav-delay:320ms;--intro-crystal-delay:440ms;--intro-social-delay:480ms;--intro-slogan-delay:600ms;--intro-flash-delay:700ms;--return-slogan-delay:80ms;--return-flash-delay:180ms;--intro-chrome-duration:500ms;--intro-slogan-duration:650ms;--intro-flash-duration:200ms;--intro-crystal-duration:600ms;--intro-shift:.18rem;--intro-flash-floor:.5}',
@@ -727,15 +727,71 @@ export function coversCanvas(box, stage) {
     && Math.abs(box.x + box.w - stage.w) <= 1 && Math.abs(box.y + box.h - stage.h) <= 1);
 }
 
-export function fullscreenModal(node, children = [], stage) {
+function nodeOpacityOf(node) {
+  if (Number.isFinite(node?.style?.opacity)) return node.style.opacity;
+  if (Number.isFinite(node?.opacity)) return node.opacity;
+  return 1;
+}
+
+function isOpaqueFill(fill, nodeOpacity = 1) {
+  if (!fill || fill.visible === false) return false;
+  const fillOpacity = Number.isFinite(fill.opacity) ? fill.opacity : 1;
+  const effectiveOpacity = nodeOpacity * fillOpacity;
+  if (fill.type === 'SOLID') {
+    const colorAlpha = Number.isFinite(fill.color?.a) ? fill.color.a : 1;
+    return effectiveOpacity * colorAlpha >= 0.99;
+  }
+  if (Array.isArray(fill.gradientStops) && fill.gradientStops.length > 0) {
+    return fill.gradientStops.every((stop) => effectiveOpacity * (Number.isFinite(stop?.color?.a) ? stop.color.a : 1) >= 0.99);
+  }
+  if (fill.type === 'IMAGE') return effectiveOpacity >= 0.99;
+  const colorAlpha = Number.isFinite(fill.color?.a) ? fill.color.a : 1;
+  return effectiveOpacity * colorAlpha >= 0.99;
+}
+
+export function hasOpaqueFill(node, parentOpacity = 1) {
+  if (!node) return false;
+  const effectiveOpacity = parentOpacity * nodeOpacityOf(node);
+  if (effectiveOpacity < 0.99) return false;
+  const fills = [...(node.fills ?? []), ...(node.style?.fills ?? [])];
+  return fills.some((fill) => isOpaqueFill(fill, effectiveOpacity));
+}
+
+function isOpaqueCanvasBg(child, frame, stage, modalOpacity = 1) {
+  if (!child || child.role !== 'bg' || child.why === 'ref') return false;
+  if (child.visible === false || child.designVisible === false) return false;
+  const box = child.parentBox && frame
+    ? { x: frame.x + child.parentBox.x, y: frame.y + child.parentBox.y, w: child.parentBox.w, h: child.parentBox.h }
+    : null;
+  if (!coversCanvas(box, stage)) return false;
+  const effectiveOpacity = modalOpacity * nodeOpacityOf(child);
+  if (effectiveOpacity < 0.99) return false;
+  const fills = [...(child.fills ?? []), ...(child.style?.fills ?? [])];
+  if (fills.length > 0) return fills.some((fill) => isOpaqueFill(fill, effectiveOpacity));
+  return child.transparent !== true;
+}
+
+function isFullscreenNavDialog(node, children = [], collectChildren = null) {
+  if (node?.navDialog === true) return true;
+  const navClose = children.find((child) => child.action?.type === 'close-modal');
+  if (!navClose) return false;
+  const kidsOf = typeof collectChildren === 'function' ? collectChildren : (item) => item?.children ?? [];
+  return children.some((child) => child.layout?.layoutMode === 'VERTICAL'
+    && child.layout.itemSpacing >= 0
+    && (kidsOf(child) ?? []).filter((item) => item.action?.type === 'go-section').length >= 2);
+}
+
+export function fullscreenModal(node, children = [], stage, collectChildren = null) {
   if (node?.role !== 'modal' || !stage) return false;
   const frame = node.parentBox ?? node.box;
-  if (coversCanvas(frame, stage)) return true;
-  // ref/ 参照层不参与判定（2026-12-13 修复）：ref/背景 是设计稿画遮罩的参照矩形，
-  // 渲染时被跳过、不是页面的 bg 层。把它当 bg 会把普通 scrim 弹窗误判成 fullscreen，
-  // fullscreen 的 CSS 底是不透明实底（#0a0b10），与设计 scrim 语义冲突，核验全屏假红。
-  return children.some((child) => child.role === 'bg' && child.why !== 'ref' && coversCanvas(child.parentBox && frame
-    ? { x: frame.x + child.parentBox.x, y: frame.y + child.parentBox.y, w: child.parentBox.w, h: child.parentBox.h } : null, stage));
+  const modalOpacity = nodeOpacityOf(node);
+  // ref/ 参照层不参与判定：ref/背景 是设计稿画遮罩的参照矩形，渲染时被跳过。
+  // 透明全画布框本身也不足以判为全屏实底，必须具备：自身不透明填充、
+  // 非 ref/ 满铺不透明背景层（均需乘入节点与父级 style.opacity），或明确的全屏导航弹窗语义。
+  if (children.some((child) => isOpaqueCanvasBg(child, frame, stage, modalOpacity))) return true;
+  if (!coversCanvas(frame, stage)) return false;
+  if (hasOpaqueFill(node)) return true;
+  return isFullscreenNavDialog(node, children, collectChildren);
 }
 
 export function visibleBackdrop(node, children, stage) {
@@ -1284,9 +1340,10 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       }
       const overlay = node.role === 'modal';
       const stageBox = section?.box ?? sections[0]?.box;
-      const fullOverlay = fullscreenModal(node, children, stageBox);
-      const cornerClose = fullOverlay ? soleCornerClose(children, node, collectChildren) : null;
-      const centeredDialog = Boolean(cornerClose && panelIsCentered(children.filter((child) => child !== cornerClose.child && child.role !== 'bg'), node));
+      const fullOverlay = fullscreenModal(node, children, stageBox, collectChildren);
+      const anchorClose = fullOverlay || coversCanvas(node.parentBox ?? node.box, stageBox);
+      const cornerClose = anchorClose ? soleCornerClose(children, node, collectChildren) : null;
+      const centeredDialog = Boolean(fullOverlay && cornerClose && panelIsCentered(children.filter((child) => child !== cornerClose.child && child.role !== 'bg'), node));
       if (cornerClose && cornerClose.child.parentId !== node.id) skipClose.add(cornerClose.child.id);
       // issue #237 决办：遮罩是流程的一部分，所有弹窗打开时统一 60% 黑色遮罩（CSS .overlay），
       // 不依赖设计稿（本稿遮罩画在 ref/ 不出页）；稿上全屏遮罩层被跳过渲染，不重复叠加。
@@ -2020,7 +2077,20 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           if (Number.isFinite(node.box?.w) && Number.isFinite(node.box?.h)) {
             layouts[end].push('.' + id + '{--overlay-width:' + node.box.w/200 + 'rem;--overlay-height:' + node.box.h/200 + 'rem;}\n');
           }
-          inner = '<div class="overlay-content" data-overlay-content><div class="overlay-layout">' + inner + '</div></div>';
+          const rem = (value) => value / 200 + 'rem';
+          const classify = (markup, child, attribute) => markup.replace('id="' + slug(end, child) + projection + '"', 'id="' + slug(end, child) + projection + '" ' + attribute);
+          const close = cornerClose?.child;
+          let fixed = '';
+          if (close?.parentBox) {
+            if (close.parentId !== node.id) skipClose.add(close.id);
+            const box = cornerClose.box;
+            layouts[end].push('.' + id + '{--dialog-close-top:' + rem(box.y) + ';--dialog-close-right:' + rem(Math.max(0, node.box.w - box.x - box.w)) + '}\n');
+            skipClose.delete(close.id);
+            fixed = classify(render(close, node, children.indexOf(close), section, projection, null, null, null, fixUnit, chain), close, 'data-dialog-close');
+            skipClose.add(close.id);
+          }
+          inner = fixed + '<div class="overlay-content" data-overlay-content><div class="overlay-layout">' + inner + '</div></div>';
+          if (close) skipClose.delete(close.id);
         }
       } else if (node.role === 'ind' && children.some((child) => !available(child))) {
         const picked = selectedIndicator(children);

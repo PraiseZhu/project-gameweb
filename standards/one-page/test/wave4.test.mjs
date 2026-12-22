@@ -20,10 +20,13 @@ import { buildPreviewSite } from '../src/xdsite/build-preview-site.mjs';
 
 const stage = { w: 750, h: 1624 };
 
-test('四边贴齐才算全画布弹窗', () => {
-  const full = { role: 'modal', parentBox: { x: 0, y: 0, w: 750, h: 1624 }, box: { x: 0, y: 0, w: 750, h: 1624 } };
-  assert.equal(fullscreenModal(full, [], stage), true);
-  const shifted = { role: 'modal', parentBox: { x: 40, y: 0, w: 750, h: 1624 }, box: { w: 750, h: 1624 } };
+test('四边贴齐且具备不透明底或全屏导航语义才算全画布实底弹窗', () => {
+  const transparentFull = { role: 'modal', parentBox: { x: 0, y: 0, w: 750, h: 1624 }, box: { x: 0, y: 0, w: 750, h: 1624 } };
+  assert.equal(fullscreenModal(transparentFull, [], stage), false);
+  const opaqueFull = { ...transparentFull, style: { fills: [{ type: 'SOLID', color: { r: 0.04, g: 0.04, b: 0.06, a: 1 }, opacity: 1, visible: true }] } };
+  assert.equal(fullscreenModal(opaqueFull, [], stage), true);
+  const shifted = { role: 'modal', parentBox: { x: 40, y: 0, w: 750, h: 1624 }, box: { w: 750, h: 1624 },
+    style: { fills: [{ type: 'SOLID', color: { r: 0, g: 0, b: 0, a: 1 }, opacity: 1, visible: true }] } };
   assert.equal(fullscreenModal(shifted, [], stage), false);
   const small = { role: 'modal', parentBox: { x: 100, y: 200, w: 400, h: 500 }, box: { w: 400, h: 500 } };
   assert.equal(fullscreenModal(small, [{ role: 'bg', parentBox: { x: 0, y: 0, w: 400, h: 500 } }], stage), false);

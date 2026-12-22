@@ -329,8 +329,8 @@ export function collectModalAcceptancePlan(meta, config, obligations = null) {
   return rows;
 }
 
-function residualOpen(residual) {
-  return Boolean(residual && (residual.visible || !residual.hidden || residual.locked));
+function residualOpen(residual, allowLocked = false) {
+  return Boolean(residual && (residual.visible || !residual.hidden || (!allowLocked && residual.locked)));
 }
 
 export function judgeCloseOwnSize({ layoutScale = 1, closeScale = 1, closeInsideLayout = false } = {}) {
@@ -365,6 +365,17 @@ export function judgeVectorCoverage(manifest, facts) {
   return failures;
 }
 
+export function isBlackScrimColor(backdrop, scrimAlpha) {
+  const min = MODAL_ACCEPTANCE_RULE.scrimAlpha - MODAL_ACCEPTANCE_RULE.scrimTolerance;
+  const max = MODAL_ACCEPTANCE_RULE.scrimAlpha + MODAL_ACCEPTANCE_RULE.scrimTolerance;
+  if (typeof backdrop === 'string' && backdrop.trim()) {
+    const parsed = parseCssColor(backdrop);
+    if (!parsed) return false;
+    return parsed.r === 0 && parsed.g === 0 && parsed.b === 0 && parsed.a >= min && parsed.a <= max;
+  }
+  return scrimAlpha >= min && scrimAlpha <= max;
+}
+
 /** 把一次真入口实测收成失败原因。observation.skipped 只用于页面上根本没有该触发器的像素补验。 */
 export function judgeModalAcceptance(observation) {
   if (!observation || observation.skipped || observation.plan?.deferred) return [];
@@ -377,24 +388,39 @@ export function judgeModalAcceptance(observation) {
   if (plan.missingModal) failures.push('missing-modal');
   if (!observation.hit) failures.push('opener-not-hit');
   if (observation.openedModalId !== plan.modalId) failures.push('wrong-modal');
-  if (observation.fullscreen) {
+  const hasExpected = typeof observation.expectedFullscreen === 'boolean';
+  const domFullscreen = Boolean(observation.fullscreen);
+  if (hasExpected && domFullscreen !== observation.expectedFullscreen) {
+    failures.push('fullscreen-mismatch');
+  }
+  const isFullscreen = hasExpected ? observation.expectedFullscreen : domFullscreen;
+  if (isFullscreen) {
     if (!observation.backdrop || !sameColor(observation.backdrop, MODAL_ACCEPTANCE_RULE.fullscreenBackdrop)) {
       failures.push('fullscreen-backdrop');
     }
-  } else if (!(observation.scrimAlpha >= MODAL_ACCEPTANCE_RULE.scrimAlpha - MODAL_ACCEPTANCE_RULE.scrimTolerance
-    && observation.scrimAlpha <= MODAL_ACCEPTANCE_RULE.scrimAlpha + MODAL_ACCEPTANCE_RULE.scrimTolerance)) {
+  } else if (!isBlackScrimColor(observation.backdrop, observation.scrimAlpha)) {
     failures.push('scrim');
   }
   if (!observation.layered) failures.push('content-backdrop-flattened');
   failures.push(...judgeCloseOwnSize(observation.closeOwnSize));
-  if (observation.close?.hasControl && (!observation.close.closed || residualOpen(observation.close.residual))) failures.push('close-button');
-  if (!observation.escape?.closed || residualOpen(observation.escape.residual)) failures.push('escape');
-  if (observation.backdropDismiss?.applicable && (!observation.backdropDismiss.closed || residualOpen(observation.backdropDismiss.residual))) {
+  const keepParentLocked = Boolean(plan.nestedParentDomId && observation.nested?.domNested === true && observation.nested?.parentOpen);
+  if (observation.close?.hasControl && (!observation.close.closed || residualOpen(observation.close.residual, keepParentLocked))) failures.push('close-button');
+  if (!observation.escape?.closed || residualOpen(observation.escape.residual, keepParentLocked)) failures.push('escape');
+  if (observation.backdropDismiss?.applicable && (!observation.backdropDismiss.closed || residualOpen(observation.backdropDismiss.residual, keepParentLocked))) {
     failures.push('backdrop');
   }
   if (plan.nestedParentDomId) {
     const nested = observation.nested ?? {};
-    if (!nested.parentOpen || !nested.childOpen || !nested.childAbove) failures.push('nested');
+    if (nested.parentChainOk === false) {
+      failures.push('parent-chain');
+    } else if (nested.domNested === false) {
+      // 触发链兄弟替换（子 DOM 不在父 DOM 内）：运行时打开同级弹层会关闭父层，
+      // 严格要求父链每步已真实打开且子目标本身正确打开（wrong-modal 已在上文核验）。
+      if (nested.parentChainOk !== true || !nested.childOpen) failures.push('nested');
+    } else if (!nested.parentOpen || !nested.childOpen || !nested.childAbove) {
+      // 真实 DOM 堆叠（或未上报 domNested 的既有观测）：保留父仍在且子在上的严格门禁。
+      failures.push('nested');
+    }
   }
   if (observation.scroll?.needed && !observation.scroll.scrolled) failures.push('scroll');
   if (observation.resize && observation.resize.open === false) failures.push('resize-lost');

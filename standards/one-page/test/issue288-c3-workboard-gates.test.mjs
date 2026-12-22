@@ -67,7 +67,8 @@ test('SC2 planFullscreenDialogs 全屏目标改校验实底 #0a0b10，judgeFulls
       { id: 'open-a', scope: 'page', role: 'btn', status: 'determined', type: 'FRAME', parentId: 'sec', box: stage,
         action: { type: 'open-modal', targets: [{ id: 'modal-a', scope: 'modal:modal-a' }] } },
       { id: 'modal-a', scope: 'modal:modal-a', role: 'modal', status: 'determined', type: 'FRAME', parentId: null,
-        box: stage, parentBox: stage },
+        box: stage, parentBox: stage,
+        style: { fills: [{ type: 'SOLID', color: { r: 0.04, g: 0.04, b: 0.06, a: 1 }, opacity: 1, visible: true }] } },
     ],
     attachments: { modals: [{ id: 'modal-a', nodes: [] }] },
   };
