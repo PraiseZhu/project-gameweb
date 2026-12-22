@@ -349,8 +349,12 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
 
   let legacyMigrationPending = legacyRawRows !== null;
   if (legacyRows.length) {
-    // Queue and remote records always take precedence over migrated legacy rows (which use epoch 0).
-    rows = mergeCommentLists(rows, legacyRows, { pendingIds, defaults });
+    // Only backfill IDs missing from queue; never let legacy rows override existing queue rows (including pending ones).
+    const existingIds = new Set(rows.map((row) => row.commentId));
+    const missingLegacy = legacyRows.filter((row) => !existingIds.has(row.commentId));
+    if (missingLegacy.length) {
+      rows = mergeCommentLists(rows, missingLegacy, { pendingIds: new Set(), defaults });
+    }
   }
 
   const panel = fields['comment-panel'];

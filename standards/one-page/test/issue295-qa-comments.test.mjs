@@ -852,6 +852,48 @@ test('SC1/D旧草稿迁移：重复无 ID 行稳定去重、epoch 0 不覆盖已
   assert.equal(cMerge.getRows()[0].resolved, true, '已有队列已解决状态不得被旧未解决行覆盖');
   assert.equal(cMerge.getRows()[0].updatedAt, 500);
   cMerge.destroy();
+
+  // 5. Pending queue row (resolved:true, createdAt:100, updatedAt:500, in pendingIds) MUST NOT be overwritten
+  //    by legacy unresolved row with same ID and no timestamp; missing legacy ID MUST still be imported and draft kept.
+  const missingLegacyId = 'legacy_missing_01';
+  storageMap.set(queueKey, JSON.stringify({
+    rows: [{ commentId: existingId, text: '队列已解决待同步', location: null, resolved: true, createdAt: 100, updatedAt: 500 }],
+    pendingIds: [existingId],
+  }));
+  storageMap.set(draftKey, JSON.stringify({
+    rows: [
+      { commentId: existingId, text: '旧未解决快照', location: null, resolved: false },
+      { commentId: missingLegacyId, text: '仅存在于旧草稿的新增行', location: null, resolved: false },
+    ],
+    text: '待保留草稿',
+  }));
+  const fPending = makeFields();
+  const cPending = createQaComments({ fields: fPending, config: { fingerprint: FP_A, language: 'cn' }, focus: () => {} });
+  const persisted1 = JSON.parse(storageMap.get(queueKey));
+  const row1 = cPending.getRows().find((r) => r.commentId === existingId);
+  assert.equal(cPending.getRows().length, 2, '应保留队列行并补入缺失旧行且无重复');
+  assert.equal(row1.resolved, true, '待同步已解决行不得被旧未解决快照覆盖');
+  assert.equal(row1.createdAt, 100);
+  assert.equal(row1.updatedAt, 500);
+  assert.equal(row1.text, '队列已解决待同步');
+  assert.deepEqual(persisted1.pendingIds, [existingId], 'pendingIds 标记必须完整保留');
+  assert.equal(cPending.getRows().some((r) => r.commentId === missingLegacyId), true, '缺失旧 ID 仍应导入');
+  assert.equal(fPending.comment.value, '待保留草稿', '未发草稿不得丢失');
+  assert.equal('rows' in JSON.parse(storageMap.get(draftKey)), false, '迁移落盘后 draftKey 应规范为仅含 text');
+  cPending.destroy();
+
+  // Reload again and verify identical state, no duplicates, pending flag still preserved
+  const fPendingReload = makeFields();
+  const cPendingReload = createQaComments({ fields: fPendingReload, config: { fingerprint: FP_A, language: 'cn' }, focus: () => {} });
+  const persisted2 = JSON.parse(storageMap.get(queueKey));
+  const row2 = cPendingReload.getRows().find((r) => r.commentId === existingId);
+  assert.equal(cPendingReload.getRows().length, 2);
+  assert.equal(row2.resolved, true);
+  assert.equal(row2.createdAt, 100);
+  assert.equal(row2.updatedAt, 500);
+  assert.deepEqual(persisted2.pendingIds, [existingId]);
+  assert.equal(fPendingReload.comment.value, '待保留草稿');
+  cPendingReload.destroy();
 });
 
 test('SC1：在途旧 GET 返回 401/403/503/坏 JSON/异常体/网络异常均不得污染状态或锁死 authPaused；当前 401 仍正常暂停', async (t) => {
