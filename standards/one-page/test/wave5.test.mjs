@@ -194,7 +194,9 @@ test('索引槽在 debug-data、qa-debug 与 worker-template 中读写和图片�
   assert.equal(edited.pages[2].label, '第三页');
   assert.equal(qaHelpers.valueAt(edited, labelField.tokens), '第三页');
 
-  const workerSource = readFileSync(new URL('../xdsite/worker-template.js', import.meta.url), 'utf8').replace(/\bexport\s+default\b/, 'const _worker =');
+  const workerSource = readFileSync(new URL('../xdsite/worker-template.js', import.meta.url), 'utf8')
+    .replace(/\bexport\s+default\b/, 'const _worker =')
+    .replace(/\bexport\s+(?=(?:async\s+)?function\b)/g, '');
   const debugAdapterSource = vm.runInNewContext(workerSource + '\n;debugAdapterSource', { URL, structuredClone });
   const adapterScript = debugAdapterSource(contract, 'a'.repeat(64));
   let workerValidateDraft;

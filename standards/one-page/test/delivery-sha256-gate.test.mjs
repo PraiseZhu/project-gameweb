@@ -2388,6 +2388,24 @@ fb.save(sys.argv[3])
   });
   assert.throws(() => approveXdsite(makeApproveBundle(atkConfig.cloneDir, atkConfig.manifestSha256, 'atk-cfg').approveArgs), /QA 预览壳或 worker-template\.js 与确定性生成结果不一致.*必须重新验收/);
 
+  // 仅篡改 commentApi（保留 fingerprint/siteRound）+ 自洽 manifest -> approveXdsite 硬拦
+  const atkCommentApi = tamperClone('r2-qa-comment-api', (cloneDir) => {
+    const cfgPath = join(cloneDir, 'assets/qa-preview/config.json');
+    const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
+    cfg.commentApi = '/api/tampered-comments';
+    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n');
+  });
+  assert.throws(() => approveXdsite(makeApproveBundle(atkCommentApi.cloneDir, atkCommentApi.manifestSha256, 'atk-comment-api').approveArgs), /(?:commentApi 或 commentPageId 与确定性配置不符|QA 预览壳或 worker-template\.js 与确定性生成结果不一致).*必须重新验收/);
+
+  // 仅篡改 commentPageId（保留 fingerprint/siteRound）+ 自洽 manifest -> approveXdsite 硬拦
+  const atkCommentPage = tamperClone('r2-qa-comment-page', (cloneDir) => {
+    const cfgPath = join(cloneDir, 'assets/qa-preview/config.json');
+    const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
+    cfg.commentPageId = 'onepage-tampered-page-key';
+    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n');
+  });
+  assert.throws(() => approveXdsite(makeApproveBundle(atkCommentPage.cloneDir, atkCommentPage.manifestSha256, 'atk-comment-page').approveArgs), /(?:commentApi 或 commentPageId 与确定性配置不符|QA 预览壳或 worker-template\.js 与确定性生成结果不一致).*必须重新验收/);
+
   // 非成品文件实测复现：篡改 worker-template.js / assets/qa-preview/index.html + 自洽 manifest -> inspectRound & deploymentPlan & approveXdsite 均硬拦
   const atkWorker = tamperClone('r2-worker', (cloneDir) => {
     flipLastByte(join(cloneDir, 'worker-template.js'));
