@@ -45,6 +45,23 @@ function escapeProduct(frame, key) {
   if (body) body.dispatchEvent(new frame.contentWindow.KeyboardEvent('keydown', { key, bubbles:true, cancelable:true }));
 }
 
+export async function waitForFrameCondition({
+  probe,
+  timeoutMs = 6000,
+  cancelled = () => false,
+  now = () => performance.now(),
+  frameDelay = () => new Promise((resolve) => requestAnimationFrame(resolve)),
+}) {
+  const deadline = now() + timeoutMs;
+  for (;;) {
+    if (cancelled()) return 'cancelled';
+    const state = probe();
+    if (state === 'error' || state === 'ready') return state;
+    if (now() >= deadline) return 'timeout';
+    await frameDelay();
+  }
+}
+
 export function bootQaChrome(config, presets) {
   const ids = ['data-menu','dimensions','share','tile','devices','states','previous','next','return','simulation','status','review','stage','canvas','product','picker',
     'comment','comments','location','locate','clear','notes','export','comment-panel','close-comments','toggle-comments','comment-count',
@@ -235,9 +252,10 @@ export function bootQaChrome(config, presets) {
   // 把并行化收益清零——仅在地址真的变化时才写 src。
   function navigate(target, url, { force = false } = {}) {
     if (!force) try {
-      if (new URL(url, location.href).href === new URL(target.src || 'about:blank', location.href).href) return;
+      if (new URL(url, location.href).href === new URL(target.src || 'about:blank', location.href).href) return false;
     } catch { /* 地址解析失败按变化处理 */ }
     target.src = url;
+    return true;
   }
   function useDebugRoute(active) { debugRoute = active; }
   // 首访性能（xdsite-first-load）：壳 HTML 预写产品 iframe src 后，iframe 可能先于壳脚本
@@ -264,7 +282,7 @@ export function bootQaChrome(config, presets) {
 
   function frameScale(view) {
     const rect = view.getBoundingClientRect();
-    const win = view.contentWindow;
+    const win = view.contentDocument?.defaultView;
     if (!rect.width || !rect.height || !win?.innerWidth || !win.innerHeight) return null;
     return { sx: rect.width / win.innerWidth, sy: rect.height / win.innerHeight };
   }
@@ -468,14 +486,20 @@ export function bootQaChrome(config, presets) {
     schedule();
   }
 
-  async function waitForFrameReady(view, timeoutMs = 6000) {
-    const deadline = performance.now() + timeoutMs;
-    while (performance.now() < deadline) {
-      if (view === frame && frame.dataset.localeState === 'ready' && currentScreen(view)) return true;
-      if (view !== frame && currentScreen(view) && view.contentDocument?.documentElement?.dataset?.dataState !== 'loading') return true;
-      await new Promise((resolve) => requestAnimationFrame(resolve));
-    }
-    return false;
+  async function waitForFrameReady(view, { timeoutMs = 6000, cancelled = () => false } = {}) {
+    return waitForFrameCondition({
+      timeoutMs,
+      cancelled,
+      probe: () => {
+        if (view === frame) {
+          if (frame.dataset.localeState === 'error') return 'error';
+          if (frame.dataset.localeState === 'ready' && currentScreen(view)) return 'ready';
+          return 'waiting';
+        }
+        if (currentScreen(view) && view.contentDocument?.documentElement?.dataset?.dataState !== 'loading') return 'ready';
+        return 'waiting';
+      },
+    });
   }
 
   async function dismissOverlays(view, { stopAt = null } = {}) {
@@ -528,19 +552,27 @@ export function bootQaChrome(config, presets) {
         changeDevice();
       }
     }
+    const wasLoading = frame.dataset.localeState === 'loading';
     if (config.languages && targetLang && config.languages.includes(targetLang) && languages.value !== targetLang) {
       languages.value = targetLang;
       needReload = true;
     }
+    const loadingSameLanguage = wasLoading && !needReload;
     if (needReload) {
       escapeProduct(frame, 'Escape');
       load({ screen: targetScreen ?? undefined });
     }
-    const ready = await waitForFrameReady(frame);
-    if (token !== jumpToken || !ready) {
+    const waitStatus = await waitForFrameReady(frame, {
+      timeoutMs: needReload || loadingSameLanguage ? 25000 : 6000,
+      cancelled: () => token !== jumpToken,
+    });
+    if (waitStatus === 'cancelled') return;
+    if (waitStatus === 'error') return;
+    if (waitStatus !== 'ready') {
       if (token === jumpToken) fields.status.textContent = '目标视图尚未就绪，请稍后重试定位';
       return;
     }
+    if (token !== jumpToken) return;
     const doc = frame.contentDocument;
     if (targetScreen && currentScreen(frame) !== targetScreen) {
       try {
@@ -605,7 +637,8 @@ export function bootQaChrome(config, presets) {
   function installView(view, overlay) {
     onViewLoad(view, () => {
       const doc = view.contentDocument;
-      doc?.addEventListener('pointerdown',() => activate(view));
+      if (!doc) return;
+      doc.addEventListener('pointerdown',() => activate(view));
       doc?.addEventListener('error', (event) => {
         if (event.target?.dataset?.imageFailed === '1') fields.status.textContent = '上传图片已失效';
       }, true);
@@ -755,6 +788,14 @@ export function bootQaChrome(config, presets) {
   const guide = document.getElementById('locale-guide');
   let pending;
   let lastSnapshot;
+  let loadGeneration = 0;
+  function viewDocumentMatchesUrl(view, url) {
+    try {
+      const want = new URL(url, location.href);
+      const got = new URL(view.contentDocument?.URL ?? '');
+      return got.origin === want.origin && got.pathname === want.pathname && got.search === want.search;
+    } catch { return false; }
+  }
   function setLocaleState(state) {
     frame.dataset.localeState = state;
     fields.states.disabled = languages.disabled = state === 'loading';
@@ -780,7 +821,7 @@ export function bootQaChrome(config, presets) {
     }
     for (const input of [widthInput,heightInput,range]) input.disabled = !ready;
     const frameEnd = (view) => {
-      const width = view?.contentWindow?.innerWidth;
+      const width = view?.contentDocument?.defaultView?.innerWidth;
       if (!width) return null;
       return view.contentWindow.matchMedia('(max-width: 1024px)').matches ? 'mobile' : 'pc';
     };
@@ -838,6 +879,7 @@ export function bootQaChrome(config, presets) {
     return pending?.snapshot ?? lastSnapshot;
   }
   function load(destination = {}) {
+    const generation = ++loadGeneration;
     debug.replayLanguage?.(config.languages ? languages.value : config.language);
     if (debug.active()) fields.states.value = 'debug';
     const state = fields.states.value;
@@ -848,17 +890,20 @@ export function bootQaChrome(config, presets) {
     comments.setLocation(null);
     setPicking(false);
     const snapshot = authoritativeSnapshot(destination.snapshot);
-    pending = { ...destination, snapshot, language:config.languages ? languages.value : config.language };
+    const targetUrl = productUrl();
+    const previousDocument = frame.contentDocument;
+    pending = { ...destination, snapshot, language:config.languages ? languages.value : config.language,
+      generation, url:targetUrl, previousDocument, navigating:false };
     setLocaleState('loading');
     frame.style.visibility = 'hidden';
     size();
     activate(frame);
     // forceReload（xdsite-first-load）：debug 应用/回滚/重置靠同 URL 重载让产品重新
     // 协商数据——这是语义性重载，不属于壳启动期的重复导航，必须强制执行。
-    navigate(frame, productUrl(), { force: Boolean(destination.forceReload) });
+    pending.navigating = navigate(frame, targetUrl, { force: Boolean(destination.forceReload) });
     if (comparison) {
       comparison.pending = snapshot;
-      navigate(comparison.peer, productUrl(), { force: Boolean(destination.forceReload) });
+      navigate(comparison.peer, targetUrl, { force: Boolean(destination.forceReload) });
     }
   }
   function changeScreen(key) {
@@ -883,17 +928,33 @@ export function bootQaChrome(config, presets) {
       if (event.isTrusted) handleEscape(event, true);
     });
     if (!pending) return;
-    const { screen, snapshot, id, restoreFocus, language } = pending;
+    const run = pending;
+    if (run.navigating) {
+      const currentDocument = frame.contentDocument;
+      if (!currentDocument) {
+        pending = undefined;
+        fields.status.textContent = '无法加载语言页：' + run.language;
+        setLocaleState('error');
+        return;
+      }
+      if (currentDocument === run.previousDocument) return;
+      if (!viewDocumentMatchesUrl(frame, run.url)) return;
+    }
     pending = undefined;
+    const { screen, snapshot, id, restoreFocus, language, generation } = run;
     if (snapshot) lastSnapshot = snapshot;
+    const stale = () => generation !== loadGeneration;
     try {
       const deadline = performance.now()+5000;
       while ((!currentScreen(frame) || frame.contentDocument.documentElement.dataset.dataState === 'loading') && performance.now()<deadline) {
+        if (stale()) return;
         await new Promise((resolve) => requestAnimationFrame(resolve));
       }
+      if (stale()) return;
       if (!currentScreen(frame)) throw new Error('无法加载语言页：' + language);
       const fallback = screen ? await restoreScreen(frame,screen,(key) => escapeProduct(frame,key))
         : await restoreFrame(frame,snapshot,(key) => escapeProduct(frame,key));
+      if (stale()) return;
       let item;
       if (id) {
         const doc = frame.contentDocument;
@@ -910,6 +971,7 @@ export function bootQaChrome(config, presets) {
         }
         if (item.closest('[hidden],[inert]') || !item.getClientRects().length) throw new Error('无法进入导览对象所在状态');
       }
+      if (stale()) return;
       frame.style.visibility = '';
       if (item) {
         item.tabIndex = -1;
@@ -920,6 +982,7 @@ export function bootQaChrome(config, presets) {
       lastSnapshot = frameState(frame) ?? lastSnapshot;
       setLocaleState('ready');
     } catch (error) {
+      if (stale()) return;
       frame.style.visibility = 'hidden';
       fields.status.textContent = error.message;
       setLocaleState('error');
@@ -947,7 +1010,7 @@ export function bootQaChrome(config, presets) {
   const constrain = (value,min,max)=>Math.max(min,Math.min(max,Math.round(value)));
   function alignPeer() {
     if (!comparison) return;
-    const mainWidth = frame.contentWindow?.innerWidth || sizeOf().width;
+    const mainWidth = frame.contentDocument?.defaultView?.innerWidth || sizeOf().width;
     const wantMobile = mainWidth > 1024;
     const next = devices.find((device) => (device.width <= 1024) === wantMobile);
     if (!next || comparison.device === next) return;
