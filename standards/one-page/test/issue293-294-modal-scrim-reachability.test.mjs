@@ -1063,3 +1063,186 @@ test('#298 生产 buildPage 真 Chromium: 透明全画布弹窗高位被动 img/
   await fullEl.waitFor({ state: 'hidden', timeout: 3000 });
   assert.equal(await page.evaluate(() => document.documentElement.classList.contains('is-locked')), false);
 });
+
+// ── #298 复审返修: 满画布被动装饰层不挡遮罩，信息卡片/标题栏仍不可误关 ──
+
+test('#298 复审 真 Chromium: 透明全画布弹窗点纯信息卡片/标题栏不误关，满画布被动装饰层点外围遮罩可关，紧凑弹窗不误关', { skip: skipWithoutPlaywright() }, async (t) => {
+  const pcStage = { x: 0, y: 0, w: 1920, h: 1080 };
+  const cardFill = { type: 'SOLID', color: { r: 0.2, g: 0.3, b: 0.5, a: 1 }, opacity: 1, visible: true };
+  const titleFill = { type: 'SOLID', color: { r: 0.1, g: 0.15, b: 0.25, a: 1 }, opacity: 1, visible: true };
+  const font = { sha256: 'd'.repeat(64), faces: ['Fixture/400'], path: 'css/font/' + 'd'.repeat(64) + '.woff2' };
+  const makeBox = (x, y, w, h) => ({ x, y, w, h });
+  const det = { status: 'determined', visible: true, designVisible: true };
+  const textStyle = { fontFamily: 'Fixture', fontWeight: 400, fontSize: 36, lineHeight: 44, color: { r: 1, g: 1, b: 1, a: 1 } };
+
+  const inventory = {
+    nodes: [
+      { ...det, id: 'sec-1', scope: 'page', role: 'sec', name: 'sec/1', label: '1', type: 'FRAME', parentId: null, ancestorIds: [],
+        box: pcStage, pageBox: pcStage, parentBox: pcStage },
+      { ...det, id: 'open-info', scope: 'page', role: 'btn', name: 'btn/open-info', label: 'Open info', type: 'FRAME',
+        parentId: 'sec-1', ancestorIds: ['sec-1'],
+        box: makeBox(80, 80, 240, 60), pageBox: makeBox(80, 80, 240, 60), parentBox: makeBox(80, 80, 240, 60),
+        action: { type: 'open-modal', targets: [{ id: 'modal-info', scope: 'modal:info' }] }, style: { fills: [cardFill] } },
+      { ...det, id: 'open-compact', scope: 'page', role: 'btn', name: 'btn/open-compact', label: 'Open compact', type: 'FRAME',
+        parentId: 'sec-1', ancestorIds: ['sec-1'],
+        box: makeBox(360, 80, 240, 60), pageBox: makeBox(360, 80, 240, 60), parentBox: makeBox(360, 80, 240, 60),
+        action: { type: 'open-modal', targets: [{ id: 'modal-compact', scope: 'modal:compact' }] }, style: { fills: [cardFill] } },
+    ],
+    relations: [],
+    fonts: { resources: {} },
+    attachments: {
+      modals: [
+        {
+          id: 'info',
+          nodes: [
+            { ...det, id: 'modal-info', scope: 'modal:info', role: 'modal', name: 'modal/info', type: 'FRAME',
+              parentId: null, ancestorIds: [], box: pcStage, pageBox: pcStage, parentBox: pcStage },
+            { ...det, id: 'info-close', scope: 'modal:info', role: 'btn', name: 'btn/close', label: 'Close', type: 'FRAME',
+              parentId: 'modal-info', ancestorIds: ['modal-info'],
+              box: makeBox(1820, 40, 60, 60), pageBox: makeBox(1820, 40, 60, 60), parentBox: makeBox(1820, 40, 60, 60),
+              action: { type: 'close-modal', targets: [{ id: 'modal-info', scope: 'modal:info' }] }, style: { fills: [cardFill] } },
+            { ...det, id: 'info-title', scope: 'modal:info', role: 'grp', name: 'grp/info-title', type: 'FRAME',
+              parentId: 'modal-info', ancestorIds: ['modal-info'],
+              box: makeBox(120, 120, 480, 60), pageBox: makeBox(120, 120, 480, 60), parentBox: makeBox(120, 120, 480, 60),
+              style: { fills: [titleFill] } },
+            { ...det, id: 'info-title-copy', scope: 'modal:info', role: 'copy', name: 'copy/title', type: 'TEXT',
+              parentId: 'info-title', ancestorIds: ['modal-info', 'info-title'],
+              box: makeBox(0, 0, 480, 60), parentBox: makeBox(0, 0, 480, 60), pageBox: makeBox(120, 120, 480, 60),
+              text: { characters: 'Info title', ...textStyle } },
+            { ...det, id: 'info-card', scope: 'modal:info', role: 'grp', name: 'grp/info-card', type: 'FRAME',
+              parentId: 'modal-info', ancestorIds: ['modal-info'],
+              box: makeBox(660, 340, 600, 400), pageBox: makeBox(660, 340, 600, 400), parentBox: makeBox(660, 340, 600, 400),
+              style: { fills: [cardFill] } },
+            { ...det, id: 'info-card-copy', scope: 'modal:info', role: 'copy', name: 'copy/body', type: 'TEXT',
+              parentId: 'info-card', ancestorIds: ['modal-info', 'info-card'],
+              box: makeBox(40, 40, 520, 120), parentBox: makeBox(40, 40, 520, 120), pageBox: makeBox(700, 380, 520, 120),
+              text: { characters: 'Info card copy', ...textStyle } },
+            { ...det, id: 'info-deco-img', scope: 'modal:info', role: 'img', name: 'img/decor', type: 'RECTANGLE',
+              parentId: 'modal-info', ancestorIds: ['modal-info'],
+              box: makeBox(5, 5, 1910, 1067), pageBox: makeBox(5, 5, 1910, 1067), parentBox: makeBox(5, 5, 1910, 1067) },
+          ],
+        },
+        {
+          id: 'compact',
+          nodes: [
+            { ...det, id: 'modal-compact', scope: 'modal:compact', role: 'modal', name: 'modal/compact', type: 'FRAME',
+              parentId: null, ancestorIds: [], box: makeBox(0, 0, 600, 400), pageBox: makeBox(0, 0, 600, 400), parentBox: makeBox(0, 0, 600, 400) },
+            { ...det, id: 'compact-card', scope: 'modal:compact', role: 'grp', name: 'grp/compact-card', type: 'FRAME',
+              parentId: 'modal-compact', ancestorIds: ['modal-compact'],
+              box: makeBox(0, 0, 600, 400), pageBox: makeBox(0, 0, 600, 400), parentBox: makeBox(0, 0, 600, 400),
+              style: { fills: [cardFill] } },
+            { ...det, id: 'compact-copy', scope: 'modal:compact', role: 'copy', name: 'copy/body', type: 'TEXT',
+              parentId: 'compact-card', ancestorIds: ['modal-compact', 'compact-card'],
+              box: makeBox(40, 40, 520, 120), parentBox: makeBox(40, 40, 520, 120), pageBox: makeBox(40, 40, 520, 120),
+              text: { characters: 'Compact copy', ...textStyle } },
+            { ...det, id: 'compact-close', scope: 'modal:compact', role: 'btn', name: 'btn/close', label: 'Close', type: 'FRAME',
+              parentId: 'modal-compact', ancestorIds: ['modal-compact'],
+              box: makeBox(540, 20, 40, 40), pageBox: makeBox(540, 20, 40, 40), parentBox: makeBox(540, 20, 40, 40),
+              action: { type: 'close-modal', targets: [{ id: 'modal-compact', scope: 'modal:compact' }] }, style: { fills: [cardFill] } },
+          ],
+        },
+      ],
+    },
+  };
+
+  const built = buildPage({
+    baseLanguage: 'cn', ends: ['pc'], inventories: { pc: inventory },
+    manifest: { assets: [], fonts: [font] }, pairing: {},
+  });
+  const dir = mkdtempSync(join(tmpdir(), 'onepage-298-recheck-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  for (const [relPath, content] of Object.entries(built.files)) {
+    const full = join(dir, relPath);
+    mkdirSync(dirname(full), { recursive: true });
+    writeFileSync(full, content);
+  }
+  const domId = (nodeId) => built.trace.nodes.find((node) => node.nodeId === nodeId)?.domId;
+  const openInfoDom = domId('open-info');
+  const openCompactDom = domId('open-compact');
+  const modalInfoDom = domId('modal-info');
+  const modalCompactDom = domId('modal-compact');
+  const infoTitleDom = domId('info-title');
+  const infoTitleCopyDom = domId('info-title-copy');
+  const infoCardDom = domId('info-card');
+  const infoCardCopyDom = domId('info-card-copy');
+  const infoDecoDom = domId('info-deco-img');
+  const infoCloseDom = domId('info-close');
+  const compactCardDom = domId('compact-card');
+  for (const value of [openInfoDom, openCompactDom, modalInfoDom, modalCompactDom, infoTitleDom, infoTitleCopyDom, infoCardDom, infoCardCopyDom, infoDecoDom, infoCloseDom, compactCardDom]) {
+    assert.ok(value, '每个节点都必须产出 trace.domId');
+  }
+  assert.equal(built.trace.nodes.find((node) => node.nodeId === 'modal-info').fullscreen, undefined);
+  assert.equal(built.trace.nodes.find((node) => node.nodeId === 'modal-compact').fullscreen, undefined);
+
+  const server = createSafeStaticServer(dir);
+  const origin = await server.listen();
+  t.after(() => server.close());
+  const { browser } = await launchChromium();
+  t.after(() => browser.close());
+  const context = await browser.newContext({ viewport: { width: 1280, height: 720 }, deviceScaleFactor: 1, reducedMotion: 'reduce' });
+  const page = await context.newPage();
+  const clickCenter = async (selector) => {
+    const box = await page.locator(selector).boundingBox();
+    assert.ok(box && box.width > 0 && box.height > 0, '待点击元素必须有可见几何: ' + selector);
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  };
+  await page.goto(origin + '/cn.html', { waitUntil: 'load' });
+
+  // 1) 透明全画布普通弹窗：信息卡片/标题栏/满画布装饰层均为 pointer-events:none，关闭按钮锚定在 layout 外
+  await page.click('#' + openInfoDom);
+  const infoEl = page.locator('#' + modalInfoDom);
+  await infoEl.waitFor({ state: 'visible', timeout: 3000 });
+  const infoFacts = await infoEl.evaluate((el, { infoTitleDom, infoCardDom, infoDecoDom, infoCloseDom }) => {
+    const layout = el.querySelector('.overlay-layout');
+    const close = el.querySelector('#' + infoCloseDom);
+    return {
+      hasFullscreen: el.classList.contains('overlay-fullscreen'),
+      closeOutsideLayout: Boolean(close && layout && !layout.contains(close) && close.hasAttribute('data-dialog-close')),
+      pointerEvents: {
+        title: getComputedStyle(el.querySelector('#' + infoTitleDom)).pointerEvents,
+        card: getComputedStyle(el.querySelector('#' + infoCardDom)).pointerEvents,
+        deco: getComputedStyle(el.querySelector('#' + infoDecoDom)).pointerEvents,
+        close: getComputedStyle(el.querySelector('#' + infoCloseDom)).pointerEvents,
+      },
+    };
+  }, { infoTitleDom, infoCardDom, infoDecoDom, infoCloseDom });
+  assert.equal(infoFacts.hasFullscreen, false);
+  assert.equal(infoFacts.closeOutsideLayout, true, '角标关闭按钮必须被 anchorClose 提取到 .overlay-layout 外');
+  assert.deepEqual(infoFacts.pointerEvents, { title: 'none', card: 'none', deco: 'none', close: 'auto' });
+
+  // 2) 点击纯信息卡片中心、卡片内被动文案、独立被动标题栏都不误关弹窗
+  await clickCenter('#' + infoCardDom);
+  assert.equal(await infoEl.isVisible(), true, '点击纯信息卡片中心不得误关弹窗');
+  assert.equal(await infoEl.evaluate((el) => el.hidden), false);
+  await clickCenter('#' + infoCardCopyDom);
+  assert.equal(await infoEl.isVisible(), true, '点击卡片内被动文案不得误关弹窗');
+  await clickCenter('#' + infoTitleDom);
+  assert.equal(await infoEl.isVisible(), true, '点击独立被动标题栏不得误关弹窗');
+  await clickCenter('#' + infoTitleCopyDom);
+  assert.equal(await infoEl.isVisible(), true, '点击独立被动标题栏文案不得误关弹窗');
+
+  // 3) 点击卡片外围 60% 黑遮罩（满画布被动装饰层之上）正常关闭且无 is-locked 残留
+  await page.mouse.click(20, 20);
+  await infoEl.waitFor({ state: 'hidden', timeout: 3000 });
+  assert.equal(await page.evaluate(() => document.documentElement.classList.contains('is-locked')), false, '遮罩点击关闭后不得残留 is-locked');
+
+  // 4) 重开后点击角标关闭按钮正常关闭
+  await page.click('#' + openInfoDom);
+  await infoEl.waitFor({ state: 'visible', timeout: 3000 });
+  await page.click('#' + infoCloseDom);
+  await infoEl.waitFor({ state: 'hidden', timeout: 3000 });
+  assert.equal(await page.evaluate(() => document.documentElement.classList.contains('is-locked')), false, '关闭按钮点击后不得残留 is-locked');
+
+  // 5) 紧凑非全屏普通弹窗（600×400 满框纯信息卡片）：点卡片中心不误关，点外围遮罩可关闭
+  await page.click('#' + openCompactDom);
+  const compactEl = page.locator('#' + modalCompactDom);
+  await compactEl.waitFor({ state: 'visible', timeout: 3000 });
+  assert.equal(await compactEl.evaluate((el) => el.classList.contains('overlay-fullscreen')), false);
+  assert.equal(await compactEl.locator('#' + compactCardDom).evaluate((el) => getComputedStyle(el).pointerEvents), 'none');
+  await clickCenter('#' + compactCardDom);
+  assert.equal(await compactEl.isVisible(), true, '紧凑普通弹窗点击满框纯信息卡片中心不得误关');
+  assert.equal(await compactEl.evaluate((el) => el.hidden), false);
+  await page.mouse.click(20, 20);
+  await compactEl.waitFor({ state: 'hidden', timeout: 3000 });
+  assert.equal(await page.evaluate(() => document.documentElement.classList.contains('is-locked')), false, '紧凑弹窗遮罩点击关闭后不得残留 is-locked');
+});

@@ -771,12 +771,21 @@ export function runtime() {
   function hitsOverlayContent(host, point) {
     const layout = host.querySelector('.overlay-layout');
     if (!layout) return false;
+    const hostBox = host.getBoundingClientRect();
+    const layoutBox = layout.getBoundingClientRect();
     return [...layout.querySelectorAll(':scope > .module:not(.overlay-backdrop):not([data-dialog-close])')].some((child) => {
-      // 透明普通弹窗里的被动装饰层 pointer-events:none 不接收点击，也不得把外围遮罩点击误判成命中内容；
-      // 全屏弹窗保持既有语义。
-      if (!host.classList.contains('overlay-fullscreen') && getComputedStyle(child).pointerEvents === 'none') return false;
       const box = child.getBoundingClientRect();
-      return box.width > 0 && box.height > 0 && point.x >= box.left && point.x <= box.right && point.y >= box.top && point.y <= box.bottom;
+      if (!(box.width > 0 && box.height > 0)) return false;
+      // 透明全画布普通弹窗里铺满整个画布的被动装饰层（pointer-events:none）不是可见卡片内容区，
+      // 不得把外围 60% 遮罩点击误判成命中内容；而纯信息卡片、独立被动标题栏及紧凑弹窗内容层仍算命中内容区。
+      const fullCanvasPassive = !host.classList.contains('overlay-fullscreen')
+        && getComputedStyle(child).pointerEvents === 'none'
+        && hostBox.width > 0 && layoutBox.width > 0 && layoutBox.height > 0
+        && box.width >= hostBox.width * 0.95
+        && box.width >= layoutBox.width * 0.95
+        && box.height >= layoutBox.height * 0.95;
+      if (fullCanvasPassive) return false;
+      return point.x >= box.left && point.x <= box.right && point.y >= box.top && point.y <= box.bottom;
     });
   }
   document.addEventListener('click', (event) => {
