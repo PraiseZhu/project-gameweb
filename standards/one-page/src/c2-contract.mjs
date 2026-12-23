@@ -22,12 +22,22 @@ export function c2NodeView(inventory, baseLanguage) {
     // 变体属于哪个语言」的替换索引，不是页面可见性（2026-12-13 用户口径）：它从不直接
     // 进基础语言页渲染，但所有合法语言变体都必须导出，供 E 外语页替换。若按页面可见性
     // 链过滤，en/kr/tw 变体永不出图，missingImages 闸会变成永远拦死。
-    if (node.scope && String(node.scope).startsWith('component-set:')) return true;
-    const seen = new Set();
-    for (let current = node; current; current = byId.get(current.parentId)) {
-      if (seen.has(current.id) || current.langs?.length && !current.langs.includes(baseLanguage)) return false;
-      seen.add(current.id);
+    const foreignDeclared = (() => {
+      const seen = new Set();
+      for (let current = node; current; current = byId.get(current.parentId)) {
+        if (seen.has(current.id)) return true;
+        seen.add(current.id);
+        if (current.langs?.length && !current.langs.includes(baseLanguage)) return true;
+      }
+      return false;
+    })();
+    if (node.scope && String(node.scope).startsWith('component-set:')) {
+      // 只有 img/ 语言切图变体根需要跨语言导出；dropmenu/grp 等外语专属组件集
+      // 定义及其子层不入基础语言 C1/C2（外语专属节点由 E 阶段直接消费 B3 清单）。
+      if (foreignDeclared) return node.role === 'img' && node.type === 'COMPONENT';
+      return true;
     }
+    if (foreignDeclared) return false;
     return true;
   };
   const resolve = (reference) => {

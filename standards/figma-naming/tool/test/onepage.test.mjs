@@ -536,3 +536,36 @@ test('input 输入模拟绑定：只允许 copy 节点 + phone/email 类型（is
   // 非对象形态拒绝
   assert(has(compile([copy], { bindings: { 'node:copy-input': { input: 'phone' } } }), 'INPUT_BINDING'));
 });
+
+test('dropmenu/grp @lang：规范化 langs、组件集继承与自身优先、负例拦截', () => {
+  const langSet = {
+    id: 'dmset', name: 'dropmenu/多语言@lang=en,kr,tw', type: 'COMPONENT_SET',
+    absoluteBoundingBox: { x: 0, y: 0, width: 200, height: 200 },
+    componentPropertyDefinitions: { 'Property 1': { type: 'VARIANT', defaultValue: 'off', variantOptions: ['on', 'off'] } },
+    children: [
+      { id: 'dmset-off', name: 'Property 1=off', type: 'COMPONENT', absoluteBoundingBox: { x: 0, y: 0, width: 200, height: 200 }, componentProperties: { 'Property 1': 'off' }, children: [] },
+      { id: 'dmset-on', name: 'Property 1=on', type: 'COMPONENT', absoluteBoundingBox: { x: 0, y: 0, width: 200, height: 200 }, componentProperties: { 'Property 1': 'on' }, children: [] },
+    ],
+  };
+  const main = node('page', 'cn_pc', [
+    node('s1', 'sec/1-首页', [
+      node('dm-inherit', 'dropmenu/多语言', [], { type: 'INSTANCE', componentId: 'dmset-off' }),
+      node('dm-own', 'dropmenu/多语言@lang=cn,tw', [], { type: 'INSTANCE', componentId: 'dmset-on' }),
+      node('grp-lang', 'grp/外语模块@lang=en'),
+    ]),
+    langSet,
+  ]);
+  const inv = compileOnePage(main, { requestedNodeId: 'page' });
+  good(inv);
+  assert.deepEqual(get(inv, 'dm-inherit').langs, ['tw', 'en', 'kr']);
+  assert.deepEqual(get(inv, 'dm-own').langs, ['cn', 'tw']);
+  assert.deepEqual(get(inv, 'grp-lang').langs, ['en']);
+  for (const name of ['img/图@lang=cn', 'dropmenu/菜单@on', 'dropmenu/菜单@off', 'dropmenu/菜单@state=on', 'dropmenu/菜单@link=x', 'dropmenu/菜单@go=x', 'dropmenu/菜单@sec=2']) {
+    const bad = compileOnePage(node('p', 'cn_pc', [node('s', 'sec/1-首页', []), node('x', name)]), { requestedNodeId: 'p' });
+    assert.equal(bad.ok, false, name + ' 应被拦截');
+  }
+  for (const name of ['grp/模块@lang=cn,cn', 'grp/模块@lang=zh-CN', 'dropmenu/菜单@lang=CN']) {
+    const bad = compileOnePage(node('p', 'cn_pc', [node('s', 'sec/1-首页', []), node('x', name)]), { requestedNodeId: 'p' });
+    assert.equal(bad.ok, false, name + ' 应被拦截');
+  }
+});

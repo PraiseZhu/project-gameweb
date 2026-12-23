@@ -71,7 +71,11 @@ export function checkSinglePageEntry(path, options) {
       || !same(report.coverage, summarizeChecks(report.findings)) || report.coverage.D13.status !== 'pass'
       || !report.findings.some((row) => row.id === 'D02:handoff-binding' && row.status === 'pass')
       || !CHECKS.every((check) => report.findings.some((row) => row.check === check))
-      || !report.findings.every((row) => row.status === 'pass' || (row.status === 'n_a' && typeof row.detail === 'string' && row.detail.trim()))) throw new Error('报告缺证、未通过或绑定不符');
+      || !report.findings.every((row) => row.status === 'pass'
+        || (row.status === 'n_a' && typeof row.detail === 'string' && row.detail.trim())
+        || (row.status === 'n_a' && row.check === 'D04' && row.target.endsWith(':foreign-lang-excluded')
+          && row.detail && typeof row.detail === 'object' && row.detail.reason === 'foreign-lang-excluded'
+          && typeof row.detail.nodeId === 'string' && Array.isArray(row.detail.langs)))) throw new Error('报告缺证、未通过或绑定不符');
     const files = ['browser-log.json',...navigationEvidenceFiles(report.navigationSelection),...indicatorEvidenceFiles(report.indicatorEvidence)];
     if (page.manifest.obligations) {
       if (report.obligations?.source !== 'obligations.json') throw new Error('缺同版 B3 义务证据');
@@ -224,6 +228,17 @@ export function verifyPixelCoverage(meta, report, log, config, tweaks = []) {
     if (log.findings.some((row) => row.check === 'D04' && !['pass','n_a'].includes(row.status))) {
       throw new Error('D04 存在未通过的真实页面或参考图诊断');
     }
+    const reportForeign = report.foreignLangMasks === undefined ? [] : report.foreignLangMasks;
+    if (!Array.isArray(reportForeign)) throw new Error('D04 外语语言遮罩记录不合式');
+    const rectIntersects = (a, b) => a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1];
+    const stateKeys = new Set(pixelScope(meta).map((state) => state.screen.domId + ':' + state.caseId));
+    for (const row of reportForeign) {
+      if (!row || typeof row.domId !== 'string' || typeof row.nodeId !== 'string' || typeof row.role !== 'string'
+        || !Array.isArray(row.langs) || !row.langs.length || row.baseLanguage !== meta.baseLanguage
+        || row.reason !== 'foreign-lang-excluded' || !isDigest(row.digest)
+        || !Array.isArray(row.rect) || row.rect.length !== 4 || !row.rect.every(Number.isSafeInteger)
+        || !stateKeys.has(row.screenId + ':' + row.caseId)) throw new Error('D04 外语遮罩记录缺同版依据或越出必验状态');
+    }
     for (const state of pixelScope(meta)) {
       const { screen, caseId } = state;
       const pixels = report.pixels.filter((pixel) => pixel.screenId === screen.domId && pixel.caseId === caseId);
@@ -247,8 +262,28 @@ export function verifyPixelCoverage(meta, report, log, config, tweaks = []) {
           || pixels.some((pixel) => pixel.domId === item.control)) throw new Error('D04 缺隐藏例外关闭与打开证据：' + item.control);
       }
       const approvals = approvedDesignRegions(tweaks, screen, caseId, full[0].viewport);
-      const masks = panel ? [] : approvals.map(({ domId, rect, digest }) => ({ rect, evidence:{ binding:full[0].binding, kind:'designer-confirmed', domId, digest } }));
-      if (!same(full[0].designMasks ?? [],masks) || pixels.some((pixel) => pixel !== full[0] && pixel.designMasks?.length)
+      const foreignRows = reportForeign.filter((row) => row.screenId === screen.domId && row.caseId === caseId);
+      if (panel && foreignRows.length) throw new Error('D04 面板状态不能声明外语语言遮罩：' + caseId);
+      for (const row of foreignRows) {
+        if (row.end !== screen.end) throw new Error('D04 外语遮罩端别与屏幕不符：' + row.domId);
+        const findingId = 'D04:' + screen.domId + ':' + caseId + ':' + row.domId + ':foreign-lang-excluded';
+        const trace = report.findings.find((item) => item.id === findingId);
+        if (!trace || trace.check !== 'D04' || trace.status !== 'n_a'
+          || !same(trace.detail, { nodeId: row.nodeId, role: row.role, langs: row.langs,
+            baseLanguage: row.baseLanguage, rect: row.rect, reason: row.reason })) {
+          throw new Error('D04 外语遮罩缺对应 n_a 留痕：' + row.domId);
+        }
+      }
+      const foreignEntriesFor = (binding) => foreignRows.map((row) => ({ rect: row.rect,
+        evidence: { binding, kind: 'designer-confirmed', domId: row.domId, digest: row.digest,
+          reason: row.reason, nodeId: row.nodeId, langs: row.langs, baseLanguage: row.baseLanguage } }));
+      const fullForeign = foreignEntriesFor(full[0].binding);
+      const masks = panel ? [] : [...approvals.map(({ domId, rect, digest }) => ({ rect, evidence:{ binding:full[0].binding, kind:'designer-confirmed', domId, digest } })), ...fullForeign];
+      const localExpected = (pixel) => foreignRows.filter((row) => pixel.region && rectIntersects(row.rect, pixel.region))
+        .map((row) => ({ rect: row.rect, evidence: { binding: pixel.binding, kind: 'designer-confirmed', domId: row.domId,
+          digest: row.digest, reason: row.reason, nodeId: row.nodeId, langs: row.langs, baseLanguage: row.baseLanguage } }));
+      if (!same(full[0].designMasks ?? [],masks)
+        || pixels.some((pixel) => pixel !== full[0] && !same(pixel.designMasks ?? [], localExpected(pixel)))
         || !approvals.every((approval) => log.findings.some((row) => row.id === 'D04:' + screen.domId + ':' + caseId + ':' + approval.domId + ':designer-confirmed'
           && row.status === 'pass' && same(row.detail, { ...approval, edges:targetRegion(meta,screen,
             meta.nodes.find((node) => node.domId === approval.domId),full[0].viewport).edges })))) throw new Error('D04 设计确认缺精确同版证据');

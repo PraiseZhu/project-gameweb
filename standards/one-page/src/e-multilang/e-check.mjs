@@ -8,6 +8,7 @@ import { canonicalJson, sha256Hex } from '../canonical.mjs';
 import { checkDesignApproved } from '../d-proof.mjs';
 import { byteDigest, checkHandoff, isDigest, safeRelative } from '../handoff-check.mjs';
 import { checkedLocale, localeTags } from './locale-copy-audit.mjs';
+import { verifyLocaleForeignNodes } from './locale-foreign-nodes.mjs';
 
 export const E_KIND = 'e-multilang';
 export const E_SCHEMA = 'onepage-e-multilang/v1';
@@ -475,6 +476,16 @@ export async function measureLocale(browser, root, locale, meta, capture) {
           };
           await checkState(id);
           if (capture && index === 0 && width === viewports[end][0][0] && height === viewports[end][0][1]) {
+            await page.evaluate(async () => {
+              await document.fonts.ready;
+              const images = [...document.images].filter((img) => img.getClientRects().length);
+              await Promise.all(images.map((img) => img.complete && img.naturalWidth > 0 ? null : new Promise((resolve) => {
+                img.addEventListener('load', resolve, { once: true });
+                img.addEventListener('error', resolve, { once: true });
+                setTimeout(resolve, 2000);
+              })));
+              await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            });
             await capture({ end, width, height, state:id }, await page.screenshot({ timeout:5000 }));
           }
           const tabs = await screen.locator('[data-tab-group]').evaluateAll((nodes) => {
@@ -548,6 +559,13 @@ export async function measureLocale(browser, root, locale, meta, capture) {
           + sample.owner + ' / ' + sample.target + ' / ' + JSON.stringify(fact));
         results.push({ end:sample.end,width,height,state:'H31:' + sample.owner, rows:[], ...fact });
       } finally { await context.close(); }
+    }
+    if (locale.foreignNodeCatalog?.length) {
+      const foreignChecked = await verifyLocaleForeignNodes(browser, root, locale);
+      if (foreignChecked.length) {
+        locale.lists = locale.lists ?? {};
+        locale.lists.foreignBrowserChecks = foreignChecked;
+      }
     }
     need(!problems.length && !server.requestedPaths().some(({ status }) => status >= 400), '外语页有运行时错误或本地资源缺失：' + problems.join('；'));
     return results;

@@ -22,6 +22,7 @@ import { attachLocaleVariantDom, planLocaleVariantDom, toAssetExportPlans } from
 import { flexFrameRules } from './locale-flex-frames.mjs';
 import { assertTranslationTableContract, checkedLocale } from './locale-copy-audit.mjs';
 import { aspectDeviation, imageScaleMode, matchesBasePixels, pruneSupersededMasters, resampleLocaleImage } from './locale-image-resample.mjs';
+import { attachForeignNodesToHtml, foreignAssetPathMap, mergeForeignConfig, planForeignNodes, serializeConfig } from './locale-foreign-nodes.mjs';
 
 const json = (value) => JSON.stringify(value, null, 2) + '\n';
 function write(root, path, bytes, flag = 'wx') {
@@ -555,13 +556,43 @@ export async function runEBuild(options = {}) {
       // cn 变体隐藏但仍按母版切图、asset 已批准入包）时不得重复导出——内容寻址同路径
       // 覆盖会触发「批准成品被改动」。已批准的资产直接复用（同一 figma 节点同一像素）。
       .filter((item) => !baseAssets.assets.some((asset) => asset.end === item.end && asset.nodeId === item.nodeId));
+    // 外语专属节点（@lang 非基础语言）素材计划：与变体注入同口径，按语言生成 DOM/CSS/动作；
+    // 已由 C1 批准导出的同名同节点资产直接复用，不覆写不重复导出。
+    const obligationsPayload = (() => { try { return payloadJson(b3, PACK_FILES.obligations); } catch { return null; } })();
+    const translationsPayload = (() => { try { return payloadJson(b3, PACK_FILES.translations); } catch { return null; } })();
+    const foreignPlansByLocale = new Map();
+    for (const locale of locales) {
+      const plans = [];
+      const catalog = [];
+      const fontFamily = locale.rules ? [...locale.rules].map((rule) => /font-family:([^,;}]+)/.exec(rule)?.[1]).find(Boolean) ?? null : null;
+      for (const end of meta.ends ?? []) {
+        let inv = null;
+        try { inv = payloadJson(b3, endFile(end))?.inventory ?? null; } catch { inv = null; }
+        if (!inv || !locale.byEnd?.[end]) continue;
+        const plan = planForeignNodes({
+          end, lang: locale.lang, baseLanguage: meta.baseLanguage ?? 'cn', languages: scopeLanguages,
+          inventory: inv, meta, obligations: obligationsPayload, translations: translationsPayload,
+          fileKey: b3.manifest.scope?.fileKey, fontFamily, tag: locale.tag,
+        });
+        plans.push(plan);
+        catalog.push(...plan.catalog);
+      }
+      foreignPlansByLocale.set(locale.lang, plans);
+      locale.foreignNodeCatalog = catalog;
+    }
+    const foreignExportPlans = [...new Map(
+      [...foreignPlansByLocale.values()].flatMap((plans) => plans.flatMap((plan) => plan.exportPlans))
+        .map((item) => [item.end + '|' + item.nodeId, item])).values()]
+      .filter((item) => !baseAssets.assets.some((asset) => asset.end === item.end && asset.nodeId === item.nodeId));
     const selected = [...new Map(locales.flatMap(({ images }) => images).filter(({ plan }) => plan)
       .map(({ plan }) => [JSON.stringify([plan.end, plan.nodeId]), plan])).values()];
-    const selectedAll = [...selected, ...variantExportPlans.filter((item) => !selected.some((base) => base.end === item.end && base.nodeId === item.nodeId))];
-    // 注入按钮美术是「文字独立成 DOM、画面只留图形」设计的固有形态（与 B3 既有
+    const preliminaryAll = [...selected, ...variantExportPlans.filter((item) => !selected.some((base) => base.end === item.end && base.nodeId === item.nodeId))];
+    const selectedAll = [...preliminaryAll, ...foreignExportPlans.filter((item) => !preliminaryAll.some((base) => base.end === item.end && base.nodeId === item.nodeId))];
+    const allExportPlans = [...variantExportPlans, ...foreignExportPlans];
+    // 注入按钮/节点美术是「文字独立成 DOM、画面只留图形」设计的固有形态（与 B3 既有
     // image-with-separate-text 同义），exportPolicy.excludeTextIds 来自变体真实文本节点，
     // 导出器仍以 collectNonTextSubtrees 非空硬校验——标志在此等价于设计事实的声明。
-    const exportOptions = variantExportPlans.some((item) => item.exportPolicy?.excludeTextIds?.length)
+    const exportOptions = allExportPlans.some((item) => item.exportPolicy?.excludeTextIds?.length)
       ? { ...options, compositeTextExcluded: true } : options;
     const exports = selectedAll.length ? await exportSelectedAssets({ scope:b3.manifest.scope, plans:selectedAll,
       nodes:locales[0].byEnd, root:join(scratch, 'page'), options: exportOptions }) : [];
@@ -594,6 +625,7 @@ export async function runEBuild(options = {}) {
       protected: [...Object.keys(meta.files ?? {}), ...baseAssets.assets.flatMap((a) => [a.path, a.original?.path].filter(Boolean))] });
     const originalHtml = readRegular(scratch, 'page/' + meta.baseLanguage + '.html').toString();
     const originalConfig = readRegular(scratch, 'page/js/config.js').toString();
+    const foreignAssetPaths = foreignAssetPathMap(exports, baseAssets);
     const { fields } = payloadJson(b3, PACK_FILES.dataContract);
     const { samples } = payloadJson(b3, PACK_FILES.samples);
     const config = parseConfig(originalConfig);
@@ -662,11 +694,27 @@ export async function runEBuild(options = {}) {
             linkConfig: options.variantLinks ?? null,
             precomputedPlans: localePlans,
           });
-          write(scratch, 'page/' + locale.lang + '.html', variantDom.html);
-          write(scratch, 'page/js/config-' + locale.lang + '.js', variantDom.configSource);
+          const foreignPlans = foreignPlansByLocale.get(locale.lang) ?? [];
+          const foreignAttached = attachForeignNodesToHtml({ html: variantDom.html, plans: foreignPlans, assetPaths: foreignAssetPaths });
+          let localeConfigSource = variantDom.configSource;
+          if (foreignPlans.some((plan) => Object.keys(plan.actions ?? {}).length || Object.keys(plan.links ?? {}).length || Object.keys(plan.languageUrls ?? {}).length)) {
+            localeConfigSource = serializeConfig(mergeForeignConfig(parseConfig(localeConfigSource), foreignPlans));
+          }
+          write(scratch, 'page/' + locale.lang + '.html', foreignAttached.html);
+          write(scratch, 'page/js/config-' + locale.lang + '.js', localeConfigSource);
           for (const rule of variantDom.rules) locale.rules.add(rule);
+          for (const plan of foreignPlans) for (const rule of plan.rules) locale.rules.add(rule);
           if (variantDom.records.length) locale.lists.variantDom = variantDom.records;
           if (variantDom.imagePlans.length) locale.lists.variantImagePlans = variantDom.imagePlans;
+          if (foreignAttached.records.length) {
+            locale.lists.foreignNodes = foreignAttached.records;
+            locale.foreignNodeRecords = foreignAttached.records;
+            if (locale.lists.foreignNodes) locale.lists.foreignNodes = locale.lists.foreignNodes.map((record) => ({
+              ...record,
+              options: (record.options ?? []).map((item) => ({ domId: item.domId, nodeId: item.nodeId, actionType: item.actionType, expectedTarget: item.expectedTarget })),
+            }));
+            locale.foreignNodeRecords = foreignAttached.records;
+          }
           for (const [path, data] of locale.files) {
             const digest = byteDigest(data);
             if (!written.has(path)) {
@@ -899,7 +947,13 @@ export async function runEBuild(options = {}) {
       ...(overlayExclusions.length ? { overlayExclusions } : {}) }));
     const files = fileHashes(scratch);
     for (const [path, hash] of Object.entries(meta.files)) if (path !== 'page/css/locales.css' && path !== 'page/js/main.js') need(equal(files[path], hash), '批准成品被改动：' + path);
-    const body = { schema:E_SCHEMA, scopeVersion:options.scopeVersion, baseLanguage:meta.baseLanguage, targets, inputs, exports, files };
+    const foreignManifest = locales.flatMap((locale) => (locale.foreignNodeRecords ?? []).map((record) => ({
+      lang: locale.lang, end: record.end, nodeId: record.nodeId, role: record.role, langs: record.langs,
+      domId: record.domId, hostDomId: record.hostDomId, inserted: record.inserted,
+      ...(record.options?.length ? { options: record.options.map((item) => ({ domId: item.domId, nodeId: item.nodeId, actionType: item.actionType, expectedTarget: item.expectedTarget })) } : {}),
+    })));
+    const body = { schema:E_SCHEMA, scopeVersion:options.scopeVersion, baseLanguage:meta.baseLanguage, targets, inputs, exports, files,
+      ...(foreignManifest.length ? { foreignNodes: foreignManifest } : {}) };
     const version = sha256Hex(body);
     const manifest = json({ ...body, version });
     write(scratch, E_MANIFEST, manifest);

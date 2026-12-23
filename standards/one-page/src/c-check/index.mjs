@@ -14,7 +14,7 @@ import { auditBrowser, planFullscreenDialogs } from './browser-audit.mjs';
 import { reachableModalIds } from './overlay-reference.mjs';
 import { assertSeparated, CHECKS, inputBinding, readRegular, REPORT, SINGLE_PAGE, summarizeChecks } from './evidence.mjs';
 import { runRepairLoop } from './repair-loop.mjs';
-import { criticalModules, pixelScope, targetRegion } from './pixel-scope.mjs';
+import { criticalModules, foreignLangExcludedMasks, pixelScope, targetRegion } from './pixel-scope.mjs';
 import { hasPagingResult, pagingKey, requiredPaging, requiredTouchPaging } from './pagination-audit.mjs';
 import { approvedDesignRegions, verifyDesign } from '../c-patch-design.mjs';
 import { verifyLinkProof } from '../c-patch-links.mjs';
@@ -28,6 +28,7 @@ import { verifyInstanceReferences } from '../c-references.mjs';
 const json = (value) => Buffer.from(JSON.stringify(value, null, 2) + '\n');
 
 const REQUIRED_WAIVER_KEYS = ['target', 'reason', 'decidedBy', 'decidedAt'];
+const rectIntersects = (a, b) => a[0] < b[0] + b[2] && a[0] + a[2] > b[0] && a[1] < b[1] + b[3] && a[1] + a[3] > b[1];
 
 export function applyWaiver(waiver, findings, pixels) {
   if (!waiver || typeof waiver !== 'object' || Array.isArray(waiver)) throw new Error('豁免必须是对象');
@@ -316,6 +317,7 @@ async function auditRound(options, round) {
     });
   }) : [];
   let browser = { results: [], screenshots: [], environment: null };
+  const foreignLangMasks = [];
   try {
     browser = await auditBrowser({ root: join(pack, 'page'), meta, config, manifest, samples, referenceCases: references, sourceRails, sourceInventories: referenceInventories, dataContract: referenceContract, obligations: obligationBytes ? JSON.parse(obligationBytes) : null,
       designDialogs: planFullscreenDialogs(referenceInventories ?? {}),
@@ -350,8 +352,29 @@ async function auditRound(options, round) {
             ? meta.nodes.filter((row) => row.end === item.end && row.text?.trim() && (row.ancestors ?? []).includes(overlayHost.nodeId))
                 .map((row) => row.domId)
             : [];
-        const designMasks = target.region || item.panelSize ? [] : item.approved.map(({ domId, rect, digest }) => ({ rect,
-          evidence:{ binding, kind:'designer-confirmed', domId, digest } }));
+        const screenRow = item.panelSize ? null : meta.nodes.find((row) => row.end === item.end && row.role === 'sec' && row.domId === item.domId);
+        const foreignMasks = screenRow && referenceInventories?.[item.end]
+          ? foreignLangExcludedMasks(meta, screenRow, referenceInventories[item.end], item.viewport) : [];
+        if (target.domId === (item.panelDomId ?? item.domId) && !item.panelSize && foreignMasks.length) {
+          for (const entry of foreignMasks) {
+            const reportEntry = { end: item.end, screenId: screenRow.domId, caseId: item.caseId, domId: entry.domId,
+              nodeId: entry.nodeId, role: entry.role, langs: entry.langs, baseLanguage: entry.baseLanguage,
+              rect: entry.rect, digest: entry.digest, reason: entry.reason };
+            if (!foreignLangMasks.some((row) => JSON.stringify([row.end, row.screenId, row.caseId, row.domId]) === JSON.stringify([reportEntry.end, reportEntry.screenId, reportEntry.caseId, reportEntry.domId]))) foreignLangMasks.push(reportEntry);
+            const findingId = 'D04:' + screenRow.domId + ':' + item.caseId + ':' + entry.domId + ':foreign-lang-excluded';
+            if (!findings.some((row) => row.id === findingId)) findings.push(finding('D04', screenRow.domId + ':' + item.caseId + ':' + entry.domId + ':foreign-lang-excluded', 'n_a', {
+              nodeId: entry.nodeId, role: entry.role, langs: entry.langs, baseLanguage: entry.baseLanguage, rect: entry.rect, reason: entry.reason }));
+          }
+        }
+        const foreignDesignMasks = item.panelSize ? [] : foreignMasks
+          .filter((entry) => !target.region || rectIntersects(entry.rect, target.region))
+          .map((entry) => ({ rect: entry.rect, evidence: { binding, kind: 'designer-confirmed', domId: entry.domId,
+            digest: entry.digest, reason: entry.reason, nodeId: entry.nodeId, langs: entry.langs, baseLanguage: entry.baseLanguage } }));
+        const designMasks = [
+          ...(target.region || item.panelSize ? [] : item.approved.map(({ domId, rect, digest }) => ({ rect,
+            evidence: { binding, kind: 'designer-confirmed', domId, digest } }))),
+          ...foreignDesignMasks,
+        ];
         return { ...await compareOnePage({ reference: item.reference, screenshot, region: target.region,
           referenceSha256: item.sha256, viewport: item.viewport, imageSize:item.panelSize, textMasks, designMasks, binding, ownTextDomIds,
           write: (name, bytes) => write('pixels/' + item.domId + '/' + item.caseId + '/' + target.domId + '/' + name, bytes) }),
@@ -437,7 +460,7 @@ async function auditRound(options, round) {
   const deferredOverlayProofs = browser.deferredOverlays ?? [];
   const body = { schema: 'onepage-c-single-page/v1', status: problems.length ? 'fail' : 'pass', notRun, round,
     ...(waiverEvidence ? { waivers: waiverEvidence } : {}),
-    pageVersion: meta.version, scopeVersion, files: meta.files, findings, ...(obligations ? {obligations} : {}), ...(navigationSelection ? {navigationSelection} : {}), ...(indicatorEvidence ? {indicatorEvidence} : {}), pagingSamples, motionSkipped, coverage: summarizeChecks(findings), evidence: { ...evidence }, pixels: browser.screenshots,
+    pageVersion: meta.version, scopeVersion, files: meta.files, findings, ...(obligations ? {obligations} : {}), ...(navigationSelection ? {navigationSelection} : {}), ...(indicatorEvidence ? {indicatorEvidence} : {}), ...(foreignLangMasks.length ? { foreignLangMasks } : {}), pagingSamples, motionSkipped, coverage: summarizeChecks(findings), evidence: { ...evidence }, pixels: browser.screenshots,
     ...(deferredOverlayProofs.length ? { deferredOverlayProofs } : {}) };
   const version = sha256Hex(body);
   write(REPORT, json({ ...body, version }));

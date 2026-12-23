@@ -30,6 +30,8 @@
 | ind/ | 轮播进度指示；数量与状态跟实际页数 |
 | title/ | 每屏标题模块外层；内部不增加标题标记 |
 
+多语言出现语言门：`@lang=<codes>` 可挂 `btn/` `hot/` `grp/` `dropmenu/`（逗号分隔精确小写 cn/tw/en/jp/kr）；`dropmenu/` 只允许这一个参数（禁挂 @on/@off/@state/@link/@go/@sec 等），组件集根声明后未单独声明的页实例继承，自身优先。`img/` 换图仍走组件集 lang 变体，不能用 `@lang`；A10 语言壳内按钮与弹窗内容禁止 `@lang`。
+
 
 ## 通用声明
 

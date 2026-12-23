@@ -2548,3 +2548,53 @@ test("工作台顶层普通容器含组件集与游离文本草稿：组件集�
   const check = validateInventory(inv, board);
   assert.equal(check.ok, true, check.problems.join("\n"));
 });
+
+test("dropmenu/grp @lang：组件集根与页实例继承、规范化 langs，负例保持拦截", () => {
+  const node = inventoryNode;
+  const set = node("drop-set-lang", "COMPONENT_SET", "dropmenu/多语言@lang=tw,en,kr", [
+    node("drop-on-lang", "COMPONENT", "Property 1=on", [], { componentProperties: { "Property 1": "on" } }),
+    node("drop-off-lang", "COMPONENT", "Property 1=off", [], { componentProperties: { "Property 1": "off" } }),
+  ], {
+    componentPropertyDefinitions: {
+      "Property 1": { type: "VARIANT", defaultValue: "off", variantOptions: ["on", "off"] },
+    },
+  });
+  const page = node("page", "FRAME", "cn_pc", [
+    node("sec", "FRAME", "sec/1-首屏", [
+      node("drop-inst-inherit", "INSTANCE", "dropmenu/多语言", [], { componentId: "drop-off-lang" }),
+      node("drop-inst-own", "INSTANCE", "dropmenu/多语言@lang=cn,en", [], { componentId: "drop-on-lang" }),
+      node("grp-lang", "FRAME", "grp/外语模块@lang=kr,en"),
+    ]),
+  ]);
+  const shelf = node("shelf", "FRAME", "cn_pc", [page, set]);
+  const inv = buildInventory(shelf, { requestedNodeId: "page" });
+  const byId = Object.fromEntries(inv.nodes.map((item) => [item.id, item]));
+  const compSet = inv.attachments.componentSets.find((item) => item.id === "drop-set-lang");
+  const setRoot = compSet.nodes.find((item) => item.id === "drop-set-lang");
+  assert.deepEqual(setRoot.langs, ["tw", "en", "kr"]);
+  assert.deepEqual(compSet.nodes.find((item) => item.id === "drop-on-lang").langs, ["tw", "en", "kr"]);
+  assert.deepEqual(byId["drop-inst-inherit"].langs, ["tw", "en", "kr"]);
+  assert.deepEqual(byId["drop-inst-own"].langs, ["cn", "en"]);
+  assert.deepEqual(byId["grp-lang"].langs, ["en", "kr"]);
+  const check = validateInventory(inv, shelf);
+  assert.equal(check.ok, true, check.problems.join("\n"));
+
+  const negative = (name, nameLabel = name) => node("n-" + Math.random(), "FRAME", nameLabel);
+  const badCases = [
+    node("bad-img", "FRAME", "img/图@lang=cn"),
+    node("bad-on", "FRAME", "dropmenu/菜单@on"),
+    node("bad-off", "FRAME", "dropmenu/菜单@off"),
+    node("bad-state", "FRAME", "dropmenu/菜单@state=on"),
+    node("bad-link", "FRAME", "dropmenu/菜单@link=x"),
+    node("bad-go", "FRAME", "dropmenu/菜单@go=x"),
+    node("bad-sec", "FRAME", "dropmenu/菜单@sec=2"),
+    node("bad-dup", "FRAME", "grp/模块@lang=cn,cn"),
+    node("bad-code", "FRAME", "grp/模块@lang=zh-CN"),
+  ];
+  for (const bad of badCases) {
+    const badPage = node("page-" + bad.id, "FRAME", "cn_pc", [node("sec-" + bad.id, "FRAME", "sec/1-首页", [bad])]);
+    const badInv = buildInventory(badPage, { requestedNodeId: badPage.id });
+    const problems = auditDeclaredStructure(badInv).problems;
+    assert.ok(problems.length > 0, bad.name + " 应被拦截");
+  }
+});

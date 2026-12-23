@@ -5,6 +5,7 @@ import { parseDataPath, joinDataPath, valuesAtPath } from './paths.mjs';
 import { localeOfSelfName } from './language-selfnames.mjs';
 import { nameListHit, socialLinkKey, CLOSE_TERMS, SOCIAL_TERMS } from './name-list.mjs';
 import { CONTRACT_VERSION, INVENTORY_SCHEMA, CAPABILITIES, ACTION_TYPES, ROLE_BEHAVIOR, diagnostic, nodeSectionNumber, CONFIG_KEYS, FONT_RESOURCE_REQUIRED, LANG_CODES, PAGINATION_ENDS } from '../../../spec/onepage.mjs';
+import { parseLangCodes } from '../../../spec/spec.mjs';
 import { foregroundWarnings } from '../foreground-diagnostic.mjs';
 import { variantPropertyPairs, variantPropertyRaw, langValueOfVariant, hasLangVariantAxis } from '../lang-axis.mjs';
 
@@ -239,7 +240,7 @@ export function compileOnePage(document, options = {}) {
       n.status = 'determined'; delete n.why; n.role = role;
       n.label = p.prefix || Object.keys(p.params).length ? p.label : src.type === 'TEXT' ? n.name : n.label;
       n.params = p.params; n.behavior = ROLE_BEHAVIOR[role]; n.part = p.params.part ?? null; n.layer = p.params.layer === 'top' ? 'top' : null; n.designVisible = src.visible !== false;
-      if (p.params.lang) n.langs=p.params.lang.split(',');
+      if (p.params.lang) { const langs = parseLangCodes(p.params.lang); if (langs) n.langs = langs; }
       if (role === 'title' && !TITLE_CONTAINER_TYPES.has(src.type)) fail('TITLE_FRAME', n, 'title 只标外层 Frame');
       if (['modal','dropmenu'].includes(role)) n.initialState = 'closed';
       if (['bg','kv'].includes(role)) n.exportPolicy = { mode: 'fixed-whole-image', includeText: true };
@@ -249,6 +250,33 @@ export function compileOnePage(document, options = {}) {
         if (textIds.length) { delete n.sliceExport; n.requiredExportCapability = CAPABILITIES.textLayers; }
       }
     } else { n.role = null; n.behavior = 'none'; }
+  }
+  // 组件集根 @lang 继承：safeTree 在上述 buildInventory 前会剥离名字参数，清单阶段的
+  // 继承可能尚未看到 @lang；这里在用 parsed 恢复节点参数后按同一口径补继承。规范字序
+  // 去重（LANG_CODES）与 inventory.applyLangInheritance 一致；自身 @lang 始终优先。
+  for (const n of nodes) {
+    const p = parsed.get(n.id);
+    if (p?.params?.lang) { const langs = parseLangCodes(p.params.lang); if (langs && n.status === 'determined') n.langs = langs; }
+  }
+  {
+    const setsById = new Map();
+    for (const set of inv.attachments?.componentSets ?? []) {
+      const root = nodes.find((node) => node.id === set.id);
+      if (!root?.langs?.length) continue;
+      setsById.set(set.id, root);
+      for (const variant of set.variants ?? []) {
+        const target = nodes.find((node) => node.id === variant.id);
+        if (!target || target.langs?.length || target.params?.lang) continue;
+        target.langs = [...root.langs];
+        target.langsInherited = true;
+      }
+    }
+    const byNodeId = new Map(nodes.map((node) => [node.id, node]));
+    for (const n of nodes) {
+      if (!n.componentId || n.params?.lang || n.langs?.length) continue;
+      const definition = byNodeId.get(n.componentId);
+      if (definition?.langs?.length) { n.langs = [...definition.langs]; n.langsInherited = true; }
+    }
   }
   const section = n => [...ancestors(n), n].reverse().find(a => a.role === 'sec');
   const scopeKey = n => section(n)?.id ?? n.scope;

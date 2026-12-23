@@ -1,4 +1,5 @@
 import { resolveNodeElements } from '../foreground-layout.mjs';
+import { sha256Hex } from '../canonical.mjs';
 
 export const REFERENCE_VIEWPORTS = Object.freeze({
   pc: Object.freeze({ width: 1920, height: 1080, scale: '0.5' }),
@@ -240,6 +241,70 @@ export const criticalModules = (meta, screen, state) => meta.nodes.filter((node)
   && (['btn', 'tab', 'nav', 'title', 'kv'].includes(node.role) || node.singleIndicator || meta.c4?.affectedDomIds.includes(node.domId))
   && (state.evidenceType !== 'variant-panel' || node.ancestors?.includes(state.panel.nodeId))
   && !state.hiddenPanels.some((id) => (meta.c4 && id === node.nodeId) || node.ancestors?.includes(id)));
+
+const screenNumber = (node) => Number(/^\s*(\d+)/.exec(String(node?.label ?? node?.name ?? ''))?.[1] ?? NaN);
+
+/**
+ * 基础语言页按契约不渲染的外语专属顶层节点（@lang 不含 baseLanguage）。
+ * C3 D04 用它们生成精准设计遮罩：只遮确定不渲染的顶层节点，普通节点与非外语节点
+ * 永不入选，严防误遮；坐标复用 visibleTargetRegion 的整屏参考几何（含 fix 缩放）。
+ */
+export function foreignLangExcludedMasks(meta, screen, inventory, viewport) {
+  if (!inventory || !screen?.designBox) return [];
+  const nodes = Array.isArray(inventory.nodes) ? inventory.nodes : [];
+  const all = [...nodes, ...(inventory.attachments?.modals ?? []).flatMap((item) => item.nodes ?? [])];
+  const byId = new Map(all.map((node) => [node.id, node]));
+  const foreign = (node) => Array.isArray(node?.langs) && node.langs.length > 0 && !node.langs.includes(meta.baseLanguage);
+  const visibleNode = (node) => node && node.visible !== false && node.designVisible !== false
+    && node.why !== 'invisible' && node.why !== 'ref';
+  const screenInventory = byId.get(screen.nodeId);
+  const number = screenNumber(screenInventory);
+  const fixCovers = (fix) => {
+    if (!fix || fix.role !== 'fix') return false;
+    const trace = (meta.nodes ?? []).find((row) => row.end === screen.end && row.role === 'fix' && row.nodeId === fix.id);
+    if (trace?.module && trace.module === screen.nodeId) return true;
+    const from = Number.parseInt(String(fix.params?.from ?? ''), 10);
+    if (!Number.isFinite(from)) return true;
+    return Number.isFinite(number) ? from <= number : false;
+  };
+  const belongs = (node) => {
+    const ancestorIds = node.ancestorIds ?? [];
+    if (node.id === screen.nodeId || ancestorIds.includes(screen.nodeId)) return true;
+    return ancestorIds.some((id) => {
+      const ancestor = byId.get(id);
+      return ancestor && fixCovers(ancestor);
+    });
+  };
+  const out = [];
+  for (const node of nodes) {
+    if (node?.scope !== 'page' || !visibleNode(node) || !foreign(node)) continue;
+    if ((node.ancestorIds ?? []).some((id) => foreign(byId.get(id)))) continue;
+    if (!belongs(node)) continue;
+    const designBox = node.pageBox ?? node.box;
+    if (!designBox) continue;
+    const targetLike = { end: screen.end, scope: node.scope, pageDesignBox: designBox, designBox,
+      ancestors: [...new Set(node.ancestorIds ?? [])] };
+    let visible;
+    try { visible = visibleTargetRegion(meta, screen, targetLike, viewport); } catch { continue; }
+    if (!visible) continue;
+    const rect = visible.region;
+    const digest = sha256Hex({ kind: 'foreign-lang-excluded', end: screen.end, screen: screen.nodeId,
+      nodeId: node.id, langs: node.langs, baseLanguage: meta.baseLanguage, rect });
+    out.push({
+      domId: 'foreign-lang:' + node.id,
+      nodeId: node.id,
+      role: node.role,
+      name: node.name,
+      langs: [...node.langs],
+      baseLanguage: meta.baseLanguage,
+      reason: 'foreign-lang-excluded',
+      rect,
+      edges: visible.edges,
+      digest,
+    });
+  }
+  return out;
+}
 
 export function affectedDomIds(page, delta, material) {
   const ids = new Set([...(material.leaves ?? []).map((row) => row.domId),...(material.manual?.plan.keptLeaves ?? [])]);

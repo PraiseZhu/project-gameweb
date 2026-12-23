@@ -1008,3 +1008,47 @@ test("合规稿的报告明确写「未发现命名问题」", () => {
   const md = renderMarkdown(r, { frameName: "pc", generatedAt: "x" });
   assert.match(md, /未发现命名问题/);
 });
+
+test("grp/ 与 dropmenu/ 支持 @lang；非法挂载仍拦截", () => {
+  const box = TEST_BOX;
+  const good = testRoot([
+    testFrame("grp-lang", "grp/外语模块@lang=en"),
+    {
+      id: "dm-set", name: "dropmenu/多语言@lang=en,kr,tw", type: "COMPONENT_SET", absoluteBoundingBox: box,
+      componentPropertyDefinitions: { "Property 1": { type: "VARIANT", defaultValue: "off", variantOptions: ["on", "off"] } },
+      children: [
+        { id: "dm-off", name: "Property 1=off", type: "COMPONENT", absoluteBoundingBox: box, componentProperties: { "Property 1": "off" }, children: [] },
+        { id: "dm-on", name: "Property 1=on", type: "COMPONENT", absoluteBoundingBox: box, componentProperties: { "Property 1": "on" }, children: [] },
+      ],
+    },
+  ]);
+  assert.equal(byCode(lint(good), "N-PARAM-MISPLACED").length, 0);
+  assert.equal(byCode(lint(good), "N-PARAM-BAD-VALUE").length, 0);
+  const bads = [
+    testFrame("bad-img", "img/图@lang=cn"),
+    testFrame("bad-dm-on", "dropmenu/菜单@on"),
+    testFrame("bad-dm-state", "dropmenu/菜单@state=on"),
+    testFrame("bad-dm-link", "dropmenu/菜单@link=x"),
+    testFrame("bad-dm-sec", "dropmenu/菜单@sec=2"),
+    testFrame("bad-dm-dup", "dropmenu/菜单@lang=cn,cn"),
+    testFrame("bad-dm-bad", "dropmenu/菜单@lang=zh-CN"),
+  ];
+  for (const bad of bads) {
+    const r = lint(testRoot([bad]));
+    assert.ok(r.findings.some((f) => ["N-PARAM-MISPLACED", "N-PARAM-BAD-VALUE", "N-PARAM-UNKNOWN"].includes(f.code)),
+      bad.name + " 应被判错：" + JSON.stringify(r.findings.map((f) => f.code)));
+  }
+  // A10 语言壳变体内 btn/ 仍禁 @lang
+  const shell = testRoot([{
+    id: "shell-set", name: "首屏主按钮", type: "COMPONENT_SET", absoluteBoundingBox: box,
+    componentPropertyDefinitions: { lang: { type: "VARIANT", defaultValue: "cn", variantOptions: ["cn", "tw"] } },
+    children: [{
+      id: "lang-cn", name: "lang=cn", type: "COMPONENT", absoluteBoundingBox: box, componentProperties: { lang: "cn" },
+      children: [testFrame("inner-btn", "btn/预约@lang=cn")],
+    }, {
+      id: "lang-tw", name: "lang=tw", type: "COMPONENT", absoluteBoundingBox: box, componentProperties: { lang: "tw" },
+      children: [],
+    }],
+  }]);
+  assert.ok(byCode(lint(shell), "N-PARAM-MISPLACED").some((f) => f.nodeId === "inner-btn"));
+});

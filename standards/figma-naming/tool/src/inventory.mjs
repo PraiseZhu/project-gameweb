@@ -672,6 +672,47 @@ function langsMatch(expected, actual) {
   return expected.every((code, index) => actual[index] === code);
 }
 
+// dropmenu/grp 的 @lang 可挂在组件集根；页上实例未单独写 @lang 时继承组件集声明，
+// 自身 @lang 始终优先。继承标记 langsInherited 让 paramProblemsOf 区分「未声明却带
+// langs」（仍报错）与「由组件集继承」（合法）。规范化后的 langs 统一按 LANG_CODES 排序。
+function applyLangInheritance(inv) {
+  const nodes = allNodesOf(inv);
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  for (const node of nodes) {
+    if (!node?.params || !Object.hasOwn(node.params, "lang")) continue;
+    const langs = langsOf(node.params);
+    if (langs) node.langs = langs;
+  }
+  for (const set of inv.attachments?.componentSets ?? []) {
+    const root = byId.get(set.id);
+    if (!root?.langs?.length) continue;
+    for (const variant of set.variants ?? []) {
+      const target = byId.get(variant.id);
+      if (!target || target.params?.lang || target.langs?.length) continue;
+      target.langs = [...root.langs];
+      target.langsInherited = true;
+    }
+  }
+  const definitions = new Map(nodes.filter((node) => String(node.scope ?? "").startsWith("component-set:"))
+    .map((node) => [node.id, node]));
+  for (const node of nodes) {
+    if (!node?.componentId || node.params?.lang || node.langs?.length) continue;
+    const definition = definitions.get(node.componentId) ?? byId.get(node.componentId);
+    if (!definition?.langs?.length) continue;
+    node.langs = [...definition.langs];
+    node.langsInherited = true;
+  }
+  for (const node of nodes) {
+    if (node.params?.lang || node.langs?.length) continue;
+    const match = /^I([^;]+);/.exec(String(node.id ?? ""));
+    if (!match) continue;
+    const owner = byId.get(match[1]);
+    if (!owner?.langs?.length) continue;
+    node.langs = [...owner.langs];
+    node.langsInherited = true;
+  }
+}
+
 function clickHasLangParam(node) {
   return Object.prototype.hasOwnProperty.call(node?.params || {}, "lang");
 }
@@ -1322,7 +1363,7 @@ function paramProblemsOf(node) {
   if (expectedLangs && !langsMatch(expectedLangs, node.langs)) {
     problems.push(`${node.id} langs 必须与 @lang 一致`);
   }
-  if (!expectedLangs && Array.isArray(node.langs) && node.langs.length) {
+  if (!expectedLangs && Array.isArray(node.langs) && node.langs.length && !node.langsInherited) {
     problems.push(`${node.id} 未声明 @lang 不得带 langs`);
   }
   return problems;
@@ -1613,6 +1654,7 @@ export function buildInventory(document, {
     attachments: { modals, componentSets, components },
     relations,
   };
+  applyLangInheritance(inv);
   return rebuildInventoryIndexes(inv);
 }
 

@@ -92,6 +92,53 @@ export function obligationMemberRefs(row) {
 
 export function deriveObligations({ inventories, scope, config = {}, upstream = {}, frozenPackSha256 = null }) {
   const obligations = [];
+  // 主体及祖先链（含扁平页实例宿主 I<owner>;<leaf>、组件集根、证据引用的宿主/面板）
+  // 的有效语言集合 = 所有已声明 langs 的交集；无任何声明返回 undefined，保持旧快照不变。
+  const effectiveLangsFor = (nodeLike, byId, evidence) => {
+    const declarations = [];
+    const seen = new Set();
+    const addLangs = (langs) => {
+      if (Array.isArray(langs) && langs.length) declarations.push(langs);
+    };
+    const walkId = (id) => {
+      if (typeof id !== 'string' || !id || seen.has(id)) return;
+      seen.add(id);
+      const node = byId.get(id);
+      if (node) {
+        addLangs(node.langs);
+        for (const aid of node.ancestorIds ?? []) walkId(aid);
+        if (node.parentId) walkId(node.parentId);
+        if (typeof node.scope === 'string' && node.scope.startsWith('component-set:')) walkId(node.scope.slice('component-set:'.length));
+        if (node.componentId) walkId(node.componentId);
+      }
+      if (id.startsWith('I') || id.includes(';')) {
+        const head = id.slice(id.startsWith('I') ? 1 : 0).split(';')[0];
+        walkId(head);
+        const tail = id.includes(';') ? id.split(';').at(-1) : null;
+        if (tail) walkId(tail);
+      }
+    };
+    const walkRef = (value, depth = 0) => {
+      if (!value || depth > 4) return;
+      if (Array.isArray(value)) { for (const item of value) walkRef(item, depth + 1); return; }
+      if (typeof value !== 'object') return;
+      if (typeof value.id === 'string' && typeof value.scope === 'string') { walkId(value.id); return; }
+      for (const key of ['owner', 'panel', 'dropmenu', 'modal', 'source', 'target', 'instances', 'extraNodes', 'variantOwner', 'subject']) {
+        if (Object.hasOwn(value, key)) walkRef(value[key], depth + 1);
+      }
+    };
+    if (nodeLike && typeof nodeLike === 'object') {
+      if (typeof nodeLike.id === 'string') walkId(nodeLike.id);
+      for (const aid of nodeLike.ancestorIds ?? []) walkId(aid);
+      if (nodeLike.parentId) walkId(nodeLike.parentId);
+      if (typeof nodeLike.scope === 'string' && nodeLike.scope.startsWith('component-set:')) walkId(nodeLike.scope.slice('component-set:'.length));
+      if (nodeLike.componentId) walkId(nodeLike.componentId);
+    } else if (typeof nodeLike === 'string') walkId(nodeLike);
+    if (evidence) walkRef(evidence);
+    if (!declarations.length) return undefined;
+    const intersection = new Set(declarations[0].filter((code) => declarations.every((list) => list.includes(code))));
+    return LANG_CODES.filter((code) => intersection.has(code));
+  };
   // 跨端共享：目的地事实快照（见 link 处理处注释）。
   const destinationFacts = new Map();
   const localeKey = new Map();
@@ -123,6 +170,8 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
     const sourceOf = (node) => variant(node) ?? ref(node);
     const add = (kind, node, status, evidence, contract = null, screen = sourceHost(node), discriminator = null) => {
       const subject = ref(node);
+      const effectiveLangs = effectiveLangsFor(node, byId, evidence);
+      if (effectiveLangs) evidence = { ...evidence, effectiveLangs };
       const id = kind + ':' + sha256Hex([end,subject,discriminator]).slice(0,24);
       const confirmation = config.dataContract?.obligations?.[id];
       const basis = sha256Hex({scopeVersion:scope.scopeVersion,kind,end,subject,evidence});
@@ -613,10 +662,19 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
           screen: screen ? { id: screen.id, scope: screen.scope ?? 'page' } : row0.screen ?? null,
           subject, status: 'determined',
           basis: sha256Hex({ scopeVersion: scope.scopeVersion, kind: 'language-action', end: row0.end, subject,
-            evidence: { via: 'manual-locale', variantAction: variantRefs } }),
+            evidence: { via: 'manual-locale', variantAction: variantRefs, ...(() => {
+              const map = new Map(allNodesOf(inventory).map((node) => [node.id, node]));
+              const langs = effectiveLangsFor(subject, map, { instances: subjects, variantActions: variantRefs.map((id) => ({ id, scope: row0.subject?.scope ?? 'page' })) });
+              return langs ? { effectiveLangs: langs } : {};
+            })() } }),
           evidence: { key, source: row0.subject, identity: language, social: false, ambiguous: false, testUrl: false,
             urlDigest: sha256Hex(null), validLanguages: LANG_CODES,
             via: 'manual-locale', variantAction: variantRefs[0], variantActions: variantRefs, manualLocale: true,
+            ...(() => {
+              const map = new Map(allNodesOf(inventory).map((node) => [node.id, node]));
+              const langs = effectiveLangsFor(subject, map, { instances: subjects, variantActions: variantRefs.map((id) => ({ id, scope: row0.subject?.scope ?? 'page' })) });
+              return langs ? { effectiveLangs: langs } : {};
+            })(),
             instances: subjects },
           contract: { key, url: null, language },
         });

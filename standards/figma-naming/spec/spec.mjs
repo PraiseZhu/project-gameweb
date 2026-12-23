@@ -7,12 +7,12 @@
  * 住在 spec/：人读正文和机器表同一层。tool/ 与 skills/ 都读这里，不必下到工具目录。
  * 本文件保持零 Node 依赖，以便 Figma 插件打包。
  */
-export const SPEC_VERSION = "v2.23 (2026-11-18)";
+export const SPEC_VERSION = "v2.24 (2026-12-23)";
 /** 相对 figma-naming/ 根的展示路径 */
 export const SPEC_DOC = "spec/naming-spec.md";
 
 /** 下游消费假定（判定后果的前提），见 spec/consumer-assumptions.md */
-export const ASSUMPTIONS_VERSION = "A-v1.26 (2026-12-18)";
+export const ASSUMPTIONS_VERSION = "A-v1.27 (2026-12-23)";
 export const ASSUMPTIONS_DOC = "spec/consumer-assumptions.md";
 
 /**
@@ -65,7 +65,7 @@ export const PREFIXES = {
     group: "交互", desc: "弹窗帧（独立 frame）", params: [], structural: true,
   },
   dropmenu: {
-    group: "交互", desc: "点根切开合菜单；变体值精确小写 on/off，不挂 @ 参数；PC / 手机都认", params: [],
+    group: "交互", desc: "点根切开合菜单；变体值精确小写 on/off，可挂 @lang（禁挂 @on/@off/@state/@link/@go/@sec）；PC / 手机都认", params: ["lang"],
     structural: true,
   },
   dyn: {
@@ -107,7 +107,7 @@ export const PARAMS = {
   parallax: { value: "ratio", on: ["kv"], desc: "视差系数 0–1" },
   x: { value: "none", on: ["scroll"], desc: "横滑（默认）" },
   y: { value: "none", on: ["scroll"], desc: "纵滑" },
-  lang: { value: "langs", on: ["btn", "hot"], desc: "只在这些语言出现（精确小写 cn/tw/en/jp/kr，逗号分隔）" },
+  lang: { value: "langs", on: ["btn", "hot", "grp", "dropmenu"], desc: "只在这些语言出现（精确小写 cn/tw/en/jp/kr，逗号分隔）" },
 };
 
 /** A8 / A10 / A11 共用的精确小写五码。非法值不得映射成这些码。 */
