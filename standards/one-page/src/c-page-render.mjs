@@ -970,6 +970,10 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
   const preloads = [];
   const markup = ends.map((end) => {
     const skipClose = new Set();
+    // issue #316：记录本次渲染中变体展开实际取代的 page 作用域宿主及其仍保留的直子 tab，
+    // 以及实际展开的 component-set 变体根，供 #245 覆盖核验精确豁免镜像后代。
+    const variantReplacedHosts = new Map();
+    const renderedVariantRoots = new Set();
     const inventory = inventories[end];
     const { visible: available, resolve: resolveNode } = c2NodeView(inventory, baseLanguage);
     const assets = new Map(manifest.assets.filter((item) => item.end === end).map((item) => [item.nodeId, item]));
@@ -1923,6 +1927,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         const sets = inventory.attachments?.componentSets ?? [];
         const embeddedTabDomByPanel = new Map();
         const htmlPanels = variantPanels.map((variantRoot, vIndex) => {
+          renderedVariantRoots.add(ref(variantRoot));
           const panelId = slug(end, variantRoot);
           const cs = sets.find((item) => 'component-set:' + item.id === variantRoot.scope);
           const variant = cs?.variants?.find((item) => item.id === variantRoot.id);
@@ -1984,11 +1989,20 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const dialogNavGroup=navClose && children.find(child=>child.layout?.layoutMode==='VERTICAL'
         && child.layout.itemSpacing>=0 && collectChildren(child).filter(item=>item.action?.type==='go-section').length>=2);
       const splitDialog=Boolean(navClose?.parentBox && dialogNavGroup?.parentBox);
-      const inside = whole || node.role === 'sec' || isVariantSwapped || splitDialog ? ''
-        : variantPanels.length
-          ? (panelsEmbedTabs ? '' : renderChildren(children.filter((child) => child.role === 'tab'))) + renderVariantPanels()
-          : variantTabPanels.length && node.type === 'INSTANCE' ? ''
-          : renderChildren(children.filter((child) => child !== cornerClose?.child && !(fullOverlay && child.role === 'bg') && (!tab?.selectedArt || ref(child) !== ref(tab.selectedArt))));
+      let inside;
+      if (whole || node.role === 'sec' || isVariantSwapped || splitDialog) inside = '';
+      else if (variantPanels.length) {
+        if (node.type === 'INSTANCE') {
+          const keptTabs = panelsEmbedTabs ? [] : children.filter((child) => child.role === 'tab');
+          variantReplacedHosts.set(ref(node), keptTabs.length ? new Set(keptTabs.map((child) => child.id)) : null);
+        }
+        inside = (panelsEmbedTabs ? '' : renderChildren(children.filter((child) => child.role === 'tab'))) + renderVariantPanels();
+      } else if (variantTabPanels.length && node.type === 'INSTANCE') {
+        variantReplacedHosts.set(ref(node), null);
+        inside = '';
+      } else {
+        inside = renderChildren(children.filter((child) => child !== cornerClose?.child && !(fullOverlay && child.role === 'bg') && (!tab?.selectedArt || ref(child) !== ref(tab.selectedArt))));
+      }
       const selection = selectedArt ? '<img class="art" data-selected-art alt="" data-src="' + escape(selectedArt.path) + '">'
         : tab?.selection === 'sliding-indicator' ? '<span class="tab-indicator" data-selected-art aria-hidden="true"></span>' : '';
       // hot/ 热区是透明点击区，说明文字不可见但必须读屏可读（issue #236 决办）。
@@ -2093,6 +2107,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           + foregroundHtml
           + '<div class="screen-content">' + children.filter((child) => !isCoverChild(child) && !isForeground(child)).map(renderScreenChild).join('') + '</div>';
       } else if (isVariantSwapped) {
+        variantReplacedHosts.set(ref(node), null);
         const menu = node.role === 'dropmenu';
         const overrideFields = (node.instanceOverrides?.overrides ?? []).flatMap((row) => row.overriddenFields ?? []);
         const overrideNames = Object.keys(node.instanceOverrides?.componentProperties ?? {});
@@ -2104,6 +2119,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         const plan = variantPlan(inventory, node, request.property, request.wanted, end);
         const draw = (variant, overlay) => {
           const root = variant.nodes.find((item) => item.id === variant.id);
+          if (root) renderedVariantRoots.add(ref(root));
           const suffix = '-' + id;
           const art = assets.get(variant.id);
           const vChildren = root ? collectChildren(root, variant.nodes) : [];
@@ -2277,13 +2293,39 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       }
       return false;
     };
+    const foreignLanguageAncestor = (node) => {
+      const seen = new Set();
+      for (let parent = originOf(node); parent && !seen.has(parent.id); parent = originOf(parent)) {
+        seen.add(parent.id);
+        if (parent.langs?.length && !parent.langs.includes(baseLanguage)) return true;
+      }
+      return false;
+    };
+    const replacedByVariantExpansion = (node) => {
+      const ancestors = node.ancestorIds ?? [];
+      for (let i = ancestors.length - 1; i >= 0; i--) {
+        const hostKey = ref({ scope: node.scope, id: ancestors[i] });
+        if (!variantReplacedHosts.has(hostKey)) continue;
+        const keptChildren = variantReplacedHosts.get(hostKey);
+        if (!keptChildren) return true;
+        if (ancestors.slice(i + 1).some((id) => keptChildren.has(id)) || keptChildren.has(node.id)) return false;
+        return true;
+      }
+      return false;
+    };
     for (const node of nodes) {
       if (!['skipped','unknown'].includes(node.status) || node.visible === false) continue;
       if (['ref','invisible','slice-child','fixed-asset-child'].includes(node.why)) continue;
       if (node.role) continue;
-      // 组件集定义内部节点不参与页面覆盖：它们的渲染由页上实例的变体展开承载，
-      // 未被实例引用的组件内容本来不在页面上，不是丢内容。
-      if (String(node.scope ?? '').startsWith('component-set:')) continue;
+      if (node.langs?.length && !node.langs.includes(baseLanguage)) continue;
+      if (foreignLanguageAncestor(node)) continue;
+      const isComponentSet = String(node.scope ?? '').startsWith('component-set:');
+      // 组件集定义内部节点：被实例引用且本次实际展开的变体根内部元件接受覆盖核验，
+      // 其余定义（含变体根/组件集容器与未被展开的组件内容）不在页面上，跳过。
+      if (isComponentSet) {
+        if (node.type === 'COMPONENT' || node.type === 'COMPONENT_SET') continue;
+        if (!(node.ancestorIds ?? []).some((aid) => renderedVariantRoots.has(ref({ scope: node.scope, id: aid })))) continue;
+      }
       // 页根框（cn_pc/cn_mobile）自身不是页面内容，其填充/描边由页面底色体系承载。
       if (!node.parentId) continue;
       // Figma 对空/退化布尔运算等返回 null bounds：稿上占零面积、没有可见像素，
@@ -2291,8 +2333,17 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const box = node.parentBox ?? node.box;
       if (!(box?.w > 0) || !(box?.h > 0)) continue;
       if (traced.has(ref(node)) || traced.get(composedBy.get(ref(node)))?.shapeArt || inHiddenBranch(node)) continue;
+      // 祖先宿主在本次渲染中确实被变体展开取代的 page 镜像后代不再单独报缺；
+      // 仍在同作用域渲染的 tab 子树内节点除外。
+      if (replacedByVariantExpansion(node)) continue;
       // 豁免只认页内栅格化宿主；组件集整集 asset 是变体底图后备，不代表内部原语已覆盖。
-      if ((node.ancestorIds ?? []).some((aid) => coveredAssetIds.has(aid) && !String(nodes.find((entry) => entry.id === aid)?.scope ?? '').startsWith('component-set:'))) continue;
+      // 已展开变体根内部只认同作用域、同父或自带 role 的栅格化宿主（与 collectChildren 一致）。
+      if ((node.ancestorIds ?? []).some((aid) => {
+        if (!coveredAssetIds.has(aid)) return false;
+        if (!isComponentSet) return !String(nodes.find((entry) => entry.id === aid)?.scope ?? '').startsWith('component-set:');
+        const owner = byRef.get(ref({ scope: node.scope, id: aid }));
+        return Boolean(owner) && (Boolean(owner.role) || aid === node.parentId);
+      })) continue;
       const style = node.style ?? {};
       const hasFill = (style.fills ?? []).some((fill) => fill.visible !== false
         && (fill.opacity ?? 1) * (fill.color?.a ?? 1) > 0.01);
