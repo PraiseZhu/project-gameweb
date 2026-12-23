@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -47,10 +47,6 @@ function fixture(t, { ink = layout, clipped = true, role = null, source = {}, pl
     assert.equal(url.searchParams.get('ids'), node.id);
     const format = url.searchParams.get('format');
     calls.push([format, url.searchParams.get('use_absolute_bounds')]);
-    if (calls.length === 2) {
-      assert.deepEqual(readdirSync(join(root, 'assets')), ['retained']);
-      assert.deepEqual(readdirSync(join(root, 'assets/retained/original/figma')), []);
-    }
     return Response.json({ images: { [node.id]: 'https://cdn.example.test/' + format } });
   };
   const run = async () => {
@@ -81,10 +77,23 @@ test('unclipped shadow keeps its full render bounds', async (t) => {
   assert.deepEqual(calls, [['png', 'false']]);
 });
 
-test('partially clipped overflow retries once after removing both oversized files', async (t) => {
-  const { run, calls, root } = fixture(t, { ink: glow, sizes: [16, 8] });
-  checkWebp(root, await run(), 8);
-  assert.deepEqual(calls, [['png', 'false'], ['png', 'true']]);
+test('partially clipped overflow retries before writing and preserves re-export conflict checks', async (t) => {
+  const { run, calls, root } = fixture(t, { ink: glow, sizes: [16, 8, 16, 8, 16, 8] });
+  const first = await run();
+  checkWebp(root, first, 8);
+  const second = await run();
+  checkWebp(root, second, 8);
+  assert.equal(second.sha256, first.sha256);
+  assert.equal(second.original.path, first.original.path);
+  assert.equal(second.original.sha256, first.original.sha256);
+
+  const path = join(root, first.original.path);
+  const changed = Buffer.from('changed');
+  writeFileSync(path, changed);
+  await assert.rejects(run, { code: 'EEXIST' });
+  assert.deepEqual(readFileSync(path), changed);
+  const pair = [['png', 'false'], ['png', 'true']];
+  assert.deepEqual(calls, [...pair, ...pair, ...pair]);
 });
 
 test('undersized renders and mismatched absolute renders still fail', async (t) => {

@@ -415,16 +415,19 @@ export async function exportSelectedAssets({ scope, plans, nodes, root, options 
         fallbackReason = image ? 'svg-size-mismatch' : 'svg-outside-supported-subset';
       }
     }
-    let original = write(root, 'assets/retained/original/figma/' + id + '.png', await getRender(item.nodeId, 'png'));
-    const path = 'assets/' + id + '.webp';
-    let image = inspectImage('webp', join(root, original.path), { ...options, target: join(root, path) });
-    if (!matchesBox(image, box, 'webp', sourceNode) && !absoluteBounds
-      && sourceNode?.clipsContent === false && (image.width > box.w || image.height > box.h)) {
-      rmSync(join(root, original.path), { force: true });
-      rmSync(join(root, path), { force: true });
-      original = write(root, 'assets/retained/original/figma/' + id + '.png', await getRender(item.nodeId, 'png', true));
-      image = inspectImage('webp', join(root, original.path), { ...options, target: join(root, path) });
+    let pngBytes = await getRender(item.nodeId, 'png');
+    if (!absoluteBounds && sourceNode?.clipsContent === false
+      && pngBytes.length >= 33
+      && pngBytes.toString('hex', 0, 8) === '89504e470d0a1a0a'
+      && pngBytes.toString('ascii', 12, 16) === 'IHDR') {
+      const width = pngBytes.readUInt32BE(16), height = pngBytes.readUInt32BE(20);
+      if (!matchesBox({ width, height }, box, 'webp', sourceNode) && (width > box.w || height > box.h)) {
+        pngBytes = await getRender(item.nodeId, 'png', true);
+      }
     }
+    const original = write(root, 'assets/retained/original/figma/' + id + '.png', pngBytes);
+    const path = 'assets/' + id + '.webp';
+    const image = inspectImage('webp', join(root, original.path), { ...options, target: join(root, path) });
     requireAssets(matchesBox(image, box, 'webp', sourceNode), `Figma 位图尺寸不符，未裁切或缩放 (${item.nodeId}: ${image.width}x${image.height} vs ${box.w}x${box.h})`);
     assets.push({ ...facts, ...describeFile(root, path), ...image, format: 'webp', fallbackReason,
       original: { ...original, format: 'png', lossless: true, width: image.width, height: image.height } });
