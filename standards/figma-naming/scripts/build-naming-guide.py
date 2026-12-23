@@ -122,7 +122,7 @@ scenes = [
 btn/适龄@go=modal/适龄提示@lang=cn''',[
 '② 不同语言不同动作：无前缀组件集 + lang 轴，至少两个合法语言值；页面放一个实例，切语言换整棵树，变体根不切图。缺语言不回退中文。',
 '每个变体可有 0、1 或多颗 btn / hot。恰好一颗且有 @go，可把开窗关系抬到页实例；多颗各走自己的动作。@go 写在内部按钮，不写进变体值。',
-'③ 只限制独立入口出现：写 @lang。不写就五语都在。不要放进语言壳或画空变体；dropmenu/grp 也可挂 @lang（dropmenu 禁挂其它参数），壳内按钮、img、弹窗内容禁用 @lang。声明不代表做页已接入，实际显隐需页面验证。'],'§1、§2 / A10、A11'),
+'③ 只限制特定语言出现：写 @lang（可挂 btn/、hot/、grp/、dropmenu/；dropmenu 仅此一个参数）。不写就五语都在。不要放进语言壳或画空变体；壳内按钮、img、弹窗内容禁用 @lang。声明不代表做页已接入，实际显隐需页面验证。'],'§1、§2 / A10、A11'),
 ('H','整图可替换，图文与动态保留结构','replace','''img/[replaceable]模块2玩法截图
 └─ 图片、蒙版、形状（零件不标）
 
@@ -223,7 +223,7 @@ for p,w,t,where,ex,note,ref in cards:
     html += [f'<article class="card searchable" id="prefix-{p}"><div class="card-head"><span class="prefix">{p}/</span><h3>{e(t)}</h3></div><p><span class="label">想要</span>{e(w)}</p><p><span class="label">标在</span>{e(where)}</p><div class="example"><code>{e(ex)}</code></div><p class="boundary"><span class="label">注意</span>{e(note)}</p><div class="source">依据：{e(ref)}</div></article>']
 html += ['</div></section><section id="parameters"><h2><span>03</span>@ 参数：只接在允许的前缀上</h2><p class="section-note">动作参数选填；写了就要合法、目标有效。img / bg / modal / dropmenu 等不挂这些参数。</p><table class="params"><thead><tr><th>写法</th><th>适用前缀</th><th>作用与边界</th><th>完整例子</th></tr></thead><tbody>']
 html += [f'<tr><td><code>{e(p)}</code></td><td>{e(w)}</td><td>{e(t)}<small>{e(n)}</small></td><td><code>{e(ex)}</code></td></tr>' for p,w,t,ex,n in params]
-html += ['</tbody></table></section><section id="scenes"><h2><span>04</span>放进具体场景：层级照着搭</h2><p class="section-note">示意图看效果，图层树看命名落点。普通容器名可按项目用途填写。</p><div class="compare"><div><strong>换图片 → F</strong>同一个图位，换语言素材。<code>img/ + lang 变体</code></div><div><strong>换整组 → G②</strong>同一槽位，不同语言不同动作。<code>无前缀组件集 + lang</code></div><div><strong>控制出现 → G③</strong>独立入口只在某些语言显示。<code>btn/ 或 hot/ + @lang</code></div></div><div class="scene-grid">']
+html += ['</tbody></table></section><section id="scenes"><h2><span>04</span>放进具体场景：层级照着搭</h2><p class="section-note">示意图看效果，图层树看命名落点。普通容器名可按项目用途填写。</p><div class="compare"><div><strong>换图片 → F</strong>同一个图位，换语言素材。<code>img/ + lang 变体</code></div><div><strong>换整组 → G②</strong>同一槽位，不同语言不同动作。<code>无前缀组件集 + lang</code></div><div><strong>控制出现 → G③</strong>独立入口只在某些语言显示。<code>btn/ / hot/ / grp/ / dropmenu/ + @lang</code></div></div><div class="scene-grid">']
 for sid,title,visual,tree,notes,ref in scenes:
     html += [f'<article class="scene searchable" id="scene-{sid.lower()}"><div class="scene-head"><b>{sid}</b><h3>{e(title)}</h3></div>',diagram(visual),f'<pre>{e(tree)}</pre><ul>']+['<li>'+e(n)+'</li>' for n in notes]+[f'</ul><div class="source">依据：{e(ref)}</div></article>']
 html += ['</div><div class="language"><strong>语言码只认这五个小写值</strong><br>'+e(language)+'</div></section><section id="checklist"><h2><span>05</span>交稿前，把这些边界过一遍</h2><div class="checks">']

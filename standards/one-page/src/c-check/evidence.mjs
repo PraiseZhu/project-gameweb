@@ -15,6 +15,7 @@ import { verifyDeltaConflicts, verifyObligationDelta } from '../c-patch-conflict
 import { verifyLeaves } from '../c-patch-leaves.mjs';
 import { verifyFontProof } from '../c-patch-fonts.mjs';
 import { verifySharedExpansion } from '../c-patch-expansion.mjs';
+import { LANG_CODES } from '../validate-inputs.mjs';
 
 export const SINGLE_PAGE = 'c-single-page';
 export const REPORT = 'check-report.json';
@@ -75,7 +76,7 @@ export function checkSinglePageEntry(path, options) {
         || (row.status === 'n_a' && typeof row.detail === 'string' && row.detail.trim())
         || (row.status === 'n_a' && row.check === 'D04' && row.target.endsWith(':foreign-lang-excluded')
           && row.detail && typeof row.detail === 'object' && row.detail.reason === 'foreign-lang-excluded'
-          && typeof row.detail.nodeId === 'string' && Array.isArray(row.detail.langs)))) throw new Error('报告缺证、未通过或绑定不符');
+          && typeof row.detail.nodeId === 'string' && Array.isArray(row.detail.langs) && typeof row.detail.screenNodeId === 'string'))) throw new Error('报告缺证、未通过或绑定不符');
     const files = ['browser-log.json',...navigationEvidenceFiles(report.navigationSelection),...indicatorEvidenceFiles(report.indicatorEvidence)];
     if (page.manifest.obligations) {
       if (report.obligations?.source !== 'obligations.json') throw new Error('缺同版 B3 义务证据');
@@ -234,10 +235,20 @@ export function verifyPixelCoverage(meta, report, log, config, tweaks = []) {
     const stateKeys = new Set(pixelScope(meta).map((state) => state.screen.domId + ':' + state.caseId));
     for (const row of reportForeign) {
       if (!row || typeof row.domId !== 'string' || typeof row.nodeId !== 'string' || typeof row.role !== 'string'
-        || !Array.isArray(row.langs) || !row.langs.length || row.baseLanguage !== meta.baseLanguage
+        || typeof row.screenNodeId !== 'string' || !row.screenNodeId
+        || !Array.isArray(row.langs) || !row.langs.length
+        || row.langs.some((code) => !LANG_CODES.includes(code)) || row.langs.includes(meta.baseLanguage)
+        || row.baseLanguage !== meta.baseLanguage
         || row.reason !== 'foreign-lang-excluded' || !isDigest(row.digest)
         || !Array.isArray(row.rect) || row.rect.length !== 4 || !row.rect.every(Number.isSafeInteger)
         || !stateKeys.has(row.screenId + ':' + row.caseId)) throw new Error('D04 外语遮罩记录缺同版依据或越出必验状态');
+      if (sha256Hex({ kind: 'foreign-lang-excluded', end: row.end, screen: row.screenNodeId,
+        nodeId: row.nodeId, langs: row.langs, baseLanguage: row.baseLanguage, rect: row.rect }) !== row.digest) {
+        throw new Error('D04 外语遮罩摘要与身份不符：' + row.domId);
+      }
+      if (meta.nodes.some((node) => node.end === row.end && node.nodeId === row.nodeId)) {
+        throw new Error('D04 已渲染基础语言节点不得伪装为外语专属遮罩：' + row.nodeId);
+      }
     }
     for (const state of pixelScope(meta)) {
       const { screen, caseId } = state;
@@ -266,11 +277,12 @@ export function verifyPixelCoverage(meta, report, log, config, tweaks = []) {
       if (panel && foreignRows.length) throw new Error('D04 面板状态不能声明外语语言遮罩：' + caseId);
       for (const row of foreignRows) {
         if (row.end !== screen.end) throw new Error('D04 外语遮罩端别与屏幕不符：' + row.domId);
+        if (row.screenNodeId !== screen.nodeId) throw new Error('D04 外语遮罩屏幕身份与状态不符：' + row.domId);
         const findingId = 'D04:' + screen.domId + ':' + caseId + ':' + row.domId + ':foreign-lang-excluded';
         const trace = report.findings.find((item) => item.id === findingId);
         if (!trace || trace.check !== 'D04' || trace.status !== 'n_a'
           || !same(trace.detail, { nodeId: row.nodeId, role: row.role, langs: row.langs,
-            baseLanguage: row.baseLanguage, rect: row.rect, reason: row.reason })) {
+            baseLanguage: row.baseLanguage, screenNodeId: row.screenNodeId, rect: row.rect, reason: row.reason })) {
           throw new Error('D04 外语遮罩缺对应 n_a 留痕：' + row.domId);
         }
       }

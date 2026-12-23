@@ -1,17 +1,19 @@
 // 外语专属节点（grp / btn / hot / dropmenu 挂 @lang 且不含基础语言）在 E 阶段的
-// 端到端落地：C1 只读版本化导图计划、确定性 DOM/CSS、B3 义务动作接线、真实浏览器验收。
+// 端到端落地：C1 只读版本化导图计划、确定性 DOM/CSS、B3 义务动作接线、真浏览器验收。
 // 本模块不修改基础语言成品；所有生成只发生在命中语种的外语页。
 import { createSafeStaticServer } from '../../../stop1-figma-pixel/tool/src/safe-server.mjs';
 import { allNodesOf } from '../../../figma-naming/tool/src/inventory.mjs';
 import { sha256Hex } from '../canonical.mjs';
+import { PACK_FILES } from '../handoff-check.mjs';
 
-const json = (value) => JSON.stringify(value, null, 2) + '\n';
 const ROLE_SET = new Set(['dropmenu', 'grp', 'btn', 'hot']);
-const SHAPE_TYPES = new Set(['RECTANGLE', 'VECTOR', 'ELLIPSE', 'LINE', 'STAR', 'POLYGON', 'BOOLEAN_OPERATION', 'IMAGE']);
+const SIMPLE_SHAPE_TYPES = new Set(['RECTANGLE', 'ELLIPSE', 'FRAME', 'GROUP', 'COMPONENT', 'COMPONENT_SET', 'INSTANCE']);
+const COMPLEX_SHAPE_TYPES = new Set(['VECTOR', 'LINE', 'STAR', 'POLYGON', 'BOOLEAN_OPERATION']);
 const esc = (value) => String(value ?? '').replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
 const isForeign = (node, baseLanguage) => Array.isArray(node?.langs) && node.langs.length > 0 && !node.langs.includes(baseLanguage);
-const visible = (node) => node && node.visible !== false && node.designVisible !== false
+const visible = (node) => Boolean(node) && node.visible !== false && node.designVisible !== false
   && node.why !== 'invisible' && node.why !== 'ref';
+const visibleFor = (node, lang) => visible(node) && !(Array.isArray(node.langs) && node.langs.length && !node.langs.includes(lang));
 
 export function foreignNodeDomId(end, node) {
   const prefix = ROLE_SET.has(node?.role) ? node.role : (node?.role || 'node');
@@ -30,6 +32,29 @@ export function topLevelForeignNodes({ inventory, baseLanguage }) {
     && !(node.ancestorIds ?? []).some((id) => isForeign(byId.get(id), baseLanguage)));
 }
 
+function screenDomIdOf({ node, meta, end, inventory }) {
+  const all = allNodesOf(inventory);
+  const byId = new Map(all.map((item) => [item.id, item]));
+  const traces = (meta.nodes ?? []).filter((row) => row.end === end);
+  const sections = traces.filter((row) => row.role === 'sec');
+  const number = (sec) => Number(String(sec?.label ?? sec?.name ?? '').match(/^\s*(\d+)/)?.[1] ?? NaN);
+  const secAncestor = [...(node.ancestorIds ?? [])].reverse().map((id) => byId.get(id)).find((item) => item?.role === 'sec');
+  if (secAncestor) {
+    const trace = sections.find((row) => row.nodeId === secAncestor.id);
+    if (trace) return trace.domId;
+  }
+  const fixAncestor = [...(node.ancestorIds ?? [])].reverse().map((id) => byId.get(id)).find((item) => item?.role === 'fix');
+  if (fixAncestor) {
+    const from = Number.parseInt(String(fixAncestor.params?.from ?? ''), 10);
+    if (Number.isFinite(from)) {
+      const target = all.find((item) => item.role === 'sec' && item.scope === 'page' && number(item) === from);
+      const trace = target && sections.find((row) => row.nodeId === target.id);
+      if (trace) return trace.domId;
+    }
+  }
+  return sections[0]?.domId ?? null;
+}
+
 export function foreignCatalog({ meta, inventories, baseLanguage }) {
   const catalog = [];
   for (const end of meta.ends ?? []) {
@@ -37,7 +62,8 @@ export function foreignCatalog({ meta, inventories, baseLanguage }) {
     if (!inventory) continue;
     for (const node of topLevelForeignNodes({ inventory, baseLanguage })) {
       catalog.push({ end, nodeId: node.id, scope: node.scope ?? 'page', role: node.role, name: node.name ?? '',
-        langs: [...node.langs], domId: foreignNodeDomId(end, node) });
+        langs: [...node.langs], domId: foreignNodeDomId(end, node),
+        screenDomId: screenDomIdOf({ node, meta, end, inventory }) });
     }
   }
   return catalog;
@@ -78,27 +104,12 @@ function dropmenuVariants({ node, inventory }) {
   return variants.has('off') && variants.has('on') ? { set, variants } : null;
 }
 
-function hasVisibleFill(node) {
-  const fills = [...(node?.style?.fills ?? []), ...(Array.isArray(node?.fills) ? node.fills : [])];
-  const strokes = [...(node?.style?.strokes ?? []), ...(Array.isArray(node?.strokes) ? node.strokes : [])];
-  return fills.some((fill) => fill && fill.visible !== false && fill.opacity !== 0 && fill.color?.a !== 0)
-    || strokes.some((stroke) => stroke && stroke.visible !== false && stroke.opacity !== 0 && stroke.color?.a !== 0);
-}
-
-function isVisualUnit(node) {
-  if (!node || node.type === 'TEXT' || node.role === 'copy') return false;
-  if (['img', 'bg', 'kv'].includes(node.role)) return true;
-  if (SHAPE_TYPES.has(node.type)) return true;
-  return hasVisibleFill(node);
-}
-
 function descendantsOf(nodeId, nodes) {
   return nodes.filter((node) => node.id !== nodeId && (node.ancestorIds ?? []).includes(nodeId));
 }
 
-function indexPool(root, nodes) {
+function indexPool(root, nodes, lang) {
   const pool = [root, ...descendantsOf(root.id, nodes).filter((node) => node.id !== root.id)];
-  const byId = new Map(pool.map((node) => [node.id, node]));
   const byParent = new Map();
   for (const node of pool) {
     if (node.id === root.id) continue;
@@ -106,11 +117,12 @@ function indexPool(root, nodes) {
     list.push(node);
     byParent.set(node.parentId, list);
   }
-  const ordered = (parentId) => (byParent.get(parentId) ?? []).filter(visible)
+  const ordered = (parentId) => (byParent.get(parentId) ?? []).filter((node) => visibleFor(node, lang))
     .sort((a, b) => (a.orderKey ?? '').localeCompare(b.orderKey ?? '')
       || (a.pageBox?.y ?? a.box?.y ?? 0) - (b.pageBox?.y ?? b.box?.y ?? 0)
       || (a.pageBox?.x ?? a.box?.x ?? 0) - (b.pageBox?.x ?? b.box?.x ?? 0));
-  return { pool, byId, ordered };
+  const allVisible = () => pool.filter((node) => node.id !== root.id && visibleFor(node, lang));
+  return { pool, ordered, allVisible };
 }
 
 function cssLen(px, fixUnit) {
@@ -128,15 +140,81 @@ function rectRule(tag, domId, box, origin, fixUnit, extra = '') {
   return `html[lang="${tag}"] #${domId}{position:absolute;left:${cssLen(left, fixUnit)};top:${cssLen(top, fixUnit)};width:${cssLen(box.w, fixUnit)};height:${cssLen(box.h, fixUnit)};margin:0;box-sizing:border-box;${extra}}`;
 }
 
+function colorCss(color, opacity = 1) {
+  if (!color || !['r', 'g', 'b'].every((channel) => Number.isFinite(color[channel]))) return null;
+  return 'rgba(' + Math.round(color.r * 255) + ',' + Math.round(color.g * 255) + ',' + Math.round(color.b * 255) + ',' + ((color.a ?? 1) * opacity) + ')';
+}
+
+function nodeFills(node) {
+  return [...(node?.style?.fills ?? []), ...(Array.isArray(node?.fills) ? node.fills : [])]
+    .filter((fill) => fill && fill.visible !== false && fill.opacity !== 0);
+}
+function nodeStrokes(node) {
+  return [...(node?.style?.strokes ?? []), ...(Array.isArray(node?.strokes) ? node.strokes : [])]
+    .filter((stroke) => stroke && stroke.visible !== false && stroke.opacity !== 0);
+}
+
+function gradientCss(fill) {
+  const stops = (fill.gradientStops ?? []).map((stop) => ({
+    position: Number.isFinite(stop.position) ? Math.max(0, Math.min(1, stop.position)) : null,
+    color: colorCss(stop.color),
+  })).filter((stop) => stop.color);
+  if (!stops.length) return null;
+  const parts = stops.map((stop, index) => {
+    const pos = stop.position ?? (stops.length > 1 ? index / (stops.length - 1) : 0);
+    return stop.color + ' ' + (pos * 100).toFixed(1) + '%';
+  });
+  const kind = fill.type === 'GRADIENT_RADIAL' ? 'radial-gradient(circle,' : fill.type === 'GRADIENT_ANGULAR' ? 'conic-gradient(' : 'linear-gradient(180deg,';
+  return kind + parts.join(',') + ')';
+}
+
+function nodePaint(node, fixUnit) {
+  const fills = nodeFills(node);
+  const strokes = nodeStrokes(node);
+  const complexType = COMPLEX_SHAPE_TYPES.has(node?.type);
+  const imageFill = fills.some((fill) => fill.type === 'IMAGE' || fill.type === 'VIDEO');
+  const unsupported = fills.some((fill) => !['SOLID', 'GRADIENT_LINEAR', 'GRADIENT_RADIAL', 'GRADIENT_ANGULAR', 'GRADIENT_DIAMOND', 'IMAGE', 'VIDEO'].includes(fill.type));
+  const imageNeeded = imageFill || unsupported || (complexType && !['img', 'bg', 'kv'].includes(node?.role));
+  const css = [];
+  if (!imageNeeded) {
+    for (const fill of fills) {
+      if (fill.type === 'SOLID') {
+        const color = colorCss(fill.color, fill.opacity ?? 1);
+        if (color) css.push('background-color:' + color);
+      } else if (String(fill.type ?? '').startsWith('GRADIENT')) {
+        const gradient = gradientCss(fill);
+        if (gradient) css.push('background-image:' + gradient);
+      }
+    }
+    for (const stroke of strokes) {
+      const color = colorCss(stroke.color ?? stroke, stroke.opacity ?? 1) ?? (stroke.color ? colorCss(stroke.color) : null);
+      const weight = Number(stroke.strokeWeight ?? node?.style?.strokeWeight ?? 1);
+      if (color) css.push('border:' + cssLen(Number.isFinite(weight) && weight > 0 ? weight : 1, fixUnit) + ' solid ' + color);
+    }
+    const radius = node?.style?.radius ?? node?.cornerRadius;
+    if (Number.isFinite(radius) && radius > 0) css.push('border-radius:' + cssLen(radius, fixUnit));
+    if (node?.type === 'ELLIPSE') css.push('border-radius:50%');
+  }
+  return { imageNeeded, hasPaint: imageNeeded || css.length > 0, css: css.join(';') };
+}
+
 function textStyle(node, fixUnit, fontFamily) {
   const parts = [];
   const text = node.text ?? {};
   if (Number.isFinite(text.fontSize)) parts.push('font-size:' + cssLen(text.fontSize, fixUnit));
   if (Number.isFinite(text.lineHeight)) parts.push('line-height:' + cssLen(text.lineHeight, fixUnit));
   else if (Number.isFinite(text.lineHeightPercent)) parts.push('line-height:' + (text.lineHeightPercent / 100).toFixed(4));
+  if (Number.isFinite(text.letterSpacing)) parts.push('letter-spacing:' + cssLen(text.letterSpacing, fixUnit));
+  if (typeof text.fontWeight === 'number') parts.push('font-weight:' + text.fontWeight);
+  if (fontFamily) parts.push('font-family:' + fontFamily + ',sans-serif');
+  const ink = text.color ?? nodeFills(node).find((fill) => fill.type === 'SOLID')?.color;
+  const color = colorCss(ink);
+  if (color) parts.push('color:' + color);
   if (text.align === 'CENTER') parts.push('text-align:center');
   else if (text.align === 'RIGHT') parts.push('text-align:right');
-  if (typeof text.fontWeight === 'number') parts.push('font-weight:' + text.fontWeight);
+  else if (text.align === 'JUSTIFIED') parts.push('text-align:justify');
+  if (text.vAlign === 'CENTER') parts.push('display:flex;flex-direction:column;justify-content:center');
+  else if (text.vAlign === 'BOTTOM') parts.push('display:flex;flex-direction:column;justify-content:flex-end');
   parts.push('white-space:pre-wrap;overflow-wrap:normal;word-break:normal;pointer-events:none');
   return parts.join(';');
 }
@@ -158,7 +236,7 @@ function translationResolver({ translations, end, lang }) {
   };
 }
 
-function obligationIndexOf(obligations, end) {
+function obligationIndexOf(obligations, end, inventory) {
   const rows = Array.isArray(obligations) ? obligations : (obligations?.obligations ?? []);
   const scoped = rows.filter((row) => row && row.end === end && row.status === 'determined');
   return {
@@ -166,6 +244,7 @@ function obligationIndexOf(obligations, end) {
     language: scoped.filter((row) => row.kind === 'language-action'),
     variant: scoped.filter((row) => row.kind === 'variant-action'),
     external: scoped.filter((row) => row.kind === 'external-link'),
+    nodes: new Map(allNodesOf(inventory).map((node) => [node.id, node])),
   };
 }
 
@@ -182,18 +261,44 @@ function controlAction({ ownerNode, control, variantRoot, index }) {
     if (key) return { type: 'open-link', key, url, language: language?.contract?.language ?? contract?.language };
   }
   if (contract) return contract;
+  const menuSelect = variantRow?.evidence?.menuSelect;
+  if (menuSelect?.hasDyn) return { type: 'menu-select', value: menuSelect.value ?? null, targets: menuSelect.targets ?? [] };
+  const flatNode = index.nodes?.get(flattened);
+  if (flatNode?.implicitClick?.kind === 'menu-select') {
+    return { type: 'menu-select', value: null, targets: flatNode.implicitClick.dyn ?? [] };
+  }
   if (control.action) return control.action;
   return null;
 }
 
 function pageNodeAction(node, index) {
-  const external = index.external.find((row) => row.subject?.id === node.id || (row.evidence?.instances ?? []).some((item) => item?.id === node.id));
+  const flattened = node?.id;
+  const external = index.external.find((row) => row.subject?.id === flattened || (row.evidence?.instances ?? []).some((item) => item?.id === flattened));
   if (external?.contract) return { type: 'open-link', key: external.contract.key, url: external.contract.url ?? null };
+  const variant = index.variant.find((row) => row.subject?.id === flattened);
+  if (variant?.contract?.action) return variant.contract.action;
   if (node.action) return node.action;
   return null;
 }
 
-function wireAction(action, domId, ctx, options = {}) {
+function refDomId(reference, ctx) {
+  if (!reference) return null;
+  if (typeof reference === 'string') reference = { id: reference };
+  const rows = (ctx.meta?.nodes ?? []).filter((row) => row.end === ctx.end && row.nodeId === reference.id
+    && (!reference.scope || (row.scope ?? 'page') === reference.scope));
+  if (rows.length) return rows[0].domId;
+  const loose = (ctx.meta?.nodes ?? []).filter((row) => row.end === ctx.end && row.nodeId === reference.id);
+  return loose.length === 1 ? loose[0].domId : null;
+}
+
+function sectionDomId(sectionNumber, ctx) {
+  const sec = [...(ctx.byId?.values?.() ?? [])].find((node) => node.role === 'sec' && node.scope === 'page'
+    && Number(String(node.label ?? '').match(/^\s*(\d+)/)?.[1] ?? NaN) === Number(sectionNumber));
+  if (!sec) return null;
+  return (ctx.meta?.nodes ?? []).find((row) => row.end === ctx.end && row.nodeId === sec.id)?.domId ?? null;
+}
+
+function wireAction(action, domId, ctx) {
   if (!action) return null;
   ctx.actions ??= {};
   ctx.links ??= {};
@@ -213,13 +318,61 @@ function wireAction(action, domId, ctx, options = {}) {
         expectedTarget = action.language + '.html';
       }
     }
-    return { type: 'open-link', key, expectedTarget, language: action.language ?? null };
+    return { type: 'open-link', key, expectedTarget, language: action.language ?? null, label: null, targets: [] };
   }
   if (action.type === 'menu-select') {
-    ctx.actions[domId] = { type: 'menu-select', value: action.value ?? null, targets: [] };
-    return { type: 'menu-select', expectedTarget: null };
+    const mapped = (action.targets ?? []).map((ref) => ctx.dynTargetMap?.get(typeof ref === 'string' ? ref : ref?.id)).filter(Boolean);
+    const targets = mapped.length ? [...new Set(mapped)] : [...(ctx.dynDomIds ?? [])];
+    const value = action.value ?? action.label ?? null;
+    ctx.actions[domId] = { type: 'menu-select', value, ...(value != null ? { label: value } : {}), targets };
+    return { type: 'menu-select', expectedTarget: null, label: value, targets };
   }
-  if (options.copyOnly) return null;
+  if (action.type === 'open-modal') {
+    const targetRefs = action.targets ?? (action.target ? [action.target] : []);
+    const targets = targetRefs.map((ref) => refDomId(ref, ctx)).filter(Boolean);
+    if (!targets.length) return null;
+    const out = { type: 'open-modal', targets };
+    if (action.langTargets && typeof action.langTargets === 'object') {
+      const langTargets = {};
+      for (const [lang, ref] of Object.entries(action.langTargets)) {
+        const mapped = refDomId(ref, ctx);
+        if (mapped) langTargets[lang] = mapped;
+      }
+      if (Object.keys(langTargets).length) out.langTargets = langTargets;
+    }
+    if (action.validateInputs) out.validateInputs = true;
+    ctx.actions[domId] = out;
+    return { type: 'open-modal', expectedTarget: targets[0], label: null, targets };
+  }
+  if (action.type === 'go-section') {
+    const target = refDomId(action.target ?? action.targets?.[0], ctx)
+      ?? (action.section != null ? sectionDomId(action.section, ctx) : null);
+    ctx.actions[domId] = { type: 'go-section', targets: target ? [target] : [] };
+    return { type: 'go-section', expectedTarget: target, label: null, targets: target ? [target] : [] };
+  }
+  if (action.type === 'next-section') {
+    ctx.actions[domId] = { type: 'next-section' };
+    return { type: 'next-section', expectedTarget: null, label: null, targets: [] };
+  }
+  if (action.type === 'copy-text') {
+    if (typeof action.value !== 'string') return null;
+    ctx.actions[domId] = { type: 'copy-text', value: action.value };
+    return { type: 'copy-text', expectedTarget: null, label: action.value, targets: [] };
+  }
+  if (action.type === 'play-video') {
+    if (!action.key) return null;
+    ctx.actions[domId] = { type: 'play-video', key: action.key };
+    return { type: 'play-video', expectedTarget: action.key, label: null, targets: [] };
+  }
+  if (action.type === 'set-state' || action.type === 'toggle-state') {
+    const targetRefs = action.targets ?? (action.target ? [action.target] : []);
+    const targets = targetRefs.map((ref) => refDomId(ref, ctx)).filter(Boolean);
+    if (!targets.length) return null;
+    const out = { type: action.type, targets, ...(action.property != null ? { property: action.property } : {}) };
+    if (action.type === 'set-state' && action.value != null) out.value = action.value;
+    ctx.actions[domId] = out;
+    return { type: action.type, expectedTarget: targets[0], label: action.value ?? null, targets };
+  }
   return null;
 }
 
@@ -234,7 +387,11 @@ function createImagePlan(node, ctx, excludeTextIds = null) {
     visualFingerprint: node.visualFingerprint,
   };
   if (excludeTextIds?.length) {
-    plan.exportPolicy = { kind: node.role === 'btn' ? 'button-artwork' : 'image-with-separate-text', excludeTextIds };
+    plan.exportPolicy = {
+      mode: 'image-with-separate-text',
+      kind: node.role === 'btn' ? 'button-artwork' : 'image-with-separate-text',
+      excludeTextIds,
+    };
   }
   const image = { token, plan, nodeId: node.id, path: token };
   ctx.exportPlans.push(plan);
@@ -243,87 +400,115 @@ function createImagePlan(node, ctx, excludeTextIds = null) {
 }
 
 function renderSubtree({ root, nodes, containerId, originBox, ctx, ownerNode, variantRootId, interactiveControls = false }) {
-  const index = indexPool(root, nodes);
+  const index = indexPool(root, nodes, ctx.lang);
   const translate = ctx.translate;
   const rules = [];
   const optionActions = [];
-  const renderChildren = (parentId, parentDomId, origin, insideButton) => {
+
+  const renderTextSpan = (node, parentDomId, origin) => {
+    const box = boxOf(node);
+    if (!box) return '';
+    const id = subDomId(parentDomId, node);
+    const text = translate(node);
+    rules.push(rectRule(ctx.tag, id, box, origin, ctx.fixUnit, textStyle(node, ctx.fixUnit, ctx.fontFamily)));
+    return `<span class="copy foreign-injected" id="${id}" data-foreign-text-node="${esc(node.id)}">${esc(text)}</span>`;
+  };
+
+  const visibleTextIds = (ownerId) => index.allVisible().filter((node) => (node.ancestorIds ?? []).includes(ownerId)
+    && (node.type === 'TEXT' || node.role === 'copy')).map((node) => node.id);
+
+  const renderTextOnly = (ownerId, parentDomId, origin) => {
+    let html = '';
+    for (const node of index.allVisible()) {
+      if (!(node.ancestorIds ?? []).includes(ownerId)) continue;
+      if (node.type !== 'TEXT' && node.role !== 'copy') continue;
+      html += renderTextSpan(node, parentDomId, origin);
+    }
+    return html;
+  };
+
+  const renderChildren = (parentId, parentDomId, origin) => {
     let html = '';
     for (const node of index.ordered(parentId)) {
       const box = boxOf(node);
       if (!box) continue;
       const isText = node.type === 'TEXT' || node.role === 'copy';
       if (isText) {
-        const id = subDomId(parentDomId, node);
-        const text = translate(node);
-        rules.push(rectRule(ctx.tag, id, box, origin, ctx.fixUnit, textStyle(node, ctx.fixUnit, ctx.fontFamily)));
-        html += `<span class="copy foreign-injected" id="${id}" data-foreign-text-node="${esc(node.id)}">${esc(text)}</span>`;
+        html += renderTextSpan(node, parentDomId, origin);
         continue;
       }
-      const visual = isVisualUnit(node);
-      const children = descendantsOf(node.id, index.pool).filter((item) => (item.ancestorIds ?? []).includes(node.id));
-      const direct = index.ordered(node.id);
-      const textIds = children.filter((item) => (item.type === 'TEXT' || item.role === 'copy') && visible(item)).map((item) => item.id);
+      if (node.role === 'dyn') {
+        const id = ctx.dynTargetMap?.get(node.id)
+          ?? ctx.dynTargetMap?.get('I' + ownerNode.id + ';' + node.id)
+          ?? subDomId(parentDomId, node);
+        if (!ctx.dynDomIds.includes(id)) ctx.dynDomIds.push(id);
+        const descendantsText = index.allVisible().filter((item) => (item.ancestorIds ?? []).includes(node.id)
+          && (item.type === 'TEXT' || item.role === 'copy')).map((item) => translate(item)).join(' ');
+        const value = descendantsText || translate(node);
+        const style = textStyle(node, ctx.fixUnit, ctx.fontFamily);
+        rules.push(rectRule(ctx.tag, id, box, origin, ctx.fixUnit, style));
+        html += `<span class="copy foreign-injected foreign-dyn" id="${id}" data-foreign-dyn-node="${esc(node.id)}">${esc(value)}</span>`;
+        continue;
+      }
+      const paint = nodePaint(node, ctx.fixUnit);
+      const children = index.ordered(node.id);
       if (node.role === 'btn' || node.role === 'hot') {
         const id = subDomId(parentDomId, node);
-        const action = interactiveControls ? controlAction({ ownerNode, control: node, variantRoot: variantRootId ? { id: variantRootId } : null, index: ctx.obligations })
+        const action = interactiveControls
+          ? controlAction({ ownerNode, control: node, variantRoot: variantRootId ? { id: variantRootId } : null, index: ctx.obligations })
           : pageNodeAction(node, ctx.obligations);
         const wired = wireAction(action, id, ctx);
-        if (wired) optionActions.push({ domId: id, nodeId: node.id, actionType: wired.type, expectedTarget: wired.expectedTarget ?? null, language: wired.language ?? null });
+        if (wired) optionActions.push({ domId: id, nodeId: node.id, actionType: wired.type,
+          expectedTarget: wired.expectedTarget ?? null, language: wired.language ?? null,
+          label: wired.label ?? null, targets: wired.targets ?? [] });
+        const style = ['display:block;padding:0;border:0;background:none;font:inherit;color:inherit;text-align:left;cursor:pointer;overflow:visible;'];
         let inner = '';
-        let art = '';
-        if (visual) {
-          const exclude = hasVisibleFill(node) && textIds.length ? null : (textIds.length ? textIds : null);
-          if (!exclude) {
-            const image = createImagePlan(node, ctx, null);
-            if (image) art = `<img class="foreign-art foreign-art-fill" alt="" src="${image.token}">`;
-          } else if (!hasVisibleFill(node)) {
-            const image = createImagePlan(node, ctx, exclude);
-            if (image) art = `<img class="foreign-art foreign-art-fill" alt="" src="${image.token}">`;
-          }
+        if (paint.imageNeeded) {
+          const textIds = visibleTextIds(node.id);
+          const image = createImagePlan(node, ctx, textIds.length ? textIds : null);
+          if (image) inner += `<img class="foreign-art foreign-art-fill" alt="" src="${image.token}">`;
+          inner += renderTextOnly(node.id, id, box);
+        } else {
+          if (paint.css) style.push(paint.css);
+          inner = renderChildren(node.id, id, box);
         }
-        const childHtml = renderChildren(node.id, id, box, true);
-        inner = art + childHtml;
-        rules.push(rectRule(ctx.tag, id, box, origin, ctx.fixUnit,
-          'display:block;padding:0;border:0;background:none;font:inherit;color:inherit;text-align:left;cursor:pointer;overflow:visible;'));
+        rules.push(rectRule(ctx.tag, id, box, origin, ctx.fixUnit, style.filter(Boolean).join('')));
         rules.push(`html[lang="${ctx.tag}"] #${id}>.foreign-art-fill{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}`);
         html += `<button type="button" class="module foreign-injected foreign-interactive" id="${id}" data-foreign-row-node="${esc(node.id)}"${wired ? ' data-action' : ''}>${inner}</button>`;
         continue;
       }
-      if (visual) {
-        const id = subDomId(parentDomId, node);
-        const exclude = textIds.length ? textIds : null;
-        const canExclude = !exclude || !hasVisibleFill(node);
-        if (!exclude || canExclude) {
-          const image = createImagePlan(node, ctx, exclude);
-          if (image) {
-            rules.push(rectRule(ctx.tag, id, box, origin, ctx.fixUnit, 'pointer-events:none'));
-            html += `<img class="foreign-art foreign-injected" id="${id}" alt="" src="${image.token}">`;
-            if (textIds.length) {
-              // 视觉底图排除了文字：文字仍按各自坐标单独输出（不走底图）。
-              for (const textNode of children.filter((item) => (item.type === 'TEXT' || item.role === 'copy') && visible(item))) {
-                const tbox = boxOf(textNode);
-                if (!tbox) continue;
-                const tid = subDomId(parentDomId, textNode);
-                rules.push(rectRule(ctx.tag, tid, tbox, origin, ctx.fixUnit, textStyle(textNode, ctx.fixUnit, ctx.fontFamily)));
-                html += `<span class="copy foreign-injected" id="${tid}" data-foreign-text-node="${esc(textNode.id)}">${esc(translate(textNode))}</span>`;
-              }
-              continue;
-            }
-            if (children.some((item) => !visible(item))) continue;
-            if (!children.length) continue;
-          }
-        }
+      const isVisualRole = ['img', 'bg', 'kv'].includes(node.role);
+      if (!children.length && !paint.hasPaint && !isVisualRole) continue;
+      const id = subDomId(parentDomId, node);
+      if (paint.imageNeeded) {
+        const textIds = visibleTextIds(node.id);
+        const image = createImagePlan(node, ctx, textIds.length ? textIds : null);
+        if (!image && !children.length) continue;
+        rules.push(rectRule(ctx.tag, id, box, origin, ctx.fixUnit, 'pointer-events:none'));
+        rules.push(`html[lang="${ctx.tag}"] #${id}>.foreign-art-fill{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}`);
+        const inner = (image ? `<img class="foreign-art foreign-art-fill" alt="" src="${image.token}">` : '')
+          + (image ? renderTextOnly(node.id, id, box) : renderChildren(node.id, id, box));
+        html += `<div class="module foreign-injected" id="${id}" data-foreign-node="${esc(node.id)}">${inner}</div>`;
+        continue;
       }
-      html += renderChildren(node.id, parentDomId, origin, insideButton);
+      if (!children.length && !paint.hasPaint && isVisualRole) {
+        rules.push(rectRule(ctx.tag, id, box, origin, ctx.fixUnit, 'pointer-events:none'));
+        html += `<div class="module foreign-injected" id="${id}" data-foreign-node="${esc(node.id)}"></div>`;
+        continue;
+      }
+      if (!children.length && !paint.hasPaint) continue;
+      rules.push(rectRule(ctx.tag, id, box, origin, ctx.fixUnit, paint.css));
+      const inner = renderChildren(node.id, id, box);
+      html += `<div class="module foreign-injected" id="${id}" data-foreign-node="${esc(node.id)}">${inner}</div>`;
     }
     return html;
   };
-  const html = renderChildren(root.id, containerId, originBox, false);
-  return { html, rules, optionActions };
+
+  const html = renderChildren(root.id, containerId, originBox);
+  return { html, rules, optionActions, index };
 }
 
-function computeHost({ node, meta, end, baseLanguage, inventory }) {
+function computeHost({ node, meta, end, inventory }) {
   const all = allNodesOf(inventory);
   const byId = new Map(all.map((item) => [item.id, item]));
   const traces = (meta.nodes ?? []).filter((row) => row.end === end);
@@ -350,6 +535,19 @@ function computeHost({ node, meta, end, baseLanguage, inventory }) {
   return { hostDomId: host.trace.domId, hostIsScreen, hostBox, fixUnit, hostRole: host.trace.role };
 }
 
+function renderRootPaint({ root, id, box, ctx, paint, rulePrefix, fillRulePrefix }) {
+  if (paint.imageNeeded) {
+    const textIds = [];
+    const nodes = allNodesOf(ctx.inventory).filter((item) => (item.ancestorIds ?? []).includes(root.id) && visibleFor(item, ctx.lang)
+      && (item.type === 'TEXT' || item.role === 'copy'));
+    for (const item of nodes) textIds.push(item.id);
+    const image = createImagePlan(root, ctx, textIds.length ? textIds : null);
+    const html = image ? `<img class="foreign-art foreign-art-fill" alt="" src="${image.token}">` : '';
+    return { css: '', html, image };
+  }
+  return { css: paint.css, html: '', image: null };
+}
+
 export function planForeignNodes({
   end, lang, baseLanguage, languages, inventory, meta, obligations, translations,
   fileKey, fontFamily, tag,
@@ -358,7 +556,8 @@ export function planForeignNodes({
   const byId = new Map(all.map((node) => [node.id, node]));
   const top = topLevelForeignNodes({ inventory, baseLanguage });
   const catalog = top.map((node) => ({ end, nodeId: node.id, scope: node.scope ?? 'page', role: node.role,
-    name: node.name ?? '', langs: [...node.langs], domId: foreignNodeDomId(end, node) }));
+    name: node.name ?? '', langs: [...node.langs], domId: foreignNodeDomId(end, node),
+    screenDomId: screenDomIdOf({ node, meta, end, inventory }) }));
   const targets = top.filter((node) => node.langs.includes(lang));
   const records = [];
   const exportPlans = [];
@@ -370,21 +569,22 @@ export function planForeignNodes({
   const rules = [];
   const translate = translationResolver({ translations, end, lang });
   const scopeLanguages = languages ?? [];
-  const obligationIndex = obligationIndexOf(obligations, end);
+  const obligationIndex = obligationIndexOf(obligations, end, inventory);
 
   for (const node of targets) {
     const host = computeHost({ node, meta, end, baseLanguage, inventory });
+    const domId = foreignNodeDomId(end, node);
+    const screenDomId = screenDomIdOf({ node, meta, end, inventory });
     if (!host) {
       records.push({ end, nodeId: node.id, role: node.role, name: node.name ?? '', langs: [...node.langs],
-        domId: foreignNodeDomId(end, node), hostDomId: null, inserted: false, reason: 'host-missing' });
+        domId, screenDomId, hostDomId: null, inserted: false, reason: 'host-missing' });
       continue;
     }
-    const domId = foreignNodeDomId(end, node);
     const box = boxOf(node);
     const ctx = {
-      end, lang, tag, fixUnit: host.fixUnit, fileKey, fontFamily, translate,
-      obligations: obligationIndex, scopeLanguages,
-      exportPlans, images, actions, links, languageUrls,
+      end, lang, tag, baseLanguage, fixUnit: host.fixUnit, fileKey, fontFamily, translate,
+      obligations: obligationIndex, scopeLanguages, meta, inventory, byId,
+      exportPlans, images, actions, links, languageUrls, dynDomIds: [], dynTargetMap: new Map(),
     };
     let html = '';
     let nodeRules = [];
@@ -393,30 +593,70 @@ export function planForeignNodes({
       const variants = dropmenuVariants({ node, inventory });
       if (!variants) {
         records.push({ end, nodeId: node.id, role: node.role, name: node.name ?? '', langs: [...node.langs],
-          domId, hostDomId: host.hostDomId, inserted: false, reason: 'dropmenu-variants-missing' });
+          domId, screenDomId, hostDomId: host.hostDomId, inserted: false, reason: 'dropmenu-variants-missing' });
         continue;
       }
       const off = variants.variants.get('off');
       const on = variants.variants.get('on');
-      const offBox = boxOf(off.root) ?? offBoxFallback(off);
+      const offBox = boxOf(off.root);
       const onBox = boxOf(on.root) ?? offBox;
       if (!offBox || !onBox) {
         records.push({ end, nodeId: node.id, role: node.role, name: node.name ?? '', langs: [...node.langs],
-          domId, hostDomId: host.hostDomId, inserted: false, reason: 'dropmenu-box-missing' });
+          domId, screenDomId, hostDomId: host.hostDomId, inserted: false, reason: 'dropmenu-box-missing' });
         continue;
       }
       const toggleId = domId + '-toggle';
       const panelId = domId + '-expanded';
-      const offRender = renderSubtree({ root: off.root, nodes: off.nodes, containerId: toggleId, originBox: offBox,
-        ctx, ownerNode: node, variantRootId: off.variant.id });
-      const onRender = renderSubtree({ root: on.root, nodes: on.nodes, containerId: panelId, originBox: onBox,
-        ctx, ownerNode: node, variantRootId: on.variant.id, interactiveControls: true });
+      // 先登记 on 变体内的 dyn/ 目标（按子节点 domId），供 menu-select 动作接线与点击验证。
+      const onVisible = descendantsOf(on.root.id, on.nodes).filter((item) => visibleFor(item, lang));
+      for (const dyn of onVisible.filter((item) => item.role === 'dyn')) {
+        const dynId = subDomId(panelId, dyn);
+        ctx.dynDomIds.push(dynId);
+        ctx.dynTargetMap.set(dyn.id, dynId);
+        ctx.dynTargetMap.set('I' + node.id + ';' + dyn.id, dynId);
+      }
+      const offPaint = nodePaint(off.root, host.fixUnit);
+      const onPaint = nodePaint(on.root, host.fixUnit);
+      const offRootDomId = toggleId;
+      const offRootPaint = renderRootPaint({ root: off.root, id: offRootDomId, box: offBox, ctx, paint: offPaint,
+        rulePrefix: `html[lang="${tag}"] #${toggleId}`, fillRulePrefix: `html[lang="${tag}"] #${toggleId}` });
+      const offRender = offPaint.imageNeeded
+        ? { html: offRootPaint.html, rules: [], optionActions: [] }
+        : renderSubtree({ root: off.root, nodes: off.nodes, containerId: toggleId, originBox: offBox,
+            ctx, ownerNode: node, variantRootId: off.variant.id });
+      if (offPaint.imageNeeded) {
+        offRender.html += [...indexPool(off.root, off.nodes, lang).allVisible()]
+          .filter((item) => item.type === 'TEXT' || item.role === 'copy').map((item) => {
+            const tbox = boxOf(item);
+            if (!tbox) return '';
+            const tid = subDomId(toggleId, item);
+            offRender.rules.push(rectRule(tag, tid, tbox, offBox, host.fixUnit, textStyle(item, host.fixUnit, fontFamily)));
+            return `<span class="copy foreign-injected" id="${tid}" data-foreign-text-node="${esc(item.id)}">${esc(translate(item))}</span>`;
+          }).join('');
+      }
+      const onRootPaint = renderRootPaint({ root: on.root, id: panelId, box: onBox, ctx, paint: onPaint,
+        rulePrefix: `html[lang="${tag}"] #${panelId}`, fillRulePrefix: `html[lang="${tag}"] #${panelId}` });
+      const onRender = onPaint.imageNeeded
+        ? { html: onRootPaint.html + [...indexPool(on.root, on.nodes, lang).allVisible()]
+            .filter((item) => item.type === 'TEXT' || item.role === 'copy').map((item) => {
+              const tbox = boxOf(item);
+              if (!tbox) return '';
+              const tid = subDomId(panelId, item);
+              rules.push(rectRule(tag, tid, tbox, onBox, host.fixUnit, textStyle(item, host.fixUnit, fontFamily)));
+              return `<span class="copy foreign-injected" id="${tid}" data-foreign-text-node="${esc(item.id)}">${esc(translate(item))}</span>`;
+            }).join(''), rules: [], optionActions: [] }
+        : renderSubtree({ root: on.root, nodes: on.nodes, containerId: panelId, originBox: onBox,
+            ctx, ownerNode: node, variantRootId: on.variant.id, interactiveControls: true });
       optionActions = onRender.optionActions;
       actions[toggleId] = { type: 'toggle-menu', targets: [panelId] };
       const menuWidth = cssLen(onBox.w, host.fixUnit);
       const menuHeight = cssLen(onBox.h, host.fixUnit);
-      nodeRules.push(`html[lang="${tag}"] #${domId}{${`position:absolute;left:${cssLen(box.x - host.hostBox.x, host.fixUnit)};top:${cssLen(box.y - host.hostBox.y, host.fixUnit)};width:${cssLen(box.w, host.fixUnit)};height:${cssLen(box.h, host.fixUnit)};margin:0;box-sizing:border-box;--menu-width:${menuWidth};--menu-height:${menuHeight};z-index:20;pointer-events:auto`}}`);
-      nodeRules.push(`html[lang="${tag}"] #${domId}>.menu-toggle{position:relative;width:100%;height:${cssLen(offBox.h, host.fixUnit)};min-height:0;padding:0;border:0;background:none;overflow:visible}`);
+      nodeRules.push(`html[lang="${tag}"] #${domId}{position:absolute;left:${cssLen(box.x - host.hostBox.x, host.fixUnit)};top:${cssLen(box.y - host.hostBox.y, host.fixUnit)};width:${cssLen(box.w, host.fixUnit)};height:${cssLen(box.h, host.fixUnit)};margin:0;box-sizing:border-box;--menu-width:${menuWidth};--menu-height:${menuHeight};z-index:20;pointer-events:auto}`);
+      nodeRules.push(`html[lang="${tag}"] #${domId}>.menu-toggle{position:relative;width:100%;height:${cssLen(offBox.h, host.fixUnit)};min-height:0;padding:0;border:0;background:none;overflow:visible;${offPaint.css}}`);
+      nodeRules.push(`html[lang="${tag}"] #${domId}>.menu-toggle>.foreign-art-fill{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}`);
+      if (onPaint.css) nodeRules.push(`html[lang="${tag}"] #${panelId}{${onPaint.css}}`);
+      nodeRules.push(`html[lang="${tag}"] #${panelId}>.foreign-art-fill{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}`);
+      if (offPaint.imageNeeded) nodeRules.push(`html[lang="${tag}"] #${domId}>.menu-toggle>.foreign-art-fill{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}`);
       rules.push(...offRender.rules, ...onRender.rules);
       html = `<div class="module ${domId}" id="${domId}" data-role="dropmenu" data-foreign-lang-node="${esc(node.id)}" data-foreign-langs="${esc(node.langs.join(','))}">`
         + `<button class="menu-toggle" type="button" data-action id="${toggleId}" aria-expanded="false" aria-controls="${panelId}" aria-label="${esc(node.label || node.name || 'menu')}">${offRender.html}</button>`
@@ -424,24 +664,52 @@ export function planForeignNodes({
         + `</div>`;
       rules.push(...nodeRules);
     } else {
-      const render = renderSubtree({ root: node, nodes: all.filter((item) => item.id === node.id
-        || (item.scope === node.scope && (item.ancestorIds ?? []).includes(node.id))),
-        containerId: domId, originBox: box, ctx, ownerNode: node, variantRootId: null, interactiveControls: false });
+      const paint = nodePaint(node, host.fixUnit);
+      const pool = all.filter((item) => item.id === node.id
+        || (item.scope === node.scope && (item.ancestorIds ?? []).includes(node.id)));
+      let render;
+      let rootPaintCss = paint.css;
+      if (paint.imageNeeded) {
+        const textIds = pool.filter((item) => item.id !== node.id && visibleFor(item, lang)
+          && (item.type === 'TEXT' || item.role === 'copy')).map((item) => item.id);
+        const image = createImagePlan(node, ctx, textIds.length ? textIds : null);
+        rootPaintCss = '';
+        const inner = (image ? `<img class="foreign-art foreign-art-fill" alt="" src="${image.token}">` : '')
+          + pool.filter((item) => item.id !== node.id && visibleFor(item, lang) && (item.type === 'TEXT' || item.role === 'copy'))
+            .map((item) => {
+              const tbox = boxOf(item);
+              if (!tbox) return '';
+              const tid = subDomId(domId, item);
+              rules.push(rectRule(tag, tid, tbox, box, host.fixUnit, textStyle(item, host.fixUnit, fontFamily)));
+              return `<span class="copy foreign-injected" id="${tid}" data-foreign-text-node="${esc(item.id)}">${esc(translate(item))}</span>`;
+            }).join('');
+        render = { html: inner, rules: [], optionActions: [] };
+      } else {
+        render = renderSubtree({ root: node, nodes: pool, containerId: domId, originBox: box,
+          ctx, ownerNode: node, variantRootId: null, interactiveControls: false });
+      }
       optionActions = render.optionActions;
-      nodeRules.push(rectRule(tag, domId, box, host.hostBox, host.fixUnit, 'z-index:20;'));
-      rules.push(...render.rules, ...nodeRules);
+      rules.push(...render.rules);
+      const fillRule = `html[lang="${tag}"] #${domId}>.foreign-art-fill{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}`;
       if (node.role === 'btn' || node.role === 'hot') {
         const action = pageNodeAction(node, obligationIndex);
         const wired = wireAction(action, domId, ctx);
-        if (wired) optionActions.push({ domId, nodeId: node.id, actionType: wired.type, expectedTarget: wired.expectedTarget ?? null, language: wired.language ?? null });
+        if (wired) optionActions.push({ domId, nodeId: node.id, actionType: wired.type,
+          expectedTarget: wired.expectedTarget ?? null, language: wired.language ?? null,
+          label: wired.label ?? null, targets: wired.targets ?? [] });
+        const style = ['display:block;padding:0;border:0;background:none;font:inherit;color:inherit;text-align:left;cursor:pointer;overflow:visible;', rootPaintCss];
+        rules.push(rectRule(tag, domId, box, host.hostBox, host.fixUnit, style.filter(Boolean).join('') + ';z-index:20;'));
+        rules.push(fillRule);
         html = `<button type="button" class="module foreign-injected foreign-interactive ${domId}" id="${domId}" data-role="${node.role}" data-foreign-lang-node="${esc(node.id)}" data-foreign-langs="${esc(node.langs.join(','))}"${wired ? ' data-action' : ''}>${render.html}</button>`;
       } else {
+        rules.push(rectRule(tag, domId, box, host.hostBox, host.fixUnit, rootPaintCss + ';z-index:20;'));
+        rules.push(fillRule);
         html = `<div class="module foreign-injected ${domId}" id="${domId}" data-role="${node.role}" data-foreign-lang-node="${esc(node.id)}" data-foreign-langs="${esc(node.langs.join(','))}">${render.html}</div>`;
       }
     }
     fragments.push({ html, hostDomId: host.hostDomId, hostIsScreen: host.hostIsScreen });
     records.push({ end, nodeId: node.id, role: node.role, name: node.name ?? '', langs: [...node.langs],
-      domId, hostDomId: host.hostDomId, inserted: true,
+      domId, screenDomId, hostDomId: host.hostDomId, inserted: true,
       ...(node.role === 'dropmenu' ? { toggleDomId: domId + '-toggle', panelDomId: domId + '-expanded' } : {}),
       options: optionActions });
   }
@@ -457,11 +725,6 @@ export function planForeignNodes({
     records,
     catalog,
   };
-}
-
-function offBoxFallback(variant) {
-  const root = variant.nodes?.find((node) => node.id === variant.variant.id) ?? null;
-  return boxOf(root);
 }
 
 function insertFragment(html, fragment) {
@@ -497,7 +760,6 @@ export function foreignAssetPathMap(exports, baseAssets) {
 export function attachForeignNodesToHtml({ html, plans, assetPaths }) {
   let next = html;
   const records = [];
-  const seen = new Set();
   for (const plan of plans) {
     if (!plan) continue;
     for (const image of plan.images ?? []) {
@@ -512,7 +774,6 @@ export function attachForeignNodesToHtml({ html, plans, assetPaths }) {
       if (!placed.inserted) records.push({ kind: 'foreign-host-missing', hostDomId: fragment.hostDomId });
     }
     records.push(...(plan.records ?? []));
-    // 同一 plan 的 images 在 fragments 中共享 token；处理后清空防止二次替换。
     plan.images = [];
   }
   return { html: next, records };
@@ -535,10 +796,103 @@ export function serializeConfig(config) {
   return 'window.OnePageConfig = JSON.parse(' + JSON.stringify(JSON.stringify(config)) + ');\n';
 }
 
-/**
- * E 阶段真浏览器验收：命中语种页节点存在、可见、无断图、dropmenu 完整交互闭环；
- * 未命中语种页节点必须不存在。只对 locale.foreignNodeCatalog 非空时执行。
- */
+function obligationsOf(b3) {
+  if (!b3) return [];
+  if (Array.isArray(b3)) return b3;
+  if (Array.isArray(b3.obligations)) return b3.obligations;
+  const bytes = b3.payloads?.get?.(PACK_FILES.obligations);
+  if (bytes) return JSON.parse(Buffer.isBuffer(bytes) ? bytes.toString('utf8') : String(bytes)).obligations ?? [];
+  return [];
+}
+
+function actionMatchesObligation(row, record, option, config, lang) {
+  const contract = row.contract ?? {};
+  const action = option ? config?.actions?.[option.domId] : null;
+  if (row.kind === 'language-action') {
+    if (!action || action.type !== 'open-link') return '语言行缺少 open-link 动作';
+    if (action.key !== contract.key) return '语言行动作键与义务合同不符';
+    if (contract.url != null) {
+      if (config.links?.[contract.key] !== contract.url) return '语言行链接地址与义务合同不符';
+    } else if (!(Object.hasOwn(config.links ?? {}, contract.key)
+      && (config.links[contract.key] === null || config.languageUrls?.[contract.key] === contract.language + '.html'))) {
+      return '语言行缺显式链接占位或语种页地址';
+    }
+    return null;
+  }
+  if (row.kind === 'external-link') {
+    if (!action || action.type !== 'open-link' || action.key !== contract.key) return '外链动作与义务合同不符';
+    if (contract.url != null && config.links?.[contract.key] !== contract.url) return '外链地址与义务合同不符';
+    if (contract.url == null && !Object.hasOwn(config.links ?? {}, contract.key)) return '外链缺链接占位';
+    return null;
+  }
+  if (row.kind === 'logical-state') {
+    if (!record.toggleDomId || !record.panelDomId) return 'dropmenu 缺开合结构';
+    const toggle = config?.actions?.[record.toggleDomId];
+    if (!toggle || toggle.type !== 'toggle-menu' || !toggle.targets?.includes(record.panelDomId)) return 'dropmenu 开合动作缺失或不符';
+    return null;
+  }
+  if (row.kind === 'variant-action') {
+    if (!option) return '变体动作缺注入控件';
+    if (!action) return '变体动作未写入配置';
+    const expected = contract.action;
+    if (!expected) return null;
+    if (expected.type === 'open-link') {
+      if (action.type !== 'open-link' || action.key !== expected.key) return '变体 open-link 动作与合同不符';
+      if (expected.url != null && config.links?.[expected.key] !== expected.url) return '变体外链地址与合同不符';
+      return null;
+    }
+    if (expected.type === 'menu-select') {
+      if (action.type !== 'menu-select') return '普通值选项应接线 menu-select';
+      const value = expected.value ?? expected.label ?? null;
+      if (value != null && action.value !== value) return 'menu-select 值与合同不符';
+      if (!Array.isArray(action.targets) || !action.targets.length) return 'menu-select 缺 dyn 目标';
+      return null;
+    }
+    if (action.type !== expected.type) return '变体动作类型与合同不符';
+    return null;
+  }
+  return null;
+}
+
+export function auditForeignObligations({ b3, lang, foreignNodes, config, meta, browserFacts = [] }) {
+  const baseLanguage = meta.baseLanguage;
+  const rows = obligationsOf(b3).filter((row) => Array.isArray(row.evidence?.effectiveLangs)
+    && row.evidence.effectiveLangs.length && !row.evidence.effectiveLangs.includes(baseLanguage)
+    && row.evidence.effectiveLangs.includes(lang));
+  const results = [];
+  for (const row of rows) {
+    const subject = row.subject ?? {};
+    const subjectLeaf = String(subject.id ?? '').split(';').at(-1);
+    const ownerId = row.evidence?.owner?.id ?? row.evidence?.dropmenu?.id
+      ?? (String(subject.id ?? '').startsWith('I') ? String(subject.id).slice(1).split(';')[0] : null);
+    const candidates = foreignNodes.filter((record) => record.end === row.end);
+    const outer = candidates.find((record) => record.nodeId === ownerId)
+      ?? candidates.find((record) => record.nodeId === subject.id)
+      ?? candidates.find((record) => (record.options ?? []).some((option) => option.nodeId === subject.id || option.nodeId === subjectLeaf));
+    if (!outer || outer.inserted === false) {
+      results.push({ id: row.id, kind: row.kind, status: 'fail', reason: '义务主体未注入当前语种页' });
+      continue;
+    }
+    const option = (outer.options ?? []).find((item) => item.nodeId === subject.id || item.nodeId === subjectLeaf)
+      ?? (row.kind === 'logical-state' ? null : (outer.options ?? []).find((item) => item.domId === row.contract?.key || item.nodeId === subjectLeaf));
+    const mismatch = actionMatchesObligation(row, outer, option, config, lang);
+    if (mismatch) {
+      results.push({ id: row.id, kind: row.kind, status: 'fail', reason: mismatch });
+      continue;
+    }
+    const browserPass = browserFacts.some((fact) => fact.lang === lang && fact.nodeId === outer.nodeId && fact.status === 'pass'
+      && (!option || !fact.options || fact.options.includes(option.nodeId) || fact.options.length === 0));
+    if (!browserPass) {
+      results.push({ id: row.id, kind: row.kind, status: 'fail', reason: '缺真浏览器验收通过记录' });
+      continue;
+    }
+    results.push({ id: row.id, kind: row.kind, status: 'pass' });
+  }
+  const failed = results.filter((row) => row.status !== 'pass');
+  if (failed.length) throw new Error('E 外语专属义务核验失败：' + failed.map((row) => row.id + '（' + row.reason + '）').join('；'));
+  return results;
+}
+
 export async function verifyLocaleForeignNodes(browser, root, locale) {
   const catalog = locale.foreignNodeCatalog ?? [];
   if (!catalog.length) return [];
@@ -556,56 +910,46 @@ export async function verifyLocaleForeignNodes(browser, root, locale) {
         await page.goto(origin + '/' + locale.lang + '.html');
         await page.evaluate(() => document.fonts.ready.then(() => undefined));
         const recordsByDom = new Map();
-        // 由 e-build 注入的验证记录在 locale.foreignNodeRecords（含 options）
         for (const record of locale.foreignNodeRecords ?? []) {
           if (record.end === end) recordsByDom.set(record.domId, record);
         }
-        for (const entry of catalog.filter((item) => item.end === end)) {
-          const present = entry.langs.includes(locale.lang);
-          const exists = await page.evaluate((id) => Boolean(document.getElementById(id)), entry.domId);
-          if (!present) {
-            if (exists) throw new Error('外语专属节点不应出现在未命中语种页：' + entry.domId + ' / ' + locale.lang);
-            continue;
+        const entries = catalog.filter((item) => item.end === end);
+        const groups = new Map();
+        for (const entry of entries) {
+          const key = entry.screenDomId ?? '__first__';
+          if (!groups.has(key)) groups.set(key, []);
+          groups.get(key).push(entry);
+        }
+        const activateScreen = async (screenDomId) => {
+          if (!screenDomId) return;
+          const isCurrent = () => page.evaluate((id) => {
+            const el = document.getElementById(id);
+            return Boolean(el?.classList.contains('is-current') && !el.hidden && !el.inert && el.getClientRects().length);
+          }, screenDomId);
+          if (await isCurrent()) return;
+          for (let attempt = 0; attempt < 12; attempt++) {
+            await page.keyboard.press('PageDown');
+            await page.waitForTimeout(120);
+            if (await isCurrent()) return;
           }
-          if (!exists) throw new Error('外语专属节点缺失：' + entry.domId + ' / ' + locale.lang);
-          const visibleNow = await page.locator('#' + entry.domId).evaluate((el) => {
-            const box = el.getBoundingClientRect();
-            return !el.closest('[hidden],[inert]') && box.width > 0 && box.height > 0 && el.getClientRects().length > 0;
-          });
-          if (!visibleNow) throw new Error('外语专属节点不可见：' + entry.domId + ' / ' + locale.lang);
-          const broken = await page.locator('#' + entry.domId).evaluate(async (el) => {
-            const imgs = [...el.querySelectorAll('img')];
-            await Promise.all(imgs.map((img) => img.complete ? null : new Promise((resolve) => {
-              img.addEventListener('load', resolve, { once: true });
-              img.addEventListener('error', resolve, { once: true });
-              setTimeout(resolve, 3000);
-            })));
-            return imgs.filter((img) => !(img.complete && img.naturalWidth > 0)).map((img) => img.getAttribute('src'));
-          });
-          if (broken.length) throw new Error('外语专属节点存在断图：' + entry.domId + ' / ' + broken.join(','));
-          const record = recordsByDom.get(entry.domId) ?? entry;
-          if (entry.role === 'dropmenu') {
-            const toggleId = record.toggleDomId ?? (entry.domId + '-toggle');
-            const panelId = record.panelDomId ?? (entry.domId + '-expanded');
-            const initial = await page.evaluate(({ toggleId, panelId }) => {
-              const toggle = document.getElementById(toggleId);
-              const panel = document.getElementById(panelId);
-              return { expanded: toggle?.getAttribute('aria-expanded'), hidden: panel?.hidden, inert: panel?.inert };
-            }, { toggleId, panelId });
-            if (initial.expanded !== 'false' || initial.hidden !== true || initial.inert !== true) {
-              throw new Error('dropmenu 初始态错误：' + entry.domId + ' ' + JSON.stringify(initial));
+          throw new Error('无法切换到外语节点所属屏：' + screenDomId);
+        };
+        for (const [screenDomId, group] of groups) {
+          await activateScreen(screenDomId === '__first__' ? null : screenDomId);
+          for (const entry of group) {
+            const present = entry.langs.includes(locale.lang);
+            const exists = await page.evaluate((id) => Boolean(document.getElementById(id)), entry.domId);
+            if (!present) {
+              if (exists) throw new Error('外语专属节点不应出现在未命中语种页：' + entry.domId + ' / ' + locale.lang);
+              continue;
             }
-            await page.locator('#' + toggleId).click();
-            const opened = await page.evaluate(({ toggleId, panelId }) => {
-              const toggle = document.getElementById(toggleId);
-              const panel = document.getElementById(panelId);
-              return { expanded: toggle?.getAttribute('aria-expanded'), hidden: panel?.hidden,
-                inert: panel?.inert, visible: Boolean(panel && panel.getClientRects().length > 0) };
-            }, { toggleId, panelId });
-            if (opened.expanded !== 'true' || opened.hidden || opened.inert || !opened.visible) {
-              throw new Error('dropmenu 展开态错误：' + entry.domId + ' ' + JSON.stringify(opened));
-            }
-            const panelBroken = await page.locator('#' + panelId).evaluate(async (el) => {
+            if (!exists) throw new Error('外语专属节点缺失：' + entry.domId + ' / ' + locale.lang);
+            const visibleNow = await page.locator('#' + entry.domId).evaluate((el) => {
+              const box = el.getBoundingClientRect();
+              return !el.closest('[hidden],[inert]') && box.width > 0 && box.height > 0 && el.getClientRects().length > 0;
+            });
+            if (!visibleNow) throw new Error('外语专属节点不可见：' + entry.domId + ' / ' + locale.lang);
+            const broken = await page.locator('#' + entry.domId).evaluate(async (el) => {
               const imgs = [...el.querySelectorAll('img')];
               await Promise.all(imgs.map((img) => img.complete ? null : new Promise((resolve) => {
                 img.addEventListener('load', resolve, { once: true });
@@ -614,48 +958,113 @@ export async function verifyLocaleForeignNodes(browser, root, locale) {
               })));
               return imgs.filter((img) => !(img.complete && img.naturalWidth > 0)).map((img) => img.getAttribute('src'));
             });
-            if (panelBroken.length) throw new Error('dropmenu 展开态断图：' + entry.domId + ' / ' + panelBroken.join(','));
-            const option = (record.options ?? []).find((item) => item.actionType);
-            if (!option) throw new Error('dropmenu 缺少可点选项：' + entry.domId);
-            const optionVisible = await page.locator('#' + option.domId).evaluate((el) =>
-              el.getClientRects().length > 0 && !el.closest('[hidden],[inert]'));
-            if (!optionVisible) throw new Error('dropmenu 选项不可见：' + option.domId);
-            await page.evaluate(() => {
-              window.__foreignOpened = [];
-              window.open = (...args) => { window.__foreignOpened.push(String(args[0])); return null; };
-            });
-            await page.locator('#' + option.domId).click();
-            await page.waitForTimeout(80);
-            const after = await page.evaluate(({ toggleId, panelId }) => ({
-              expanded: document.getElementById(toggleId)?.getAttribute('aria-expanded'),
-              hidden: document.getElementById(panelId)?.hidden,
-              opened: window.__foreignOpened ?? [],
-            }), { toggleId, panelId });
-            if (after.expanded !== 'false' || after.hidden !== true) {
-              throw new Error('dropmenu 选项点击后未收起回 off：' + entry.domId + ' ' + JSON.stringify(after));
-            }
-            if (option.actionType === 'open-link') {
-              if (!after.opened.length) throw new Error('dropmenu 选项点击未触发跳转/动作：' + option.domId);
-              const expected = option.expectedTarget;
-              if (expected && !after.opened.some((url) => url === expected || url.endsWith('/' + expected) || url.includes(expected))) {
-                throw new Error('dropmenu 选项跳转目标不符：期望 ' + expected + ' 实际 ' + after.opened.join(','));
+            if (broken.length) throw new Error('外语专属节点存在断图：' + entry.domId + ' / ' + broken.join(','));
+            const record = recordsByDom.get(entry.domId) ?? entry;
+            const optionNodeIds = [];
+            if (entry.role === 'dropmenu') {
+              const toggleId = record.toggleDomId ?? (entry.domId + '-toggle');
+              const panelId = record.panelDomId ?? (entry.domId + '-expanded');
+              const initial = await page.evaluate(({ toggleId, panelId }) => {
+                const toggle = document.getElementById(toggleId);
+                const panel = document.getElementById(panelId);
+                return { expanded: toggle?.getAttribute('aria-expanded'), hidden: panel?.hidden, inert: panel?.inert };
+              }, { toggleId, panelId });
+              if (initial.expanded !== 'false' || initial.hidden !== true || initial.inert !== true) {
+                throw new Error('dropmenu 初始态错误：' + entry.domId + ' ' + JSON.stringify(initial));
               }
+              await page.locator('#' + toggleId).click();
+              const opened = await page.evaluate(({ toggleId, panelId }) => {
+                const toggle = document.getElementById(toggleId);
+                const panel = document.getElementById(panelId);
+                return { expanded: toggle?.getAttribute('aria-expanded'), hidden: panel?.hidden,
+                  inert: panel?.inert, visible: Boolean(panel && panel.getClientRects().length > 0) };
+              }, { toggleId, panelId });
+              if (opened.expanded !== 'true' || opened.hidden || opened.inert || !opened.visible) {
+                throw new Error('dropmenu 展开态错误：' + entry.domId + ' ' + JSON.stringify(opened));
+              }
+              const panelBroken = await page.locator('#' + panelId).evaluate(async (el) => {
+                const imgs = [...el.querySelectorAll('img')];
+                await Promise.all(imgs.map((img) => img.complete ? null : new Promise((resolve) => {
+                  img.addEventListener('load', resolve, { once: true });
+                  img.addEventListener('error', resolve, { once: true });
+                  setTimeout(resolve, 3000);
+                })));
+                return imgs.filter((img) => !(img.complete && img.naturalWidth > 0)).map((img) => img.getAttribute('src'));
+              });
+              if (panelBroken.length) throw new Error('dropmenu 展开态断图：' + entry.domId + ' / ' + panelBroken.join(','));
+              const allOptions = (record.options ?? []).filter((item) => item.actionType);
+              if (!allOptions.length) throw new Error('dropmenu 缺少可点选项：' + entry.domId);
+              await page.evaluate(() => {
+                window.__foreignOpened = [];
+                window.open = (...args) => { window.__foreignOpened.push(String(args[0])); return null; };
+              });
+              let selectedId = null;
+              for (const [index, chosen] of allOptions.entries()) {
+                if (index > 0) {
+                  await page.locator('#' + toggleId).click();
+                  await page.waitForTimeout(30);
+                } else {
+                  // 首项沿用上面已展开的面板
+                }
+                const optionVisible = await page.locator('#' + chosen.domId).evaluate((el) =>
+                  el.getClientRects().length > 0 && !el.closest('[hidden],[inert]'));
+                if (!optionVisible) throw new Error('dropmenu 选项不可见：' + chosen.domId);
+                await page.evaluate(() => { window.__foreignOpened = []; });
+                const beforeDyn = chosen.actionType === 'menu-select' && chosen.targets?.length
+                  ? await page.evaluate((ids) => ids.map((id) => document.getElementById(id)?.textContent ?? null), chosen.targets)
+                  : null;
+                await page.locator('#' + chosen.domId).click();
+                await page.waitForTimeout(80);
+                optionNodeIds.push(chosen.nodeId);
+                const after = await page.evaluate(({ toggleId, panelId, targets }) => ({
+                  expanded: document.getElementById(toggleId)?.getAttribute('aria-expanded'),
+                  hidden: document.getElementById(panelId)?.hidden,
+                  opened: window.__foreignOpened ?? [],
+                  dyn: targets.map((id) => document.getElementById(id)?.textContent ?? null),
+                }), { toggleId, panelId, targets: chosen.targets ?? [] });
+                if (after.expanded !== 'false' || after.hidden !== true) {
+                  throw new Error('dropmenu 选项点击后未收起回 off：' + entry.domId + ' ' + JSON.stringify(after));
+                }
+                if (chosen.actionType === 'open-link') {
+                  if (!after.opened.length) throw new Error('dropmenu 选项点击未触发跳转/动作：' + chosen.domId);
+                  const expected = chosen.expectedTarget;
+                  if (expected && !after.opened.some((url) => url === expected || url.endsWith('/' + expected) || url.includes(expected))) {
+                    throw new Error('dropmenu 选项跳转目标不符：期望 ' + expected + ' 实际 ' + after.opened.join(','));
+                  }
+                } else if (chosen.actionType === 'menu-select' && chosen.label != null) {
+                  if (!after.dyn.length || after.dyn.some((text) => text !== chosen.label)) {
+                    throw new Error('dropmenu 普通值选项未更新 dyn 文案：' + entry.domId + ' ' + JSON.stringify({ beforeDyn, after: after.dyn }));
+                  }
+                }
+                selectedId = chosen.domId;
+              }
+              await page.locator('#' + toggleId).click();
+              await page.waitForTimeout(30);
+              await page.locator('body').click({ position: { x: 2, y: 2 } });
+              await page.waitForTimeout(80);
+              const closed = await page.evaluate(({ toggleId, panelId }) => ({
+                expanded: document.getElementById(toggleId)?.getAttribute('aria-expanded'),
+                hidden: document.getElementById(panelId)?.hidden,
+              }), { toggleId, panelId });
+              if (closed.expanded !== 'false' || closed.hidden !== true) {
+                throw new Error('dropmenu 点外部未收起回 off：' + entry.domId + ' ' + JSON.stringify(closed));
+              }
+              checked.push({ lang: locale.lang, end, nodeId: entry.nodeId, domId: entry.domId, role: entry.role,
+                status: 'pass', options: optionNodeIds, selected: selectedId });
+            } else {
+              const buttonOptions = record.options ?? [];
+              for (const option of buttonOptions.filter((item) => item.actionType && item.actionType !== 'open-link')) {
+                if (option.actionType === 'open-modal' && option.expectedTarget) {
+                  await page.locator('#' + option.domId).click();
+                  await page.locator('#' + option.expectedTarget).waitFor({ state: 'visible', timeout: 3000 });
+                  await page.keyboard.press('Escape');
+                  await page.waitForTimeout(60);
+                }
+                optionNodeIds.push(option.nodeId);
+              }
+              checked.push({ lang: locale.lang, end, nodeId: entry.nodeId, domId: entry.domId, role: entry.role,
+                status: 'pass', options: optionNodeIds });
             }
-            await page.locator('#' + toggleId).click();
-            await page.waitForTimeout(30);
-            await page.locator('body').click({ position: { x: 2, y: 2 } });
-            await page.waitForTimeout(80);
-            const closed = await page.evaluate(({ toggleId, panelId }) => ({
-              expanded: document.getElementById(toggleId)?.getAttribute('aria-expanded'),
-              hidden: document.getElementById(panelId)?.hidden,
-            }), { toggleId, panelId });
-            if (closed.expanded !== 'false' || closed.hidden !== true) {
-              throw new Error('dropmenu 点外部未收起回 off：' + entry.domId + ' ' + JSON.stringify(closed));
-            }
-            checked.push({ end, nodeId: entry.nodeId, domId: entry.domId, role: entry.role,
-              option: option.domId, opened: after.opened });
-          } else {
-            checked.push({ end, nodeId: entry.nodeId, domId: entry.domId, role: entry.role });
           }
         }
       } finally {

@@ -22,7 +22,7 @@ import { attachLocaleVariantDom, planLocaleVariantDom, toAssetExportPlans } from
 import { flexFrameRules } from './locale-flex-frames.mjs';
 import { assertTranslationTableContract, checkedLocale } from './locale-copy-audit.mjs';
 import { aspectDeviation, imageScaleMode, matchesBasePixels, pruneSupersededMasters, resampleLocaleImage } from './locale-image-resample.mjs';
-import { attachForeignNodesToHtml, foreignAssetPathMap, mergeForeignConfig, planForeignNodes, serializeConfig } from './locale-foreign-nodes.mjs';
+import { attachForeignNodesToHtml, auditForeignObligations, foreignAssetPathMap, mergeForeignConfig, planForeignNodes, serializeConfig } from './locale-foreign-nodes.mjs';
 
 const json = (value) => JSON.stringify(value, null, 2) + '\n';
 function write(root, path, bytes, flag = 'wx') {
@@ -707,13 +707,12 @@ export async function runEBuild(options = {}) {
           if (variantDom.records.length) locale.lists.variantDom = variantDom.records;
           if (variantDom.imagePlans.length) locale.lists.variantImagePlans = variantDom.imagePlans;
           if (foreignAttached.records.length) {
-            locale.lists.foreignNodes = foreignAttached.records;
             locale.foreignNodeRecords = foreignAttached.records;
-            if (locale.lists.foreignNodes) locale.lists.foreignNodes = locale.lists.foreignNodes.map((record) => ({
+            locale.lists.foreignNodes = foreignAttached.records.map((record) => ({
               ...record,
-              options: (record.options ?? []).map((item) => ({ domId: item.domId, nodeId: item.nodeId, actionType: item.actionType, expectedTarget: item.expectedTarget })),
+              options: (record.options ?? []).map((item) => ({ domId: item.domId, nodeId: item.nodeId,
+                actionType: item.actionType, expectedTarget: item.expectedTarget })),
             }));
-            locale.foreignNodeRecords = foreignAttached.records;
           }
           for (const [path, data] of locale.files) {
             const digest = byteDigest(data);
@@ -937,6 +936,17 @@ export async function runEBuild(options = {}) {
       return { ok: false, result: 'stopped', reason: '诊断模式完成：' + diagnostics.length + ' 项失败收入 ' + reportDir + '/e-diagnostics.json（不放行、不写正式产物）',
         diagnostics: reportDir, guide };
     }
+    const foreignObligationResults = [];
+    for (const locale of locales) {
+      const records = locale.foreignNodeRecords ?? [];
+      const localeConfig = parseConfig(readRegular(scratch, 'page/js/config-' + locale.lang + '.js').toString());
+      const results = auditForeignObligations({
+        b3, lang: locale.lang, foreignNodes: records, config: localeConfig, meta,
+        browserFacts: locale.foreignBrowserFacts ?? [],
+      });
+      locale.foreignObligationResults = results;
+      foreignObligationResults.push(...results.map((row) => ({ ...row, lang: locale.lang })));
+    }
     const current = checkInputs(options);
     need(equal(current.inputs, inputs) && equal(current.meta.files, meta.files), '上游在制作中发生变化');
     write(scratch, 'locale-guide.json', json(guide));
@@ -953,7 +963,8 @@ export async function runEBuild(options = {}) {
       ...(record.options?.length ? { options: record.options.map((item) => ({ domId: item.domId, nodeId: item.nodeId, actionType: item.actionType, expectedTarget: item.expectedTarget })) } : {}),
     })));
     const body = { schema:E_SCHEMA, scopeVersion:options.scopeVersion, baseLanguage:meta.baseLanguage, targets, inputs, exports, files,
-      ...(foreignManifest.length ? { foreignNodes: foreignManifest } : {}) };
+      ...(foreignManifest.length ? { foreignNodes: foreignManifest } : {}),
+      ...(foreignObligationResults.length ? { foreignObligations: foreignObligationResults } : {}) };
     const version = sha256Hex(body);
     const manifest = json({ ...body, version });
     write(scratch, E_MANIFEST, manifest);

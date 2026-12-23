@@ -65,7 +65,7 @@ noisy(sys.argv[3], 400, 300, 17.0)
 noisy(sys.argv[4], 120, 120, 33.0)
 noisy(sys.argv[5], 240, 160, 51.0)
 
-chars = sorted(set([chr(c) for c in range(0x20, 0x7F)] + list('首页金币外语模块说明日本語簡繁體公開予定コピーしました')))
+chars = sorted(set([chr(c) for c in range(0x20, 0x7F)] + list('首页金币外语模块说明日本語簡繁體公開予定コピーしました选项当前显示第二屏图按钮专属简中文字外语按钮')))
 fb = FontBuilder(1000, isTTF=True)
 glyphs = ['.notdef'] + ['u%04X' % ord(c) for c in chars]
 fb.setupGlyphOrder(glyphs)
@@ -98,14 +98,31 @@ function makeDocument() {
   const baseImg = node('40:4', 'img/主图', 100, 100, 400, 300, [], {
     type: 'RECTANGLE', fills: [{ type: 'IMAGE', imageRef: 'img-main', visible: true }],
   });
+  const baseCnText = node('40:10', '首页', 100, 520, 400, 50, [], {
+    type: 'TEXT', characters: '金币', style: { fontFamily: 'Fixture Sans', fontWeight: 400, fontSize: 32, lineHeightPx: 50 },
+    fills: [{ type: 'SOLID', color: { r: 0.1, g: 0.1, b: 0.1 } }],
+  });
+  const baseCnGrp = node('40:9', 'grp/简中专属模块@lang=cn', 100, 500, 500, 120, [baseCnText], {
+    fills: [{ type: 'SOLID', visible: true, opacity: 1, color: { r: 0.8, g: 0.8, b: 0.8, a: 1 } }], cornerRadius: 12,
+  });
   const foreignCopy = node('40:8', '外语说明', 620, 440, 400, 50, [], {
-    type: 'TEXT', characters: '金币', style: { fontFamily: 'Fixture Sans', fontWeight: 400, fontSize: 36, lineHeightPx: 50 },
-    fills: [{ type: 'SOLID', color: { r: 0.2, g: 0.2, b: 0.2 } }],
+    type: 'TEXT', characters: '金币', style: { fontFamily: 'Fixture Sans', fontWeight: 400, fontSize: 36, lineHeightPx: 50, letterSpacing: 2, vAlign: 'CENTER' },
+    fills: [{ type: 'SOLID', color: { r: 0.8, g: 0.2, b: 0.3, a: 1 } }],
   });
   const foreignImg = node('40:7', 'img/外语图', 620, 120, 400, 300, [], {
     type: 'RECTANGLE', fills: [{ type: 'IMAGE', imageRef: 'img-foreign', visible: true }],
   });
-  const foreignGrp = node('40:6', 'grp/外语模块@lang=en', 600, 100, 500, 420, [foreignImg, foreignCopy]);
+  const foreignGrp = node('40:6', 'grp/外语模块@lang=en', 600, 100, 500, 420, [foreignImg, foreignCopy], {
+    fills: [{ type: 'SOLID', visible: true, opacity: 1, color: { r: 0.85, g: 0.9, b: 0.95, a: 1 } }], cornerRadius: 16,
+  });
+  const foreignBtnText = node('40:12', '外语按钮文字', 20, 10, 300, 40, [], {
+    type: 'TEXT', characters: '金币', style: { fontFamily: 'Fixture Sans', fontWeight: 400, fontSize: 28, lineHeightPx: 40, letterSpacing: 1 },
+    fills: [{ type: 'SOLID', color: { r: 1, g: 1, b: 1, a: 1 } }],
+  });
+  const foreignBtn = node('40:11', 'btn/外语按钮@lang=en@action=foreignCopy', 600, 600, 340, 60, [foreignBtnText], {
+    role: 'btn',
+    fills: [{ type: 'SOLID', visible: true, opacity: 1, color: { r: 0.2, g: 0.4, b: 0.8, a: 1 } }], cornerRadius: 10,
+  });
   const globe = node('50:21', 'img/地球', 0, 0, 120, 120, [], {
     type: 'RECTANGLE', fills: [{ type: 'IMAGE', imageRef: 'img-globe', visible: true }],
   });
@@ -120,23 +137,42 @@ function makeDocument() {
     type: 'TEXT', characters: '日本語', style: { fontFamily: 'Fixture Sans', fontWeight: 400, fontSize: 28, lineHeightPx: 40 },
     fills: [{ type: 'SOLID', color: { r: 1, g: 1, b: 1 } }],
   });
+  const selectText = node('50:35t', '文字', 0, 130, 240, 40, [], {
+    type: 'TEXT', characters: '选项', style: { fontFamily: 'Fixture Sans', fontWeight: 400, fontSize: 28, lineHeightPx: 40 },
+    fills: [{ type: 'SOLID', color: { r: 1, g: 1, b: 1 } }],
+  });
+  const dynText = node('50:36t', '文字', 0, 180, 240, 30, [], {
+    type: 'TEXT', characters: '显示A', style: { fontFamily: 'Fixture Sans', fontWeight: 400, fontSize: 28, lineHeightPx: 30 },
+    fills: [{ type: 'SOLID', color: { r: 1, g: 1, b: 1 } }],
+  });
+  const dynNode = node('50:36', 'dyn/当前项', 0, 170, 240, 30, [dynText]);
   const rowEn = node('50:32', 'btn/English', 0, 0, 240, 60, [rowEnText]);
   const rowJp = node('50:33', 'btn/日本語', 0, 60, 240, 60, [rowJpText]);
-  const list = node('50:30', 'list/语言', 0, 0, 240, 120, [rowEn, rowJp]);
-  const on = node('50:12', 'Property 1=on', 0, 0, 240, 160, [menuBg, list], { type: 'COMPONENT', componentProperties: { 'Property 1': 'on' } });
+  const rowSelect = node('50:35', 'btn/选项', 0, 120, 240, 60, [selectText]);
+  const list = node('50:30', 'list/语言', 0, 0, 240, 200, [rowEn, rowJp, rowSelect, dynNode]);
+  const on = node('50:12', 'Property 1=on', 0, 0, 240, 220, [menuBg, list], { type: 'COMPONENT', componentProperties: { 'Property 1': 'on' } });
   const off = node('50:11', 'Property 1=off', 0, 0, 120, 120, [globe], { type: 'COMPONENT', componentProperties: { 'Property 1': 'off' } });
-  const dropSet = node('50:10', 'dropmenu/多语言@lang=en,kr,tw', 0, 0, 240, 160, [off, on], {
+  const dropSet = node('50:10', 'dropmenu/多语言@lang=en,kr,tw', 0, 0, 240, 220, [off, on], {
     type: 'COMPONENT_SET',
     componentPropertyDefinitions: { 'Property 1': { type: 'VARIANT', defaultValue: 'off', variantOptions: ['off', 'on'] } },
   });
   const flatRowEn = node('I50:20;50:32', 'btn/English', 1200, 100, 240, 60);
   const flatRowJp = node('I50:20;50:33', 'btn/日本語', 1200, 160, 240, 60);
-  const dropInst = node('50:20', 'dropmenu/多语言', 1200, 100, 120, 120, [flatRowEn, flatRowJp], { type: 'INSTANCE', componentId: '50:11' });
-  const sec = node('40:2', 'sec/1-首页', 0, 0, 3840, 2160, [baseImg, word, foreignGrp, dropInst]);
-  const page = node('40:1', 'cn_pc', 0, 0, 3840, 2160, [sec]);
-  return { document: { id: '3:2', name: 'Issue 308 Fixture', type: 'CANVAS', children: [page, dropSet] }, sec, foreignGrp, dropInst };
+  const flatRowSelect = node('I50:20;50:35', 'btn/选项', 1200, 220, 240, 60);
+  const dropInst = node('50:20', 'dropmenu/多语言', 1200, 100, 120, 120, [flatRowEn, flatRowJp, flatRowSelect], { type: 'INSTANCE', componentId: '50:11' });
+  const sec = node('40:2', 'sec/1-首页', 0, 0, 3840, 2160, [baseImg, word, baseCnGrp, foreignGrp, foreignBtn, dropInst]);
+  const secondImg = node('41:3', 'img/第二屏图', 200, 2280, 400, 300, [], {
+    type: 'RECTANGLE', fills: [{ type: 'IMAGE', imageRef: 'img-main', visible: true }],
+  });
+  const secondText = node('41:4', '第二屏说明', 200, 2600, 400, 50, [], {
+    type: 'TEXT', characters: '金币', style: { fontFamily: 'Fixture Sans', fontWeight: 400, fontSize: 36, lineHeightPx: 50 },
+    fills: [{ type: 'SOLID', color: { r: 0.2, g: 0.2, b: 0.2 } }],
+  });
+  const secondGrp = node('41:2', 'grp/第二屏外语模块@lang=en', 180, 2260, 460, 420, [secondImg, secondText]);
+  const sec2 = node('41:1', 'sec/2-后页', 0, 2160, 3840, 2160, [secondGrp]);
+  const page = node('40:1', 'cn_pc', 0, 0, 3840, 4320, [sec, sec2]);
+  return { document: { id: '3:2', name: 'Issue 308 Fixture', type: 'CANVAS', children: [page, dropSet] }, sec, sec2, foreignGrp, foreignBtn, baseCnGrp, dropInst };
 }
-
 function makeFetch(doc, assets) {
   const bytesById = new Map([
     ['40:4', readFileSync(assets.imgA)],
@@ -189,20 +225,22 @@ test('issue #308：dropmenu/grp @lang 贯通 B2/B3→C1/C2→C3→E→P→xdsite
     const fontBytes = readFileSync(assets.font);
     const font = { file: 'fixture.ttf', format: 'ttf', weights: [400], source: 'fixture', license: 'fixture license', digest: 'sha256:' + byteDigest(fontBytes) };
     writeProjectConfigAtomic(configPath, {
-      actions: {},
+      actions: { foreignCopy: { type: 'copy-text', value: 'Copied' } },
       fonts: { faces: { 'Fixture Sans/400': { cn: 'all', en: 'all', jp: 'all' } },
         resources: { all: font } },
     });
     writeFileSync(join(dirname(configPath), 'fixture.ttf'), fontBytes);
     const l10nSnapshot = join(root, 'translations.json');
     writeFileSync(l10nSnapshot, JSON.stringify({
-      source: { range: 'fixture!A1:C5' },
+      source: { range: 'fixture!A1:C7' },
       values: [
         ['简中', '英语', '日语'],
         ['首页', 'Home', 'Top'],
         ['金币', 'Coins', 'Coins'],
         ['English', 'English', 'English'],
         ['日本語', 'Japanese', 'Japanese'],
+        ['选项', 'Option', 'Option'],
+        ['显示A', 'Shown A', 'Shown A'],
       ],
     }));
     engine.stages = {
@@ -210,7 +248,27 @@ test('issue #308：dropmenu/grp @lang 贯通 B2/B3→C1/C2→C3→E→P→xdsite
       B2: { l10nSnapshot, fontDiscovery: { directories: [] } },
       C1: { runDir: join(root, 'c1') }, C2: { runDir: join(root, 'c2') },
     };
-    const untilC3 = await runAutoOnePage(engine, local);
+    let untilC3 = await runAutoOnePage(engine, local);
+    if (untilC3.step === 'B2' && untilC3.status === 'waiting') {
+      const questions = untilC3.details?.questions ?? [];
+      const answers = questions.map((item) => {
+        if (item.type === 'language-visibility') {
+          return { id: item.id, fingerprint: item.fingerprint, value: { hiddenInLocales: ['en', 'jp'] } };
+        }
+        if ((item.type === 'variant-action' || item.type === 'obligation' || item.object === 'variant-action') && item.options?.some((option) => option.id === 'menu-select')) {
+          return { id: item.id, fingerprint: item.fingerprint, value: { action: 'menu-select', value: 'B' } };
+        }
+        if (item.type === 'language-action') {
+          const option = item.options?.find((entry) => entry.id === 'open-link') ?? item.options?.[0];
+          return { id: item.id, fingerprint: item.fingerprint, value: option?.value };
+        }
+        throw new Error('unexpected B2 question: ' + JSON.stringify(item));
+      });
+      const answersPath = join(root, 'b2-answers.json');
+      writeFileSync(answersPath, JSON.stringify(answers, null, 2));
+      engine.stages.B2 = { ...engine.stages.B2, tokenValue: scope.tokenValue, answers: answersPath, confirmSource: 'user-explicit', confirmQuote: '合成确认', confirmedAt: '2026-12-18T00:00:00.000Z' };
+      untilC3 = await runAutoOnePage(engine, local);
+    }
     assert.equal(untilC3.step, 'C3', JSON.stringify(untilC3));
     const state = JSON.parse(readFileSync(join(stateDir, 'auto-onepage.json'), 'utf8'));
     assert.deepEqual(state.receipts.map((entry) => entry.step), ['A', 'B1', 'B2', 'B3', 'C1', 'C2']);
@@ -223,7 +281,7 @@ test('issue #308：dropmenu/grp @lang 贯通 B2/B3→C1/C2→C3→E→P→xdsite
     const c2Meta = JSON.parse(readFileSync(join(c2.pack, 'c2-build-meta.json'), 'utf8'));
     const baseHtml = readFileSync(join(c2.pack, 'page/cn.html'), 'utf8');
     const c1Assets = JSON.parse(readFileSync(join(c2.pack, 'page/assets/manifest.json'), 'utf8'));
-    for (const foreignId of ['40:6', '40:7', '40:8', '50:20', '50:10', '50:11', '50:12', '50:21', '50:40', '50:32', '50:33']) {
+    for (const foreignId of ['40:6', '40:7', '40:8', '40:11', '40:12', '41:2', '41:3', '41:4', '50:20', '50:10', '50:11', '50:12', '50:21', '50:40', '50:32', '50:33', '50:35', '50:36']) {
       assert.ok(!baseHtml.includes('data-foreign-lang-node="' + foreignId + '"'), 'cn.html 污染 ' + foreignId);
       assert.ok(!c2Meta.nodes.some((row) => row.nodeId === foreignId), 'c2 meta 污染 ' + foreignId);
       assert.ok(!c1Assets.assets.some((row) => row.nodeId === foreignId), 'C1 清单污染 ' + foreignId);
@@ -237,13 +295,13 @@ test('issue #308：dropmenu/grp @lang 贯通 B2/B3→C1/C2→C3→E→P→xdsite
     // 2) C3 D04 像素门：参考图含外语专属节点像素时自动精准遮罩通过并留痕。
     const meta = c2Meta;
     const sectionRow = meta.nodes.find((row) => row.end === 'pc' && row.nodeId === doc.sec.id && row.role === 'sec');
-    assert.ok(sectionRow, '缺基础页 sec trace');
+    const section2Row = meta.nodes.find((row) => row.end === 'pc' && row.nodeId === doc.sec2.id && row.role === 'sec');
+    assert.ok(sectionRow && section2Row, '缺基础页双屏 sec trace');
     const viewport = { width: 1280, height: 720 };
     const referencesDir = join(root, 'references');
     mkdirSync(referencesDir);
     const { browser } = await launchChromium();
-    let referencePng;
-    let negativePng;
+    const screenShots = new Map();
     try {
       const server = createSafeStaticServer(join(c2.pack, 'page'));
       const origin = await server.listen();
@@ -252,14 +310,21 @@ test('issue #308：dropmenu/grp @lang 贯通 B2/B3→C1/C2→C3→E→P→xdsite
         await page.goto(origin + '/cn.html');
         await page.evaluate(() => document.fonts.ready.then(() => undefined));
         await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-        referencePng = await page.screenshot({ timeout: 5000 });
-        negativePng = Buffer.from(referencePng);
+        screenShots.set(sectionRow.domId, await page.screenshot({ timeout: 5000 }));
+        await page.keyboard.press('PageDown');
+        await page.waitForFunction((id) => document.getElementById(id)?.classList.contains('is-current'), section2Row.domId);
+        await page.waitForTimeout(80);
+        await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        screenShots.set(section2Row.domId, await page.screenshot({ timeout: 5000 }));
       } finally { await server.close(); }
     } finally { await browser.close(); }
     const inventoryPc = JSON.parse(readFileSync(join(b3.pack, 'production/inventory-pc.json'), 'utf8')).inventory;
     const foreignMasks = foreignLangExcludedMasks(meta, sectionRow, inventoryPc, viewport);
+    const foreignMasks2 = foreignLangExcludedMasks(meta, section2Row, inventoryPc, viewport);
     assert.ok(foreignMasks.some((entry) => entry.nodeId === doc.foreignGrp.id), 'grp 外语专属节点应生成 D04 遮罩');
     assert.ok(foreignMasks.some((entry) => entry.nodeId === doc.dropInst.id), 'dropmenu 外语专属节点应生成 D04 遮罩');
+    assert.ok(foreignMasks.some((entry) => entry.nodeId === doc.foreignBtn.id), '外语按钮应生成 D04 遮罩');
+    assert.ok(foreignMasks2.some((entry) => entry.nodeId === '41:2'), '第二屏外语节点应生成 D04 遮罩');
     // 用 Pillow 在遮罩区域画出与基础页不同的像素（代表主画布参考图含外语专属节点）。
     const paint = (srcPath, dstPath, masks, extra) => {
       const spec = join(root, 'paint-' + Math.random().toString(36).slice(2) + '.json');
@@ -279,19 +344,27 @@ if spec['extra']:
 img.save(sys.argv[3], 'PNG')
 `, spec, srcPath, dstPath], { stdio: 'pipe' });
     };
-    const refPath = join(referencesDir, 'screen-0.png');
-    // 先落临时参考原图，再画遮罩区域差异。
-    const baseShot = join(referencesDir, 'actual-base.png');
-    writeFileSync(baseShot, referencePng);
-    paint(baseShot, refPath, foreignMasks, null);
-    const refBytes = readFileSync(refPath);
-    const refIndex = Buffer.from(JSON.stringify({
-      schema: 'onepage-pixel-reference/v1', baseLanguage: meta.baseLanguage, scopeVersion: meta.scopeVersion,
-      b3Digest: meta.b3.digest,
-      screens: [{ end: 'pc', nodeId: doc.sec.id, viewport, path: 'screen-0.png', sha256: byteDigest(refBytes), local: [] }],
-    }));
-    const references = join(referencesDir, 'index.json');
-    writeFileSync(references, refIndex);
+    const buildReferences = (tag, mutateFirst = null) => {
+      const screens = [];
+      for (const [index, [row, masks]] of [[sectionRow, foreignMasks], [section2Row, foreignMasks2]].entries()) {
+        const baseShot = join(referencesDir, `${tag}-base-${index}.png`);
+        writeFileSync(baseShot, screenShots.get(row.domId));
+        const refPath = join(referencesDir, `${tag}-${index}.png`);
+        paint(baseShot, refPath, masks, index === 0 ? mutateFirst : null);
+        const bytes = readFileSync(refPath);
+        screens.push({ end: 'pc', nodeId: row.nodeId, viewport, path: `${tag}-${index}.png`, sha256: byteDigest(bytes), local: [] });
+      }
+      const indexBytes = Buffer.from(JSON.stringify({
+        schema: 'onepage-pixel-reference/v1', baseLanguage: meta.baseLanguage, scopeVersion: meta.scopeVersion,
+        b3Digest: meta.b3.digest, screens,
+      }));
+      const path = join(referencesDir, `${tag}-index.json`);
+      writeFileSync(path, indexBytes);
+      return { path, indexBytes };
+    };
+    const positiveReferences = buildReferences('ref');
+    const references = positiveReferences.path;
+    const refIndex = positiveReferences.indexBytes;
     const upstream = { pack: b3.pack, expectVersion: b3.version, scopeVersion: b3.scopeVersion, consumerContract: HANDOFF_CONSUMER };
     const c3Out = join(root, 'c3');
     mkdirSync(c3Out);
@@ -304,16 +377,9 @@ img.save(sys.argv[3], 'PNG')
     const obligationOutcomes = report.findings.filter((row) => row.id.startsWith('D13:obligation:') && row.status === 'n_a');
     assert.ok(obligationOutcomes.length > 0, '基础语言 C3 外语义务必须记 n_a 移交 E');
     // 反例：普通区域差异不被外语遮罩放水，D04 必须报错。
-    const negRef = join(referencesDir, 'negative-0.png');
-    paint(baseShot, negRef, [], [20, 20, 500, 400]);
-    const negBytes = readFileSync(negRef);
-    const negIndex = Buffer.from(JSON.stringify({
-      schema: 'onepage-pixel-reference/v1', baseLanguage: meta.baseLanguage, scopeVersion: meta.scopeVersion,
-      b3Digest: meta.b3.digest,
-      screens: [{ end: 'pc', nodeId: doc.sec.id, viewport, path: 'negative-0.png', sha256: byteDigest(negBytes), local: [] }],
-    }));
-    const negReferences = join(referencesDir, 'negative-index.json');
-    writeFileSync(negReferences, negIndex);
+    const negativeReferences = buildReferences('neg', [20, 20, 500, 400]);
+    const negReferences = negativeReferences.path;
+    const negIndex = negativeReferences.indexBytes;
     const negOut = join(root, 'c3-negative');
     mkdirSync(negOut);
     let negativeFailed = false;
@@ -360,6 +426,17 @@ img.save(sys.argv[3], 'PNG')
     assert.ok(enHtml.includes('Coins'), '外语专属节点子文案应走当前语种翻译表');
     assert.ok(!jpHtml.includes('data-foreign-lang-node="' + doc.dropInst.id + '"'), '未命中语种 jp 不应出现 node');
     assert.ok(!jpHtml.includes('data-foreign-lang-node="' + doc.foreignGrp.id + '"'), '未命中语种 jp 不应出现 grp');
+    assert.ok(enHtml.includes('data-foreign-lang-node="41:2"'), '第二屏外语节点应在 en 生成');
+    assert.ok(!jpHtml.includes('data-foreign-lang-node="41:2"'), '第二屏外语节点不应在 jp 出现');
+    const localesCss = readFileSync(join(builtE.pack, 'page/css/locales.css'), 'utf8');
+    assert.ok(localesCss.includes('background-color:rgba('), '外语容器背景应走 CSS');
+    assert.ok(localesCss.includes('color:rgba('), '外语文字颜色应写入 CSS');
+    assert.ok(localesCss.includes('font-family:'), '外语文字字体族应写入 CSS');
+    assert.ok(localesCss.includes('letter-spacing:'), '外语文字字距应写入 CSS');
+    assert.match(readFileSync(join(builtE.pack, 'page/js/config-en.js'), 'utf8'), /copy-text/);
+    assert.ok(eManifest.foreignObligations?.length > 0 && eManifest.foreignObligations.every((row) => row.status === 'pass'), 'H5 外语专属义务必须全部核验通过');
+    const baseCnDomId = meta.nodes.find((row) => row.nodeId === doc.baseCnGrp.id)?.domId;
+    assert.ok(baseCnDomId && new RegExp('id="' + baseCnDomId + '"[^>]*(hidden|inert)').test(enHtml), '基础语言 @lang=cn 节点在 en 页必须 hidden+inert');
     assert.ok(!aReport(baseHtml, doc.dropInst.id), '基础语言 cn 页不应出现外语专属节点');
     const enConfig = readFileSync(join(builtE.pack, 'page/js/config-en.js'), 'utf8');
     assert.match(enConfig, /toggle-menu/, 'dropmenu 开合动作必须接线');

@@ -169,6 +169,12 @@ export function checkEEntry(recordPath, { expectedStage, expectedOutputVersion, 
     // 闭环闸（issue #251 后续批）：调用方传入 C3 stage-record 且报告移交了外语弹窗
     // 核验义务时，browser-screenshots.json 必须逐条有 pass 结论，缺/fail 即验包失败。
     // 未传 check 或 C3 报告无 deferredOverlayProofs（旧版 C3）不校验，向后兼容。
+    if (body.foreignObligations !== undefined) {
+      need(Array.isArray(body.foreignObligations)
+        && body.foreignObligations.every((row) => row && typeof row.id === 'string' && row.status === 'pass')
+        && new Set(body.foreignObligations.map((row) => row.lang + ':' + row.id)).size === body.foreignObligations.length,
+      'E 外语专属义务清单不合式或存在未通过条目');
+    }
     if (check) {
       const obligations = deferredOverlayObligations(check);
       if (obligations.length) {
@@ -565,6 +571,7 @@ export async function measureLocale(browser, root, locale, meta, capture) {
       if (foreignChecked.length) {
         locale.lists = locale.lists ?? {};
         locale.lists.foreignBrowserChecks = foreignChecked;
+        locale.foreignBrowserFacts = foreignChecked;
       }
     }
     need(!problems.length && !server.requestedPaths().some(({ status }) => status >= 400), '外语页有运行时错误或本地资源缺失：' + problems.join('；'));

@@ -357,13 +357,14 @@ async function auditRound(options, round) {
           ? foreignLangExcludedMasks(meta, screenRow, referenceInventories[item.end], item.viewport) : [];
         if (target.domId === (item.panelDomId ?? item.domId) && !item.panelSize && foreignMasks.length) {
           for (const entry of foreignMasks) {
-            const reportEntry = { end: item.end, screenId: screenRow.domId, caseId: item.caseId, domId: entry.domId,
+            const reportEntry = { end: item.end, screenId: screenRow.domId, screenNodeId: screenRow.nodeId, caseId: item.caseId, domId: entry.domId,
               nodeId: entry.nodeId, role: entry.role, langs: entry.langs, baseLanguage: entry.baseLanguage,
               rect: entry.rect, digest: entry.digest, reason: entry.reason };
             if (!foreignLangMasks.some((row) => JSON.stringify([row.end, row.screenId, row.caseId, row.domId]) === JSON.stringify([reportEntry.end, reportEntry.screenId, reportEntry.caseId, reportEntry.domId]))) foreignLangMasks.push(reportEntry);
             const findingId = 'D04:' + screenRow.domId + ':' + item.caseId + ':' + entry.domId + ':foreign-lang-excluded';
             if (!findings.some((row) => row.id === findingId)) findings.push(finding('D04', screenRow.domId + ':' + item.caseId + ':' + entry.domId + ':foreign-lang-excluded', 'n_a', {
-              nodeId: entry.nodeId, role: entry.role, langs: entry.langs, baseLanguage: entry.baseLanguage, rect: entry.rect, reason: entry.reason }));
+              nodeId: entry.nodeId, role: entry.role, langs: entry.langs, baseLanguage: entry.baseLanguage,
+              screenNodeId: screenRow.nodeId, rect: entry.rect, reason: entry.reason }));
           }
         }
         const foreignDesignMasks = item.panelSize ? [] : foreignMasks

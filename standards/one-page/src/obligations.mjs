@@ -170,7 +170,23 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
     const sourceOf = (node) => variant(node) ?? ref(node);
     const add = (kind, node, status, evidence, contract = null, screen = sourceHost(node), discriminator = null) => {
       const subject = ref(node);
-      const effectiveLangs = effectiveLangsFor(node, byId, evidence);
+      let effectiveLangs;
+      if (Array.isArray(evidence?.instances) && evidence.instances.length) {
+        // 归并类义务：每个成员独立计算有效语言集合（无声明 = 全语种 null）；
+        // 只要任一成员全语种或包含基础语言，整条义务不打外语限制；仅当全部成员都
+        // 是外语专属且并集不含 baseLanguage 时才写 effectiveLangs。
+        const sets = evidence.instances.map((member) => {
+          const memberNode = byId.get(member.id);
+          const result = effectiveLangsFor(memberNode ?? member, byId, null);
+          return result === undefined ? null : result;
+        });
+        if (sets.every((set) => set !== null)) {
+          const union = LANG_CODES.filter((code) => sets.some((set) => set.includes(code)));
+          if (!union.includes(scope.baseLanguage ?? 'cn')) effectiveLangs = union;
+        }
+      } else {
+        effectiveLangs = effectiveLangsFor(node, byId, evidence);
+      }
       if (effectiveLangs) evidence = { ...evidence, effectiveLangs };
       const id = kind + ':' + sha256Hex([end,subject,discriminator]).slice(0,24);
       const confirmation = config.dataContract?.obligations?.[id];

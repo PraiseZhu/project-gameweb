@@ -259,19 +259,17 @@ export function compileOnePage(document, options = {}) {
     if (p?.params?.lang) { const langs = parseLangCodes(p.params.lang); if (langs && n.status === 'determined') n.langs = langs; }
   }
   {
-    const setsById = new Map();
+    const byNodeId = new Map(nodes.map((node) => [node.id, node]));
     for (const set of inv.attachments?.componentSets ?? []) {
-      const root = nodes.find((node) => node.id === set.id);
+      const root = byNodeId.get(set.id);
       if (!root?.langs?.length) continue;
-      setsById.set(set.id, root);
       for (const variant of set.variants ?? []) {
-        const target = nodes.find((node) => node.id === variant.id);
+        const target = byNodeId.get(variant.id);
         if (!target || target.langs?.length || target.params?.lang) continue;
         target.langs = [...root.langs];
         target.langsInherited = true;
       }
     }
-    const byNodeId = new Map(nodes.map((node) => [node.id, node]));
     for (const n of nodes) {
       if (!n.componentId || n.params?.lang || n.langs?.length) continue;
       const definition = byNodeId.get(n.componentId);

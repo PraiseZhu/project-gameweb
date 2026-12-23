@@ -373,12 +373,12 @@ const scenes = [
       '├─ lang=cn → btn/预约@go=modal/预约',
       '└─ lang=en → btn/了解更多@link=details',
       '',
-      '③ 仅特定语言才出现：独立 btn/hot 上写 @lang',
+      '③ 仅特定语言才出现：btn/、hot/、grp/、dropmenu/ 上写 @lang',
       'btn/地区提示@go=modal/地区提示@lang=cn,tw',
     ],
     notes: [
       '① 和 ② 保持 Figma 变体名 lang=cn / lang=en，页上只放 1 个实例；不要写成 img/标题@lang=cn。',
-      '@lang 只挂在独立 btn/ 或 hot/ 上，不挂在图片、语言组件集内部按钮或弹窗内容上。',
+      '@lang 可挂 btn/、hot/、grp/、dropmenu/（dropmenu 仅此一个参数），不挂在图片、语言组件集内部按钮或弹窗内容上。',
       '语言菜单负责切到独立语言页；切到缺失变体的语言显式报错，不默默回退中文。',
     ],
     ref: '§二、§三 / 多语言规则',
@@ -472,7 +472,7 @@ const handoffRows = [
   ],
   [
     '多语言与字体',
-    '保留交付范围内的语言变体（img / 无前缀组件集 + lang 轴）、独立入口 @lang 和可编辑 TEXT。',
+    '保留交付范围内的语言变体（img / 无前缀组件集 + lang 轴）、@lang（btn/、hot/、grp/、dropmenu/）和可编辑 TEXT。',
     '确认交付语种、缺失素材处置、外语字体资源映射与授权、各语言页跳转地址。',
   ],
 ];
@@ -925,7 +925,7 @@ ${paramGroupsHtml}
 </section>
 <section id="scenes"><h2><span>04</span>放进具体场景：层级照着搭</h2>
 <p class="section-note">先看日常高频 5 组界面结构线框图，照着图层树落名字；接后台数据与动效/状态场景收在下方折叠区。</p>
-<div class="compare"><div><strong>多语言① 换图片 → 场景 D</strong>同一个图位按语言换素材。<code>img/ 组件集 + lang 变体</code></div><div><strong>多语言② 换整组 → 场景 D</strong>同一槽位不同语言不同动作。<code>无前缀组件集 + lang 变体</code></div><div><strong>多语言③ 控制出现 → 场景 D</strong>独立入口只在特定语言显示。<code>btn/ 或 hot/ + @lang</code></div></div>
+<div class="compare"><div><strong>多语言① 换图片 → 场景 D</strong>同一个图位按语言换素材。<code>img/ 组件集 + lang 变体</code></div><div><strong>多语言② 换整组 → 场景 D</strong>同一槽位不同语言不同动作。<code>无前缀组件集 + lang 变体</code></div><div><strong>多语言③ 控制出现 → 场景 D</strong>独立入口只在特定语言显示。<code>btn/ / hot/ / grp/ / dropmenu/ + @lang</code></div></div>
 <div class="scene-grid">${coreScenesHtml}</div>
 <details class="advanced" id="scenes-advanced" data-group data-advanced><summary>进阶场景 · 接后台动态列表 &amp; 手动指定动效/数据状态（2 组，需要时展开）</summary><div class="advanced-body"><p class="group-note">纯静态活动页无需这两组；涉及后台动态列表或手动指定动效/数据状态时展开照抄。</p><div class="scene-grid">${advancedScenesHtml}</div></div></details>
 <div class="language" data-find><strong>五语码只认精确小写</strong><br>${esc(languageRule)}</div>

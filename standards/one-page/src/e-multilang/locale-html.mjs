@@ -42,6 +42,11 @@ export function localeHiddenNodes({ byEnd, meta, lang, scopeLanguages }) {
         && Array.isArray(node.langs) && node.langs.length === 1 && node.langs[0] === meta.baseLanguage) {
         hiddenNodes.add(end + ':' + node.id);
       }
+      // 通用 @lang 出现语言门：listing 清单中带 langs 的节点（含祖先链）在未命中
+      // 当前语种时走 hidden+inert 隐藏通道，一律由 e-check absentFacts 按「不该出现」核验。
+      if (Array.isArray(node.langs) && node.langs.length && !node.langs.includes(lang)) {
+        hiddenNodes.add(end + ':' + node.id);
+      }
       const action = node.action;
       if (action?.type === 'open-modal') {
         for (const target of [...(action.targets ?? []), ...(action.target ? [action.target] : []), ...Object.values(action.langTargets ?? {})]) {

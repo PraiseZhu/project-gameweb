@@ -23,12 +23,14 @@ export async function postPackVerify(root,meta,source) {
   const manifest = JSON.parse(readRegular(root,'assets/manifest.json'));
   const audit = await auditBrowser(postPackAuditRequest(root,meta,config,manifest,source));
   const localeSelectors = source.binding.languages.filter((lang) => lang !== meta.baseLanguage).map((lang) => 'html:lang(' + tags[lang] + ') #');
+  const foreignLocaleSelectors = source.binding.languages.map((lang) => 'html[lang="' + tags[lang] + '"] #');
   const findings = audit.results.map((row) => {
     const detail = row.detail;
     if (row.check !== 'D03' || row.status !== 'fail' || !row.target.endsWith(':css') || !detail?.invalid?.length
       || detail.styleNodes !== 0 || detail.paths?.join(',') !== '/css/styles.css,/css/mobile.css,/css/locales.css'
-      || !detail.invalid.every(({ path,selector,prop }) => path === '/css/locales.css' && prop === 'font-family'
-        && localeSelectors.some((prefix) => selector.startsWith(prefix) && /^[-\w]+(?:\[data-untranslated\])?$/.test(selector.slice(prefix.length))))) return row;
+      || !detail.invalid.every(({ path,selector,prop }) => path === '/css/locales.css' && (
+        prop === 'font-family' && localeSelectors.some((prefix) => selector.startsWith(prefix) && /^[-\w]+(?:\[data-untranslated\])?$/.test(selector.slice(prefix.length)))
+        || (['font-family','color'].includes(prop) && foreignLocaleSelectors.some((prefix) => selector.startsWith(prefix) && /^[-\w]+$/.test(selector.slice(prefix.length))))))) return row;
     return { ...row,status:'pass',detail:{ ...detail,verifiedLocaleFonts:true } };
   });
   const problems = findings.filter((row) => ['fail','not_run'].includes(row.status));

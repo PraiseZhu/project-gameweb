@@ -243,6 +243,7 @@ export const criticalModules = (meta, screen, state) => meta.nodes.filter((node)
   && !state.hiddenPanels.some((id) => (meta.c4 && id === node.nodeId) || node.ancestors?.includes(id)));
 
 const screenNumber = (node) => Number(/^\s*(\d+)/.exec(String(node?.label ?? node?.name ?? ''))?.[1] ?? NaN);
+const boxOfNode = (node) => node?.pageBox ?? node?.box ?? null;
 
 /**
  * 基础语言页按契约不渲染的外语专属顶层节点（@lang 不含 baseLanguage）。
@@ -276,11 +277,20 @@ export function foreignLangExcludedMasks(meta, screen, inventory, viewport) {
     });
   };
   const out = [];
+  const unionBox = (a, b) => (!a ? b : !b ? a : (() => {
+    const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y);
+    return { x, y, w: Math.max(a.x + a.w, b.x + b.w) - x, h: Math.max(a.y + a.h, b.y + b.h) - y };
+  })());
   for (const node of nodes) {
-    if (node?.scope !== 'page' || !visibleNode(node) || !foreign(node)) continue;
+    if (node?.scope !== 'page' || node?.status !== 'determined' || !visibleNode(node) || !foreign(node)) continue;
     if ((node.ancestorIds ?? []).some((id) => foreign(byId.get(id)))) continue;
     if (!belongs(node)) continue;
-    const designBox = node.pageBox ?? node.box;
+    let designBox = boxOfNode(node);
+    for (const other of all) {
+      if (other === node || other.visible === false || other.designVisible === false || !(other.ancestorIds ?? []).includes(node.id)) continue;
+      const childBox = boxOfNode(other);
+      if (childBox) designBox = unionBox(designBox, childBox);
+    }
     if (!designBox) continue;
     const targetLike = { end: screen.end, scope: node.scope, pageDesignBox: designBox, designBox,
       ancestors: [...new Set(node.ancestorIds ?? [])] };

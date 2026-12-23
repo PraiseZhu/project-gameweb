@@ -1,0 +1,234 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { localeHiddenNodes } from '../src/e-multilang/locale-html.mjs';
+import { attachForeignNodesToHtml, auditForeignObligations, planForeignNodes } from '../src/e-multilang/locale-foreign-nodes.mjs';
+import { deriveObligations } from '../src/obligations.mjs';
+import { foreignLangExcludedMasks } from '../src/c-check/pixel-scope.mjs';
+import { verifyPixelCoverage } from '../src/c-check/evidence.mjs';
+import { sha256Hex } from '../src/canonical.mjs';
+
+const baseMeta = (extra = {}) => ({
+  ends: ['pc'], baseLanguage: 'cn', version: 'v1', scopeVersion: 's1',
+  nodes: [
+    { end: 'pc', role: 'sec', nodeId: 'sec1', domId: 'sec1-dom', scope: 'page', designBox: { x: 0, y: 0, w: 1000, h: 1000 } },
+    { end: 'pc', role: 'sec', nodeId: 'sec2', domId: 'sec2-dom', scope: 'page', designBox: { x: 0, y: 1000, w: 1000, h: 1000 } },
+    { end: 'pc', role: 'modal', nodeId: 'modal1', domId: 'modal1-dom', scope: 'modal:modal1' },
+  ],
+  tabBindings: [],
+  ...extra,
+});
+
+const node = (id, name, extra = {}) => ({
+  id, name, type: 'FRAME', status: 'determined', scope: 'page', role: 'grp',
+  pageBox: { x: 0, y: 0, w: 100, h: 60 }, parentBox: { x: 0, y: 0, w: 100, h: 60 },
+  ancestorIds: ['sec1'], parentId: 'sec1', ...extra,
+});
+
+test('H1 localeHiddenNodes 通用 @lang 生效与祖先隐藏', () => {
+  const grpCn = node('grp-cn', 'grp/简中模块@lang=cn', { langs: ['cn'], role: 'grp' });
+  const dm = node('dm-tw', 'dropmenu/多语言@lang=cn,tw', { langs: ['cn', 'tw'], role: 'dropmenu' });
+  const nested = node('nested', '文字', { role: 'copy', type: 'TEXT', ancestorIds: ['sec1', 'grp-cn'], parentId: 'grp-cn' });
+  const byEnd = { pc: new Map([[grpCn.id, grpCn], [dm.id, dm], [nested.id, nested]]) };
+  const meta = baseMeta();
+  const en = localeHiddenNodes({ byEnd, meta, lang: 'en', scopeLanguages: ['cn', 'tw', 'en'] });
+  assert.ok(en.hiddenNodes.has('pc:grp-cn'));
+  assert.ok(en.hiddenNodes.has('pc:dm-tw'));
+  assert.equal(en.isHidden('pc', nested), true);
+  const tw = localeHiddenNodes({ byEnd, meta, lang: 'tw', scopeLanguages: ['cn', 'tw', 'en'] });
+  assert.ok(!tw.hiddenNodes.has('pc:dm-tw'), '@lang=cn,tw 在 tw 页可见');
+  assert.ok(tw.hiddenNodes.has('pc:grp-cn'));
+});
+
+test('M1 openLink 相对 .html 正则收窄', () => {
+  const src = readFileSync(new URL('../src/c-page-runtime.mjs', import.meta.url), 'utf8');
+  const body = /function openLink\(url, tell\) \{[\s\S]*?\n  \}/.exec(src)[0];
+  const opened = [];
+  const http = (value) => { try { const u = new URL(value); return ['http:', 'https:'].includes(u.protocol) ? u : null; } catch { return null; } };
+  const window = { open: (...args) => opened.push(args[0]) };
+  const fn = new Function('http', 'window', 'announce', 'messages', body + '; return openLink;')(http, window, () => {}, ['x']);
+  fn('en.html'); fn('./tw.html?a=1');
+  assert.deepEqual(opened, ['en.html', './tw.html?a=1']);
+  opened.length = 0;
+  fn('../other.html'); fn('/admin/x.html'); fn('//evil.com/x.html'); fn('sub\\en.html');
+  assert.deepEqual(opened, []);
+});
+
+test('M5 foreignLangExcludedMasks 要求 determined 且 unionBox 覆盖越界后代', () => {
+  const meta = baseMeta();
+  const screen = meta.nodes[0];
+  const inventory = { nodes: [
+    { id: 'sec1', scope: 'page', role: 'sec', status: 'determined', pageBox: { x: 0, y: 0, w: 1000, h: 1000 } },
+    { id: 'fg', scope: 'page', role: 'grp', status: 'determined', langs: ['en'], pageBox: { x: 0, y: 0, w: 100, h: 100 }, ancestorIds: ['sec1'] },
+    { id: 'child', scope: 'page', role: 'img', status: 'determined', pageBox: { x: 50, y: 50, w: 200, h: 200 }, ancestorIds: ['sec1', 'fg'] },
+    { id: 'unknown-fg', scope: 'page', role: 'grp', status: 'unknown', langs: ['en'], pageBox: { x: 0, y: 0, w: 50, h: 50 }, ancestorIds: ['sec1'] },
+  ] };
+  const masks = foreignLangExcludedMasks(meta, screen, inventory, { width: 1000, height: 1000 });
+  assert.equal(masks.length, 1);
+  assert.deepEqual(masks[0].rect, [0, 0, 250, 250]);
+});
+
+test('M2 verifyPixelCoverage 拒绝篡改摘要与普通节点伪造外语遮罩', () => {
+  const meta = baseMeta({ nodes: [
+    { end: 'pc', role: 'sec', nodeId: 'sec1', domId: 'sec1-dom', scope: 'page', designBox: { x: 0, y: 0, w: 1000, h: 1000 } },
+    { end: 'pc', role: 'copy', nodeId: 'rendered', domId: 'rendered-dom', scope: 'page', designBox: { x: 10, y: 10, w: 100, h: 20 } },
+  ] });
+  const binding = 'b'.repeat(64);
+  const baseFinding = { id: 'D04:sec1-dom:default:foreign-lang:fg:foreign-lang-excluded', check: 'D04',
+    target: 'sec1-dom:default:foreign-lang:fg:foreign-lang-excluded', status: 'n_a',
+    detail: { nodeId: 'fg', role: 'grp', langs: ['en'], baseLanguage: 'cn', screenNodeId: 'sec1', rect: [0, 0, 100, 100], reason: 'foreign-lang-excluded' } };
+  const digest = sha256Hex({ kind: 'foreign-lang-excluded', end: 'pc', screen: 'sec1', nodeId: 'fg', langs: ['en'], baseLanguage: 'cn', rect: [0, 0, 100, 100] });
+  const foreignRecord = { end: 'pc', screenId: 'sec1-dom', screenNodeId: 'sec1', caseId: 'default',
+    domId: 'foreign-lang:fg', nodeId: 'fg', role: 'grp', langs: ['en'], baseLanguage: 'cn',
+    rect: [0, 0, 100, 100], digest, reason: 'foreign-lang-excluded' };
+  const evidence = { binding, kind: 'designer-confirmed', domId: 'foreign-lang:fg', digest,
+    reason: 'foreign-lang-excluded', nodeId: 'fg', langs: ['en'], baseLanguage: 'cn' };
+  const report = { findings: [baseFinding], foreignLangMasks: [foreignRecord],
+    pixels: [{ screenId: 'sec1-dom', caseId: 'default', domId: 'sec1-dom', region: null, status: 'pass',
+      binding, designMasks: [{ rect: [0, 0, 100, 100], evidence }] }] };
+  const log = { findings: [] };
+  assert.doesNotThrow(() => verifyPixelCoverage(meta, report, log, {}));
+  assert.throws(() => verifyPixelCoverage(meta, { ...report,
+    foreignLangMasks: [{ ...foreignRecord, digest: '0'.repeat(64) }] }, log, {}), /摘要与身份不符/);
+  const fakeDigest = sha256Hex({ kind: 'foreign-lang-excluded', end: 'pc', screen: 'sec1', nodeId: 'rendered', langs: ['en'], baseLanguage: 'cn', rect: [0, 0, 100, 100] });
+  assert.throws(() => verifyPixelCoverage(meta, { ...report,
+    findings: [{ ...baseFinding, id: baseFinding.id.replace('fg', 'rendered'), detail: { ...baseFinding.detail, nodeId: 'rendered' } }],
+    foreignLangMasks: [{ ...foreignRecord, domId: 'foreign-lang:rendered', nodeId: 'rendered', digest: fakeDigest }] }, log, {}),
+  /已渲染基础语言节点/);
+});
+
+function planFixture() {
+  const meta = baseMeta();
+  const dynText = node('dyn-text', '文字', { role: 'copy', type: 'TEXT', ancestorIds: ['on', 'dyn1'], parentId: 'dyn1', pageBox: { x: 4, y: 4, w: 60, h: 20 }, text: { characters: 'A', fontSize: 20, color: { r: 1, g: 1, b: 1, a: 1 } } });
+  const dyn = node('dyn1', 'dyn/当前值', { scope: 'component-set:set', role: 'dyn', ancestorIds: ['on'], parentId: 'on', pageBox: { x: 0, y: 0, w: 100, h: 30 } });
+  const rowText = node('row-text', '文字', { scope: 'component-set:set', role: 'copy', type: 'TEXT', ancestorIds: ['on', 'row'], parentId: 'row', pageBox: { x: 0, y: 0, w: 100, h: 30 }, text: { characters: 'English', fontSize: 20, letterSpacing: 2, vAlign: 'CENTER', color: { r: 0.1, g: 0.2, b: 0.3, a: 1 } } });
+  const row = node('row', 'btn/English', { scope: 'component-set:set', role: 'btn', ancestorIds: ['on'], parentId: 'on', pageBox: { x: 0, y: 30, w: 100, h: 30 } });
+  const on = node('on', 'Property 1=on', { scope: 'component-set:set', type: 'COMPONENT', role: 'dropmenu', langs: ['en'], ancestorIds: ['set'], parentId: 'set', pageBox: { x: 0, y: 0, w: 120, h: 60 } });
+  const off = node('off', 'Property 1=off', { scope: 'component-set:set', type: 'COMPONENT', role: 'dropmenu', langs: ['en'], ancestorIds: ['set'], parentId: 'set', pageBox: { x: 0, y: 0, w: 120, h: 40 } });
+  const dm = node('dm', 'dropmenu/多语言', { role: 'dropmenu', langs: ['en'], pageBox: { x: 100, y: 100, w: 120, h: 40 }, ancestorIds: ['sec1'], parentId: 'sec1' });
+  const btnText = node('btn-text', '文字', { role: 'copy', type: 'TEXT', ancestorIds: ['btnA'], parentId: 'btnA', pageBox: { x: 10, y: 10, w: 80, h: 20 }, text: { characters: 'A', fontSize: 20, color: { r: 0.2, g: 0.3, b: 0.4, a: 1 } } });
+  const btnA = node('btnA', 'btn/开窗', { role: 'btn', langs: ['en'], pageBox: { x: 300, y: 100, w: 100, h: 40 }, ancestorIds: ['sec1'], parentId: 'sec1',
+    action: { type: 'open-modal', target: { id: 'modal1', scope: 'modal:modal1' }, targets: [{ id: 'modal1', scope: 'modal:modal1' }] } });
+  const btnB = node('btnB', 'btn/跳屏', { role: 'btn', langs: ['en'], pageBox: { x: 300, y: 200, w: 100, h: 40 }, ancestorIds: ['sec1'], parentId: 'sec1',
+    action: { type: 'go-section', section: 2 } });
+  const grp = node('grp', 'grp/带底色文本@lang=en', { role: 'grp', langs: ['en'], pageBox: { x: 500, y: 100, w: 200, h: 100 }, ancestorIds: ['sec1'], parentId: 'sec1',
+    style: { fills: [{ type: 'SOLID', visible: true, opacity: 1, color: { r: 0.5, g: 0.6, b: 0.7, a: 1 } }], radius: 8 } });
+  const grpText = node('grp-text', '文字', { role: 'copy', type: 'TEXT', ancestorIds: ['grp'], parentId: 'grp', pageBox: { x: 10, y: 10, w: 180, h: 30 },
+    text: { characters: '金币', fontSize: 24, letterSpacing: 1, vAlign: 'CENTER', color: { r: 0.9, g: 0.1, b: 0.2, a: 1 } } });
+  const sec = node('sec1', 'sec/1-首页', { role: 'sec', pageBox: { x: 0, y: 0, w: 1000, h: 1000 }, ancestorIds: [], parentId: null });
+  const sec2 = node('sec2', 'sec/2-奖励', { role: 'sec', label: '2-奖励', pageBox: { x: 0, y: 1000, w: 1000, h: 1000 }, ancestorIds: [], parentId: null });
+  const inventory = {
+    nodes: [sec, sec2, dm, btnA, btnText, btnB, grp, grpText],
+    attachments: { componentSets: [{
+      id: 'set', nodes: [node('set', 'dropmenu/多语言@lang=en', { scope: 'component-set:set', type: 'COMPONENT_SET', role: 'dropmenu', langs: ['en'], parentId: null, pageBox: { x: 0, y: 0, w: 120, h: 100 } }), off, on, dyn, dynText, row, rowText],
+      variants: [{ id: 'off', name: 'Property 1=off' }, { id: 'on', name: 'Property 1=on' }],
+    }] },
+    relations: [
+      { kind: 'instance-uses-variant', status: 'determined', from: { id: 'dm', scope: 'page' }, to: { id: 'off', scope: 'component-set:set', componentSetId: 'set' } },
+      { kind: 'component-set-has-variant', status: 'determined', from: { id: 'set', scope: 'component-set:set' }, to: { id: 'off', scope: 'component-set:set' } },
+      { kind: 'component-set-has-variant', status: 'determined', from: { id: 'set', scope: 'component-set:set' }, to: { id: 'on', scope: 'component-set:set' } },
+    ],
+  };
+  const obligations = {
+    obligations: [
+      { id: 'dm-state', kind: 'logical-state', end: 'pc', status: 'determined', subject: { id: 'on', scope: 'component-set:set' },
+        evidence: { effectiveLangs: ['en'], owner: { id: 'dm', scope: 'page' }, panel: { id: 'on', scope: 'component-set:set' } }, contract: {} },
+      { id: 'dm-row', kind: 'variant-action', end: 'pc', status: 'determined', subject: { id: 'row', scope: 'component-set:set' },
+        evidence: { effectiveLangs: ['en'], owner: { id: 'dm', scope: 'page' }, panel: { id: 'on', scope: 'component-set:set' } },
+        contract: { action: { type: 'menu-select', value: 'B' } } },
+    ],
+  };
+  const plan = planForeignNodes({ end: 'pc', lang: 'en', baseLanguage: 'cn', languages: ['cn', 'en'],
+    inventory, meta, obligations, translations: { matched: [{ nodeId: 'grp-text', characters: '金币', byLang: { en: 'Coins' } }], pending: [] },
+    fileKey: 'FILE', fontFamily: 'LocaleFont', tag: 'en' });
+  return { meta, inventory, obligations, plan };
+}
+
+test('H2/H3 外语 plan：menu-select 保留 dyn 目标、非外链动作接线、样式/背景/不重复烘焙', () => {
+  const { obligations, plan } = planFixture();
+  const dmRecord = plan.records.find((record) => record.nodeId === 'dm');
+  assert.ok(dmRecord, 'dropmenu 应注入');
+  const toggle = plan.actions[dmRecord.toggleDomId];
+  assert.deepEqual(toggle, { type: 'toggle-menu', targets: [dmRecord.panelDomId] });
+  const option = dmRecord.options.find((item) => item.nodeId === 'row');
+  assert.equal(plan.actions[option.domId].type, 'menu-select');
+  assert.equal(plan.actions[option.domId].value, 'B');
+  assert.ok(plan.actions[option.domId].targets.length >= 1, 'menu-select 必须带真实 dyn domId 目标');
+  const btnRecord = plan.records.find((record) => record.nodeId === 'btnA');
+  assert.ok(plan.actions[btnRecord.domId]);
+  assert.equal(plan.actions[btnRecord.domId].type, 'open-modal');
+  assert.deepEqual(plan.actions[btnRecord.domId].targets, ['modal1-dom']);
+  const btnB = plan.records.find((record) => record.nodeId === 'btnB');
+  assert.equal(plan.actions[btnB.domId].type, 'go-section');
+  assert.deepEqual(plan.actions[btnB.domId].targets, ['sec2-dom']);
+  assert.equal(plan.exportPlans.length, 0, '简单填充容器/按钮应走 CSS，不导位图烘焙文字');
+  const css = plan.rules.join('\n');
+  assert.match(css, /background-color:rgba\(/);
+  assert.match(css, /color:rgba\(/);
+  assert.match(css, /font-family:LocaleFont/);
+  assert.match(css, /letter-spacing:/);
+  assert.match(css, /justify-content:center/);
+  const html = plan.fragments.map((item) => item.html).join('\n');
+  assert.match(html, /Coins/);
+  // H5：合法义务 + 浏览器事实通过；缺动作必须失败
+  const config = { actions: plan.actions, links: plan.links, languageUrls: plan.languageUrls };
+  const facts = [
+    { lang: 'en', nodeId: 'dm', status: 'pass', options: ['row'] },
+    { lang: 'en', nodeId: 'btnA', status: 'pass', options: ['btnA'] },
+  ];
+  const results = auditForeignObligations({ b3: obligations, lang: 'en', foreignNodes: plan.records, config, meta: { baseLanguage: 'cn' }, browserFacts: facts });
+  assert.equal(results.length, 2);
+  assert.ok(results.every((row) => row.status === 'pass'));
+  const missing = { ...config, actions: { ...config.actions } };
+  delete missing.actions[option.domId];
+  assert.throws(() => auditForeignObligations({ b3: obligations, lang: 'en', foreignNodes: plan.records, config: missing, meta: { baseLanguage: 'cn' }, browserFacts: facts }), /E 外语专属义务核验失败/);
+  // insertFragment 缺失 host 不误插
+  const attached = attachForeignNodesToHtml({ html: '<main id="root"></main>',
+    plans: [{ fragments: [{ html: '<div id="bad"></div>', hostDomId: 'absent-host', hostIsScreen: true }], images: [], records: [] }],
+    assetPaths: new Map() });
+  assert.equal(attached.html, '<main id="root"></main>');
+  assert.ok(attached.records.some((row) => row.kind === 'foreign-host-missing'));
+});
+
+test('H6 归并义务含全语种成员时不打外语 effectiveLangs；全外语成员才写', () => {
+  const scope = { scopeVersion: 'a'.repeat(64), fileVersion: '1', languages: ['cn', 'en'], baseLanguage: 'cn' };
+  const mk = (foreignAncestor) => {
+    const nodes = [
+      { id: 'sec', scope: 'page', role: 'sec', status: 'determined', name: 'sec/1-首页', label: '1', type: 'FRAME' },
+      { id: 'grpF', scope: 'page', role: 'grp', status: 'determined', name: 'grp/外语模块@lang=en', label: '外语模块', type: 'FRAME', langs: ['en'] },
+      { id: 'a', scope: 'page', role: 'btn', status: 'determined', name: 'btn/社媒', label: '社媒', type: 'INSTANCE', componentId: 'c1', parentId: 'sec', ancestorIds: ['sec'] },
+      { id: 'b', scope: 'page', role: 'btn', status: 'determined', name: 'btn/社媒', label: '社媒', type: 'INSTANCE', componentId: 'c1', parentId: foreignAncestor ? 'grpF' : 'sec',
+        ancestorIds: foreignAncestor ? ['sec', 'grpF'] : ['sec'] },
+      { id: 'grpF2', scope: 'page', role: 'grp', status: 'determined', name: 'grp/外语模块2@lang=en', label: '外语模块2', type: 'FRAME', langs: ['en'] },
+    ];
+    for (const id of ['a', 'b']) {
+      const n = nodes.find((item) => item.id === id);
+      n.action = { type: 'open-link', key: 'social', url: 'https://example.com/x', source: 'inferred:name-list' };
+    }
+    // 为了让 b 也归入外语，给 b 挂一个外语祖先；a 无 @lang 祖先即全语种。
+    if (foreignAncestor) {
+      const grp = nodes.find((item) => item.id === 'grpF');
+      grp.status = 'determined';
+    }
+    return {
+      nodes,
+      relations: [
+        { kind: 'instance-uses-variant', status: 'determined', from: { id: 'a', scope: 'page' }, to: { id: 'v1', scope: 'component-set:set' } },
+        { kind: 'instance-uses-variant', status: 'determined', from: { id: 'b', scope: 'page' }, to: { id: 'v1', scope: 'component-set:set' } },
+      ],
+      attachments: { componentSets: [] },
+    };
+  };
+  const mixed = deriveObligations({ scope, inventories: { pc: mk(true) }, config: {} });
+  const mixedRow = mixed.obligations.find((row) => row.kind === 'external-link');
+  assert.ok(mixedRow);
+  assert.equal(mixedRow.evidence.effectiveLangs, undefined, '含全语种成员时整条归并不打外语限制');
+  // 两个成员都挂外语祖先时才输出 effectiveLangs
+  const inv = mk(true);
+  inv.nodes.find((item) => item.id === 'a').parentId = 'grpF2';
+  inv.nodes.find((item) => item.id === 'a').ancestorIds = ['sec', 'grpF2'];
+  const allForeign = deriveObligations({ scope, inventories: { pc: inv }, config: {} });
+  const foreignRow = allForeign.obligations.find((row) => row.kind === 'external-link');
+  assert.ok(foreignRow);
+  assert.deepEqual(foreignRow.evidence.effectiveLangs, ['en']);
+});
