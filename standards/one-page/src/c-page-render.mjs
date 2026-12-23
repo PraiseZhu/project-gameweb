@@ -8,6 +8,7 @@ import { proveStateHosts } from './state-hosts.mjs';
 import { scopeNodes } from './inventory-walk.mjs';
 import { parseDataPath } from '../../figma-naming/tool/src/onepage/paths.mjs';
 import { requireAssets } from './assets-manifest.mjs';
+import { hasVisibleHotStroke } from './handoff-check.mjs';
 import { sha256Hex } from './canonical.mjs';
 import { pageFiles } from './c-page-check.mjs';
 import { isTestUrl, languageLinkKey, socialGroupKeyOf, obligationMemberRefs } from './obligations.mjs';
@@ -1339,7 +1340,8 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         const badFillBlend = visibleFills.some((fill) => fill.blendMode && fill.blendMode !== 'NORMAL' && fill.blendMode !== 'PASS_THROUGH');
         const badNodeBlend = Boolean(style.blendMode && style.blendMode !== 'NORMAL' && style.blendMode !== 'PASS_THROUGH');
         const badEffects = (style.effects ?? []).filter((effect) => effect && effect.visible !== false).map((effect) => effect.type);
-        const badStroke = (style.strokeWeight ?? 0) > 0 && Boolean(rgb(style.strokeColor)) && style.strokeAlign !== 'INSIDE';
+        const hasVisibleStroke = hasVisibleHotStroke(style);
+        const badStroke = hasVisibleStroke && style.strokeAlign !== 'INSIDE';
         const reasons = [
           badFillTypes.length ? 'fill-types:' + badFillTypes.join('+') : '',
           badFillBlend ? 'fill-blend' : '',

@@ -107,7 +107,7 @@ test('D08 hot image appearance requires a covering visible img.art and no svg ar
 });
 
 test('C1 allows INSIDE stroke on image hot zones and rejects CENTER/OUTSIDE', () => {
-  const strokeColor = { r: 1, g: 1, b: 1, a: 1, visible: true };
+  const strokeColor = { r: 1, g: 1, b: 1, a: 1 };
   const inside = { fills: [image], strokeWeight: 2, strokeAlign: 'INSIDE', strokeColor };
   assert.equal(plan(inventory(inside)).length, 1);
   const built = build(inventory(inside), [asset]);
@@ -116,14 +116,44 @@ test('C1 allows INSIDE stroke on image hot zones and rejects CENTER/OUTSIDE', ()
     const style = { fills: [image], strokeWeight: 2, strokeAlign, strokeColor };
     assert.deepEqual(plan(inventory(style)), [], strokeAlign + ' 不在 C1 补入');
     assert.throws(() => build(inventory(style)), /C2 hot\/ 热区外观无法内联渲染/, strokeAlign + ' 无资产显式失败');
+    assert.throws(() => build(inventory(style), [asset]),
+      /C2 hot\/ 位图热区含不支持的填充\/混合模式\/效果\/描边/, strokeAlign + ' 带资产被最后防线拦下');
+  }
+});
+
+test('hidden or transparent strokes do not trigger C1/C2 rejection', () => {
+  for (const strokeAlign of ['CENTER', 'OUTSIDE']) {
+    for (const strokeColor of [
+      { r: 1, g: 1, b: 1, a: 1, visible: false },
+      { r: 1, g: 1, b: 1, a: 1, opacity: 0 },
+      { r: 1, g: 1, b: 1, a: 0 },
+    ]) {
+      const style = { fills: [image], strokeWeight: 2, strokeAlign, strokeColor };
+      assert.equal(plan(inventory(style)).length, 1, JSON.stringify(style));
+      const built = build(inventory(style), [asset]);
+      assert.equal(built.trace.nodes.find((row) => row.role === 'hot').hotPaint, 'image');
+    }
+  }
+});
+
+test('visible non-SOLID stroke is rejected by C1 and blocked by C2 final guard', () => {
+  const gradientStroke = { type: 'GRADIENT_LINEAR', visible: true, gradientStops: [] };
+  for (const strokeAlign of ['CENTER', 'OUTSIDE']) {
+    const style = { fills: [image], strokeWeight: 2, strokeAlign, strokeColor: gradientStroke };
+    assert.deepEqual(plan(inventory(style)), [], strokeAlign + ' 非 SOLID 描边不在 C1 补入');
+    assert.throws(() => build(inventory(style), [asset]),
+      /C2 hot\/ 位图热区含不支持的填充\/混合模式\/效果\/描边/, strokeAlign + ' 非 SOLID 描边被最后防线拦下');
   }
 });
 
 test('C2 rejects unsupported image-hot payloads even when an asset is present', () => {
+  const strokeColor = { r: 1, g: 1, b: 1, a: 1 };
   const badStyles = [
     { fills: [image], effects: [{ type: 'DROP_SHADOW', visible: true }] },
     { fills: [image], blendMode: 'MULTIPLY' },
-    { fills: [image], strokeWeight: 2, strokeAlign: 'CENTER', strokeColor: { r: 1, g: 1, b: 1, a: 1, visible: true } },
+    { fills: [{ type: 'IMAGE', blendMode: 'MULTIPLY' }] },
+    { fills: [image], strokeWeight: 2, strokeAlign: 'CENTER', strokeColor },
+    { fills: [image], strokeWeight: 2, strokeAlign: 'OUTSIDE', strokeColor },
     { fills: [image, { type: 'GRADIENT_ANGULAR' }] },
   ];
   for (const style of badStyles) {

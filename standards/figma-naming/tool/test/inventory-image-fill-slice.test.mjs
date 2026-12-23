@@ -219,3 +219,29 @@ test("A14: hot image slices allow INSIDE stroke and reject CENTER/OUTSIDE", () =
     assert.ok(!node.sliceExport, strokeAlign + " 描边不登记 sliceExport");
   }
 });
+
+test("A14: hot image slices ignore hidden or transparent strokes", () => {
+  const stroke = { type: "SOLID", visible: true, color: { r: 1, g: 1, b: 1, a: 1 } };
+  for (const hidden of [
+    { ...stroke, visible: false },
+    { ...stroke, opacity: 0 },
+    { ...stroke, color: { r: 1, g: 1, b: 1, a: 0 } },
+  ]) {
+    const node = hotExtract({ strokeWeight: 2, strokeAlign: "CENTER", strokes: [hidden] });
+    assert.ok(node.sliceExport, JSON.stringify(hidden));
+    assert.equal(node.style?.strokeColor, undefined, "隐藏描边不写入 style.strokeColor");
+  }
+});
+
+test("A14: hot image slices reject CENTER when a later stroke is visible", () => {
+  const hidden = { type: "SOLID", visible: false, color: { r: 1, g: 1, b: 1, a: 1 } };
+  const visible = { type: "SOLID", visible: true, color: { r: 1, g: 1, b: 1, a: 1 } };
+  const node = hotExtract({ strokeWeight: 2, strokeAlign: "CENTER", strokes: [hidden, visible] });
+  assert.ok(!node.sliceExport, "任一可见描边非 INSIDE 即不切图");
+});
+
+test("A14: hot image slices reject visible non-SOLID CENTER strokes", () => {
+  const gradient = { type: "GRADIENT_LINEAR", visible: true, gradientStops: [] };
+  const node = hotExtract({ strokeWeight: 2, strokeAlign: "CENTER", strokes: [gradient] });
+  assert.ok(!node.sliceExport, "可见非 SOLID 描边走显式失败路径");
+});

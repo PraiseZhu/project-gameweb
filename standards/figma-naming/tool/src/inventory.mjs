@@ -607,10 +607,12 @@ function styleOf(node) {
   if (node.rectangleCornerRadii !== undefined) out.rectangleCornerRadii = node.rectangleCornerRadii;
   if (node.opacity !== undefined) out.opacity = node.opacity;
   if (node.blendMode !== undefined) out.blendMode = node.blendMode;
-  const strokes = node.strokes || [];
+  const strokes = (node.strokes || []).filter((s) => s && s.visible !== false && (s.opacity ?? 1) * (s.color?.a ?? 1) > 0);
   if (strokes.length) {
     const s0 = strokes[0];
-    out.strokeColor = s0?.type === "SOLID" && s0.color ? s0.color : s0;
+    out.strokeColor = s0?.type === "SOLID" && s0.color
+      ? { ...s0.color, ...(s0.opacity !== undefined ? { a: (s0.color.a ?? 1) * s0.opacity } : {}) }
+      : s0;
     if (node.strokeWeight !== undefined) out.strokeWeight = node.strokeWeight;
     if (node.strokeAlign !== undefined) out.strokeAlign = node.strokeAlign;
   }
@@ -1029,7 +1031,7 @@ function serializeTree(root, scope, counts, pageBox = null, stackedSecPageBox = 
       //     阴影/模糊虽可烙进位图，但那是依赖栅格化的近似，A15 只允许纯位图填充的形状走切图。
       const isHotImageLeaf = entry.status === "determined" && entry.role === "hot";
       const hasVisibleStroke = (node.strokeWeight ?? 0) > 0
-        && (node.strokes || []).some((stroke) => stroke && stroke.visible !== false && (stroke.opacity ?? 1) * (stroke.color?.a ?? 1) > 0);
+        && (node.strokes || []).some((s) => s && s.visible !== false && (s.opacity ?? 1) * (s.color?.a ?? 1) > 0);
       const unsupportedHotStroke = hasVisibleStroke && node.strokeAlign !== "INSIDE";
       const supportedHot = isHotImageLeaf && node.fills?.every((fill) => !fill || fill.visible === false
         || ["SOLID", "GRADIENT_LINEAR", "GRADIENT_RADIAL", "IMAGE"].includes(fill.type))
