@@ -166,6 +166,26 @@ function subtreeContainsAny(node, ids) {
   return (node.children || []).some((child) => subtreeContainsAny(child, ids));
 }
 
+function renderContainedInLayout(sourceNode) {
+  const layout = sourceNode?.absoluteBoundingBox;
+  const ink = sourceNode?.absoluteRenderBounds;
+  if (!layout || !Number.isFinite(layout.x) || !Number.isFinite(layout.y)
+    || !(layout.width > 0) || !(layout.height > 0)) return false;
+  if (!ink || !Number.isFinite(ink.x) || !Number.isFinite(ink.y)
+    || !(ink.width > 0) || !(ink.height > 0)) return true;
+  const precision = 0.01;
+  return ink.x >= layout.x - precision
+    && ink.y >= layout.y - precision
+    && ink.x + ink.width <= layout.x + layout.width + precision
+    && ink.y + ink.height <= layout.y + layout.height + precision;
+}
+
+function usesAbsoluteBounds(item, node, sourceNode) {
+  return item.exportPolicy?.kind === 'button-artwork'
+    || ['img', 'bg', 'kv'].includes(node.role)
+    || renderContainedInLayout(sourceNode);
+}
+
 function collectNonTextSubtrees(sourceNode, excludeIds) {
   if (!sourceNode || (sourceNode.fills || []).some((f) => f.visible !== false)) return null;
   const excludeSet = new Set(excludeIds);
@@ -178,9 +198,7 @@ function collectNonTextSubtrees(sourceNode, excludeIds) {
         const ink = child.absoluteRenderBounds;
         // Figma's absolute export uses the layout crop. Use the ink crop only
         // when the layout box would cut off part of the rendered subtree.
-        const precision = 0.01;
-        const useLayoutBounds = Boolean(layout && (!ink || (ink.x >= layout.x - precision && ink.y >= layout.y - precision
-          && ink.x + ink.width <= layout.x + layout.width + precision && ink.y + ink.height <= layout.y + layout.height + precision)));
+        const useLayoutBounds = renderContainedInLayout(child);
         const b = useLayoutBounds ? layout : ink;
         if (b && Number.isFinite(b.x) && Number.isFinite(b.y) && b.width > 0 && b.height > 0) {
           out.push({ id: child.id, useLayoutBounds, box: { x: b.x, y: b.y, w: b.width, h: b.height } });
@@ -311,7 +329,7 @@ export async function exportSelectedAssets({ scope, plans, nodes, root, options 
         batchPngRel.push(item.nodeId);
         continue;
       }
-      const abs = item.exportPolicy?.kind === 'button-artwork' || ['img', 'bg', 'kv'].includes(node.role);
+      const abs = usesAbsoluteBounds(item, node, sourceNode);
       const isSvg = !svgFallbackReason(sourceNode);
       if (isSvg) (abs ? batchSvgAbs : batchSvgRel).push(item.nodeId);
       (abs ? batchPngAbs : batchPngRel).push(item.nodeId);
@@ -332,7 +350,7 @@ export async function exportSelectedAssets({ scope, plans, nodes, root, options 
     requireAssets([box?.x, box?.y, box?.w, box?.h].every(Number.isFinite) && box.w > 0 && box.h > 0, 'B3 缺少有效素材尺寸');
     const variantKey = typeof item.exportVariantKey === 'string' && item.exportVariantKey ? item.exportVariantKey : '';
     const id = item.end + '-' + sha256Hex(variantKey ? [item.scope, item.nodeId, variantKey] : [item.scope, item.nodeId]);
-    const absoluteBounds = item.exportPolicy?.kind === 'button-artwork' || ['img', 'bg', 'kv'].includes(node.role);
+    const absoluteBounds = usesAbsoluteBounds(item, node, sourceNode);
     const getRender = async (nodeId, format, abs = absoluteBounds) => {
       const cache = format === 'svg' ? (abs ? prefetchedSvgAbs : prefetchedSvgRel) : (abs ? prefetchedPngAbs : prefetchedPngRel);
       if (cache.has(nodeId)) return cache.get(nodeId);
@@ -397,9 +415,16 @@ export async function exportSelectedAssets({ scope, plans, nodes, root, options 
         fallbackReason = image ? 'svg-size-mismatch' : 'svg-outside-supported-subset';
       }
     }
-    const original = write(root, 'assets/retained/original/figma/' + id + '.png', await getRender(item.nodeId, 'png'));
+    let original = write(root, 'assets/retained/original/figma/' + id + '.png', await getRender(item.nodeId, 'png'));
     const path = 'assets/' + id + '.webp';
-    const image = inspectImage('webp', join(root, original.path), { ...options, target: join(root, path) });
+    let image = inspectImage('webp', join(root, original.path), { ...options, target: join(root, path) });
+    if (!matchesBox(image, box, 'webp', sourceNode) && !absoluteBounds
+      && sourceNode?.clipsContent === false && (image.width > box.w || image.height > box.h)) {
+      rmSync(join(root, original.path), { force: true });
+      rmSync(join(root, path), { force: true });
+      original = write(root, 'assets/retained/original/figma/' + id + '.png', await getRender(item.nodeId, 'png', true));
+      image = inspectImage('webp', join(root, original.path), { ...options, target: join(root, path) });
+    }
     requireAssets(matchesBox(image, box, 'webp', sourceNode), `Figma 位图尺寸不符，未裁切或缩放 (${item.nodeId}: ${image.width}x${image.height} vs ${box.w}x${box.h})`);
     assets.push({ ...facts, ...describeFile(root, path), ...image, format: 'webp', fallbackReason,
       original: { ...original, format: 'png', lossless: true, width: image.width, height: image.height } });
