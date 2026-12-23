@@ -451,7 +451,7 @@ function replayCompressAssetManifest(origBytes, orderedRenames, mapping, actualP
 function isMultilingualEfBinding(manifest) {
   if (manifest?.monolingualPreview === true) return false;
   if (!Array.isArray(manifest?.binding?.languages) || manifest.binding.languages.length <= 1) return false;
-  if (manifest?.binding?.approval?.kind !== undefined && manifest.binding.approval.kind !== F_KIND) return false;
+  if (manifest?.binding?.approval?.kind !== F_KIND) return false;
   return true;
 }
 

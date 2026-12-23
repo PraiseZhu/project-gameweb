@@ -33,6 +33,7 @@ import {
   inspectRound,
   inspectSiteSource,
   SITE_MANIFEST,
+  verifyRoundAgainstSource,
 } from '../src/xdsite/build-preview-site.mjs';
 import { deploymentPlan, verifyDeployRound } from '../src/xdsite/deploy-xdsite.mjs';
 import { approveXdsite, checkXdsiteApproved } from '../src/xdsite/xdsite-record.mjs';
@@ -677,11 +678,11 @@ test('issue #306：多语言 E/F 新增外语图片独立绑定、预算与归�
   );
 
   // 辅助：克隆真实已发布轮次并自洽改写磁盘字节 + manifest.files/actualBytes
-  const cloneRound = (tag, mutate) => {
+  const cloneFrom = (baseDir, tag, mutate) => {
     const cloneParent = join(root, 'clone-' + tag);
     const cloneDir = join(cloneParent, 'xdsite-deploy.r1');
     mkdirSync(cloneParent, { recursive: true });
-    cpSync(built.roundDir, cloneDir, { recursive: true });
+    cpSync(baseDir, cloneDir, { recursive: true });
     const manifestObj = JSON.parse(readFileSync(join(cloneDir, SITE_MANIFEST), 'utf8'));
     mutate(cloneDir, manifestObj);
     const productSnapshot = snapshotDeliveryFiles(join(cloneDir, 'assets/product')).files;
@@ -693,7 +694,32 @@ test('issue #306：多语言 E/F 新增外语图片独立绑定、预算与归�
     writeFileSync(join(cloneDir, SITE_MANIFEST), manifestBytes);
     return { cloneDir, manifestSha256: byteDigest(manifestBytes), manifest: manifestObj };
   };
+  const cloneRound = (tag, mutate) => cloneFrom(built.roundDir, tag, mutate);
   const inspectClone = (cloneDir) => inspectRound(cloneDir, { pRecord: pRes.stagePath, pVersion: pRes.version });
+  const refreshQaConfig = (cloneDir, manifest) => {
+    const cfgPath = join(cloneDir, 'assets/qa-preview/config.json');
+    const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
+    cfg.fingerprint = manifest.fingerprint;
+    cfg.commentPageId = 'onepage-' + manifest.fingerprint.slice(0, 24) + '-r' + manifest.round;
+    writeFileSync(cfgPath, Buffer.from(JSON.stringify(cfg, null, 2) + '\n'));
+  };
+  const makeLowEstimatePReport = (lowEstimate) => {
+    const disk = JSON.parse(readFileSync(join(pRes.evidenceDir, P_REPORT), 'utf8'));
+    const { version: _v, subsetText, ...body } = disk;
+    const lowBody = { ...body, result: { ...body.result, estimateBytes: lowEstimate, overBudget: false } };
+    const lowVersion = sha256Hex(lowBody);
+    const lowDir = join(root, 'p-evidence-low-' + lowEstimate);
+    mkdirSync(lowDir, { recursive: true });
+    writeFileSync(join(lowDir, P_REPORT), JSON.stringify({ ...lowBody, subsetText, version: lowVersion }));
+    return { lowBody, lowVersion, lowDir };
+  };
+  const baselineTargetOf = (manifest) => {
+    const sourceFiles = manifest.compression.pReport.sourceFiles;
+    const target = Object.keys(manifest.compression.inPlaceProofs)
+      .find((rel) => Object.hasOwn(sourceFiles, 'page/' + rel));
+    assert.ok(target, '夹具必须存在 P 基线原地压缩图');
+    return target;
+  };
 
   // 反例 1a：篡改 E 新增图压缩产物磁盘字节、不改 manifest -> 交付清单摘要漂移
   const tamperDisk = cloneRound('disk-only', (cloneDir) => {
@@ -769,17 +795,71 @@ test('issue #306：多语言 E/F 新增外语图片独立绑定、预算与归�
   })();
   assert.throws(() => inspectClone(monoClone.cloneDir), /单语或非 E\/F 多语言轮次禁止声明 localeVariantImages.*必须重新验收/);
 
-  // 反例 4b：binding.languages 仅 1 种语言（即便没有 monolingualPreview 标记）也拒绝
-  const singleLangClone = cloneRound('single-lang', (cloneDir, manifest) => {
-    manifest.binding.languages = ['cn'];
-    manifest.fingerprint = sha256Hex(manifest.binding);
-    const cfgPath = join(cloneDir, 'assets/qa-preview/config.json');
-    const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
-    cfg.fingerprint = manifest.fingerprint;
-    cfg.commentPageId = 'onepage-' + manifest.fingerprint.slice(0, 24) + '-r' + manifest.round;
-    writeFileSync(cfgPath, Buffer.from(JSON.stringify(cfg, null, 2) + '\n'));
+  // 反例 4b：单语成品（languages 长度 1、去掉 monolingualPreview 标记、actualBytes <= estimateBytes）注入 localeVariantImages 必须精确拒绝
+  const monoNoFlag = cloneFrom(monoBuilt.roundDir, 'mono-no-flag', (cloneDir, manifest) => {
+    delete manifest.monolingualPreview;
+    delete manifest.deferredForeignObligations;
+    manifest.compression.localeVariantImages = {
+      'assets/fake.webp': { from: 'assets/fake.png', bytesBefore: 100, sha256Before: '1'.repeat(64), bytes: 50, sha256: '2'.repeat(64) },
+    };
   });
-  assert.throws(() => inspectClone(singleLangClone.cloneDir), /(?:超出 P 预估或预算|单语或非 E\/F 多语言轮次禁止声明 localeVariantImages)/);
+  assert.equal(monoNoFlag.manifest.binding.languages.length, 1);
+  assert.ok(monoNoFlag.manifest.compression.actualBytes <= monoNoFlag.manifest.compression.estimateBytes);
+  assert.throws(() => inspectClone(monoNoFlag.cloneDir), /单语或非 E\/F 多语言轮次禁止声明 localeVariantImages.*必须重新验收/);
+
+  // B1 反例：approval.kind 缺失 / 整个 approval 缺失 / 非 F kind 均不得放宽多语言基线预算与 localeVariantImages
+  for (const [tag, mutateApproval] of [
+    ['b1-delete-kind', (manifest) => { delete manifest.binding.approval.kind; }],
+    ['b1-delete-approval', (manifest) => { delete manifest.binding.approval; }],
+    ['b1-wrong-kind', (manifest) => { manifest.binding.approval.kind = 'd-design-approved'; }],
+  ]) {
+    const b1Clone = cloneRound(tag, (cloneDir, manifest) => {
+      mutateApproval(manifest);
+      manifest.fingerprint = sha256Hex(manifest.binding);
+      refreshQaConfig(cloneDir, manifest);
+    });
+    assert.throws(() => inspectClone(b1Clone.cloneDir),
+      /(?:超出 P 预估或预算|单语或非 E\/F 多语言轮次禁止声明 localeVariantImages)/,
+      tag + ' 必须被拒绝');
+  }
+
+  // 反例 4c：localeVariantImages 含未出现在 mapping 中的孤立条目
+  const tamperIsolatedVariant = cloneRound('isolated-variant', (cloneDir, manifest) => {
+    const meta = manifest.binding.files['page/assets/en-kept.webp'];
+    manifest.compression.localeVariantImages['assets/en-kept.webp'] = {
+      from: 'assets/en-kept.webp',
+      bytesBefore: meta.bytes,
+      sha256Before: meta.sha256,
+      bytes: 1,
+      sha256: 'a'.repeat(64),
+    };
+  });
+  assert.throws(() => inspectClone(tamperIsolatedVariant.cloneDir), /localeVariantImages 与压缩映射不一致.*必须重新验收/);
+
+  // 反例 4d：原地变体缺少 / 篡改 inPlaceProofs（localeVariantImages 与磁盘保持自洽）
+  const tamperInplaceMissing = cloneRound('inplace-missing', (cloneDir, manifest) => {
+    delete manifest.compression.inPlaceProofs['assets/en-inplace.webp'];
+  });
+  assert.throws(() => inspectClone(tamperInplaceMissing.cloneDir), /缺少证明（inPlaceProofs）.*必须重新验收/);
+  const tamperInplaceProof = cloneRound('inplace-proof-tampered', (cloneDir, manifest) => {
+    manifest.compression.inPlaceProofs['assets/en-inplace.webp'].sha256 = '0'.repeat(64);
+  });
+  assert.throws(() => inspectClone(tamperInplaceProof.cloneDir), /外语变体原地压缩证明与原绑定或磁盘 SHA-256 不一致.*必须重新验收/);
+
+  // 多语言 baselineBytes > estimateBytes 反例（actualBytes <= budgetBytes）
+  {
+    const low = makeLowEstimatePReport(1);
+    const lowBaselineClone = cloneRound('baseline-over-estimate', (cloneDir, manifest) => {
+      manifest.compression.estimateBytes = 1;
+      manifest.compression.pVersion = low.lowVersion;
+      manifest.compression.pReport = structuredClone(low.lowBody);
+    });
+    assert.ok(lowBaselineClone.manifest.compression.actualBytes <= lowBaselineClone.manifest.compression.budgetBytes);
+    assert.throws(
+      () => inspectRound(lowBaselineClone.cloneDir, { pRecord: low.lowDir, pVersion: low.lowVersion }),
+      /超出 P 预估或预算/,
+    );
+  }
 
   // 反例 5：未在 E/F binding.files 登记的孤立文件塞入 localeVariantImages / mapping
   const tamperOrphan = cloneRound('orphan', (cloneDir, manifest) => {
@@ -839,6 +919,83 @@ test('issue #306：多语言 E/F 新增外语图片独立绑定、预算与归�
     manifest.compression.localeVariantImages = {};
   });
   assert.throws(() => inspectClone(tamperEmpty.cloneDir), /localeVariantImages 必须是非空对象.*必须重新验收/);
+
+  // 归档 P 路径 verifyRoundAgainstSource 核心篡改反例（无 disk / 无 source.compression，靠 allowArchivedP + pinnedPVersion）
+  const archivedSource = inspectSiteSource(archivedSiteInputs);
+  assert.equal(archivedSource.compression, undefined);
+  const verifyArchived = (manifest) => verifyRoundAgainstSource(manifest, archivedSource, {
+    allowArchivedP: true,
+    pinnedPVersion: manifest.compression.pVersion,
+  });
+  assert.doesNotThrow(() => verifyArchived(structuredClone(builtManifest)));
+  {
+    const tampered = structuredClone(builtManifest);
+    tampered.compression.localeVariantImages['assets/en-rename.webp'].sha256 = 'f'.repeat(64);
+    assert.throws(() => verifyArchived(tampered), /部署轮次外语变体压缩图片与 localeVariantImages SHA-256 不符.*必须重新验收/);
+  }
+  {
+    const tampered = structuredClone(builtManifest);
+    tampered.compression.localeVariantImages['assets/en-rename.webp'].sha256Before = '0'.repeat(64);
+    assert.throws(() => verifyArchived(tampered), /localeVariantImages 原件字节或 SHA-256 与 E\/F 绑定清单不符.*必须重新验收/);
+  }
+  {
+    const tampered = structuredClone(builtManifest);
+    const baselineTarget = baselineTargetOf(tampered);
+    const proof = tampered.compression.inPlaceProofs[baselineTarget];
+    tampered.compression.localeVariantImages[baselineTarget] = {
+      from: baselineTarget,
+      bytesBefore: proof.bytesBefore,
+      sha256Before: proof.sha256Before,
+      bytes: proof.bytes,
+      sha256: proof.sha256,
+    };
+    assert.throws(() => verifyArchived(tampered), /localeVariantImages 与 P 基线报告冲突.*必须重新验收/);
+  }
+  {
+    const tampered = structuredClone(builtManifest);
+    delete tampered.compression.localeVariantImages['assets/en-rename.webp'];
+    assert.throws(() => verifyArchived(tampered), /缺少 P 报告或 E\/F 外语变体凭证.*必须重新验收/);
+  }
+  {
+    const tampered = structuredClone(builtManifest);
+    delete tampered.compression.inPlaceProofs['assets/en-inplace.webp'];
+    assert.throws(() => verifyArchived(tampered), /部署轮次外语变体原地压缩证明不一致.*必须重新验收/);
+  }
+  {
+    const tampered = structuredClone(builtManifest);
+    tampered.compression.inPlaceProofs['assets/en-inplace.webp'].sha256 = '0'.repeat(64);
+    assert.throws(() => verifyArchived(tampered), /部署轮次外语变体原地压缩证明不一致.*必须重新验收/);
+  }
+  {
+    const tampered = structuredClone(builtManifest);
+    const meta = tampered.binding.files['page/assets/en-kept.webp'];
+    tampered.compression.localeVariantImages['assets/en-kept.webp'] = {
+      from: 'assets/en-kept.webp',
+      bytesBefore: meta.bytes,
+      sha256Before: meta.sha256,
+      bytes: 1,
+      sha256: 'a'.repeat(64),
+    };
+    assert.throws(() => verifyArchived(tampered), /localeVariantImages 与压缩映射不一致.*必须重新验收/);
+  }
+  {
+    const tampered = structuredClone(builtManifest);
+    tampered.compression.localeVariantImages['assets/en-inplace.webp'].sha256 = 'f'.repeat(64);
+    assert.throws(() => verifyArchived(tampered), /部署轮次外语变体压缩图片与 localeVariantImages SHA-256 不符.*必须重新验收/);
+  }
+  {
+    const tampered = structuredClone(builtManifest);
+    delete tampered.binding.approval.kind;
+    assert.throws(() => verifyArchived(tampered), /(?:轮次清单压缩字节统计或预算校验失败|单语或非 E\/F 多语言轮次禁止声明 localeVariantImages)/);
+  }
+  {
+    const low = makeLowEstimatePReport(1);
+    const tampered = structuredClone(builtManifest);
+    tampered.compression.estimateBytes = 1;
+    tampered.compression.pVersion = low.lowVersion;
+    tampered.compression.pReport = structuredClone(low.lowBody);
+    assert.throws(() => verifyArchived(tampered), /轮次清单压缩字节统计或预算校验失败.*必须重新验收/);
+  }
 
   // 预算反例：actualBytes > budgetBytes 必须拒绝（P 预估本身仍 <= budget）
   const pBudgetPath = join(root, 'p-evidence-budget');
