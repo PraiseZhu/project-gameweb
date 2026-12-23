@@ -148,6 +148,10 @@ export function c1AssetPlan(inventories, fonts, baseLanguage) {
         || !fills.every((fill) => ['SOLID', 'GRADIENT_LINEAR', 'GRADIENT_RADIAL', 'IMAGE'].includes(fill.type))
         || fills.some(unsupportedBlend) || unsupportedBlend(node.style)
         || node.style?.effects?.some((effect) => effect && effect.visible !== false)) continue;
+      const hasVisibleStroke = (node.style?.strokeWeight ?? 0) > 0 && Boolean(node.style?.strokeColor)
+        && node.style.strokeColor.visible !== false
+        && (node.style.strokeColor.opacity ?? 1) * (node.style.strokeColor.a ?? node.style.strokeColor.color?.a ?? 1) > 0;
+      if (hasVisibleStroke && node.style?.strokeAlign !== 'INSIDE') continue;
       const plan = { end, scope: node.scope, nodeId: node.id, fileKey: inventory.fileKey,
         visualFingerprint: node.visualFingerprint, exportPolicy: { kind: 'hot-image' }, sliceExport: null };
       plans.push(plan);

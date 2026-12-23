@@ -105,3 +105,29 @@ test('D08 hot image appearance requires a covering visible img.art and no svg ar
   assert.equal(checkHotImageAppearance({ ...base, hasImgSrc: false }).pass, false);
   assert.equal(checkHotImageAppearance({ ...base, artCount: 1 }).pass, false);
 });
+
+test('C1 allows INSIDE stroke on image hot zones and rejects CENTER/OUTSIDE', () => {
+  const strokeColor = { r: 1, g: 1, b: 1, a: 1, visible: true };
+  const inside = { fills: [image], strokeWeight: 2, strokeAlign: 'INSIDE', strokeColor };
+  assert.equal(plan(inventory(inside)).length, 1);
+  const built = build(inventory(inside), [asset]);
+  assert.equal(built.trace.nodes.find((row) => row.role === 'hot').hotPaint, 'image');
+  for (const strokeAlign of ['CENTER', 'OUTSIDE']) {
+    const style = { fills: [image], strokeWeight: 2, strokeAlign, strokeColor };
+    assert.deepEqual(plan(inventory(style)), [], strokeAlign + ' 不在 C1 补入');
+    assert.throws(() => build(inventory(style)), /C2 hot\/ 热区外观无法内联渲染/, strokeAlign + ' 无资产显式失败');
+  }
+});
+
+test('C2 rejects unsupported image-hot payloads even when an asset is present', () => {
+  const badStyles = [
+    { fills: [image], effects: [{ type: 'DROP_SHADOW', visible: true }] },
+    { fills: [image], blendMode: 'MULTIPLY' },
+    { fills: [image], strokeWeight: 2, strokeAlign: 'CENTER', strokeColor: { r: 1, g: 1, b: 1, a: 1, visible: true } },
+    { fills: [image, { type: 'GRADIENT_ANGULAR' }] },
+  ];
+  for (const style of badStyles) {
+    assert.throws(() => build(inventory(style), [asset]),
+      /C2 hot\/ 位图热区含不支持的填充\/混合模式\/效果\/描边/, JSON.stringify(style));
+  }
+});

@@ -2,7 +2,7 @@
 
 > 本文件由 `npm run rules` 从 `src/rules.mjs` 生成，**不要手改**。
 > 依据规范：v2.24 (2026-12-23) — `spec/naming-spec.md`
-> 下游假定：A-v1.27 (2026-12-23) — `spec/consumer-assumptions.md`
+> 下游假定：A-v1.28 (2026-12-23) — `spec/consumer-assumptions.md`
 
 ## 三个维度
 

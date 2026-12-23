@@ -1028,8 +1028,12 @@ function serializeTree(root, scope, counts, pageBox = null, stackedSecPageBox = 
       //   · 效果一律不豁免——BACKGROUND_BLUR 等本来就不进 styleOf（渲染期显式失败），
       //     阴影/模糊虽可烙进位图，但那是依赖栅格化的近似，A15 只允许纯位图填充的形状走切图。
       const isHotImageLeaf = entry.status === "determined" && entry.role === "hot";
+      const hasVisibleStroke = (node.strokeWeight ?? 0) > 0
+        && (node.strokes || []).some((stroke) => stroke && stroke.visible !== false && (stroke.opacity ?? 1) * (stroke.color?.a ?? 1) > 0);
+      const unsupportedHotStroke = hasVisibleStroke && node.strokeAlign !== "INSIDE";
       const supportedHot = isHotImageLeaf && node.fills?.every((fill) => !fill || fill.visible === false
-        || ["SOLID", "GRADIENT_LINEAR", "GRADIENT_RADIAL", "IMAGE"].includes(fill.type));
+        || ["SOLID", "GRADIENT_LINEAR", "GRADIENT_RADIAL", "IMAGE"].includes(fill.type))
+        && !unsupportedHotStroke;
       const unsupportedBlend = node.fills?.some((fill) => fill && fill.visible !== false
         && fill.blendMode && fill.blendMode !== "NORMAL" && fill.blendMode !== "PASS_THROUGH")
         || (node.blendMode && node.blendMode !== "NORMAL" && node.blendMode !== "PASS_THROUGH");

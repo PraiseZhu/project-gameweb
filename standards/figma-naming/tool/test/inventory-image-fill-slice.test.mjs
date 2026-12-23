@@ -208,3 +208,14 @@ test("A14: hot image slices allow PASS_THROUGH blend and ignore hidden effects",
     assert.deepEqual(node.sliceExport.box, node.pageBox);
   }
 });
+
+test("A14: hot image slices allow INSIDE stroke and reject CENTER/OUTSIDE", () => {
+  const stroke = { type: "SOLID", visible: true, color: { r: 1, g: 1, b: 1, a: 1 } };
+  const inside = hotExtract({ strokeWeight: 2, strokeAlign: "INSIDE", strokes: [stroke] });
+  assert.ok(inside.sliceExport, "INSIDE 可见描边放行");
+  assert.deepEqual(inside.sliceExport.box, inside.pageBox);
+  for (const strokeAlign of ["CENTER", "OUTSIDE"]) {
+    const node = hotExtract({ strokeWeight: 2, strokeAlign, strokes: [stroke] });
+    assert.ok(!node.sliceExport, strokeAlign + " 描边不登记 sliceExport");
+  }
+});

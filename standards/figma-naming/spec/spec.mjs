@@ -12,7 +12,7 @@ export const SPEC_VERSION = "v2.24 (2026-12-23)";
 export const SPEC_DOC = "spec/naming-spec.md";
 
 /** 下游消费假定（判定后果的前提），见 spec/consumer-assumptions.md */
-export const ASSUMPTIONS_VERSION = "A-v1.27 (2026-12-23)";
+export const ASSUMPTIONS_VERSION = "A-v1.28 (2026-12-23)";
 export const ASSUMPTIONS_DOC = "spec/consumer-assumptions.md";
 
 /**

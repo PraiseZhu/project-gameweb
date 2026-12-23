@@ -1328,6 +1328,28 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           + '（填充类型 ' + unrenderable + '，仅支持 SOLID 与线性/径向渐变）');
         hotArt = shapeArt(node, end + artIndex(node));
       }
+      if (node.role === 'hot' && asset) {
+        // 生成期最后防线（复审收口）：抽取/C1 已拦截不可渲染形态，此处防清单被
+        // 修补或手写绕过，明细口径与 collectChildren 一致。
+        const style = node.style ?? {};
+        const visibleFills = (style.fills ?? []).filter((fill) => fill && fill.visible !== false);
+        const badFillTypes = visibleFills
+          .filter((fill) => !['SOLID', 'GRADIENT_LINEAR', 'GRADIENT_RADIAL', 'IMAGE'].includes(fill.type))
+          .map((fill) => fill.type);
+        const badFillBlend = visibleFills.some((fill) => fill.blendMode && fill.blendMode !== 'NORMAL' && fill.blendMode !== 'PASS_THROUGH');
+        const badNodeBlend = Boolean(style.blendMode && style.blendMode !== 'NORMAL' && style.blendMode !== 'PASS_THROUGH');
+        const badEffects = (style.effects ?? []).filter((effect) => effect && effect.visible !== false).map((effect) => effect.type);
+        const badStroke = (style.strokeWeight ?? 0) > 0 && Boolean(rgb(style.strokeColor)) && style.strokeAlign !== 'INSIDE';
+        const reasons = [
+          badFillTypes.length ? 'fill-types:' + badFillTypes.join('+') : '',
+          badFillBlend ? 'fill-blend' : '',
+          badNodeBlend ? 'node-blend:' + style.blendMode : '',
+          badEffects.length ? 'effects:' + badEffects.join('+') : '',
+          badStroke ? 'stroke-align:' + (style.strokeAlign ?? 'missing') : '',
+        ].filter(Boolean);
+        if (reasons.length) throw new Error('C2 hot/ 位图热区含不支持的填充/混合模式/效果/描边，不允许静默丢弃：' + end + ' / ' + node.id
+          + '（' + reasons.join(' ') + '）');
+      }
       const ownTab = tabBindings.find((item) => item.end === end && ref(item.tab) === ref(node));
       const childTabCtx = ownTab ? { bindings: tabGroupMaps.get(ref(ownTab.switch)) ?? [] }
         : (node.role === 'tab' || tabCtx) ? tabCtx : null;
