@@ -1399,7 +1399,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         heroCover: typeof traceHero === 'string' || traceHero === true ? traceHero : null, bottomAnchor: traceBottom,
         asset: asset?.path ?? null, text: node.text?.characters ?? null, designBox: node.pageBox ?? null, ancestors: node.ancestorIds ?? [],
         // issue #243：hot/ 设计外观事实——有可见填充/描边记 painted，供 C3 核验 DOM 里真有这颗 art
-        ...(node.role === 'hot' ? { hotPaint: hotArt ? 'painted' : 'transparent' } : {}) };
+        ...(node.role === 'hot' ? { hotPaint: asset ? 'image' : (hotArt ? 'painted' : 'transparent') } : {}) };
       if (railEdge) trace.viewportRail = railEdge;
       // fix 缩放上下文：像素核验按节点所在 rail/fix 的真实 CSS 缩放（nav-unit 顶条 /
       // social-unit 侧栏 / rem 正文）推导期望几何，不能用单一 min 缩放套全部（issue #231-3）。
@@ -1967,7 +1967,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const selection = selectedArt ? '<img class="art" data-selected-art alt="" data-src="' + escape(selectedArt.path) + '">'
         : tab?.selection === 'sliding-indicator' ? '<span class="tab-indicator" data-selected-art aria-hidden="true"></span>' : '';
       // hot/ 热区是透明点击区，说明文字不可见但必须读屏可读（issue #236 决办）。
-      const rawCopy = node.text?.characters ?? (tag === 'button' && !inside && !img && !['next-page','previous-page'].includes(action?.type) ? node.label : '') ?? '';
+      const rawCopy = node.text?.characters ?? (tag === 'button' && !inside && (!img || node.role === 'hot') && !['next-page','previous-page'].includes(action?.type) ? node.label : '') ?? '';
       let copy = node.role === 'hot' && rawCopy ? '<span class="sr-only">' + escape(rawCopy) + '</span>' : escape(rawCopy);
       if (asset?.fontExportText) copy = '';
       else if (node === heading && sectionIndex === 0) copy = '<span data-slogan-ink>' + copy + '</span>';

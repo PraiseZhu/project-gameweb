@@ -3256,13 +3256,21 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
             const shape = art ? [...art.querySelectorAll('rect,path')].find((item) => !item.closest('clipPath')) ?? null : null;
             const box = art?.getBoundingClientRect();
             const hostBox = host?.getBoundingClientRect();
+            const imgEl = host?.querySelector(':scope > img.art') ?? null;
+            const imgCount = host?.querySelectorAll(':scope > img.art').length ?? 0;
+            const hasImgSrc = Boolean(imgEl?.getAttribute('data-src') || imgEl?.getAttribute('src'));
+            const hostVisible = Boolean(host && host.checkVisibility({ visibilityProperty: true })
+              && hostBox && hostBox.width > 0 && hostBox.height > 0);
+            const imgBox = imgEl?.getBoundingClientRect();
+            const imgCovers = !hostVisible || Boolean(imgBox && hostBox
+              && imgBox.width >= hostBox.width - 1 && imgBox.height >= hostBox.height - 1);
             const fill = shape?.getAttribute('fill') ?? null;
             // 渐变填充：解析 url(#id) 指向的色标，与设计的 gradientStops 比对（issue #243 附则）。
             const gradientRef = /^url\(#(.+)\)$/.exec(fill ?? '')?.[1];
             const gradientEl = gradientRef ? art?.querySelector('#' + CSS.escape(gradientRef)) : null;
             const stops = gradientEl ? [...gradientEl.querySelectorAll('stop')].map((stop) => ({
               offset: Number(stop.getAttribute('offset')), color: stop.getAttribute('stop-color') })) : null;
-            return { domId, nodeId, hasArt: Boolean(art), fill,
+            return { domId, nodeId, hasArt: Boolean(art), fill, imgCount, hasImgSrc, hostVisible, imgCovers,
               shapeTag: shape?.tagName?.toLowerCase() ?? null,
               stroke: shape?.getAttribute('stroke') ?? null, strokeWidth: shape?.getAttribute('stroke-width') ?? null,
               gradientType: gradientEl?.tagName?.toLowerCase() ?? null, stops,
@@ -3275,8 +3283,13 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
             if (row?.hotPaint === 'painted') {
               const verdict = checkHotAppearance(fact, design);
               add('D08', fact.domId + ':hot-appearance', verdict.pass, verdict.detail);
+            } else if (row?.hotPaint === 'image') {
+              const { imgCount, hasImgSrc, artCount, hostVisible, imgCovers } = fact;
+              add('D08', fact.domId + ':hot-image', imgCount === 1 && hasImgSrc && artCount === 0 && imgCovers,
+                { imgCount, hasImgSrc, artCount, hostVisible, imgCovers });
             } else {
-              add('D08', fact.domId + ':hot-invisible', fact.artCount === 0, { artCount: fact.artCount });
+              add('D08', fact.domId + ':hot-invisible', fact.artCount === 0 && fact.imgCount === 0,
+                { artCount: fact.artCount, imgCount: fact.imgCount });
             }
           }
         }

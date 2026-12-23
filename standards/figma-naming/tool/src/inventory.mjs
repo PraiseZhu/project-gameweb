@@ -1014,16 +1014,12 @@ function serializeTree(root, scope, counts, pageBox = null, stackedSecPageBox = 
       entry.why = why;
       if (role) entry.role = role;
     }
-    // 无名 IMAGE 填充形状（真稿 FMGPo4jD-1943-609 左阶段底图）：位图填充无法也不该
-    // 内联成矢量原语，只能按整框光栅切图。为什么=art-fragment 同样要切——fill 数组里
-    // 只要有一个可见 IMAGE 填充，内联画法的颜色/渐变路径都承载不了位图。
+    // A14 热区与 A15 无名形状的 IMAGE 填充无法内联，按整框光栅切图。
     // 边界：只收叶子（无子层）。带可见子层的 IMAGE 填充容器会把它孩子一起烙进
     // 光栅图（子层可能是交互/文字），那种情况照旧走「无法内联渲染」显式失败，不静默丢。
     // ref/invisible/slice-child/fixed-asset-child 链里的不算——外观已由父级载体承载。
     {
-      // 审查收口（8633473..5bdec68 复审）：只收 Figma 默认无名形状（与 A15「无名形状」口径一致，
-      // 和上方 art-fragment 判定同一条线）。有名字的节点——包括未知前缀名——照旧走原有的显式
-      // 失败 / fail-visible 路径，不能用一张切图把「设计师标了但词表不认」的错误悄悄化成资产。
+      // A15 仅收默认无名形状，未知前缀仍显式失败。
       const unnamedDefault = !parsed.prefix && !parsed.unknownPrefix
         && namePatternOf(node.name) === "figma-default";
       // 混合模式与不支持的效果照常显式失败，不走切图豁免：
@@ -1031,6 +1027,9 @@ function serializeTree(root, scope, counts, pageBox = null, stackedSecPageBox = 
       //   · PASS_THROUGH/NORMAL 以外的节点级混合模式同理；
       //   · 效果一律不豁免——BACKGROUND_BLUR 等本来就不进 styleOf（渲染期显式失败），
       //     阴影/模糊虽可烙进位图，但那是依赖栅格化的近似，A15 只允许纯位图填充的形状走切图。
+      const isHotImageLeaf = entry.status === "determined" && entry.role === "hot";
+      const supportedHot = isHotImageLeaf && node.fills?.every((fill) => !fill || fill.visible === false
+        || ["SOLID", "GRADIENT_LINEAR", "GRADIENT_RADIAL", "IMAGE"].includes(fill.type));
       const unsupportedBlend = node.fills?.some((fill) => fill && fill.visible !== false
         && fill.blendMode && fill.blendMode !== "NORMAL" && fill.blendMode !== "PASS_THROUGH")
         || (node.blendMode && node.blendMode !== "NORMAL" && node.blendMode !== "PASS_THROUGH");
@@ -1038,7 +1037,7 @@ function serializeTree(root, scope, counts, pageBox = null, stackedSecPageBox = 
       const coveredByParent = ctx.underSlice || entry.why === "slice-child" || entry.why === "fixed-asset-child"
         || entry.why === "ref" || entry.why === "invisible";
       if (!entry.sliceExport && !coveredByParent && hasImageFill(node) && !(node.children || []).length
-        && unnamedDefault && !unsupportedBlend && !hasEffects
+        && (unnamedDefault || supportedHot) && !unsupportedBlend && !hasEffects
         && ["RECTANGLE", "VECTOR", "BOOLEAN_OPERATION", "FRAME", "ELLIPSE", "POLYGON", "STAR"].includes(node.type)) {
         const sliceExport = sliceExportOf(node, null, pageRel, { wholeFrame: true });
         if (sliceExport) entry.sliceExport = sliceExport;

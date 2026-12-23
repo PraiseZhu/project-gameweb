@@ -174,3 +174,24 @@ test("复审收口：NORMAL/PASS_THROUGH 混合模式的纯 IMAGE 填充仍登�
   assert.ok(inv.nodes.find((n) => n.id === "ok1").sliceExport, "NORMAL 照常切图");
   assert.ok(inv.nodes.find((n) => n.id === "ok2").sliceExport, "PASS_THROUGH 照常切图");
 });
+
+test("A14: hot image slices preserve click semantics and require safe leaf artwork", () => {
+  function extract(overrides) {
+    const hot = { ...rect("target", { name: "hot/target" }), ...overrides };
+    return buildInventory(page([hot]), { requestedNodeId: "page" }).nodes.find((n) => n.id === hot.id);
+  }
+  for (const fills of [[imageFill], [solidFill, imageFill, { type: "VIDEO", visible: false }]]) {
+    const node = extract({ fills });
+    assert.equal(node.role, "hot");
+    assert.equal(node.behavior, "click");
+    assert.deepEqual(node.sliceExport.box, node.pageBox);
+    assert.equal(node.sliceExport.format, "png");
+  }
+  for (const overrides of [
+    { fills: [] }, { fills: [solidFill] }, { fills: [{ type: "GRADIENT_LINEAR" }] },
+    { fills: [{ ...imageFill, visible: false }] }, { children: [rect("child")] },
+    { blendMode: "MULTIPLY" }, { fills: [{ ...imageFill, blendMode: "SCREEN" }] },
+    { effects: [{ type: "DROP_SHADOW" }] },
+    ...["VIDEO", "GRADIENT_ANGULAR", "GRADIENT_DIAMOND"].map((type) => ({ fills: [imageFill, { type }] })),
+  ]) assert.ok(!extract(overrides).sliceExport, JSON.stringify(overrides));
+});
