@@ -141,15 +141,45 @@ function vectorTransform(node) {
 }
 
 function vectorShadow(effect) {
-  if (!effect || effect.type !== 'DROP_SHADOW') return null;
-  if (effect.blendMode && effect.blendMode !== 'NORMAL') return null;
-  const color = rgb(effect.color);
-  const dx = effect.offset?.x ?? 0;
-  const dy = effect.offset?.y ?? 0;
-  const radius = effect.radius ?? 0;
-  if (!color || ![dx, dy, radius].every(Number.isFinite)) return null;
-  // Figma 模糊半径对齐 SVG 高斯 stdDeviation 的常用折半。
-  return { dx, dy, std: radius / 2, color, opacity: paintAlpha(effect.color) };
+  if (!['DROP_SHADOW', 'INNER_SHADOW'].includes(effect?.type)
+    || (effect.blendMode !== undefined && effect.blendMode !== 'NORMAL')
+    || (effect.spread !== undefined && effect.spread !== 0)) return null;
+  const { x: dx, y: dy } = effect.offset ?? {};
+  const { r, g, b, a = 1 } = effect.color ?? {};
+  if (![dx, dy, effect.radius].every(Number.isFinite) || effect.radius < 0
+    || ![r, g, b, a].every((n) => Number.isFinite(n) && n >= 0 && n <= 1)) return null;
+  return { dx, dy, std: effect.radius / 2, inner: effect.type === 'INNER_SHADOW',
+    cut: effect.showShadowBehindNode === false, opacity: a,
+    color: 'rgb(' + [r, g, b].map((n) => Math.round(n * 255)).join(',') + ')' };
+}
+
+function shadowFilter(id, shadows, w, h, strokePad) {
+  let left = 0, right = 0, top = 0, bottom = 0;
+  const outer = [], inner = [];
+  const layers = shadows.map((shadow, i) => {
+    const { dx, dy, std, color, opacity } = shadow;
+    // 同时保留偏移前的模糊边缘，避免大偏移裁掉中间结果。
+    const blur = 3 * std;
+    left = Math.max(left, blur, blur - dx);
+    right = Math.max(right, blur, blur + dx);
+    top = Math.max(top, blur, blur - dy);
+    bottom = Math.max(bottom, blur, blur + dy);
+    const result = 'shadow' + i;
+    (shadow.inner ? inner : outer).push(result);
+    let layer = std ? '<feGaussianBlur in="SourceAlpha"' + attr('stdDeviation', std) + ' result="blur"/>' : '';
+    layer += '<feOffset' + attr('in', std ? 'blur' : 'SourceAlpha') + attr('dx', dx) + attr('dy', dy) + ' result="shift"/>';
+    const masked = shadow.inner || shadow.cut;
+    if (masked) layer += '<feComposite' + attr('in', shadow.inner ? 'SourceAlpha' : 'shift')
+      + attr('in2', shadow.inner ? 'shift' : 'SourceAlpha') + ' operator="out" result="mask"/>';
+    return layer + '<feFlood' + attr('flood-color', color) + attr('flood-opacity', opacity) + ' result="ink"/>'
+      + '<feComposite in="ink"' + attr('in2', masked ? 'mask' : 'shift') + ' operator="in"' + attr('result', result) + '/>';
+  });
+  const order = [...outer.reverse(), 'SourceGraphic', ...inner.reverse()];
+  return '<defs><filter' + attr('id', id) + ' filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB"'
+    + attr('x', -left - strokePad) + attr('y', -top - strokePad)
+    + attr('width', w + left + right + 2 * strokePad) + attr('height', h + top + bottom + 2 * strokePad)
+    + '>' + layers.join('') + '<feMerge>' + order.map((name) => '<feMergeNode' + attr('in', name) + '/>').join('')
+    + '</feMerge></filter></defs>';
 }
 
 function vectorArt(node, suffix = '') {
@@ -159,8 +189,7 @@ function vectorArt(node, suffix = '') {
   const fills = (style.fills ?? []).filter((fill) => fill.visible !== false);
   const paths = [...(node.fillGeometry ?? [])];
   const transform = vectorTransform(node);
-  const effects = (style.effects ?? []).filter((effect) => effect.visible !== false);
-  const shadow = effects.length === 1 ? vectorShadow(effects[0]) : null;
+  const shadows = (style.effects ?? []).filter((effect) => effect?.visible !== false).map(vectorShadow);
   // 填充可缺省：stroke-only 矢量（装饰线，issue #245）只画描边；有填充则必须
   // 是单一 NORMAL 的 SOLID 或可表达的线性/径向渐变。
   const strokeOnly = !fills.length && style.strokeWeight > 0 && Boolean(rgb(style.strokeColor));
@@ -182,13 +211,13 @@ function vectorArt(node, suffix = '') {
     }
   }
   // 变换存在时路径经 relativeTransform 落到父框坐标，视口按 parentBox 建立；
-  // 恒等变换仍要求 localSize 与框铺满一致。只支持单一 NORMAL 投影。
+  // 恒等变换仍要求 localSize 与框铺满一致。
   if (!['VECTOR','BOOLEAN_OPERATION'].includes(node.type) || !box || !(w > 0 && h > 0) || transform === undefined
     || (!transform && (Math.abs(w - box.w) > 0.01 || Math.abs(h - box.h) > 0.01))
     || !supportedFill || !paths.length
     || !paths.every(({ path, windingRule }) => typeof path === 'string' && /^[Mm][MmZzLlHhVvCcSsQqTtAaEe0-9.,+\-\s]*$/.test(path)
       && ['NONZERO','EVENODD'].includes(windingRule))
-    || (effects.length && !shadow)) return '';
+    || shadows.includes(null)) return '';
   let defs = '';
   let fill;
   if (strokeOutline) {
@@ -206,16 +235,15 @@ function vectorArt(node, suffix = '') {
   const vbW = transform ? box.w : w;
   const vbH = transform ? box.h : h;
   const shadowId = 'vs-' + vectorGradientId(node, suffix);
-  if (shadow) {
-    defs += '<defs><filter id="' + shadowId + '" x="-50%" y="-50%" width="200%" height="200%">'
-      + '<feDropShadow' + attr('dx', shadow.dx) + attr('dy', shadow.dy) + attr('stdDeviation', shadow.std)
-      + attr('flood-color', shadow.color) + attr('flood-opacity', shadow.opacity) + '/></filter></defs>';
-  }
-  return '<svg class="art vector-art" aria-hidden="true" viewBox="0 0 ' + vbW + ' ' + vbH + '">' + defs + paths.map(({ path, windingRule }) =>
+  if (shadows.length) defs += shadowFilter(shadowId, shadows, vbW, vbH, stroke ? style.strokeWeight : 0);
+  const body = paths.map(({ path, windingRule }) =>
     '<path' + attr('d', path) + attr('fill', fill) + attr('fill-rule', windingRule === 'EVENODD' ? 'evenodd' : 'nonzero')
     + (stroke && !strokeOutline ? attr('stroke', stroke) + attr('stroke-width', style.strokeWeight) : '')
     + (transform ? attr('transform', transform) : '')
-    + (shadow ? ' filter="url(#' + shadowId + ')"' : '') + '></path>').join('') + '</svg>';
+    + '></path>').join('');
+  return '<svg class="art vector-art" aria-hidden="true" viewBox="0 0 ' + vbW + ' ' + vbH + '"'
+    + (shadows.length ? ' overflow="visible"' : '') + '>' + defs
+    + (shadows.length ? '<g filter="url(#' + shadowId + ')">' + body + '</g>' : body) + '</svg>';
 }
 
 // 矩形原语的内联画法：无需几何数据，实心填充 + 内描边 + 圆角用 CSS 盒子表达。
@@ -293,6 +321,8 @@ export function vectorUnrenderable(node) {
   // 容器带描边同样不可静默丢。
   const hasVisibleStroke = style.strokeWeight > 0 && rgb(style.strokeColor);
   if (!fills.length && !hasVisibleStroke) return false; // 无可见填充/描边内容，跳过不构成丢内容
+  const invalidEffects = unsupportedEffects(node);
+  if (invalidEffects) return invalidEffects;
   const badFill = fills.find((fill) => !['SOLID', 'GRADIENT_LINEAR', 'GRADIENT_RADIAL'].includes(fill.type)
     || (fill.blendMode && fill.blendMode !== 'NORMAL'));
   // 填充类型本身不支持（图片/角度渐变/混合模式等）无论几何数据是否齐备都必须显式失败。
@@ -302,9 +332,13 @@ export function vectorUnrenderable(node) {
   // 例外：stroke-only 退化线没有几何是正常的——能否渲染由合成路径决定（旋转/斜线不支持
   // 必须显式失败，issue #245），不能借这条豁免静默跳过去。
   if (['VECTOR','BOOLEAN_OPERATION'].includes(node.type) && !(node.fillGeometry ?? []).length && !hasVisibleStroke) return false;
-  const effects = (style.effects ?? []).filter((effect) => effect.visible !== false);
-  if (effects.length) return effects.map((effect) => effect.type).join('+');
   return fills[0]?.type ?? (hasVisibleStroke ? 'stroke' : 'unknown');
+}
+
+function unsupportedEffects(node) {
+  const vector = ['VECTOR', 'BOOLEAN_OPERATION'].includes(node.type);
+  return (node.style?.effects ?? []).filter((effect) => effect?.visible !== false && !(vector && vectorShadow(effect)))
+    .map((effect) => effect?.type || 'unknown').join('+');
 }
 
 const VECTOR_NODE_TYPES = new Set(['VECTOR', 'BOOLEAN_OPERATION', 'RECTANGLE', 'LINE']);
@@ -328,10 +362,10 @@ export function vectorMarkupPainted(markup) {
   return paintedFill || paintedStroke;
 }
 
-function vectorNodeVisible(node) {
+function vectorNodeVisible(node, includeVariants = false) {
   if (!VECTOR_NODE_TYPES.has(node?.type) || node.visible === false || node.designVisible === false) return false;
   if (['ref', 'invisible', 'slice-child', 'fixed-asset-child'].includes(node.why)) return false;
-  if (String(node.scope ?? '').startsWith('component-set:')) return false;
+  if (!includeVariants && String(node.scope ?? '').startsWith('component-set:')) return false;
   const box = node.parentBox ?? node.pageBox ?? node.box;
   if (!(box?.w > 0) || !(box?.h > 0)) return false;
   const style = node.style ?? {};
@@ -341,31 +375,61 @@ function vectorNodeVisible(node) {
   return Boolean(fills.length || stroke);
 }
 
+function hasOwnAsset(node, assets) {
+  return assets?.has(node.id) || node.sliceExport || node.exportSettings?.length || node.exportPath || node.asset || node.assetKey;
+}
+
+function compositeHost(node, assets) {
+  if (node.type !== 'BOOLEAN_OPERATION' || node.role || hasOwnAsset(node, assets)
+    || !['skipped', 'unknown'].includes(node.status) || !vectorNodeVisible(node, true)
+    || !(node.renderBox?.w > 0 && node.renderBox?.h > 0) || !Number.isFinite(node.renderBox.w + node.renderBox.h)
+    // 单独的 moveto 不产生笔墨。至少另有一个坐标（H/V），路径白名单仍由 shapeArt 检查。
+    || !node.fillGeometry?.some((entry) => typeof entry?.path === 'string'
+      && entry.path.match(/(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/g)?.length >= 3)
+    || nodeOpacityOf(node) <= 0 || !vectorMarkupPainted(shapeArt(node))) return null;
+  const style = node.style;
+  const ink = style.fills?.some((fill) => fill.visible !== false && paintAlpha(fill.color, fill.opacity) > 0
+    && (fill.type === 'SOLID' || fill.gradientStops?.some((stop) => paintAlpha(stop.color) > 0)));
+  return ink || (style.strokeWeight > 0 && rgb(style.strokeColor) && paintAlpha(style.strokeColor) > 0) ? node : null;
+}
+
+// 调用方只沿同 scope 的直接 parentId 边传递宿主。独立分支在此断开，仍正常渲染。
+function compositeOperand(node, assets) {
+  return !node.role && node.status === 'skipped' && node.why === 'art-fragment'
+    && !node.renderBox && !hasOwnAsset(node, assets);
+}
+
+function invisibleOperand(node) {
+  return !node.role && node.status === 'skipped' && node.why === 'invisible';
+}
+
 /**
  * 从页面主体与每个弹窗根递归列出可见矢量（填充路径与 strokeGeometry / 纯描边）。
  * 不按名称过滤。output 为 inline-svg / file / missing。
  */
-export function collectVectorManifest(nodes, { end = null, language = null } = {}) {
+export function collectVectorManifest(nodes, { end = null, language = null, assets, traced } = {}) {
   const list = Array.isArray(nodes) ? nodes : [];
-  const keyOf = (node) => (node?.scope ?? '') + ':' + (node?.id ?? '');
+  const keyOf = ref;
   const known = new Set(list.map(keyOf));
   const children = new Map();
   for (const node of list) {
-    const key = (node?.scope ?? '') + ':' + (node?.parentId ?? '');
+    const key = ref({ scope: node.scope, id: node.parentId });
     if (!children.has(key)) children.set(key, []);
     children.get(key).push(node);
   }
   const rows = [];
   const seen = new Set();
-  const visit = (node, modal) => {
+  const visit = (node, modal, host) => {
     if (!node || seen.has(keyOf(node))) return;
     seen.add(keyOf(node));
+    if (host && invisibleOperand(node)) return;
     const here = node.role === 'modal' ? node : modal;
-    if (vectorNodeVisible(node)) {
+    const operand = host && compositeOperand(node, assets);
+    if (!operand && vectorNodeVisible(node)) {
       const markup = shapeArt(node);
       const painted = vectorMarkupPainted(markup);
       const file = node.exportPath || node.asset?.path || null;
-      rows.push({
+      const row = {
         nodeId: node.id,
         end,
         language: (Array.isArray(node.langs) && node.langs.length === 1 ? node.langs[0] : null) ?? language,
@@ -375,12 +439,21 @@ export function collectVectorManifest(nodes, { end = null, language = null } = {
         position: node.parentBox ?? node.pageBox ?? node.box ?? null,
         geometry: vectorGeometryKind(node),
         nonempty: painted || Boolean(file),
-      });
+      };
+      if (!traced) rows.push(row);
+      else {
+        const trace = traced.get(ref(node));
+        if (trace?.domId) {
+          const output = (trace.shapeArt || trace.hotPaint === 'painted') ? 'inline-svg' : (trace.rasterPrimitive || trace.asset ? 'file' : 'missing');
+          rows.push({ ...row, domId: trace.domId, output, nonempty: output === 'inline-svg' ? painted : output === 'file' });
+        }
+      }
     }
-    for (const child of children.get(keyOf(node)) ?? []) visit(child, here);
+    const next = operand ? host : (!traced || traced.get(ref(node))?.shapeArt) && compositeHost(node, assets);
+    for (const child of children.get(keyOf(node)) ?? []) visit(child, here, next);
   };
   const roots = list.filter((node) => node?.role === 'sec' || node?.role === 'modal'
-    || !node?.parentId || !known.has((node.scope ?? '') + ':' + node.parentId));
+    || !node?.parentId || !known.has(ref({ scope: node.scope, id: node.parentId })));
   for (const root of roots) visit(root, root?.role === 'modal' ? root : null);
   rows.sort((left, right) => String(left.nodeId).localeCompare(String(right.nodeId)));
   return rows;
@@ -928,14 +1001,25 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       if ((item.ancestorIds ?? []).some((aid) => assets.has(aid) && !String(nodes.find((entry) => entry.id === aid)?.scope ?? '').startsWith('component-set:'))) return false;
       return true;
     };
-    const collectChildren = (owner, pool = owner.__pool || nodes) => {
+    const composedBy = new Map();
+    const hiddenBranches = new Map();
+    const collectChildren = (owner, pool = owner.__pool || nodes, host = compositeHost(owner, assets)) => {
       const out = [];
       for (const item of pool) {
         if (item.parentId !== owner.id || item.scope !== owner.scope) continue;
+        // 清单可能只标 why=invisible，仍保留可画几何和样式。
+        if (host && invisibleOperand(item)) {
+          hiddenBranches.set(ref(item), ref(host));
+          continue;
+        }
         if (available(item)) out.push(item);
         else if ((item.status === 'skipped' || item.status === 'unknown') && item.visible !== false && (!item.langs?.length || item.langs.includes(baseLanguage))) {
           // 宿主按钮/容器整颗栅格化（button-artwork 已在素材包里），内部原语不再内联
-          if (item.role || assets.has(owner.id)) { /* 外观由宿主 PNG 承载 */ }
+          if (host && compositeOperand(item, assets)) {
+            composedBy.set(ref(item), ref(host));
+            out.push(...collectChildren(item, pool, host));
+          }
+          else if (item.role || assets.has(owner.id)) { /* 外观由宿主 PNG 承载 */ }
           // 无名 IMAGE 填充形状：抽取期已登记整框切图并进 C1 素材包，位图内
           // 容按原样光栅渲染（真稿左阶段底图）。先于 visualOnly 判定——IMAGE
           // 填充永远走不进矢量内联路径。
@@ -955,8 +1039,6 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           // 原语渲染也不走失败判定——它们随父节点整框切图，不是丢内容（issue #240 边界）。
           else if (visualOnly(item, owner, pool)) {
             out.push(item);
-            // visualOnly 节点自身画出来了，但它的子层（例如布尔运算里的描边矩形）
-            // 仍是独立原语，继续递归收录（issue #236：勾选框白描边在 Union 内部）。
             out.push(...collectChildren(item, pool));
           }
           else if (item.why === 'fixed-asset-child' || item.why === 'slice-child' || item.why === 'ref' || item.why === 'invisible') {
@@ -966,7 +1048,8 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
             // 显式失败不静默丢弃（issue #231 决办 A 附则）。
             const unrenderable = vectorUnrenderable(item);
             if (unrenderable) throw new Error('C2 未命名矢量无法内联渲染，不允许静默丢弃：' + end + ' / ' + item.id
-              + '（填充类型 ' + unrenderable + '，仅支持 SOLID 与线性/径向渐变）');
+              + (unsupportedEffects(item) ? '（效果类型 ' + unrenderable + '）'
+                : '（填充类型 ' + unrenderable + '，仅支持 SOLID 与线性/径向渐变）'));
             out.push(...collectChildren(item, pool));
           }
         }
@@ -2145,7 +2228,12 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     // 静默丢。准入条件：skipped/unknown 状态、可见、不是 ref/invisible/随父切图覆盖
     // （slice-child/fixed-asset-child 的外观由父图承载）、不在已栅格化宿主（asset）
     // 的祖先链下、且自身带可见填充/描边。未画出的必须在生成期炸出来，不再靠人眼发现。
-    const paintedSet = new Set(nodesTrace.filter((row) => row.end === end).map((row) => row.nodeId));
+    const traced = new Map();
+    for (const row of nodesTrace) {
+      if (row.end !== end) continue;
+      const key = ref({ scope: row.scope, id: row.nodeId });
+      traced.set(key, row);
+    }
     // 实例投影 id（Ixxx;yyy）的栅格化宿主覆盖其组件内部 id（yyy）：位图按钮内部的
     // 社媒纹理等，祖先链记的是组件内 bare id，也要认得出来。
     const coveredAssetIds = new Set();
@@ -2155,6 +2243,15 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       if (semi >= 0) coveredAssetIds.add(key.slice(semi + 1));
     }
     const coverageMisses = [];
+    const inHiddenBranch = (node) => {
+      if (!hiddenBranches.size) return false;
+      const seen = new Set();
+      for (let parent = originOf(node); parent && !seen.has(parent); parent = originOf(parent)) {
+        if (traced.get(hiddenBranches.get(ref(parent)))?.shapeArt) return true;
+        seen.add(parent);
+      }
+      return false;
+    };
     for (const node of nodes) {
       if (!['skipped','unknown'].includes(node.status) || node.visible === false) continue;
       if (['ref','invisible','slice-child','fixed-asset-child'].includes(node.why)) continue;
@@ -2168,7 +2265,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       // 不是丢内容（韩文条款区的 Union 残留即此类）。
       const box = node.parentBox ?? node.box;
       if (!(box?.w > 0) || !(box?.h > 0)) continue;
-      if (paintedSet.has(node.id)) continue;
+      if (traced.has(ref(node)) || traced.get(composedBy.get(ref(node)))?.shapeArt || inHiddenBranch(node)) continue;
       // 豁免只认页内栅格化宿主；组件集整集 asset 是变体底图后备，不代表内部原语已覆盖。
       if ((node.ancestorIds ?? []).some((aid) => coveredAssetIds.has(aid) && !String(nodes.find((entry) => entry.id === aid)?.scope ?? '').startsWith('component-set:'))) continue;
       const style = node.style ?? {};
@@ -2181,14 +2278,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         + (hasStroke ? (hasFill ? '+' : '') + '描边' : '') + '）');
     }
     if (coverageMisses.length) throw new Error('C2 覆盖核验失败：可见但未渲染的节点 ' + end + '：\n  ' + coverageMisses.join('\n  '));
-    const traced = new Map(nodesTrace.filter((row) => row.end === end).map((row) => [row.nodeId, row]));
-    for (const row of collectVectorManifest(nodes, { end, language: baseLanguage })) {
-      const trace = traced.get(row.nodeId);
-      if (!trace?.domId) continue;
-      const output = (trace.shapeArt || trace.hotPaint === 'painted') ? 'inline-svg' : (trace.rasterPrimitive || trace.asset ? 'file' : 'missing');
-      const nonempty = output === 'inline-svg' ? row.nonempty : output === 'file';
-      vectorManifest.push({ ...row, domId: trace.domId, output, nonempty });
-    }
+    vectorManifest.push(...collectVectorManifest(nodes, { end, language: baseLanguage, assets, traced }));
     return '<div class="device" data-device="' + end + '">' + fixed + screens + '</div>';
   }).join('\n');
   const fontVariables = [...fontVariableValues].map(([alias, value]) => '--' + alias + ':' + value + ';').join('');
