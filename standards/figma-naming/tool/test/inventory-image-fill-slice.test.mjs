@@ -1,6 +1,6 @@
 /**
  * Callers: npm test in standards/figma-naming/tool.
- * Locks: 无名 IMAGE 填充叶子登记整框 pageBox 切图（真稿 FMGPo4jD-1943-609 左阶段底图修复）。
+ * Locks: 无名 IMAGE 填充叶子与 hot/ 位图热区登记整框 pageBox 切图。
  * 边界：叶子才切；ref/invisible/slice-child 链内不切；带子层的不切。
  */
 import { test } from "node:test";
@@ -175,11 +175,13 @@ test("复审收口：NORMAL/PASS_THROUGH 混合模式的纯 IMAGE 填充仍登�
   assert.ok(inv.nodes.find((n) => n.id === "ok2").sliceExport, "PASS_THROUGH 照常切图");
 });
 
+function hotExtract(overrides) {
+  const hot = { ...rect("target", { name: "hot/target" }), ...overrides };
+  return buildInventory(page([hot]), { requestedNodeId: "page" }).nodes.find((n) => n.id === hot.id);
+}
+
 test("A14: hot image slices preserve click semantics and require safe leaf artwork", () => {
-  function extract(overrides) {
-    const hot = { ...rect("target", { name: "hot/target" }), ...overrides };
-    return buildInventory(page([hot]), { requestedNodeId: "page" }).nodes.find((n) => n.id === hot.id);
-  }
+  const extract = hotExtract;
   for (const fills of [[imageFill], [solidFill, imageFill, { type: "VIDEO", visible: false }]]) {
     const node = extract({ fills });
     assert.equal(node.role, "hot");
@@ -194,4 +196,15 @@ test("A14: hot image slices preserve click semantics and require safe leaf artwo
     { effects: [{ type: "DROP_SHADOW" }] },
     ...["VIDEO", "GRADIENT_ANGULAR", "GRADIENT_DIAMOND"].map((type) => ({ fills: [imageFill, { type }] })),
   ]) assert.ok(!extract(overrides).sliceExport, JSON.stringify(overrides));
+});
+
+test("A14: hot image slices allow PASS_THROUGH blend and ignore hidden effects", () => {
+  for (const overrides of [
+    { blendMode: "PASS_THROUGH" },
+    { effects: [{ type: "DROP_SHADOW", visible: false }] },
+  ]) {
+    const node = hotExtract(overrides);
+    assert.ok(node.sliceExport, JSON.stringify(overrides));
+    assert.deepEqual(node.sliceExport.box, node.pageBox);
+  }
 });

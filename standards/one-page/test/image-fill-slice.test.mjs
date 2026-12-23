@@ -4,7 +4,7 @@ import { buildPage } from '../src/c-page-render.mjs';
 import { auditSource } from '../src/c-check/source-audit.mjs';
 import { assetPlan, c1AssetPlan, endFile, PACK_FILES } from '../src/handoff-check.mjs';
 
-// 真稿 FMGPo4jD-1943-609 左阶段底图修复回归集：无名 IMAGE 填充形状（底图）
+// 无名 IMAGE 填充形状（底图）回归集：
 // 从抽取登记切图、资产计划纳入、到渲染成 <img> 原语与 C3 trace 核验的全链形态。
 // 负向边界：未登记切图的 IMAGE 填充仍然走「无法内联渲染」显式失败，不静默丢。
 

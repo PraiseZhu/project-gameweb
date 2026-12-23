@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { assetPlan, c1AssetPlan } from '../src/handoff-check.mjs';
 import { buildPage } from '../src/c-page-render.mjs';
 import { pruneDeadAssets } from '../src/xdsite/build-preview-site.mjs';
+import { checkHotImageAppearance } from '../src/c-check/browser-audit.mjs';
 
 const image = { type: 'IMAGE' };
 const solid = { type: 'SOLID', color: { r: 1, g: 0, b: 0, a: 1 } };
@@ -88,4 +89,19 @@ test('C2 preserves painted and transparent hot buttons without assets', () => {
     const hot = build(pc).trace.nodes.find((row) => row.role === 'hot');
     assert.equal(hot.hotPaint, fills.length ? 'painted' : 'transparent');
   }
+});
+
+test('C1 excludes image hot zones under ancestors with exportPolicy only', () => {
+  const pc = inventory();
+  pc.nodes[0].exportPolicy = { kind: 'hot-image' };
+  assert.equal(plan(pc).some((item) => item.nodeId === 'target'), false);
+});
+
+test('D08 hot image appearance requires a covering visible img.art and no svg art', () => {
+  const base = { imgCount: 1, hasImgSrc: true, artCount: 0, hostVisible: true, imgCovers: true };
+  assert.equal(checkHotImageAppearance(base).pass, true);
+  assert.equal(checkHotImageAppearance({ ...base, imgCovers: false }).pass, false);
+  assert.equal(checkHotImageAppearance({ ...base, hostVisible: false, imgCovers: false }).pass, true);
+  assert.equal(checkHotImageAppearance({ ...base, hasImgSrc: false }).pass, false);
+  assert.equal(checkHotImageAppearance({ ...base, artCount: 1 }).pass, false);
 });

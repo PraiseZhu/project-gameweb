@@ -1317,9 +1317,10 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         ?? varFaces.find((vf) => vf.family === node.text.fontFamily && w >= vf.min && w <= vf.max)?.alias);
       if (node.text?.characters?.trim() && !asset?.fontExportText) requireAssets(family, 'C1 缺本语正文核验字体：' + node.text.fontFamily);
       const children = collectChildren(node);
-      // issue #243：hot/ 热区上画了可见实心/渐变填充或描边时，外观按设计画出来
+      // issue #243/#314：hot/ 热区上画了可见实心/渐变填充或描边时，外观按设计画出来
       // （点击语义不变——它是 svg.art 背景，播放器/内容照常盖在上面）；完全透明的
-      // hot/ 不画任何东西（仍是隐形点击区）；图片填充等渲不出来的显式失败，不静默丢。
+      // hot/ 不画任何东西（仍是隐形点击区）；有 C1 位图资产的合规 IMAGE hot/ 走
+      // <img class="art"> 渲染，没有资产时仍由 vectorUnrenderable 显式失败，不静默丢。
       let hotArt = '';
       if (node.role === 'hot' && !asset) {
         const unrenderable = vectorUnrenderable(node);

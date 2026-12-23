@@ -2255,6 +2255,15 @@ export function checkHotAppearance(fact, design) {
       stroke: fact.stroke, wantStroke, strokeWidth: fact.strokeWidth, wantStrokeWidth: wantWidth, strokeOk } };
 }
 
+// issue #314：hot/ 位图外观判定（纯函数便于单测）——可见宿主必须恰好一张覆盖
+// 宿主的 img.art 且有 src/data-src，不得再叠 svg 原语；隐藏宿主即使尚未加载
+// 图片也不算缺外观。
+export function checkHotImageAppearance(fact) {
+  const { imgCount, hasImgSrc, artCount, hostVisible, imgCovers } = fact;
+  return { pass: imgCount === 1 && hasImgSrc && artCount === 0 && (!hostVisible || imgCovers),
+    detail: { imgCount, hasImgSrc, artCount, hostVisible, imgCovers } };
+}
+
 // shape-coverage 可见性口径（静态层与运行时层共用）：checkVisibility 必须参与——
 // visibility:hidden 的元素仍有非零盒子，只量盒子会把常显宿主里的隐藏原语判成
 // 可见（假绿）。退化线（宽或高近零的水平/垂直线）有一侧非零即有可见像素。
@@ -3256,8 +3265,9 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
             const shape = art ? [...art.querySelectorAll('rect,path')].find((item) => !item.closest('clipPath')) ?? null : null;
             const box = art?.getBoundingClientRect();
             const hostBox = host?.getBoundingClientRect();
-            const imgEl = host?.querySelector(':scope > img.art') ?? null;
-            const imgCount = host?.querySelectorAll(':scope > img.art').length ?? 0;
+            const imgSelector = ':scope > img.art:not(.nav-selection):not(.disabled-arrow-art):not([data-selected-art])';
+            const imgEl = host?.querySelector(imgSelector) ?? null;
+            const imgCount = host?.querySelectorAll(imgSelector).length ?? 0;
             const hasImgSrc = Boolean(imgEl?.getAttribute('data-src') || imgEl?.getAttribute('src'));
             const hostVisible = Boolean(host && host.checkVisibility({ visibilityProperty: true })
               && hostBox && hostBox.width > 0 && hostBox.height > 0);
@@ -3284,9 +3294,8 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
               const verdict = checkHotAppearance(fact, design);
               add('D08', fact.domId + ':hot-appearance', verdict.pass, verdict.detail);
             } else if (row?.hotPaint === 'image') {
-              const { imgCount, hasImgSrc, artCount, hostVisible, imgCovers } = fact;
-              add('D08', fact.domId + ':hot-image', imgCount === 1 && hasImgSrc && artCount === 0 && imgCovers,
-                { imgCount, hasImgSrc, artCount, hostVisible, imgCovers });
+              const verdict = checkHotImageAppearance(fact);
+              add('D08', fact.domId + ':hot-image', verdict.pass, verdict.detail);
             } else {
               add('D08', fact.domId + ':hot-invisible', fact.artCount === 0 && fact.imgCount === 0,
                 { artCount: fact.artCount, imgCount: fact.imgCount });
