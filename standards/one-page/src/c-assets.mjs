@@ -11,7 +11,7 @@ import { ASSET_MANIFEST, ASSET_SCHEMA, ASSET_STAGE, AssetError, RETENTION, asset
 import { sha256Hex } from './canonical.mjs';
 import { fetchFigmaRender, fetchFigmaRenderBatch, fetchFigmaSnapshot } from './figma-access.mjs';
 import { c1AssetPlan, PACK_FILES, checkHandoff, endFile } from './handoff-check.mjs';
-import { buildStageRecord } from './stage-record.mjs';
+import { buildStageRecord } from './stage-record-builder.mjs';
 import { StoppedError } from './stopped.mjs';
 import { svgFallbackReason } from './svg-eligibility.mjs';
 import { indexVisualFingerprints } from './visual-fingerprint.mjs';
@@ -266,6 +266,14 @@ canvas.save(fs_path(spec["out"]), format="PNG")
   }
 }
 
+export function assetExportPolicyKey(exportPolicy) {
+  const exclude = Array.isArray(exportPolicy?.excludeTextIds)
+    ? [...new Set(exportPolicy.excludeTextIds.filter(Boolean))].sort()
+    : [];
+  if (!exclude.length) return '';
+  return sha256Hex({ mode: exportPolicy?.mode ?? 'image-with-separate-text', excludeTextIds: exclude });
+}
+
 export async function exportSelectedAssets({ scope, plans, nodes, root, options }) {
   if (!plans.length) return [];
   if (!options.compositeTextExcluded) {
@@ -322,7 +330,8 @@ export async function exportSelectedAssets({ scope, plans, nodes, root, options 
     const sourceNode = findNode(snapshot.document, item.nodeId);
     const box = item.sliceExport?.box ?? node.pageBox ?? node.box;
     requireAssets([box?.x, box?.y, box?.w, box?.h].every(Number.isFinite) && box.w > 0 && box.h > 0, 'B3 缺少有效素材尺寸');
-    const id = item.end + '-' + sha256Hex([item.scope, item.nodeId]);
+    const variantKey = typeof item.exportVariantKey === 'string' && item.exportVariantKey ? item.exportVariantKey : '';
+    const id = item.end + '-' + sha256Hex(variantKey ? [item.scope, item.nodeId, variantKey] : [item.scope, item.nodeId]);
     const absoluteBounds = item.exportPolicy?.kind === 'button-artwork' || ['img', 'bg', 'kv'].includes(node.role);
     const getRender = async (nodeId, format, abs = absoluteBounds) => {
       const cache = format === 'svg' ? (abs ? prefetchedSvgAbs : prefetchedSvgRel) : (abs ? prefetchedPngAbs : prefetchedPngRel);
@@ -330,7 +339,8 @@ export async function exportSelectedAssets({ scope, plans, nodes, root, options 
       return fetchFigmaRender({ ...request, nodeId, format, absoluteBounds: abs });
     };
     const facts = { end: item.end, module: moduleOf(node, byId), layer: node.name, nodeId: item.nodeId, box,
-      visualFingerprint: item.visualFingerprint, source: { fileKey: scope.fileKey, fileVersion: scope.fileVersion } };
+      visualFingerprint: item.visualFingerprint, source: { fileKey: scope.fileKey, fileVersion: scope.fileVersion },
+      ...(variantKey ? { exportVariantKey: variantKey } : {}) };
 
     if (item.fontExportText) {
       const path = 'assets/' + id + '.png';

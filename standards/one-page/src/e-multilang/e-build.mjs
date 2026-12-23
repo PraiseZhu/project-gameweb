@@ -582,12 +582,14 @@ export async function runEBuild(options = {}) {
     }
     const foreignExportPlans = [...new Map(
       [...foreignPlansByLocale.values()].flatMap((plans) => plans.flatMap((plan) => plan.exportPlans))
-        .map((item) => [item.end + '|' + item.nodeId, item])).values()]
-      .filter((item) => !baseAssets.assets.some((asset) => asset.end === item.end && asset.nodeId === item.nodeId));
+        .map((item) => [item.end + '|' + item.nodeId + '|' + (item.exportVariantKey ?? ''), item])).values()]
+      .filter((item) => Boolean(item.exportVariantKey)
+        || !baseAssets.assets.some((asset) => asset.end === item.end && asset.nodeId === item.nodeId));
     const selected = [...new Map(locales.flatMap(({ images }) => images).filter(({ plan }) => plan)
       .map(({ plan }) => [JSON.stringify([plan.end, plan.nodeId]), plan])).values()];
     const preliminaryAll = [...selected, ...variantExportPlans.filter((item) => !selected.some((base) => base.end === item.end && base.nodeId === item.nodeId))];
-    const selectedAll = [...preliminaryAll, ...foreignExportPlans.filter((item) => !preliminaryAll.some((base) => base.end === item.end && base.nodeId === item.nodeId))];
+    const selectedAll = [...preliminaryAll, ...foreignExportPlans.filter((item) => Boolean(item.exportVariantKey)
+      || !preliminaryAll.some((base) => base.end === item.end && base.nodeId === item.nodeId))];
     const allExportPlans = [...variantExportPlans, ...foreignExportPlans];
     // 注入按钮/节点美术是「文字独立成 DOM、画面只留图形」设计的固有形态（与 B3 既有
     // image-with-separate-text 同义），exportPolicy.excludeTextIds 来自变体真实文本节点，

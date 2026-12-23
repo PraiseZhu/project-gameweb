@@ -4,16 +4,21 @@ import test from 'node:test';
 import { localeHiddenNodes, resolveLocaleImageTarget } from '../src/e-multilang/locale-html.mjs';
 import { compileOnePage } from '../../figma-naming/tool/src/onepage/compile.mjs';
 import { allNodesOf } from '../../figma-naming/tool/src/inventory.mjs';
-import { attachForeignNodesToHtml, auditForeignObligations, planForeignNodes } from '../src/e-multilang/locale-foreign-nodes.mjs';
+import { attachForeignNodesToHtml, auditForeignObligations, foreignAssetPathMap, planForeignNodes } from '../src/e-multilang/locale-foreign-nodes.mjs';
 import { deriveObligations } from '../src/obligations.mjs';
 import { foreignLangExcludedMasks } from '../src/c-check/pixel-scope.mjs';
 import { verifyPixelCoverage } from '../src/c-check/evidence.mjs';
 import { sha256Hex } from '../src/canonical.mjs';
 import { exportSelectedAssets } from '../src/c-assets.mjs';
+import { projectStrip } from '../src/f-strip-lang.mjs';
+import { normalizePostPackD03Findings } from '../src/g-package/post-pack-verify.mjs';
+import { fileHashes } from '../src/e-multilang/e-check.mjs';
+import { byteDigest } from '../src/handoff-check.mjs';
+import zlib from 'node:zlib';
 import { indexVisualFingerprints } from '../src/visual-fingerprint.mjs';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 const baseMeta = (extra = {}) => ({
   ends: ['pc'], baseLanguage: 'cn', version: 'v1', scopeVersion: 's1',
@@ -330,6 +335,155 @@ test('HIGH-2：带可见填充的容器无法安全剥离非目标语种子树�
       scope: { fileKey: 'F', fileVersion: '1', nodeId: '3:2' }, plans: [plan], nodes, root,
       options: { compositeTextExcluded: true, tokenValue: 'fixture-token', fetchImpl },
     }), /含独立网页文字.*无法只读分层导出/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+
+function solidPng(width, height, rgba = [20, 40, 60, 255]) {
+  const scanline = height * (width * 4 + 1);
+  const raw = Buffer.alloc(scanline);
+  for (let y = 0; y < height; y++) {
+    const row = y * (width * 4 + 1) + 1;
+    for (let x = 0; x < width; x++) raw.set(rgba, row + x * 4);
+  }
+  const chunk = (type, data) => {
+    const head = Buffer.alloc(4); head.writeUInt32BE(data.length);
+    const name = Buffer.from(type, 'ascii');
+    const crc = Buffer.alloc(4); crc.writeUInt32BE(zlib.crc32(Buffer.concat([name, data])) >>> 0);
+    return Buffer.concat([head, name, data, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0); ihdr.writeUInt32BE(height, 4); ihdr[8] = 8; ihdr[9] = 6;
+  return Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', ihdr),
+    chunk('IDAT', zlib.deflateSync(raw, { level: 0 })), chunk('IEND', Buffer.alloc(0))]);
+}
+
+test('HIGH-1：跨语种同节点不同导出策略独立生成资产路径与内容', async () => {
+  const meta = baseMeta();
+  const sec = node('sec1', 'sec/1-首页', { role: 'sec', pageBox: { x: 0, y: 0, w: 1000, h: 1000 }, ancestorIds: [], parentId: null });
+  const icon = node('icon', 'img/图标', { role: 'img', type: 'RECTANGLE', pageBox: { x: 110, y: 110, w: 100, h: 100 }, ancestorIds: ['sec1', 'outer'],
+    parentId: 'outer', style: { fills: [{ type: 'IMAGE', visible: true }] } });
+  const inner = node('inner', 'grp/内层@lang=en', { role: 'grp', langs: ['en'], pageBox: { x: 120, y: 140, w: 80, h: 40 }, ancestorIds: ['sec1', 'outer'], parentId: 'outer',
+    style: { fills: [{ type: 'SOLID', visible: true, opacity: 1, color: { r: 1, g: 0, b: 0, a: 1 } }] } });
+  const outer = node('outer', 'grp/外层@lang=tw,en', { role: 'grp', type: 'VECTOR', langs: ['tw', 'en'], pageBox: { x: 100, y: 100, w: 200, h: 200 },
+    ancestorIds: ['sec1'], parentId: 'sec1', style: { fills: [] } });
+  const inventory = { nodes: [sec, outer, icon, inner], attachments: { componentSets: [] }, relations: [] };
+  const document = {
+    id: '3:2', name: 'Fixture', type: 'CANVAS',
+    children: [{ id: 'pageRoot', name: 'pc', type: 'FRAME', absoluteBoundingBox: { x: 0, y: 0, width: 300, height: 300 }, children: [
+      { id: 'outer', name: 'grp/外层', type: 'VECTOR', absoluteBoundingBox: { x: 0, y: 0, width: 200, height: 200 }, fills: [], children: [
+        { id: 'icon', name: 'img/图标', type: 'RECTANGLE', absoluteBoundingBox: { x: 10, y: 10, width: 100, height: 100 }, fills: [{ type: 'IMAGE', visible: true }] },
+        { id: 'inner', name: 'grp/内层', type: 'FRAME', absoluteBoundingBox: { x: 20, y: 40, width: 80, height: 40 }, fills: [{ type: 'SOLID', visible: true, color: { r: 1, g: 0, b: 0 } }] },
+      ] },
+    ] }],
+  };
+  const fp = indexVisualFingerprints(document).get('outer');
+  outer.visualFingerprint = fp;
+  const makePlan = (lang) => planForeignNodes({ end: 'pc', lang, baseLanguage: 'cn', languages: ['cn', 'tw', 'en'],
+    inventory, meta, obligations: { obligations: [] }, translations: { matched: [], pending: [] }, fileKey: 'F', fontFamily: null, tag: lang });
+  const twPlan = makePlan('tw');
+  const enPlan = makePlan('en');
+  const twExport = twPlan.exportPlans.find((item) => item.nodeId === 'outer');
+  const enExport = enPlan.exportPlans.find((item) => item.nodeId === 'outer');
+  assert.ok(twExport?.exportPolicy?.excludeTextIds?.includes('inner'));
+  assert.ok(twExport.exportVariantKey, 'tw 排除策略应带非空 exportVariantKey');
+  // en 外层不含 TEXT/copy 且 inner 可见：无排除策略、无 exportVariantKey（可能无需导出，或按普通整图导出）
+  assert.ok(!enExport || (!enExport.exportPolicy && !enExport.exportVariantKey));
+  // 用实际导图导出两个计划并验证去重键 + 路径 + 内容独立
+  const dedup = new Map();
+  for (const plan of [twExport, enExport].filter(Boolean)) dedup.set(plan.end + '|' + plan.nodeId + '|' + (plan.exportVariantKey ?? ''), plan);
+  assert.equal(dedup.size, [twExport, enExport].filter(Boolean).length);
+  const root = mkdtempSync(join(tmpdir(), 'issue308-policy-'));
+  try {
+    const fetchImpl = async (address) => {
+      const url = new URL(address);
+      if (url.pathname.endsWith('/nodes')) return Response.json({ version: '1', nodes: { '3:2': { document } } });
+      if (url.pathname.includes('/images/')) {
+        const ids = (url.searchParams.get('ids') ?? '').split(',').filter(Boolean);
+        const images = {};
+        for (const id of ids) images[id] = 'https://render.fixture.invalid/' + encodeURIComponent(id) + '.png';
+        return Response.json({ images });
+      }
+      if (url.hostname === 'render.fixture.invalid') {
+        const id = decodeURIComponent(url.pathname.slice(1)).replace(/\.png$/, '');
+        if (id === 'outer') return new Response(solidPng(200, 200, [80, 120, 160, 255]));
+        if (id === 'icon') return new Response(solidPng(100, 100, [200, 30, 40, 255]));
+        return new Response(solidPng(100, 100));
+      }
+      return Response.json({ images: {} });
+    };
+    const nodes = { pc: new Map([['outer', { id: 'outer', scope: 'page', role: 'grp', pageBox: { x: 0, y: 0, w: 200, h: 200 }, visualFingerprint: fp }]]) };
+    const assets = await exportSelectedAssets({ scope: { fileKey: 'F', fileVersion: '1', nodeId: '3:2' },
+      plans: [twExport, ...(enExport ? [enExport] : [])], nodes, root,
+      options: { compositeTextExcluded: true, tokenValue: 'fixture-token', fetchImpl, python: 'python3' } });
+    const twAsset = assets.find((asset) => asset.exportVariantKey === twExport.exportVariantKey);
+    assert.ok(twAsset?.path, 'tw 变体应产出独立资产');
+    if (enExport) {
+      const enAsset = assets.find((asset) => asset.nodeId === 'outer' && !asset.exportVariantKey);
+      assert.ok(enAsset?.path, 'en 无策略资产应独立产出');
+      assert.notEqual(twAsset.path, enAsset.path);
+      assert.notEqual(byteDigest(readFileSync(join(root, twAsset.path))), byteDigest(readFileSync(join(root, enAsset.path))));
+    }
+    const assetPaths = foreignAssetPathMap(assets, { assets: [] });
+    const twAttached = attachForeignNodesToHtml({ html: '<div id="sec1-dom"></div>', plans: [twPlan], assetPaths });
+    const enAttached = attachForeignNodesToHtml({ html: '<div id="sec1-dom"></div>', plans: [enPlan], assetPaths });
+    if (twAsset) assert.ok(twAttached.html.includes(twAsset.path), 'tw HTML 必须引用 tw 策略资产');
+    if (enExport) {
+      const enAsset = assets.find((asset) => asset.nodeId === 'outer' && !asset.exportVariantKey);
+      assert.ok(enAttached.html.includes(enAsset.path), 'en HTML 必须引用 en 无策略资产');
+      assert.ok(!enAttached.html.includes(twAsset.path), 'en HTML 不得引用 tw 排除策略资产');
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('HIGH-2：projectStrip 剥离 html[lang] 与 html:lang 规则且保留其他语种，D03 白名单兼容', () => {
+  const root = mkdtempSync(join(tmpdir(), 'issue308-strip-'));
+  try {
+    const files = {
+      'page/cn.html': '<!doctype html><html lang="zh-CN"><head><link rel="stylesheet" href="css/locales.css"></head><body>cn</body></html>',
+      'page/tw.html': '<!doctype html><html lang="zh-TW"><head><link rel="stylesheet" href="css/locales.css"></head><body>tw</body></html>',
+      'page/en.html': '<!doctype html><html lang="en"><head><link rel="stylesheet" href="css/locales.css"></head><body>en</body></html>',
+      'page/css/locales.css': [
+        'html:lang(en) #a{font-family:locale-en-abc,sans-serif}\n',
+        'html[lang="en"] #b{color:rgba(1,2,3,1);font-family:locale-en-abc,sans-serif}\n',
+        'html:lang(zh-TW) #c{font-family:locale-tw-def,sans-serif}\n',
+        'html[lang="zh-TW"] #d{color:rgba(4,5,6,1);font-family:locale-tw-def,sans-serif}\n',
+      ].join(''),
+    };
+    for (const [rel, text] of Object.entries(files)) {
+      const target = join(root, rel);
+      mkdirSync(join(target, '..'), { recursive: true });
+      writeFileSync(target, text);
+    }
+    const hashes = fileHashes(root);
+    const accepted = { root, binding: { languages: ['cn', 'tw', 'en'], files: hashes }, meta: { files: {} } };
+    const stripEn = projectStrip(accepted, 'en');
+    const afterEn = stripEn.get('page/css/locales.css').toString();
+    assert.ok(!afterEn.includes('html:lang(en)'));
+    assert.ok(!afterEn.includes('html[lang="en"]'));
+    assert.ok(afterEn.includes('html:lang(zh-TW) #c'));
+    assert.ok(afterEn.includes('html[lang="zh-TW"] #d'));
+    const stripTw = projectStrip(accepted, 'tw');
+    const afterTw = stripTw.get('page/css/locales.css').toString();
+    assert.ok(!afterTw.includes('html:lang(zh-TW)'));
+    assert.ok(!afterTw.includes('html[lang="zh-TW"]'));
+    assert.ok(afterTw.includes('html:lang(en) #a'));
+    assert.ok(afterTw.includes('html[lang="en"] #b'));
+    // 剥离 en 后保留 tw 的 html[lang]/html:lang 规则，postPackVerify D03 归一化应放行
+    const fakeAudit = [{ id: 'D03:pc:css', check: 'D03', target: 'pc:css', status: 'fail', detail: {
+      paths: ['/css/styles.css', '/css/mobile.css', '/css/locales.css'], styleNodes: 0,
+      invalid: [
+        { path: '/css/locales.css', selector: 'html:lang(zh-TW) #c', prop: 'font-family' },
+        { path: '/css/locales.css', selector: 'html[lang="zh-TW"] #d', prop: 'color' },
+        { path: '/css/locales.css', selector: 'html[lang="zh-TW"] #d', prop: 'font-family' },
+      ],
+    } }];
+    const normalized = normalizePostPackD03Findings(fakeAudit, { baseLanguage: 'cn' }, ['cn', 'tw']);
+    assert.equal(normalized[0].status, 'pass');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

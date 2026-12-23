@@ -5,6 +5,7 @@ import { createSafeStaticServer } from '../../../stop1-figma-pixel/tool/src/safe
 import { allNodesOf } from '../../../figma-naming/tool/src/inventory.mjs';
 import { sha256Hex } from '../canonical.mjs';
 import { PACK_FILES } from '../handoff-check.mjs';
+import { assetExportPolicyKey } from '../c-assets.mjs';
 
 const ROLE_SET = new Set(['dropmenu', 'grp', 'btn', 'hot']);
 const SIMPLE_SHAPE_TYPES = new Set(['RECTANGLE', 'ELLIPSE', 'FRAME', 'GROUP', 'COMPONENT', 'COMPONENT_SET', 'INSTANCE']);
@@ -13,7 +14,6 @@ const esc = (value) => String(value ?? '').replace(/[&<>"]/g, (ch) => ({ '&': '&
 const isForeign = (node, baseLanguage) => Array.isArray(node?.langs) && node.langs.length > 0 && !node.langs.includes(baseLanguage);
 const visible = (node) => Boolean(node) && node.visible !== false && node.designVisible !== false
   && node.why !== 'invisible' && node.why !== 'ref';
-const visibleFor = (node, lang) => visible(node) && !(Array.isArray(node.langs) && node.langs.length && !node.langs.includes(lang));
 
 export function foreignNodeDomId(end, node) {
   const prefix = ROLE_SET.has(node?.role) ? node.role : (node?.role || 'node');
@@ -428,6 +428,8 @@ function createImagePlan(node, ctx, excludeTextIds = null) {
       kind: node.role === 'btn' ? 'button-artwork' : 'image-with-separate-text',
       excludeTextIds,
     };
+    const policyKey = assetExportPolicyKey(plan.exportPolicy);
+    if (policyKey) plan.exportVariantKey = policyKey;
   }
   const image = { token, plan, nodeId: node.id, path: token };
   ctx.exportPlans.push(plan);
@@ -776,11 +778,15 @@ function insertFragment(html, fragment) {
   return { html: html.slice(0, openEnd + 1) + fragment.html + html.slice(openEnd + 1), inserted: true };
 }
 
+export function foreignAssetKey(end, nodeId, exportVariantKey = '') {
+  return end + '\0' + nodeId + '\0' + (exportVariantKey ?? '');
+}
+
 export function foreignAssetPathMap(exports, baseAssets) {
   const map = new Map();
   for (const asset of [...(baseAssets?.assets ?? []), ...(exports ?? [])]) {
     if (!asset) continue;
-    map.set(asset.end + '\0' + asset.nodeId, asset.path);
+    map.set(foreignAssetKey(asset.end, asset.nodeId, asset.exportVariantKey), asset.path);
   }
   return map;
 }
@@ -791,7 +797,7 @@ export function attachForeignNodesToHtml({ html, plans, assetPaths }) {
   for (const plan of plans) {
     if (!plan) continue;
     for (const image of plan.images ?? []) {
-      const path = assetPaths.get(image.plan.end + '\0' + image.plan.nodeId);
+      const path = assetPaths.get(foreignAssetKey(image.plan.end, image.plan.nodeId, image.plan.exportVariantKey));
       if (path) image.path = path;
     }
     for (const fragment of plan.fragments ?? []) {
