@@ -183,6 +183,8 @@ function renderContainedInLayout(sourceNode) {
 
 function usesAbsoluteBounds(item, node, sourceNode) {
   return item.exportPolicy?.kind === 'button-artwork'
+    || item.exportPolicy?.kind === 'hot-image'
+    || (node.role === 'hot' && Boolean(item.sliceExport))
     || ['img', 'bg', 'kv'].includes(node.role)
     || renderContainedInLayout(sourceNode);
 }

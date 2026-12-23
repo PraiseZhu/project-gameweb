@@ -107,6 +107,24 @@ export function assetPlan(inventories, { legacy = false } = {}) {
 // C1 exports both the regular B3 artwork and text nodes declared for image export.
 // Keep this derived plan shared with C2's completeness check so each stage uses
 // identical node identities, visual fingerprints, and text-exclusion policy.
+export function hasVisibleHotStroke(style) {
+  if (!((style?.strokeWeight ?? 0) > 0)) return false;
+  const paintVisible = (paint) => {
+    if (!paint || typeof paint !== 'object') return false;
+    if (paint.visible === false) return false;
+    if (paint.opacity !== undefined && !(paint.opacity > 0)) return false;
+    if (Number.isFinite(paint.r) && Number.isFinite(paint.g) && Number.isFinite(paint.b)) {
+      return (paint.a ?? 1) > 0;
+    }
+    if (paint.type === 'SOLID') return (paint.opacity ?? 1) * (paint.color?.a ?? 1) > 0;
+    return true;
+  };
+  if (Array.isArray(style?.strokes) && style.strokes.length) {
+    return style.strokes.some(paintVisible);
+  }
+  return paintVisible(style?.strokeColor);
+}
+
 export function c1AssetPlan(inventories, fonts, baseLanguage) {
   const views = Object.fromEntries(Object.entries(inventories).map(([end, inventory]) => [end, c2NodeView(inventory, baseLanguage)]));
   // 非 determined 的切图节点（无名 IMAGE 填充叶子/无名 kv）：c2NodeView.visible 只认
@@ -130,6 +148,31 @@ export function c1AssetPlan(inventories, fonts, baseLanguage) {
     return sliceVisible(view, node);
   });
   const plansByNode = new Map(plans.map((item) => [item.end + ':' + item.nodeId, item]));
+  // 冻结的 B3 未登记 A14 位图热区，仅在 C1 补齐，保留原包的资产校验口径。
+  const unsupportedBlend = (item) => item?.blendMode && !['NORMAL', 'PASS_THROUGH'].includes(item.blendMode);
+  for (const [end, inventory] of Object.entries(inventories)) {
+    const view = views[end];
+    const nodes = allNodesOf(inventory);
+    const byParent = Map.groupBy(nodes, (node) => nodeKey({ id: node.parentId, scope: node.scope }));
+    for (const node of nodes) {
+      const key = end + ':' + node.id;
+      if (plansByNode.has(key) || node.status !== 'determined' || node.role !== 'hot'
+        || !view.visible(node) || !isDigest(node.visualFingerprint)
+        || !['RECTANGLE', 'VECTOR', 'BOOLEAN_OPERATION', 'FRAME', 'ELLIPSE', 'POLYGON', 'STAR'].includes(node.type)
+        || byParent.get(nodeKey(node))?.length
+        || node.ancestorIds?.some((id) => view.byId.get(id)?.sliceExport || view.byId.get(id)?.exportPolicy)) continue;
+      const fills = (node.style?.fills ?? []).filter((fill) => fill && fill.visible !== false);
+      if (!fills.some((fill) => fill.type === 'IMAGE')
+        || !fills.every((fill) => ['SOLID', 'GRADIENT_LINEAR', 'GRADIENT_RADIAL', 'IMAGE'].includes(fill.type))
+        || fills.some(unsupportedBlend) || unsupportedBlend(node.style)
+        || node.style?.effects?.some((effect) => effect && effect.visible !== false)) continue;
+      if (hasVisibleHotStroke(node.style) && node.style?.strokeAlign !== 'INSIDE') continue;
+      const plan = { end, scope: node.scope, nodeId: node.id, fileKey: inventory.fileKey,
+        visualFingerprint: node.visualFingerprint, exportPolicy: { kind: 'hot-image' }, sliceExport: null };
+      plans.push(plan);
+      plansByNode.set(key, plan);
+    }
+  }
   const exportedTexts = new Map();
   for (const face of fonts?.exports ?? []) for (const target of face.nodes ?? []) {
     const view = views[target.end];

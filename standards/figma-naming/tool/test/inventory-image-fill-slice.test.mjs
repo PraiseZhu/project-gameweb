@@ -1,6 +1,6 @@
 /**
  * Callers: npm test in standards/figma-naming/tool.
- * Locks: 无名 IMAGE 填充叶子登记整框 pageBox 切图（真稿 FMGPo4jD-1943-609 左阶段底图修复）。
+ * Locks: 无名 IMAGE 填充叶子与 hot/ 位图热区登记整框 pageBox 切图。
  * 边界：叶子才切；ref/invisible/slice-child 链内不切；带子层的不切。
  */
 import { test } from "node:test";
@@ -173,4 +173,75 @@ test("复审收口：NORMAL/PASS_THROUGH 混合模式的纯 IMAGE 填充仍登�
   const inv = buildInventory(page([sec]), { requestedNodeId: "page" });
   assert.ok(inv.nodes.find((n) => n.id === "ok1").sliceExport, "NORMAL 照常切图");
   assert.ok(inv.nodes.find((n) => n.id === "ok2").sliceExport, "PASS_THROUGH 照常切图");
+});
+
+function hotExtract(overrides) {
+  const hot = { ...rect("target", { name: "hot/target" }), ...overrides };
+  return buildInventory(page([hot]), { requestedNodeId: "page" }).nodes.find((n) => n.id === hot.id);
+}
+
+test("A14: hot image slices preserve click semantics and require safe leaf artwork", () => {
+  const extract = hotExtract;
+  for (const fills of [[imageFill], [solidFill, imageFill, { type: "VIDEO", visible: false }]]) {
+    const node = extract({ fills });
+    assert.equal(node.role, "hot");
+    assert.equal(node.behavior, "click");
+    assert.deepEqual(node.sliceExport.box, node.pageBox);
+    assert.equal(node.sliceExport.format, "png");
+  }
+  for (const overrides of [
+    { fills: [] }, { fills: [solidFill] }, { fills: [{ type: "GRADIENT_LINEAR" }] },
+    { fills: [{ ...imageFill, visible: false }] }, { children: [rect("child")] },
+    { blendMode: "MULTIPLY" }, { fills: [{ ...imageFill, blendMode: "SCREEN" }] },
+    { effects: [{ type: "DROP_SHADOW" }] },
+    ...["VIDEO", "GRADIENT_ANGULAR", "GRADIENT_DIAMOND"].map((type) => ({ fills: [imageFill, { type }] })),
+  ]) assert.ok(!extract(overrides).sliceExport, JSON.stringify(overrides));
+});
+
+test("A14: hot image slices allow PASS_THROUGH blend and ignore hidden effects", () => {
+  for (const overrides of [
+    { blendMode: "PASS_THROUGH" },
+    { effects: [{ type: "DROP_SHADOW", visible: false }] },
+  ]) {
+    const node = hotExtract(overrides);
+    assert.ok(node.sliceExport, JSON.stringify(overrides));
+    assert.deepEqual(node.sliceExport.box, node.pageBox);
+  }
+});
+
+test("A14: hot image slices allow INSIDE stroke and reject CENTER/OUTSIDE", () => {
+  const stroke = { type: "SOLID", visible: true, color: { r: 1, g: 1, b: 1, a: 1 } };
+  const inside = hotExtract({ strokeWeight: 2, strokeAlign: "INSIDE", strokes: [stroke] });
+  assert.ok(inside.sliceExport, "INSIDE 可见描边放行");
+  assert.deepEqual(inside.sliceExport.box, inside.pageBox);
+  for (const strokeAlign of ["CENTER", "OUTSIDE"]) {
+    const node = hotExtract({ strokeWeight: 2, strokeAlign, strokes: [stroke] });
+    assert.ok(!node.sliceExport, strokeAlign + " 描边不登记 sliceExport");
+  }
+});
+
+test("A14: hot image slices ignore hidden or transparent strokes", () => {
+  const stroke = { type: "SOLID", visible: true, color: { r: 1, g: 1, b: 1, a: 1 } };
+  for (const hidden of [
+    { ...stroke, visible: false },
+    { ...stroke, opacity: 0 },
+    { ...stroke, color: { r: 1, g: 1, b: 1, a: 0 } },
+  ]) {
+    const node = hotExtract({ strokeWeight: 2, strokeAlign: "CENTER", strokes: [hidden] });
+    assert.ok(node.sliceExport, JSON.stringify(hidden));
+    assert.equal(node.style?.strokeColor, undefined, "隐藏描边不写入 style.strokeColor");
+  }
+});
+
+test("A14: hot image slices reject CENTER when a later stroke is visible", () => {
+  const hidden = { type: "SOLID", visible: false, color: { r: 1, g: 1, b: 1, a: 1 } };
+  const visible = { type: "SOLID", visible: true, color: { r: 1, g: 1, b: 1, a: 1 } };
+  const node = hotExtract({ strokeWeight: 2, strokeAlign: "CENTER", strokes: [hidden, visible] });
+  assert.ok(!node.sliceExport, "任一可见描边非 INSIDE 即不切图");
+});
+
+test("A14: hot image slices reject visible non-SOLID CENTER strokes", () => {
+  const gradient = { type: "GRADIENT_LINEAR", visible: true, gradientStops: [] };
+  const node = hotExtract({ strokeWeight: 2, strokeAlign: "CENTER", strokes: [gradient] });
+  assert.ok(!node.sliceExport, "可见非 SOLID 描边走显式失败路径");
 });

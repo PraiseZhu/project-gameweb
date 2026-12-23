@@ -8,6 +8,7 @@ import { proveStateHosts } from './state-hosts.mjs';
 import { scopeNodes } from './inventory-walk.mjs';
 import { parseDataPath } from '../../figma-naming/tool/src/onepage/paths.mjs';
 import { requireAssets } from './assets-manifest.mjs';
+import { hasVisibleHotStroke } from './handoff-check.mjs';
 import { sha256Hex } from './canonical.mjs';
 import { pageFiles } from './c-page-check.mjs';
 import { isTestUrl, languageLinkKey, socialGroupKeyOf, obligationMemberRefs } from './obligations.mjs';
@@ -1317,15 +1318,39 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         ?? varFaces.find((vf) => vf.family === node.text.fontFamily && w >= vf.min && w <= vf.max)?.alias);
       if (node.text?.characters?.trim() && !asset?.fontExportText) requireAssets(family, 'C1 缺本语正文核验字体：' + node.text.fontFamily);
       const children = collectChildren(node);
-      // issue #243：hot/ 热区上画了可见实心/渐变填充或描边时，外观按设计画出来
+      // issue #243/#314：hot/ 热区上画了可见实心/渐变填充或描边时，外观按设计画出来
       // （点击语义不变——它是 svg.art 背景，播放器/内容照常盖在上面）；完全透明的
-      // hot/ 不画任何东西（仍是隐形点击区）；图片填充等渲不出来的显式失败，不静默丢。
+      // hot/ 不画任何东西（仍是隐形点击区）；有 C1 位图资产的合规 IMAGE hot/ 走
+      // <img class="art"> 渲染，没有资产时仍由 vectorUnrenderable 显式失败，不静默丢。
       let hotArt = '';
       if (node.role === 'hot' && !asset) {
         const unrenderable = vectorUnrenderable(node);
         if (unrenderable) throw new Error('C2 hot/ 热区外观无法内联渲染，不允许静默丢弃：' + end + ' / ' + node.id
           + '（填充类型 ' + unrenderable + '，仅支持 SOLID 与线性/径向渐变）');
         hotArt = shapeArt(node, end + artIndex(node));
+      }
+      if (node.role === 'hot' && asset) {
+        // 生成期最后防线（复审收口）：抽取/C1 已拦截不可渲染形态，此处防清单被
+        // 修补或手写绕过，明细口径与 collectChildren 一致。
+        const style = node.style ?? {};
+        const visibleFills = (style.fills ?? []).filter((fill) => fill && fill.visible !== false);
+        const badFillTypes = visibleFills
+          .filter((fill) => !['SOLID', 'GRADIENT_LINEAR', 'GRADIENT_RADIAL', 'IMAGE'].includes(fill.type))
+          .map((fill) => fill.type);
+        const badFillBlend = visibleFills.some((fill) => fill.blendMode && fill.blendMode !== 'NORMAL' && fill.blendMode !== 'PASS_THROUGH');
+        const badNodeBlend = Boolean(style.blendMode && style.blendMode !== 'NORMAL' && style.blendMode !== 'PASS_THROUGH');
+        const badEffects = (style.effects ?? []).filter((effect) => effect && effect.visible !== false).map((effect) => effect.type);
+        const hasVisibleStroke = hasVisibleHotStroke(style);
+        const badStroke = hasVisibleStroke && style.strokeAlign !== 'INSIDE';
+        const reasons = [
+          badFillTypes.length ? 'fill-types:' + badFillTypes.join('+') : '',
+          badFillBlend ? 'fill-blend' : '',
+          badNodeBlend ? 'node-blend:' + style.blendMode : '',
+          badEffects.length ? 'effects:' + badEffects.join('+') : '',
+          badStroke ? 'stroke-align:' + (style.strokeAlign ?? 'missing') : '',
+        ].filter(Boolean);
+        if (reasons.length) throw new Error('C2 hot/ 位图热区含不支持的填充/混合模式/效果/描边，不允许静默丢弃：' + end + ' / ' + node.id
+          + '（' + reasons.join(' ') + '）');
       }
       const ownTab = tabBindings.find((item) => item.end === end && ref(item.tab) === ref(node));
       const childTabCtx = ownTab ? { bindings: tabGroupMaps.get(ref(ownTab.switch)) ?? [] }
@@ -1399,7 +1424,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         heroCover: typeof traceHero === 'string' || traceHero === true ? traceHero : null, bottomAnchor: traceBottom,
         asset: asset?.path ?? null, text: node.text?.characters ?? null, designBox: node.pageBox ?? null, ancestors: node.ancestorIds ?? [],
         // issue #243：hot/ 设计外观事实——有可见填充/描边记 painted，供 C3 核验 DOM 里真有这颗 art
-        ...(node.role === 'hot' ? { hotPaint: hotArt ? 'painted' : 'transparent' } : {}) };
+        ...(node.role === 'hot' ? { hotPaint: asset ? 'image' : (hotArt ? 'painted' : 'transparent') } : {}) };
       if (railEdge) trace.viewportRail = railEdge;
       // fix 缩放上下文：像素核验按节点所在 rail/fix 的真实 CSS 缩放（nav-unit 顶条 /
       // social-unit 侧栏 / rem 正文）推导期望几何，不能用单一 min 缩放套全部（issue #231-3）。
@@ -1967,7 +1992,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const selection = selectedArt ? '<img class="art" data-selected-art alt="" data-src="' + escape(selectedArt.path) + '">'
         : tab?.selection === 'sliding-indicator' ? '<span class="tab-indicator" data-selected-art aria-hidden="true"></span>' : '';
       // hot/ 热区是透明点击区，说明文字不可见但必须读屏可读（issue #236 决办）。
-      const rawCopy = node.text?.characters ?? (tag === 'button' && !inside && !img && !['next-page','previous-page'].includes(action?.type) ? node.label : '') ?? '';
+      const rawCopy = node.text?.characters ?? (tag === 'button' && !inside && (!img || node.role === 'hot') && !['next-page','previous-page'].includes(action?.type) ? node.label : '') ?? '';
       let copy = node.role === 'hot' && rawCopy ? '<span class="sr-only">' + escape(rawCopy) + '</span>' : escape(rawCopy);
       if (asset?.fontExportText) copy = '';
       else if (node === heading && sectionIndex === 0) copy = '<span data-slogan-ink>' + copy + '</span>';
