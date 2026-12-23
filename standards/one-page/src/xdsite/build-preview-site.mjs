@@ -7,7 +7,7 @@ import { sha256Hex } from '../canonical.mjs';
 import { inspectAcceptance, previewCases } from '../d-proof.mjs';
 import { checkInputs, equal, fileHashes, need } from '../e-multilang/e-check.mjs';
 import { isolatedOutputRoot } from '../e-multilang/e-build.mjs';
-import { checkFApproved } from '../f-proof.mjs';
+import { checkFApproved, F_KIND } from '../f-proof.mjs';
 import { byteDigest, endFile, HANDOFF_CONSUMER, isDigest, PACK_FILES } from '../handoff-check.mjs';
 import { buildDebugUi, compactContract } from '../debug-data.mjs';
 import { recompressWithParams, P_REPORT, P_DEFAULTS } from '../p-compress/p-compress.mjs';
@@ -448,6 +448,60 @@ function replayCompressAssetManifest(origBytes, orderedRenames, mapping, actualP
   return Buffer.from(JSON.stringify(manifest), 'utf8');
 }
 
+function isMultilingualEfBinding(manifest) {
+  if (manifest?.monolingualPreview === true) return false;
+  if (!Array.isArray(manifest?.binding?.languages) || manifest.binding.languages.length <= 1) return false;
+  if (manifest?.binding?.approval?.kind !== F_KIND) return false;
+  return true;
+}
+
+function computeBaselineProductBytes(actualProductFiles, mappedTargets, pSourceFiles) {
+  let total = 0;
+  for (const [rel, meta] of Object.entries(actualProductFiles)) {
+    const sourceRel = mappedTargets.get(rel) ?? rel;
+    if (Object.hasOwn(pSourceFiles, 'page/' + sourceRel)) total += meta.bytes;
+  }
+  return total;
+}
+
+function parseLocaleVariantImages(compression, manifest, bindingProductFiles, pBinding, mappedTargets) {
+  if (compression.localeVariantImages === undefined) return new Map();
+  const raw = compression.localeVariantImages;
+  need(raw && typeof raw === 'object' && !Array.isArray(raw) && Object.keys(raw).length > 0,
+    'localeVariantImages 必须是非空对象；必须重新验收');
+  need(isMultilingualEfBinding(manifest), '单语或非 E/F 多语言轮次禁止声明 localeVariantImages；必须重新验收');
+  const { pImagesCompressed, pImagesKept, pSourceFiles } = pBinding;
+  const expectedKeys = ['bytes', 'bytesBefore', 'from', 'sha256', 'sha256Before'];
+  const variants = new Map();
+  for (const [toRel, entry] of Object.entries(raw)) {
+    need(entry && typeof entry === 'object' && !Array.isArray(entry)
+      && equal(Object.keys(entry).sort(), expectedKeys),
+    'localeVariantImages 条目格式非法：' + toRel + '；必须重新验收');
+    need(typeof entry.from === 'string' && COMPRESSIBLE_IMAGE.test(entry.from)
+      && legalCompressionRename(entry.from, toRel) && toRel.toLowerCase().endsWith('.webp'),
+    'localeVariantImages 条目路径变换非法：' + toRel + '；必须重新验收');
+    need(Object.hasOwn(bindingProductFiles, entry.from),
+      'localeVariantImages 源文件不在 E/F 绑定清单内：' + entry.from + '；必须重新验收');
+    need(!Object.hasOwn(pSourceFiles, 'page/' + entry.from)
+      && !Object.hasOwn(pSourceFiles, 'page/' + toRel)
+      && !pImagesCompressed.has(toRel)
+      && !pImagesKept.has(entry.from)
+      && !pImagesKept.has(toRel),
+    'localeVariantImages 与 P 基线报告冲突：' + toRel + '；必须重新验收');
+    need(mappedTargets.get(toRel) === entry.from,
+      'localeVariantImages 与压缩映射不一致：' + toRel + '；必须重新验收');
+    const origMeta = bindingProductFiles[entry.from];
+    need(entry.bytesBefore === origMeta.bytes && entry.sha256Before === origMeta.sha256,
+      'localeVariantImages 原件字节或 SHA-256 与 E/F 绑定清单不符：' + entry.from + '；必须重新验收');
+    need(Number.isSafeInteger(entry.bytes) && entry.bytes > 0 && entry.bytes < origMeta.bytes,
+      'localeVariantImages 压缩产物未有效缩容：' + toRel + '；必须重新验收');
+    need(isDigest(entry.sha256) && entry.sha256 !== origMeta.sha256,
+      'localeVariantImages 压缩产物 SHA-256 非法：' + toRel + '；必须重新验收');
+    variants.set(toRel, entry);
+  }
+  return variants;
+}
+
 const INTERNAL_VERIFIED_P = Symbol('internalVerifiedP');
 const ARCHIVED_PINNED_P = Symbol('archivedPinnedP');
 
@@ -704,7 +758,7 @@ function verifyBoundProductFiles(roundDir, manifest, roundFiles, options = {}) {
     `压缩副本 actualBytes 与磁盘实际字节数不符（声明 ${compression.actualBytes}，实际 ${observedProductBytes}）；必须重新验收`,
   );
   need(
-    observedProductBytes <= compression.estimateBytes && observedProductBytes <= compression.budgetBytes,
+    observedProductBytes <= compression.budgetBytes,
     '压缩副本超出 P 预估或预算',
   );
 
@@ -765,11 +819,26 @@ function verifyBoundProductFiles(roundDir, manifest, roundFiles, options = {}) {
     : { pRecord: options.pRecord, pVersion: options.pVersion };
   const pBinding = verifyPReportBinding(compression, manifest, pBindingOptions, roundDir);
   const { pImagesCompressed, pImagesKept, pFontsCompressed, pSourceFiles } = pBinding;
-  for (const fromRel of Object.keys(mapping)) {
-    need(
-      pSourceFiles['page/' + fromRel] === bindingProductFiles[fromRel].sha256,
-      `压缩映射源与 P 报告 sourceFiles 绑定 SHA-256 不符：${fromRel}；必须重新验收`,
-    );
+  const isMultilingual = isMultilingualEfBinding(manifest);
+  const baselineProductBytes = computeBaselineProductBytes(actualProductFiles, mappedTargets, pSourceFiles);
+  need(
+    (isMultilingual ? baselineProductBytes : observedProductBytes) <= compression.estimateBytes
+    && observedProductBytes <= compression.budgetBytes,
+    '压缩副本超出 P 预估或预算',
+  );
+  const localeVariants = parseLocaleVariantImages(compression, manifest, bindingProductFiles, pBinding, mappedTargets);
+  for (const [fromRel, toRel] of Object.entries(mapping)) {
+    if (Object.hasOwn(pSourceFiles, 'page/' + fromRel)) {
+      need(
+        pSourceFiles['page/' + fromRel] === bindingProductFiles[fromRel].sha256,
+        `压缩映射源与 P 报告 sourceFiles 绑定 SHA-256 不符：${fromRel}；必须重新验收`,
+      );
+    } else {
+      need(
+        isMultilingual && localeVariants.has(toRel) && localeVariants.get(toRel).from === fromRel,
+        `压缩映射源缺少 P 报告或 E/F 外语变体凭证：${fromRel}；必须重新验收`,
+      );
+    }
   }
 
   const textRewritePreserves = compression.textRewritePreserves ?? null;
@@ -804,6 +873,38 @@ function verifyBoundProductFiles(roundDir, manifest, roundFiles, options = {}) {
       if (COMPRESSIBLE_IMAGE.test(mappedFrom)) {
         const origMeta = bindingProductFiles[mappedFrom];
         need(origMeta && rel.toLowerCase().endsWith('.webp'), `压缩图片目标仅允许原绑定图片压缩为 .webp：${rel}；必须重新验收`);
+        if (localeVariants.has(rel)) {
+          const variant = localeVariants.get(rel);
+          need(variant.from === mappedFrom,
+            `外语变体压缩图片映射源不一致：${rel}；必须重新验收`);
+          need(
+            actualMeta.bytes < origMeta.bytes && actualMeta.sha256 !== origMeta.sha256,
+            `外语变体压缩图片未发生有效体积缩减（禁止同长度/1字节篡改绕过）：${rel}；必须重新验收`,
+          );
+          const diskBytes = readRegular(productDir, rel);
+          need(isValidWebpBytes(diskBytes), `外语变体压缩图片产物不是有效 WEBP 图像：${rel}；必须重新验收`);
+          need(
+            actualMeta.bytes === variant.bytes && actualMeta.sha256 === variant.sha256,
+            `外语变体压缩图片与 localeVariantImages SHA-256 不符：${rel}；必须重新验收`,
+          );
+          if (mappedFrom === rel) {
+            need(
+              inPlaceProofs && Object.hasOwn(inPlaceProofs, rel),
+              `外语变体原地压缩映射缺少证明（inPlaceProofs）：${rel}；必须重新验收`,
+            );
+            const proof = inPlaceProofs[rel];
+            need(
+              proof && typeof proof === 'object' && !Array.isArray(proof)
+              && proof.bytesBefore === origMeta.bytes && proof.sha256Before === origMeta.sha256
+              && proof.bytes === actualMeta.bytes && proof.sha256 === actualMeta.sha256,
+              `外语变体原地压缩证明与原绑定或磁盘 SHA-256 不一致：${rel}；必须重新验收`,
+            );
+            classifiedFiles.set(rel, 'compressed-locale-variant-inplace');
+          } else {
+            classifiedFiles.set(rel, 'compressed-locale-variant-renamed');
+          }
+          continue;
+        }
         if (mappedFrom === rel) {
           need(!pImagesKept.has(rel), `P 报告标记为 kept 的图片不得伪造原地压缩映射：${rel}；必须重新验收`);
         } else {
@@ -974,7 +1075,7 @@ export function verifyRoundAgainstSource(manifest, source, options = {}) {
   need(
     Number.isSafeInteger(compression.actualBytes) && compression.actualBytes === observedProductBytes
     && Number.isSafeInteger(compression.estimateBytes) && Number.isSafeInteger(compression.budgetBytes)
-    && observedProductBytes <= compression.estimateBytes && observedProductBytes <= compression.budgetBytes,
+    && observedProductBytes <= compression.budgetBytes,
     '轮次清单压缩字节统计或预算校验失败；必须重新验收',
   );
   const mapping = compression.mapping ?? {};
@@ -1023,11 +1124,26 @@ export function verifyRoundAgainstSource(manifest, source, options = {}) {
       : {};
   const pBinding = verifyPReportBinding(compression, manifest, pOptions);
   const { pImagesCompressed, pImagesKept, pFontsCompressed, pSourceFiles } = pBinding;
-  for (const fromRel of Object.keys(mapping)) {
-    need(
-      pSourceFiles['page/' + fromRel] === bindingProductFiles[fromRel].sha256,
-      `轮次清单压缩映射源与 P 报告 sourceFiles 不符：${fromRel}；必须重新验收`,
-    );
+  const isMultilingual = isMultilingualEfBinding(manifest);
+  const baselineProductBytes = computeBaselineProductBytes(actualProductFiles, mappedTargets, pSourceFiles);
+  need(
+    (isMultilingual ? baselineProductBytes : observedProductBytes) <= compression.estimateBytes
+    && observedProductBytes <= compression.budgetBytes,
+    '轮次清单压缩字节统计或预算校验失败；必须重新验收',
+  );
+  const localeVariants = parseLocaleVariantImages(compression, manifest, bindingProductFiles, pBinding, mappedTargets);
+  for (const [fromRel, toRel] of Object.entries(mapping)) {
+    if (Object.hasOwn(pSourceFiles, 'page/' + fromRel)) {
+      need(
+        pSourceFiles['page/' + fromRel] === bindingProductFiles[fromRel].sha256,
+        `轮次清单压缩映射源与 P 报告 sourceFiles 不符：${fromRel}；必须重新验收`,
+      );
+    } else {
+      need(
+        isMultilingual && localeVariants.has(toRel) && localeVariants.get(toRel).from === fromRel,
+        `轮次清单压缩映射源缺少 P 报告或 E/F 外语变体凭证：${fromRel}；必须重新验收`,
+      );
+    }
   }
 
   const verified = new Set();
@@ -1037,6 +1153,25 @@ export function verifyRoundAgainstSource(manifest, source, options = {}) {
     if (mappedFrom !== undefined) {
       if (COMPRESSIBLE_IMAGE.test(mappedFrom)) {
         const origMeta = bindingProductFiles[mappedFrom];
+        if (localeVariants.has(rel)) {
+          const variant = localeVariants.get(rel);
+          need(
+            variant.from === mappedFrom
+            && actualMeta.bytes < origMeta.bytes && actualMeta.sha256 !== origMeta.sha256
+            && actualMeta.bytes === variant.bytes && actualMeta.sha256 === variant.sha256,
+            `部署轮次外语变体压缩图片与 localeVariantImages SHA-256 不符：${rel}；必须重新验收`,
+          );
+          if (mappedFrom === rel) {
+            const proof = compression.inPlaceProofs?.[rel];
+            need(
+              proof && proof.bytesBefore === origMeta.bytes && proof.sha256Before === origMeta.sha256
+              && proof.bytes === actualMeta.bytes && proof.sha256 === actualMeta.sha256,
+              `部署轮次外语变体原地压缩证明不一致：${rel}；必须重新验收`,
+            );
+          }
+          verified.add(rel);
+          continue;
+        }
         if (mappedFrom === rel) need(!pImagesKept.has(rel), `轮次清单禁止对 P kept 图片声明原地压缩：${rel}；必须重新验收`);
         else need(!pImagesKept.has(mappedFrom), `轮次清单禁止对 P kept 图片声明重命名压缩：${mappedFrom}；必须重新验收`);
         const pImg = pImagesCompressed.get(rel);
@@ -1180,6 +1315,9 @@ export function buildPreviewSite(options) {
       if (source.compression) {
         const productDir = join(scratch,'assets/product');
         const beforeCompress = fileHashes(productDir);
+        const isMultilingualEfSource = source.monolingualPreview !== true
+          && Array.isArray(source.binding.languages) && source.binding.languages.length > 1
+          && source.binding.approval?.kind === F_KIND;
         const origAssetManifestBytes = Object.hasOwn(beforeCompress, 'assets/manifest.json')
           ? readRegular(productDir, 'assets/manifest.json')
           : null;
@@ -1206,24 +1344,80 @@ export function buildPreviewSite(options) {
         const afterCompress = fileHashes(productDir);
         const mapping = {};
         const inPlaceProofs = {};
+        const localeVariantImages = {};
         for (const rel of Object.keys(beforeCompress)) {
           if (COMPRESSIBLE_IMAGE.test(rel)) {
             const target = rel.replace(COMPRESSIBLE_IMAGE, '.webp');
-            if (target !== rel && !Object.hasOwn(afterCompress, rel) && Object.hasOwn(afterCompress, target)) {
+            const isPTracked = Object.hasOwn(source.compression.pSourceFiles, 'page/' + rel);
+            if (isPTracked) {
+              if (target !== rel && !Object.hasOwn(afterCompress, rel) && Object.hasOwn(afterCompress, target)) {
+                mapping[rel] = target;
+                const pImg = source.compression.pImagesCompressed.get(target);
+                need(
+                  pImg && pImg.from === rel && afterCompress[target].bytes === pImg.bytes && afterCompress[target].sha256 === pImg.sha256,
+                  `重压图片产物与 P 报告记录不一致：${target}；必须重新验收`,
+                );
+              } else if (target === rel && Object.hasOwn(afterCompress, rel) && afterCompress[rel].sha256 !== beforeCompress[rel].sha256) {
+                mapping[rel] = rel;
+                need(!source.compression.pImagesKept.has(rel), `P 报告标记为 kept 的图片在构建期发生变动：${rel}；必须重新验收`);
+                const pImg = source.compression.pImagesCompressed.get(rel);
+                need(
+                  pImg && pImg.from === rel && afterCompress[rel].bytes === pImg.bytes && afterCompress[rel].sha256 === pImg.sha256,
+                  `原地压缩产物与 P 报告记录不一致：${rel}；必须重新验收`,
+                );
+                inPlaceProofs[rel] = {
+                  bytesBefore: beforeCompress[rel].bytes,
+                  sha256Before: beforeCompress[rel].sha256,
+                  bytes: afterCompress[rel].bytes,
+                  sha256: afterCompress[rel].sha256,
+                };
+              }
+            } else if (target !== rel && !Object.hasOwn(afterCompress, rel) && Object.hasOwn(afterCompress, target)) {
+              need(isMultilingualEfSource, `重压图片产物与 P 报告记录不一致：${target}；必须重新验收`);
+              need(
+                !Object.hasOwn(source.compression.pSourceFiles, 'page/' + rel)
+                && !Object.hasOwn(source.compression.pSourceFiles, 'page/' + target)
+                && !source.compression.pImagesCompressed.has(target)
+                && !source.compression.pImagesKept.has(rel)
+                && !source.compression.pImagesKept.has(target),
+                `外语变体重压图片与 P 基线报告冲突：${target}；必须重新验收`,
+              );
+              need(
+                afterCompress[target].bytes > 0
+                && afterCompress[target].bytes < beforeCompress[rel].bytes
+                && afterCompress[target].sha256 !== beforeCompress[rel].sha256
+                && isValidWebpBytes(readRegular(productDir, target)),
+                `外语变体重压图片未有效缩容或不是有效 WEBP：${target}；必须重新验收`,
+              );
               mapping[rel] = target;
-              const pImg = source.compression.pImagesCompressed.get(target);
-              need(
-                pImg && pImg.from === rel && afterCompress[target].bytes === pImg.bytes && afterCompress[target].sha256 === pImg.sha256,
-                `重压图片产物与 P 报告记录不一致：${target}；必须重新验收`,
-              );
+              localeVariantImages[target] = {
+                from: rel,
+                bytesBefore: beforeCompress[rel].bytes,
+                sha256Before: beforeCompress[rel].sha256,
+                bytes: afterCompress[target].bytes,
+                sha256: afterCompress[target].sha256,
+              };
             } else if (target === rel && Object.hasOwn(afterCompress, rel) && afterCompress[rel].sha256 !== beforeCompress[rel].sha256) {
-              mapping[rel] = rel;
-              need(!source.compression.pImagesKept.has(rel), `P 报告标记为 kept 的图片在构建期发生变动：${rel}；必须重新验收`);
-              const pImg = source.compression.pImagesCompressed.get(rel);
+              need(isMultilingualEfSource, `原地压缩产物与 P 报告记录不一致：${rel}；必须重新验收`);
               need(
-                pImg && pImg.from === rel && afterCompress[rel].bytes === pImg.bytes && afterCompress[rel].sha256 === pImg.sha256,
-                `原地压缩产物与 P 报告记录不一致：${rel}；必须重新验收`,
+                !source.compression.pImagesCompressed.has(rel)
+                && !source.compression.pImagesKept.has(rel),
+                `外语变体原地重压图片与 P 基线报告冲突：${rel}；必须重新验收`,
               );
+              need(
+                afterCompress[rel].bytes > 0
+                && afterCompress[rel].bytes < beforeCompress[rel].bytes
+                && isValidWebpBytes(readRegular(productDir, rel)),
+                `外语变体原地重压图片未有效缩容或不是有效 WEBP：${rel}；必须重新验收`,
+              );
+              mapping[rel] = rel;
+              localeVariantImages[rel] = {
+                from: rel,
+                bytesBefore: beforeCompress[rel].bytes,
+                sha256Before: beforeCompress[rel].sha256,
+                bytes: afterCompress[rel].bytes,
+                sha256: afterCompress[rel].sha256,
+              };
               inPlaceProofs[rel] = {
                 bytesBefore: beforeCompress[rel].bytes,
                 sha256Before: beforeCompress[rel].sha256,
@@ -1254,8 +1448,12 @@ export function buildPreviewSite(options) {
           }
         }
         const actualBytes = Object.values(afterCompress).reduce((sum, entry) => sum + entry.bytes, 0);
-        need(actualBytes <= source.compression.estimateBytes && actualBytes <= source.compression.budgetBytes,
-          'XD Site 重压结果超出 P 预估或预算：实际 ' + actualBytes + '，预估 ' + source.compression.estimateBytes + '，预算 ' + source.compression.budgetBytes);
+        const mappedTargets = new Map(Object.entries(mapping).map(([fromRel, toRel]) => [toRel, fromRel]));
+        const baselineBytes = computeBaselineProductBytes(afterCompress, mappedTargets, source.compression.pSourceFiles);
+        need(isMultilingualEfSource
+          ? baselineBytes <= source.compression.estimateBytes && actualBytes <= source.compression.budgetBytes
+          : actualBytes <= source.compression.estimateBytes && actualBytes <= source.compression.budgetBytes,
+          'XD Site 重压结果超出 P 预估或预算：实际 ' + actualBytes + '，基线 ' + baselineBytes + '，预估 ' + source.compression.estimateBytes + '，预算 ' + source.compression.budgetBytes);
         compressionEvidence = {
           pVersion: source.compression.pVersion,
           pReport: source.compression.pReportBody,
@@ -1264,6 +1462,7 @@ export function buildPreviewSite(options) {
           actualBytes,
           parameters:source.compression.parameters,
           mapping,
+          ...(Object.keys(localeVariantImages).length ? { localeVariantImages } : {}),
           ...(Object.keys(inPlaceProofs).length ? { inPlaceProofs } : {}),
           ...(Object.keys(textRewritePreserves).length ? { textRewritePreserves } : {}),
           ...(origAssetManifestBytes ? { assetManifestSource: origAssetManifestBytes.toString('utf8') } : {}),
