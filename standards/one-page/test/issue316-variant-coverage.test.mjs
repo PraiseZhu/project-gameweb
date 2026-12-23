@@ -202,12 +202,19 @@ test('#316 场景5：已展开 component-set 变体内部真实漏画仍被抓�
   const wrapper = usedVariant.nodes.find((node) => node.id === 'used-skip-host');
   wrapper.parentId = 'var-cs-used-a';
   wrapper.ancestorIds = ['cs-used', 'var-cs-used-a'];
+  // 组件集根自身带 role 且配置整集 asset 时，不得豁免变体内部漏画的无名原语。
+  used.nodes.push({
+    id: 'cs-used', name: 'set/cs-used', type: 'COMPONENT_SET', role: 'btn', scope: 'component-set:cs-used',
+    parentId: null, ancestorIds: [], status: 'unknown', box: box(0, 0, 100, 100),
+    parentBox: box(0, 0, 100, 100), pageBox: box(0, 0, 100, 100), style: solid,
+  });
+  const assets = [{ end: 'mobile', nodeId: 'cs-used', path: 'assets/cs-used.webp', box: box(0, 0, 100, 100), width: 100, height: 100 }];
   const unused = componentSet('cs-unused', ['a'], () => [{
     id: 'unused-inner', name: 'unused-inner', type: 'FRAME', status: 'skipped', why: 'art-fragment',
     box: box(0, 0, 30, 30), parentBox: box(0, 0, 30, 30), pageBox: box(0, 0, 30, 30), style: solid,
   }]);
   let error = null;
-  try { build([base, host], [used, unused]); } catch (caught) { error = caught; }
+  try { build([base, host], [used, unused], [], assets); } catch (caught) { error = caught; }
   assert.ok(error, '已展开变体内部漏画必须抛出');
   assert.match(error.message, /C2 覆盖核验失败/);
   assert.match(error.message, /used-miss-frame/);
@@ -234,4 +241,62 @@ test('#316 附加：外语专属变体宿主的 page 镜像后代不参与基础
   const built = build([base, host, mirror], [cs], relations);
   const manifestIds = htmlManifest(built).map((row) => row.nodeId);
   assert.ok(!manifestIds.includes('foreign-mirror'), '外语专属宿主不渲染，其镜像后代不进入矢量清单');
+});
+
+test('#316 场景7：已展开且进入 traced 的 component-set 矢量进入矢量清单，未渲染 page 镜像不在清单', () => {
+  const base = screen();
+  const host = {
+    id: 'sw-vec', scope: 'page', type: 'INSTANCE', role: 'switch', name: 'switch/vec', status: 'determined',
+    parentId: 'sec-1', ancestorIds: ['sec-1'], box: box(0, 0, 200, 200), parentBox: box(0, 0, 200, 200),
+    pageBox: box(0, 0, 200, 200),
+    pagination: {
+      kind: 'panels',
+      panels: [{ id: 'var-cs-vec-a', scope: 'component-set:cs-vec' }],
+    },
+  };
+  const mirror = vectorNode('vec-mirror', 'sw-vec', ['sec-1', 'sw-vec'], { name: 'vec-mirror' });
+  const cs = componentSet('cs-vec', ['a'], (value, rootId) => [
+    vectorNode('cs-vec-shape-' + value, rootId, ['cs-vec', rootId], { scope: 'component-set:cs-vec' }),
+  ]);
+  const built = build([base, host, mirror], [cs]);
+  const manifest = built.trace.vectorManifest ?? htmlManifest(built);
+  const row = manifest.find((item) => item.nodeId === 'cs-vec-shape-a');
+  assert.ok(row, '已展开变体矢量进入矢量清单，避免 HTML 有矢量但清单为空');
+  assert.ok(row.domId && built.files['cn.html'].includes('id="' + row.domId + '"'), '清单 row 携带存在于生成 HTML 的有效 domId');
+  assert.equal(row.output, 'inline-svg');
+  assert.equal(row.nonempty, true);
+  assert.ok(!manifest.some((item) => item.nodeId === 'vec-mirror'), '未渲染的 page 镜像节点不在矢量清单中');
+});
+
+test('#316 场景8：非 INSTANCE 的 switch 宿主走 variantPanels 展开时同口径登记，非 tab 镜像不误报且保留的 tab 子树漏画仍报错', () => {
+  const base = screen();
+  const host = {
+    id: 'sw-frame', scope: 'page', type: 'FRAME', role: 'switch', name: 'switch/frame', status: 'determined',
+    parentId: 'sec-1', ancestorIds: ['sec-1'], box: box(0, 0, 200, 200), parentBox: box(0, 0, 200, 200),
+    pageBox: box(0, 0, 200, 200),
+    pagination: { kind: 'panels', panels: [{ id: 'var-cs-frame-a', scope: 'component-set:cs-frame' }] },
+  };
+  const nonTabMiss = {
+    id: 'frame-non-tab-miss', name: 'frame-non-tab-miss', type: 'FRAME', scope: 'page', status: 'skipped', why: 'art-fragment',
+    parentId: 'sw-frame', ancestorIds: ['sec-1', 'sw-frame'], box: box(0, 0, 30, 30),
+    parentBox: box(0, 0, 30, 30), pageBox: box(0, 0, 30, 30), style: solid,
+  };
+  const cs = componentSet('cs-frame', ['a']);
+  assert.doesNotThrow(() => build([base, host, nonTabMiss], [cs]), '非 INSTANCE switch 宿主被跳过的非 tab 子节点不误报覆盖失败');
+  const tab = {
+    id: 'frame-tab', scope: 'page', type: 'INSTANCE', role: 'tab', name: 'tab/frame', status: 'determined',
+    parentId: 'sw-frame', ancestorIds: ['sec-1', 'sw-frame'], box: box(0, 0, 100, 30),
+    parentBox: box(0, 0, 100, 30), pageBox: box(0, 0, 100, 30),
+  };
+  const tabHostSkip = {
+    id: 'frame-tab-host-skip', scope: 'page', type: 'INSTANCE', role: 'btn', name: 'btn/frame-tab-skip', status: 'skipped', why: 'art-fragment',
+    parentId: 'frame-tab', ancestorIds: ['sec-1', 'sw-frame', 'frame-tab'], box: box(0, 0, 80, 30),
+    parentBox: box(0, 0, 80, 30), pageBox: box(0, 0, 80, 30),
+  };
+  const tabMiss = {
+    id: 'frame-tab-miss', name: 'frame-tab-miss', type: 'FRAME', scope: 'page', status: 'skipped', why: 'art-fragment',
+    parentId: 'frame-tab-host-skip', ancestorIds: ['sec-1', 'sw-frame', 'frame-tab', 'frame-tab-host-skip'],
+    box: box(0, 0, 20, 20), parentBox: box(0, 0, 20, 20), pageBox: box(0, 0, 20, 20), style: solid,
+  };
+  assert.throws(() => build([base, host, nonTabMiss, tab, tabHostSkip, tabMiss], [cs]), /C2 覆盖核验失败[^]*frame-tab-miss/);
 });

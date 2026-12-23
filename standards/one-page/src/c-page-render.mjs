@@ -408,7 +408,7 @@ function invisibleOperand(node) {
  * 从页面主体与每个弹窗根递归列出可见矢量（填充路径与 strokeGeometry / 纯描边）。
  * 不按名称过滤。output 为 inline-svg / file / missing。
  */
-export function collectVectorManifest(nodes, { end = null, language = null, assets, traced } = {}) {
+export function collectVectorManifest(nodes, { end = null, language = null, assets, traced, renderedVariantRoots } = {}) {
   const list = Array.isArray(nodes) ? nodes : [];
   const keyOf = ref;
   const known = new Set(list.map(keyOf));
@@ -420,13 +420,24 @@ export function collectVectorManifest(nodes, { end = null, language = null, asse
   }
   const rows = [];
   const seen = new Set();
+  const variantRootOf = (node) => {
+    if (!renderedVariantRoots?.size) return null;
+    if (!String(node?.scope ?? '').startsWith('component-set:')) return null;
+    if (node.type === 'COMPONENT' || node.type === 'COMPONENT_SET') return null;
+    return (node.ancestorIds ?? []).find((aid) => renderedVariantRoots.has(ref({ scope: node.scope, id: aid }))) ?? null;
+  };
+  const isExpandedVariantNode = (node) => Boolean(variantRootOf(node));
   const visit = (node, modal, host) => {
     if (!node || seen.has(keyOf(node))) return;
     seen.add(keyOf(node));
     if (host && invisibleOperand(node)) return;
-    const here = node.role === 'modal' ? node : modal;
+    const hostModal = modal ?? (() => {
+      const rootId = variantRootOf(node);
+      return rootId ? renderedVariantRoots.get(ref({ scope: node.scope, id: rootId })) ?? null : null;
+    })();
+    const here = node.role === 'modal' ? node : hostModal;
     const operand = host && compositeOperand(node, assets);
-    if (!operand && vectorNodeVisible(node)) {
+    if (!operand && vectorNodeVisible(node, isExpandedVariantNode(node))) {
       const markup = shapeArt(node);
       const painted = vectorMarkupPainted(markup);
       const file = node.exportPath || node.asset?.path || null;
@@ -973,7 +984,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     // issue #316：记录本次渲染中变体展开实际取代的 page 作用域宿主及其仍保留的直子 tab，
     // 以及实际展开的 component-set 变体根，供 #245 覆盖核验精确豁免镜像后代。
     const variantReplacedHosts = new Map();
-    const renderedVariantRoots = new Set();
+    const renderedVariantRoots = new Map();
     const inventory = inventories[end];
     const { visible: available, resolve: resolveNode } = c2NodeView(inventory, baseLanguage);
     const assets = new Map(manifest.assets.filter((item) => item.end === end).map((item) => [item.nodeId, item]));
@@ -981,6 +992,18 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     const nodes = [...productNodes, ...(inventory.attachments?.componentSets ?? []).flatMap((part) => part.nodes)];
     const byRef = new Map(nodes.map((node) => [ref(node), node]));
     const originOf = (node) => byRef.get(ref({ id: node.parentId, scope: node.scope }));
+    const enclosingModal = (node) => {
+      const seen = new Set();
+      for (let current = node; current && !seen.has(current); current = originOf(current)) {
+        if (current.role === 'modal') return current;
+        seen.add(current);
+      }
+      return null;
+    };
+    const markRenderedVariantRoot = (variantRoot, hostNode) => {
+      const key = ref(variantRoot);
+      if (!renderedVariantRoots.has(key)) renderedVariantRoots.set(key, enclosingModal(hostNode) ?? null);
+    };
     const isVariantPanel = (target) => Boolean(target && String(target.scope || '').startsWith('component-set:'));
     const visualOnly = (item, owner, pool) => {
       // 宿主按钮本身已被 button-artwork 整颗栅格化导出（社媒按钮、年龄按钮这类位图
@@ -1927,7 +1950,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         const sets = inventory.attachments?.componentSets ?? [];
         const embeddedTabDomByPanel = new Map();
         const htmlPanels = variantPanels.map((variantRoot, vIndex) => {
-          renderedVariantRoots.add(ref(variantRoot));
+          markRenderedVariantRoot(variantRoot, node);
           const panelId = slug(end, variantRoot);
           const cs = sets.find((item) => 'component-set:' + item.id === variantRoot.scope);
           const variant = cs?.variants?.find((item) => item.id === variantRoot.id);
@@ -1992,11 +2015,9 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       let inside;
       if (whole || node.role === 'sec' || isVariantSwapped || splitDialog) inside = '';
       else if (variantPanels.length) {
-        if (node.type === 'INSTANCE') {
-          const keptTabs = panelsEmbedTabs ? [] : children.filter((child) => child.role === 'tab');
-          variantReplacedHosts.set(ref(node), keptTabs.length ? new Set(keptTabs.map((child) => child.id)) : null);
-        }
-        inside = (panelsEmbedTabs ? '' : renderChildren(children.filter((child) => child.role === 'tab'))) + renderVariantPanels();
+        const keptTabs = panelsEmbedTabs ? [] : children.filter((child) => child.role === 'tab');
+        variantReplacedHosts.set(ref(node), keptTabs.length ? new Set(keptTabs.map((child) => child.id)) : null);
+        inside = (panelsEmbedTabs ? '' : renderChildren(keptTabs)) + renderVariantPanels();
       } else if (variantTabPanels.length && node.type === 'INSTANCE') {
         variantReplacedHosts.set(ref(node), null);
         inside = '';
@@ -2119,7 +2140,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         const plan = variantPlan(inventory, node, request.property, request.wanted, end);
         const draw = (variant, overlay) => {
           const root = variant.nodes.find((item) => item.id === variant.id);
-          if (root) renderedVariantRoots.add(ref(root));
+          if (root) markRenderedVariantRoot(root, node);
           const suffix = '-' + id;
           const art = assets.get(variant.id);
           const vChildren = root ? collectChildren(root, variant.nodes) : [];
@@ -2337,12 +2358,16 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       // 仍在同作用域渲染的 tab 子树内节点除外。
       if (replacedByVariantExpansion(node)) continue;
       // 豁免只认页内栅格化宿主；组件集整集 asset 是变体底图后备，不代表内部原语已覆盖。
-      // 已展开变体根内部只认同作用域、同父或自带 role 的栅格化宿主（与 collectChildren 一致）。
+      // 已展开变体根内部只认同作用域、同父或自带 role 的栅格化宿主（与 collectChildren 一致），
+      // 且组件集根自身（含带 role 的 COMPONENT_SET 整集 asset）不得豁免变体内部原语。
+      const componentSetId = isComponentSet ? String(node.scope ?? '').slice('component-set:'.length) : '';
       if ((node.ancestorIds ?? []).some((aid) => {
         if (!coveredAssetIds.has(aid)) return false;
         if (!isComponentSet) return !String(nodes.find((entry) => entry.id === aid)?.scope ?? '').startsWith('component-set:');
+        if (aid === componentSetId) return false;
         const owner = byRef.get(ref({ scope: node.scope, id: aid }));
-        return Boolean(owner) && (Boolean(owner.role) || aid === node.parentId);
+        if (!owner || owner.type === 'COMPONENT_SET') return false;
+        return Boolean(owner.role) || aid === node.parentId;
       })) continue;
       const style = node.style ?? {};
       const hasFill = (style.fills ?? []).some((fill) => fill.visible !== false
@@ -2354,7 +2379,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         + (hasStroke ? (hasFill ? '+' : '') + '描边' : '') + '）');
     }
     if (coverageMisses.length) throw new Error('C2 覆盖核验失败：可见但未渲染的节点 ' + end + '：\n  ' + coverageMisses.join('\n  '));
-    vectorManifest.push(...collectVectorManifest(nodes, { end, language: baseLanguage, assets, traced }));
+    vectorManifest.push(...collectVectorManifest(nodes, { end, language: baseLanguage, assets, traced, renderedVariantRoots }));
     return '<div class="device" data-device="' + end + '">' + fixed + screens + '</div>';
   }).join('\n');
   const fontVariables = [...fontVariableValues].map(([alias, value]) => '--' + alias + ':' + value + ';').join('');

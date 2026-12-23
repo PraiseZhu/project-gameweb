@@ -2704,14 +2704,14 @@ export async function readVectorFacts(page, manifest, options = {}) {
     const screen = host?.closest('[data-screen]');
     const offscreen = Boolean(screen && !screen.classList.contains('is-current') && !modal);
     const opened = !row.modalId || Boolean(modal && !modal.hidden);
+    const hiddenOverlayAncestor = host?.parentElement?.closest('[data-overlay]:not([data-menu])[hidden]') ?? null;
+    const ancestor = host?.parentElement?.closest('[hidden],[inert]') ?? null;
+    const hiddenAncestor = Boolean(
+      ancestor
+      && !ancestor.matches('[data-overlay]:not([data-menu])')
+      && (!hiddenOverlayAncestor || hiddenOverlayAncestor === modal),
+    );
     if (row.output === 'file') {
-      const hiddenOverlayAncestor = host?.parentElement?.closest('[data-overlay]:not([data-menu])[hidden]') ?? null;
-      const ancestor = host?.parentElement?.closest('[hidden],[inert]') ?? null;
-      const hiddenAncestor = Boolean(
-        ancestor
-        && !ancestor.matches('[data-overlay]:not([data-menu])')
-        && (!hiddenOverlayAncestor || hiddenOverlayAncestor === modal),
-      );
       const img = host?.matches?.('img') ? host : (host?.querySelector('img.art,img.cover,img.raster-art,img') ?? null);
       const box = (img ?? host)?.getBoundingClientRect();
       const src = img?.getAttribute('src')?.trim() || '';
@@ -2765,7 +2765,7 @@ export async function readVectorFacts(page, manifest, options = {}) {
     const transparent = !shape || ((fill == null || fill === 'none' || fill === 'transparent') && (stroke == null || stroke === 'none' || stroke === 'transparent'));
     const box = (svg ?? host)?.getBoundingClientRect();
     const visible = Boolean(host && host.checkVisibility({ visibilityProperty: true }) && box && (box.width > 0 || box.height > 0));
-    return { nodeId: row.nodeId, domId: row.domId ?? host?.id ?? null, modalId: row.modalId ?? null, present: Boolean(host), transparent, visible, dormant, opened, offscreen };
+    return { nodeId: row.nodeId, domId: row.domId ?? host?.id ?? null, modalId: row.modalId ?? null, present: Boolean(host), transparent, visible, dormant: Boolean(dormant || hiddenAncestor), hiddenAncestor, opened, offscreen };
   })), { rows: manifest ?? [], waitMs: timeoutMs });
 }
 
