@@ -92,6 +92,8 @@ export function obligationMemberRefs(row) {
 
 export function deriveObligations({ inventories, scope, config = {}, upstream = {}, frozenPackSha256 = null }) {
   const obligations = [];
+  const baseLanguage = scope.baseLanguage ?? 'cn';
+  const storeEffectiveLangs = (langs) => (Array.isArray(langs) && langs.length > 0 && !langs.includes(baseLanguage) ? langs : undefined);
   // 主体及祖先链（含扁平页实例宿主 I<owner>;<leaf>、组件集根、证据引用的宿主/面板）
   // 的有效语言集合 = 所有已声明 langs 的交集；无任何声明返回 undefined，保持旧快照不变。
   const effectiveLangsFor = (nodeLike, byId, evidence) => {
@@ -187,7 +189,8 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
       } else {
         effectiveLangs = effectiveLangsFor(node, byId, evidence);
       }
-      if (effectiveLangs) evidence = { ...evidence, effectiveLangs };
+      const storedLangs = storeEffectiveLangs(effectiveLangs);
+      if (storedLangs) evidence = { ...evidence, effectiveLangs: storedLangs };
       const id = kind + ':' + sha256Hex([end,subject,discriminator]).slice(0,24);
       const confirmation = config.dataContract?.obligations?.[id];
       const basis = sha256Hex({scopeVersion:scope.scopeVersion,kind,end,subject,evidence});
@@ -672,26 +675,29 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
       const variantRefs = group.map((item) => item.row.id).sort();
       if (languages.length === 1) {
         const language = languages[0];
+        const langSets = subjects.map((member) => {
+          const result = effectiveLangsFor(lookupId.get(member.id) ?? member, lookupId, null);
+          return result === undefined ? null : result;
+        });
+        let manualEffectiveLangs;
+        if (langSets.every((set) => set !== null)) {
+          const union = LANG_CODES.filter((code) => langSets.some((set) => set.includes(code)));
+          manualEffectiveLangs = storeEffectiveLangs(union);
+        }
+        const evidence = { key, source: row0.subject, identity: language, social: false, ambiguous: false, testUrl: false,
+          urlDigest: sha256Hex(null), validLanguages: LANG_CODES,
+          via: 'manual-locale', variantAction: variantRefs[0], variantActions: variantRefs, manualLocale: true,
+          ...(manualEffectiveLangs ? { effectiveLangs: manualEffectiveLangs } : {}),
+          instances: subjects };
+        const basisEvidence = { via: 'manual-locale', variantAction: variantRefs,
+          ...(manualEffectiveLangs ? { effectiveLangs: manualEffectiveLangs } : {}) };
         obligations.push({
           id: 'language-action' + ':' + sha256Hex([row0.end, subject, null]).slice(0, 24),
           kind: 'language-action', end: row0.end,
           screen: screen ? { id: screen.id, scope: screen.scope ?? 'page' } : row0.screen ?? null,
           subject, status: 'determined',
-          basis: sha256Hex({ scopeVersion: scope.scopeVersion, kind: 'language-action', end: row0.end, subject,
-            evidence: { via: 'manual-locale', variantAction: variantRefs, ...(() => {
-              const map = new Map(allNodesOf(inventory).map((node) => [node.id, node]));
-              const langs = effectiveLangsFor(subject, map, { instances: subjects, variantActions: variantRefs.map((id) => ({ id, scope: row0.subject?.scope ?? 'page' })) });
-              return langs ? { effectiveLangs: langs } : {};
-            })() } }),
-          evidence: { key, source: row0.subject, identity: language, social: false, ambiguous: false, testUrl: false,
-            urlDigest: sha256Hex(null), validLanguages: LANG_CODES,
-            via: 'manual-locale', variantAction: variantRefs[0], variantActions: variantRefs, manualLocale: true,
-            ...(() => {
-              const map = new Map(allNodesOf(inventory).map((node) => [node.id, node]));
-              const langs = effectiveLangsFor(subject, map, { instances: subjects, variantActions: variantRefs.map((id) => ({ id, scope: row0.subject?.scope ?? 'page' })) });
-              return langs ? { effectiveLangs: langs } : {};
-            })(),
-            instances: subjects },
+          basis: sha256Hex({ scopeVersion: scope.scopeVersion, kind: 'language-action', end: row0.end, subject, evidence: basisEvidence }),
+          evidence,
           contract: { key, url: null, language },
         });
       } else {

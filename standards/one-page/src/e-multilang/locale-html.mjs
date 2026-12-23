@@ -25,6 +25,7 @@ export function localeHiddenNodes({ byEnd, meta, lang, scopeLanguages }) {
   const targets = scopeLanguages ?? null;
   const hiddenNodes = new Set();
   const triggers = new Map(); // modalNodeKey -> [triggerNode]
+  const LANG_GATE_ROLES = new Set(['btn', 'hot', 'grp', 'dropmenu']);
   for (const end of meta.ends) {
     for (const node of byEnd[end].values()) {
       if (Array.isArray(node.hiddenInLocales) && node.hiddenInLocales.length) {
@@ -42,9 +43,10 @@ export function localeHiddenNodes({ byEnd, meta, lang, scopeLanguages }) {
         && Array.isArray(node.langs) && node.langs.length === 1 && node.langs[0] === meta.baseLanguage) {
         hiddenNodes.add(end + ':' + node.id);
       }
-      // 通用 @lang 出现语言门：listing 清单中带 langs 的节点（含祖先链）在未命中
-      // 当前语种时走 hidden+inert 隐藏通道，一律由 e-check absentFacts 按「不该出现」核验。
-      if (Array.isArray(node.langs) && node.langs.length && !node.langs.includes(lang)) {
+      // 通用 @lang 出现语言门：只作用于 @lang 适用角色（btn/hot/grp/dropmenu）。
+      // img/ 语言换图实例的 langs 来自 A8 lang 轴变体，不是 A11 显隐门，绝不能隐藏。
+      if (LANG_GATE_ROLES.has(node.role)
+        && Array.isArray(node.langs) && node.langs.length && !node.langs.includes(lang)) {
         hiddenNodes.add(end + ':' + node.id);
       }
       const action = node.action;

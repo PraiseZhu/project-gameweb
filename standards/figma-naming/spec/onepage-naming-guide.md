@@ -329,7 +329,7 @@ dropmenu/语言菜单（组件集）
 依据：前缀总表 / §二、§三。
 
 <a id="scene-languages"></a>
-### D · 多语言三招：换单图、换整组、只限制独立入口出现
+### D · 多语言三招：换单图、换整组、只限制指定语言出现（btn/、hot/、grp/、dropmenu/ 支持 @lang）
 
 ```text
 ① 同位置换图：img 组件集 + lang 变体
@@ -342,7 +342,7 @@ img/标题图（组件集）
 ├─ lang=cn → btn/预约@go=modal/预约
 └─ lang=en → btn/了解更多@link=details
 
-③ 仅特定语言才出现：btn/、hot/、grp/、dropmenu/ 上写 @lang
+③ 仅特定语言才出现：btn/、hot/、grp/、dropmenu/ 上写 @lang（dropmenu/ 仅此一个参数）
 btn/地区提示@go=modal/地区提示@lang=cn,tw
 ```
 

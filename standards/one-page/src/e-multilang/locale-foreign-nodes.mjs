@@ -110,6 +110,26 @@ function descendantsOf(nodeId, nodes) {
 
 function indexPool(root, nodes, lang) {
   const pool = [root, ...descendantsOf(root.id, nodes).filter((node) => node.id !== root.id)];
+  const byId = new Map(pool.map((node) => [node.id, node]));
+  const langExcluded = (node) => Array.isArray(node?.langs) && node.langs.length > 0 && !node.langs.includes(lang);
+  const chainVisible = (node) => {
+    const seen = new Set();
+    let current = node;
+    while (current && current.id && !seen.has(current.id)) {
+      seen.add(current.id);
+      if (current.id !== root.id) {
+        if (!visible(current) || langExcluded(current)) return false;
+      }
+      if (current.id === root.id) break;
+      current = current.parentId ? byId.get(current.parentId) : null;
+    }
+    return true;
+  };
+  const visibleIds = new Set();
+  for (const node of pool) {
+    if (node.id === root.id) { if (visible(root)) visibleIds.add(node.id); }
+    else if (chainVisible(node)) visibleIds.add(node.id);
+  }
   const byParent = new Map();
   for (const node of pool) {
     if (node.id === root.id) continue;
@@ -117,12 +137,28 @@ function indexPool(root, nodes, lang) {
     list.push(node);
     byParent.set(node.parentId, list);
   }
-  const ordered = (parentId) => (byParent.get(parentId) ?? []).filter((node) => visibleFor(node, lang))
+  const isVisible = (node) => visibleIds.has(node.id);
+  const ordered = (parentId) => (byParent.get(parentId) ?? []).filter(isVisible)
     .sort((a, b) => (a.orderKey ?? '').localeCompare(b.orderKey ?? '')
       || (a.pageBox?.y ?? a.box?.y ?? 0) - (b.pageBox?.y ?? b.box?.y ?? 0)
       || (a.pageBox?.x ?? a.box?.x ?? 0) - (b.pageBox?.x ?? b.box?.x ?? 0));
-  const allVisible = () => pool.filter((node) => node.id !== root.id && visibleFor(node, lang));
-  return { pool, ordered, allVisible };
+  const allVisible = () => pool.filter((node) => node.id !== root.id && isVisible(node));
+  const excludedExportIds = (ownerId) => {
+    const ids = new Set();
+    for (const node of allVisible()) {
+      if (!(node.ancestorIds ?? []).includes(ownerId)) continue;
+      if (node.type === 'TEXT' || node.role === 'copy') ids.add(node.id);
+    }
+    for (const node of pool) {
+      if (node.id === ownerId || !(node.ancestorIds ?? []).includes(ownerId)) continue;
+      if (!langExcluded(node)) continue;
+      const parent = byId.get(node.parentId);
+      const parentVisible = parent && (parent.id === root.id ? visible(root) : isVisible(parent));
+      if (parentVisible) ids.add(node.id);
+    }
+    return [...ids];
+  };
+  return { pool, byId, ordered, allVisible, excludedExportIds, langExcluded, isVisible };
 }
 
 function cssLen(px, fixUnit) {
@@ -208,7 +244,7 @@ function textStyle(node, fixUnit, fontFamily) {
   if (typeof text.fontWeight === 'number') parts.push('font-weight:' + text.fontWeight);
   if (fontFamily) parts.push('font-family:' + fontFamily + ',sans-serif');
   const ink = text.color ?? nodeFills(node).find((fill) => fill.type === 'SOLID')?.color;
-  const color = colorCss(ink);
+  const color = colorCss(ink, node.text?.color?.opacity ?? ink?.opacity ?? 1);
   if (color) parts.push('color:' + color);
   if (text.align === 'CENTER') parts.push('text-align:center');
   else if (text.align === 'RIGHT') parts.push('text-align:right');
@@ -414,9 +450,6 @@ function renderSubtree({ root, nodes, containerId, originBox, ctx, ownerNode, va
     return `<span class="copy foreign-injected" id="${id}" data-foreign-text-node="${esc(node.id)}">${esc(text)}</span>`;
   };
 
-  const visibleTextIds = (ownerId) => index.allVisible().filter((node) => (node.ancestorIds ?? []).includes(ownerId)
-    && (node.type === 'TEXT' || node.role === 'copy')).map((node) => node.id);
-
   const renderTextOnly = (ownerId, parentDomId, origin) => {
     let html = '';
     for (const node of index.allVisible()) {
@@ -464,8 +497,8 @@ function renderSubtree({ root, nodes, containerId, originBox, ctx, ownerNode, va
         const style = ['display:block;padding:0;border:0;background:none;font:inherit;color:inherit;text-align:left;cursor:pointer;overflow:visible;'];
         let inner = '';
         if (paint.imageNeeded) {
-          const textIds = visibleTextIds(node.id);
-          const image = createImagePlan(node, ctx, textIds.length ? textIds : null);
+          const excludeIds = index.excludedExportIds(node.id);
+          const image = createImagePlan(node, ctx, excludeIds.length ? excludeIds : null);
           if (image) inner += `<img class="foreign-art foreign-art-fill" alt="" src="${image.token}">`;
           inner += renderTextOnly(node.id, id, box);
         } else {
@@ -481,8 +514,8 @@ function renderSubtree({ root, nodes, containerId, originBox, ctx, ownerNode, va
       if (!children.length && !paint.hasPaint && !isVisualRole) continue;
       const id = subDomId(parentDomId, node);
       if (paint.imageNeeded) {
-        const textIds = visibleTextIds(node.id);
-        const image = createImagePlan(node, ctx, textIds.length ? textIds : null);
+        const excludeIds = index.excludedExportIds(node.id);
+        const image = createImagePlan(node, ctx, excludeIds.length ? excludeIds : null);
         if (!image && !children.length) continue;
         rules.push(rectRule(ctx.tag, id, box, origin, ctx.fixUnit, 'pointer-events:none'));
         rules.push(`html[lang="${ctx.tag}"] #${id}>.foreign-art-fill{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}`);
@@ -535,13 +568,10 @@ function computeHost({ node, meta, end, inventory }) {
   return { hostDomId: host.trace.domId, hostIsScreen, hostBox, fixUnit, hostRole: host.trace.role };
 }
 
-function renderRootPaint({ root, id, box, ctx, paint, rulePrefix, fillRulePrefix }) {
+function renderRootPaint({ root, ctx, paint, index }) {
   if (paint.imageNeeded) {
-    const textIds = [];
-    const nodes = allNodesOf(ctx.inventory).filter((item) => (item.ancestorIds ?? []).includes(root.id) && visibleFor(item, ctx.lang)
-      && (item.type === 'TEXT' || item.role === 'copy'));
-    for (const item of nodes) textIds.push(item.id);
-    const image = createImagePlan(root, ctx, textIds.length ? textIds : null);
+    const excludeIds = index.excludedExportIds(root.id);
+    const image = createImagePlan(root, ctx, excludeIds.length ? excludeIds : null);
     const html = image ? `<img class="foreign-art foreign-art-fill" alt="" src="${image.token}">` : '';
     return { css: '', html, image };
   }
@@ -608,7 +638,9 @@ export function planForeignNodes({
       const toggleId = domId + '-toggle';
       const panelId = domId + '-expanded';
       // 先登记 on 变体内的 dyn/ 目标（按子节点 domId），供 menu-select 动作接线与点击验证。
-      const onVisible = descendantsOf(on.root.id, on.nodes).filter((item) => visibleFor(item, lang));
+      const offIndex = indexPool(off.root, off.nodes, lang);
+      const onIndex = indexPool(on.root, on.nodes, lang);
+      const onVisible = onIndex.allVisible();
       for (const dyn of onVisible.filter((item) => item.role === 'dyn')) {
         const dynId = subDomId(panelId, dyn);
         ctx.dynDomIds.push(dynId);
@@ -617,15 +649,13 @@ export function planForeignNodes({
       }
       const offPaint = nodePaint(off.root, host.fixUnit);
       const onPaint = nodePaint(on.root, host.fixUnit);
-      const offRootDomId = toggleId;
-      const offRootPaint = renderRootPaint({ root: off.root, id: offRootDomId, box: offBox, ctx, paint: offPaint,
-        rulePrefix: `html[lang="${tag}"] #${toggleId}`, fillRulePrefix: `html[lang="${tag}"] #${toggleId}` });
+      const offRootPaint = renderRootPaint({ root: off.root, ctx, paint: offPaint, index: offIndex });
       const offRender = offPaint.imageNeeded
         ? { html: offRootPaint.html, rules: [], optionActions: [] }
         : renderSubtree({ root: off.root, nodes: off.nodes, containerId: toggleId, originBox: offBox,
             ctx, ownerNode: node, variantRootId: off.variant.id });
       if (offPaint.imageNeeded) {
-        offRender.html += [...indexPool(off.root, off.nodes, lang).allVisible()]
+        offRender.html += offIndex.allVisible()
           .filter((item) => item.type === 'TEXT' || item.role === 'copy').map((item) => {
             const tbox = boxOf(item);
             if (!tbox) return '';
@@ -634,10 +664,9 @@ export function planForeignNodes({
             return `<span class="copy foreign-injected" id="${tid}" data-foreign-text-node="${esc(item.id)}">${esc(translate(item))}</span>`;
           }).join('');
       }
-      const onRootPaint = renderRootPaint({ root: on.root, id: panelId, box: onBox, ctx, paint: onPaint,
-        rulePrefix: `html[lang="${tag}"] #${panelId}`, fillRulePrefix: `html[lang="${tag}"] #${panelId}` });
+      const onRootPaint = renderRootPaint({ root: on.root, ctx, paint: onPaint, index: onIndex });
       const onRender = onPaint.imageNeeded
-        ? { html: onRootPaint.html + [...indexPool(on.root, on.nodes, lang).allVisible()]
+        ? { html: onRootPaint.html + onIndex.allVisible()
             .filter((item) => item.type === 'TEXT' || item.role === 'copy').map((item) => {
               const tbox = boxOf(item);
               if (!tbox) return '';
@@ -656,7 +685,6 @@ export function planForeignNodes({
       nodeRules.push(`html[lang="${tag}"] #${domId}>.menu-toggle>.foreign-art-fill{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}`);
       if (onPaint.css) nodeRules.push(`html[lang="${tag}"] #${panelId}{${onPaint.css}}`);
       nodeRules.push(`html[lang="${tag}"] #${panelId}>.foreign-art-fill{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}`);
-      if (offPaint.imageNeeded) nodeRules.push(`html[lang="${tag}"] #${domId}>.menu-toggle>.foreign-art-fill{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}`);
       rules.push(...offRender.rules, ...onRender.rules);
       html = `<div class="module ${domId}" id="${domId}" data-role="dropmenu" data-foreign-lang-node="${esc(node.id)}" data-foreign-langs="${esc(node.langs.join(','))}">`
         + `<button class="menu-toggle" type="button" data-action id="${toggleId}" aria-expanded="false" aria-controls="${panelId}" aria-label="${esc(node.label || node.name || 'menu')}">${offRender.html}</button>`
@@ -670,12 +698,12 @@ export function planForeignNodes({
       let render;
       let rootPaintCss = paint.css;
       if (paint.imageNeeded) {
-        const textIds = pool.filter((item) => item.id !== node.id && visibleFor(item, lang)
-          && (item.type === 'TEXT' || item.role === 'copy')).map((item) => item.id);
-        const image = createImagePlan(node, ctx, textIds.length ? textIds : null);
+        const rootIndex = indexPool(node, pool, lang);
+        const excludeIds = rootIndex.excludedExportIds(node.id);
+        const image = createImagePlan(node, ctx, excludeIds.length ? excludeIds : null);
         rootPaintCss = '';
         const inner = (image ? `<img class="foreign-art foreign-art-fill" alt="" src="${image.token}">` : '')
-          + pool.filter((item) => item.id !== node.id && visibleFor(item, lang) && (item.type === 'TEXT' || item.role === 'copy'))
+          + rootIndex.allVisible().filter((item) => item.type === 'TEXT' || item.role === 'copy')
             .map((item) => {
               const tbox = boxOf(item);
               if (!tbox) return '';
@@ -881,7 +909,7 @@ export function auditForeignObligations({ b3, lang, foreignNodes, config, meta, 
       continue;
     }
     const browserPass = browserFacts.some((fact) => fact.lang === lang && fact.nodeId === outer.nodeId && fact.status === 'pass'
-      && (!option || !fact.options || fact.options.includes(option.nodeId) || fact.options.length === 0));
+      && (!option || (Array.isArray(fact.options) && fact.options.includes(option.nodeId))));
     if (!browserPass) {
       results.push({ id: row.id, kind: row.kind, status: 'fail', reason: '缺真浏览器验收通过记录' });
       continue;
@@ -927,7 +955,9 @@ export async function verifyLocaleForeignNodes(browser, root, locale) {
             return Boolean(el?.classList.contains('is-current') && !el.hidden && !el.inert && el.getClientRects().length);
           }, screenDomId);
           if (await isCurrent()) return;
-          for (let attempt = 0; attempt < 12; attempt++) {
+          const screenCount = await page.locator('[data-device="' + end + '"] [data-screen]').count();
+          const maxAttempts = Math.max(screenCount + 2, 4);
+          for (let attempt = 0; attempt < maxAttempts; attempt++) {
             await page.keyboard.press('PageDown');
             await page.waitForTimeout(120);
             if (await isCurrent()) return;
@@ -1053,9 +1083,22 @@ export async function verifyLocaleForeignNodes(browser, root, locale) {
                 status: 'pass', options: optionNodeIds, selected: selectedId });
             } else {
               const buttonOptions = record.options ?? [];
-              for (const option of buttonOptions.filter((item) => item.actionType && item.actionType !== 'open-link')) {
-                if (option.actionType === 'open-modal' && option.expectedTarget) {
-                  await page.locator('#' + option.domId).click();
+              await page.evaluate(() => {
+                window.__foreignOpened = [];
+                window.open = (...args) => { window.__foreignOpened.push(String(args[0])); return null; };
+              });
+              for (const option of buttonOptions.filter((item) => item.actionType)) {
+                await page.evaluate(() => { window.__foreignOpened = []; });
+                await page.locator('#' + option.domId).click();
+                await page.waitForTimeout(60);
+                if (option.actionType === 'open-link') {
+                  const opened = await page.evaluate(() => window.__foreignOpened ?? []);
+                  if (!opened.length) throw new Error('外语按钮 open-link 未触发跳转/动作：' + option.domId);
+                  const expected = option.expectedTarget;
+                  if (expected && !opened.some((url) => url === expected || url.endsWith('/' + expected) || url.includes(expected))) {
+                    throw new Error('外语按钮跳转目标不符：期望 ' + expected + ' 实际 ' + opened.join(','));
+                  }
+                } else if (option.actionType === 'open-modal' && option.expectedTarget) {
                   await page.locator('#' + option.expectedTarget).waitFor({ state: 'visible', timeout: 3000 });
                   await page.keyboard.press('Escape');
                   await page.waitForTimeout(60);

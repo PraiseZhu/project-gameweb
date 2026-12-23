@@ -971,7 +971,7 @@ export async function runEBuild(options = {}) {
     write(scratch, E_STAGE, json(buildStageRecord({ stage:'E', round, inputs, result:'pass',
       output:{ kind:E_KIND, version, path:E_MANIFEST, digest:byteDigest(manifest) }, tools:[{ name:'e:build', version:E_SCHEMA, result:'pass' }] })));
     const verified = checkEEntry(join(scratch, E_STAGE), { expectedStage:'E', expectedOutputVersion:version, scopeVersion:options.scopeVersion, beforePublish:true,
-      check: options.check, targets });
+      check: options.check, b3, targets });
     need(verified.ok, verified.reason);
     const pack = join(root, 'e.r' + round);
     options.beforePublish?.(join(pack,E_STAGE),readRegular(scratch,E_STAGE));

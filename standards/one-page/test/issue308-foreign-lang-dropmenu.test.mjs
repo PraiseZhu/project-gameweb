@@ -53,19 +53,22 @@ from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.ttGlyphPen import TTGlyphPen
 
 def noisy(path, w, h, phase):
+    img = Image.new('RGB', (w, h), (int(40 + phase * 3) % 255, int(80 + phase * 5) % 255, int(120 + phase * 7) % 255))
+    img.save(path, 'PNG')
+def noisy_large(path, w, h, phase):
     img = Image.new('RGB', (w, h))
     img.putdata([(
-        int(128 + 110 * math.sin((x + phase) / 6.0) * math.cos((y + phase) / 7.0)),
-        int(128 + 110 * math.cos((x + y + phase) / 9.0)),
-        int(128 + 110 * math.sin((x - y + phase) / 5.0)),
+        int(128 + 110 * math.sin((x + phase) / 12.0) * math.cos((y + phase) / 14.0)),
+        int(128 + 110 * math.cos((x + y + phase) / 18.0)),
+        int(128 + 110 * math.sin((x - y + phase) / 10.0)),
     ) for y in range(h) for x in range(w)])
     img.save(path, 'PNG')
-noisy(sys.argv[2], 400, 300, 0.0)
+noisy_large(sys.argv[2], 1200, 900, 0.0)
 noisy(sys.argv[3], 400, 300, 17.0)
 noisy(sys.argv[4], 120, 120, 33.0)
 noisy(sys.argv[5], 240, 160, 51.0)
 
-chars = sorted(set([chr(c) for c in range(0x20, 0x7F)] + list('首页金币外语模块说明日本語簡繁體公開予定コピーしました选项当前显示第二屏图按钮专属简中文字外语按钮')))
+chars = sorted(set([chr(c) for c in range(0x20, 0x7F)] + list('首页金币外语模块说明日本語簡繁體公開予定コピーしました选项当前显示第二屏图按钮专属简中文字外语按钮弹窗链')))
 fb = FontBuilder(1000, isTTF=True)
 glyphs = ['.notdef'] + ['u%04X' % ord(c) for c in chars]
 fb.setupGlyphOrder(glyphs)
@@ -95,7 +98,7 @@ function makeDocument() {
     type: 'TEXT', characters: '首页', style: { fontFamily: 'Fixture Sans', fontWeight: 400, fontSize: 44, lineHeightPx: 60 },
     fills: [{ type: 'SOLID', color: { r: 0.1, g: 0.1, b: 0.1 } }],
   });
-  const baseImg = node('40:4', 'img/主图', 100, 100, 400, 300, [], {
+  const baseImg = node('40:4', 'img/主图', 100, 100, 1200, 900, [], {
     type: 'RECTANGLE', fills: [{ type: 'IMAGE', imageRef: 'img-main', visible: true }],
   });
   const baseCnText = node('40:10', '首页', 100, 520, 400, 50, [], {
@@ -112,7 +115,17 @@ function makeDocument() {
   const foreignImg = node('40:7', 'img/外语图', 620, 120, 400, 300, [], {
     type: 'RECTANGLE', fills: [{ type: 'IMAGE', imageRef: 'img-foreign', visible: true }],
   });
-  const foreignGrp = node('40:6', 'grp/外语模块@lang=en', 600, 100, 500, 420, [foreignImg, foreignCopy], {
+  const linkText = node('40:15', '外链文字', 630, 490, 140, 40, [], {
+    type: 'TEXT', characters: '金币', style: { fontFamily: 'Fixture Sans', fontWeight: 400, fontSize: 24, lineHeightPx: 40 },
+    fills: [{ type: 'SOLID', color: { r: 0.1, g: 0.2, b: 0.4 } }],
+  });
+  const modalText = node('40:16', '弹窗文字', 790, 490, 140, 40, [], {
+    type: 'TEXT', characters: '金币', style: { fontFamily: 'Fixture Sans', fontWeight: 400, fontSize: 24, lineHeightPx: 40 },
+    fills: [{ type: 'SOLID', color: { r: 0.1, g: 0.2, b: 0.4 } }],
+  });
+  const linkBtn = node('40:13', 'btn/外语外链@lang=en@link=foreignLink', 620, 480, 160, 50, [linkText]);
+  const modalBtn = node('40:14', 'btn/外语弹窗@lang=en@go=modal/外语弹窗', 780, 480, 160, 50, [modalText]);
+  const foreignGrp = node('40:6', 'grp/外语模块@lang=en', 600, 100, 500, 460, [foreignImg, foreignCopy, linkBtn, modalBtn], {
     fills: [{ type: 'SOLID', visible: true, opacity: 1, color: { r: 0.85, g: 0.9, b: 0.95, a: 1 } }], cornerRadius: 16,
   });
   const foreignBtnText = node('40:12', '外语按钮文字', 20, 10, 300, 40, [], {
@@ -170,13 +183,19 @@ function makeDocument() {
   });
   const secondGrp = node('41:2', 'grp/第二屏外语模块@lang=en', 180, 2260, 460, 420, [secondImg, secondText]);
   const sec2 = node('41:1', 'sec/2-后页', 0, 2160, 3840, 2160, [secondGrp]);
+  const modalCopy = node('42:2', '弹窗说明', 100, 120, 400, 60, [], {
+    type: 'TEXT', characters: '金币', style: { fontFamily: 'Fixture Sans', fontWeight: 400, fontSize: 36, lineHeightPx: 60 },
+    fills: [{ type: 'SOLID', color: { r: 0.1, g: 0.1, b: 0.1 } }],
+  });
+  const modal = node('42:1', 'modal/外语弹窗', 120, 120, 700, 400, [modalCopy]);
   const page = node('40:1', 'cn_pc', 0, 0, 3840, 4320, [sec, sec2]);
-  return { document: { id: '3:2', name: 'Issue 308 Fixture', type: 'CANVAS', children: [page, dropSet] }, sec, sec2, foreignGrp, foreignBtn, baseCnGrp, dropInst };
+  return { document: { id: '3:2', name: 'Issue 308 Fixture', type: 'CANVAS', children: [page, dropSet, modal] }, sec, sec2, foreignGrp, foreignBtn, baseCnGrp, dropInst, modal };
 }
 function makeFetch(doc, assets) {
   const bytesById = new Map([
     ['40:4', readFileSync(assets.imgA)],
     ['40:7', readFileSync(assets.imgB)],
+    ['41:3', readFileSync(assets.imgB)],
     ['50:21', readFileSync(assets.imgC)],
     ['50:40', readFileSync(assets.imgD)],
   ]);
@@ -226,6 +245,7 @@ test('issue #308：dropmenu/grp @lang 贯通 B2/B3→C1/C2→C3→E→P→xdsite
     const font = { file: 'fixture.ttf', format: 'ttf', weights: [400], source: 'fixture', license: 'fixture license', digest: 'sha256:' + byteDigest(fontBytes) };
     writeProjectConfigAtomic(configPath, {
       actions: { foreignCopy: { type: 'copy-text', value: 'Copied' } },
+      links: { foreignLink: { url: 'https://foreign-link.preview/link' } },
       fonts: { faces: { 'Fixture Sans/400': { cn: 'all', en: 'all', jp: 'all' } },
         resources: { all: font } },
     });
@@ -281,7 +301,7 @@ test('issue #308：dropmenu/grp @lang 贯通 B2/B3→C1/C2→C3→E→P→xdsite
     const c2Meta = JSON.parse(readFileSync(join(c2.pack, 'c2-build-meta.json'), 'utf8'));
     const baseHtml = readFileSync(join(c2.pack, 'page/cn.html'), 'utf8');
     const c1Assets = JSON.parse(readFileSync(join(c2.pack, 'page/assets/manifest.json'), 'utf8'));
-    for (const foreignId of ['40:6', '40:7', '40:8', '40:11', '40:12', '41:2', '41:3', '41:4', '50:20', '50:10', '50:11', '50:12', '50:21', '50:40', '50:32', '50:33', '50:35', '50:36']) {
+    for (const foreignId of ['40:6', '40:7', '40:8', '40:11', '40:12', '40:13', '40:14', '41:2', '41:3', '41:4', '50:20', '50:10', '50:11', '50:12', '50:21', '50:40', '50:32', '50:33', '50:35', '50:36']) {
       assert.ok(!baseHtml.includes('data-foreign-lang-node="' + foreignId + '"'), 'cn.html 污染 ' + foreignId);
       assert.ok(!c2Meta.nodes.some((row) => row.nodeId === foreignId), 'c2 meta 污染 ' + foreignId);
       assert.ok(!c1Assets.assets.some((row) => row.nodeId === foreignId), 'C1 清单污染 ' + foreignId);
@@ -441,6 +461,8 @@ img.save(sys.argv[3], 'PNG')
     const enConfig = readFileSync(join(builtE.pack, 'page/js/config-en.js'), 'utf8');
     assert.match(enConfig, /toggle-menu/, 'dropmenu 开合动作必须接线');
     assert.match(enConfig, /open-link/, '语言选项 open-link 动作必须接线');
+    assert.match(enConfig, /open-modal/, '外语按钮 open-modal 动作必须接线');
+    assert.match(enConfig, /foreign-link\.preview/, '外语按钮 open-link 目标必须接线');
     // 直接调用验收辅助确认真浏览器交互闭环（E 内部已跑过；这里断言其产出）。
     const guide = JSON.parse(readFileSync(join(builtE.pack, 'locale-guide.json'), 'utf8'));
     assert.ok(Array.isArray(guide.en?.foreignBrowserChecks) && guide.en.foreignBrowserChecks.length >= 1);

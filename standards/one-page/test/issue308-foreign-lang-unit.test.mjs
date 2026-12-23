@@ -1,12 +1,19 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { localeHiddenNodes } from '../src/e-multilang/locale-html.mjs';
+import { localeHiddenNodes, resolveLocaleImageTarget } from '../src/e-multilang/locale-html.mjs';
+import { compileOnePage } from '../../figma-naming/tool/src/onepage/compile.mjs';
+import { allNodesOf } from '../../figma-naming/tool/src/inventory.mjs';
 import { attachForeignNodesToHtml, auditForeignObligations, planForeignNodes } from '../src/e-multilang/locale-foreign-nodes.mjs';
 import { deriveObligations } from '../src/obligations.mjs';
 import { foreignLangExcludedMasks } from '../src/c-check/pixel-scope.mjs';
 import { verifyPixelCoverage } from '../src/c-check/evidence.mjs';
 import { sha256Hex } from '../src/canonical.mjs';
+import { exportSelectedAssets } from '../src/c-assets.mjs';
+import { indexVisualFingerprints } from '../src/visual-fingerprint.mjs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const baseMeta = (extra = {}) => ({
   ends: ['pc'], baseLanguage: 'cn', version: 'v1', scopeVersion: 's1',
@@ -231,4 +238,99 @@ test('H6 归并义务含全语种成员时不打外语 effectiveLangs；全外�
   const foreignRow = allForeign.obligations.find((row) => row.kind === 'external-link');
   assert.ok(foreignRow);
   assert.deepEqual(foreignRow.evidence.effectiveLangs, ['en']);
+});
+
+
+test('HIGH-1：img/ lang 轴实例不被一般 @lang 隐藏门误伤，外语图替换目标正常', () => {
+  const box = (x = 0, y = 0, w = 200, h = 100) => ({ x, y, width: w, height: h });
+  const set = {
+    id: 'imgset', name: 'img/标题', type: 'COMPONENT_SET', absoluteBoundingBox: box(), children: [
+      { id: 'img-cn', name: 'lang=cn', type: 'COMPONENT', absoluteBoundingBox: box(), componentProperties: { lang: 'cn' }, children: [
+        { id: 'art-cn', name: '图', type: 'RECTANGLE', absoluteBoundingBox: box(), fills: [{ type: 'IMAGE', visible: true }] },
+      ] },
+      { id: 'img-en', name: 'lang=en', type: 'COMPONENT', absoluteBoundingBox: box(), componentProperties: { lang: 'en' }, children: [
+        { id: 'art-en', name: '图', type: 'RECTANGLE', absoluteBoundingBox: box(), fills: [{ type: 'IMAGE', visible: true }] },
+      ] },
+    ],
+    componentPropertyDefinitions: { lang: { type: 'VARIANT', defaultValue: 'cn', variantOptions: ['cn', 'en'] } },
+  };
+  const page = {
+    id: 'page', name: 'cn_pc', type: 'FRAME', absoluteBoundingBox: box(0, 0, 400, 300), children: [
+      { id: 'sec', name: 'sec/1-首页', type: 'FRAME', absoluteBoundingBox: box(0, 0, 400, 300), children: [
+        { id: 'inst', name: 'img/标题', type: 'INSTANCE', componentId: 'img-cn', absoluteBoundingBox: box(10, 10, 200, 100), children: [] },
+      ] },
+    ],
+  };
+  const document = { id: 'root', name: 'canvas', type: 'CANVAS', children: [page, set] };
+  const inv = compileOnePage(document, { requestedNodeId: 'page' });
+  assert.equal(inv.ok, true, JSON.stringify(inv.issues));
+  const installed = inv.nodes.find((item) => item.id === 'inst');
+  assert.deepEqual(installed.langs, ['cn']);
+  const byEnd = { pc: new Map(allNodesOf(inv).map((item) => [item.id, item])) };
+  const hidden = localeHiddenNodes({ byEnd, meta: { ends: ['pc'], baseLanguage: 'cn' }, lang: 'en', scopeLanguages: ['cn', 'en'] });
+  assert.equal(hidden.hiddenNodes.has('pc:inst'), false, 'img 语言换图实例不得被 @lang 隐藏门误伤');
+  const resolved = resolveLocaleImageTarget({ node: installed, nodes: byEnd.pc, lang: 'en', baseLanguage: 'cn' });
+  assert.equal(resolved.inLangSet, true);
+  assert.equal(resolved.target?.id, 'img-en');
+});
+
+test('HIGH-2：嵌套 @lang 子树级过滤且被排除子树进入底图剥离清单', () => {
+  const meta = baseMeta();
+  const sec = node('sec1', 'sec/1-首页', { role: 'sec', pageBox: { x: 0, y: 0, w: 1000, h: 1000 }, ancestorIds: [], parentId: null });
+  const outer = node('outer', 'grp/外层@lang=tw,en', { role: 'grp', langs: ['tw', 'en'], pageBox: { x: 100, y: 100, w: 300, h: 200 }, ancestorIds: ['sec1'], parentId: 'sec1',
+    style: { fills: [{ type: 'IMAGE', visible: true }] } });
+  outer.visualFingerprint = 'a'.repeat(64);
+  const visibleTwText = node('tw-text', 'TW', { role: 'copy', type: 'TEXT', ancestorIds: ['sec1', 'outer'], parentId: 'outer', pageBox: { x: 110, y: 110, w: 80, h: 20 }, text: { characters: 'TW ONLY' } });
+  const inner = node('inner', 'grp/内层@lang=en', { role: 'grp', langs: ['en'], ancestorIds: ['sec1', 'outer'], parentId: 'outer', pageBox: { x: 110, y: 140, w: 200, h: 100 },
+    style: { fills: [{ type: 'SOLID', visible: true, opacity: 1, color: { r: 1, g: 0, b: 0, a: 1 } }] } });
+  const innerText = node('inner-text', 'EN', { role: 'copy', type: 'TEXT', ancestorIds: ['sec1', 'outer', 'inner'], parentId: 'inner', pageBox: { x: 120, y: 150, w: 80, h: 20 }, text: { characters: 'EN ONLY' } });
+  const inventory = { nodes: [sec, outer, visibleTwText, inner, innerText], attachments: { componentSets: [] }, relations: [] };
+  const plan = planForeignNodes({ end: 'pc', lang: 'tw', baseLanguage: 'cn', languages: ['cn', 'tw', 'en'],
+    inventory, meta, obligations: { obligations: [] }, translations: { matched: [], pending: [] }, fileKey: 'F', fontFamily: null, tag: 'tw' });
+  const html = plan.fragments.map((item) => item.html).join('\n');
+  assert.ok(html.includes('TW ONLY'));
+  assert.ok(!html.includes('EN ONLY'), '内层 @lang=en 文本在 tw 页绝不渲染');
+  assert.ok(!html.includes('data-foreign-node="inner"'), '内层 @lang=en 子树在 tw 页绝不渲染');
+  assert.ok(plan.exportPlans.length >= 1, '外层图片填充应走导图');
+  const excluded = plan.exportPlans[0].exportPolicy?.excludeTextIds ?? [];
+  assert.ok(excluded.includes('inner'), '被 @lang 排除的顶层子树根必须进入 excludeTextIds');
+  assert.ok(!excluded.includes('inner-text'), '被排除子树内部文本由子树根整棵覆盖，不重复列入');
+});
+
+test('MEDIUM-1：auditForeignObligations 去掉空 options 真空兜底', () => {
+  const record = { end: 'pc', nodeId: 'btnExt', role: 'grp', inserted: true,
+    options: [{ domId: 'btnExt', nodeId: 'btnExt', actionType: 'open-link', expectedTarget: 'https://x.preview/' }] };
+  const row = { id: 'ext-1', kind: 'external-link', end: 'pc', status: 'determined',
+    subject: { id: 'btnExt', scope: 'page' }, evidence: { effectiveLangs: ['en'] }, contract: { key: 'k', url: 'https://x.preview/' } };
+  const config = { actions: { btnExt: { type: 'open-link', key: 'k' } }, links: { k: 'https://x.preview/' } };
+  assert.throws(() => auditForeignObligations({ b3: { obligations: [row] }, lang: 'en', foreignNodes: [record], config,
+    meta: { baseLanguage: 'cn' }, browserFacts: [{ lang: 'en', nodeId: 'btnExt', status: 'pass', options: [] }] }),
+  /E 外语专属义务核验失败/);
+  const ok = auditForeignObligations({ b3: { obligations: [row] }, lang: 'en', foreignNodes: [record], config,
+    meta: { baseLanguage: 'cn' }, browserFacts: [{ lang: 'en', nodeId: 'btnExt', status: 'pass', options: ['btnExt'] }] });
+  assert.equal(ok[0].status, 'pass');
+});
+
+
+test('HIGH-2：带可见填充的容器无法安全剥离非目标语种子树时导出显式失败', async () => {
+  const outer = { id: 'outer', name: 'grp/外层', type: 'FRAME', children: [
+    { id: 'inner', name: 'grp/内层@lang=en', type: 'FRAME', fills: [{ type: 'SOLID', visible: true, color: { r: 1, g: 0, b: 0 } }], children: [
+      { id: 'inner-text', name: '文字', type: 'TEXT', characters: 'EN ONLY', style: { fontFamily: 'F', fontWeight: 400, fontSize: 20, lineHeightPx: 24 } },
+    ], absoluteBoundingBox: { x: 0, y: 0, width: 80, height: 40 } },
+  ], fills: [{ type: 'SOLID', visible: true, color: { r: 0, g: 0, b: 1 } }], absoluteBoundingBox: { x: 0, y: 0, width: 100, height: 80 } };
+  const document = { id: '3:2', name: 'Fixture', type: 'CANVAS', children: [{ id: 'pageRoot', name: 'pc', type: 'FRAME', children: [outer], absoluteBoundingBox: { x: 0, y: 0, width: 200, height: 200 } }] };
+  const fingerprint = indexVisualFingerprints(document).get('outer');
+  const root = mkdtempSync(join(tmpdir(), 'issue308-cass-'));
+  try {
+    const plan = { end: 'pc', nodeId: 'outer', scope: 'page', fileKey: 'F', visualFingerprint: fingerprint,
+      exportPolicy: { mode: 'image-with-separate-text', kind: 'image-with-separate-text', excludeTextIds: ['inner'] } };
+    const nodes = { pc: new Map([['outer', { id: 'outer', scope: 'page', role: 'grp', pageBox: { x: 0, y: 0, w: 100, h: 80 }, visualFingerprint: fingerprint }]]) };
+    const fetchImpl = async () => Response.json({ version: '1', nodes: { '3:2': { document } } });
+    await assert.rejects(exportSelectedAssets({
+      scope: { fileKey: 'F', fileVersion: '1', nodeId: '3:2' }, plans: [plan], nodes, root,
+      options: { compositeTextExcluded: true, tokenValue: 'fixture-token', fetchImpl },
+    }), /含独立网页文字.*无法只读分层导出/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

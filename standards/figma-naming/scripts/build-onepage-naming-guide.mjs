@@ -360,7 +360,7 @@ const scenes = [
     code: 'D',
     id: 'languages',
     advanced: false,
-    title: '多语言三招：换单图、换整组、只限制独立入口出现',
+    title: '多语言三招：换单图、换整组、只限制指定语言出现（btn/、hot/、grp/、dropmenu/ 支持 @lang）',
     visual: 'languages',
     tree: [
       '① 同位置换图：img 组件集 + lang 变体',
@@ -373,7 +373,7 @@ const scenes = [
       '├─ lang=cn → btn/预约@go=modal/预约',
       '└─ lang=en → btn/了解更多@link=details',
       '',
-      '③ 仅特定语言才出现：btn/、hot/、grp/、dropmenu/ 上写 @lang',
+      '③ 仅特定语言才出现：btn/、hot/、grp/、dropmenu/ 上写 @lang（dropmenu/ 仅此一个参数）',
       'btn/地区提示@go=modal/地区提示@lang=cn,tw',
     ],
     notes: [
