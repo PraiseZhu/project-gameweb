@@ -256,6 +256,12 @@ export function auditObligations(bytes, meta, config, browser) {
     const subject = matches(row,row.subject,{ ownerScoped: ['variant-action','logical-state'].includes(row.kind) });
     const contract = row.contract ?? {};
     const host = matches(row,row.evidence.owner);
+    const effectiveLangs = row.evidence?.effectiveLangs;
+    if (Array.isArray(effectiveLangs) && effectiveLangs.length && !effectiveLangs.includes(meta.baseLanguage)) {
+      return { id: row.id, basis: row.basis, status: 'n_a',
+        reason: '外语专属节点（@lang=' + effectiveLangs.join(',') + '）不在基础语言 ' + meta.baseLanguage + ' 页渲染，移交 E 阶段核验',
+        domIds: [...new Set(subject.map((node) => node.domId).filter(Boolean))].sort(), findings: [] };
+    }
     const obligationModalIds = new Set();
     for (const scope of [row.subject?.scope, row.evidence?.owner?.scope]) {
       const modal = modalDomId(row, scope);

@@ -36,11 +36,14 @@ export function projectStrip(accepted, removed) {
   const cssPath = 'page/css/locales.css';
   const css = files.get(cssPath).toString();
   const escaped = tag.replaceAll('-', '\\-');
-  const removedRules = new RegExp('(?:html:lang\\(' + escaped + '\\)[^{}]*|@font-face(?=\\{font-family:locale-' + removed + '-))\\{[^{}]*\\}\\n?', 'g');
+  const removedRules = new RegExp(
+    '(?:(?:html:lang\\(' + escaped + '\\)|html\\[lang="' + escaped + '"\\])[^{}]*|@font-face(?=\\{font-family:locale-' + removed + '-))\\{[^{}]*\\}\\n?',
+    'g',
+  );
   const candidates = new Set(references(html,files.get(html)));
   for (const rule of css.matchAll(removedRules)) for (const path of references(cssPath,Buffer.from(rule[0]))) candidates.add(path);
   const nextCss = css.replace(removedRules,'');
-  need(!nextCss.includes('html:lang(' + tag + ')'),'不能完整定位该语样式');
+  need(!nextCss.includes('html:lang(' + tag + ')') && !nextCss.includes('html[lang="' + tag + '"]'),'不能完整定位该语样式');
   files.set(cssPath,Buffer.from(nextCss));
   files.delete(html);
   for (const type of ['main','config']) {

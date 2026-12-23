@@ -92,6 +92,55 @@ export function obligationMemberRefs(row) {
 
 export function deriveObligations({ inventories, scope, config = {}, upstream = {}, frozenPackSha256 = null }) {
   const obligations = [];
+  const baseLanguage = scope.baseLanguage ?? 'cn';
+  const storeEffectiveLangs = (langs) => (Array.isArray(langs) && langs.length > 0 && !langs.includes(baseLanguage) ? langs : undefined);
+  // 主体及祖先链（含扁平页实例宿主 I<owner>;<leaf>、组件集根、证据引用的宿主/面板）
+  // 的有效语言集合 = 所有已声明 langs 的交集；无任何声明返回 undefined，保持旧快照不变。
+  const effectiveLangsFor = (nodeLike, byId, evidence) => {
+    const declarations = [];
+    const seen = new Set();
+    const addLangs = (langs) => {
+      if (Array.isArray(langs) && langs.length) declarations.push(langs);
+    };
+    const walkId = (id) => {
+      if (typeof id !== 'string' || !id || seen.has(id)) return;
+      seen.add(id);
+      const node = byId.get(id);
+      if (node) {
+        addLangs(node.langs);
+        for (const aid of node.ancestorIds ?? []) walkId(aid);
+        if (node.parentId) walkId(node.parentId);
+        if (typeof node.scope === 'string' && node.scope.startsWith('component-set:')) walkId(node.scope.slice('component-set:'.length));
+        if (node.componentId) walkId(node.componentId);
+      }
+      if (id.startsWith('I') || id.includes(';')) {
+        const head = id.slice(id.startsWith('I') ? 1 : 0).split(';')[0];
+        walkId(head);
+        const tail = id.includes(';') ? id.split(';').at(-1) : null;
+        if (tail) walkId(tail);
+      }
+    };
+    const walkRef = (value, depth = 0) => {
+      if (!value || depth > 4) return;
+      if (Array.isArray(value)) { for (const item of value) walkRef(item, depth + 1); return; }
+      if (typeof value !== 'object') return;
+      if (typeof value.id === 'string' && typeof value.scope === 'string') { walkId(value.id); return; }
+      for (const key of ['owner', 'panel', 'dropmenu', 'modal', 'source', 'target', 'instances', 'extraNodes', 'variantOwner', 'subject']) {
+        if (Object.hasOwn(value, key)) walkRef(value[key], depth + 1);
+      }
+    };
+    if (nodeLike && typeof nodeLike === 'object') {
+      if (typeof nodeLike.id === 'string') walkId(nodeLike.id);
+      for (const aid of nodeLike.ancestorIds ?? []) walkId(aid);
+      if (nodeLike.parentId) walkId(nodeLike.parentId);
+      if (typeof nodeLike.scope === 'string' && nodeLike.scope.startsWith('component-set:')) walkId(nodeLike.scope.slice('component-set:'.length));
+      if (nodeLike.componentId) walkId(nodeLike.componentId);
+    } else if (typeof nodeLike === 'string') walkId(nodeLike);
+    if (evidence) walkRef(evidence);
+    if (!declarations.length) return undefined;
+    const intersection = new Set(declarations[0].filter((code) => declarations.every((list) => list.includes(code))));
+    return LANG_CODES.filter((code) => intersection.has(code));
+  };
   // 跨端共享：目的地事实快照（见 link 处理处注释）。
   const destinationFacts = new Map();
   const localeKey = new Map();
@@ -123,6 +172,25 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
     const sourceOf = (node) => variant(node) ?? ref(node);
     const add = (kind, node, status, evidence, contract = null, screen = sourceHost(node), discriminator = null) => {
       const subject = ref(node);
+      let effectiveLangs;
+      if (Array.isArray(evidence?.instances) && evidence.instances.length) {
+        // 归并类义务：每个成员独立计算有效语言集合（无声明 = 全语种 null）；
+        // 只要任一成员全语种或包含基础语言，整条义务不打外语限制；仅当全部成员都
+        // 是外语专属且并集不含 baseLanguage 时才写 effectiveLangs。
+        const sets = evidence.instances.map((member) => {
+          const memberNode = byId.get(member.id);
+          const result = effectiveLangsFor(memberNode ?? member, byId, null);
+          return result === undefined ? null : result;
+        });
+        if (sets.every((set) => set !== null)) {
+          const union = LANG_CODES.filter((code) => sets.some((set) => set.includes(code)));
+          if (!union.includes(scope.baseLanguage ?? 'cn')) effectiveLangs = union;
+        }
+      } else {
+        effectiveLangs = effectiveLangsFor(node, byId, evidence);
+      }
+      const storedLangs = storeEffectiveLangs(effectiveLangs);
+      if (storedLangs) evidence = { ...evidence, effectiveLangs: storedLangs };
       const id = kind + ':' + sha256Hex([end,subject,discriminator]).slice(0,24);
       const confirmation = config.dataContract?.obligations?.[id];
       const basis = sha256Hex({scopeVersion:scope.scopeVersion,kind,end,subject,evidence});
@@ -607,17 +675,29 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
       const variantRefs = group.map((item) => item.row.id).sort();
       if (languages.length === 1) {
         const language = languages[0];
+        const langSets = subjects.map((member) => {
+          const result = effectiveLangsFor(lookupId.get(member.id) ?? member, lookupId, null);
+          return result === undefined ? null : result;
+        });
+        let manualEffectiveLangs;
+        if (langSets.every((set) => set !== null)) {
+          const union = LANG_CODES.filter((code) => langSets.some((set) => set.includes(code)));
+          manualEffectiveLangs = storeEffectiveLangs(union);
+        }
+        const evidence = { key, source: row0.subject, identity: language, social: false, ambiguous: false, testUrl: false,
+          urlDigest: sha256Hex(null), validLanguages: LANG_CODES,
+          via: 'manual-locale', variantAction: variantRefs[0], variantActions: variantRefs, manualLocale: true,
+          ...(manualEffectiveLangs ? { effectiveLangs: manualEffectiveLangs } : {}),
+          instances: subjects };
+        const basisEvidence = { via: 'manual-locale', variantAction: variantRefs,
+          ...(manualEffectiveLangs ? { effectiveLangs: manualEffectiveLangs } : {}) };
         obligations.push({
           id: 'language-action' + ':' + sha256Hex([row0.end, subject, null]).slice(0, 24),
           kind: 'language-action', end: row0.end,
           screen: screen ? { id: screen.id, scope: screen.scope ?? 'page' } : row0.screen ?? null,
           subject, status: 'determined',
-          basis: sha256Hex({ scopeVersion: scope.scopeVersion, kind: 'language-action', end: row0.end, subject,
-            evidence: { via: 'manual-locale', variantAction: variantRefs } }),
-          evidence: { key, source: row0.subject, identity: language, social: false, ambiguous: false, testUrl: false,
-            urlDigest: sha256Hex(null), validLanguages: LANG_CODES,
-            via: 'manual-locale', variantAction: variantRefs[0], variantActions: variantRefs, manualLocale: true,
-            instances: subjects },
+          basis: sha256Hex({ scopeVersion: scope.scopeVersion, kind: 'language-action', end: row0.end, subject, evidence: basisEvidence }),
+          evidence,
           contract: { key, url: null, language },
         });
       } else {

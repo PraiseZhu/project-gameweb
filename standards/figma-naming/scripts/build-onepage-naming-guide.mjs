@@ -12,7 +12,7 @@ const source = readFileSync(new URL('onepage-naming.md', spec), 'utf8');
 const descriptions = new Map([...source.matchAll(/^\| ([a-z]+)\/ \| ([^|]+?) \|$/gm)]
   .map(([, name, text]) => [name, text]));
 
-const EDITION = '2026-12-09';
+const EDITION = '2026-12-23';
 
 // [prefix, 想要做什么, 简短职责, 标在哪, 照着写, 注意边界, 依据, badge?]
 const prefixGroups = [
@@ -38,7 +38,7 @@ const prefixGroups = [
         'grp', '把一组有独立语义的内容当成整体', '独立通用内容模块',
         '标在需要独立识别、显隐、绑定状态或作为空态/前景组的模块容器。',
         'grp/活动说明',
-        '纯排版编组、遮罩和技术 wrapper 不要标；有更具体类型（如 list/、switch/）时优先用具体前缀。不自造 card/、panel/。',
+        '纯排版编组、遮罩和技术 wrapper 不要标；有更具体类型（如 list/、switch/）时优先用具体前缀。不自造 card/、panel/。可选 @lang=<语言码> 只在指定语言出现，禁挂其它参数。',
         '前缀总表 / §一、§二',
       ],
       [
@@ -113,7 +113,7 @@ const prefixGroups = [
         'dropmenu', '点击展开菜单，再点选具体项', '开合菜单',
         '标在菜单组件集根层，用精确小写 on / off 变体表达展开与收起。',
         'dropmenu/语言菜单',
-        '不要写 @on / @off；每个选项动作须明确，语言菜单用于链接各独立语言页。',
+        '不要写 @on / @off / @state / @link / @go / @sec；可挂 @lang=<语言码> 只在指定语言出现（组件集根声明后未单独声明的页实例继承，自身优先）。每个选项动作须明确，语言菜单用于链接各独立语言页。',
         '前缀总表',
       ],
     ],
@@ -210,7 +210,7 @@ const paramGroups = [
         ['@x', '横向滚动', '默认横滑，一般可省略'],
         ['@y', '纵向滚动', '局部区域上下滑动时标在 scroll/ 上'],
       ]],
-      [['lang'], '@lang=<语言码>', '独立 btn / hot', '仅在指定语言显示该独立入口', `精确小写 ${LANG_CODES.join(' / ')}，逗号分隔、不重复无空格；不用于图片、语言组内按钮或弹窗内容（中文对照见文末多语言码表）。`, 'btn/地区提示@go=modal/地区提示@lang=cn,tw', ''],
+      [['lang'], '@lang=<语言码>', 'btn / hot / grp / dropmenu', '仅在指定语言显示该节点（dropmenu 可挂组件集根由页实例继承）', `精确小写 ${LANG_CODES.join(' / ')}，逗号分隔、不重复无空格；不用于图片、语言组内按钮或弹窗内容；dropmenu 禁挂 @on/@off/@state/@link/@go/@sec 等其它参数（中文对照见文末多语言码表）。`, 'dropmenu/多语言@lang=en,kr,tw', ''],
       [['part'], `@part=<${PARTS.join(' | ')}>`, '按职责选对象', '标明前景、页码或空态身份（画了才标）', '英文关键字必须照写（AI 直接按英文识别）；不改变图层遮挡顺序，没画就不用标。', 'img/装饰@part=foreground', '新增', [
         ['foreground', '前景装饰层', '飘在主体或内容前面的点缀元素（标在 img/、kv/、grp/）'],
         ['pager', '轮播页码（常用）', '实时变化的页码，如 1/5（外层标 dyn/；单层一个 pager 就够）'],
@@ -360,7 +360,7 @@ const scenes = [
     code: 'D',
     id: 'languages',
     advanced: false,
-    title: '多语言三招：换单图、换整组、只限制独立入口出现',
+    title: '多语言三招：换单图、换整组、只限制指定语言出现（btn/、hot/、grp/、dropmenu/ 支持 @lang）',
     visual: 'languages',
     tree: [
       '① 同位置换图：img 组件集 + lang 变体',
@@ -373,12 +373,12 @@ const scenes = [
       '├─ lang=cn → btn/预约@go=modal/预约',
       '└─ lang=en → btn/了解更多@link=details',
       '',
-      '③ 仅特定语言才出现：独立 btn/hot 上写 @lang',
+      '③ 仅特定语言才出现：btn/、hot/、grp/、dropmenu/ 上写 @lang（dropmenu/ 仅此一个参数）',
       'btn/地区提示@go=modal/地区提示@lang=cn,tw',
     ],
     notes: [
       '① 和 ② 保持 Figma 变体名 lang=cn / lang=en，页上只放 1 个实例；不要写成 img/标题@lang=cn。',
-      '@lang 只挂在独立 btn/ 或 hot/ 上，不挂在图片、语言组件集内部按钮或弹窗内容上。',
+      '@lang 可挂 btn/、hot/、grp/、dropmenu/（dropmenu 仅此一个参数），不挂在图片、语言组件集内部按钮或弹窗内容上。',
       '语言菜单负责切到独立语言页；切到缺失变体的语言显式报错，不默默回退中文。',
     ],
     ref: '§二、§三 / 多语言规则',
@@ -472,7 +472,7 @@ const handoffRows = [
   ],
   [
     '多语言与字体',
-    '保留交付范围内的语言变体（img / 无前缀组件集 + lang 轴）、独立入口 @lang 和可编辑 TEXT。',
+    '保留交付范围内的语言变体（img / 无前缀组件集 + lang 轴）、@lang（btn/、hot/、grp/、dropmenu/）和可编辑 TEXT。',
     '确认交付语种、缺失素材处置、外语字体资源映射与授权、各语言页跳转地址。',
   ],
 ];
@@ -484,7 +484,7 @@ const checks = [
   ['带 @ 或引号的值用双引号转义', '枚举值用精确小写，字段路径和配置键保留原大小写，同一参数不重复写两次；值里含 @ 或引号时用双引号按 JSON 字符串转义。'],
   ['分清可变列表与固定槽位', '按数据增减的列表标 @data=list: + 唯一 @template + Auto Layout；格子数固定的标 @data=slots:，不标 @template。'],
   ['页码、空态、页签都要找得到唯一目标', 'tab/、ind/、@part=pager 和 @part=empty 如果不是嵌套在目标 switch/（或 list/）内部，作为同屏兄弟摆放必须显式写 @for 指向确切目标；跨屏写 sec/N::switch/名称。'],
-  ['弹窗、菜单与多语言不混用', 'modal/ 放页面外并画关闭入口；dropmenu/ 只认小写 on/off；@lang 只挂独立 btn/hot，换图和换组走组件集 lang 变体。'],
+  ['多语言入口不混用', 'modal/ 放页面外并画关闭入口；dropmenu/ 只认小写 on/off 且只可额外挂 @lang；img/ 换图走组件集 lang 变体；@lang 可挂 btn/hot/grp/dropmenu，禁挂 img 与语言组内按钮。'],
   ['不做 B2 和开发的活', '设计稿里不写死正式 URL、接口地址、Figma 节点 ID 或动画毫秒数；这些统一留给 B2 问答与项目配置收口。'],
 ];
 
@@ -925,7 +925,7 @@ ${paramGroupsHtml}
 </section>
 <section id="scenes"><h2><span>04</span>放进具体场景：层级照着搭</h2>
 <p class="section-note">先看日常高频 5 组界面结构线框图，照着图层树落名字；接后台数据与动效/状态场景收在下方折叠区。</p>
-<div class="compare"><div><strong>多语言① 换图片 → 场景 D</strong>同一个图位按语言换素材。<code>img/ 组件集 + lang 变体</code></div><div><strong>多语言② 换整组 → 场景 D</strong>同一槽位不同语言不同动作。<code>无前缀组件集 + lang 变体</code></div><div><strong>多语言③ 控制出现 → 场景 D</strong>独立入口只在特定语言显示。<code>btn/ 或 hot/ + @lang</code></div></div>
+<div class="compare"><div><strong>多语言① 换图片 → 场景 D</strong>同一个图位按语言换素材。<code>img/ 组件集 + lang 变体</code></div><div><strong>多语言② 换整组 → 场景 D</strong>同一槽位不同语言不同动作。<code>无前缀组件集 + lang 变体</code></div><div><strong>多语言③ 控制出现 → 场景 D</strong>独立入口只在特定语言显示。<code>btn/ / hot/ / grp/ / dropmenu/ + @lang</code></div></div>
 <div class="scene-grid">${coreScenesHtml}</div>
 <details class="advanced" id="scenes-advanced" data-group data-advanced><summary>进阶场景 · 接后台动态列表 &amp; 手动指定动效/数据状态（2 组，需要时展开）</summary><div class="advanced-body"><p class="group-note">纯静态活动页无需这两组；涉及后台动态列表或手动指定动效/数据状态时展开照抄。</p><div class="scene-grid">${advancedScenesHtml}</div></div></details>
 <div class="language" data-find><strong>五语码只认精确小写</strong><br>${esc(languageRule)}</div>

@@ -28,7 +28,7 @@ export function decideLocalSync({ hasSecrets, currentSha, stampedSha }) {
 const PREFIX_TIPS = {
   sec: "必须带编号，如 sec/1-首屏。中间可隔无前缀容器，不要分区套分区",
   fix: "侧边导航、回顶。不参与分区流。可选 @from=N：滚到第 N 屏及以下才出现",
-  grp: "有独立语义的通用模块容器；纯排版包装、遮罩和技术 wrapper 不标",
+  grp: "有独立语义的通用模块容器；纯排版包装、遮罩和技术 wrapper 不标。可选 @lang=cn 只在这些语言出现",
   list: "同类条目集合；子项使用 item/，必须有 Auto Layout 或等价排布声明",
   item: "list/ 下面的重复条目；内部继续按现有角色命名",
   ref: "整棵子树忽略，里面怎么命名都不检查",
@@ -38,7 +38,7 @@ const PREFIX_TIPS = {
   btn: "@link=  @go=modal/名字  @sec=N  @lang=cn 都选填。开弹窗抄弹窗图层名，不要写 id。@lang 只在这些语言出现，不写则五语都在",
   hot: "@link=  @go=modal/名字  @lang=cn 选填",
   modal: "必须是独立 frame，不要叠在页面稿里",
-  dropmenu: "点根切开合菜单，变体精确小写 on/off，不挂 @；PC / 手机都认",
+  dropmenu: "点根切开合菜单，变体精确小写 on/off，可挂 @lang=cn（禁挂 @on/@off/@state/@link/@go/@sec 等）；PC / 手机都认",
   dyn: "只标容器，里面不用再标前缀",
   mix: "只标容器。里面的图由清单自动按 img/ 切，文字仍可改；scroll/ 写在里面继续滑动裁切",
   scroll: "默认横滑；纵滑写 @y。第一个子层是轨道，轨道里的图仍要命名",

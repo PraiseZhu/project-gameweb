@@ -18,7 +18,7 @@
 | btn/ | 可点击元素 |
 | hot/ | 透明热区 |
 | modal/ | 弹窗帧（独立 frame） |
-| dropmenu/ | 点根切开合菜单；变体值精确小写 on/off，不挂 @ 参数；PC / 手机都认 |
+| dropmenu/ | 点根切开合菜单；变体值精确小写 on/off，可挂 @lang（禁挂 @on/@off/@state/@link/@go/@sec）；PC / 手机都认 |
 | dyn/ | 运行时动态组件 |
 | scroll/ | 可滑动区 |
 | switch/ | 切换器 / 轮播容器 |

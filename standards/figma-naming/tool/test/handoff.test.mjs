@@ -1287,3 +1287,27 @@ test("导切图脚本锁死墨迹框 1 倍 png，拒绝改 scale", () => {
   assert.notEqual(rejected.status, 0);
   assert.match(`${rejected.stderr}\n${rejected.stdout}`, /scale=1/);
 });
+
+test("handoff：dropmenu/grp @lang 外语专属节点合法入包且保留规范化 langs", () => {
+  const pc = sample("1:1");
+  const mobile = sample("2:2");
+  for (const doc of [pc, mobile]) {
+    doc.nodes.push(stampReadyFields({
+      id: doc.page.id + "-grp-lang", type: "FRAME", name: "grp/外语模块@lang=en",
+      status: "determined", role: "grp", label: "外语模块", behavior: behaviorOf("grp"), via: "prefix",
+      params: { lang: "en" }, langs: ["en"], parentId: doc.page.id + "-sec",
+      box: { x: 0, y: 0, w: 40, h: 40 },
+    }), stampReadyFields({
+      id: doc.page.id + "-dm-lang", type: "FRAME", name: "dropmenu/多语言@lang=en,kr,tw",
+      status: "determined", role: "dropmenu", label: "多语言", behavior: behaviorOf("dropmenu"), via: "prefix",
+      params: { lang: "en,kr,tw" }, langs: ["tw", "en", "kr"], parentId: doc.page.id + "-sec",
+      box: { x: 0, y: 40, w: 40, h: 40 },
+    }));
+    rebuildInventoryIndexes(doc);
+    fixtureJudgment(doc);
+  }
+  const result = validateHandoffPair(pc, mobile);
+  assert.equal(result.ok, true, result.problems.join("\n"));
+  assert.deepEqual(pc.nodes.find((node) => node.id === "1:1-dm-lang").langs, ["tw", "en", "kr"]);
+  assert.deepEqual(mobile.nodes.find((node) => node.id === "2:2-grp-lang").langs, ["en"]);
+});

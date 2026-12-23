@@ -64,7 +64,7 @@ export const RULES = {
     severity: "P1", disposition: "must_fix", basis: "deterministic",
     layer: "语法", spec: "§2", assumes: ["A3", "A11"],
     title: "@参数用在了不支持它的前缀上",
-    why: "参数只在特定前缀上有意义（`@parallax` 只对 kv/、`@sec` 只对 btn/、`@from` 只对 fix/、`@x`/`@y` 只对 scroll/、`@lang` 只对独立入口的 btn/hot），挂错位置一律无效（依据 A3、A11）。",
+    why: "参数只在特定前缀上有意义（`@parallax` 只对 kv/、`@sec` 只对 btn/、`@from` 只对 fix/、`@x`/`@y` 只对 scroll/、`@lang` 只对 btn/hot/grp/dropmenu；`dropmenu/` 禁挂 `@on`/`@off`/`@state`/`@link`/`@go`/`@sec` 等），挂错位置一律无效（依据 A3、A11）。",
     fix: "把参数挪到正确的前缀节点上，或改用该前缀支持的参数。",
   },
 

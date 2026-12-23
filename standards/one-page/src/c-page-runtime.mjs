@@ -766,6 +766,7 @@ export function runtime() {
   function openLink(url, tell) {
     const target = http(url);
     if (target) window.open(target.href, '_blank', 'noopener,noreferrer');
+    else if (typeof url === 'string' && /^(?:\.\/)?[A-Za-z0-9_-]+\.html(?:[?#][^\\]*)?$/.test(url.trim())) window.open(url.trim(), '_self');
     else if (tell) announce(typeof tell === 'string' ? tell : messages[0]);
   }
   function hitsOverlayContent(host, point) {

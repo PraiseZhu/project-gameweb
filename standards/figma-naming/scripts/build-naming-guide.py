@@ -7,14 +7,14 @@ import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'spec'
-EDITION = '2026-11-18'
+EDITION = '2026-12-23'
 B = chr(96)
 
 # 前缀 / 功能入口 / 用途 / 标在哪 / 例子 / 边界 / 正文依据
 cards = [
 ('sec','把页面分成第 1、2、3 屏','页面分区','标在每个页面分区的外框。编号是排序和导航的依据。','sec/1-首屏','编号以正整数开头，同页不能重号。可隔着无前缀布局容器；不要嵌套 sec，也不要放在 img、switch、modal 等语义层里。各分区须属于同一逻辑父层。','§1 / A2'),
 ('fix','让导航或按钮钉在屏幕上','视口悬浮','标在悬浮层容器；里面能点的入口仍标 btn/。','fix/侧边导航@from=2','不写 @from 就进页固定；@from=2 表示从第 2 屏起出现并固定，第 2 屏必须存在。首屏随页面滚动的按钮另放在 sec/1 里。','§1、§2 / A2'),
-('grp','把有独立语义的一组子模块作为一个整体','通用模块容器','标在需要被页面结构、布局、关系或验收单独识别的容器。','grp/模块边界','纯排版包装、遮罩和技术 wrapper 不标；具体类型明确时优先用 panel/list/card 等类型。','§1 / G1'),
+('grp','把有独立语义的一组子模块作为一个整体','通用模块容器','标在需要被页面结构、布局、关系或验收单独识别的容器。','grp/模块边界','纯排版包装、遮罩和技术 wrapper 不标；具体类型明确时优先用 panel/list/card 等类型。可选 @lang=<codes> 只在指定语言出现，禁挂其它参数。','§1 / G1'),
 ( 'list','把同类条目组织成可重复集合','条目集合','标在列表容器根；直接重复子项用 item/。','list/集合','需要 Auto Layout 或等价排布声明；普通排列不标。','§1 / G1、G2、G4'),
 ( 'item','标记列表中的一条重复项','重复条目','标在 list/ 的直接重复子项。','item/条目','只在 list/ 内作为条目边界使用；内部继续按现有角色命名。','§1 / G1、G2'),
 ('ref','放说明稿，不交给前端做','参考稿','标在整份滚动示意、状态说明等参考内容的外框。','ref/滚动效果说明','整个子树被忽略，不检查、不报警。不要把真正要交付的页面或素材放进去。','§1'),
@@ -24,7 +24,7 @@ cards = [
 ('btn','让一个可见元素可以点击','可见按钮','标在实际可点击的控件根层。','btn/播放@go=modal/视频弹窗','可选 @link / @go / @sec / @lang；实际动作仍要配置。普通按钮内部要切的图仍需命名；布尔合成按钮整体导出，不给 Subtract 零件逐个加 img。','§1、§2 / A3、A8'),
 ('hot','在画面上盖透明点击区','透明热区','标在透明命中区域，而不是下面的视觉图片。','hot/官网入口@link=official','可用 @link、@go、@lang；不能用 @sec。可见控件用 btn，透明覆盖区用 hot。','§1、§2 / A3'),
 ('modal','点击后出现一扇弹窗','独立弹窗','标在独立的弹窗 Frame，放在页面正常稿之外。','modal/视频弹窗','入口 @go 抄弹窗完整图层名，不写 node id；目标必须唯一。多颗入口可开同一窗。窗内播放、关闭按钮不要写开窗 @go。','§1、§2 / A3、A7'),
-('dropmenu','点开菜单，再点选一项','开合菜单','标在菜单组件集根层；用变体表示关闭和展开。','dropmenu/语言菜单','状态轴的值集合必须恰好是小写 on、off，轴名不限。不能写 @on、@off、@state。PC 和手机都适用；已画成 btn → modal 的保持弹窗。','§1 / A9'),
+('dropmenu','点开菜单，再点选一项','开合菜单','标在菜单组件集根层；用变体表示关闭和展开。','dropmenu/语言菜单','状态轴的值集合必须恰好是小写 on、off，轴名不限。不能写 @on、@off、@state、@link、@go、@sec；可挂 @lang=<codes> 只在指定语言出现（组件集根声明后未单独声明的页实例继承，自身优先）。PC 和手机都适用；已画成 btn → modal 的保持弹窗。','§1 / A9'),
 ('dyn','显示倒计时、进度或当前选值','动态内容','标在运行时会更新的组件容器。','dyn/活动倒计时','内部零件免前缀语法与图像未命名报警。前缀声明动态身份，具体数据来源与业务逻辑仍由下游接入。','§1'),
 ('mix','保留日历、列表的图文结构','图文混排','标在日历、奖励列表等图文混排大块的容器。','mix/活动日历','只需命名容器，内部零件免前缀语法与图像未命名报警。无前缀图片填充叶子自动拆切图，TEXT 保留文案；不是把整块导成图片。','§1 / A8'),
 ('scroll','让列表连续横滑或竖滑','滑动视口','标在可滑动的视口框；第一个子层必须是内容轨道。','scroll/奖励列表@y','默认横滑，也可显式 @x；竖滑写 @y。轨道直接子项是 item。普通 scroll 内图片仍需命名；在 mix 内时保留滑动和自动拆图规则。','§1、§2 / A5、A8'),
@@ -36,7 +36,7 @@ cards = [
 params = [
 ('@link=<key>','btn / hot','跳转到配置中的链接','btn/官网@link=official','填业务 key，URL 放配置。'),
 ('@go=<state>','btn / hot','状态转移；开窗指向弹窗名','btn/预约@go=modal/预约弹窗','开窗目标须存在且唯一；不要写图层 id。'),
-('@lang=<codes>','独立 btn / hot','只在指定语言出现','btn/适龄提示@lang=cn','逗号分隔小写五码，无空格、空项、重复码；壳内和弹窗内容里禁用。'),
+('@lang=<codes>','btn / hot / grp / dropmenu','只在指定语言出现','dropmenu/多语言@lang=en,kr,tw','逗号分隔小写五码，无空格、空项、重复码；img/ 与 A10 壳内按钮、弹窗内容禁用；dropmenu/ 仅此一个参数，禁挂 @on/@off/@state/@link/@go/@sec 等。'),
 ('@sec=<N>','btn','点击滚到第 N 屏','btn/玩法@sec=2','N 为正整数，对应分区必须存在。'),
 ('@from=<N>','fix','从第 N 屏起出现并固定','fix/导航@from=2','N 为正整数，分区须存在；不写则进页固定。'),
 ('@parallax=<0–1>','kv','这层的视差系数','kv/前景@parallax=0.8','取值 0–1，需同父层多层配合。'),
@@ -122,7 +122,7 @@ scenes = [
 btn/适龄@go=modal/适龄提示@lang=cn''',[
 '② 不同语言不同动作：无前缀组件集 + lang 轴，至少两个合法语言值；页面放一个实例，切语言换整棵树，变体根不切图。缺语言不回退中文。',
 '每个变体可有 0、1 或多颗 btn / hot。恰好一颗且有 @go，可把开窗关系抬到页实例；多颗各走自己的动作。@go 写在内部按钮，不写进变体值。',
-'③ 只限制独立入口出现：写 @lang。不写就五语都在。不要放进语言壳或画空变体；壳内按钮、img、弹窗内容禁用 @lang。声明不代表做页已接入，实际显隐需页面验证。'],'§1、§2 / A10、A11'),
+'③ 只限制特定语言出现：写 @lang（可挂 btn/、hot/、grp/、dropmenu/；dropmenu 仅此一个参数）。不写就五语都在。不要放进语言壳或画空变体；壳内按钮、img、弹窗内容禁用 @lang。声明不代表做页已接入，实际显隐需页面验证。'],'§1、§2 / A10、A11'),
 ('H','整图可替换，图文与动态保留结构','replace','''img/[replaceable]模块2玩法截图
 └─ 图片、蒙版、形状（零件不标）
 
@@ -221,9 +221,9 @@ html += ['</div><div class="prefix-index">按名字查：']+[f'<a href="#prefix-
 '<section id="prefixes"><h2><span>02</span>19 个命名：用途、写法、边界一起看</h2><p class="section-note">结构 → 视觉 → 交互 → 复合与行为。每张卡说明该标在哪一层。</p><p id="no-results" class="empty" hidden>没有匹配结果。试试“图片”“按钮”“多语言”，或清空搜索。</p><div class="cards">']
 for p,w,t,where,ex,note,ref in cards:
     html += [f'<article class="card searchable" id="prefix-{p}"><div class="card-head"><span class="prefix">{p}/</span><h3>{e(t)}</h3></div><p><span class="label">想要</span>{e(w)}</p><p><span class="label">标在</span>{e(where)}</p><div class="example"><code>{e(ex)}</code></div><p class="boundary"><span class="label">注意</span>{e(note)}</p><div class="source">依据：{e(ref)}</div></article>']
-html += ['</div></section><section id="parameters"><h2><span>03</span>@ 参数：只接在允许的前缀上</h2><p class="section-note">动作参数选填；写了就要合法、目标有效。img / bg / modal / dropmenu 等不挂这些参数。</p><table class="params"><thead><tr><th>写法</th><th>适用前缀</th><th>作用与边界</th><th>完整例子</th></tr></thead><tbody>']
+html += ['</div></section><section id="parameters"><h2><span>03</span>@ 参数：只接在允许的前缀上</h2><p class="section-note">动作参数选填；写了就要合法、目标有效。img / bg / modal 等不挂这些参数（dropmenu/ 仅支持 @lang）。</p><table class="params"><thead><tr><th>写法</th><th>适用前缀</th><th>作用与边界</th><th>完整例子</th></tr></thead><tbody>']
 html += [f'<tr><td><code>{e(p)}</code></td><td>{e(w)}</td><td>{e(t)}<small>{e(n)}</small></td><td><code>{e(ex)}</code></td></tr>' for p,w,t,ex,n in params]
-html += ['</tbody></table></section><section id="scenes"><h2><span>04</span>放进具体场景：层级照着搭</h2><p class="section-note">示意图看效果，图层树看命名落点。普通容器名可按项目用途填写。</p><div class="compare"><div><strong>换图片 → F</strong>同一个图位，换语言素材。<code>img/ + lang 变体</code></div><div><strong>换整组 → G②</strong>同一槽位，不同语言不同动作。<code>无前缀组件集 + lang</code></div><div><strong>控制出现 → G③</strong>独立入口只在某些语言显示。<code>btn/ 或 hot/ + @lang</code></div></div><div class="scene-grid">']
+html += ['</tbody></table></section><section id="scenes"><h2><span>04</span>放进具体场景：层级照着搭</h2><p class="section-note">示意图看效果，图层树看命名落点。普通容器名可按项目用途填写。</p><div class="compare"><div><strong>换图片 → F</strong>同一个图位，换语言素材。<code>img/ + lang 变体</code></div><div><strong>换整组 → G②</strong>同一槽位，不同语言不同动作。<code>无前缀组件集 + lang</code></div><div><strong>控制出现 → G③</strong>独立入口只在某些语言显示。<code>btn/ / hot/ / grp/ / dropmenu/ + @lang</code></div></div><div class="scene-grid">']
 for sid,title,visual,tree,notes,ref in scenes:
     html += [f'<article class="scene searchable" id="scene-{sid.lower()}"><div class="scene-head"><b>{sid}</b><h3>{e(title)}</h3></div>',diagram(visual),f'<pre>{e(tree)}</pre><ul>']+['<li>'+e(n)+'</li>' for n in notes]+[f'</ul><div class="source">依据：{e(ref)}</div></article>']
 html += ['</div><div class="language"><strong>语言码只认这五个小写值</strong><br>'+e(language)+'</div></section><section id="checklist"><h2><span>05</span>交稿前，把这些边界过一遍</h2><div class="checks">']

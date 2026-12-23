@@ -6,8 +6,9 @@ import { checkPage } from '../c-page-check.mjs';
 import { readRegular } from '../c-check/evidence.mjs';
 import { canonicalJson, sha256Hex } from '../canonical.mjs';
 import { checkDesignApproved } from '../d-proof.mjs';
-import { byteDigest, checkHandoff, isDigest, safeRelative } from '../handoff-check.mjs';
+import { byteDigest, checkHandoff, isDigest, safeRelative, PACK_FILES } from '../handoff-check.mjs';
 import { checkedLocale, localeTags } from './locale-copy-audit.mjs';
+import { verifyLocaleForeignNodes } from './locale-foreign-nodes.mjs';
 
 export const E_KIND = 'e-multilang';
 export const E_SCHEMA = 'onepage-e-multilang/v1';
@@ -149,7 +150,7 @@ export function fileHashes(root, prefix = '') {
   return Object.fromEntries(entries);
 }
 
-export function checkEEntry(recordPath, { expectedStage, expectedOutputVersion, scopeVersion, beforePublish, check, targets: obligationTargets } = {}) {
+export function checkEEntry(recordPath, { expectedStage, expectedOutputVersion, scopeVersion, beforePublish, check, b3, obligations, targets: obligationTargets } = {}) {
   try {
     const root = dirname(recordPath);
     need(basename(recordPath) === E_STAGE && expectedStage === 'E' && isDigest(expectedOutputVersion) && isDigest(scopeVersion)
@@ -168,6 +169,34 @@ export function checkEEntry(recordPath, { expectedStage, expectedOutputVersion, 
     // 闭环闸（issue #251 后续批）：调用方传入 C3 stage-record 且报告移交了外语弹窗
     // 核验义务时，browser-screenshots.json 必须逐条有 pass 结论，缺/fail 即验包失败。
     // 未传 check 或 C3 报告无 deferredOverlayProofs（旧版 C3）不校验，向后兼容。
+    if (body.foreignObligations !== undefined) {
+      need(Array.isArray(body.foreignObligations)
+        && body.foreignObligations.every((row) => row && typeof row.id === 'string' && row.status === 'pass')
+        && new Set(body.foreignObligations.map((row) => row.lang + ':' + row.id)).size === body.foreignObligations.length,
+      'E 外语专属义务清单不合式或存在未通过条目');
+    }
+    if (Array.isArray(obligationTargets) && obligationTargets.length && (b3 || obligations)) {
+      let rows = null;
+      if (obligations) rows = Array.isArray(obligations) ? obligations : (obligations.obligations ?? []);
+      else if (b3?.payloads?.get) {
+        const bytes = b3.payloads.get(PACK_FILES.obligations);
+        if (bytes) rows = (JSON.parse(Buffer.isBuffer(bytes) ? bytes.toString('utf8') : String(bytes))).obligations ?? [];
+      }
+      if (Array.isArray(rows)) {
+        const expected = new Map();
+        for (const row of rows) {
+          const langs = row?.evidence?.effectiveLangs;
+          if (!Array.isArray(langs) || !langs.length || langs.includes(body.baseLanguage)) continue;
+          for (const lang of obligationTargets) if (langs.includes(lang)) expected.set(lang + ':' + row.id, row.id);
+        }
+        if (expected.size) {
+          const actual = new Map((body.foreignObligations ?? []).map((row) => [row.lang + ':' + row.id, row]));
+          for (const key of expected.keys()) {
+            need(actual.get(key)?.status === 'pass', 'E 外语专属义务覆盖缺失或未通过：' + key);
+          }
+        }
+      }
+    }
     if (check) {
       const obligations = deferredOverlayObligations(check);
       if (obligations.length) {
@@ -475,6 +504,23 @@ export async function measureLocale(browser, root, locale, meta, capture) {
           };
           await checkState(id);
           if (capture && index === 0 && width === viewports[end][0][0] && height === viewports[end][0][1]) {
+            await page.evaluate(async () => {
+              await document.fonts.ready;
+              if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
+              const images = [...document.images].filter((img) => img.getClientRects().length);
+              await Promise.all(images.map(async (img) => {
+                if (!(img.complete && img.naturalWidth > 0)) {
+                  await new Promise((resolve) => {
+                    img.addEventListener('load', resolve, { once: true });
+                    img.addEventListener('error', resolve, { once: true });
+                    setTimeout(resolve, 2000);
+                  });
+                }
+                if (typeof img.decode === 'function') await img.decode().catch(() => {});
+              }));
+              await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            });
+            await page.waitForTimeout(80);
             await capture({ end, width, height, state:id }, await page.screenshot({ timeout:5000 }));
           }
           const tabs = await screen.locator('[data-tab-group]').evaluateAll((nodes) => {
@@ -548,6 +594,14 @@ export async function measureLocale(browser, root, locale, meta, capture) {
           + sample.owner + ' / ' + sample.target + ' / ' + JSON.stringify(fact));
         results.push({ end:sample.end,width,height,state:'H31:' + sample.owner, rows:[], ...fact });
       } finally { await context.close(); }
+    }
+    if (locale.foreignNodeCatalog?.length) {
+      const foreignChecked = await verifyLocaleForeignNodes(browser, root, locale);
+      if (foreignChecked.length) {
+        locale.lists = locale.lists ?? {};
+        locale.lists.foreignBrowserChecks = foreignChecked;
+        locale.foreignBrowserFacts = foreignChecked;
+      }
     }
     need(!problems.length && !server.requestedPaths().some(({ status }) => status >= 400), '外语页有运行时错误或本地资源缺失：' + problems.join('；'));
     return results;
