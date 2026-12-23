@@ -27,13 +27,14 @@ function write(root, path, bytes) {
   // 变体像素完全一致时天然同名。C1 靠 dedupeStored 事后归并，但 E 阶段是在已经铺好
   // cn 成品的副本上重导出外语图，同名文件早已存在——同内容重写不是冲突，幂等通过；
   // 不同内容撞同名仍是真冲突（sha 碰撞或计划错乱），照旧拒绝。
+  const payload = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
   try {
-    writeFileSync(file, bytes, { flag: 'wx' });
+    writeFileSync(file, payload, { flag: 'wx' });
   } catch (error) {
     if (error.code === 'EEXIST') {
       let existing;
       try { existing = readFileSync(file); } catch { /* fall through to rethrow */ }
-      if (existing && existing.equals(bytes)) return describeFile(root, path);
+      if (existing && existing.equals(payload)) return describeFile(root, path);
     }
     throw error;
   }
