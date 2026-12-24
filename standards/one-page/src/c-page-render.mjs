@@ -889,6 +889,66 @@ export function visibleBackdrop(node, children, stage) {
   return covered || fills.some((fill) => fill.visible !== false && (fill.opacity ?? fill.color?.a ?? 1) > 0.01);
 }
 
+export function widthPanelArtwork(modal, { stage, frame, nodes, assets, available, collectChildren, domIdOf } = {}) {
+  if (!modal || !stage?.w || !stage?.h || !frame) return null;
+  if (Math.abs(frame.w - stage.w) > 1 || !coversCanvas(frame, stage)) return null;
+  if (modal.action?.type === 'play-video') return null;
+  const rawByRef = new Map();
+  for (const item of nodes ?? []) if (item.scope === modal.scope) rawByRef.set(item.id, item);
+  const sameRef = (item, target) => Boolean(item && target && item.id === target.id && item.scope === target.scope);
+  const visibleNode = (item) => {
+    let current = item;
+    const seen = new Set();
+    while (current && !sameRef(current, modal)) {
+      if (seen.has(current.id)) return false;
+      seen.add(current.id);
+      if (current.visible === false || current.designVisible === false || current.hidden === true
+        || ['ref', 'invisible'].includes(current.why)
+        || current.style?.display === 'none' || current.style?.visibility === 'hidden'
+        || Number(current.style?.opacity) <= 0 || Number(current.opacity) <= 0) return false;
+      current = rawByRef.get(current.parentId);
+    }
+    return true;
+  };
+  const boxOf = (item) => {
+    if (!item?.parentBox) return null;
+    let x = 0;
+    let y = 0;
+    let current = item;
+    const seen = new Set();
+    while (current && !sameRef(current, modal)) {
+      if (seen.has(current.id) || !current.parentBox) return null;
+      seen.add(current.id);
+      x += current.parentBox.x;
+      y += current.parentBox.y;
+      current = rawByRef.get(current.parentId);
+    }
+    return { x, y, w: item.parentBox.w, h: item.parentBox.h };
+  };
+  let video = false;
+  const candidates = [];
+  const walk = (items) => {
+    for (const item of items ?? []) {
+      if (!item || sameRef(item, modal) || !visibleNode(item)) continue;
+      const isAvailable = typeof available === 'function' ? available(item) : false;
+      const painted = Boolean(assets?.has(item.id)) && (isAvailable ? ['img', 'bg'].includes(item.role) : !item.role);
+      if (isAvailable && item.action?.type === 'play-video') video = true;
+      if (painted) {
+        const box = boxOf(item);
+        if (box && box.w > 0 && box.h > 0
+          && Math.abs(box.x) <= 1 && Math.abs(box.x + box.w - stage.w) <= 1) {
+          const domId = typeof domIdOf === 'function' ? domIdOf(item) : null;
+          if (domId) candidates.push({ node: item, box, domId });
+        }
+      }
+      if (isAvailable && typeof collectChildren === 'function') walk(collectChildren(item));
+    }
+  };
+  walk(typeof collectChildren === 'function' ? collectChildren(modal) : []);
+  if (video || !candidates.length) return null;
+  return candidates[0];
+}
+
 export function soleCornerClose(children, modal, collect) {
   const found = [];
   const walk = (nodes, origin, depth) => {
@@ -983,6 +1043,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
   const preloads = [];
   const markup = ends.map((end) => {
     const skipClose = new Set();
+    const videoModalKeys = new Set();
     // issue #316：记录本次渲染中变体展开实际取代的 page 作用域宿主及其仍保留的直子 tab，
     // 以及实际展开的 component-set 变体根，供 #245 覆盖核验精确豁免镜像后代。
     const variantReplacedHosts = new Map();
@@ -1595,10 +1656,23 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const cornerClose = anchorClose ? soleCornerClose(children, node, collectChildren) : null;
       const centeredDialog = Boolean(fullOverlay && cornerClose && panelIsCentered(children.filter((child) => child !== cornerClose.child && child.role !== 'bg'), node));
       if (cornerClose && cornerClose.child.parentId !== node.id) skipClose.add(cornerClose.child.id);
+      const widthPanelArt = overlay && !fullOverlay && end === 'mobile'
+        ? widthPanelArtwork(node, { stage: stageBox, frame: frameBox, nodes: productNodes, assets, available, collectChildren,
+          domIdOf: (item) => slug(end, item) + projection + (available(item) ? '' : '-art') })
+        : null;
+      const widthPanel = widthPanelArt ? {
+        artId: widthPanelArt.domId,
+        frameWidth: frameBox.w,
+        frameHeight: frameBox.h,
+        artBox: widthPanelArt.box,
+        closeBox: cornerClose?.box ?? null,
+        closeId: cornerClose ? slug(end, cornerClose.child) : null,
+      } : null;
       // issue #237 决办：遮罩是流程的一部分，所有弹窗打开时统一 60% 黑色遮罩（CSS .overlay），
       // 不依赖设计稿（本稿遮罩画在 ref/ 不出页）；稿上全屏遮罩层被跳过渲染，不重复叠加。
       if (fullOverlay) trace.fullscreen = true;
       if (centeredDialog) trace.centeredDialog = true;
+      if (widthPanel) trace.widthPanel = widthPanel;
       nodesTrace.push(trace);
       let tag = node.role === 'sec' ? 'section' : node.role === 'nav' ? 'nav' : node.text ? 'p' : 'div';
       let attrs = attr('id', id) + attr('class', [node.role === 'sec' ? 'screen' : 'module', id,
@@ -1680,6 +1754,10 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         // 稿上没有节点级动作对象。不接入则合同/todos 键有、渲染 config.links/actions 无，
         // 三处口径分岔（Issue #221 (a) key 一致性要求）。
         ?? (externalLang ? { type:'open-link', key:externalLang.key, url:externalLang.url } : null);
+      if (action?.type === 'play-video') {
+        const modalOwner = enclosingModal(node);
+        if (modalOwner?.role === 'modal') videoModalKeys.add(ref(modalOwner));
+      }
       if (variantAction?.type === 'decorative') trace.variantDecorative = true;
       if (scrollCue) {
         trace.scrollCue = 'bounce';
@@ -1918,6 +1996,11 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       if (overlay) attrs += ' data-overlay data-dismiss-backdrop hidden inert role="dialog" aria-modal="true" tabindex="-1"'
         + (!fullOverlay ? attr('data-overlay-canvas', canvasOverlay ? '1' : '0') : '')
         + attr('data-modal-key', node.id) + attr('data-modal-pair', node.name || node.label || node.id)
+        + (widthPanel ? ' data-width-panel="1"' + attr('data-width-panel-art', widthPanel.artId)
+          + attr('data-width-panel-frame-width', widthPanel.frameWidth)
+          + attr('data-width-panel-frame-height', widthPanel.frameHeight)
+          + (widthPanel.closeBox ? attr('data-width-panel-close-box',
+            [widthPanel.closeBox.x, widthPanel.closeBox.y, widthPanel.closeBox.w, widthPanel.closeBox.h].join(',')) : '') : '')
         + attr('aria-label',node.label || ({cn:'导航菜单',tw:'導覽選單'}[baseLanguage] ?? 'Navigation menu'));
       if (node.role === 'sec') attrs += ' tabindex="-1"' + attr('data-screen', sectionNumber(node));
       if (node.role === 'fix') attrs += ' data-fixed' + (!section ? attr('data-fixed-from', node.params?.from ?? 1) + (Number(node.params?.from) > 1 ? ' hidden inert' : '') : '');
@@ -2344,6 +2427,10 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           if (Number.isFinite(node.box?.w) && Number.isFinite(node.box?.h)) {
             layouts[end].push('.' + id + '{--overlay-width:' + node.box.w/200 + 'rem;--overlay-height:' + node.box.h/200 + 'rem;}\n');
           }
+          if (widthPanel) {
+            layouts[end].push('.' + id + '[data-width-panel]>.overlay-content{display:block;width:100%;max-height:var(--viewport-height,100dvh);overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;touch-action:pan-y;pointer-events:auto}\n'
+              + '.' + id + '[data-width-panel]>.overlay-content>.overlay-layout{max-height:none;margin-inline:0}\n');
+          }
           const rem = (value) => value / 200 + 'rem';
           const classify = (markup, child, attribute) => markup.replace('id="' + slug(end, child) + projection + '"', 'id="' + slug(end, child) + projection + '" ' + attribute);
           const close = cornerClose?.child;
@@ -2371,6 +2458,10 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           requireAssets(art,'指示条激活段缺原稿矢量：'+singleIndicator.id);
           inner += '<template data-ind-art><span data-ind-active aria-hidden="true">'+art+'</span></template>';
         }
+      }
+      if (widthPanel && node.role === 'modal' && videoModalKeys.has(ref(node))) {
+        delete trace.widthPanel;
+        attrs = attrs.replace(/\s+data-width-panel(?:-[a-z-]+)?="[^"]*"/g, '');
       }
       if (template) {
         const rendered = '<' + tag + attrs + '>' + inner + '</' + tag + '>';
