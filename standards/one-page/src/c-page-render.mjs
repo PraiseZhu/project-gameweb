@@ -889,6 +889,44 @@ export function visibleBackdrop(node, children, stage) {
   return covered || fills.some((fill) => fill.visible !== false && (fill.opacity ?? fill.color?.a ?? 1) > 0.01);
 }
 
+export function widthPanelArtwork(modal, { stage, frame, nodes, assets, available } = {}) {
+  if (!modal || !stage?.w || !stage?.h || !frame) return null;
+  if (Math.abs(frame.w - stage.w) > 1 || !coversCanvas(frame, stage)) return null;
+  if (modal.action?.type === 'play-video') return null;
+  const byParent = new Map();
+  for (const item of nodes ?? []) {
+    if (item.scope !== modal.scope || !item.parentId) continue;
+    const list = byParent.get(item.parentId) ?? [];
+    list.push(item);
+    byParent.set(item.parentId, list);
+  }
+  let video = false;
+  const candidates = [];
+  const skip = (item) => item.visible === false || item.designVisible === false
+    || ['ref', 'invisible'].includes(item.why)
+    || (item.role && typeof available === 'function' && !available(item) && !assets?.has(item.id));
+  const walk = (parentId, origin, seen) => {
+    for (const item of byParent.get(parentId) ?? []) {
+      if (seen.has(item.id) || skip(item)) continue;
+      seen.add(item.id);
+      if (item.action?.type === 'play-video') video = true;
+      const box = item.parentBox;
+      if (!box) continue;
+      const at = { x: origin.x + box.x, y: origin.y + box.y, w: box.w, h: box.h };
+      if (['img', 'bg'].includes(item.role) && assets?.has(item.id)
+        && at.w > 0 && at.h > 0
+        && Math.abs(at.x) <= 1 && Math.abs(at.x + at.w - stage.w) <= 1) {
+        candidates.push({ node: item, box: at });
+      }
+      walk(item.id, { x: at.x, y: at.y }, seen);
+    }
+  };
+  walk(modal.id, { x: 0, y: 0 }, new Set());
+  if (video || !candidates.length) return null;
+  candidates.sort((left, right) => (right.box.w * right.box.h) - (left.box.w * left.box.h) || left.box.y - right.box.y);
+  return candidates[0];
+}
+
 export function soleCornerClose(children, modal, collect) {
   const found = [];
   const walk = (nodes, origin, depth) => {
@@ -1595,10 +1633,22 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const cornerClose = anchorClose ? soleCornerClose(children, node, collectChildren) : null;
       const centeredDialog = Boolean(fullOverlay && cornerClose && panelIsCentered(children.filter((child) => child !== cornerClose.child && child.role !== 'bg'), node));
       if (cornerClose && cornerClose.child.parentId !== node.id) skipClose.add(cornerClose.child.id);
+      const widthPanelArt = overlay && !fullOverlay && end === 'mobile'
+        ? widthPanelArtwork(node, { stage: stageBox, frame: frameBox, nodes: productNodes, assets, available })
+        : null;
+      const widthPanel = widthPanelArt ? {
+        artId: slug(end, widthPanelArt.node),
+        frameWidth: frameBox.w,
+        frameHeight: frameBox.h,
+        artBox: widthPanelArt.box,
+        closeBox: cornerClose?.box ?? null,
+        closeId: cornerClose ? slug(end, cornerClose.child) : null,
+      } : null;
       // issue #237 决办：遮罩是流程的一部分，所有弹窗打开时统一 60% 黑色遮罩（CSS .overlay），
       // 不依赖设计稿（本稿遮罩画在 ref/ 不出页）；稿上全屏遮罩层被跳过渲染，不重复叠加。
       if (fullOverlay) trace.fullscreen = true;
       if (centeredDialog) trace.centeredDialog = true;
+      if (widthPanel) trace.widthPanel = widthPanel;
       nodesTrace.push(trace);
       let tag = node.role === 'sec' ? 'section' : node.role === 'nav' ? 'nav' : node.text ? 'p' : 'div';
       let attrs = attr('id', id) + attr('class', [node.role === 'sec' ? 'screen' : 'module', id,
@@ -1918,6 +1968,11 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       if (overlay) attrs += ' data-overlay data-dismiss-backdrop hidden inert role="dialog" aria-modal="true" tabindex="-1"'
         + (!fullOverlay ? attr('data-overlay-canvas', canvasOverlay ? '1' : '0') : '')
         + attr('data-modal-key', node.id) + attr('data-modal-pair', node.name || node.label || node.id)
+        + (widthPanel ? ' data-width-panel="1"' + attr('data-width-panel-art', widthPanel.artId)
+          + attr('data-width-panel-frame-width', widthPanel.frameWidth)
+          + attr('data-width-panel-frame-height', widthPanel.frameHeight)
+          + (widthPanel.closeBox ? attr('data-width-panel-close-box',
+            [widthPanel.closeBox.x, widthPanel.closeBox.y, widthPanel.closeBox.w, widthPanel.closeBox.h].join(',')) : '') : '')
         + attr('aria-label',node.label || ({cn:'导航菜单',tw:'導覽選單'}[baseLanguage] ?? 'Navigation menu'));
       if (node.role === 'sec') attrs += ' tabindex="-1"' + attr('data-screen', sectionNumber(node));
       if (node.role === 'fix') attrs += ' data-fixed' + (!section ? attr('data-fixed-from', node.params?.from ?? 1) + (Number(node.params?.from) > 1 ? ' hidden inert' : '') : '');
@@ -2343,6 +2398,10 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           // grid 收缩到内容宽，整体居中偏移（PC 播放弹窗曾右移 212.5px、手机 6.5px）。
           if (Number.isFinite(node.box?.w) && Number.isFinite(node.box?.h)) {
             layouts[end].push('.' + id + '{--overlay-width:' + node.box.w/200 + 'rem;--overlay-height:' + node.box.h/200 + 'rem;}\n');
+          }
+          if (widthPanel) {
+            layouts[end].push('.' + id + '[data-width-panel]>.overlay-content{display:block;width:100%;max-height:var(--viewport-height,100dvh);overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;touch-action:pan-y;pointer-events:auto}\n'
+              + '.' + id + '[data-width-panel]>.overlay-content>.overlay-layout{max-height:none;margin-inline:0}\n');
           }
           const rem = (value) => value / 200 + 'rem';
           const classify = (markup, child, attribute) => markup.replace('id="' + slug(end, child) + projection + '"', 'id="' + slug(end, child) + projection + '" ' + attribute);

@@ -28,6 +28,7 @@ export function runtime() {
   // 宿主身份与宿主外 inert 链暂存这里，菜单关闭后恢复宿主为当前弹层（issue #231）。
   let menuHost = null;
   let menuHostOutside = [];
+  let widthPanelState = null;
   // 父弹窗里打开的子弹窗叠在父层之上，关闭子弹窗回到父层，而不是把父层一起清掉。
   let overlayStack = [];
   let transition = 0;
@@ -254,6 +255,10 @@ export function runtime() {
   function closeOverlay(restore = true) {
     if (!overlay) return;
     const previous = overlay;
+    if (widthPanelState?.node === previous) {
+      widthPanelState.content.removeEventListener('scroll', widthPanelState.onScroll);
+      widthPanelState = null;
+    }
     markMenuHost(previous, false);
     if (previous.hasAttribute('data-menu')) {
       trigger?.setAttribute('aria-expanded', 'false');
@@ -343,6 +348,56 @@ export function runtime() {
     if (owner.hasAttribute('data-foreground-group')) return [...owner.querySelectorAll('[data-foreground-owner="' + domId + '"]')];
     return [owner];
   }
+  function positionWidthPanelClose(node) {
+    const close = node.querySelector(':scope > [data-dialog-close]') ?? node.querySelector('[data-dialog-close]');
+    const layout = node.querySelector('.overlay-layout');
+    if (!close || !layout) return;
+    const frameWidth = Number(node.dataset.widthPanelFrameWidth);
+    const parts = (node.dataset.widthPanelCloseBox || '').split(',').map(Number);
+    if (!(frameWidth > 0) || parts.length !== 4 || !parts.every(Number.isFinite)) return;
+    const layoutRect = layout.getBoundingClientRect();
+    if (!(layoutRect.width > 0)) return;
+    const ratio = layoutRect.width / frameWidth;
+    const closeRect = close.getBoundingClientRect();
+    const closeWidth = closeRect.width || 0;
+    const closeHeight = closeRect.height || 0;
+    const hostRect = node.getBoundingClientRect();
+    const viewport = window.visualViewport;
+    const visibleTop = Math.max(hostRect.top, viewport?.offsetTop ?? 0);
+    const visibleBottom = Math.min(hostRect.bottom, (viewport?.offsetTop ?? 0) + Math.min(innerHeight, viewport?.height ?? innerHeight));
+    const visibleLeft = Math.max(hostRect.left, viewport?.offsetLeft ?? 0);
+    const visibleRight = Math.min(hostRect.right, (viewport?.offsetLeft ?? 0) + Math.min(innerWidth, viewport?.width ?? innerWidth));
+    const desiredX = layoutRect.left + (parts[0] + parts[2] / 2) * ratio - closeWidth / 2;
+    const desiredY = layoutRect.top + (parts[1] + parts[3] / 2) * ratio - closeHeight / 2;
+    const left = Math.min(Math.max(desiredX, visibleLeft), Math.max(visibleLeft, visibleRight - closeWidth));
+    const top = Math.min(Math.max(desiredY, visibleTop), Math.max(visibleTop, visibleBottom - closeHeight));
+    close.style.left = (left - hostRect.left) + 'px';
+    close.style.top = (top - hostRect.top) + 'px';
+    close.style.right = 'auto';
+    close.style.margin = '0';
+    close.style.transform = 'none';
+    close.style.zoom = '1';
+  }
+  function syncWidthPanel(node, resetScroll = false) {
+    if (!node || !node.hasAttribute('data-width-panel')) return;
+    const content = node.querySelector(':scope > .overlay-content') ?? node.querySelector('.overlay-content');
+    const layout = node.querySelector('.overlay-layout');
+    if (!content || !layout) return;
+    const frameWidth = Number(node.dataset.widthPanelFrameWidth);
+    const rootFont = Number.parseFloat(getComputedStyle(root).fontSize) || 16;
+    const designWidth = frameWidth / 200 * rootFont;
+    if (!(designWidth > 0) || !(content.clientWidth > 0)) return;
+    const zoom = content.clientWidth / designWidth;
+    if (Number.isFinite(zoom) && zoom > 0) layout.style.zoom = String(Math.round(zoom * 1000000) / 1000000);
+    if (resetScroll) content.scrollTop = 0;
+    if (!widthPanelState || widthPanelState.node !== node) {
+      if (widthPanelState) widthPanelState.content.removeEventListener('scroll', widthPanelState.onScroll);
+      const onScroll = () => positionWidthPanelClose(node);
+      content.addEventListener('scroll', onScroll, { passive: true });
+      widthPanelState = { node, content, onScroll };
+    }
+    positionWidthPanelClose(node);
+  }
   function openOverlay(node, opener) {
     if (!node || !node.closest('[data-device]') || node.closest('[data-device]') !== device) return;
     if (overlay === node) return;
@@ -393,6 +448,7 @@ export function runtime() {
     root.classList.add('is-locked');
     images(overlay);
     (query('button,input,a[href],[tabindex="0"]', overlay).find(visible) ?? overlay).focus({ preventScroll: true });
+    if (overlay?.hasAttribute('data-width-panel')) syncWidthPanel(overlay, true);
   }
   function moveFooter(open) {
     if (!footer) return false;
@@ -752,6 +808,7 @@ export function runtime() {
     }
     if (overlay?.hasAttribute('data-menu')) fitMenu(overlay,trigger);
     root.style.setProperty('--vh', (innerHeight / 100) + 'px');
+    if (overlay?.hasAttribute('data-width-panel')) syncWidthPanel(overlay, false);
   }
   function actionAddress(key) {
     const language = own(config.languageUrls, key);
