@@ -912,6 +912,122 @@ function isFullscreenNavDialog(node, children = [], collectChildren = null) {
     && (kidsOf(child) ?? []).filter((item) => item.action?.type === 'go-section').length >= 2);
 }
 
+function visibleNonRef(item) {
+  return Boolean(item) && item.visible !== false && item.designVisible !== false
+    && item.why !== 'ref' && item.why !== 'invisible'
+    && item.why !== 'slice-child' && item.why !== 'fixed-asset-child';
+}
+
+export function floatingVideoRelativeBox(modal, target, collectChildren = null) {
+  if (!modal || !target) return null;
+  const kidsOf = typeof collectChildren === 'function' ? collectChildren : (item) => item?.children ?? [];
+  const tokenOf = (item) => (item && item.id != null ? String(item.scope ?? '') + '\0' + String(item.id) : item);
+  const visit = (node, ox, oy, path, depth) => {
+    if (depth > 512) return null;
+    for (const child of kidsOf(node) ?? []) {
+      if (!child) continue;
+      const token = tokenOf(child);
+      if (path.has(token)) continue;
+      const box = child.parentBox;
+      if (!box || !Number.isFinite(box.x) || !Number.isFinite(box.y)) continue;
+      const x = ox + box.x, y = oy + box.y;
+      if (child === target || (child.id != null && child.id === target.id && String(child.scope ?? '') === String(target.scope ?? ''))) {
+        if (![box.w, box.h].every((value) => Number.isFinite(value) && value > 0)) return null;
+        return { x, y, w: box.w, h: box.h };
+      }
+      const next = new Set(path);
+      next.add(token);
+      const found = visit(child, x, y, next, depth + 1);
+      if (found) return found;
+    }
+    return null;
+  };
+  return visit(modal, 0, 0, new Set([tokenOf(modal)]), 0);
+}
+
+/**
+ * issue #329：悬浮视频播放器弹窗识别。
+ * 只认 modal，排除全屏导航弹窗与非 ref/ 满铺不透明背景；以已解析 action.type 为准，
+ * 要求唯一可见 hot/play-video 与 close-modal，除播放器、关闭控件子树及 ref/ 外无其他
+ * 独立内容；播放器矩形相对 modal 有效、不越界且至少一维留出 >1px（拒绝满铺）。
+ * 命中返回播放器节点，否则 null。
+ */
+export function floatingVideoPlayer(node, children = [], stage, collectChildren = null) {
+  if (node?.role !== 'modal' || !stage || !visibleNonRef(node)) return null;
+  const kidsOf = typeof collectChildren === 'function' ? collectChildren : (item) => item?.children ?? [];
+  const visibleKids = (item) => (kidsOf(item) ?? []).filter(visibleNonRef);
+  if (isFullscreenNavDialog(node, (children ?? []).filter(visibleNonRef), visibleKids)) return null;
+  const frame = node.parentBox ?? node.box;
+  const modalOpacity = nodeOpacityOf(node);
+  if ((children ?? []).some((child) => isOpaqueCanvasBg(child, frame, stage, modalOpacity))) return null;
+  const modalBox = node.box ?? node.parentBox;
+  if (!modalBox || ![modalBox.w, modalBox.h].every((value) => Number.isFinite(value) && value > 0)) return null;
+  const all = [];
+  const seen = new Set();
+  const nodeToken = (item) => (item?.id != null ? String(item.scope ?? '') + '\0' + String(item.id) : item);
+  const walk = (list) => {
+    for (const item of list ?? []) {
+      if (!item || !visibleNonRef(item)) continue;
+      const token = nodeToken(item);
+      if (seen.has(token)) continue;
+      seen.add(token);
+      all.push(item);
+      walk(kidsOf(item));
+    }
+  };
+  walk(children);
+  const players = all.filter((item) => item.role === 'hot' && item.action?.type === 'play-video');
+  const closes = all.filter((item) => item.action?.type === 'close-modal');
+  if (players.length !== 1 || closes.length !== 1) return null;
+  const [player] = players;
+  const [close] = closes;
+  const allowed = new Set();
+  const allowSubtree = (root, guard = new Set()) => {
+    if (!root || !visibleNonRef(root)) return;
+    const token = nodeToken(root);
+    if (guard.has(token)) return;
+    guard.add(token);
+    allowed.add(root);
+    for (const child of kidsOf(root) ?? []) allowSubtree(child, guard);
+  };
+  allowSubtree(player);
+  allowSubtree(close);
+  const hasVisibleFill = (item) => {
+    const fills = [...(item.fills ?? []), ...(item.style?.fills ?? [])];
+    return fills.some((fill) => {
+      if (!fill || fill.visible === false) return false;
+      const opacity = Number.isFinite(fill.opacity) ? fill.opacity : 1;
+      if (fill.type === 'IMAGE') return opacity > 0.01;
+      if (Array.isArray(fill.gradientStops) && fill.gradientStops.length) {
+        return opacity > 0.01 && fill.gradientStops.some((stop) => (Number.isFinite(stop?.color?.a) ? stop.color.a : 1) > 0.01);
+      }
+      const alpha = Number.isFinite(fill.color?.a) ? fill.color.a : 1;
+      return opacity * alpha > 0.01;
+    });
+  };
+  const hasVisibleStroke = (item) => {
+    const style = item.style ?? {};
+    const weight = Number.isFinite(style.strokeWeight) ? style.strokeWeight : item.strokeWeight;
+    const color = style.strokeColor ?? item.strokeColor;
+    return Number.isFinite(weight) && weight > 0 && Boolean(color) && (Number.isFinite(color.a) ? color.a : 1) > 0.01;
+  };
+  const structuralRoles = new Set(['grp', 'panel', 'content', 'wrapper', 'modal', 'sec']);
+  const independentContent = (item) => Boolean(
+    item.text?.characters?.trim()
+    || item.action
+    || hasVisibleFill(item)
+    || hasVisibleStroke(item)
+    || item.type === 'TEXT'
+    || (item.role && !structuralRoles.has(item.role))
+  );
+  if (all.some((item) => !allowed.has(item) && independentContent(item))) return null;
+  const box = floatingVideoRelativeBox(node, player, collectChildren);
+  if (!box || ![box.x, box.y, box.w, box.h].every(Number.isFinite) || !(box.w > 0) || !(box.h > 0)) return null;
+  if (box.x < -1 || box.y < -1 || box.x + box.w > modalBox.w + 1 || box.y + box.h > modalBox.h + 1) return null;
+  if (!(modalBox.w - box.w > 1 || modalBox.h - box.h > 1)) return null;
+  return player;
+}
+
 export function fullscreenModal(node, children = [], stage, collectChildren = null) {
   if (node?.role !== 'modal' || !stage) return false;
   const frame = node.parentBox ?? node.box;
@@ -921,6 +1037,9 @@ export function fullscreenModal(node, children = [], stage, collectChildren = nu
   // 非 ref/ 满铺不透明背景层（均需乘入节点与父级 style.opacity），或明确的全屏导航弹窗语义。
   if (children.some((child) => isOpaqueCanvasBg(child, frame, stage, modalOpacity))) return true;
   if (!coversCanvas(frame, stage)) return false;
+  // issue #329：悬浮视频弹窗即使 modal 根带填充也走透明 .overlay 遮罩路径，根填充不外显；
+  // 在自身不透明填充判定前命中，避免被当成全屏实底吞掉页面透视。
+  if (floatingVideoPlayer(node, children, stage, collectChildren)) return false;
   if (hasOpaqueFill(node)) return true;
   return isFullscreenNavDialog(node, children, collectChildren);
 }
@@ -1037,7 +1156,23 @@ export function rejectVariantCycle(chain, setId, source) {
 }
 
 
-export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, tabDeclarations = [], componentInputs = [], obligations = null, assetsRoot = '', dataContract = null }) {
+function playVideoDeclaration(videos, key) {
+  if (typeof key !== 'string' || !key.trim()) return null;
+  if (!videos || typeof videos !== 'object' || Array.isArray(videos)) return null;
+  if (!Object.hasOwn(videos, key)) return null;
+  const entry = videos[key];
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+  if (!Object.hasOwn(entry, 'url')) return null;
+  const url = entry.url;
+  if (url === null) return { url: null };
+  if (typeof url !== 'string' || !url.trim()) return null;
+  let address;
+  try { address = new URL(url); } catch { return null; }
+  if (!['http:', 'https:'].includes(address.protocol) || address.username || address.password) return null;
+  return { url };
+}
+
+export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, tabDeclarations = [], componentInputs = [], obligations = null, assetsRoot = '', dataContract = null, videos = {} }) {
   const tabBindings = resolveTabBindings(Object.fromEntries(ends.map((end) => [end, inventories[end]])), tabDeclarations, baseLanguage, obligations);
   const shared = new Map();
   for (const { pcId, mobileId, key } of pairing.paired ?? []) {
@@ -1079,6 +1214,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
   }
   const config = { language: langTag(baseLanguage), links: Object.create(null), dataUrl: null, languageUrls: {}, social: {},
     components: { footer: {}, backgroundVideo: { src: null, options: {} }, tracking: {} }, bindings: {}, actions: {} };
+  const videoDeclarations = new Map();
   const stateHosts = dataContract ? proveStateHosts({ inventories: Object.fromEntries(ends.map((end) => [end, inventories[end]])), dataContract }) : [];
   const nodesTrace = [];
   const vectorManifest = [];
@@ -1933,6 +2069,13 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         const rawTargets = confirmedTarget ? [confirmedTarget] : targets ?? (target ? [target] : []);
         config.actions[id] = { type, value, property,
           targets: type === 'menu-select' ? rawTargets : rawTargets.map(variantAction?.target ? renderRef : targeted) };
+        if (type === 'play-video') {
+          const declaration = playVideoDeclaration(videos, key);
+          if (declaration) {
+            config.actions[id].key = key;
+            if (!videoDeclarations.has(key)) videoDeclarations.set(key, declaration);
+          }
+        }
         // open-modal 语言分流：langTargets 映射页面语言→targets 内弹层，
         // 运行时按 config.language 选目标；语言未命中即该语言无动作（issue #231 决办）。
         if (type === 'open-modal' && action.langTargets) {
@@ -2803,6 +2946,13 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     + '@media (max-width:1024px){:root:not([data-page-platform="pc"]){font-size:calc(100vw / ' + mobileBasis.unitW + ')}'
     + (dual ? '[data-device="pc"]{display:none}[data-device="mobile"]{display:block}' : '') + '}\n'
     + '@media (max-width:1024px) and (min-aspect-ratio:' + mobileBasis.ratio + '){:root:not([data-page-platform="pc"]){font-size:calc(100vh / ' + mobileBasis.unitH + ');font-size:calc(100dvh / ' + mobileBasis.unitH + ')}}\n' + layouts.mobile.join('');
+  if (videoDeclarations.size) {
+    const declared = {};
+    for (const [key, declaration] of videoDeclarations) {
+      Object.defineProperty(declared, key, { value: { url: declaration.url }, enumerable: true, configurable: true, writable: true });
+    }
+    config.videos = declared;
+  }
   return { files: { [base[0]]: html, [base[1]]: styles, [base[2]]: mobile, [base[3]]: '/* Base-language overrides */\n',
     [base[4]]: 'window.OnePageConfig = JSON.parse(' + JSON.stringify(JSON.stringify(config)) + ');\n',
     [base[5]]: '(' + runtime.toString() + ')();\n', [base[6]]: '# One-page\n\nServe this directory as static files. Configure developer integrations in js/config.js.\n' },

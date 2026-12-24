@@ -985,6 +985,9 @@ export function runtime() {
         const existing = button.querySelector(':scope > [data-video-inline]');
         if (existing) {
           const media = existing.querySelector('video');
+          // 点在 video 本体或原生控件（event target 为 media / composedPath 包含 media）时
+          // 交给浏览器原生播放/暂停行为，不再叠一次运行时切换，避免 pause→play 双切。
+          if (media && (node === media || event.composedPath?.().includes(media))) break;
           if (media?.paused) media.play().catch(() => {}); else media?.pause();
           break;
         }

@@ -18,16 +18,55 @@ import { proveStateHosts } from '../state-hosts.mjs';
 import { join } from 'node:path';
 import { foregroundPieceBoxes, hasHiddenPaginationEvidence, pixelScope } from './pixel-scope.mjs';
 import { activateCarouselPanel, auditPaging, observeIndicatorCount } from './pagination-audit.mjs';
-import { fullscreenModal, soleCornerClose, visibleBackdrop } from '../c-page-render.mjs';
+import { floatingVideoPlayer, floatingVideoRelativeBox, fullscreenModal, soleCornerClose, visibleBackdrop } from '../c-page-render.mjs';
+import { c2NodeView } from '../c2-contract.mjs';
 import { applyAffine, buildGeometryIndex, computeWorldTransform, geometryKey, invertAffine, isIdentityLinear, localCorners, multiplyAffine, multiplyLinear, resolveLocalSize } from '../rotation-geometry.mjs';
 import { collectModalAcceptancePlan, compositeOverlayReference, judgeModalAcceptance, judgeVectorCoverage, overlayPlacement, sameColor, MODAL_ACCEPTANCE_RULE } from './overlay-reference.mjs';
 
 export const ASSET_MEDIA_TYPES = Object.freeze({ svg: 'image/svg+xml', webp: 'image/webp', png: 'image/png' });
 
-export function planFullscreenDialogs(inventories) {
+function planVisibleNodes(inventory, baseLanguage = 'cn') {
+  const nodes = allNodesOf(inventory ?? {});
+  const view = c2NodeView(inventory ?? {}, baseLanguage);
+  const byKey = new Map(nodes.map((node) => [String(node.scope ?? '') + '\0' + String(node.id), node]));
+  const parentOf = (node) => byKey.get(String(node.scope ?? '') + '\0' + String(node.parentId));
+  const hiddenNode = (node) => !node || node.visible === false || node.designVisible === false
+    || ['ref', 'invisible', 'slice-child', 'fixed-asset-child'].includes(node.why);
+  const languageVisible = (node) => {
+    const seen = new Set();
+    for (let cur = node; cur && !seen.has(cur); cur = parentOf(cur)) {
+      seen.add(cur);
+      if (Array.isArray(cur.langs) && cur.langs.length && !cur.langs.includes(baseLanguage)) return false;
+    }
+    return true;
+  };
+  const hiddenAncestor = (node) => {
+    const seen = new Set();
+    for (let cur = parentOf(node); cur && !seen.has(cur); cur = parentOf(cur)) {
+      seen.add(cur);
+      if (hiddenNode(cur)) return true;
+      if (['skipped', 'unknown'].includes(cur.status) && cur.role) return true;
+    }
+    return false;
+  };
+  const keep = (node) => {
+    if (hiddenNode(node) || hiddenAncestor(node)) return false;
+    // 旧合成夹具没有 status：按 determined 处理，但仍执行 C2 可见语言链过滤。
+    if (node.status === undefined) return languageVisible(node);
+    if (view.visible(node)) return true;
+    if (!['skipped', 'unknown'].includes(node.status)) return false;
+    if (!languageVisible(node)) return false;
+    // skipped/unknown 带 role 的节点外观已由宿主宿主切图承载（渲染不内联）；无名图元保留，
+    // 避免把实际渲染的 shapeArt/位图原语无差别丢弃。
+    return !node.role;
+  };
+  return nodes.filter(keep);
+}
+
+export function planFullscreenDialogs(inventories, baseLanguage = 'cn') {
   const groups = new Map();
   for (const [end, inventory] of Object.entries(inventories ?? {})) {
-    const nodes = allNodesOf(inventory).filter((node) => node.designVisible !== false && node.visible !== false);
+    const nodes = planVisibleNodes(inventory, baseLanguage);
     const childrenOf = (node) => nodes.filter((item) => item.parentId === node.id && item.scope === node.scope);
     for (const opener of nodes.filter((node) => node.action?.type === 'open-modal')) {
       const target = opener.action.targets?.[0];
@@ -59,6 +98,540 @@ export function planFullscreenDialogs(inventories) {
     }
   }
   return [...groups.values()].map((group) => ({ ...group, targets: [...group.targets.values()] }));
+}
+
+function floatingVideoVisible(item) {
+  return Boolean(item) && item.visible !== false && item.designVisible !== false
+    && item.why !== 'ref' && item.why !== 'invisible'
+    && item.why !== 'slice-child' && item.why !== 'fixed-asset-child';
+}
+
+function floatingVideoCloseNode(children, kidsOf) {
+  const all = [];
+  const seen = new Set();
+  const walk = (list) => {
+    for (const item of list ?? []) {
+      if (!item || seen.has(item) || !floatingVideoVisible(item)) continue;
+      seen.add(item);
+      all.push(item);
+      walk(kidsOf(item));
+    }
+  };
+  walk(children);
+  return all.find((item) => item.action?.type === 'close-modal') ?? null;
+}
+
+function opaqueSolidHotFill(node) {
+  if (!node || node.role !== 'hot' || node.exportPath || node.asset || node.sliceExport) return null;
+  const style = node.style ?? {};
+  const nodeOpacity = Number.isFinite(style.opacity) ? style.opacity : (Number.isFinite(node.opacity) ? node.opacity : 1);
+  if (nodeOpacity < 0.99) return null;
+  if ((style.effects ?? []).some((effect) => effect && effect.visible !== false)) return null;
+  const fills = (style.fills ?? []).filter((fill) => fill && fill.visible !== false);
+  if (fills.length !== 1) return null;
+  const fill = fills[0];
+  if (fill.type !== 'SOLID') return null;
+  const opacity = Number.isFinite(fill.opacity) ? fill.opacity : 1;
+  const alpha = Number.isFinite(fill.color?.a) ? fill.color.a : 1;
+  if (opacity * alpha < 0.99) return null;
+  const channels = [fill.color?.r, fill.color?.g, fill.color?.b];
+  if (!channels.every(Number.isFinite)) return null;
+  return {
+    r: Math.round(Math.max(0, Math.min(1, channels[0])) * 255),
+    g: Math.round(Math.max(0, Math.min(1, channels[1])) * 255),
+    b: Math.round(Math.max(0, Math.min(1, channels[2])) * 255),
+  };
+}
+
+/**
+ * issue #329：从源清单独立建立悬浮视频浮层必验清单。不读取 DOM fullscreen 或 trace.fullscreen
+ * 决定是否需要核验；按 meta.nodes 的 end/nodeId/scope 对齐 domId，缺映射显式记录。
+ */
+export function planFloatingVideoOverlays(inventories, meta, options = {}) {
+  const plans = [];
+  const metaNodes = meta?.nodes ?? [];
+  const baseLanguage = meta?.baseLanguage ?? 'cn';
+  const declaredAssets = options?.manifest?.assets ?? options?.assets ?? [];
+  const hasAsset = (end, node) => declaredAssets.some((item) => item && item.nodeId === node.id && (!item.end || item.end === end));
+  const findMeta = (end, node) => node
+    ? metaNodes.find((row) => row.end === end && row.nodeId === node.id && row.scope === node.scope && row.domId) ?? null
+    : null;
+  for (const [end, inventory] of Object.entries(inventories ?? {})) {
+    if (!inventory) continue;
+    const nodes = planVisibleNodes(inventory, baseLanguage);
+    const childrenOf = (owner) => nodes.filter((item) => item.parentId === owner.id && item.scope === owner.scope);
+    const findUp = (node, predicate) => {
+      let cur = node;
+      const seen = new Set();
+      while (cur && !seen.has(String(cur.scope) + '\0' + String(cur.id))) {
+        seen.add(String(cur.scope) + '\0' + String(cur.id));
+        if (predicate(cur)) return cur;
+        cur = nodes.find((item) => item.id === cur.parentId && item.scope === cur.scope);
+      }
+      return null;
+    };
+    const targetsModal = (action, modal) => {
+      const targets = [...(action?.targets ?? []), ...Object.values(action?.langTargets ?? {})];
+      return targets.some((target) => target && target.id === modal.id && (!target.scope || target.scope === modal.scope));
+    };
+    for (const modal of nodes.filter((node) => node.role === 'modal')) {
+      const openers = nodes.filter((node) => node.action?.type === 'open-modal' && targetsModal(node.action, modal));
+      const opener = openers.find((node) => findMeta(end, node))
+        ?? openers.find((node) => findUp(node, (item) => item.role === 'sec'))
+        ?? openers[0] ?? null;
+      const screen = (opener && findUp(opener, (item) => item.role === 'sec'))
+        ?? findUp(modal, (item) => item.role === 'sec')
+        ?? null;
+      const stage = screen?.box ?? modal.parentBox ?? modal.box;
+      const children = childrenOf(modal);
+      const player = floatingVideoPlayer(modal, children, stage, childrenOf);
+      if (!player) continue;
+      const close = floatingVideoCloseNode(children, childrenOf);
+      const modalRow = findMeta(end, modal);
+      const playerRow = findMeta(end, player);
+      const closeRow = findMeta(end, close);
+      const openerRow = findMeta(end, opener);
+      const screenRow = screen ? findMeta(end, screen) : null;
+      const missing = [];
+      if (!modalRow) missing.push('modal');
+      if (!playerRow) missing.push('player');
+      if (!close) missing.push('close-node');
+      else if (!closeRow) missing.push('close');
+      if (!opener) missing.push('opener-node');
+      else if (!openerRow) missing.push('opener');
+      if (!screenRow) missing.push('screen');
+      const modalBox = modal.box ?? modal.parentBox;
+      const playerBox = floatingVideoRelativeBox(modal, player, childrenOf);
+      if (!playerBox) missing.push('player-box');
+      const closeBox = close ? floatingVideoRelativeBox(modal, close, childrenOf) : null;
+      const solidFill = hasAsset(end, player) ? null : opaqueSolidHotFill(player);
+      plans.push({
+        end,
+        modalNodeId: modal.id,
+        modalScope: modal.scope,
+        modalDomId: modalRow?.domId ?? null,
+        playerNodeId: player.id,
+        playerScope: player.scope,
+        playerDomId: playerRow?.domId ?? null,
+        playerKey: player.action?.key ?? null,
+        closeNodeId: close?.id ?? null,
+        closeScope: close?.scope ?? null,
+        closeDomId: closeRow?.domId ?? null,
+        openerNodeId: opener?.id ?? null,
+        openerScope: opener?.scope ?? null,
+        openerDomId: openerRow?.domId ?? null,
+        hostScreenDomId: screenRow?.domId ?? null,
+        modalDesign: { w: modalBox?.w ?? 0, h: modalBox?.h ?? 0 },
+        playerDesign: { x: playerBox?.x ?? 0, y: playerBox?.y ?? 0, w: playerBox?.w ?? 0, h: playerBox?.h ?? 0 },
+        closeDesign: closeBox ? { x: closeBox.x, y: closeBox.y, w: closeBox.w, h: closeBox.h } : null,
+        playerSolidFill: solidFill,
+        missing,
+      });
+    }
+  }
+  return plans;
+}
+
+function floatingVideoTarget(row) {
+  return (row.modalDomId ?? (row.end + ':' + row.modalNodeId)) + ':floating-video';
+}
+
+async function waitForPageAnimations(page) {
+  await page.waitForFunction(() => {
+    if (document.fonts?.status === 'loading') return false;
+    return !document.getAnimations().some((animation) => {
+      const timing = animation.effect?.getComputedTiming?.();
+      return Number.isFinite(timing?.endTime) && (animation.pending || animation.playState === 'running');
+    });
+  }, null, { timeout: 3000 }).catch(() => {});
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+}
+
+function sampleFloatingVideoScrim({ base, open, playerBox, closeBox }) {
+  const width = base.width, height = base.height;
+  if (open.width !== width || open.height !== height) return { error: 'screenshot-size-mismatch' };
+  const edge = 4;
+  const inRect = (x, y, box, pad = 0) => Boolean(box && x >= box.left - pad && x <= box.right + pad
+    && y >= box.top - pad && y <= box.bottom + pad);
+  const step = Math.max(8, Math.floor(Math.min(width, height) / 40));
+  const candidates = [];
+  for (let y = edge; y < height - edge; y += step) {
+    for (let x = edge; x < width - edge; x += step) {
+      if (inRect(x, y, playerBox, 2) || inRect(x, y, closeBox, 2)) continue;
+      const offset = (y * width + x) * 4;
+      const basePx = [base.data[offset], base.data[offset + 1], base.data[offset + 2]];
+      const brightness = Math.max(...basePx);
+      if (brightness < 40) continue;
+      candidates.push({ x, y, basePx, brightness });
+    }
+  }
+  candidates.sort((left, right) => right.brightness - left.brightness);
+  const picked = [];
+  const minSep = Math.max(8, step);
+  for (const candidate of candidates) {
+    if (picked.length >= 24) break;
+    if (picked.some((point) => Math.hypot(point.x - candidate.x, point.y - candidate.y) < minSep)) continue;
+    picked.push(candidate);
+  }
+  const samples = picked.map((point) => {
+    const offset = (point.y * width + point.x) * 4;
+    const openPx = [open.data[offset], open.data[offset + 1], open.data[offset + 2]];
+    const expected = point.basePx.map((value) => Math.round(value * 0.4));
+    const deviation = Math.max(...openPx.map((value, channel) => Math.abs(value - expected[channel])));
+    return { x: point.x, y: point.y, brightness: point.brightness, basePx: point.basePx, openPx, expected, deviation };
+  });
+  const maxDeviation = samples.length ? Math.max(...samples.map((sample) => sample.deviation)) : null;
+  return {
+    count: samples.length,
+    maxDeviation,
+    separated: samples.length >= 2,
+    pass: samples.length >= 2 && samples.every((sample) => sample.deviation <= 2),
+    samples,
+  };
+}
+
+function interiorSamplePoints(box, width, height, { columns = 3, rows = 3, exclude = [] } = {}) {
+  if (!box) return [];
+  const left = Number.isFinite(box.left) ? box.left : box.x;
+  const top = Number.isFinite(box.top) ? box.top : box.y;
+  const boxWidth = Number.isFinite(box.width) ? box.width : (Number.isFinite(box.right) && Number.isFinite(left) ? box.right - left : 0);
+  const boxHeight = Number.isFinite(box.height) ? box.height : (Number.isFinite(box.bottom) && Number.isFinite(top) ? box.bottom - top : 0);
+  const right = Number.isFinite(box.right) ? box.right : left + boxWidth;
+  const bottom = Number.isFinite(box.bottom) ? box.bottom : top + boxHeight;
+  if (![left, top, right, bottom].every(Number.isFinite) || !(boxWidth > 0) || !(boxHeight > 0)) return [];
+  const inset = Math.max(2, Math.min(8, Math.floor(Math.min(boxWidth, boxHeight) * 0.15)));
+  const innerLeft = Math.ceil(left + inset);
+  const innerRight = Math.floor(right - inset);
+  const innerTop = Math.ceil(top + inset);
+  const innerBottom = Math.floor(bottom - inset);
+  const inExcluded = (x, y) => (exclude ?? []).some((rect) => rect
+    && Number.isFinite(rect.left) && Number.isFinite(rect.top)
+    && x >= rect.left - 2 && x <= rect.right + 2 && y >= rect.top - 2 && y <= rect.bottom + 2);
+  const points = [];
+  const push = (x, y) => {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    if (x < 0 || y < 0 || x >= width || y >= height) return;
+    if (inExcluded(x, y)) return;
+    if (points.some((point) => point.x === x && point.y === y)) return;
+    points.push({ x, y });
+  };
+  if (innerLeft > innerRight || innerTop > innerBottom) {
+    push(Math.floor(left + boxWidth / 2), Math.floor(top + boxHeight / 2));
+    return points;
+  }
+  for (let row = 0; row < rows; row += 1) {
+    const y = Math.round(innerTop + (innerBottom - innerTop) * (rows === 1 ? 0.5 : row / (rows - 1)));
+    for (let column = 0; column < columns; column += 1) {
+      const x = Math.round(innerLeft + (innerRight - innerLeft) * (columns === 1 ? 0.5 : column / (columns - 1)));
+      push(x, y);
+    }
+  }
+  return points;
+}
+
+/**
+ * issue #329：单个悬浮视频弹窗的独立 D04 实测。真实 opener 点击开层，检查玩家区几何/视口/
+ * 中心命中，网格采样外部遮罩（底图*0.4，排除玩家区/关闭控件/边缘），真实点击关闭并验证
+ * hidden 与像素恢复。任何激活/几何/样本/不透明/叠遮罩/关闭失败都写 D04 fail。
+ */
+export async function auditFloatingVideoOverlay(page, row, add) {
+  const target = floatingVideoTarget(row);
+  const finish = (ok, detail) => {
+    add('D04', target, ok, detail);
+    return { ok, ...detail };
+  };
+  try {
+    const missing = row.missing ?? [];
+    if (!row.modalDomId || !row.playerDomId || !row.closeDomId || !row.openerDomId || missing.length) {
+      return finish(false, { reason: '浮层映射缺失', missing, end: row.end, modalNodeId: row.modalNodeId });
+    }
+    if (!(Number.isFinite(row.modalDesign.w) && row.modalDesign.w > 0
+      && Number.isFinite(row.modalDesign.h) && row.modalDesign.h > 0
+      && Number.isFinite(row.playerDesign.x) && Number.isFinite(row.playerDesign.y)
+      && Number.isFinite(row.playerDesign.w) && row.playerDesign.w > 0
+      && Number.isFinite(row.playerDesign.h) && row.playerDesign.h > 0)) {
+      return finish(false, { reason: '浮层设计几何无效', modalDesign: row.modalDesign, playerDesign: row.playerDesign });
+    }
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    if (row.hostScreenDomId) {
+      await showScreen(page, row.end, row.hostScreenDomId);
+      await readyForCapture(page, idSelector(row.hostScreenDomId));
+    }
+    await page.mouse.move(-1, -1);
+    await waitForHoverFilter(page);
+    await waitForPageAnimations(page);
+    const { PNG } = require(resolveModule('pngjs'));
+    const base = PNG.sync.read(await page.screenshot({ scale: 'css' }));
+    const openerSelector = idSelector(row.openerDomId);
+    if (await page.locator(openerSelector).count() !== 1) return finish(false, { reason: '真实触发器缺失' });
+    const openerHit = await hitTarget(page, openerSelector);
+    if (!openerHit.ok) return finish(false, { reason: '触发器不可命中', openerHit });
+    await page.mouse.click(openerHit.x, openerHit.y);
+    const modalLocator = page.locator(idSelector(row.modalDomId));
+    await modalLocator.waitFor({ state: 'visible', timeout: 3000 }).catch(() => {});
+    await waitForPageAnimations(page);
+    if (row.hostScreenDomId) await readyForCapture(page, idSelector(row.hostScreenDomId));
+    await page.mouse.move(-1, -1);
+    await waitForHoverFilter(page);
+    const state = await page.evaluate(({ modalId, playerId, closeId, design }) => {
+      const modal = document.getElementById(modalId);
+      if (!modal) return { error: 'modal-missing' };
+      const player = document.getElementById(playerId);
+      const close = document.getElementById(closeId);
+      const layout = modal.querySelector('.overlay-layout') ?? modal;
+      const lb = layout.getBoundingClientRect();
+      const pb = player?.getBoundingClientRect();
+      const cb = close?.getBoundingClientRect();
+      const hit = pb && pb.width > 0 ? document.elementFromPoint(pb.left + pb.width / 2, pb.top + pb.height / 2) : null;
+      const scale = design.modalW > 0 ? lb.width / design.modalW : 0;
+      return {
+        opened: !modal.hidden && modal.checkVisibility({ visibilityProperty: true, opacityProperty: true }),
+        playerExists: Boolean(player),
+        playerVisible: Boolean(player?.checkVisibility({ visibilityProperty: true, opacityProperty: true })),
+        closeExists: Boolean(close),
+        modalBox: { left: lb.left, top: lb.top, right: lb.right, bottom: lb.bottom, width: lb.width, height: lb.height },
+        playerBox: pb ? { left: pb.left, top: pb.top, right: pb.right, bottom: pb.bottom, width: pb.width, height: pb.height } : null,
+        closeBox: cb ? { left: cb.left, top: cb.top, right: cb.right, bottom: cb.bottom, width: cb.width, height: cb.height } : null,
+        expected: {
+          left: lb.left + design.player.x * scale,
+          top: lb.top + design.player.y * scale,
+          width: design.player.w * scale,
+          height: design.player.h * scale,
+        },
+        scale,
+        centerHit: Boolean(player && hit && (hit === player || player.contains(hit))),
+        centerHitId: hit?.id ?? hit?.tagName ?? null,
+        styleIssues: (() => {
+          const issues = [];
+          for (let el = player; el; el = el.parentElement) {
+            const style = getComputedStyle(el);
+            if (style.filter && style.filter !== 'none') issues.push({ element: el.id || el.tagName, property: 'filter', value: style.filter });
+            const opacity = Number(style.opacity);
+            if (Number.isFinite(opacity) && opacity < 0.999) issues.push({ element: el.id || el.tagName, property: 'opacity', value: style.opacity });
+            if (style.visibility !== 'visible') issues.push({ element: el.id || el.tagName, property: 'visibility', value: style.visibility });
+          }
+          return issues;
+        })(),
+        viewport: { width: innerWidth, height: innerHeight },
+      };
+    }, { modalId: row.modalDomId, playerId: row.playerDomId, closeId: row.closeDomId, design: { modalW: row.modalDesign.w, modalH: row.modalDesign.h, player: row.playerDesign } });
+    if (state.error) return finish(false, { reason: state.error, ...state });
+    if (!state.opened || !state.playerExists || !state.playerVisible || !state.closeExists || !state.playerBox) {
+      return finish(false, { reason: '浮层激活失败', activation: state });
+    }
+    const pb = state.playerBox;
+    const inViewport = pb.left >= -1 && pb.top >= -1 && pb.right <= state.viewport.width + 1
+      && pb.bottom <= state.viewport.height + 1 && pb.width > 0 && pb.height > 0;
+    const geometryError = {
+      left: Math.abs(pb.left - state.expected.left),
+      top: Math.abs(pb.top - state.expected.top),
+      width: Math.abs(pb.width - state.expected.width),
+      height: Math.abs(pb.height - state.expected.height),
+    };
+    const geometryMatched = Object.values(geometryError).every((value) => value <= 2);
+    const open = PNG.sync.read(await page.screenshot({ scale: 'css' }));
+    const scrim = sampleFloatingVideoScrim({ base, open, playerBox: pb, closeBox: state.closeBox });
+    let solidProof = null;
+    if (row.playerSolidFill) {
+      const points = interiorSamplePoints(pb, open.width, open.height, { columns: 3, rows: 3, exclude: state.closeBox ? [state.closeBox] : [] });
+      const samples = points.map((point) => {
+        const offset = (point.y * open.width + point.x) * 4;
+        const pixel = [open.data[offset], open.data[offset + 1], open.data[offset + 2]];
+        const expected = [row.playerSolidFill.r, row.playerSolidFill.g, row.playerSolidFill.b];
+        const deviation = Math.max(...pixel.map((value, channel) => Math.abs(value - expected[channel])));
+        return { x: point.x, y: point.y, pixel, expected, deviation };
+      });
+      const maxDeviation = samples.length ? Math.max(...samples.map((sample) => sample.deviation)) : null;
+      solidProof = {
+        expected: [row.playerSolidFill.r, row.playerSolidFill.g, row.playerSolidFill.b],
+        count: samples.length,
+        maxDeviation,
+        pass: samples.length >= 2 && samples.every((sample) => sample.deviation <= 2),
+        samples,
+      };
+    }
+    const closeSelector = idSelector(row.closeDomId);
+    const closeHit = await hitTarget(page, closeSelector).catch(() => ({ ok: false }));
+    let closeClicked = false;
+    let closeHidden = false;
+    let restore = { count: 0, externalCount: 0, playerCount: 0, closeCount: 0, maxDeviation: null, pass: false };
+    let locked = true;
+    if (closeHit.ok) {
+      await page.mouse.click(closeHit.x, closeHit.y);
+      closeClicked = true;
+      await page.waitForFunction((id) => {
+        const node = document.getElementById(id);
+        return !node || node.hidden === true || !node.checkVisibility({ visibilityProperty: true });
+      }, row.modalDomId, { timeout: 2000 }).catch(() => {});
+      await waitForPageAnimations(page);
+      const closedFacts = await page.evaluate((id) => {
+        const node = document.getElementById(id);
+        return { hidden: Boolean(node && node.hidden === true && !node.checkVisibility({ visibilityProperty: true })),
+          locked: document.documentElement.classList.contains('is-locked') };
+      }, row.modalDomId);
+      closeHidden = closedFacts.hidden;
+      locked = closedFacts.locked;
+      const closed = PNG.sync.read(await page.screenshot({ scale: 'css' }));
+      if (closed.width === base.width && closed.height === base.height) {
+        const pixelAt = (x, y) => {
+          const offset = (y * closed.width + x) * 4;
+          return [base.data[offset], base.data[offset + 1], base.data[offset + 2],
+            closed.data[offset], closed.data[offset + 1], closed.data[offset + 2]];
+        };
+        const externalPoints = (scrim.samples ?? []).map((sample) => ({ x: sample.x, y: sample.y, area: 'external' }));
+        const playerPoints = interiorSamplePoints(pb, base.width, base.height, { columns: 3, rows: 3 })
+          .map((point) => ({ ...point, area: 'player' }));
+        const closePoints = state.closeBox
+          ? interiorSamplePoints(state.closeBox, base.width, base.height, { columns: 3, rows: 3 }).map((point) => ({ ...point, area: 'close' }))
+          : [];
+        const restorePoints = [...externalPoints, ...playerPoints, ...closePoints];
+        const restoreSamples = restorePoints.map((point) => {
+          const values = pixelAt(point.x, point.y);
+          const deviation = Math.max(...[0, 1, 2].map((channel) => Math.abs(values[channel] - values[channel + 3])));
+          return { ...point, basePx: values.slice(0, 3), closedPx: values.slice(3), deviation };
+        });
+        const maxDeviation = restoreSamples.length ? Math.max(...restoreSamples.map((sample) => sample.deviation)) : null;
+        const externalCount = externalPoints.length;
+        const playerCount = playerPoints.length;
+        const closeCount = closePoints.length;
+        restore = {
+          count: restoreSamples.length,
+          externalCount,
+          playerCount,
+          closeCount,
+          maxDeviation,
+          pass: externalCount >= 2 && playerCount >= 1 && closeCount >= 1
+            && restoreSamples.every((sample) => sample.deviation <= 2),
+          samples: restoreSamples.filter((sample) => sample.deviation > 2).slice(0, 12),
+        };
+      }
+    }
+    const reasons = [];
+    if (!inViewport) reasons.push('玩家区超出视口');
+    if (!geometryMatched) reasons.push('玩家区几何不匹配');
+    if (!state.centerHit) reasons.push('玩家区中心未命中');
+    if (state.styleIssues?.length) reasons.push('播放器或祖先存在意外 filter/opacity/visibility');
+    if (scrim.error) reasons.push(scrim.error);
+    else if (scrim.count < 2) reasons.push('有效遮罩样本不足');
+    else if (!scrim.pass) reasons.push('遮罩像素不符（不透明或叠遮罩）');
+    if (solidProof && !solidProof.pass) reasons.push('纯色 hot 内部颜色不符');
+    if (!closeClicked) reasons.push('关闭控件不可点击');
+    if (closeClicked && !closeHidden) reasons.push('关闭后弹层未 hidden');
+    if (closeClicked && locked) reasons.push('关闭后页面仍锁定');
+    if (closeClicked && !restore.pass) reasons.push('关闭后页面或玩家/关闭区底图未恢复');
+    const detail = {
+      ok: reasons.length === 0,
+      reason: reasons.length ? reasons.join('；') : null,
+      end: row.end,
+      modalNodeId: row.modalNodeId,
+      playerNodeId: row.playerNodeId,
+      closeNodeId: row.closeNodeId,
+      activation: { opened: state.opened, playerVisible: state.playerVisible, closeExists: state.closeExists },
+      geometry: {
+        inViewport,
+        matched: geometryMatched,
+        playerBox: pb,
+        expected: state.expected,
+        maxError: Math.max(...Object.values(geometryError)),
+        error: geometryError,
+      },
+      centerHit: state.centerHit,
+      centerHitId: state.centerHitId,
+      styleIssues: state.styleIssues ?? [],
+      solidProof,
+      sampleCount: scrim.count ?? 0,
+      maxScrimDiff: scrim.maxDeviation ?? null,
+      scrim,
+      close: { clicked: closeClicked, hidden: closeHidden, locked },
+      restore,
+      maxRestoreDiff: restore.maxDeviation,
+    };
+    return finish(reasons.length === 0, detail);
+  } catch (error) {
+    return finish(false, { reason: '浮层核验异常：' + error.message, end: row.end, modalNodeId: row.modalNodeId });
+  }
+}
+
+export function judgeFloatingVideoCoverage(plans, results) {
+  const rows = plans ?? [];
+  const targets = rows.map(floatingVideoTarget);
+  const missingResults = targets.filter((target) => !(results ?? []).some((item) => item.check === 'D04' && item.target === target));
+  const missingMappings = rows.filter((row) => row.missing?.length)
+    .map((row) => ({ target: floatingVideoTarget(row), missing: row.missing }));
+  return {
+    total: rows.length,
+    missingResults,
+    missingMappings,
+    ok: missingResults.length === 0 && missingMappings.length === 0,
+  };
+}
+
+function floatingVideoOutputMismatch(row, config) {
+  if (!config || !row?.playerDomId || !row?.closeDomId) return null;
+  const sourceKey = row.playerKey;
+  if (typeof sourceKey !== 'string' || !sourceKey.trim()) return 'source-key-missing';
+  const actions = config.actions;
+  if (!actions || typeof actions !== 'object' || Array.isArray(actions)
+    || !Object.hasOwn(actions, row.playerDomId)) return 'player-action-missing';
+  const player = actions[row.playerDomId];
+  if (!player || player.type !== 'play-video') return 'player-action-type';
+  if (!Object.hasOwn(player, 'key')) return 'player-key-missing';
+  if (player.key !== sourceKey) return 'player-key-mismatch';
+  const videos = config.videos;
+  if (!videos || typeof videos !== 'object' || Array.isArray(videos)
+    || !Object.hasOwn(videos, sourceKey)) return 'video-config-missing';
+  const entry = videos[sourceKey];
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)
+    || !Object.hasOwn(entry, 'url')) return 'video-url-missing';
+  const url = entry.url;
+  if (url !== null) {
+    if (typeof url !== 'string' || !url.trim()) return 'video-url-invalid';
+    let parsed;
+    try { parsed = new URL(url); } catch { return 'video-url-invalid'; }
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) return 'video-url-invalid';
+  }
+  const close = actions[row.closeDomId];
+  if (close?.type !== 'close-modal') return 'close-action-missing';
+  return null;
+}
+
+/**
+ * issue #329 生产 D04 悬浮视频清单执行 + 覆盖闭环（auditBrowser 原位置调用）。
+ * 源清单独立建表，核对实际输出动作，逐条专用 context 实测；缺映射/动作不符/无执行记录都写 D04 fail。
+ */
+export async function auditFloatingVideoOverlays({ sourceInventories, meta, config = null, manifest = null, setup, add, results, deferredOverlays = [], sizes: sizeTable = sizes }) {
+  const plans = planFloatingVideoOverlays(sourceInventories, meta, { manifest });
+  if (!plans.length) return { plans, coverage: { total: 0, missingResults: [], missingMappings: [], ok: true } };
+  for (const row of plans) {
+    const target = floatingVideoTarget(row);
+    if (row.missing?.length) {
+      add('D04', target, false, { reason: '浮层映射缺失', missing: row.missing, end: row.end, modalNodeId: row.modalNodeId });
+      continue;
+    }
+    const mismatch = floatingVideoOutputMismatch(row, config);
+    if (mismatch) {
+      add('D04', target, false, { reason: '实际输出动作不匹配', mismatch, end: row.end, modalNodeId: row.modalNodeId,
+        playerDomId: row.playerDomId, closeDomId: row.closeDomId });
+      continue;
+    }
+    const viewportList = sizeTable?.[row.end] ?? sizes[row.end];
+    const viewport = { width: viewportList?.[0]?.[0] ?? 1280, height: viewportList?.[0]?.[1] ?? 720 };
+    let page = null;
+    let context = null;
+    try {
+      ({ page, context } = await setup(viewport, { reducedMotion: 'reduce' }));
+      await auditFloatingVideoOverlay(page, row, add);
+    } catch (error) {
+      add('D04', target, false, { reason: error.message, end: row.end, modalNodeId: row.modalNodeId });
+    } finally {
+      if (context) await context.close().catch(() => {});
+    }
+  }
+  // deferred 条目来自参考像素分流，不影响独立源清单必验；保留参数仅作调用口径对齐。
+  void deferredOverlays;
+  const coverage = judgeFloatingVideoCoverage(plans, results);
+  add('D04', 'floating-video-coverage', coverage.ok, coverage);
+  return { plans, coverage };
 }
 
 export function screenDialogGroups(designDialogs, end, screenId) {
@@ -878,53 +1451,248 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
   const auditPlayVideo = async (screenDomId, id, action, hostPrefix = '') => {
     const entry = action.key && config.videos ? config.videos[action.key] : null;
     const url = entry && typeof entry.url === 'string' ? entry.url : null;
-    await page.evaluate(() => window.c3Opened.splice(0));
     await page.evaluate(() => {
-      // 动作侦测挂原型：点击序列后读回 play/pause 调用数，避免 autoplay 被策略拦截
-      // 时 paused 永远为 true 造成的误判（审计关心的是「再点触发暂停/续播动作」）。
-      if (!window.c3VideoSpy) {
-        window.c3VideoSpy = { play: 0, pause: 0 };
-        const originalPlay = HTMLMediaElement.prototype.play;
-        const originalPause = HTMLMediaElement.prototype.pause;
-        HTMLMediaElement.prototype.play = function () { window.c3VideoSpy.play += 1; return originalPlay.call(this); };
-        HTMLMediaElement.prototype.pause = function () { window.c3VideoSpy.pause += 1; return originalPause.call(this); };
+      window.c3Opened.splice(0);
+      window.c3VideoEvents = [];
+      window.c3VideoClicks = [];
+      if (!window.c3VideoEventHooked) {
+        window.c3VideoEventHooked = true;
+        for (const type of ['play', 'pause', 'playing', 'ended']) {
+          document.addEventListener(type, (event) => {
+            const media = event.target;
+            if (!media || media.tagName !== 'VIDEO') return;
+            const host = media.closest('[data-video-inline]')?.parentElement;
+            window.c3VideoEvents.push({
+              type, at: performance.now(), hostId: host?.id ?? null,
+              paused: media.paused, currentTime: media.currentTime, readyState: media.readyState,
+            });
+          }, true);
+        }
+        document.addEventListener('click', (event) => {
+          const action = event.target?.closest?.('[data-action]');
+          if (!action) return;
+          window.c3VideoClicks?.push({
+            id: action.id, at: performance.now(), trusted: event.isTrusted,
+            targetTag: event.target?.tagName ?? null, targetId: event.target?.id ?? null,
+          });
+        }, true);
       }
     });
-    const before = await page.evaluate(() => ({ ...window.c3VideoSpy }));
-    const first = await click(id);
-    await page.waitForTimeout(150);
-    const state1 = await page.evaluate(({ domId }) => {
-      const button = document.getElementById(domId);
+    const clearVideoEvents = () => page.evaluate(() => { window.c3VideoEvents = []; });
+    const readMediaState = (domId) => page.evaluate((targetId) => {
+      const button = document.getElementById(targetId);
       const wraps = button ? [...button.querySelectorAll(':scope > [data-video-inline]')] : [];
       const media = wraps[0]?.querySelector('video') ?? null;
+      const box = media?.getBoundingClientRect();
       return {
         wraps: wraps.length,
         controls: media?.controls ?? null,
         playsInline: media?.playsInline ?? null,
         src: media?.src ?? null,
-        spy: { ...window.c3VideoSpy },
+        paused: media?.paused ?? null,
+        currentTime: Number.isFinite(media?.currentTime) ? media.currentTime : null,
+        readyState: media?.readyState ?? null,
+        box: box ? { x: box.x, y: box.y, width: box.width, height: box.height } : null,
+        events: (window.c3VideoEvents ?? []).filter((event) => event.hostId === targetId).map((event) => event.type),
         status: document.getElementById('site-status')?.textContent ?? '',
+      };
+    }, domId);
+    const playPauseSeq = (events) => (events ?? []).filter((type) => type === 'play' || type === 'pause');
+    const nativeControlBoxes = async (domId) => {
+      const session = await page.context().newCDPSession(page);
+      try {
+        await session.send('DOM.enable');
+        await session.send('Accessibility.enable');
+        let hostBackendNodeId = null;
+        try {
+          const { root } = await session.send('DOM.getDocument', { depth: 0 });
+          const { nodeId } = await session.send('DOM.querySelector', { nodeId: root.nodeId, selector: '#' + domId });
+          if (nodeId) {
+            const { node } = await session.send('DOM.describeNode', { nodeId });
+            hostBackendNodeId = node?.backendNodeId ?? null;
+          }
+        } catch { /* host button lookup optional */ }
+        const boxOf = (quad) => ({
+          left: Math.min(quad[0], quad[2], quad[4], quad[6]), top: Math.min(quad[1], quad[3], quad[5], quad[7]),
+          right: Math.max(quad[0], quad[2], quad[4], quad[6]), bottom: Math.max(quad[1], quad[3], quad[5], quad[7]),
+        });
+        const controls = [];
+        const { nodes } = await session.send('Accessibility.getFullAXTree');
+        for (const node of nodes ?? []) {
+          const role = node.role?.value;
+          if (!['button', 'slider'].includes(role) || !node.backendDOMNodeId) continue;
+          if (hostBackendNodeId && node.backendDOMNodeId === hostBackendNodeId) continue;
+          try {
+            const { model } = await session.send('DOM.getBoxModel', { backendNodeId: node.backendDOMNodeId });
+            controls.push({ role, name: String(node.name?.value ?? ''), source: 'Accessibility.getFullAXTree', box: boxOf(model.border ?? model.content) });
+          } catch { /* skip unboxed control */ }
+        }
+        try {
+          const { root } = await session.send('DOM.getDocument', { depth: -1, pierce: true });
+          const uaButtons = [];
+          const walk = (node, inUa) => {
+            if (!node) return;
+            const inside = inUa || node.shadowRootType === 'user-agent';
+            if (inside && node.nodeName === 'BUTTON' && node.nodeId) uaButtons.push(node);
+            for (const child of node.children ?? []) walk(child, inside);
+            for (const shadow of node.shadowRoots ?? []) walk(shadow, inside || shadow.shadowRootType === 'user-agent');
+          };
+          walk(root, false);
+          for (const node of uaButtons) {
+            try {
+              const { model } = await session.send('DOM.getBoxModel', { nodeId: node.nodeId });
+              controls.push({ role: 'ua-button', name: '', source: 'DOM.getDocument(pierce)', box: boxOf(model.border ?? model.content) });
+            } catch { /* skip unboxed UA button */ }
+          }
+        } catch { /* pierce fallback optional */ }
+        return controls;
+      } finally { await session.detach(); }
+    };
+    const inControl = (point, controls) => (controls ?? []).find((control) => control?.box
+      && point.x >= control.box.left - 1 && point.x <= control.box.right + 1
+      && point.y >= control.box.top - 1 && point.y <= control.box.bottom + 1) ?? null;
+    const chooseVideoPoint = (box, controls) => {
+      const candidates = [{ fx: 0.5, fy: 0.5, reason: 'center' }];
+      for (const fy of [0.08, 0.92, 0.2, 0.8, 0.35, 0.65]) {
+        for (const fx of [0.08, 0.92, 0.2, 0.8, 0.35, 0.65]) {
+          candidates.push({ fx, fy, reason: 'grid:' + fx + ',' + fy });
+        }
+      }
+      const points = candidates.map((item) => ({
+        ...item,
+        x: Math.round(box.x + box.width * item.fx),
+        y: Math.round(box.y + box.height * item.fy),
+      }));
+      const center = points[0];
+      const centerOverlap = inControl(center, controls);
+      for (const point of points) {
+        if (inControl(point, controls)) continue;
+        const reason = centerOverlap
+          ? 'center-covered(' + (centerOverlap.role || 'control') + (centerOverlap.name ? ':' + centerOverlap.name : '') + ');chosen-uncovered(' + point.reason + ')'
+          : 'center-uncovered';
+        return { point: { x: point.x, y: point.y }, reason, controls, centerOverlap };
+      }
+      return { point: null, reason: 'no-uncovered-video-point', controls, centerOverlap };
+    };
+    const first = await click(id);
+    let loaded = false;
+    if (first && url) {
+      loaded = await page.waitForFunction((domId) => {
+        const media = document.getElementById(domId)?.querySelector(':scope > [data-video-inline] video');
+        return Boolean(media && media.readyState >= 2 && !media.paused && media.currentTime > 0.02);
+      }, id, { timeout: 5000 }).then(() => true, () => false);
+    } else if (first) {
+      await page.waitForTimeout(150);
+    }
+    const state1 = await readMediaState(id);
+    const firstActivation = await page.evaluate(({ domId }) => {
+      const clicks = (window.c3VideoClicks ?? []).filter((click) => click.id === domId);
+      const events = (window.c3VideoEvents ?? []).filter((event) => event.hostId === domId).map((event) => event.type);
+      const firstPlayingIndex = events.indexOf('playing');
+      const beforeFirstPlaying = firstPlayingIndex >= 0 ? events.slice(0, firstPlayingIndex) : events.slice();
+      return {
+        hotClickCount: clicks.length,
+        clickTargets: clicks.map((click) => ({ targetTag: click.targetTag, targetId: click.targetId, trusted: click.trusted === true })),
+        mediaEvents: events,
+        firstPlayingIndex,
+        beforeFirstPlaying,
+        pauseBeforePlaying: beforeFirstPlaying.includes('pause'),
       };
     }, { domId: id });
     const missingText = videoLocalized[config.language] ?? videoLocalized.en;
     if (url) {
-      const second = first && await click(id);
-      await page.waitForTimeout(120);
-      const state2 = await page.evaluate((domId) => {
-        const button = document.getElementById(domId);
-        return {
-          wraps: button ? button.querySelectorAll(':scope > [data-video-inline]').length : 0,
-          spy: { ...window.c3VideoSpy },
-        };
-      }, id);
       const srcMatches = typeof state1.src === 'string' && state1.src === new URL(url, page.url()).href;
-      const toggles = state2.spy.pause > state1.spy.pause || state2.spy.play > state1.spy.play;
-      add('D08', screenDomId + ':' + hostPrefix + id + ':video-inline',
-        first && second && state1.wraps === 1 && state1.controls === true && state1.playsInline === true
-          && srcMatches && state2.wraps === 1 && toggles,
-        { actionId: id, key: action.key, inserted: state1.wraps, controls: state1.controls,
-          playsInline: state1.playsInline, srcMatches, src: state1.src,
-          duplicateAfterSecond: state2.wraps, toggled: toggles });
+      const firstClick = Boolean(first && state1.wraps === 1 && state1.controls === true && state1.playsInline === true && srcMatches && loaded);
+      let pauseClick = false;
+      let resumeClick = false;
+      let pauseState = null;
+      let pauseAfter = null;
+      let resumeState = null;
+      let pauseSeq = [];
+      let resumeSeq = [];
+      let pauseOk = false;
+      let resumeOk = false;
+      let pauseChoice = null;
+      let resumeChoice = null;
+      if (firstClick && state1.box && state1.box.width > 0 && state1.box.height > 0) {
+        const controls = await nativeControlBoxes(id).catch(() => []);
+        pauseChoice = chooseVideoPoint(state1.box, controls);
+        if (pauseChoice.point) {
+          await clearVideoEvents();
+          await page.mouse.click(pauseChoice.point.x, pauseChoice.point.y);
+          pauseClick = true;
+          await page.waitForFunction((domId) => document.getElementById(domId)?.querySelector(':scope > [data-video-inline] video')?.paused === true,
+            id, { timeout: 1500 }).catch(() => {});
+          await page.waitForTimeout(250);
+          pauseState = await readMediaState(id);
+          pauseSeq = playPauseSeq(pauseState.events);
+          const pausedAt = pauseState.currentTime;
+          await page.waitForTimeout(250);
+          pauseAfter = await readMediaState(id);
+          const stopped = pauseState.paused === true && pauseAfter.paused === true
+            && Number.isFinite(pausedAt) && Number.isFinite(pauseAfter.currentTime)
+            && Math.abs(pauseAfter.currentTime - pausedAt) <= 0.05;
+          pauseOk = pauseClick && pauseSeq.length === 1 && pauseSeq[0] === 'pause'
+            && pauseState.paused === true && pauseState.wraps === 1 && stopped;
+          if (pauseState.paused === true) {
+            const resumeControls = await nativeControlBoxes(id).catch(() => controls);
+            resumeChoice = chooseVideoPoint(state1.box, resumeControls.map((control) => control));
+            if (resumeChoice.point) {
+              await clearVideoEvents();
+              await page.mouse.click(resumeChoice.point.x, resumeChoice.point.y);
+              resumeClick = true;
+              await page.waitForFunction((domId) => {
+                const media = document.getElementById(domId)?.querySelector(':scope > [data-video-inline] video');
+                return Boolean(media && media.paused === false && media.currentTime > 0.02);
+              }, id, { timeout: 2500 }).catch(() => {});
+              await page.waitForTimeout(300);
+              resumeState = await readMediaState(id);
+              resumeSeq = playPauseSeq(resumeState.events);
+              resumeOk = resumeClick && resumeSeq.length === 1 && resumeSeq[0] === 'play'
+                && resumeState.paused === false && resumeState.wraps === 1
+                && Number.isFinite(pausedAt) && Number.isFinite(resumeState.currentTime)
+                && resumeState.currentTime > pausedAt + 0.05;
+            }
+          }
+        }
+      }
+      const toggles = pauseOk && resumeOk;
+      const ok = Boolean(firstClick && pauseClick && resumeClick && pauseOk && resumeOk
+        && (resumeState?.wraps ?? pauseState?.wraps ?? state1.wraps) === 1);
+      add('D08', screenDomId + ':' + hostPrefix + id + ':video-inline', ok, {
+        actionId: id, key: action.key, inserted: state1.wraps, controls: state1.controls,
+        playsInline: state1.playsInline, srcMatches, src: state1.src,
+        firstClick, loaded, firstActivation, duplicateAfterSecond: pauseState?.wraps ?? state1.wraps,
+        duplicateAfterResume: resumeState?.wraps ?? pauseState?.wraps ?? state1.wraps,
+        toggled: toggles, pauseSeq, resumeSeq,
+        pause: {
+          clicked: pauseClick, sequence: pauseSeq, paused: pauseState?.paused ?? null,
+          currentTime: pauseState?.currentTime ?? null,
+          afterTime: pauseAfter?.currentTime ?? null,
+          point: pauseChoice?.point ?? null, pointReason: pauseChoice?.reason ?? null,
+          controls: (pauseChoice?.controls ?? []).map((control) => ({ role: control.role, name: control.name, box: control.box })),
+          stopped: Boolean(pauseState && pauseAfter && Math.abs((pauseAfter.currentTime ?? 0) - (pauseState.currentTime ?? 0)) <= 0.05),
+          ok: pauseOk,
+        },
+        resume: {
+          clicked: resumeClick, sequence: resumeSeq, paused: resumeState?.paused ?? null,
+          currentTime: resumeState?.currentTime ?? null,
+          point: resumeChoice?.point ?? null, pointReason: resumeChoice?.reason ?? null,
+          controls: (resumeChoice?.controls ?? []).map((control) => ({ role: control.role, name: control.name, box: control.box })),
+          ok: resumeOk,
+        },
+        reason: ok ? null : [
+          !first && 'trigger-not-hit',
+          !loaded && 'playback-not-started',
+          state1.wraps !== 1 && 'player-count-not-one',
+          state1.controls !== true && 'controls-missing',
+          state1.playsInline !== true && 'playsinline-missing',
+          !srcMatches && 'src-mismatch',
+          pauseChoice && !pauseChoice.point && 'no-uncovered-video-point',
+          !pauseOk && 'pause-not-single-or-not-stopped',
+          !resumeOk && 'resume-not-single-or-not-progressed',
+        ].filter(Boolean).join(','),
+      });
     } else {
       const opened = await page.evaluate(() => window.c3Opened.splice(0));
       add('D08', screenDomId + ':' + hostPrefix + id + ':video-pending',
@@ -1094,6 +1862,10 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
       const faces = node ? [...node.children].filter((child) => child.hasAttribute('data-variant-value')) : [];
       return { state: node?.dataset.state ?? null, faces: faces.map((child) => child.dataset.variantValue) };
     }), action.targets ?? [action.target]) : null;
+    if (action.type === 'play-video') {
+      await auditPlayVideo(screen.domId, id, action);
+      continue;
+    }
     const clicked = await click(id, action.type === 'open-link' ? { d10Link: true } : undefined);
     if (action.type === 'copy-text') {
       const copied = clicked && await page.waitForFunction(async (value) => await navigator.clipboard.readText() === String(value), action.value,
@@ -1109,10 +1881,6 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
       const opened = await page.evaluate(() => window.c3Opened.splice(0));
       add('D10', screen.domId + ':link:' + id, clicked && (expected ? opened.length === 1 && opened[0].url === new URL(expected).href
         && opened[0].target === '_blank' && opened[0].features?.includes('noopener') : opened.length === 0), { actionId: id, count: opened.length });
-      continue;
-    }
-    if (action.type === 'play-video') {
-      await auditPlayVideo(screen.domId, id, action);
       continue;
     }
     if (['show-target', 'hide-target', 'set-state'].includes(action.type)) {
@@ -5946,6 +6714,11 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
     // 两边都没有意味着核验静默漏掉（例如开层失败中断后续），必须显式 fail。
     const uncovered = judgeOverlayCoverage(referenceCases.overlayRefs ?? [], screenshots, deferredOverlays);
     add('D04', 'overlay-coverage', uncovered.length === 0, { total: (referenceCases.overlayRefs ?? []).length, uncovered });
+    // issue #329：悬浮视频浮层必验清单。从源清单独立识别，不随 deferred 分流跳过；
+    // 专用新 context 独立实测，避免影响上面的参考截图。缺映射/动作不符/无检查结果都显式 D04 fail。
+    if (sourceInventories) {
+      await auditFloatingVideoOverlays({ sourceInventories, meta, config, manifest, setup, add, results, deferredOverlays });
+    }
     if (sourceInventories && dataContract) {
       const hosts = provedStateHosts ?? proveStateHosts({ inventories: sourceInventories, dataContract });
       for (const round of stateAuditRounds({ dataContract, hosts, manifest })) {

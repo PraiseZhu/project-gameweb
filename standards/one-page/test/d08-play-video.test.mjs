@@ -8,7 +8,48 @@ import { runtime } from '../src/c-page-runtime.mjs';
 // 有地址——点击后热区原位插入 controls+playsInline 播放器，src 与 config.videos 一致，
 // 再点触发暂停/续播且不重复插入；地址 null——出现「待公布」提示、不跳外链、不插空播放器。
 
-const VIDEO_URL = 'http://127.0.0.1:43219/assets/pv.mp4';
+const VIDEO_URL = 'http://127.0.0.1:43219/assets/pv.webm';
+
+// 合成可播放无声 WebM（canvas.captureStream + MediaRecorder）；替代不可播放的 64 字节占位。
+async function createLocalPlayableVideo(browser) {
+  const page = await browser.newPage();
+  try {
+    await page.setContent('<!doctype html><canvas id="media-canvas" width="64" height="64"></canvas>');
+    const recorded = await page.evaluate(async () => {
+      const canvas = document.getElementById('media-canvas');
+      const ctx = canvas.getContext('2d');
+      let tick = 0;
+      const draw = () => {
+        ctx.fillStyle = tick % 2 === 0 ? '#00ff00' : '#00ffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        tick += 1;
+      };
+      draw();
+      const stream = canvas.captureStream(15);
+      const mime = ['video/webm;codecs=vp8', 'video/webm;codecs=vp9', 'video/webm']
+        .find((type) => MediaRecorder.isTypeSupported(type));
+      if (!mime) throw new Error('MediaRecorder 不支持本地 webm 生成');
+      const chunks = [];
+      const recorder = new MediaRecorder(stream, { mimeType: mime });
+      recorder.ondataavailable = (event) => { if (event.data.size) chunks.push(event.data); };
+      const stopped = new Promise((resolve) => { recorder.onstop = resolve; });
+      recorder.start(100);
+      const timer = setInterval(draw, 60);
+      await new Promise((resolve) => setTimeout(resolve, 2600));
+      clearInterval(timer);
+      recorder.stop();
+      await stopped;
+      stream.getTracks().forEach((track) => track.stop());
+      const bytes = new Uint8Array(await new Blob(chunks, { type: 'video/webm' }).arrayBuffer());
+      let binary = '';
+      for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+      }
+      return { base64: btoa(binary), mime: 'video/webm', size: bytes.length };
+    });
+    return { bytes: Buffer.from(recorded.base64, 'base64'), mime: recorded.mime, size: recorded.size };
+  } finally { await page.close(); }
+}
 
 function harnessPage(actionKey, videos) {
   const config = {
@@ -18,9 +59,13 @@ function harnessPage(actionKey, videos) {
     videos,
     components: {},
   };
-  const html = '<!doctype html><html><head><meta charset="utf-8"></head><body>'
+  const html = '<!doctype html><html><head><meta charset="utf-8"><style>'
+    + 'button{margin:0;padding:0;border:0;background:none;color:inherit;font:inherit;cursor:pointer}'
+    + '[data-video-inline]{position:absolute;inset:0;z-index:2;background:#000}'
+    + '[data-video-inline] video{width:100%;height:100%;object-fit:contain;display:block}'
+    + '</style></head><body>'
     + '<main class="stage" data-stage><div data-device="pc">'
-    + '<section id="sec-aaaabbbbccccdddd" data-screen="1" tabindex="-1">'
+    + '<section id="sec-aaaabbbbccccdddd" data-screen="1" tabindex="-1" style="position:relative;width:800px;height:600px">'
     + '<button id="hot-pv" type="button" data-action aria-label="视频播放区域"'
     + ' style="position:absolute;left:20px;top:20px;width:200px;height:120px">播放</button>'
     + '</section></div></main>'
@@ -45,19 +90,22 @@ async function auditFixture(page, config) {
   return findings;
 }
 
-async function serve(page, html) {
+async function serve(page, html, video) {
   await page.route('http://127.0.0.1:43219/', (route) => route.fulfill({ contentType: 'text/html', body: html }));
-  await page.route(VIDEO_URL, (route) => route.fulfill({ contentType: 'video/mp4', body: Buffer.alloc(64) }));
+  await page.route(VIDEO_URL, (route) => video
+    ? route.fulfill({ status: 200, contentType: video.mime, body: video.bytes })
+    : route.abort());
   await page.goto('http://127.0.0.1:43219/');
 }
 
 test('D08 play-video：有地址时点击在热区原位插入播放器、再点暂停/续播不重复插入',
   { skip: process.env.ONEPAGE_C3_BROWSER !== '1' }, async () => {
-    const { browser } = await launchChromium();
+    const { browser } = await launchChromium(null, { args: ['--disable-gpu'] });
     try {
       const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
       const { html, config } = harnessPage('pv', { pv: { url: VIDEO_URL } });
-      await serve(page, html);
+      const video = await createLocalPlayableVideo(browser);
+      await serve(page, html, video);
       const findings = await auditFixture(page, config);
       const hit = findings.find((row) => row.id.includes('video-inline'));
       assert.ok(hit, '应有 video-inline 审计记录：' + JSON.stringify(findings.map((f) => f.id)));
@@ -73,11 +121,11 @@ test('D08 play-video：有地址时点击在热区原位插入播放器、再点
 
 test('D08 play-video：地址为 null 时出现「待公布」提示、不跳外链、不插空播放器',
   { skip: process.env.ONEPAGE_C3_BROWSER !== '1' }, async () => {
-    const { browser } = await launchChromium();
+    const { browser } = await launchChromium(null, { args: ['--disable-gpu'] });
     try {
       const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
       const { html, config } = harnessPage('pv', { pv: { url: null } });
-      await serve(page, html);
+      await serve(page, html, null);
       const findings = await auditFixture(page, config);
       const hit = findings.find((row) => row.id.includes('video-pending'));
       assert.ok(hit, '应有 video-pending 审计记录：' + JSON.stringify(findings.map((f) => f.id)));
@@ -90,11 +138,11 @@ test('D08 play-video：地址为 null 时出现「待公布」提示、不跳外
 
 test('D08 play-video：key 缺失/未配置 videos 同样按待公布处理',
   { skip: process.env.ONEPAGE_C3_BROWSER !== '1' }, async () => {
-    const { browser } = await launchChromium();
+    const { browser } = await launchChromium(null, { args: ['--disable-gpu'] });
     try {
       const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
       const { html, config } = harnessPage(undefined, undefined);
-      await serve(page, html);
+      await serve(page, html, null);
       const findings = await auditFixture(page, config);
       const hit = findings.find((row) => row.id.includes('video-pending'));
       assert.ok(hit, '应有 video-pending 审计记录：' + JSON.stringify(findings.map((f) => f.id)));
@@ -105,7 +153,7 @@ test('D08 play-video：key 缺失/未配置 videos 同样按待公布处理',
 
 test('issue #243：播放器插入落在 hot 框内（inset:0 覆盖），视频框 svg 在底层',
   { skip: process.env.ONEPAGE_C3_BROWSER !== '1' }, async () => {
-    const { browser } = await launchChromium();
+    const { browser } = await launchChromium(null, { args: ['--disable-gpu'] });
     try {
       const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
       // 热区带 rect-art 视频框（灰底白描边，与真稿 #303030 同构）
@@ -132,7 +180,8 @@ test('issue #243：播放器插入落在 hot 框内（inset:0 覆盖），视频
         + '<output class="status" id="site-status" role="status" aria-live="polite"></output>'
         + '<script>window.OnePageConfig=' + JSON.stringify(config) + ';window.c3Opened=[];('
         + runtime.toString() + ')();</script></body></html>';
-      await serve(page, html);
+      const video = await createLocalPlayableVideo(browser);
+      await serve(page, html, video);
       // 点击前：视频框可见，没有播放器
       const before = await page.evaluate(() => {
         const button = document.getElementById('hot-pv');

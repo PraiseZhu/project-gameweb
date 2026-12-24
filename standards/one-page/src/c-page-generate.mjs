@@ -56,7 +56,7 @@ export function runCGenerate(options = {}) {
     requireAssets(typeof options.runDir === 'string' && options.runDir, '必须指定运行目录');
     const result = buildPage({ baseLanguage, ends: b3.ends, manifest: c1.manifest,
       inventories, tabDeclarations, componentInputs, obligations, pairing: readPayload(b3, PACK_FILES.pairing), assetsRoot: options.assetsPack,
-      dataContract: readPayload(b3, PACK_FILES.dataContract) });
+      dataContract: readPayload(b3, PACK_FILES.dataContract), videos: readPayload(b3, PACK_FILES.config).videos });
     const root = resolve(options.runDir);
     mkdirSync(root, { recursive: true });
     requireAssets(lstatSync(root).isDirectory(), 'C2 运行目录必须是普通目录');
