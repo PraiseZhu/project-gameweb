@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { buildPage } from '../src/c-page-render.mjs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
 import { skipWithoutPlaywright } from './helpers/env.mjs';
-import { collectRotationClaimDomFacts, contentChecks, buildRotationExpectations, judgeRotationGeometry, judgeRotationInstanceClaims } from '../src/c-check/browser-audit.mjs';
+import { auditBrowser, collectRotationClaimDomFacts, contentChecks, buildRotationExpectations, judgeRotationGeometry, judgeRotationInstanceClaims } from '../src/c-check/browser-audit.mjs';
 import {
   buildGeometryIndex, computeWorldTransform, deriveLocalSizeFromAabb, geometryKey, localCorners,
   parseLocalSize, parseRelativeTransform, relativeTransformIn, relativeUprightTransformIn,
@@ -189,9 +192,10 @@ test('allNodesOf 组件展开文本按实例 pageDesignBox 取锚点并保留角
 });
 
 function makeExpandedFixture({ owners = ['ownerA', 'ownerB'], metaOwners = owners, pageBoxShift = 0,
-  wrongOwnerFor = null, duplicateFor = null } = {}) {
+  wrongOwnerFor = null, duplicateFor = null, pageCopies = true } = {}) {
   const angle = PI / 6, L = rot(angle);
-  const masterLocal = placeBox({ x: 40, y: 40 }, 80, 24, L);
+  const variantBox = rect(20, 20, 160, 120);
+  const masterLocal = placeBox({ x: 70, y: 60 }, 80, 24, L);
   const totalCenter = { ownerA: { x: 200, y: 300 }, ownerB: { x: 520, y: 620 } };
   const sec = { id: 'sec', scope: 'page', role: 'sec', type: 'FRAME', name: 'sec/1', label: '1', status: 'determined',
     parentId: null, ancestorIds: [], box: rect(0, 0, 750, 1624), pageBox: rect(0, 0, 750, 1624), parentBox: rect(0, 0, 750, 1624) };
@@ -206,20 +210,24 @@ function makeExpandedFixture({ owners = ['ownerA', 'ownerB'], metaOwners = owner
       parentId: 'sec', ancestorIds: ['sec'], box: ownerBox, pageBox: ownerBox, parentBox: ownerBox, componentId: 'variant' });
     relations.push({ kind: 'instance-uses-variant', status: 'determined', evidence: 'test:componentId',
       from: { id: owner, scope: 'page' }, to: { id: 'variant', scope: 'component-set:cs', componentSetId: 'cs' } });
-    const placed = placeBox(center, 80, 24, L);
+    const derivedX = ownerBox.x + (masterLocal.box.x - variantBox.x);
+    const derivedY = ownerBox.y + (masterLocal.box.y - variantBox.y);
+    const placed = placeBox({ x: derivedX + masterLocal.box.w / 2, y: derivedY + masterLocal.box.h / 2 }, 80, 24, L);
     placements.set(owner, placed);
-    const flatId = 'I' + owner + ';masterText';
-    nodes.push({ id: flatId, scope: 'page', role: 'copy', type: 'TEXT', status: 'determined',
-      parentId: owner, ancestorIds: ['sec', owner], localSize: { w: 80, h: 24 }, rotation: angle,
-      text: { characters: 'Hi', fontSize: 20, lineHeight: 24, fontFamily: 'Face', fontWeight: 400, color: { r: 1, g: 1, b: 1 } },
-      box: placed.box, pageBox: placed.box, parentBox: relativeBox(placed.box, ownerBox) });
+    if (pageCopies) {
+      const flatId = 'I' + owner + ';masterText';
+      nodes.push({ id: flatId, scope: 'page', role: 'copy', type: 'TEXT', status: 'determined',
+        parentId: owner, ancestorIds: ['sec', owner], localSize: { w: 80, h: 24 }, rotation: angle,
+        text: { characters: 'Hi', fontSize: 20, lineHeight: 24, fontFamily: 'Face', fontWeight: 400, color: { r: 1, g: 1, b: 1 } },
+        box: placed.box, pageBox: placed.box, parentBox: relativeBox(placed.box, ownerBox) });
+    }
     metaNodes.push({ end: 'mobile', scope: 'page', role: 'dropmenu', nodeId: owner, domId: 'owner-dom-' + owner, module: 'sec' });
   }
   const masterNodes = [
     { id: 'cs', scope: 'component-set:cs', role: 'dropmenu', type: 'COMPONENT_SET', status: 'determined',
       parentId: null, ancestorIds: [], box: rect(0, 0, 200, 160), pageBox: rect(0, 0, 200, 160) },
     { id: 'variant', scope: 'component-set:cs', role: 'dropmenu', type: 'COMPONENT', status: 'determined',
-      parentId: 'cs', ancestorIds: ['cs'], box: rect(0, 0, 160, 120), pageBox: rect(0, 0, 160, 120) },
+      parentId: 'cs', ancestorIds: ['cs'], box: variantBox, pageBox: variantBox, parentBox: variantBox },
     { id: 'masterText', scope: 'component-set:cs', role: 'copy', type: 'TEXT', status: 'determined',
       parentId: 'variant', ancestorIds: ['cs', 'variant'], localSize: { w: 80, h: 24 }, rotation: angle,
       text: { characters: 'Hi', fontSize: 20, lineHeight: 24, fontFamily: 'Face', fontWeight: 400, color: { r: 1, g: 1, b: 1 } },
@@ -237,9 +245,12 @@ function makeExpandedFixture({ owners = ['ownerA', 'ownerB'], metaOwners = owner
     const rowBox = { ...placed.box, x: placed.box.x + pageBoxShift, y: placed.box.y + pageBoxShift };
     const row = { end: 'mobile', scope: 'component-set:cs', role: 'copy', nodeId: 'masterText', domId: 'target-dom-' + owner + domSuffix,
       module: 'sec', designBox: masterLocal.box, pageDesignBox: rowBox, ancestors: [],
-      sourceNodeId: 'I' + owner + ';masterText', sourceScope: 'page',
       hiddenOverlay: { ownerNodeId: actualOwner, variantNodeId: 'variant', container: 'container-' + owner,
         opener: 'opener-' + owner } };
+    if (pageCopies) {
+      row.sourceNodeId = 'I' + owner + ';masterText';
+      row.sourceScope = 'page';
+    }
     metaNodes.push(row);
   };
   for (const owner of metaOwners) {
@@ -336,7 +347,204 @@ test('D02 实例对账：多 owner 复用同源唯一认领，少实例/错 owne
   assert.equal(badGeometryVerdict.validPageKeys.size, 1);
 });
 
-test('隐藏展开实例：默认隔离测量恢复 hidden，激活后实例对账仍通过', { skip: skipWithoutPlaywright() }, async () => {
+test('无 page 副本的多 owner 展开：独立 owner+variant 框认领，篡改/清空/歧义/丢行均判红', () => {
+  const viewport = { width: 750, height: 1624 };
+  const positive = makeExpandedFixture({ owners: ['ownerA', 'ownerB'], metaOwners: ['ownerA', 'ownerB'], pageCopies: false });
+  const positiveModel = buildRotationExpectations({ inventory: positive.inventory, end: 'mobile',
+    metaNodes: positive.meta.nodes, assets: [], viewport });
+  assert.deepEqual(positiveModel.issues, []);
+  assert.equal(positiveModel.claims.length, 2, '无副本 owner 也必须各自认领');
+  assert.equal(positiveModel.byDom.size, 2);
+  assert.equal(new Set(positiveModel.claims.map((claim) => claim.pageKey)).size, 2);
+  assert.equal(positiveModel.claims.every((claim) => claim.pageNodeId === null), true);
+  const expandedTargets = positiveModel.expectedTargets.filter((target) => target.expanded);
+  assert.equal(expandedTargets.length, 2, '无副本 owner 也必须进入缺目标检查');
+  assert.ok(expandedTargets.every((target) => target.hasMeta === false));
+  const positiveFacts = syntheticChecksAndDomFacts(positiveModel);
+  const positiveVerdict = judgeRotationInstanceClaims({ model: positiveModel, ...positiveFacts });
+  assert.deepEqual(positiveVerdict.failures, []);
+  assert.equal(positiveVerdict.validPageKeys.size, 2);
+
+  // 少一行：未认领 owner 必须缺目标
+  const missing = makeExpandedFixture({ owners: ['ownerA', 'ownerB'], metaOwners: ['ownerA'], pageCopies: false });
+  const missingModel = buildRotationExpectations({ inventory: missing.inventory, end: 'mobile',
+    metaNodes: missing.meta.nodes, assets: [], viewport });
+  assert.equal(missingModel.claims.length, 1);
+  const missingTargets = missingModel.expectedTargets.filter((target) => target.expanded && !target.hasMeta
+    && !missingModel.claims.some((claim) => claim.pageKey === target.key));
+  assert.equal(missingTargets.length, 1);
+
+  // 清空 hiddenOverlay 必须失败
+  const cleared = makeExpandedFixture({ owners: ['ownerA'], metaOwners: ['ownerA'], pageCopies: false });
+  for (const row of cleared.meta.nodes) if (row.scope === 'component-set:cs') delete row.hiddenOverlay;
+  const clearedModel = buildRotationExpectations({ inventory: cleared.inventory, end: 'mobile',
+    metaNodes: cleared.meta.nodes, assets: [], viewport });
+  assert.equal(clearedModel.claims.length, 0);
+  assert.ok(clearedModel.issues.some((item) => item.reason === 'instance-overlay-missing'));
+
+  // 篡改 ownerNodeId（指到另一 owner）必须失败
+  const wrongOwner = makeExpandedFixture({ owners: ['ownerA', 'ownerB'], metaOwners: ['ownerA'], pageCopies: false });
+  for (const row of wrongOwner.meta.nodes) if (row.scope === 'component-set:cs') row.hiddenOverlay.ownerNodeId = 'ownerB';
+  const wrongOwnerModel = buildRotationExpectations({ inventory: wrongOwner.inventory, end: 'mobile',
+    metaNodes: wrongOwner.meta.nodes, assets: [], viewport });
+  assert.equal(wrongOwnerModel.claims.length, 0);
+  assert.ok(wrongOwnerModel.issues.some((item) => /instance-pagebox-mismatch|instance-owner/.test(item.reason)));
+
+  // 篡改 variantNodeId 必须失败
+  const wrongVariant = makeExpandedFixture({ owners: ['ownerA'], metaOwners: ['ownerA'], pageCopies: false });
+  for (const row of wrongVariant.meta.nodes) if (row.scope === 'component-set:cs') row.hiddenOverlay.variantNodeId = 'otherVariant';
+  const wrongVariantModel = buildRotationExpectations({ inventory: wrongVariant.inventory, end: 'mobile',
+    metaNodes: wrongVariant.meta.nodes, assets: [], viewport });
+  assert.equal(wrongVariantModel.claims.length, 0);
+  assert.ok(wrongVariantModel.issues.some((item) => /instance-overlay-variant-mismatch|instance-variant/.test(item.reason)));
+
+  // 篡改实例坐标必须失败
+  const badBox = makeExpandedFixture({ owners: ['ownerA'], metaOwners: ['ownerA'], pageCopies: false, pageBoxShift: 4 });
+  const badBoxModel = buildRotationExpectations({ inventory: badBox.inventory, end: 'mobile',
+    metaNodes: badBox.meta.nodes, assets: [], viewport });
+  assert.equal(badBoxModel.claims.length, 0);
+  assert.ok(badBoxModel.issues.some((item) => item.reason === 'instance-pagebox-mismatch'));
+
+  // 同 owner 重复行：歧义失败
+  const duplicate = makeExpandedFixture({ owners: ['ownerA'], metaOwners: ['ownerA'], pageCopies: false, duplicateFor: 'ownerA' });
+  const duplicateModel = buildRotationExpectations({ inventory: duplicate.inventory, end: 'mobile',
+    metaNodes: duplicate.meta.nodes, assets: [], viewport });
+  assert.equal(duplicateModel.claims.length, 0);
+  assert.ok(duplicateModel.issues.some((item) => item.reason === 'instance-claim-duplicate'));
+});
+
+test('移动端 modal 旋转文本：以 modal 根为坐标系，隐藏隔离/激活及篡改 Chromium 反例', { skip: skipWithoutPlaywright() }, async () => {
+  const stageBox = rect(0, 0, 750, 1334);
+  const modalBox = rect(0, 0, 750, 1334);
+  const angle = PI / 6, L = rot(angle);
+  const placed = placeBox({ x: 210, y: 460 }, 80, 24, L);
+  const modalScope = 'modal:modalRoot';
+  const sec = { id: 'sec', scope: 'page', role: 'sec', type: 'FRAME', status: 'determined', label: '1',
+    parentId: null, ancestorIds: [], box: stageBox, pageBox: stageBox, parentBox: stageBox };
+  const modalNodes = [
+    { id: 'modalRoot', scope: modalScope, role: 'modal', type: 'FRAME', status: 'determined',
+      parentId: null, ancestorIds: [], box: modalBox, pageBox: modalBox, parentBox: modalBox },
+    { id: 'modalContent', scope: modalScope, role: 'grp', type: 'FRAME', status: 'determined',
+      parentId: 'modalRoot', ancestorIds: ['modalRoot'], box: modalBox, pageBox: modalBox, parentBox: modalBox },
+    { id: 'modalText', scope: modalScope, role: 'copy', type: 'TEXT', status: 'determined',
+      parentId: 'modalContent', ancestorIds: ['modalRoot', 'modalContent'], localSize: { w: 80, h: 24 }, rotation: angle,
+      text: { characters: 'Hi', fontSize: 20, lineHeight: 24, fontFamily: 'Face', fontWeight: 400, color: { r: 1, g: 1, b: 1 } },
+      box: placed.box, pageBox: placed.box, parentBox: placed.box },
+  ];
+  const inventory = { nodes: [sec], attachments: { modals: [{ id: 'modalRoot', nodes: modalNodes }] }, relations: [] };
+  const viewport = { width: 320, height: 568 };
+  const meta = { baseLanguage: 'cn', ends: ['mobile'], tabBindings: [], nodes: [
+    { end: 'mobile', scope: 'page', role: 'sec', nodeId: 'sec', domId: 'screen', module: null },
+    { end: 'mobile', scope: modalScope, role: 'modal', nodeId: 'modalRoot', domId: 'modal-dom', module: null,
+      designBox: modalBox, ancestors: [] },
+    { end: 'mobile', scope: modalScope, role: 'copy', nodeId: 'modalText', domId: 'modal-text', module: null,
+      designBox: placed.box, ancestors: ['modalRoot', 'modalContent'] },
+  ] };
+  const model = buildRotationExpectations({ inventory, end: 'mobile', metaNodes: meta.nodes, assets: [], viewport });
+  assert.equal(model.issues.length, 0);
+  assert.equal(model.byDom.size, 1, '移动端 modal 旋转文本必须进入 byDom');
+  const expected = model.byDom.get('modal-text');
+  assert.equal(expected.originKind, 'modal');
+  assert.equal(expected.modalDomId, 'modal-dom');
+  const target = model.expectedTargets.find((item) => item.scope === modalScope && item.nodeId === 'modalText');
+  assert.ok(target, 'modal 旋转文本必须进入缺目标检查');
+  assert.equal(target.hasMeta, true);
+  // 无 trace 时缺目标仍须失败
+  const noTrace = buildRotationExpectations({ inventory, end: 'mobile',
+    metaNodes: meta.nodes.filter((row) => row.domId !== 'modal-text'), assets: [], viewport });
+  assert.ok(noTrace.expectedTargets.some((item) => item.nodeId === 'modalText' && item.hasMeta === false));
+  // 有期望却无测量必须失败
+  assert.equal(judgeRotationGeometry(expected, null).verdict, false);
+  assert.equal(judgeRotationGeometry(expected, { localSize: { w: 0, h: 0 }, linear: expected.linear, corners: [] }).verdict, false);
+
+  const scale = expected.scale;
+  const matrix = [L.a, L.b, L.c, L.d].map((n) => Number(n.toFixed(9))).join(', ');
+  const left = (placed.box.x + placed.box.w / 2 - (L.a * 40 + L.c * 12)) * scale;
+  const top = (placed.box.y + placed.box.h / 2 - (L.b * 40 + L.d * 12)) * scale;
+  const html = '<main><div id="modal-dom" class="overlay" data-overlay hidden style="position:fixed;inset:0">'
+    + '<div class="overlay-content" style="position:relative;width:750px;height:1334px">'
+    + '<div id="modal-layout" class="overlay-layout" style="position:absolute;left:47px;top:33px;width:750px;height:1334px">'
+    + '<p id="modal-text" style="position:absolute;margin:0;width:' + (80 * scale).toFixed(4) + 'px;height:' + (24 * scale).toFixed(4)
+    + 'px;left:' + left.toFixed(4) + 'px;top:' + top.toFixed(4) + 'px;transform-origin:0 0;transform:matrix(' + matrix + ', 0, 0)">Hi</p>'
+    + '</div></div></div></main>';
+  const { browser } = await launchChromium();
+  try {
+    const page = await browser.newPage({ viewport });
+    await page.setContent(html);
+    const checkRow = async () => (await contentChecks(page, meta, 'mobile')).find((item) => item.id === 'modal-text');
+    // 默认隐藏隔离量测 + 原样恢复
+    const hiddenRow = await checkRow();
+    assert.equal(hiddenRow.geometry.originKind, 'modal');
+    assert.equal(hiddenRow.geometry.modalId, 'modal-dom');
+    assert.equal(judgeRotationGeometry(expected, hiddenRow.geometry).verdict, true);
+    const restored = await page.evaluate(() => {
+      const root = document.getElementById('modal-dom');
+      return { hidden: root.hasAttribute('hidden'), display: getComputedStyle(root).display };
+    });
+    assert.equal(restored.hidden, true);
+    assert.equal(restored.display, 'none');
+    // 激活后仍核对通过（布局在非零偏移 47/33 处）
+    await page.evaluate(() => document.getElementById('modal-dom').removeAttribute('hidden'));
+    assert.equal(judgeRotationGeometry(expected, (await checkRow()).geometry).verdict, true);
+
+    const applyTransform = async (transform) => {
+      await page.evaluate((value) => { document.getElementById('modal-text').style.transform = value; }, transform);
+      const row = await checkRow();
+      return judgeRotationGeometry(expected, row.geometry).verdict;
+    };
+    const original = 'matrix(' + matrix + ', 0, 0)';
+    assert.equal(await applyTransform('none'), false, '取消旋转必须失败');
+    assert.equal(await applyTransform('matrix(' + [L.a, -L.b, -L.c, L.d].map((n) => n.toFixed(9)).join(', ') + ', 0, 0)'), false, '反转必须失败');
+    const L2 = rot(2 * angle);
+    assert.equal(await applyTransform('matrix(' + [L2.a, L2.b, L2.c, L2.d].map((n) => n.toFixed(9)).join(', ') + ', 0, 0)'), false, '双转必须失败');
+    assert.equal(await applyTransform(original), true);
+    await page.evaluate(() => { document.getElementById('modal-text').style.left = (parseFloat(document.getElementById('modal-text').style.left) + 7) + 'px'; });
+    assert.equal(judgeRotationGeometry(expected, (await checkRow()).geometry).verdict, false, '错位必须失败');
+    await page.evaluate((value) => {
+      const node = document.getElementById('modal-text');
+      node.style.left = (parseFloat(node.style.left) - 7) + 'px';
+      node.style.transform = value;
+    }, original);
+    await page.evaluate(() => document.getElementById('modal-text').remove());
+    const missingRow = await checkRow();
+    assert.equal(missingRow.matches, 0);
+    assert.equal(judgeRotationGeometry(expected, missingRow.geometry).verdict, false, '缺 DOM 必须失败');
+  } finally { await browser.close(); }
+});
+
+test('auditBrowser D02 成功行带 rotationVerified 证据', { skip: skipWithoutPlaywright() }, async () => {
+  const sec = { id: 's', role: 'sec', name: 'sec/1', label: '1', status: 'determined', scope: 'page', type: 'FRAME',
+    parentId: null, ancestorIds: [], box: rect(0, 0, 750, 1624), parentBox: rect(0, 0, 750, 1624), pageBox: rect(0, 0, 750, 1624) };
+  const angle = PI / 6, L = rot(angle);
+  const placed = placeBox({ x: 140, y: 100 }, 80, 24, L);
+  const text = { id: 't', role: 'copy', name: 'copy/t', type: 'TEXT', status: 'determined', scope: 'page', parentId: 's',
+    ancestorIds: ['s'], box: placed.box, parentBox: placed.box, pageBox: placed.box, localSize: { w: 80, h: 24 }, rotation: angle,
+    text: { characters: 'Hello', fontSize: 20, lineHeight: 24, fontFamily: 'Face', fontWeight: 400, color: { r: 1, g: 1, b: 1 } } };
+  const inv = { nodes: [sec, text], attachments: {}, fonts, relations: [] };
+  const built = buildPage({ baseLanguage: 'cn', ends: ['mobile'], manifest: { fonts: [font], assets: [] }, pairing: {},
+    inventories: { mobile: inv } });
+  const dir = mkdtempSync(join(tmpdir(), 'rotation-audit-'));
+  try {
+    for (const [relative, body] of Object.entries(built.files)) {
+      const file = join(dir, relative);
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, body);
+    }
+    const config = JSON.parse(JSON.parse(built.files['js/config.js']
+      .replace(/^window\.OnePageConfig = JSON\.parse\(/, '').replace(/\);\s*$/, '')));
+    const meta = { baseLanguage: 'cn', ends: ['mobile'], nodes: built.trace.nodes, tabBindings: [] };
+    const out = await auditBrowser({ root: dir, meta, config, manifest: { fonts: [font], assets: [] }, samples: [],
+      referenceCases: [], sourceRails: [], designDialogs: [], capture: null, sourceInventories: { mobile: inv } });
+    const domId = built.trace.nodes.find((row) => row.nodeId === 't').domId;
+    const row = out.results.find((item) => item.check === 'D02' && item.target === domId);
+    assert.equal(row?.status, 'pass');
+    assert.equal(row?.detail?.rotationVerified, true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('隐藏展开实例：默认隔离测量恢复 hidden，激活后实例对账仍通过'
+
+, { skip: skipWithoutPlaywright() }, async () => {
   const fixture = makeExpandedFixture({ owners: ['ownerA'], metaOwners: ['ownerA'] });
   const viewport = { width: 750, height: 1624 };
   const model = buildRotationExpectations({ inventory: fixture.inventory, end: 'mobile',
