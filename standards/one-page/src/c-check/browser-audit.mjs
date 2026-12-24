@@ -244,17 +244,31 @@ async function measureTextSample(page, selector, trace, { expected = false } = {
         if (Number.isFinite(Number(info.fontWeight))) clone.style.fontWeight = String(info.fontWeight);
         clone.style.fontStyle = info.fontItalic ? 'italic' : 'normal';
         clone.style.fontVariationSettings = entries.map(([tag, value]) => JSON.stringify(tag) + ' ' + Number(value)).join(', ');
-        if (Number.isFinite(Number(info.letterSpacing))) clone.style.letterSpacing = Number(info.letterSpacing) + 'px';
-        if (Number.isFinite(Number(info.lineHeight)) && Number(info.lineHeight) > 0) clone.style.lineHeight = Number(info.lineHeight) + 'px';
-        const autoSingle = info.autoWidth && info.singleLine && !String(shown).includes('\n');
+        const computedFontSize = Number.parseFloat(style.fontSize) || 0;
+        const sourceFontSize = Number(info.fontSize);
+        const scale = sourceFontSize > 0 && computedFontSize > 0 ? computedFontSize / sourceFontSize : 1;
+        const projected = info.projectedTranslation === true;
+        if (projected) {
+          // 投影译文对照：字号/行高/字距/布局宽按适配后最终 computed 状态只除一次 scale；
+          // normal 保留 normal；whiteSpace/换行/固定内容宽按最终适配状态，不用基础语 autoSingle 强制 pre。
+          const projectedMetric = (value) => {
+            if (value == null || value === '' || value === 'normal') return 'normal';
+            const number = Number.parseFloat(value);
+            return Number.isFinite(number) ? (number / scale) + 'px' : 'normal';
+          };
+          clone.style.letterSpacing = projectedMetric(style.letterSpacing);
+          clone.style.lineHeight = projectedMetric(style.lineHeight);
+        } else {
+          if (Number.isFinite(Number(info.letterSpacing))) clone.style.letterSpacing = Number(info.letterSpacing) + 'px';
+          if (Number.isFinite(Number(info.lineHeight)) && Number(info.lineHeight) > 0) clone.style.lineHeight = Number(info.lineHeight) + 'px';
+        }
+        const autoSingle = !projected && info.autoWidth && info.singleLine && !String(shown).includes('\n');
         if (autoSingle) {
           clone.style.width = 'max-content';
           clone.style.whiteSpace = 'pre';
-        } else if (info.projectedTranslation) {
+        } else if (projected) {
           // 字号缩放只换算一次；布局宽先按原元素 box-sizing 扣一次 padding/border，
           // 不使用 transform 后的包围盒宽，也不重复除缩放。
-          const scale = Number(info.fontSize) > 0 && Number.parseFloat(style.fontSize) > 0
-            ? Number.parseFloat(style.fontSize) / Number(info.fontSize) : 1;
           const width = layoutContentWidth / scale;
           if (!(width > 0)) throw new Error('缺少译文固定框宽度，无法排版对照样本');
           clone.style.width = width + 'px';
@@ -266,7 +280,7 @@ async function measureTextSample(page, selector, trace, { expected = false } = {
           throw new Error('缺少固定框宽度，无法排版对照样本');
         }
       } else {
-        const autoWidthSingle = info?.autoWidth && info?.singleLine && !String(shown).includes('\n');
+        const autoWidthSingle = !info?.projectedTranslation && info?.autoWidth && info?.singleLine && !String(shown).includes('\n');
         if (autoWidthSingle) {
           clone.style.width = 'max-content';
           clone.style.whiteSpace = 'pre';
@@ -382,7 +396,7 @@ function resourceMatchesPlatformFont(resource, font) {
 
 async function verifyVariableLiveTextInner(page, session, root, screen, meta, inScope) {
   const traces = meta.nodes.filter((row) => row.end === screen.end && inScope(row)
-    && row.fontInstance && row.text?.trim() && !row.asset && !['bg', 'kv'].includes(row.role));
+    && row.fontInstance && row.untranslated !== true && row.text?.trim() && !row.asset && !['bg', 'kv'].includes(row.role));
   const evidence = new Map();
   if (!traces.length) return evidence;
   const normNl = (value) => String(value ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
@@ -616,7 +630,7 @@ export async function liveTextProof(page, context, screen, meta) {
   const traces = meta.nodes.filter((row) => row.end === screen.end && inScope(row)
     && row.domId?.startsWith('copy-') && !String(row.domId).includes('-dropmenu-') && row.text?.trim() && !row.asset && !['bg', 'kv'].includes(row.role));
   const variableTraces = meta.nodes.filter((row) => row.end === screen.end && inScope(row)
-    && row.fontInstance && row.text?.trim() && !row.asset && !['bg', 'kv'].includes(row.role));
+    && row.fontInstance && row.untranslated !== true && row.text?.trim() && !row.asset && !['bg', 'kv'].includes(row.role));
   if (!traces.length && !screen.textMasks?.length && !variableTraces.length) return [];
   const declared = new Map((screen.textMasks ?? []).map((row) => [row.domId, row]));
   const targets = [...new Set([...traces.map((row) => row.domId), ...declared.keys()])];
@@ -672,10 +686,12 @@ export async function liveTextProof(page, context, screen, meta) {
     // 一部分不回落的混合态更无法逐枚判定，所以同层统一按元素盒遮罩（元素盒是
     // 设计锁定的 CSS 盒，不随排版漂移），非文字区照常逐像素复比，字形核验留待
     // E/F 对应语言页补验。回落证据写进遮罩行（deferred:'font-deferred'）。
-    const overlayDeferred = Boolean(screen.overlayNodeId)
-      && entries.some((entry) => (entry.textOk || entry.measured.untranslated) && !entry.measured.input && !entry.fontOk);
+    // C3 基础语弹层保留旧 font-deferred；E 目标语言投影（meta.localeProjection）禁止 font-deferred。
+    const overlayDeferred = Boolean(screen.overlayNodeId) && meta?.localeProjection !== true
+      && entries.some((entry) => (entry.textOk || (entry.measured.untranslated && entry.trace.untranslated === true))
+        && !entry.measured.input && !entry.fontOk);
     const result = [];
-    for (const { mask, measured, fonts, textOk, fontOk } of entries) {
+    for (const { mask, trace, measured, fonts, textOk, fontOk } of entries) {
       const box = measured.box;
       // 元素盒贴视口左缘（x=0，如横屏全宽输入框）时 floor(x)-1 = -1 会产出非法遮罩矩形，
       // compareOnePage 校验 rect[0] >= 0 直接拒。遮罩语义是覆盖元素盒，出血只允许向内裁：
@@ -688,10 +704,12 @@ export async function liveTextProof(page, context, screen, meta) {
       // 字体回落整体缓验。两者都要求同版文字正确、无溢出——溢出意味着排版已经
       // 突破设计框，那是真错，不能遮。
       const deferredInput = measured.input === true;
-      const deferredUntranslated = measured.untranslated === true;
+      // 缺译占位必须 trace.untranslated===true 与真实 data-untranslated 同时成立；
+      // 正常译文不能借 DOM 标记绕过字体/排版检查。占位文本仍须与 trace 一致。
+      const deferredUntranslated = trace.untranslated === true && measured.untranslated === true;
       const deferredFont = !deferredInput && !deferredUntranslated && overlayDeferred;
       if (deferredInput || deferredFont || deferredUntranslated) {
-        if ((!textOk && !measured.untranslated) || measured.overflow) {
+        if (!textOk || measured.overflow) {
           throw new Error('同版文字或溢出未通过，不遮罩：' + mask.domId);
         }
         const kind = deferredInput ? 'input-placeholder' : deferredUntranslated ? 'untranslated-placeholder' : 'font-deferred';

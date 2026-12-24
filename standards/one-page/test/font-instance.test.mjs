@@ -17,7 +17,7 @@ import {
 } from '../src/font-instance.mjs';
 import { liveTextProof } from '../src/c-check/browser-audit.mjs';
 import { prepareLocale } from '../src/e-multilang/locale-html.mjs';
-import { projectLocaleMeta } from '../src/e-multilang/overlay-proof.mjs';
+import { judgeOverlayLiveTextDeferred, projectLocaleMeta } from '../src/e-multilang/overlay-proof.mjs';
 import { judgeLocaleFontRow, measureLocale, verifyLocaleFontRows } from '../src/e-multilang/e-check.mjs';
 import { localeSelector } from '../src/e-multilang/locale-css-fit.mjs';
 import { PACK_FILES, endFile } from '../src/handoff-check.mjs';
@@ -914,7 +914,7 @@ test('富文本非 BMP A😀B：按 overrides.length 区分 UTF-16 与码点数�
 
 function prepareLocaleFixture({
   baseBytes, targetBytes, baseFamily = 'Instance Probe', basePS = 'InstanceProbe-Wide', baseStyle = 'Wide',
-  translation = 'A', missingTranslation = false, fallbackBytes = null,
+  translation = 'A', missingTranslation = false, fallbackBytes = null, omitTargetPayload = false,
 }) {
   const baseSha = createHash('sha256').update(baseBytes).digest('hex');
   const targetSha = createHash('sha256').update(targetBytes).digest('hex');
@@ -955,7 +955,7 @@ function prepareLocaleFixture({
       [PACK_FILES.assets, JSON.stringify({ assets: [], retained: [] })],
       [endFile('pc'), JSON.stringify({ inventory: { nodes: [node], relations: [], attachments: {} } })],
       ['resources/fonts/base.ttf', baseBytes],
-      ['resources/fonts/target.ttf', targetBytes],
+      ...(omitTargetPayload ? [] : [['resources/fonts/target.ttf', targetBytes]]),
       ...(fallbackBytes ? [['resources/fonts/fallback.ttf', fallbackBytes]] : []),
     ]),
   };
@@ -1107,7 +1107,7 @@ test('E 目标覆盖自身冲突在真实 prepareLocale 即按 FONT_INSTANCE_WEI
   }), (error) => error.code === 'FONT_INSTANCE_WEIGHT_MISMATCH');
 });
 
-function materializeLocalePage(root, locale, { cssOverride = '', text = null } = {}) {
+function materializeLocalePage(root, locale, { cssOverride = '', text = null, overlayId = null } = {}) {
   for (const [path, data] of locale.files) {
     mkdirSync(dirname(join(root, path)), { recursive: true });
     writeFileSync(join(root, path), data);
@@ -1116,13 +1116,17 @@ function materializeLocalePage(root, locale, { cssOverride = '', text = null } =
   const row = locale.rows.find((item) => item.id === 'copy-a');
   const shown = text ?? row.text;
   const escaped = String(shown).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+  const copy = '<p id="copy-a"' + (row.untranslated ? ' data-untranslated' : '') + '>' + escaped + '</p>';
+  const content = overlayId
+    ? '<div id="' + String(overlayId).replace(/[&<>"']/g, '') + '" data-overlay>' + copy + '</div>'
+    : copy;
   writeFileSync(join(root, 'en.html'), '<!doctype html><html lang="en"><head><meta charset="utf-8">'
     + '<link rel="stylesheet" href="css/locales.css"><style>'
     + 'html{font-size:100px}body{margin:0}[data-device="pc"]{width:800px;height:400px}'
     + '.screen{position:relative;width:800px;height:400px}'
     + '#copy-a{margin:0;font-size:1em;line-height:1.2;width:160px;color:#fff}'
     + '</style></head><body><div data-device="pc"><section class="screen is-current" data-screen="one" id="sec">'
-    + '<p id="copy-a">' + escaped + '</p></section></div></body></html>');
+    + content + '</section></div></body></html>');
 }
 
 function serveStaticRoot(root) {
@@ -1178,6 +1182,15 @@ test('E 投影拒绝重复制作行、end/lang 串用与无 locale；静态/仅 
     [(row) => { delete row.targetFont.resources[0].coveredChars; }, /多轴缺预期轴或资源覆盖证据/],
     [(row) => { row.targetFont.multiAxis = false; row.targetFont.identityMode = 'static'; row.targetFont.expectedAxes = { wght: 400 }; }, /静态\/仅 wght 目标不得携带多轴预期/],
     [(row) => { row.targetFont.multiAxis = false; row.targetFont.identityMode = 'multi-axis'; delete row.targetFont.expectedAxes; }, /多轴缺预期轴或资源覆盖证据/],
+    // 首资源身份篡改 / 轴缺失 / 轴冲突：首资源必须与目标 alias、identityMode、预期轴一致。
+    [(row) => { row.targetFont.resources[0].alias = 'tampered-alias'; }, /外语目标首资源 alias 与目标不一致/],
+    [(row) => {
+      row.targetFont.resources[0].identityMode = 'static';
+      delete row.targetFont.resources[0].expectedAxes;
+    }, /外语目标首资源 identityMode 与目标不一致/],
+    [(row) => { delete row.targetFont.resources[0].expectedAxes; }, /外语目标多轴资源缺预期轴证据/],
+    [(row) => { row.targetFont.resources[0].expectedAxes = { wght: 400, XTRA: 100, YTLC: 300 }; }, /外语目标首资源预期轴与目标不一致/],
+    [(row) => { row.targetFont.resources[0].expectedAxes = { wght: 400, XTRA: 100 }; }, /外语目标首资源预期轴与目标不一致/],
   ]) {
     const rows = locale.rows.map((row) => {
       const copy = structuredClone(row);
@@ -1186,10 +1199,18 @@ test('E 投影拒绝重复制作行、end/lang 串用与无 locale；静态/仅 
     });
     assert.throws(() => projectLocaleMeta(baseMeta, { ...locale, rows }), pattern);
   }
-  // 合法多轴投影正常带目标轴。
+  // 合法多轴投影正常带目标轴；轴 tag 顺序不同但数值一致仍合法（按 tag 无序数值比较）。
   const multi = projectLocaleMeta(baseMeta, locale);
   assert.deepEqual(multi.nodes[0].fontInstance.expectedAxes, { wght: 400, XTRA: 100, YTLC: 500 });
   assert.equal(multi.nodes[0].fontInstance.projectedTranslation, true);
+  const reorderedRows = locale.rows.map((row) => {
+    const copy = structuredClone(row);
+    copy.targetFont.expectedAxes = { YTLC: 500, wght: 400, XTRA: 100 };
+    copy.targetFont.resources[0].expectedAxes = { XTRA: 100, YTLC: 500, wght: 400 };
+    return copy;
+  });
+  const reordered = projectLocaleMeta(baseMeta, { ...locale, rows: reorderedRows });
+  assert.deepEqual(reordered.nodes[0].fontInstance.expectedAxes, { YTLC: 500, wght: 400, XTRA: 100 });
 
   // 合法静态/仅 wght 成对：身份明确才清基础轴；其余保持原合同。
   const onlyWghtBytes = syntheticFont({
@@ -1707,6 +1728,7 @@ function browserMeta({
   noRotation = true,
   fontSize = 100,
   lineHeight = 120,
+  letterSpacing = 0,
   expectedSampleOnly = false,
   projectedTranslation = false,
 } = {}) {
@@ -1725,7 +1747,7 @@ function browserMeta({
             coveredChars: [...new Set([...String(text)].filter((ch) => ![10, 13, 32].includes(ch.codePointAt(0))))],
             missingChars: [], coverageError: null,
           }],
-          fontSize, fontWeight: 400, fontItalic: false, letterSpacing: 0, lineHeight, text,
+          fontSize, fontWeight: 400, fontItalic: false, letterSpacing, lineHeight, text,
           renderBox, layoutWidth, autoResize,
           autoWidth: autoResize === 'WIDTH_AND_HEIGHT', singleLine, noRotation, noEffects,
           ...(expectedSampleOnly ? { expectedSampleOnly: true } : {}),
@@ -2466,6 +2488,280 @@ test('浏览器测量隔离：注入截图异常必 fatal 且无残留、原弹�
       inspectPage: async (page) => { await assertCleanStatefulPage(page); inspected = true; },
     }), (error) => error.fontInstanceFatal === true && /injected screenshot failure|可变实例验证异常/.test(error.message));
     assert.equal(inspected, true);
+  } finally {
+    await server.close();
+    await browser.close();
+  }
+});
+
+
+test('E 缺译占位合同：静态与多轴缺占位字符时 measureLocale/projectMeta→liveTextProof 正例、非缺译失败、占位溢出仍拦', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutPngjs()) }, async () => {
+  const { browser } = await launchChromium();
+  const tempRoot = mkdtempSync(join(tmpdir(), 'onepage-e-untranslated-'));
+  const roots = [];
+  const makeRoot = () => { const dir = join(tempRoot, 'case-' + roots.length); mkdirSync(dir, { recursive: true }); roots.push(dir); return dir; };
+  try {
+    for (const item of [
+      { name: 'static', targetBytes: FIXTURE_FALLBACK },
+      { name: 'multi', targetBytes: FIXTURE_PROBE },
+    ]) {
+      const fixture = prepareLocaleFixture({
+        baseBytes: FIXTURE_PROBE, targetBytes: item.targetBytes, missingTranslation: true,
+        baseStyle: 'Wide', basePS: 'InstanceProbe-Wide',
+      });
+      fixture.locale.lang = 'en'; fixture.locale.tag = 'en'; fixture.locale.filterCases = [];
+      const row = fixture.locale.rows.find((entry) => entry.id === 'copy-a');
+      assert.equal(row.untranslated, true, item.name);
+      assert.equal(row.text, '—', item.name);
+      assert.ok(row.targetFont, item.name + ' prepareLocale 仍保留实际显示字体取证');
+      assert.deepEqual(row.targetFont.resources[0].coveredChars, [], item.name + ' 目标字体确实缺占位字符');
+      row.box = { x: 0, y: 0, w: 400, h: 500 };
+      const baseMeta = { ...fixture.meta, nodes: [{ ...fixture.meta.nodes[0], fontInstance: {
+        expectedAxes: { wght: 400, XTRA: 100, YTLC: 500 }, firstAlias: 'base-alias',
+        postscript: 'InstanceProbe-Wide', family: 'Instance Probe', fontSize: 100,
+      } }] };
+      const overlayBaseMeta = { ...baseMeta, nodes: [
+        { ...baseMeta.nodes[0], ancestors: ['sec', 'modal-node'] },
+      ] };
+      const overlayScreen = { end: 'pc', nodeId: null, overlayNodeId: 'modal-node', textMasks: [] };
+      // 缺译行可丢失 targetFont：projectLocaleMeta 仍投影占位文本并清掉基础 fontInstance。
+      const rowsNoTarget = fixture.locale.rows.map((entry) => {
+        const copy = structuredClone(entry);
+        delete copy.targetFont;
+        return copy;
+      });
+      const projected = projectLocaleMeta(baseMeta, { ...fixture.locale, rows: rowsNoTarget });
+      assert.equal(projected.nodes[0].text, '—', item.name);
+      assert.equal(projected.nodes[0].untranslated, true, item.name);
+      assert.equal(projected.nodes[0].fontInstance, undefined, item.name);
+
+      // 真实 prepareLocale → measureLocale：无 targetFont 的占位行也不做字体/覆盖/轴/CDP 检查，仍保留溢出入账。
+      const root = makeRoot();
+      materializeLocalePage(root, fixture.locale, { overlayId: 'modal-node' });
+      const measured = await measureLocale(browser, root, { ...fixture.locale, rows: rowsNoTarget }, { ends: ['pc'] });
+      const measuredRows = measured.flatMap((state) => state.rows).filter((entry) => entry.id === 'copy-a');
+      assert.ok(measuredRows.length >= 1, item.name + ' 缺译行仍须参与 measureLocale');
+      assert.equal(measuredRows.every((entry) => entry.fontLoaded), true, item.name);
+
+      const served = await serveStaticRoot(root);
+      const context = await browser.newContext({ viewport: { width: 800, height: 400 }, deviceScaleFactor: 1 });
+      try {
+        const page = await context.newPage();
+        await page.goto(served.url + '/en.html');
+        await page.evaluate(() => document.fonts.ready);
+        const proof = await liveTextProof(page, context, { end: 'pc', nodeId: 'sec', domId: 'sec', textMasks: [] }, projected);
+        assert.equal(proof.length, 1, item.name);
+        assert.equal(proof[0].deferred, 'untranslated-placeholder', item.name);
+        assert.ok(proof[0].rect[2] > 0 && proof[0].rect[3] > 0, item.name + ' 应为元素盒遮罩');
+
+        // 真实 overlayNodeId + 缺译占位正例：投影 meta 带 localeProjection；E 调用方校验 deferred 类型匹配缺译行。
+        const projectedOverlay = projectLocaleMeta(overlayBaseMeta, { ...fixture.locale, rows: rowsNoTarget });
+        assert.equal(projectedOverlay.localeProjection, true, item.name);
+        const overlayProof = await liveTextProof(page, context, overlayScreen, projectedOverlay);
+        assert.equal(overlayProof.length, 1, item.name);
+        assert.equal(overlayProof[0].deferred, 'untranslated-placeholder', item.name);
+        assert.equal(judgeOverlayLiveTextDeferred(overlayProof, projectedOverlay, { end: 'pc', nodeId: 'modal-node' }), true, item.name);
+        assert.equal(judgeOverlayLiveTextDeferred([{ domId: 'copy-a', deferred: 'input-placeholder' }], projectedOverlay, { end: 'pc', nodeId: 'modal-node' }), true, item.name);
+
+        // 非缺译同条件：同一 DOM 仍带 data-untranslated 标记，但 trace.untranslated=false，
+        // 正常译文不得借标记绕过字体检查/走 deferred。
+        const translatedRows = fixture.locale.rows.map((entry) => ({ ...structuredClone(entry), untranslated: false }));
+        const translatedRow = translatedRows.find((entry) => entry.id === 'copy-a');
+        const translatedMeta = projectLocaleMeta(baseMeta, { ...fixture.locale, rows: translatedRows });
+        assert.equal(translatedMeta.nodes[0].untranslated, false, item.name);
+        const expectedLiveError = item.name === 'multi'
+          ? /已声明资源栈不覆盖活文字全部字符/
+          : /同版文字、真实字体或设计几何未通过，不遮罩/;
+        await assert.rejects(() => liveTextProof(page, context, { end: 'pc', nodeId: 'sec', domId: 'sec', textMasks: [] }, translatedMeta), expectedLiveError, item.name);
+        // 真实 overlayNodeId 下已译行同样失败，且 localeProjection 禁止 font-deferred。
+        const translatedOverlay = projectLocaleMeta(overlayBaseMeta, { ...fixture.locale, rows: translatedRows });
+        assert.equal(translatedOverlay.localeProjection, true, item.name);
+        await assert.rejects(() => liveTextProof(page, context, overlayScreen, translatedOverlay), expectedLiveError, item.name);
+        // E 调用方 deferred 合同：font-deferred 拒，untranslated-placeholder 必须对得上缺译行。
+        assert.throws(() => judgeOverlayLiveTextDeferred([{ domId: 'copy-a', deferred: 'font-deferred' }], projectedOverlay, { end: 'pc', nodeId: 'modal-node' }),
+          /外语弹层禁止 deferred：font-deferred/);
+        assert.throws(() => judgeOverlayLiveTextDeferred([{ domId: 'copy-a', deferred: 'untranslated-placeholder' }], translatedOverlay, { end: 'pc', nodeId: 'modal-node' }),
+          /不合法 deferred：untranslated-placeholder 与缺译行不匹配/);
+        await assert.rejects(() => verifyLocaleFontRows(page, context, [translatedRow]),
+          /外语目标已声明资源栈不覆盖显示文字/);
+        const missingTarget = structuredClone(translatedRow);
+        delete missingTarget.targetFont;
+        assert.throws(() => judgeLocaleFontRow(missingTarget, {
+          computedFontFamily: 'x,sans-serif', computedVariation: 'normal',
+        }), /外语已译行缺目标字体证据/);
+        await assert.rejects(() => verifyLocaleFontRows({}, {}, [missingTarget]), /外语已译行缺目标字体证据/);
+
+        // 缺译占位溢出仍拦（元素盒/溢出检查不被缺译豁免）。
+        materializeLocalePage(root, fixture.locale, {
+          cssOverride: 'html:lang(en) #copy-a{width:2px !important;white-space:nowrap !important;overflow:hidden !important;}',
+        });
+        const overflowPage = await context.newPage();
+        await overflowPage.goto(served.url + '/en.html?overflow=1');
+        await overflowPage.evaluate(() => document.fonts.ready);
+        await assert.rejects(() => liveTextProof(overflowPage, context, { end: 'pc', nodeId: 'sec', domId: 'sec', textMasks: [] }, projected),
+          /同版文字或溢出未通过，不遮罩/);
+        await overflowPage.close();
+      } finally {
+        await context.close();
+        await served.close();
+      }
+      // 缺译占位行 judge/verify 原合同跳过（不需要页面/context）。
+      assert.equal(judgeLocaleFontRow({ ...row, untranslated: true, targetFont: undefined }, {}).skipped, true, item.name);
+      assert.deepEqual(await verifyLocaleFontRows({}, {}, [{ ...row, untranslated: true, targetFont: undefined }]), [], item.name);
+    }
+
+    // 混合一缺译一正常译文弹层：正常行不得借同层缺译/deferred 回退被放过。
+    const mixedRoot = makeRoot();
+    writeFileSync(join(mixedRoot, 'mixed.html'), '<!doctype html><html lang="en"><body style="margin:0;background:#101820">'
+      + '<section id="sec" style="position:relative;width:800px;height:400px">'
+      + '<div id="modal-node" data-overlay style="position:relative;width:800px;height:400px">'
+      + '<p id="copy-a" data-untranslated style="margin:20px;color:#fff;font-family:sans-serif;font-size:23px">—</p>'
+      + '<p id="copy-b" data-untranslated style="margin:20px;color:#fff;font-family:sans-serif;font-size:23px">A</p>'
+      + '</div></section></body></html>');
+    const mixedServed = await serveStaticRoot(mixedRoot);
+    const mixedContext = await browser.newContext({ viewport: { width: 800, height: 400 }, deviceScaleFactor: 1 });
+    try {
+      const mixedPage = await mixedContext.newPage();
+      await mixedPage.goto(mixedServed.url + '/mixed.html');
+      await mixedPage.evaluate(() => document.fonts.ready);
+      const mixedMeta = {
+        localeProjection: true,
+        nodes: [
+          { end: 'pc', nodeId: 'sec', domId: 'sec', role: 'sec', module: null, text: null },
+          { end: 'pc', nodeId: 'copy-a', domId: 'copy-a', role: 'copy', module: 'sec', text: '—',
+            untranslated: true, ancestors: ['sec', 'modal-node'] },
+          { end: 'pc', nodeId: 'copy-b', domId: 'copy-b', role: 'copy', module: 'sec', text: 'A',
+            untranslated: false, ancestors: ['sec', 'modal-node'] },
+        ],
+      };
+      await assert.rejects(() => liveTextProof(mixedPage, mixedContext,
+        { end: 'pc', nodeId: null, overlayNodeId: 'modal-node', textMasks: [] }, mixedMeta),
+      /同版文字、真实字体或设计几何未通过，不遮罩：copy-b/);
+    } finally {
+      await mixedContext.close();
+      await mixedServed.close();
+    }
+  } finally {
+    await browser.close();
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('E 主字体缺字节不提升备用；已译缺 targetFont/alias 拒绝；畸形静态资源 fail closed，合法静态与隐藏行正反例', async () => {
+  // 主资源字节缺失 + 备用字节存在：直接失败，不可静默提升备用。
+  assert.throws(() => prepareLocaleFixture({
+    baseBytes: FIXTURE_PROBE, targetBytes: FIXTURE_FALLBACK, fallbackBytes: FIXTURE_FALLBACK,
+    translation: 'A', omitTargetPayload: true,
+  }), /外语目标主字体缺字节/);
+
+  const base = prepareLocaleFixture({ baseBytes: FIXTURE_PROBE, targetBytes: FIXTURE_FALLBACK, translation: '字' });
+  const baseRow = base.locale.rows.find((entry) => entry.id === 'copy-a');
+  const baseMeta = { ...base.meta, nodes: [{ ...base.meta.nodes[0], fontInstance: {
+    expectedAxes: { wght: 400, XTRA: 100, YTLC: 500 }, firstAlias: 'base-alias',
+    postscript: 'InstanceProbe-Wide', family: 'Instance Probe', fontSize: 100,
+  } }] };
+  // 合法静态目标：证据完整才允许清基础 fontInstance；合法静态补字栈保留通过。
+  assert.equal(projectLocaleMeta(baseMeta, base.locale).nodes[0].fontInstance, undefined);
+  const staticFallback = prepareLocaleFixture({
+    baseBytes: FIXTURE_PROBE, targetBytes: FIXTURE_FALLBACK, fallbackBytes: FIXTURE_FALLBACK,
+    translation: 'A',
+  });
+  const staticFallbackRow = staticFallback.locale.rows.find((entry) => entry.id === 'copy-a');
+  assert.equal(staticFallbackRow.targetFont.resources.length, 2);
+  assert.equal(projectLocaleMeta(baseMeta, staticFallback.locale).nodes[0].fontInstance, undefined);
+  // 畸形静态资源逐项拒绝。
+  for (const [mutate, pattern] of [
+    [(row) => { delete row.targetFont.resources; }, /静态\/仅 wght 缺资源覆盖证据/],
+    [(row) => { delete row.targetFont.resources[0].coveredChars; }, /资源证据不完整/],
+    [(row) => { delete row.targetFont.resources[0].postscriptAliases; }, /资源证据不完整/],
+    [(row) => { row.targetFont.resources[0].postscriptAliases = []; }, /资源证据不完整/],
+    [(row) => { delete row.targetFont.resources[0].identityMode; }, /资源证据不完整/],
+    [(row) => { row.targetFont.resources[0].expectedAxes = { wght: 400 }; }, /静态\/仅 wght 资源不得携带多轴预期/],
+    [(row) => { row.targetFont.identityMode = 'multi-axis'; }, /多轴缺预期轴或资源覆盖证据/],
+    [(row) => { row.targetFont.resources[0].identityMode = 'multi-axis'; row.targetFont.resources[0].expectedAxes = { wght: 400 }; }, /静态\/仅 wght 目标资源栈含多轴资源证据/],
+    [(row) => { delete row.targetFont; }, /缺已读字体身份证据/],
+  ]) {
+    const rows = base.locale.rows.map((entry) => {
+      const copy = structuredClone(entry);
+      mutate(copy);
+      return copy;
+    });
+    assert.throws(() => projectLocaleMeta(baseMeta, { ...base.locale, rows }), pattern);
+  }
+  // 合法隐藏行：无 targetFont 也按原合同原样返回。
+  const hiddenRows = base.locale.rows.map((entry) => {
+    const copy = structuredClone(entry);
+    copy.hidden = true;
+    delete copy.targetFont;
+    return copy;
+  });
+  const hidden = projectLocaleMeta(baseMeta, { ...base.locale, rows: hiddenRows });
+  assert.equal(hidden.nodes[0].text, baseMeta.nodes[0].text);
+  // 已译生产行丢 targetFont 或 alias：judge/verify 必须失败，不静默跳过。
+  for (const mutate of [
+    (row) => { delete row.targetFont; },
+    (row) => { delete row.targetFont.alias; },
+  ]) {
+    const translated = structuredClone(baseRow);
+    translated.untranslated = false;
+    mutate(translated);
+    assert.throws(() => judgeLocaleFontRow(translated, { computedFontFamily: 'x,sans-serif', computedVariation: 'normal' }),
+      /外语已译行缺目标字体证据/);
+    await assert.rejects(() => verifyLocaleFontRows({}, {}, [translated]), /外语已译行缺目标字体证据/);
+  }
+});
+
+test('浏览器投影对照：适配后固定 px 行高、多行字距收紧与 font-scale 成功，错轴仍失败', { skip: skipBrowser }, async () => {
+  const { browser } = await launchChromium();
+  const server = await startProbeServer();
+  try {
+    const meta = browserMeta({
+      text: 'AAAAAAAA', autoResize: 'WIDTH_AND_HEIGHT', layoutWidth: null, renderBox: null, singleLine: true,
+      fontSize: 33, lineHeight: 50, letterSpacing: 0, expectedSampleOnly: true, projectedTranslation: true,
+    });
+    const htmlFor = (variation) => browserHtml({
+      background: '#101820', text: 'AAAAAAAA', fontSize: '26.4px', lineHeight: '42px',
+      css: 'margin:20px;color:#fff;width:100px;white-space:normal;word-break:break-all;letter-spacing:-0.42px;' + variation,
+      pageCss: '#sec{height:600px}',
+    });
+    server.setHtml(htmlFor('font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 500;'));
+    let computed = null;
+    const proof = await runBrowserTextProof(browser, server.baseUrl, {
+      meta,
+      inspectPage: async (page) => {
+        computed = await page.evaluate(() => {
+          const style = getComputedStyle(document.getElementById('copy-a'));
+          return { fontSize: style.fontSize, lineHeight: style.lineHeight, letterSpacing: style.letterSpacing, whiteSpace: style.whiteSpace };
+        });
+      },
+    });
+    assertMeasuredProof(proof, '投影适配对照');
+    assert.equal(computed.fontSize, '26.4px');
+    assert.equal(computed.lineHeight, '42px');
+    assert.equal(computed.letterSpacing, '-0.42px');
+    assert.equal(computed.whiteSpace, 'normal');
+    assert.equal(meta.nodes[1].fontInstance.autoWidth, true, '保留原源 auto 单行合同');
+    assert.equal(meta.nodes[1].fontInstance.singleLine, true, '保留原源 auto 单行合同');
+    assert.equal(meta.nodes[1].fontInstance.projectedTranslation, true, '投影标记须在源 meta.fontInstance 上严格为 true');
+    const info = proof[0].measured.fontInstance;
+    assert.ok(info.expectedLineCount >= 2, 'expected 对照必须为多行：' + JSON.stringify(info));
+    assert.equal(info.domLineCount, info.expectedLineCount, '原 DOM 行数须等于 expected 多行：' + JSON.stringify(info));
+    assert.equal(info.cloneLineCount, info.expectedLineCount, 'actual 采样行数须等于 expected 多行：' + JSON.stringify(info));
+    assert.equal(info.domLineWidths.length, info.expectedLineCount, '原 DOM 逐行宽数量：' + JSON.stringify(info));
+    assert.equal(info.cloneLineWidths.length, info.expectedLineCount, 'actual 逐行宽数量：' + JSON.stringify(info));
+    for (let i = 0; i < info.expectedLineWidths.length; i += 1) {
+      const expectedWidth = info.expectedLineWidths[i];
+      assert.ok(Number.isFinite(expectedWidth) && expectedWidth > 0, 'expected 逐行宽必须为正有限数：' + JSON.stringify(info));
+      const tol = Math.max(2, expectedWidth * 0.03);
+      assert.ok(Number.isFinite(info.domLineWidths[i]) && Math.abs(info.domLineWidths[i] - expectedWidth) <= tol,
+        '原 DOM 归一化逐行宽与 expected 偏差超限（行 ' + i + '）：' + JSON.stringify(info));
+      assert.ok(Number.isFinite(info.cloneLineWidths[i]) && Math.abs(info.cloneLineWidths[i] - expectedWidth) <= tol,
+        'actual 归一化逐行宽与 expected 偏差超限（行 ' + i + '）：' + JSON.stringify(info));
+    }
+
+    server.setHtml(htmlFor('font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 100;'));
+    await assert.rejects(() => runBrowserTextProof(browser, server.baseUrl, { meta }),
+      (error) => error.fontInstanceFatal === true && /computed 轴|字体轴/.test(error.message));
   } finally {
     await server.close();
     await browser.close();

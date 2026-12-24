@@ -431,12 +431,13 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
       for (const [stackIndex, ref] of resourceRefs.entries()) {
         const effectiveResource = fonts.resources[ref];
         if (!effectiveResource) {
-          if (stackIndex === 0) throw new Error('外语目标字体资源不存在：' + key);
+          if (stackIndex === 0) throw new Error('外语目标主字体资源不存在：' + key + ' / ' + ref);
           continue;
         }
         const effectiveFontBytes = b3.payloads.get(effectiveResource.path);
         if (!effectiveFontBytes) {
-          if (stackIndex === 0) continue;
+          // 主资源字节缺失必须直接失败，绝不能静默提升备用资源。
+          if (stackIndex === 0) throw new Error('外语目标主字体缺字节：' + key + ' / ' + ref);
           continue;
         }
         const family = addFont(effectiveResource, weight);

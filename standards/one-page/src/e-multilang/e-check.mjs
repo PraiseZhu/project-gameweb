@@ -335,7 +335,14 @@ export async function measureFlexPin(browser, root, page, targets, width = 1280,
 // 实际平台字体必须 custom+glyph>0 且按族+PS 命中声明资源；补字只能来自已声明顺序栈
 // 且必须承担主资源缺的字；拒绝系统/未声明/同族错 PS/首资源缺失被整段替换。
 export async function verifyLocaleFontRows(page, context, rows) {
-  const targetRows = rows.filter((row) => row.targetFont?.alias);
+  const targetRows = [];
+  for (const row of rows ?? []) {
+    // 未翻译占位行按原合同不做目标字体加载/覆盖/CDP 检查；但可见已译生产行丢
+    // targetFont/alias 不得静默跳过。
+    if (row?.untranslated === true) continue;
+    if (!row?.targetFont?.alias) throw new Error('外语已译行缺目标字体证据：' + (row?.id ?? '?'));
+    targetRows.push(row);
+  }
   if (!targetRows.length) return [];
   const session = await context.newCDPSession(page);
   try {
@@ -404,8 +411,9 @@ export async function verifyLocaleFontRows(page, context, rows) {
 // 外语目标字体局部核验：目标多轴必须 computed 轴与目标资源预期一致；静态/仅 wght
 // 必须清掉基础语多轴残留；首字族必须是已选目标 locale 别名。供 measureLocale 与单测复用。
 export function judgeLocaleFontRow(row, fact) {
+  if (row?.untranslated === true) return { ok: true, skipped: true, untranslated: true };
   const target = row?.targetFont;
-  if (!target?.alias) return { ok: true, skipped: true };
+  if (!target?.alias) throw new Error('外语已译行缺目标字体证据：' + (row?.id ?? '?'));
   const firstFamily = String(fact?.computedFontFamily ?? '').split(',')[0].replace(/["']/g, '').trim();
   need(firstFamily === target.alias, '外语目标字族与已选目标资源不符：' + row.id + ' / ' + firstFamily + ' != ' + target.alias);
   const actualAxes = parseVariationSettings(fact?.computedVariation);
@@ -559,7 +567,8 @@ export async function measureLocale(browser, root, locale, meta, capture) {
           for (const fact of facts) judgeLocaleFontRow(fact, fact);
           const pendingFontRows = [];
           for (const fact of facts) {
-            if (!fact.targetFont?.alias) continue;
+            if (fact.untranslated === true) continue;
+            if (!fact.targetFont?.alias) throw new Error('外语已译行缺目标字体证据：' + fact.id);
             const key = [fact.id, fact.targetFont.alias, fact.text ?? '', fact.computedFontFamily, fact.computedVariation].join('\u0000');
             if (!fontProofCache.has(key)) pendingFontRows.push({ row: fact, key });
           }
