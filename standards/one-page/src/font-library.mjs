@@ -106,7 +106,14 @@ function checkedEntry(root, entry) {
   const asset = readFontAsset(join(root, entry.file));
   const { identity } = asset;
   const paths = fileNames(identity);
-  if (entry.file !== paths.file || entry.sha256 !== identity.sha256 || canonicalJson(entry.identity) !== canonicalJson(identity)) throw new Error('登记与真实字体不一致');
+  let expected = identity;
+  // 早期 v1 未登记命名实例，仅在比较时省略这一项，仍返回原件解析出的完整身份。
+  if (entry.identity && typeof entry.identity === 'object' && Object.getPrototypeOf(entry.identity) === Object.prototype
+    && Object.keys(entry.identity).length && !Object.hasOwn(entry.identity, 'namedInstances')) {
+    const { namedInstances, ...legacy } = identity;
+    expected = legacy;
+  }
+  if (entry.file !== paths.file || entry.sha256 !== identity.sha256 || canonicalJson(entry.identity) !== canonicalJson(expected)) throw new Error('登记与真实字体不一致');
   if (!readRegularFontFile(join(root, entry.licenseFile), 1024 * 1024).equals(Buffer.from(entry.license))) throw new Error('许可证文件与登记不一致');
   return asset;
 }

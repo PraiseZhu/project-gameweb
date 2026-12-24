@@ -6,6 +6,10 @@ import { isAbsolute, join } from 'node:path';
 import { symlinkProbe } from './helpers/symlink.mjs';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import { pillowPython } from './helpers/python.mjs';
+import { runBHandoff } from '../src/b-handoff.mjs';
+import { runCAssets } from '../src/c-assets.mjs';
+import { fingerprintOf } from '../src/questions.mjs';
 import { runAScope } from '../src/a-scope.mjs';
 import { runBExtract } from '../src/b-extract.mjs';
 import { runBSupplement as runBSupplementRaw } from '../src/b-supplement.mjs';
@@ -50,7 +54,7 @@ function design(end, index, dynamic, localized, { family, characters }) {
   ])]);
 }
 
-async function golden(root, { platform = 'pc', languages = 'cn', dynamic = false, translations = null, discoveryFont = null } = {}) {
+async function golden(root, { platform = 'pc', languages = 'cn', dynamic = false, translations = null, discoveryFont = null, confirmation = {} } = {}) {
   const localized = languages !== 'cn';
   const fontFixture = discoveryFont || ttfFont;
   const document = { id: nodeId, name: '规范页', type: 'CANVAS', children: [design('pc', 10, dynamic, localized, fontFixture), ...(platform === 'pc+mobile' ? [design('mobile', 20, dynamic, localized, fontFixture)] : [])] };
@@ -95,7 +99,8 @@ async function golden(root, { platform = 'pc', languages = 'cn', dynamic = false
       const answersValue = [{ id: card.id, fingerprint: card.fingerprint, value: {
         confirmed: [{ id: digest, license, evidence }],
       } }];
-      const answered = await runBAnswer({ runRoot: root, runDir, tokenValue, answersValue, fontDiscovery: { directories: [join(root, 'scan')] } });
+      const answered = await runBAnswer({ runRoot: root, runDir, tokenValue, answersValue,
+        ...confirmation, fontDiscovery: { directories: [join(root, 'scan')] } });
       assert.equal(answered.ok, true, JSON.stringify(answered));
       const { version, entries } = json(join(library, 'registry.json'));
       assert.equal(version, 1);
@@ -154,7 +159,7 @@ async function golden(root, { platform = 'pc', languages = 'cn', dynamic = false
       assert.equal(fontInput.digest, digest);
       assert.deepEqual(readFileSync(fontInput.path), font);
       assert.equal(lstatSync(fontInput.path).isFile(), true);
-      return { runDir, configPath, font, digest, evidence, b2Version: supplement.version };
+      return { runDir, configPath, font, digest, evidence, b2, body, before, answered, answersValue, b2Version: supplement.version };
     } finally {
       if (previous === undefined) delete process.env.ONEPAGE_FONT_DIRS;
       else process.env.ONEPAGE_FONT_DIRS = previous;
@@ -458,6 +463,74 @@ test('TTF 与真实静态 CFF OTF 从扫描确认到 Level 1/B2，并断开生�
     assert.deepEqual(readFileSync(join(isolated, resource.path)), input.font);
     context.diagnostic(format + ': L2 确认及登记、断开扫描源和旧项目副本、L1 原件复用及 B2 pass、迁移后 B3 独立验包；sha256=' + input.digest);
   }
+});
+
+test('旧 v1 登记复查已通过的 B2，原版 B3 和 C1 保留字体与许可原件', async (context) => {
+  const root = temp(context);
+  const { runDir, configPath, font, digest, b2Version, b2, body, before, answered, answersValue } =
+    await golden(root, { discoveryFont: staticOtf, confirmation: {
+      confirmSource: 'cindy-card', confirmQuote: '确认合成字体许可', confirmedAt: new Date().toISOString(),
+    } });
+  const questions = json(before.questionsPath);
+  const card = questions.find(item => item.type === 'font-candidates');
+  assert.equal(card.fingerprint, fingerprintOf(card));
+  const receipt = json(answered.confirmationPath);
+  assert.equal(receipt.confirmSource, 'cindy-card');
+  assert.equal(receipt.questionsDigest, sha256Hex(questions));
+  assert.equal(receipt.answersDigest, sha256Hex(answersValue));
+  const frozen = [before.questionsPath, answered.confirmationPath, b2.questionsPath, b2.supplementPath,
+    b2.stagePath, json(b2.supplementPath).artifacts.fontAudit.path, configPath].map(path => [path, readFileSync(path)]);
+  const library = join(root, 'fonts-library');
+  const path = join(library, 'registry.json');
+  const registry = json(path);
+  const [entry] = registry.entries;
+  const license = readFileSync(join(library, entry.licenseFile));
+  assert.deepEqual(entry.identity.namedInstances, []);
+  delete entry.identity.namedInstances;
+  write(path, registry);
+  const legacy = readFileSync(path);
+  const options = { runDir, b2Version, fontDiscovery: ISOLATED_FONT_DISCOVERY };
+  assert.equal(runBHandoff({ ...options, b2Version: '0'.repeat(64) }).ok, false);
+  const corrupt = structuredClone(registry);
+  corrupt.entries[0].identity.weight++;
+  write(path, corrupt);
+  const refused = runBHandoff(options);
+  assert.equal(refused.ok, false);
+  assert.equal(refused.responsibility, 'B2');
+  writeFileSync(path, legacy);
+  const b3 = runBHandoff(options);
+  assert.equal(b3.ok, true, b3.message);
+  assert.equal(verify(b3).ok, true);
+  const [resource] = Object.values(json(join(b3.pack, PACK_FILES.fonts)).resources);
+  assert.equal(resource.sha256, digest);
+  assert.deepEqual(readFileSync(join(b3.pack, resource.path)), font);
+  assert.deepEqual(Buffer.from(resource.license), license);
+
+  const python = pillowPython();
+  const png = execFileSync(python, ['-B', '-c', 'from PIL import Image; import sys; Image.new("RGB",(800,600)).save(sys.stdout.buffer,"PNG")']);
+  const fetchImpl = async (address) => {
+    const url = new URL(address);
+    if (url.href === 'https://cdn.fixture.test/background.png') return new Response(png);
+    assert.equal(url.searchParams.get('version'), body.version);
+    if (url.pathname.endsWith('/nodes')) return Response.json(body);
+    assert.equal(url.pathname, '/v1/images/' + fileKey);
+    assert.equal(url.searchParams.get('ids'), '10:3');
+    return Response.json({ images: { '10:3': 'https://cdn.fixture.test/background.png' } });
+  };
+  const c1 = await runCAssets({ runDir, pack: b3.pack, expectVersion: b3.version, scopeVersion: b3.scopeVersion,
+    consumerContract: HANDOFF_CONSUMER, fetchImpl, tokenValue, python });
+  assert.equal(c1.ok, true, c1.message);
+  const checked = checkEntry(c1.stagePath, { expectedStage: 'C', expectedOutputKind: 'c-assets',
+    expectedOutputVersion: c1.version, scopeVersion: b3.scopeVersion });
+  assert.equal(checked.ok, true, checked.reason);
+  assert.deepEqual(checked.manifest.assets.map(asset => asset.nodeId), ['10:3']);
+  assert.equal(checked.manifest.fonts.length, 1);
+  const [copied] = checked.manifest.fonts;
+  assert.equal(copied.sha256, digest);
+  assert.deepEqual(readFileSync(join(c1.pack, copied.path)), font);
+  assert.deepEqual(readFileSync(join(c1.pack, copied.license.path)), license);
+  assert.deepEqual(readFileSync(path), legacy);
+  for (const [file, bytes] of frozen) assert.deepEqual(readFileSync(file), bytes);
 });
 
 test('接收侧拒绝缺文件、改字节、坏引用、路径逃逸、错版错范围及未知消费者', async (context) => {
