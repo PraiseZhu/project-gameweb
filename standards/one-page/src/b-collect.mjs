@@ -50,6 +50,7 @@ import {
   linkKeyStyle,
 } from './inventory-walk.mjs';
 import { canonicalJson, sha256Hex } from './canonical.mjs';
+import { localeHiddenNodes } from './locale-visibility.mjs';
 
 const TYPE_ORDER = [
   'l10n-columns',
@@ -217,13 +218,42 @@ function pendingTranslationTodos(pending, targetLanguages) {
   }));
 }
 
-function collectCopyTexts(inventories) {
+function allTargetsHiddenCopyKeys(inventories, languages, baseLanguage) {
+  const targetLanguages = targetLanguagesOf(languages, baseLanguage);
+  if (!targetLanguages.length) return new Set();
+  const ends = ['pc', 'mobile'].filter((end) => inventories?.[end]);
+  if (!ends.length) return new Set();
+  const byEnd = {};
+  const visibilityLanguages = new Set(languages || []);
+  for (const end of ends) {
+    const nodes = allNodesOf(inventories[end]);
+    byEnd[end] = new Map(nodes.map((node) => [node.id, node]));
+    for (const node of nodes) {
+      for (const lang of Array.isArray(node.hiddenInLocales) ? node.hiddenInLocales : []) visibilityLanguages.add(lang);
+    }
+  }
+  const meta = { ends, baseLanguage };
+  const hiddenPerLang = targetLanguages.map((lang) => localeHiddenNodes({
+    byEnd, meta, lang, scopeLanguages: [...visibilityLanguages],
+  }));
+  const hiddenAllTargets = new Set();
+  for (const end of ends) {
+    for (const node of byEnd[end].values()) {
+      if (hiddenPerLang.every((hidden) => hidden.isHidden(end, node))) hiddenAllTargets.add(`${end}:${node.id}`);
+    }
+  }
+  return hiddenAllTargets;
+}
+
+function collectCopyTexts(inventories, { languages = [], baseLanguage = 'cn' } = {}) {
   const texts = [];
+  const hiddenAllTargets = allTargetsHiddenCopyKeys(inventories, languages, baseLanguage);
   for (const end of ['pc', 'mobile']) {
     const inv = inventories[end];
     if (!inv) continue;
     const byId = nodeById(inv);
     for (const node of clickNodes(inv)) {
+      if (hiddenAllTargets.has(`${end}:${node.id}`)) continue;
       const characters = textCharacters(node);
       if (!characters) continue;
       if (insideRole(node, byId, ['img', 'bg', 'kv'])) continue;
@@ -1044,7 +1074,10 @@ export function collectB2({
       ...Object.keys(liveMeta.dynamicNeeded || {}),
     ]),
   });
-  const texts = collectCopyTexts(compiled.inventories);
+  const texts = collectCopyTexts(compiled.inventories, {
+    languages: scope.languages,
+    baseLanguage: scope.baseLanguage,
+  });
   const l10n = l10nCardsAndResult({
     snapshot: l10nSnapshot,
     reselectL10nBatches,
