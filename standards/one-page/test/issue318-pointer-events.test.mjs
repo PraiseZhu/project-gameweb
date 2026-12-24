@@ -11,7 +11,7 @@ const pageRef = (id) => ({ id, scope: 'page' });
 const setScope = 'component-set:cs-1';
 const link = (tail) => ({ type: 'open-link', url: 'https://demo.public/' + tail });
 
-function makeFixture({ variants = ['a', 'b'], indicator = true, controls = false, bottomBtn = false, hostBox = box(0, 0, 400, 400) } = {}) {
+function makeFixture({ variants = ['a', 'b'], indicator = true, controls = false, bottomBtn = false, hostBox = box(0, 0, 400, 400), bottomBox = box(80, 80, 140, 80), panelImage = false } = {}) {
   const secBox = box(0, 0, 750, 1600);
   const section = {
     id: 'sec-1', scope: 'page', type: 'FRAME', role: 'sec', label: '1', name: 'sec/1', status: 'determined',
@@ -24,9 +24,10 @@ function makeFixture({ variants = ['a', 'b'], indicator = true, controls = false
     pagination: { kind: 'panels', panels }, layout: { layoutPositioning: 'ABSOLUTE' },
   };
   const nodes = [section];
+  const assets = [];
   let bottom = null;
   if (bottomBtn) {
-    const b = box(80, 80, 140, 80);
+    const b = bottomBox;
     bottom = {
       id: 'bottom-btn', scope: 'page', type: 'FRAME', role: 'btn', name: 'btn/demo', status: 'determined',
       parentId: 'sec-1', ancestorIds: ['sec-1'], box: b, parentBox: b, pageBox: b,
@@ -99,6 +100,17 @@ function makeFixture({ variants = ['a', 'b'], indicator = true, controls = false
         addChild({ id, box: b, parentBox: b, pageBox: b, ...extra });
       });
     }
+    if (panelImage) {
+      const imageBox = box(Math.max(0, (hostBox.w - 200) / 2), Math.max(0, (hostBox.h - 200) / 2), 200, 200);
+      const id = 'panel-image-' + value;
+      addChild({
+        id, role: 'img', type: 'RECTANGLE', name: 'img/demo',
+        box: imageBox, parentBox: imageBox, pageBox: imageBox,
+      });
+      assets.push({
+        end: 'mobile', nodeId: id, path: 'assets/demo-' + value + '.webp', box: imageBox, width: 200, height: 200,
+      });
+    }
     variantRoots.push({ ...root, nodes: variantNodes });
   }
   const componentSet = {
@@ -111,6 +123,7 @@ function makeFixture({ variants = ['a', 'b'], indicator = true, controls = false
     inventory: { nodes, attachments: { componentSets: [componentSet] }, relations, fonts: { resources: {} } },
     obligations: { obligations: indicatorRows },
     variants,
+    assets,
     bottomId: bottom?.id ?? null,
   };
 }
@@ -118,7 +131,7 @@ function makeFixture({ variants = ['a', 'b'], indicator = true, controls = false
 function buildFixture(options = {}) {
   const fixture = makeFixture(options);
   const built = buildPage({
-    baseLanguage: 'cn', ends: ['mobile'], manifest: { fonts: [], assets: [] }, pairing: {},
+    baseLanguage: 'cn', ends: ['mobile'], manifest: { fonts: [], assets: fixture.assets }, pairing: {},
     inventories: { mobile: fixture.inventory }, obligations: fixture.obligations,
   });
   return { fixture, built };
@@ -161,6 +174,11 @@ test('issue #318: generated CSS keeps interactive segments auto, static segments
   const shellCss = layoutCss(shell.built);
   assert.match(ruleBody(shellCss, domId(shell.built, 'sw-1')), /pointer-events:none/);
   assert.match(ruleBody(shellCss, domId(shell.built, 'var-cs-1-a')), /pointer-events:none/);
+  const drag = buildFixture({ variants: ['a', 'b'], indicator: false, panelImage: true, bottomBtn: true, hostBox: box(0, 0, 750, 1600) });
+  assert.match(ruleBody(layoutCss(drag.built), domId(drag.built, 'panel-image-a')), /pointer-events:auto/);
+  const compact = buildFixture({ variants: ['a', 'b'], indicator: false, bottomBtn: true, hostBox: box(0, 0, 400, 400), bottomBox: box(600, 120, 80, 80) });
+  assert.doesNotMatch(ruleBody(layoutCss(compact.built), domId(compact.built, 'sw-1')), /pointer-events:none/);
+  assert.doesNotMatch(ruleBody(layoutCss(compact.built), domId(compact.built, 'var-cs-1-a')), /pointer-events:none/);
 });
 
 test('issue #318: clickable multi-page ind segments do not keep pointer-events:none', { skip: skipWithoutPlaywright() }, async () => {
@@ -254,7 +272,7 @@ test('issue #318: switch shell and panel pass through blank clicks to underlying
 });
 
 test('issue #318: controls inside passive panel and switch remain hit-testable', { skip: skipWithoutPlaywright() }, async () => {
-  const { built } = buildFixture({ variants: ['a', 'b'], indicator: true, controls: true });
+  const { built } = buildFixture({ variants: ['a', 'b'], indicator: true, controls: true, hostBox: box(0, 0, 750, 1600) });
   const switchId = domId(built, 'sw-1');
   const panelId = domId(built, 'var-cs-1-a');
   const controlIds = [
@@ -296,5 +314,95 @@ test('issue #318: controls inside passive panel and switch remain hit-testable',
       assert.ok(control.width > 0 && control.height > 0, control.id + ' has geometry');
       assert.equal(control.hitSelf, true, control.id + ' hit-testable');
     }
+  } finally { await browser.close(); }
+});
+
+test('issue #318: full-width passive switch keeps panel artwork as carousel drag surface', { skip: skipWithoutPlaywright() }, async () => {
+  const { built } = buildFixture({ variants: ['a', 'b'], indicator: false, panelImage: true, bottomBtn: true, hostBox: box(0, 0, 750, 1600) });
+  const switchId = domId(built, 'sw-1');
+  const panelId = domId(built, 'var-cs-1-a');
+  const imageId = domId(built, 'panel-image-a');
+  const buttonId = domId(built, 'bottom-btn');
+  assert.ok(switchId && panelId && imageId && buttonId);
+  const css = layoutCss(built);
+  assert.match(ruleBody(css, switchId), /pointer-events:none/);
+  assert.match(ruleBody(css, panelId), /pointer-events:none/);
+  assert.match(ruleBody(css, imageId), /pointer-events:auto/);
+
+  const { browser } = await launchChromium();
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 800 } });
+    await page.setContent(inlinePage(built));
+    const buttonCenter = await centerOf(page, '#' + buttonId);
+    const buttonHit = await page.evaluate((query) => {
+      const element = document.querySelector(query);
+      const rect = element.getBoundingClientRect();
+      const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+      window.__bottomClicks = 0;
+      element.addEventListener('click', () => { window.__bottomClicks += 1; });
+      return hit === element || element.contains(hit);
+    }, '#' + buttonId);
+    assert.equal(buttonHit, true);
+    await page.mouse.click(buttonCenter.x, buttonCenter.y);
+    assert.equal(await page.evaluate(() => window.__bottomClicks), 1);
+
+    const imageCenter = await centerOf(page, '#' + imageId);
+    assert.ok(imageCenter && imageCenter.width > 0 && imageCenter.height > 0);
+    const imageFacts = await page.evaluate(({ sw, image, button }) => {
+      const switchEl = document.getElementById(sw);
+      const imageEl = document.getElementById(image);
+      const buttonEl = document.getElementById(button);
+      const rect = imageEl.getBoundingClientRect();
+      const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+      window.__ownerDrag = 0;
+      switchEl.addEventListener('pointerdown', () => { window.__ownerDrag += 1; });
+      return {
+        insideSwitch: Boolean(hit && switchEl.contains(hit)),
+        insideCarousel: Boolean(hit && hit.closest('[data-carousel]')),
+        notButton: hit !== buttonEl,
+        hitPointer: hit ? getComputedStyle(hit).pointerEvents : null,
+      };
+    }, { sw: switchId, image: imageId, button: buttonId });
+    assert.equal(imageFacts.insideSwitch, true);
+    assert.equal(imageFacts.insideCarousel, true);
+    assert.equal(imageFacts.notButton, true);
+    assert.equal(imageFacts.hitPointer, 'auto');
+    await page.mouse.move(imageCenter.x, imageCenter.y);
+    await page.mouse.down();
+    await page.mouse.up();
+    assert.equal(await page.evaluate(() => window.__ownerDrag), 1);
+  } finally { await browser.close(); }
+});
+
+test('issue #318: compact non-overlapping switch keeps its hit surface', { skip: skipWithoutPlaywright() }, async () => {
+  const { built } = buildFixture({
+    variants: ['a', 'b'], indicator: false, bottomBtn: true,
+    hostBox: box(0, 0, 400, 400), bottomBox: box(600, 120, 80, 80),
+  });
+  const switchId = domId(built, 'sw-1');
+  const panelId = domId(built, 'var-cs-1-a');
+  assert.ok(switchId && panelId);
+  const css = layoutCss(built);
+  assert.doesNotMatch(ruleBody(css, switchId), /pointer-events:none/);
+  assert.doesNotMatch(ruleBody(css, panelId), /pointer-events:none/);
+
+  const { browser } = await launchChromium();
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 800 } });
+    await page.setContent(inlinePage(built));
+    const facts = await page.evaluate(({ sw, panel }) => {
+      const switchEl = document.getElementById(sw);
+      const panelEl = document.getElementById(panel);
+      const rect = switchEl.getBoundingClientRect();
+      const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+      return {
+        switchPointer: getComputedStyle(switchEl).pointerEvents,
+        panelPointer: getComputedStyle(panelEl).pointerEvents,
+        hitInsideSwitch: Boolean(hit && switchEl.contains(hit)),
+      };
+    }, { sw: switchId, panel: panelId });
+    assert.equal(facts.switchPointer, 'auto');
+    assert.equal(facts.panelPointer, 'auto');
+    assert.equal(facts.hitInsideSwitch, true);
   } finally { await browser.close(); }
 });

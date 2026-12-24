@@ -723,7 +723,8 @@ function rule(node, parent, key, index, family, asset, cover = false, gridChildr
     return '.' + key + '{' + size('width', box?.w) + size('height', box?.h) + '--layer:' + index + ';z-index:var(--layer);'
       + 'position:absolute;' + size('left', box?.x) + size('top', box?.y) + '}\n';
   }
-  let css = size('width', box?.w) + size('height', box?.h) + '--layer:' + index + ';z-index:var(--layer);' + (decorativeImg || pointerEvents === 'none' ? 'pointer-events:none;' : '');
+  let css = size('width', box?.w) + size('height', box?.h) + '--layer:' + index + ';z-index:var(--layer);'
+    + (pointerEvents === 'auto' ? 'pointer-events:auto;' : (decorativeImg || pointerEvents === 'none' ? 'pointer-events:none;' : ''));
   const mode = layout.layoutMode ?? ({ row:'HORIZONTAL', column:'VERTICAL', grid:'GRID' }[node.dataBinding?.layout?.mode]);
   if (['HORIZONTAL','VERTICAL'].includes(mode)) {
     css += 'display:flex;flex-direction:' + (mode === 'HORIZONTAL' ? 'row' : 'column') + ';';
@@ -1401,10 +1402,27 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const hasInteractiveSubtree = (item) => Boolean(selfInteractive(item) || collectChildren(item).some(hasInteractiveSubtree));
       const obligationInteractive = Boolean(confirmed('next-section', node)
         || confirmed('external-link', node) || confirmed('language-action', node));
-      const layoutSwitchContainer = (node.role === 'switch' || (parent?.role === 'switch' && !['sec', 'modal'].includes(node.role)))
-        && !selfInteractive(node) && !obligationInteractive;
+      const boxesOverlap = (a, b) => Boolean(a && b && a.w > 0 && a.h > 0 && b.w > 0 && b.h > 0
+        && a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y);
+      const hasLowerInteractiveOverlap = (target, container) => {
+        if (!target?.pageBox || !container) return false;
+        const siblings = collectChildren(container);
+        const pos = siblings.indexOf(target);
+        return pos > 0 && siblings.slice(0, pos).some((sib) => hasInteractiveSubtree(sib) && boxesOverlap(target.pageBox, sib.pageBox));
+      };
+      const switchCoversStageWidth = (target) => Boolean(target?.pageBox && section?.box?.w > 0 && target.pageBox.w >= section.box.w * 0.8);
+      const isPassThroughSwitch = (target, container) => Boolean(target?.role === 'switch'
+        && !selfInteractive(target)
+        && !Boolean(confirmed('next-section', target) || confirmed('external-link', target) || confirmed('language-action', target))
+        && (switchCoversStageWidth(target) || hasLowerInteractiveOverlap(target, container)));
+      const layoutSwitchContainer = node.role === 'switch'
+        ? isPassThroughSwitch(node, parent ?? section)
+        : (parent?.role === 'switch' && !['sec', 'modal'].includes(node.role) && !selfInteractive(node) && !obligationInteractive
+          ? isPassThroughSwitch(parent, byRef.get(ref({ scope: parent.scope, id: parent.parentId })) ?? section)
+          : false);
       const passive = !['sec', 'modal'].includes(node.role)
-        && (layoutSwitchContainer || (!hasInteractiveSubtree(node) && !obligationInteractive));
+        && (node.role === 'switch' ? layoutSwitchContainer
+          : (layoutSwitchContainer || (!hasInteractiveSubtree(node) && !obligationInteractive)));
       const decorativeImg = node.role === 'img' && !node.action && !ownTab && !obligationInteractive && !hasInteractiveSubtree(node);
       const navOwner = parent?.action?.type === 'go-section' ? navArt(parent) : null;
       if (navOwner?.authored && descendantId(parent,node) === navOwner.layer.id) {
@@ -1412,9 +1430,23 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       }
       const hostFix = !projection && parent?.role === 'sec' && end === 'pc' && (sideFix(node, section, children) || viewportRail(node, section) === 'top');
       const fixUnit = Boolean(inheritedFix || hostFix);
+      let pointerEvents = passive ? 'none' : null;
+      if (placement?.panel && placement.owner?.pagination?.panels?.length > 1 && node.role === 'img' && asset) {
+        const nodePageBox = node.box?.w > 0 && node.box?.h > 0
+          ? instancePageBox(node, placement.root, placement.owner, originOf) : node.pageBox;
+        const ownerBox = placement.owner.pageBox;
+        const fullPanelImage = Boolean(ownerBox?.w > 0 && ownerBox?.h > 0
+          && nodePageBox?.w >= ownerBox.w * 0.9 && nodePageBox?.h >= ownerBox.h * 0.9);
+        const ownerParent = byRef.get(ref({ scope: placement.owner.scope, id: placement.owner.parentId })) ?? section;
+        const siblings = collectChildren(ownerParent);
+        const ownerPos = siblings.indexOf(placement.owner);
+        const overlapsLowerBtn = ownerPos > 0 && siblings.slice(0, ownerPos).some((sib) =>
+          hasInteractiveSubtree(sib) && boxesOverlap(nodePageBox, sib.pageBox));
+        if (!fullPanelImage && !overlapsLowerBtn) pointerEvents = 'auto';
+      }
       const ruleIndex = layouts[end].length;
       layouts[end].push(rule(node, parent, id, index, family, asset, cover, children, (section ?? parent)?.box ?? {}, decorativeImg, fixUnit,
-        passive ? 'none' : null));
+        pointerEvents));
       if (!projection && end === 'mobile' && parent?.role === 'sec' && node.parentBox && node.part !== 'foreground' && !['bg','kv','fix'].includes(node.role)) {
         const railH = collectChildren(parent).find((item) => viewportRail(item, parent) === 'bottom')?.parentBox?.h ?? 0;
         const decision = bottomAnchorCandidate(node.parentBox, parent.box, railH);
@@ -1968,7 +2000,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           const variant = cs?.variants?.find((item) => item.id === variantRoot.id);
           const panelBox = variantRoot.pageBox ?? node.pageBox;
           const panelNode = { ...variantRoot, parentId: node.id, pageBox: node.pageBox, parentBox: { x: 0, y: 0, w: node.box?.w ?? variantRoot.box?.w, h: node.box?.h ?? variantRoot.box?.h } };
-          layouts[end].push(rule(panelNode, node, panelId, vIndex, null, assets.get(variantRoot.id), false, [], section?.box ?? {}, false, false, variantRoot.role === 'scroll' ? null : 'none'));
+          layouts[end].push(rule(panelNode, node, panelId, vIndex, null, assets.get(variantRoot.id), false, [], section?.box ?? {}, false, false, variantRoot.role === 'scroll' ? null : (layoutSwitchContainer ? 'none' : null)));
           const hostRef = inventory.relations.find((row) => row.kind === 'instance-uses-variant' && row.status === 'determined' && ref(row.from) === ref(node));
           const sameSet = inventory.relations.some((row) => row.kind === 'component-set-has-variant' && row.status === 'determined'
             && ref(row.to) === ref(variantRoot) && row.from.id === cs?.id);
