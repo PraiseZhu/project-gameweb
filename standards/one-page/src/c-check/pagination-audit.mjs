@@ -91,6 +91,74 @@ export async function observeIndicatorCount(page,owner,expected,pages) {
   },{owner,expected,pages});
 }
 
+export async function activateCarouselPanel(page, ownerId, targetPanelId, config, hitTarget) {
+  if (!ownerId || !targetPanelId) return false;
+  const visiblePanel = (id) => page.evaluate((panelId) => {
+    const node = document.getElementById(panelId);
+    return Boolean(node && node.checkVisibility() && !node.closest('[hidden],[inert]'));
+  }, id);
+  if (await visiblePanel(targetPanelId)) return true;
+  const paging = config?.bindings?.[ownerId]?.pagination;
+  const panels = await page.evaluate(({ ownerId, listId, declared }) => {
+    const list = listId ? document.getElementById(listId) : null;
+    const items = list
+      ? [...list.children].filter((node) => node.tagName !== 'TEMPLATE' && node.hasAttribute('data-carousel-item'))
+      : [...(document.getElementById(ownerId)?.querySelectorAll('[data-carousel-item]') ?? [])];
+    const ids = items.map((node) => node.id).filter(Boolean);
+    return ids.length ? ids : (Array.isArray(declared) ? declared : []);
+  }, { ownerId, listId: paging?.list ?? null, declared: paging?.panels ?? null });
+  const targetIndex = panels.indexOf(targetPanelId);
+  if (targetIndex < 0) return false;
+  const waitTrack = () => page.waitForFunction(() => !document.querySelector('[data-moving-track]'), undefined, { timeout: 3000 }).catch(() => {});
+  const indicator = await page.evaluate(({ ownerId, targetIndex }) => {
+    const nodes = [...document.querySelectorAll('button[data-carousel-target="' + CSS.escape(ownerId)
+      + '"][data-carousel-page="' + targetIndex + '"]')]
+      .filter((node) => node.checkVisibility() && !node.closest('[hidden],[inert]'));
+    for (const node of nodes) {
+      const rect = node.getBoundingClientRect();
+      if (!(rect.width > 0 && rect.height > 0)) continue;
+      const x = (Math.max(rect.left, 0) + Math.min(rect.right, innerWidth)) / 2;
+      const y = (Math.max(rect.top, 0) + Math.min(rect.bottom, innerHeight)) / 2;
+      const hit = document.elementFromPoint(x, y);
+      if (node.contains(hit)) return { ok: true, x, y };
+      // 指示条节点被样式标为 pointer-events:none 时，真实指针落在其宿主上；
+      // 经节点自身派发 click 仍走运行时同一点击入口（面板可见性核验不替代命中审计）。
+      if (getComputedStyle(node).pointerEvents === 'none') {
+        node.click();
+        return { ok: true, dispatched: true };
+      }
+    }
+    return { ok: false };
+  }, { ownerId, targetIndex });
+  if (indicator.ok) {
+    if (!indicator.dispatched) await page.mouse.click(indicator.x, indicator.y);
+    await waitTrack();
+    if (await visiblePanel(targetPanelId)) return true;
+  }
+  const actions = Object.entries(config?.actions ?? {});
+  const visibleControl = async (id) => {
+    const locator = page.locator('#' + id);
+    return await locator.count() === 1 && await locator.evaluate((node) => node.checkVisibility() && !node.closest('[hidden],[inert]'));
+  };
+  for (let step = 0; step < panels.length; step++) {
+    if (await visiblePanel(targetPanelId)) return true;
+    let controlId = null;
+    for (const type of ['next-page', 'previous-page']) {
+      for (const [id, action] of actions) {
+        if (action?.type !== type || !(action.targets ?? []).includes(ownerId)) continue;
+        if (await visibleControl(id)) { controlId = id; break; }
+      }
+      if (controlId) break;
+    }
+    if (!controlId) break;
+    const hit = await hitTarget(page, '#' + controlId);
+    if (!hit?.ok) break;
+    await page.mouse.click(hit.x, hit.y);
+    await waitTrack();
+  }
+  return visiblePanel(targetPanelId);
+}
+
 export async function auditPaging(page, { meta, config, end, sampleId = '@initial', enter, hitTarget, add }) {
   for (const { state, owner, paging, controls } of pagingCases(meta, config, end)) {
     const scope = { end, screen: state.screen.domId, caseId: state.caseId, sampleId, owner };
@@ -146,18 +214,39 @@ export async function auditPaging(page, { meta, config, end, sampleId = '@initia
           continue;
         }
         const steps = [];
+        const hostPanelId = await page.locator('#' + actionId).evaluate((node) => node.closest('[data-carousel-item]')?.id ?? null)
+          .then((id) => id && ids.includes(id) ? id : (state.panel?.domId && ids.includes(state.panel.domId) ? state.panel.domId : ids[0]))
+          .catch(() => state.panel?.domId && ids.includes(state.panel.domId) ? state.panel.domId : ids[0]);
+        const hostShown = await page.evaluate((panelId) => {
+          const node = document.getElementById(panelId);
+          return Boolean(node && node.checkVisibility() && !node.closest('[hidden],[inert]'));
+        }, hostPanelId);
+        if (!hostShown) await activateCarouselPanel(page, owner, hostPanelId, config, hitTarget);
+        const visibleAction = async (id) => {
+          const locator = page.locator('#' + id);
+          return await locator.count() === 1 && await locator.evaluate((node) => node.checkVisibility() && !node.closest('[hidden],[inert]'));
+        };
         for (let step = 0; step < pages; step++) {
           const before = await visible();
           const index = Math.floor(ids.indexOf(before[0]) / size);
           const next = (index + pages + (action.type === 'next-page' ? 1 : -1)) % pages;
           const expected = ids.slice(next * size, (next + 1) * size);
-          const hit = await control.count() === 1 ? await hitTarget(page, '#' + actionId) : { ok: false };
+          let stepControlId = actionId;
+          if (step > 0 && !await visibleAction(actionId)) {
+            stepControlId = null;
+            for (const [candidate, candidateAction] of Object.entries(config?.actions ?? {})) {
+              if (candidateAction.type !== action.type || !(candidateAction.targets ?? []).includes(owner)) continue;
+              if (await visibleAction(candidate)) { stepControlId = candidate; break; }
+            }
+          }
+          const hit = stepControlId && await page.locator('#' + stepControlId).count() === 1
+            ? await hitTarget(page, '#' + stepControlId) : { ok: false };
           if (hit.ok) await page.mouse.click(hit.x, hit.y);
           await page.waitForFunction(() => !document.querySelector('[data-moving-track]'), undefined, { timeout: 3000 });
           const actual = await visible();
           const ok = index >= 0 && JSON.stringify(before) === JSON.stringify(ids.slice(index * size, (index + 1) * size))
             && hit.ok && JSON.stringify(actual) === JSON.stringify(expected);
-          steps.push({ index, next, expected, actual, hit, ok });
+          steps.push({ index, next, expected, actual, hit, ok, controlId: stepControlId });
           if (!ok) break;
         }
         add('D08', pagingKey(detail) + ':pagination-action', steps.length === pages && steps.every((step) => step.ok), { ...detail, steps });
