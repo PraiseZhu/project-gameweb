@@ -228,6 +228,40 @@ test('只选后续批次时前序批次不得造成多译', () => {
   assert.equal(hit.byLang.en, 'Hello B');
 });
 
+test('段落卡按飞书行号展示首中尾范围，跳过重复表头，同译合并、异译出卡', () => {
+  const sheet = { values: [
+    ['简中', '英语'], ['导航', 'Nav'], ['甲'], ['欢迎', 'Hello'], ['简中', '英语'],
+    ['乙'], ['欢迎', 'Hello'], ['丙'], ['欢迎', 'Hi'], ['丁'],
+  ] };
+  const columns = [0, 4].flatMap((row) => [{ row, index: 0, lang: 'cn' }, { row, index: 1, lang: 'en' }]);
+  const confirmed = { meta: { l10n: { columns } } };
+  const first = run(['cn', 'en'], sheet, confirmed);
+  const card = first.questions.find((row) => row.type === 'l10n-batches');
+  assert.match(card.prompt, /空选.*单行/);
+  assert.match(card.options[0].label, /可能是正文.*第 3 行起.*排除.*第 4–5 行/);
+  assert.match(card.options[1].label, /第 6 行起.*排除.*第 7–7 行/);
+  assert.match(card.options[2].label, /第 8 行起.*排除.*第 9–9 行/);
+  assert.match(card.options[3].label, /第 10 行起.*排除.*无数据行/);
+  const select = (indices, copy) => {
+    const batches = indices.map((index) => card.options[index].id);
+    const config = applyAnswers({
+      config: confirmed, questions: first.questions,
+      answers: [{ id: card.id, fingerprint: card.fingerprint, value: { batches } }],
+    });
+    return run(['cn', 'en'], sheet, config, copy);
+  };
+  for (const [index, expected] of ['Hello', 'Hello', 'Hi'].entries()) {
+    assert.equal(select([index]).translations.matched[0].byLang.en, expected);
+  }
+  assert.equal(select([2], '导航').translations.matched[0].byLang.en, 'Nav');
+  assert.equal(select([], '导航').translations.matched.length, 0);
+  assert.equal(select([0], '简中').translations.matched.length, 0);
+  const same = select([0, 1]);
+  assert.equal(same.translations.matched[0].byLang.en, 'Hello');
+  assert.equal(same.questions.some((q) => q.type === 'l10n-choice'), false);
+  assert.ok(select([0, 2]).questions.some((q) => q.type === 'l10n-choice'));
+});
+
 test('未提供快照对全部实际目标列待办', () => {
   const result = run(['cn', 'en', 'jp'], null);
   const pending = result.translations.pending.find((row) => row.nodeId === '10:9');

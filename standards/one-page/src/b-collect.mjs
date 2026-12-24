@@ -600,7 +600,7 @@ function rememberedBatchSelection(meta, fingerprint) {
   return null;
 }
 
-function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = 'cn' }) {
+function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = 'cn', reselectL10nBatches }) {
   const questions = [];
   const problems = [];
   const translations = { matched: [], pending: [], choices: [], source: null, targetLanguages: [] };
@@ -729,7 +729,9 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
   const needsPick = titleBatches.some((batch) => batch.maybeBody) || titleBatches.length > 1;
   const batchFingerprint = sha256Hex({ type: 'l10n-batches', batches: titleBatches });
   const rememberedBatches = rememberedBatchSelection(meta, batchFingerprint);
-  if (needsPick && rememberedBatches == null) {
+  if (needsPick && (rememberedBatches == null || reselectL10nBatches === true)) {
+    const previous = rememberedBatches == null ? '尚未选择'
+      : rememberedBatches.length ? `原选择：${rememberedBatches.join('、')}` : '原选择：空选';
     questions.push({
       type: 'l10n-batches',
       object: '翻译表段落',
@@ -737,15 +739,14 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
       locations: [],
       options: titleBatches.map((batch) => ({
         id: batch.id,
-        // label 里行号用 1-based 表格行号（与飞书行号一致）：内部 start/end 是 0-based
-        // values 索引，差 1 行——2026-12-14 D 任务，空行被当成表头就是 0/1-based 看错。
-        label: `${batch.maybeBody ? `${batch.title}（也可能是未翻译的正文）` : batch.title}｜第 ${batch.row + 1} 行起`,
+        // 内部 end 含末行，展示时换成飞书行号并跳过标题。
+        label: `${rememberedBatches?.includes(batch.id) ? '【原选】' : ''}${batch.title}${batch.maybeBody ? '（可能是正文）' : ''}｜第 ${batch.row + 1} 行起（该行标题排除），${batch.end > batch.row ? `纳入第 ${batch.row + 2}–${batch.end + 1} 行` : '后续无数据行'}`,
         start: batch.start,
         end: batch.end,
         maybeBody: Boolean(batch.maybeBody),
       })),
       suggested: null,
-      prompt: '请勾选本次用作段落标题的行（行号是飞书表格里的行号，从 1 开始）。源列里只有一格字的行也可能是还没翻译的正文；没勾选的仍按正文对翻译。',
+      prompt: `${previous}。勾选后排除标题，纳入其后到下个候选前或表尾的行（飞书行号从 1 开始，跳过表头）。至少选一段时也纳入首个候选前的数据。未选段仅标有“可能是正文”的候选行本身可作正文。空选只保留这些单行，不读取整表。确认后按新范围重新匹配，可能出现待翻译或同句多译卡。`,
       splitAllowed: false,
       fingerprint: batchFingerprint,
     });
@@ -869,6 +870,7 @@ export function collectB2({
   scope,
   config,
   l10nSnapshot = null,
+  reselectL10nBatches = false,
   configDir = null,
   fontDiscovery,
   priorNodeIds = null,
@@ -1045,6 +1047,7 @@ export function collectB2({
   const texts = collectCopyTexts(compiled.inventories);
   const l10n = l10nCardsAndResult({
     snapshot: l10nSnapshot,
+    reselectL10nBatches,
     meta: liveMeta,
     texts,
     languages: scope.languages,

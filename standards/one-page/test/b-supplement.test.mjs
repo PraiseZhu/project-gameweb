@@ -418,6 +418,70 @@ test('段落卡未答、全不选、部分选三态', () => {
   assert.equal(afterSome.questions.some((row) => row.type === 'l10n-batches'), false);
 });
 
+test('正式段落卡仅显式重开，校验最新卡与回执，重选后自动复查并回放', async () => {
+  const confirmed = await confirmA({
+    languages: 'cn,en',
+    body: canvasBody([namedPc([
+      frame('10:3', 'title/标题'), text('10:9', '欢迎', '欢迎'), frame('10:4', 'btn/下一屏@sec=next'),
+    ])]),
+  });
+  await runB1(confirmed);
+  const snap = join(tmp, 'sheet.json');
+  const sheet = { values: [['简中', '英语'], ['甲'], ['欢迎', 'Hello'], ['乙'], ['欢迎', 'Hi']] };
+  writeFileSync(snap, JSON.stringify(sheet));
+  const opts = { runRoot: tmp, runDir: confirmed.runDir, tokenValue: STUB, l10nSnapshot: snap };
+  const batch = (result) => result.questions.find((card) => card.type === 'l10n-batches');
+  const first = batch(await runBSupplement(opts));
+  const answers = join(tmp, 'answers.json');
+  const answer = (card, batches, receipt = true) => {
+    writeFileSync(answers, JSON.stringify({
+      answers: [{ id: card.id, fingerprint: card.fingerprint, value: { batches } }],
+      ...(receipt ? { confirmSource: 'cindy-card', confirmQuote: '确认所选段落', confirmedAt: '2026-12-01T00:00:00Z' } : {}),
+    }));
+    return runBAnswer({ ...opts, answers });
+  };
+  const initial = await answer(first, ['batch-1']);
+  assert.equal(readJson(initial.translationsPath).matched[0].byLang.en, 'Hello');
+  const before = readJson(initial.configPath);
+  assert.equal(batch(await runBSupplement(opts)), undefined);
+  assert.equal((await answer(first, ['batch-2'])).result, 'stopped');
+
+  let reopened;
+  assert.equal(await supplementMain([
+    '--run-root', tmp, '--run-dir', confirmed.runDir, '--l10n-snapshot', snap, '--reselect-l10n-batches',
+  ], {
+    envDir: tmp, tokenValue: STUB, fontDiscovery: ISOLATED_FONT_DISCOVERY,
+    log: (value) => { reopened = JSON.parse(value); }, err: () => {},
+  }), 0);
+  const card = batch(reopened);
+  assert.equal(card.fingerprint, first.fingerprint);
+  assert.match(card.prompt, /原选择：batch-1/);
+  assert.match(card.options[0].label, /原选/);
+  assert.equal((await answer(card, ['batch-2'], false)).code, 'b2-confirm-required');
+  assert.equal((await answer(card, ['unknown'])).code, 'answer-invalid');
+  assert.equal((await answer(card, ['batch-2', 'batch-2'])).code, 'answer-invalid');
+  assert.equal((await answer({ ...card, fingerprint: 'old' }, [])).code, 'answer-stale');
+  assert.equal((await answer({ ...card, id: 'l10n-batches' }, [])).code, 'answer-invalid');
+  writeFileSync(snap, JSON.stringify({ values: sheet.values.slice(0, 3) }));
+  assert.equal((await answer(card, [])).code, 'b2-stale');
+  writeFileSync(snap, JSON.stringify(sheet));
+  assert.deepEqual(readJson(initial.configPath), before);
+  const changed = await answer(card, ['batch-2']);
+  assert.equal(readJson(changed.confirmationPath).questionsDigest, readJson(reopened.supplementPath).artifacts.questions.digest);
+  for (const result of [changed, await runBSupplement(opts)]) {
+    assert.equal(batch(result), undefined);
+    assert.equal(readJson(result.translationsPath).matched[0].byLang.en, 'Hi');
+  }
+  assert.equal((await answer(card, [])).result, 'stopped');
+  const empty = await answer(batch(await runBSupplement({ ...opts, reselectL10nBatches: true })), []);
+  assert.equal(readJson(empty.translationsPath).matched.length, 0);
+  assert.equal(batch(await runBSupplement(opts)), undefined);
+  const again = await runBSupplement({ ...opts, reselectL10nBatches: true });
+  assert.match(batch(again).prompt, /原选择：空选/);
+  writeFileSync(again.questionsPath, '[]');
+  assert.equal((await answer(batch(again), [])).code, 'b2-stale');
+});
+
 test('同 face 缺字只标实际缺字的节点', () => {
   const configDir = join(tmp, 'font-loc');
   mkdirSync(configDir, { recursive: true });
