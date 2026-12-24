@@ -1583,7 +1583,45 @@ const rotationHasPaint = (node) => {
   return fills || stroke;
 };
 
-export function buildRotationExpectations({ inventory, end, metaNodes = [], assets = [], viewport, baseLanguage = null }) {
+function contractForStateEnd(dataContract, end) {
+  if (!dataContract) return null;
+  const fields = [];
+  for (const field of dataContract.fields ?? []) {
+    if (field?.bindingKind === 'state') {
+      const locations = (field.locations ?? []).filter((location) => location?.end === end);
+      if (!locations.length) continue;
+      const mappingByEnd = Object.prototype.hasOwnProperty.call(field.mappingByEnd ?? {}, end)
+        ? { [end]: field.mappingByEnd[end] } : undefined;
+      fields.push({ ...field, locations, ...(mappingByEnd ? { mappingByEnd } : {}), ...(field.mapping !== undefined ? { mapping: field.mapping } : {}) });
+    } else if (field?.bindingKind === 'list') {
+      const locations = (field.locations ?? []).filter((location) => location?.end === end);
+      const templateByEnd = Object.prototype.hasOwnProperty.call(field.templateByEnd ?? {}, end)
+        ? { [end]: field.templateByEnd[end] } : undefined;
+      if (!locations.length && !templateByEnd) continue;
+      const slotsByEnd = Object.prototype.hasOwnProperty.call(field.slotsByEnd ?? {}, end)
+        ? { [end]: field.slotsByEnd[end] } : undefined;
+      fields.push({ ...field, locations, ...(templateByEnd ? { templateByEnd } : {}), ...(slotsByEnd ? { slotsByEnd } : {}) });
+    } else if (field?.bindingKind === 'slots') {
+      const slotsByEnd = Object.prototype.hasOwnProperty.call(field.slotsByEnd ?? {}, end)
+        ? { [end]: field.slotsByEnd[end] } : undefined;
+      fields.push({ ...field, ...(slotsByEnd ? { slotsByEnd } : {}) });
+    }
+  }
+  return { ...dataContract, fields };
+}
+
+export function buildRotationExpectations({ inventory, end, metaNodes = [], assets = [], viewport, baseLanguage = null,
+  dataContract = null, provedStateHosts = null, inventories = null }) {
+  const declaredStateHosts = (() => {
+    if (Array.isArray(provedStateHosts)) return provedStateHosts.filter((host) => !host?.end || host.end === end);
+    if (!dataContract) return [];
+    const full = inventories && inventories[end] ? inventories : null;
+    const contract = full ? dataContract : contractForStateEnd(dataContract, end);
+    return proveStateHosts({ inventories: full ?? { [end]: inventory }, dataContract: contract })
+      .filter((host) => host.end === end);
+  })();
+  const nodeSlug = (node) => (node?.role ?? 'panel') + '-'
+    + createHash('sha256').update(JSON.stringify([end, node?.scope, node?.id]), 'utf8').digest('hex').slice(0, 16);
   const allNodes = allNodesOf(inventory);
   const byKey = new Map(allNodes.map((node) => [geometryKey(node), node]));
   const index = buildGeometryIndex(inventory);
@@ -1712,18 +1750,33 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
     ...Object.entries(variant?.componentProperties ?? {}).map(([key, value]) => [variantPropertyName(key), String(variantPropertyRaw(value))]),
   ]);
   const stateRequestCache = new Map();
-  const stateRequestFor = (owner) => {
-    const cacheKey = geometryKey(owner);
+  const declaredHostsFor = (owner, setId) => declaredStateHosts.filter((host) => host.end === end
+    && ((host.hostRef?.id === owner.id && (!host.hostRef?.scope || host.hostRef.scope === (owner.scope ?? 'page')))
+      || (String(host.componentSetId) === String(setId) && host.leafField && owner?.params?.state === host.leafField)));
+  const stateRequestFor = (owner, setId) => {
+    const cacheKey = geometryKey(owner) + '\0' + String(setId ?? '');
     if (stateRequestCache.has(cacheKey)) return stateRequestCache.get(cacheKey);
-    let property = null;
+    const properties = new Set();
     const wanted = [];
     let toggle = false;
     let fromBinding = false;
-    const mapping = owner?.bindings?.state?.mapping;
-    if (mapping && typeof mapping === 'object') {
-      fromBinding = true;
-      property = mapping.property ?? property;
+    const addMapping = (mapping) => {
+      if (!mapping || typeof mapping !== 'object') return;
+      if (mapping.property !== undefined && mapping.property !== null) properties.add(variantPropertyName(mapping.property));
       for (const value of Object.values(mapping.values ?? {})) if (value !== undefined && value !== null) wanted.push(String(value));
+    };
+    const binding = owner?.bindings?.state?.mapping;
+    if (binding && typeof binding === 'object') {
+      fromBinding = true;
+      addMapping(binding);
+    }
+    if (owner?.params?.state) {
+      for (const host of declaredHostsFor(owner, setId)) addMapping(host.mapping);
+    }
+    // 声明式宿主即使没有 bindings/action，也按 C2 请求表登记其映射与值。
+    for (const host of declaredHostsFor(owner, setId)) {
+      if (host.hostRef?.id === owner.id && (!host.hostRef?.scope || host.hostRef.scope === (owner.scope ?? 'page'))) addMapping(host.mapping);
+      else if (owner?.params?.state && host.leafField === owner.params.state) addMapping(host.mapping);
     }
     for (const node of allNodes) {
       const action = node?.action;
@@ -1731,11 +1784,29 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
       const targets = action.targets ?? (action.target ? [action.target] : []);
       if (!targets.some((target) => target && (target.id ?? target) === owner.id
         && ((target.scope ?? owner.scope ?? 'page') === (owner.scope ?? 'page')))) continue;
-      property = action.property ?? property;
+      if (action.property !== undefined && action.property !== null) properties.add(variantPropertyName(action.property));
       if (action.type === 'toggle-state') toggle = true;
       else if (action.value !== undefined && action.value !== null) wanted.push(String(action.value));
     }
-    const result = { requested: fromBinding || wanted.length > 0 || toggle || Boolean(property), property, wanted, toggle };
+    const property = properties.size === 1 ? [...properties][0] : (properties.size > 1 ? '__conflict__' : null);
+    const inferredVariantIds = new Set();
+    if (!(fromBinding || properties.size > 0 || wanted.length > 0 || toggle)) {
+      // 直接调用模型未传 dataContract 时，声明式宿主仍可由 C2 实际渲染的该 owner 投影 trace 反推请求面。
+      const ownerOccurrences = occurrencesForOwner(owner);
+      const suffixes = ownerOccurrences.length
+        ? ownerOccurrences.map((occurrence) => '-' + occurrence.ownerDomId)
+        : ['-' + nodeSlug(owner)];
+      for (const traceRow of endMeta) {
+        if (traceRow?.scope !== `component-set:${setId}` || typeof traceRow.domId !== 'string') continue;
+        if (!suffixes.some((suffix) => traceRow.domId.endsWith(suffix))) continue;
+        const traceSource = byKey.get(geometryKey({ scope: traceRow.scope, id: traceRow.nodeId }));
+        if (!traceSource) continue;
+        const ownersInChain = ancestorIdsOf(traceSource).filter((id) => variantsBySet.get(String(setId))?.has(id));
+        if (ownersInChain.length === 1) inferredVariantIds.add(ownersInChain[0]);
+      }
+    }
+    const result = { requested: fromBinding || properties.size > 0 || wanted.length > 0 || toggle || inferredVariantIds.size > 0,
+      property, wanted, toggle, conflictProperty: properties.size > 1, inferredVariantIds };
     stateRequestCache.set(cacheKey, result);
     return result;
   };
@@ -1743,9 +1814,9 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
   const stateFacePlanFor = (owner, setId) => {
     const cacheKey = geometryKey(owner) + '\0' + setId;
     if (statePlanCache.has(cacheKey)) return statePlanCache.get(cacheKey);
-    const request = stateRequestFor(owner);
+    const request = stateRequestFor(owner, setId);
     const set = componentSetsById.get(String(setId));
-    if (!request.requested || !set) { statePlanCache.set(cacheKey, null); return null; }
+    if (!request.requested || request.conflictProperty || !set) { statePlanCache.set(cacheKey, null); return null; }
     const ownerRelation = relations.find((relation) => relation.from?.id === owner.id
       && (relation.from?.scope ?? 'page') === (owner.scope ?? 'page') && relationSetMatches(relation, setId));
     const initialVariantId = ownerRelation?.to?.id ?? componentIdToSet.get(String(owner.componentId))?.variantId ?? null;
@@ -1767,7 +1838,15 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
       : rawOptions.find((option) => option.trim().toLowerCase() === String(face).trim().toLowerCase());
     const initialValues = variantValuesMap(initialDef);
     const initialRaw = initialValues.get(propertyName);
-    const faceValues = [...new Set([...request.wanted, ...(initialRaw !== undefined ? [String(initialRaw)] : []), ...rawOptions])];
+    // 仅登记实际请求的面（mapping/action 请求值 + 初始面）；toggle-state 与 C2 一致画同轴全部状态。
+    // 未传 dataContract 的直接调用按 C2 实际渲染的投影 trace 只推断实际存在的面。
+    const inferredFaces = request.inferredVariantIds?.size
+      ? [...request.inferredVariantIds].map((variantId) => {
+        const variantDef = (set.variants ?? []).find((variant) => variant.id === variantId);
+        return variantDef ? variantValuesMap(variantDef).get(propertyName) : null;
+      }).filter((face) => face !== undefined && face !== null).map(String) : [];
+    const faceValues = [...new Set([...request.wanted, ...(initialRaw !== undefined ? [String(initialRaw)] : []),
+      ...(request.toggle ? rawOptions : []), ...inferredFaces])];
     const faces = new Map();
     const variantToFace = new Map();
     for (const face of faceValues) {
@@ -1794,8 +1873,9 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
     statePlanCache.set(cacheKey, plan);
     return plan;
   };
-  const ownerTraceRowsFor = (owner) => owner
-    ? endMeta.filter((item) => (item.scope ?? 'page') === (owner.scope ?? 'page') && item.nodeId === owner.id) : [];
+  const ownerTraceRowsFor = (owner, ownerDomId = null) => owner
+    ? endMeta.filter((item) => (item.scope ?? 'page') === (owner.scope ?? 'page') && item.nodeId === owner.id
+      && (ownerDomId === null || item.domId === ownerDomId)) : [];
   const panelClueFor = (owner, setId, row = null) => {
     if (!owner) return false;
     if (owner.role === 'switch') return true;
@@ -1807,19 +1887,20 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
 
   const identityLinear = () => ({ a: 1, b: 0, c: 0, d: 1 });
   const canonicalPath = (value) => String(value ?? '').split(';').map((part) => part.replace(/^I/, '')).join(';');
-  const canonicalPageCandidates = (owner, source) => {
+  const canonicalPageCandidates = (owner, source, occurrence = null) => {
     if (!owner || !source) return [];
-    const ownerScope = owner.scope ?? 'page';
-    const stem = 'I' + String(owner.id).replace(/^I/, '') + ';';
+    const rootOwner = occurrence ? occurrence.rootPageOwner : owner;
+    const prefix = occurrence ? occurrence.mirrorPrefix : canonicalPath(owner.id);
     const sourcePath = canonicalPath(source.id);
+    const fullPath = prefix && sourcePath.startsWith(prefix + ';') ? sourcePath : canonicalPath(prefix + ';' + sourcePath);
     const seen = new Set();
     const found = [];
     for (const node of allNodes) {
-      if (!node || node.id === owner.id || (node.scope ?? 'page') !== ownerScope) continue;
+      if (!node || (node.scope ?? 'page') !== 'page' || node.id === owner.id) continue;
       const id = String(node.id ?? '');
-      if (!id.startsWith(stem)) continue;
-      if (canonicalPath(id.slice(stem.length)) !== sourcePath) continue;
-      if (!isDescendantOf(node, owner.id)) continue;
+      if (!id.startsWith('I')) continue;
+      if (canonicalPath(id) !== fullPath) continue;
+      if (rootOwner && !isDescendantOf(node, rootOwner.id)) continue;
       const key = geometryKey(node);
       if (seen.has(key)) continue;
       seen.add(key);
@@ -1827,6 +1908,133 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
     }
     return found;
   };
+  const ownerMapHas = (maps, owner) => {
+    const key = geometryKey(owner);
+    return maps.some((map) => {
+      if (!map) return false;
+      if (map.has?.(key)) return true;
+      for (const inner of map.values()) if (inner?.has?.(key)) return true;
+      return false;
+    });
+  };
+  const ownerSetEntriesFor = (owner) => [...ownersBySet.entries()]
+    .filter(([, map]) => map.has(geometryKey(owner)));
+  const renderedVariantIdsForOwner = (owner, setId, occurrence) => {
+    const variantIds = variantsBySet.get(setId) ?? new Set();
+    if (owner.role === 'dropmenu') {
+      const onOff = [...variantIds].filter((variantId) => {
+        const node = byKey.get(geometryKey({ scope: `component-set:${setId}`, id: variantId }));
+        const state = String(node?.name ?? '').split('=').at(-1).trim().toLowerCase();
+        return state === 'on' || state === 'off';
+      });
+      return onOff.length ? onOff : [...variantIds];
+    }
+    const statePlan = stateFacePlanFor(owner, setId);
+    if (statePlan) return [...statePlan.faces.values()].map((item) => item.variantId).filter((id) => variantIds.has(id));
+    if (panelClueFor(owner, setId, null)) {
+      const ownerDomIds = occurrence ? [occurrence.ownerDomId] : ownerTraceRowsFor(owner).map((item) => item.domId).filter(Boolean);
+      const panelVariantIds = [...new Set([
+        ...(owner.pagination?.panels ?? []).map((panel) => panel?.id ?? panel).filter(Boolean),
+        ...endMeta.filter((item) => item.panelState && ownerDomIds.includes(item.panelState.owner))
+          .map((item) => item.nodeId).filter(Boolean),
+      ])].filter((variantId) => variantIds.has(variantId));
+      return panelVariantIds.length ? panelVariantIds : [...variantIds];
+    }
+    return [];
+  };
+  const occurrenceList = new Map();
+  const occurrenceByOwnerDom = new Map();
+  const rootOccurrenceIds = new Set();
+  const addOccurrence = (occurrence) => {
+    const ownerKey = geometryKey(occurrence.owner);
+    const list = occurrenceList.get(ownerKey) ?? [];
+    list.push(occurrence);
+    occurrenceList.set(ownerKey, list);
+    const domKey = ownerKey + '\0' + occurrence.ownerDomId;
+    const byDom = occurrenceByOwnerDom.get(domKey) ?? [];
+    byDom.push(occurrence);
+    occurrenceByOwnerDom.set(domKey, byDom);
+  };
+  const expandOccurrence = (occurrence, ancestry) => {
+    const owner = occurrence.owner;
+    for (const [setId] of ownerSetEntriesFor(owner)) {
+      for (const variantId of renderedVariantIdsForOwner(owner, setId, occurrence)) {
+        const variantRoot = byKey.get(geometryKey({ scope: `component-set:${setId}`, id: variantId }));
+        if (!variantRoot) continue;
+        const variantBox = variantRoot.pageBox ?? variantRoot.box;
+        const nestedOwners = allNodes.filter((node) => node?.type === 'INSTANCE'
+          && node.scope === `component-set:${setId}` && isDescendantOf(node, variantId)
+          && ownerMapHas([ownersBySet, potentialOwnersBySet], node));
+        for (const nested of nestedOwners) {
+          const nestedDomId = nodeSlug(nested) + '-' + occurrence.ownerDomId;
+          const pathKey = geometryKey(nested) + '\0' + nestedDomId + '\0' + variantId;
+          if (ancestry.has(pathKey)) continue;
+          const nestedBox = nested.pageBox ?? nested.box;
+          const pageBox = occurrence.pageBox && variantBox && nestedBox ? {
+            x: occurrence.pageBox.x + (nestedBox.x - variantBox.x),
+            y: occurrence.pageBox.y + (nestedBox.y - variantBox.y),
+            w: nestedBox.w, h: nestedBox.h,
+          } : null;
+          const nextAncestry = new Set(ancestry);
+          nextAncestry.add(pathKey);
+          const mirrorPrefix = occurrence.mirrorPrefix + ';' + canonicalPath(nested.id);
+          const nestedOccurrence = {
+            ...occurrence,
+            owner: nested,
+            ownerDomId: nestedDomId,
+            parent: occurrence,
+            parentVariantId: variantId,
+            pageBox,
+            mirrorPrefix,
+            ancestry: nextAncestry,
+          };
+          addOccurrence(nestedOccurrence);
+          expandOccurrence(nestedOccurrence, nextAncestry);
+        }
+      }
+    }
+  };
+  for (const node of allNodes) {
+    if (node?.type !== 'INSTANCE') continue;
+    const scope = node.scope ?? 'page';
+    if (scope !== 'page' && !String(scope).startsWith('modal:')) continue;
+    if (!ownerMapHas([ownersBySet, potentialOwnersBySet], node)) continue;
+    const occurrence = {
+      owner: node,
+      ownerDomId: nodeSlug(node),
+      pageBox: node.pageBox ?? node.box ?? null,
+      parent: null,
+      rootPageOwner: node,
+      mirrorPrefix: canonicalPath(node.id),
+      ancestry: new Set(),
+    };
+    rootOccurrenceIds.add(geometryKey(node) + '\0' + occurrence.ownerDomId);
+    addOccurrence(occurrence);
+    expandOccurrence(occurrence, new Set());
+  }
+  const occurrencesForOwner = (owner) => occurrenceList.get(geometryKey(owner)) ?? [];
+  const mirrorNodeForOccurrence = (occurrence) => {
+    if (!occurrence?.parent) return null;
+    const matches = [];
+    for (const node of allNodes) {
+      if (!node || (node.scope ?? 'page') !== 'page' || !String(node.id).startsWith('I')) continue;
+      if (canonicalPath(node.id) !== occurrence.mirrorPrefix) continue;
+      if (!isDescendantOf(node, occurrence.rootPageOwner.id)) continue;
+      matches.push(node);
+    }
+    return matches.length === 1 ? matches[0] : null;
+  };
+  const stateHostAttrForOccurrence = (owner, occurrence) => {
+    const mirror = mirrorNodeForOccurrence(occurrence);
+    const declared = declaredStateHosts.find((host) => host.declared && host.end === end
+      && (host.hostRef?.id === owner.id
+        || (mirror && host.hostRef?.id === mirror.id)
+        || String(host.hostRef?.id ?? '').endsWith(';' + String(owner.id).replace(/^I/, ''))));
+    if (declared) return declared.hostRef.id;
+    if (occurrence.parent && mirror?.bindings?.state) return mirror.id;
+    return owner.id;
+  };
+  const expectedStateDomId = (source, occurrence) => nodeSlug(source) + '-' + occurrence.ownerDomId;
   const instanceGeometryFor = (owner, variantRoot, source) => {
     const ownerEntry = index.get(geometryKey(owner));
     if (!ownerEntry?.transformed || isIdentityLinear(ownerEntry.linear)) return { ownerRotated: false };
@@ -1918,6 +2126,7 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
     }
     let owner = null;
     let ownerDomId = null;
+    let ownerOccurrence = null;
     let ownerMeta = null;
     let panelTrace = null;
     let containerId = null;
@@ -1991,25 +2200,43 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
     } else if (mode === 'state') {
       if (hidden) addIssue('instance-mode-mismatch', { setId, mode });
       if (row.panelState) addIssue('instance-mode-mismatch', { setId, mode });
-      let ownerCandidates = ownerNodes.filter((candidateOwner) => stateFacePlanFor(candidateOwner, setId)?.variantToFace?.has(variantId));
-      if (row.sourceNodeId && row.sourceScope && ownerCandidates.length > 1) {
-        const withMirror = ownerCandidates.filter((candidateOwner) => canonicalPageCandidates(candidateOwner, source)
-          .some((candidate) => candidate.id === row.sourceNodeId && (candidate.scope ?? 'page') === row.sourceScope));
-        if (withMirror.length === 1) ownerCandidates = withMirror;
-        else if (withMirror.length > 1) ownerCandidates = [];
+      const moduleForOccurrence = (occurrence) => {
+        const rootOwner = occurrence.rootPageOwner;
+        const viaAncestors = [...(rootOwner.ancestorIds ?? []), ...ancestorIdsOf(rootOwner)]
+          .find((id) => byKey.get(geometryKey({ scope: rootOwner.scope ?? 'page', id }))?.role === 'sec');
+        if (viaAncestors) return viaAncestors;
+        if (rootOwner.role === 'sec') return rootOwner.id;
+        return null;
+      };
+      const stateCandidates = [];
+      const requestedOwners = ownerNodes.filter((candidateOwner) => stateFacePlanFor(candidateOwner, setId)?.variantToFace?.has(variantId));
+      // 只登记实际请求的状态面；同集其他未请求面即使被 C2 画出也不进入 D02 门禁。
+      if (!requestedOwners.length) return { source, claim: null, issues: [] };
+      for (const candidateOwner of requestedOwners) {
+        const plan = stateFacePlanFor(candidateOwner, setId);
+        for (const occurrence of occurrencesForOwner(candidateOwner)) {
+          if (expectedStateDomId(source, occurrence) !== row.domId) continue;
+          const expectedModule = moduleForOccurrence(occurrence);
+          if (row.module && expectedModule && row.module !== expectedModule) continue;
+          stateCandidates.push({ owner: candidateOwner, occurrence, plan });
+        }
       }
-      if (ownerCandidates.length !== 1) {
-        addIssue(ownerCandidates.length > 1 ? 'instance-owner-ambiguous' : 'instance-owner-missing', { setId });
+      if (stateCandidates.length === 0) {
+        addIssue('state-owner-projection-mismatch', { setId, variantId });
+      }
+      if (stateCandidates.length !== 1) {
+        addIssue(stateCandidates.length > 1 ? 'instance-owner-ambiguous' : 'instance-owner-missing', { setId });
       } else {
-        owner = ownerCandidates[0];
-        statePlan = stateFacePlanFor(owner, setId);
+        owner = stateCandidates[0].owner;
+        ownerOccurrence = stateCandidates[0].occurrence;
+        statePlan = stateCandidates[0].plan;
         if (!statePlan?.variantToFace?.has(variantId)) addIssue('state-face-unrequested', { setId, variantId });
         else stateFaceValue = statePlan.variantToFace.get(variantId);
         const matchingRelations = relations.filter((relation) => relation.from?.id === owner.id
           && (relation.from?.scope ?? 'page') === (owner.scope ?? 'page') && relationSetMatches(relation, setId));
         if (!matchingRelations.length) addIssue('instance-owner-relation-missing', { ownerId: owner.id });
         if (owner.componentId && !variantIds.has(owner.componentId)) addIssue('instance-owner-component-mismatch', { ownerId: owner.id });
-        const ownerTraces = ownerTraceRowsFor(owner);
+        const ownerTraces = ownerTraceRowsFor(owner, ownerOccurrence.ownerDomId);
         if (ownerTraces.length !== 1) {
           addIssue(ownerTraces.length > 1 ? 'state-host-trace-ambiguous' : 'state-host-trace-missing', { ownerId: owner.id });
         } else if (typeof ownerTraces[0].domId !== 'string' || !ownerTraces[0].domId.trim()) {
@@ -2017,7 +2244,7 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
         } else {
           ownerMeta = ownerTraces[0];
           ownerDomId = ownerMeta.domId;
-          stateHostAttr = (owner.scope ?? 'page') === 'page' ? owner.id : (ownerMeta.sourceNodeId ?? owner.id);
+          stateHostAttr = stateHostAttrForOccurrence(owner, ownerOccurrence);
           if (row.panelOwnerDomId && ownerMeta.panelOwnerDomId !== row.panelOwnerDomId) {
             addIssue('instance-mode-mismatch', { setId, mode });
           }
@@ -2064,10 +2291,11 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
       }
     }
 
-    const ownerBox = owner ? (owner.pageBox ?? owner.box) : null;
+    const ownerBox = ownerOccurrence?.pageBox ?? (owner ? (owner.pageBox ?? owner.box) : null);
     const variantBox = variantRoot ? (variantRoot.pageBox ?? variantRoot.box) : null;
     const masterBox = source.pageBox ?? source.box;
     let derivedBox = null;
+    let localDerivedBox = null;
     let instanceGeom = null;
     if (owner && variantRoot && ownerBox && variantBox && masterBox) {
       try {
@@ -2077,6 +2305,7 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
       }
       if (instanceGeom?.ownerRotated) {
         derivedBox = instanceGeom.box;
+        localDerivedBox = instanceGeom.box;
       } else if ([ownerBox.x, ownerBox.y, variantBox.x, variantBox.y, masterBox.x, masterBox.y, masterBox.w, masterBox.h].every(Number.isFinite)) {
         derivedBox = {
           x: ownerBox.x + (masterBox.x - variantBox.x),
@@ -2084,10 +2313,22 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
           w: masterBox.w,
           h: masterBox.h,
         };
+        const sourceOwnerBox = owner.pageBox ?? owner.box;
+        if (sourceOwnerBox && [sourceOwnerBox.x, sourceOwnerBox.y].every(Number.isFinite)) {
+          localDerivedBox = {
+            x: sourceOwnerBox.x + (masterBox.x - variantBox.x),
+            y: sourceOwnerBox.y + (masterBox.y - variantBox.y),
+            w: masterBox.w,
+            h: masterBox.h,
+          };
+        }
       }
     }
+    const boxMatches = (box, rowBox) => Boolean(rowBox) && ['x', 'y', 'w', 'h']
+      .every((side) => sameNumber(rowBox[side], box[side], 0.5));
     if (!derivedBox) addIssue('instance-derived-box-missing', { ownerId: owner?.id, variantId });
-    else if (!row.pageDesignBox || ['x', 'y', 'w', 'h'].some((side) => !sameNumber(row.pageDesignBox[side], derivedBox[side], 0.5))) {
+    else if (!boxMatches(derivedBox, row.pageDesignBox)
+      && !(ownerOccurrence?.parent && localDerivedBox && boxMatches(localDerivedBox, row.pageDesignBox))) {
       addIssue('instance-pagebox-mismatch', { ownerId: owner?.id, variantId });
     }
     if (mode === 'panel' && panelTrace && ownerBox && variantBox) {
@@ -2099,18 +2340,21 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
 
     let candidate = null;
     if (owner && variantId) {
-      const canonical = canonicalPageCandidates(owner, source);
+      const canonical = canonicalPageCandidates(owner, source, mode === 'state' ? ownerOccurrence : null);
       if (canonical.length > 1) addIssue('instance-source-ambiguous', { ownerId: owner.id });
       else if (canonical.length === 1) candidate = canonical[0];
       const hasRowSource = Boolean(row.sourceNodeId && row.sourceScope);
       if (candidate) {
-        if (!hasRowSource) addIssue('instance-source-trace-missing', { ownerId: owner.id });
-        else {
+        const nestedOccurrence = Boolean(ownerOccurrence?.parent);
+        if (!hasRowSource) {
+          if (!nestedOccurrence) addIssue('instance-source-trace-missing', { ownerId: owner.id });
+        } else {
           if (candidate.id !== row.sourceNodeId) addIssue('instance-source-trace-mismatch', { ownerId: owner.id });
           if ((candidate.scope ?? 'page') !== row.sourceScope) addIssue('instance-source-trace-mismatch', { ownerId: owner.id });
         }
         if (candidate.type !== source.type || (candidate.role ?? null) !== (source.role ?? null)) addIssue('instance-source-child-mismatch', { ownerId: owner.id });
-        if (!isDescendantOf(candidate, owner.id)) addIssue('instance-source-parent-mismatch', { ownerId: owner.id });
+        const candidateOwnerId = ownerOccurrence?.rootPageOwner?.id ?? owner.id;
+        if (!isDescendantOf(candidate, candidateOwnerId)) addIssue('instance-source-parent-mismatch', { ownerId: owner.id });
         const candidateBox = candidate.pageBox ?? candidate.box;
         if (!candidateBox || !['x', 'y', 'w', 'h'].every((side) => Number.isFinite(candidateBox[side]))) {
           addIssue('instance-source-box-missing', { ownerId: owner.id });
@@ -2148,7 +2392,9 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
     const sourceBox = ownerRotated ? instanceGeom.box : (derivedBox ?? candidate?.pageBox ?? candidate?.box);
     const pageKey = candidate
       ? geometryKey(candidate)
-      : 'expanded\0' + end + '\0' + geometryKey(owner) + '\0' + variantId + '\0' + key;
+      : mode === 'state'
+        ? 'expanded\0' + end + '\0' + geometryKey(owner) + '\0' + (ownerOccurrence?.ownerDomId ?? ownerDomId ?? '') + '\0' + variantId + '\0' + key
+        : 'expanded\0' + end + '\0' + geometryKey(owner) + '\0' + variantId + '\0' + key;
     const entryKey = candidate ? geometryKey(candidate) : key;
     return {
       source,
@@ -2156,7 +2402,8 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
       claim: {
         end, domId: row.domId, scope: row.scope ?? 'page', nodeId: row.nodeId, mode,
         ownerId: owner.id, ownerScope: owner.scope ?? 'page', ownerKey: geometryKey(owner),
-        ownerDomId, variantId, setId, masterKey: key,
+        ownerDomId, ownerProjection: ownerOccurrence ? ownerOccurrence.parent?.ownerDomId ?? null : null,
+        variantId, setId, masterKey: key,
         pageKey, pageNodeId: candidate?.id ?? null, pageScope: candidate?.scope ?? null, entryKey,
         sourceBox: { x: sourceBox.x, y: sourceBox.y, w: sourceBox.w, h: sourceBox.h },
         containerId, openerId, requiresContainer: mode !== 'inline' && mode !== 'state' || Boolean(containerId), requiresOpener: mode === 'overlay',
@@ -2278,13 +2525,16 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
     }
     if (!box || !(box.w > 0 && box.h > 0)) return null;
     let scale, origin, screenBox, screenId, screenDomId = null, originKind = null, modalDomId = null, coordinateKind = 'screen';
-    if (modalScope && !claim) {
-      const modalRoot = findModalRoot(source);
+    const claimModalScope = claim?.ownerScope && String(claim.ownerScope).startsWith('modal:') ? claim.ownerScope : null;
+    if ((modalScope && !claim) || claimModalScope) {
+      const modalRoot = modalScope && !claim ? findModalRoot(source)
+        : (allNodes.find((node) => node?.role === 'modal' && (node.scope ?? 'page') === claimModalScope)
+          ?? findModalRoot(byKey.get(claim.ownerKey)));
       if (!modalRoot) {
         issues.push(issue(row, 'modal-root-missing', { scope: row.scope }));
         return null;
       }
-      const rootMetas = endMeta.filter((item) => (item.scope ?? 'page') === (source.scope ?? 'page')
+      const rootMetas = endMeta.filter((item) => (item.scope ?? 'page') === (modalRoot.scope ?? 'page')
         && item.role === 'modal' && item.nodeId === modalRoot.id);
       const nonEmpty = rootMetas.filter((item) => typeof item.domId === 'string' && item.domId.trim().length > 0);
       const uniqueDomIds = new Set(nonEmpty.map((item) => item.domId));
@@ -2387,27 +2637,35 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
       for (const { variantId, face } of targets) {
         const variantRoot = byKey.get(geometryKey({ scope: `component-set:${setId}`, id: variantId }));
         if (!variantRoot) continue;
-        for (const node of allNodes) {
-          if (node.scope !== `component-set:${setId}` || !isLiveText(node) || wholeAssetBakes(node)) continue;
-          if (node.role === 'sec' || node.visible === false || node.designVisible === false) continue;
-          if (['ref', 'invisible', 'slice-child', 'fixed-asset-child'].includes(node.why)) continue;
-          if (foreignLanguage(node) || !isDescendantOf(node, variantId)) continue;
-          const nodeKey = geometryKey(node);
-          const entry = index.get(nodeKey);
-          if (!entry?.transformed && !ownerRotated) continue;
-          const canonical = canonicalPageCandidates(owner, node);
-          const candidate = canonical.length === 1 ? canonical[0] : null;
-          const key = candidate
-            ? geometryKey(candidate)
-            : 'expanded\0' + end + '\0' + geometryKey(owner) + '\0' + variantId + '\0' + nodeKey;
-          const existing = expectedMap.get(key);
-          if (existing) {
-            Object.assign(existing, { ownerId: owner.id, variantId, expanded: true, mode: ownerMode, face: face ?? null });
-            continue;
+        const occurrenceListForOwner = ownerMode === 'state' ? occurrencesForOwner(owner) : [null];
+        if (ownerMode === 'state' && !occurrenceListForOwner.length) continue;
+        for (const occurrence of occurrenceListForOwner) {
+          for (const node of allNodes) {
+            if (node.scope !== `component-set:${setId}` || !isLiveText(node) || wholeAssetBakes(node)) continue;
+            if (node.role === 'sec' || node.visible === false || node.designVisible === false) continue;
+            if (['ref', 'invisible', 'slice-child', 'fixed-asset-child'].includes(node.why)) continue;
+            if (foreignLanguage(node) || !isDescendantOf(node, variantId)) continue;
+            const nodeKey = geometryKey(node);
+            const entry = index.get(nodeKey);
+            if (!entry?.transformed && !ownerRotated) continue;
+            const canonical = canonicalPageCandidates(owner, node, occurrence);
+            const candidate = canonical.length === 1 ? canonical[0] : null;
+            const key = candidate
+              ? geometryKey(candidate)
+              : ownerMode === 'state' && occurrence
+                ? 'expanded\0' + end + '\0' + geometryKey(owner) + '\0' + occurrence.ownerDomId + '\0' + variantId + '\0' + nodeKey
+                : 'expanded\0' + end + '\0' + geometryKey(owner) + '\0' + variantId + '\0' + nodeKey;
+            const existing = expectedMap.get(key);
+            if (existing) {
+              Object.assign(existing, { ownerId: owner.id, ownerDomId: occurrence?.ownerDomId ?? existing.ownerDomId ?? null,
+                variantId, expanded: true, mode: ownerMode, face: face ?? null });
+              continue;
+            }
+            expectedMap.set(key, { key, scope: node.scope ?? 'page', nodeId: node.id, role: node.role ?? null,
+              ownerId: owner.id, ownerDomId: occurrence?.ownerDomId ?? null,
+              variantId, expanded: true, mode: ownerMode, face: face ?? null,
+              hasMeta: candidate ? metaKeys.has(key) : false });
           }
-          expectedMap.set(key, { key, scope: node.scope ?? 'page', nodeId: node.id, role: node.role ?? null,
-            ownerId: owner.id, variantId, expanded: true, mode: ownerMode, face: face ?? null,
-            hasMeta: candidate ? metaKeys.has(key) : false });
         }
       }
     }
@@ -4297,8 +4555,12 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
   // shape-coverage 需要进入弹层/变体状态才能量的行（静态层收集），运行时核验后合并出账。
   const shapeRuntimeRows = [];
   let browser;
+  let provedStateHosts = null;
   const add = (check, target, ok, detail) => results.push(observed(check, target, ok, detail));
   try {
+    if (sourceInventories && dataContract) {
+      provedStateHosts = proveStateHosts({ inventories: sourceInventories, dataContract });
+    }
     const origin = await server.listen();
     ({ browser } = await launchChromium(null, { headless: true }));
     browser.on('disconnected', () => auditLog('BROWSER-DISCONNECTED'));
@@ -4538,6 +4800,7 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         const rotationModel = sourceInventories?.[end] ? buildRotationExpectations({
           inventory: sourceInventories[end], end, metaNodes: meta.nodes ?? [],
           assets: manifest?.assets ?? [], viewport: { width, height }, baseLanguage: meta.baseLanguage ?? null,
+          provedStateHosts: provedStateHosts ? provedStateHosts.filter((host) => host.end === end) : null,
         }) : null;
         const geometryNodes = (meta.nodes ?? []).filter((node) => node.end === end && (node.shapeArt || node.rasterPrimitive));
         const checks = await contentChecks(staticPage, meta, end, config.bindings, { extraNodes: geometryNodes });
@@ -5350,7 +5613,7 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
     const uncovered = judgeOverlayCoverage(referenceCases.overlayRefs ?? [], screenshots, deferredOverlays);
     add('D04', 'overlay-coverage', uncovered.length === 0, { total: (referenceCases.overlayRefs ?? []).length, uncovered });
     if (sourceInventories && dataContract) {
-      const hosts = proveStateHosts({ inventories: sourceInventories, dataContract });
+      const hosts = provedStateHosts ?? proveStateHosts({ inventories: sourceInventories, dataContract });
       for (const round of stateAuditRounds({ dataContract, hosts, manifest })) {
         const { page, context } = await setup(round.viewport);
         try {
