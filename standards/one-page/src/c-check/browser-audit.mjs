@@ -715,8 +715,8 @@ async function auditNavDialog(page,target,allVisible) {
 export async function interactionChecks(page, meta, end, screen, config, add) {
   const active = async (id) => await page.locator(idSelector(id)).count() === 1 && await page.locator(idSelector(id)).evaluate((node) =>
     node.checkVisibility() && !node.closest('[inert],[hidden]'));
-  const click = async (id) => {
-    const hit = await hitTarget(page, idSelector(id));
+  const click = async (id, options) => {
+    const hit = await hitTarget(page, idSelector(id), options);
     if (hit.ok) await page.mouse.click(hit.x, hit.y);
     return hit.ok;
   };
@@ -943,7 +943,7 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
       const faces = node ? [...node.children].filter((child) => child.hasAttribute('data-variant-value')) : [];
       return { state: node?.dataset.state ?? null, faces: faces.map((child) => child.dataset.variantValue) };
     }), action.targets ?? [action.target]) : null;
-    const clicked = await click(id);
+    const clicked = await click(id, action.type === 'open-link' ? { d10Link: true } : undefined);
     if (action.type === 'copy-text') {
       const copied = clicked && await page.waitForFunction(async (value) => await navigator.clipboard.readText() === String(value), action.value,
         { timeout: 1500 }).then(() => true, () => false);

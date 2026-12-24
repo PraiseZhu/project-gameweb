@@ -458,6 +458,34 @@ test('isTextInkOutside：CJK 行高容差放行，折行/字号错/横向越界�
   assert.equal(isTextInkOutside([102, 202, 306, 253], box, { fontSize: 46, lineHeight: 55.2 }), true);
 });
 
+test('issue #322: ordinary D10 links probe past controls but fail behind decoration', { skip: skipWithoutPlaywright() }, async () => {
+  const { browser } = await launchChromium();
+  try {
+    const page = await browser.newPage();
+    const config = baseConfig({}, { target: { type: 'open-link', key: 'k', targets: [] } }, { k: 'https://example.invalid/target' });
+    await page.setContent('<style>#target,#cover{position:absolute;top:60px;left:80px;width:160px;height:80px}'
+      + '#cover{left:140px;width:40px}</style><main data-device="pc"><section id="screen" data-screen="1" class="is-current">'
+      + '<button id="target" data-action>Go</button><button id="cover">Other</button></section></main>');
+    await page.evaluate((value) => {
+      window.OnePageConfig = value;
+      window.c3Opened = [];
+      window.open = (url, target, features) => { window.c3Opened.push({ url, target, features }); return null; };
+    }, config);
+    await page.addScriptTag({ content: '(' + runtime.toString() + ')();' });
+    const audit = async () => {
+      const rows = [];
+      await interactionChecks(page, pagingMeta(['target']), 'pc', { domId: 'screen', nodeId: 'screen' }, config,
+        (check, target, ok, detail) => {
+          if (check === 'D10' && target === 'screen:link:target') rows.push({ ok, count: detail.count });
+        });
+      return rows;
+    };
+    assert.deepEqual(await audit(), [{ ok: true, count: 1 }]);
+    await page.locator('#cover').evaluate((node) => { node.outerHTML = '<div id="cover"></div>'; });
+    assert.deepEqual(await audit(), [{ ok: false, count: 0 }]);
+  } finally { await browser.close(); }
+});
+
 test('issue #322: only D10 may probe around an independent control at center', { skip: skipWithoutPlaywright() }, async () => {
   const { browser } = await launchChromium();
   try {
