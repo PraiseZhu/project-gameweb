@@ -2666,6 +2666,27 @@ export function unreachableModalFinding(row, target) {
   return finding('D08', target, 'n_a', '父弹窗没有可达页面入口链：' + row.nestedParentDomId);
 }
 
+export const WIDTH_PANEL_SHORT_VIEWPORT = Object.freeze({ width: 430, height: 540 });
+
+export function widthPanelShortViewportEligible(row, panelMeta, viewport) {
+  if (!panelMeta || !row) return false;
+  if (row.deferred || row.expectClosed || row.unreachableParent || !row.openerDomId || !row.modalId) return false;
+  return !(viewport?.width === WIDTH_PANEL_SHORT_VIEWPORT.width
+    && viewport?.height === WIDTH_PANEL_SHORT_VIEWPORT.height);
+}
+
+export async function probeWidthPanelShortViewport({ row, panelMeta, viewport, setup, probe }) {
+  if (!widthPanelShortViewportEligible(row, panelMeta, viewport)) return [];
+  if (typeof setup !== 'function' || typeof probe !== 'function') throw new Error('短宽复测缺 setup/probe');
+  const shortViewport = { ...WIDTH_PANEL_SHORT_VIEWPORT };
+  const short = await setup(shortViewport);
+  try {
+    return [{ viewport: shortViewport, observation: await probe(short.page, row, shortViewport) }];
+  } finally {
+    await short.context.close();
+  }
+}
+
 export async function probeModalEntry(page, row, meta, viewport) {
   if (row?.deferred) return { skipped: true, plan: row, reason: 'foreign-deferred' };
   if (row?.unreachableParent) return { skipped: true, plan: row, reason: 'unreachable-parent' };
@@ -2708,6 +2729,16 @@ export async function probeModalEntry(page, row, meta, viewport) {
   }, row.modalId);
   const modalMeta = (meta?.nodes ?? []).find((item) => item.domId === row.modalId && (!row.end || item.end === row.end));
   const expectedWidthPanel = modalMeta?.widthPanel ?? null;
+  if (visible && expectedWidthPanel) {
+    await page.waitForFunction(({ modalId, artId }) => {
+      const host = document.getElementById(modalId);
+      if (!host || host.hidden) return false;
+      if (host.getAnimations?.().some((animation) => animation.playState === 'running')) return false;
+      const artHost = artId ? document.getElementById(artId) : null;
+      const image = artHost ? (artHost.tagName === 'IMG' ? artHost : artHost.querySelector('img')) : null;
+      return Boolean(image && image.complete && image.naturalWidth > 0);
+    }, { modalId: row.modalId, artId: expectedWidthPanel.artId }, { timeout: 1500 }).catch(() => {});
+  }
   const measured = visible ? await modal.evaluate((node, expectedPanel) => {
     const color = getComputedStyle(node).backgroundColor;
     const parts = color.match(/rgba?\(([^)]+)\)/)?.[1].split(',').map((part) => part.trim()) ?? [];
@@ -2726,23 +2757,38 @@ export async function probeModalEntry(page, row, meta, viewport) {
     const layoutScale = scaleOf(layout);
     const closeScale = scaleOf(close);
     const scroller = node.querySelector('.overlay-content');
-    const needed = Boolean(scroller && scroller.scrollHeight > scroller.clientHeight + 2);
-    if (needed) scroller.scrollTop = scroller.scrollHeight;
     const domWidthPanel = node.hasAttribute('data-width-panel');
+    const panelMode = Boolean(expectedPanel || domWidthPanel);
     let widthPanel = null;
-    if (expectedPanel || domWidthPanel) {
+    let panelNeeded = false;
+    const panelScroller = content ?? scroller ?? node;
+    if (panelMode) {
+      panelScroller.scrollTop = 0;
       const panelArtId = expectedPanel?.artId ?? node.getAttribute('data-width-panel-art');
       const artHost = panelArtId ? document.getElementById(panelArtId) : null;
       const artImage = artHost ? (artHost.tagName === 'IMG' ? artHost : artHost.querySelector('img')) : null;
       const artBox = artImage ? artImage.getBoundingClientRect() : null;
-      const artStyle = artImage ? getComputedStyle(artImage) : null;
+      const chainVisible = (element) => {
+        for (let current = element; current; current = current.parentElement) {
+          const style = getComputedStyle(current);
+          if (current.hidden || current.inert || style.display === 'none' || style.visibility === 'hidden'
+            || Number(style.opacity) <= 0.01) return false;
+          if (current === node) break;
+        }
+        return true;
+      };
+      const artLoaded = Boolean(artImage && artImage.complete && artImage.naturalWidth > 0);
       const artVisible = Boolean(artImage && artBox && artBox.width > 0 && artBox.height > 0
-        && artStyle.visibility !== 'hidden' && artStyle.display !== 'none');
+        && artLoaded && chainVisible(artImage));
       const layoutBox = layout?.getBoundingClientRect();
       const closeBoxNow = close?.getBoundingClientRect();
       const frameWidth = Number(expectedPanel?.frameWidth ?? node.dataset.widthPanelFrameWidth);
       const ratio = frameWidth > 0 ? innerWidth / frameWidth : null;
       const expectedCloseBox = expectedPanel?.closeBox ?? null;
+      const rootFont = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+      const closeSizeExpected = expectedCloseBox
+        ? { width: expectedCloseBox.w * rootFont / 200, height: expectedCloseBox.h * rootFont / 200 }
+        : null;
       const expectedClose = layoutBox && expectedCloseBox && ratio
         ? { x: (expectedCloseBox.x + expectedCloseBox.w / 2) * ratio,
           y: layoutBox.top + (expectedCloseBox.y + expectedCloseBox.h / 2) * ratio }
@@ -2753,34 +2799,15 @@ export async function probeModalEntry(page, row, meta, viewport) {
         : null;
       const closeHit = Boolean(close && closeBoxNow && closeBoxNow.width > 0
         && close.contains(document.elementFromPoint(closeBoxNow.left + closeBoxNow.width / 2, closeBoxNow.top + closeBoxNow.height / 2)));
-      const scrollHost = content ?? node;
-      scrollHost.scrollTop = 0;
-      const topAfterReset = scrollHost.scrollTop;
-      const scrollMax = Math.max(0, scrollHost.scrollHeight - scrollHost.clientHeight);
-      const panelNeeded = scrollMax > 1 || Boolean(layoutBox && layoutBox.height > innerHeight + 2);
-      scrollHost.scrollTop = scrollHost.scrollHeight;
-      const endTop = scrollHost.scrollTop;
-      const controls = layout ? [...layout.querySelectorAll('button,[data-action],[href]')]
-        .filter((el) => el.checkVisibility() && !el.closest('[hidden],[inert]')) : [];
-      const bottomControl = controls.sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom)[0] ?? layout;
-      const bottomBox = bottomControl?.getBoundingClientRect();
-      let bottomReachable = false;
-      if (bottomBox && bottomBox.width > 0 && bottomBox.height > 0) {
-        const insideView = bottomBox.top >= -2 && bottomBox.bottom <= innerHeight + 2
-          && bottomBox.left >= -2 && bottomBox.right <= innerWidth + 2;
-        const centerX = Math.min(innerWidth - 1, Math.max(1, bottomBox.left + bottomBox.width / 2));
-        const centerY = Math.min(innerHeight - 1, Math.max(1, bottomBox.top + bottomBox.height / 2));
-        const hit = bottomControl === layout ? true : bottomControl.contains(document.elementFromPoint(centerX, centerY));
-        bottomReachable = insideView && hit;
-      }
-      scrollHost.scrollTop = 0;
-      const backTop = scrollHost.scrollTop <= 0.5;
+      const scrollMaxBefore = Math.max(0, panelScroller.scrollHeight - panelScroller.clientHeight);
+      panelNeeded = scrollMaxBefore > 1 || Boolean(layoutBox && layoutBox.height > innerHeight + 2);
       widthPanel = {
         expected: expectedPanel,
         domMarker: domWidthPanel,
         artId: panelArtId,
         artPresent: Boolean(artImage),
         artVisible,
+        artLoaded,
         artRect: artBox ? { left: artBox.left, right: artBox.right, top: artBox.top, bottom: artBox.bottom, width: artBox.width, height: artBox.height } : null,
         layoutRect: layoutBox ? { left: layoutBox.left, right: layoutBox.right, top: layoutBox.top, bottom: layoutBox.bottom, width: layoutBox.width, height: layoutBox.height } : null,
         viewport: { width: innerWidth, height: innerHeight },
@@ -2788,10 +2815,65 @@ export async function probeModalEntry(page, row, meta, viewport) {
         closeRect: actualClose,
         closeExpected: expectedClose,
         closeCenterError: expectedClose && actualClose ? { x: Math.abs(actualClose.x - expectedClose.x), y: Math.abs(actualClose.y - expectedClose.y) } : null,
+        closeSizeExpected,
+        closeSizeError: closeSizeExpected && actualClose
+          ? { width: Math.abs(actualClose.width - closeSizeExpected.width), height: Math.abs(actualClose.height - closeSizeExpected.height) }
+          : null,
         closeHit,
-        scroll: { needed: panelNeeded, topAfterReset, max: scrollMax, endTop, scrolled: endTop > 0.5,
-          bottomReachable, backTop, scrollHeight: scrollHost.scrollHeight, clientHeight: scrollHost.clientHeight },
+        scroll: { needed: panelNeeded },
       };
+    }
+    const needed = Boolean(scroller && scroller.scrollHeight > scroller.clientHeight + 2);
+    if (needed) scroller.scrollTop = scroller.scrollHeight;
+    const scrolledTop = scroller ? scroller.scrollTop : 0;
+    if (panelMode) {
+      const scrollHost = panelScroller;
+      scrollHost.scrollTop = scrollHost.scrollHeight;
+      const scrollMax = Math.max(0, scrollHost.scrollHeight - scrollHost.clientHeight);
+      const endTop = scrollHost.scrollTop;
+      const maxReached = Math.abs(endTop - scrollMax) <= 1;
+      const layoutAfter = layout?.getBoundingClientRect();
+      const controls = layout ? [...layout.querySelectorAll('button,[data-action],[href]')].filter((element) => {
+        if (element.closest('[hidden],[inert]')) return false;
+        if (typeof element.checkVisibility === 'function') {
+          if (!element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+        } else if (element.offsetParent === null) return false;
+        const box = element.getBoundingClientRect();
+        return box.width > 0 && box.height > 0;
+      }) : [];
+      let bottomReachable = false;
+      if (controls.length) {
+        const last = controls.sort((left, right) => right.getBoundingClientRect().bottom - left.getBoundingClientRect().bottom)[0];
+        const scrollRect = scrollHost.getBoundingClientRect();
+        let lastBox = last.getBoundingClientRect();
+        if (lastBox.top < scrollRect.top - 1 || lastBox.bottom > scrollRect.bottom + 1) {
+          scrollHost.scrollTop += (lastBox.top + lastBox.height / 2) - (scrollRect.top + scrollRect.height / 2);
+          lastBox = last.getBoundingClientRect();
+        }
+        const insideView = lastBox.top >= -2 && lastBox.bottom <= innerHeight + 2
+          && lastBox.left >= -2 && lastBox.right <= innerWidth + 2;
+        const centerX = Math.min(innerWidth - 1, Math.max(1, lastBox.left + lastBox.width / 2));
+        const centerY = Math.min(innerHeight - 1, Math.max(1, lastBox.top + lastBox.height / 2));
+        const hit = last.contains(document.elementFromPoint(centerX, centerY));
+        bottomReachable = insideView && hit;
+      } else {
+        const bottomEdge = layoutAfter?.bottom;
+        bottomReachable = maxReached && Number.isFinite(bottomEdge)
+          && bottomEdge <= innerHeight + 2 && bottomEdge >= -2;
+      }
+      widthPanel.scroll = {
+        needed: panelNeeded,
+        max: scrollMax,
+        endTop,
+        maxReached,
+        scrolled: endTop > 0.5,
+        bottomReachable,
+        controlCount: controls.length,
+        scrollHeight: scrollHost.scrollHeight,
+        clientHeight: scrollHost.clientHeight,
+      };
+      scrollHost.scrollTop = 0;
+      widthPanel.scroll.backTop = scrollHost.scrollTop <= 0.5;
     }
     return {
       scrimAlpha: alpha,
@@ -2800,11 +2882,14 @@ export async function probeModalEntry(page, row, meta, viewport) {
       layered: Boolean(content && content !== node),
       closeInside,
       layoutScale, closeScale,
-      scroll: { needed, scrolled: needed ? scroller.scrollTop > 0 : true },
+      scroll: { needed, scrolled: needed ? scrolledTop > 0 : true },
       pair: node.dataset.modalPair || '',
       widthPanel,
     };
   }, expectedWidthPanel) : { scrimAlpha: 0, layered: false, fullscreen: false, scroll: { needed: false, scrolled: true }, closeInside: false, layoutScale: 1, closeScale: 1, pair: '', widthPanel: null };
+  if (visible && (expectedWidthPanel || measured.widthPanel?.domMarker)) {
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  }
   let nested = null;
   if (row.nestedParentDomId) {
     nested = await page.evaluate((ids) => {
@@ -4554,19 +4639,15 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
               continue;
             }
             const observation = await probeModalEntry(page, row, meta, viewport);
-            const observations = [observation];
             const panelMeta = (meta?.nodes ?? []).find((item) => item.domId === row.modalId && (!row.end || item.end === row.end))?.widthPanel;
-            if (panelMeta && !row.deferred && !row.expectClosed && (viewport.width !== 430 || viewport.height !== 540)) {
-              const shortViewport = { width: 430, height: 540 };
-              const short = await setup(shortViewport);
-              try {
-                observations.push(await probeModalEntry(short.page, row, meta, shortViewport));
-              } finally {
-                await short.context.close();
-              }
-            }
+            const shortObservations = await probeWidthPanelShortViewport({
+              row, panelMeta, viewport, setup,
+              probe: (shortPage, shortRow, shortViewport) => probeModalEntry(shortPage, shortRow, meta, shortViewport),
+            });
+            const observations = [observation, ...shortObservations.map((item) => item.observation)];
             const failures = [...new Set(observations.flatMap((item) => judgeModalAcceptance(item)))];
-            add('D08', target, failures.length === 0, { failures, ...(observations.length > 1 ? { shortViewport: observations.slice(1) } : {}) });
+            add('D08', target, failures.length === 0, { failures,
+              ...(shortObservations.length ? { shortViewport: shortObservations } : {}) });
           }
           const manifest = await readVectorManifest(page);
           const endManifest = (manifest ?? []).filter((row) => !row.end || row.end === end);

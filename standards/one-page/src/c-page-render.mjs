@@ -889,41 +889,63 @@ export function visibleBackdrop(node, children, stage) {
   return covered || fills.some((fill) => fill.visible !== false && (fill.opacity ?? fill.color?.a ?? 1) > 0.01);
 }
 
-export function widthPanelArtwork(modal, { stage, frame, nodes, assets, available } = {}) {
+export function widthPanelArtwork(modal, { stage, frame, nodes, assets, available, collectChildren, domIdOf } = {}) {
   if (!modal || !stage?.w || !stage?.h || !frame) return null;
   if (Math.abs(frame.w - stage.w) > 1 || !coversCanvas(frame, stage)) return null;
   if (modal.action?.type === 'play-video') return null;
-  const byParent = new Map();
-  for (const item of nodes ?? []) {
-    if (item.scope !== modal.scope || !item.parentId) continue;
-    const list = byParent.get(item.parentId) ?? [];
-    list.push(item);
-    byParent.set(item.parentId, list);
-  }
+  const rawByRef = new Map();
+  for (const item of nodes ?? []) if (item.scope === modal.scope) rawByRef.set(item.id, item);
+  const sameRef = (item, target) => Boolean(item && target && item.id === target.id && item.scope === target.scope);
+  const visibleNode = (item) => {
+    let current = item;
+    const seen = new Set();
+    while (current && !sameRef(current, modal)) {
+      if (seen.has(current.id)) return false;
+      seen.add(current.id);
+      if (current.visible === false || current.designVisible === false || current.hidden === true
+        || ['ref', 'invisible'].includes(current.why)
+        || current.style?.display === 'none' || current.style?.visibility === 'hidden'
+        || Number(current.style?.opacity) <= 0 || Number(current.opacity) <= 0) return false;
+      current = rawByRef.get(current.parentId);
+    }
+    return true;
+  };
+  const boxOf = (item) => {
+    if (!item?.parentBox) return null;
+    let x = 0;
+    let y = 0;
+    let current = item;
+    const seen = new Set();
+    while (current && !sameRef(current, modal)) {
+      if (seen.has(current.id) || !current.parentBox) return null;
+      seen.add(current.id);
+      x += current.parentBox.x;
+      y += current.parentBox.y;
+      current = rawByRef.get(current.parentId);
+    }
+    return { x, y, w: item.parentBox.w, h: item.parentBox.h };
+  };
   let video = false;
   const candidates = [];
-  const skip = (item) => item.visible === false || item.designVisible === false
-    || ['ref', 'invisible'].includes(item.why)
-    || (item.role && typeof available === 'function' && !available(item) && !assets?.has(item.id));
-  const walk = (parentId, origin, seen) => {
-    for (const item of byParent.get(parentId) ?? []) {
-      if (seen.has(item.id) || skip(item)) continue;
-      seen.add(item.id);
-      if (item.action?.type === 'play-video') video = true;
-      const box = item.parentBox;
-      if (!box) continue;
-      const at = { x: origin.x + box.x, y: origin.y + box.y, w: box.w, h: box.h };
-      if (['img', 'bg'].includes(item.role) && assets?.has(item.id)
-        && at.w > 0 && at.h > 0
-        && Math.abs(at.x) <= 1 && Math.abs(at.x + at.w - stage.w) <= 1) {
-        candidates.push({ node: item, box: at });
+  const walk = (items) => {
+    for (const item of items ?? []) {
+      if (!item || sameRef(item, modal) || !visibleNode(item)) continue;
+      const isAvailable = typeof available === 'function' ? available(item) : false;
+      const painted = Boolean(assets?.has(item.id)) && (isAvailable ? ['img', 'bg'].includes(item.role) : !item.role);
+      if (isAvailable && item.action?.type === 'play-video') video = true;
+      if (painted) {
+        const box = boxOf(item);
+        if (box && box.w > 0 && box.h > 0
+          && Math.abs(box.x) <= 1 && Math.abs(box.x + box.w - stage.w) <= 1) {
+          const domId = typeof domIdOf === 'function' ? domIdOf(item) : null;
+          if (domId) candidates.push({ node: item, box, domId });
+        }
       }
-      walk(item.id, { x: at.x, y: at.y }, seen);
+      if (isAvailable && typeof collectChildren === 'function') walk(collectChildren(item));
     }
   };
-  walk(modal.id, { x: 0, y: 0 }, new Set());
+  walk(typeof collectChildren === 'function' ? collectChildren(modal) : []);
   if (video || !candidates.length) return null;
-  candidates.sort((left, right) => (right.box.w * right.box.h) - (left.box.w * left.box.h) || left.box.y - right.box.y);
   return candidates[0];
 }
 
@@ -1021,6 +1043,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
   const preloads = [];
   const markup = ends.map((end) => {
     const skipClose = new Set();
+    const videoModalKeys = new Set();
     // issue #316：记录本次渲染中变体展开实际取代的 page 作用域宿主及其仍保留的直子 tab，
     // 以及实际展开的 component-set 变体根，供 #245 覆盖核验精确豁免镜像后代。
     const variantReplacedHosts = new Map();
@@ -1634,10 +1657,11 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const centeredDialog = Boolean(fullOverlay && cornerClose && panelIsCentered(children.filter((child) => child !== cornerClose.child && child.role !== 'bg'), node));
       if (cornerClose && cornerClose.child.parentId !== node.id) skipClose.add(cornerClose.child.id);
       const widthPanelArt = overlay && !fullOverlay && end === 'mobile'
-        ? widthPanelArtwork(node, { stage: stageBox, frame: frameBox, nodes: productNodes, assets, available })
+        ? widthPanelArtwork(node, { stage: stageBox, frame: frameBox, nodes: productNodes, assets, available, collectChildren,
+          domIdOf: (item) => slug(end, item) + projection + (available(item) ? '' : '-art') })
         : null;
       const widthPanel = widthPanelArt ? {
-        artId: slug(end, widthPanelArt.node),
+        artId: widthPanelArt.domId,
         frameWidth: frameBox.w,
         frameHeight: frameBox.h,
         artBox: widthPanelArt.box,
@@ -1730,6 +1754,10 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         // 稿上没有节点级动作对象。不接入则合同/todos 键有、渲染 config.links/actions 无，
         // 三处口径分岔（Issue #221 (a) key 一致性要求）。
         ?? (externalLang ? { type:'open-link', key:externalLang.key, url:externalLang.url } : null);
+      if (action?.type === 'play-video') {
+        const modalOwner = enclosingModal(node);
+        if (modalOwner?.role === 'modal') videoModalKeys.add(ref(modalOwner));
+      }
       if (variantAction?.type === 'decorative') trace.variantDecorative = true;
       if (scrollCue) {
         trace.scrollCue = 'bounce';
@@ -2430,6 +2458,10 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           requireAssets(art,'指示条激活段缺原稿矢量：'+singleIndicator.id);
           inner += '<template data-ind-art><span data-ind-active aria-hidden="true">'+art+'</span></template>';
         }
+      }
+      if (widthPanel && node.role === 'modal' && videoModalKeys.has(ref(node))) {
+        delete trace.widthPanel;
+        attrs = attrs.replace(/\s+data-width-panel(?:-[a-z-]+)?="[^"]*"/g, '');
       }
       if (template) {
         const rendered = '<' + tag + attrs + '>' + inner + '</' + tag + '>';

@@ -295,6 +295,7 @@ export function runtime() {
     } else trigger = null;
     if (overlay && previous?.hasAttribute('data-menu')) trigger = null;
     if (!overlay) root.classList.remove('is-locked');
+    if (overlay?.hasAttribute('data-width-panel')) syncWidthPanel(overlay, false);
     if (restore && visible(childTrigger)) childTrigger.focus({ preventScroll: true });
     if (!overlay) trigger = null;
   }

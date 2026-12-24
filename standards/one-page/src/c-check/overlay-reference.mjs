@@ -452,6 +452,10 @@ export function judgeModalAcceptance(observation) {
         if (!widthPanel.closeHit) failures.push('width-panel-close-hit');
         const error = widthPanel.closeCenterError;
         if (needsClose && (!error || error.x > tolerance || error.y > tolerance)) failures.push('width-panel-close-offset');
+        if (needsClose) {
+          const sizeError = widthPanel.closeSizeError;
+          if (!sizeError || sizeError.width > 1 || sizeError.height > 1) failures.push('width-panel-close-size');
+        }
       }
       const scroll = widthPanel.scroll;
       if (!scroll || !scroll.backTop) failures.push('width-panel-scroll');
