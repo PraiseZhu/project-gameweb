@@ -424,6 +424,7 @@ export function collectVectorManifest(nodes, { end = null, language = null, asse
     if (!renderedVariantRoots?.size) return null;
     if (!String(node?.scope ?? '').startsWith('component-set:')) return null;
     if (node.type === 'COMPONENT' || node.type === 'COMPONENT_SET') return null;
+    if (renderedVariantRoots.has(ref(node))) return node.id;
     return (node.ancestorIds ?? []).find((aid) => renderedVariantRoots.has(ref({ scope: node.scope, id: aid }))) ?? null;
   };
   const isExpandedVariantNode = (node) => Boolean(variantRootOf(node));
@@ -996,13 +997,14 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const seen = new Set();
       for (let current = node; current && !seen.has(current); current = originOf(current)) {
         if (current.role === 'modal') return current;
+        const inherited = renderedVariantRoots.get(ref(current));
+        if (inherited) return inherited;
         seen.add(current);
       }
       return null;
     };
     const markRenderedVariantRoot = (variantRoot, hostNode) => {
-      const key = ref(variantRoot);
-      if (!renderedVariantRoots.has(key)) renderedVariantRoots.set(key, enclosingModal(hostNode) ?? null);
+      renderedVariantRoots.set(ref(variantRoot), enclosingModal(hostNode) ?? null);
     };
     const isVariantPanel = (target) => Boolean(target && String(target.scope || '').startsWith('component-set:'));
     const visualOnly = (item, owner, pool) => {
@@ -1297,6 +1299,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       if (!root || !variantRoot) return '';
       for (const item of candidates[0].nodes) item.__pool = candidates[0].nodes;
       root.__emptyFor = renderRef(node.pagination.list);
+      markRenderedVariantRoot(root, node);
       const emptyParent = { ...variantRoot, layout: node.layout, dataBinding: node.dataBinding };
       return render(root, emptyParent, 0, section, '-empty', null, null, null, fixUnit, chain);
     }

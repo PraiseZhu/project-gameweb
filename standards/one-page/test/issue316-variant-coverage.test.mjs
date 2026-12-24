@@ -300,3 +300,117 @@ test('#316 场景8：非 INSTANCE 的 switch 宿主走 variantPanels 展开时�
   };
   assert.throws(() => build([base, host, nonTabMiss, tab, tabHostSkip, tabMiss], [cs]), /C2 覆盖核验失败[^]*frame-tab-miss/);
 });
+
+test('#316 场景9：同一变体被 page 宿主与 modal 宿主先后复用时，矢量清单 modalId 与 traced 同源指向弹窗渲染', () => {
+  const base = screen();
+  const modal = {
+    id: 'modal-top', scope: 'page', type: 'FRAME', role: 'modal', name: 'modal/top', label: 'top menu',
+    status: 'determined', parentId: null, ancestorIds: [],
+    box: box(0, 0, 300, 300), parentBox: box(0, 0, 300, 300), pageBox: box(0, 0, 300, 300),
+  };
+  const pageDm = {
+    id: 'dm-page', scope: 'page', type: 'INSTANCE', role: 'dropmenu', name: 'dropmenu/page', label: 'page menu',
+    status: 'determined', parentId: 'sec-1', ancestorIds: ['sec-1'],
+    box: box(0, 0, 160, 40), parentBox: box(0, 0, 160, 40), pageBox: box(0, 0, 160, 40),
+  };
+  const modalDm = {
+    id: 'dm-modal', scope: 'page', type: 'INSTANCE', role: 'dropmenu', name: 'dropmenu/modal', label: 'modal menu',
+    status: 'determined', parentId: 'modal-top', ancestorIds: ['modal-top'],
+    box: box(10, 10, 160, 40), parentBox: box(10, 10, 160, 40), pageBox: box(10, 10, 160, 40),
+  };
+  const cs = componentSet('cs-shared', ['off', 'on'], (value, rootId) => [
+    vectorNode('shared-vec-' + value, rootId, ['cs-shared', rootId], { scope: 'component-set:cs-shared' }),
+  ]);
+  const relations = [
+    { kind: 'instance-uses-variant', status: 'determined', from: { id: 'dm-page', scope: 'page' },
+      to: { id: 'var-cs-shared-off', scope: 'component-set:cs-shared', componentSetId: 'cs-shared' } },
+    { kind: 'instance-uses-variant', status: 'determined', from: { id: 'dm-modal', scope: 'page' },
+      to: { id: 'var-cs-shared-off', scope: 'component-set:cs-shared', componentSetId: 'cs-shared' } },
+  ];
+  const built = build([base, modal, pageDm, modalDm], [cs], relations);
+  const manifest = built.trace.vectorManifest ?? htmlManifest(built);
+  const rows = built.trace.nodes.filter((row) => row.end === 'mobile' && row.scope === 'component-set:cs-shared');
+  for (const value of ['off', 'on']) {
+    const id = 'shared-vec-' + value;
+    const traces = rows.filter((row) => row.nodeId === id);
+    assert.ok(traces.length >= 2, id + ' 在页面与弹窗宿主各留下 trace');
+    const pageDom = traces[0].domId;
+    const modalDom = traces.at(-1).domId;
+    assert.notEqual(pageDom, modalDom, id + ' 两次渲染 DOM 实例不同');
+    const row = manifest.find((item) => item.nodeId === id);
+    assert.ok(row, id + ' 进入矢量清单');
+    assert.equal(row.domId, modalDom, id + ' 清单 domId 指向后写入的弹窗渲染实例');
+    assert.equal(row.modalId, modal.id, id + ' 清单 modalId 与弹窗 DOM 严格同源，非 null');
+    assert.ok(built.files['cn.html'].includes('id="' + modalDom + '"'), id + ' 弹窗 DOM 真实存在于 HTML');
+  }
+});
+
+test('#316 场景10：designedEmpty 空态变体矢量进清单且覆盖核验闭环，未渲染兄弟节点不误报', () => {
+  const makeStage = ({ badInsideEmpty }) => {
+    const base = screen();
+    const sw = {
+      id: 'sw-empty', scope: 'page', type: 'INSTANCE', role: 'switch', name: 'switch/empty', status: 'determined',
+      parentId: 'sec-1', ancestorIds: ['sec-1'], box: box(0, 0, 200, 200), parentBox: box(0, 0, 200, 200),
+      pageBox: box(0, 0, 200, 200),
+      pagination: { kind: 'cards', list: { id: 'list-empty', scope: 'page' }, perPage: 2 },
+    };
+    const list = {
+      id: 'list-empty', scope: 'page', type: 'FRAME', role: 'list', name: 'list/empty', status: 'determined',
+      parentId: 'sw-empty', ancestorIds: ['sec-1', 'sw-empty'], box: box(0, 0, 200, 100),
+      parentBox: box(0, 0, 200, 100), pageBox: box(0, 0, 200, 100),
+      dataBinding: { kind: 'list', path: ['rows'] },
+    };
+    const setId = 'cs-empty-v';
+    const scope = 'component-set:' + setId;
+    const cs = componentSet(setId, ['full', 'empty'], (value, rootId) => {
+      if (value !== 'empty') return [];
+      return [
+        { id: 'empty-root', name: 'empty-root', type: 'FRAME', role: 'empty', part: 'empty', status: 'determined',
+          box: box(0, 0, 100, 100), parentBox: box(0, 0, 100, 100), pageBox: box(0, 0, 100, 100) },
+        vectorNode('empty-vec', 'empty-root', [setId, rootId, 'empty-root'], { scope }),
+      ];
+    });
+    const emptyVariant = cs.variants.find((variant) => variant.id === 'var-' + setId + '-empty');
+    const badSibling = {
+      id: 'empty-bad-sibling', name: 'empty-bad-sibling', type: 'ELLIPSE', scope, status: 'skipped', why: 'art-fragment',
+      parentId: emptyVariant.id, ancestorIds: [setId, emptyVariant.id],
+      box: box(0, 0, 10, 10), parentBox: box(0, 0, 10, 10), pageBox: box(0, 0, 10, 10), style: solid,
+    };
+    emptyVariant.nodes.push(badSibling);
+    cs.nodes.push(badSibling);
+    if (badInsideEmpty) {
+      const badInner = {
+        id: 'empty-bad-inner', name: 'empty-bad-inner', type: 'ELLIPSE', scope, status: 'skipped', why: 'art-fragment',
+        parentId: 'empty-root', ancestorIds: [setId, emptyVariant.id, 'empty-root'],
+        box: box(0, 0, 10, 10), parentBox: box(0, 0, 10, 10), pageBox: box(0, 0, 10, 10), style: solid,
+      };
+      emptyVariant.nodes.push(badInner);
+      cs.nodes.push(badInner);
+    }
+    const relations = [{
+      kind: 'instance-uses-variant', status: 'determined', from: { id: 'sw-empty', scope: 'page' },
+      to: { id: 'var-' + setId + '-full', scope, componentSetId: setId },
+    }];
+    return { nodes: [base, sw, list], componentSets: [cs], relations };
+  };
+
+  const good = makeStage({ badInsideEmpty: false });
+  const built = build(good.nodes, good.componentSets, good.relations);
+  const manifest = built.trace.vectorManifest ?? htmlManifest(built);
+  const row = manifest.find((item) => item.nodeId === 'empty-vec');
+  assert.ok(row, 'designedEmpty 空态矢量进入矢量清单');
+  assert.ok(row.domId && built.files['cn.html'].includes('id="' + row.domId + '"'), '空态矢量清单带有效 domId 且存在于 HTML');
+  assert.equal(row.output, 'inline-svg');
+  assert.equal(row.nonempty, true);
+  assert.ok(built.files['cn.html'].includes('data-vector-node="empty-vec"'), '空态矢量已渲染进 HTML');
+  assert.match(built.files['cn.html'], /data-empty-for="[^"]+" hidden/, '空态渲染为默认隐藏节点');
+  assert.ok(!manifest.some((item) => item.nodeId === 'empty-bad-sibling'), '未渲染兄弟节点不进入矢量清单');
+
+  const bad = makeStage({ badInsideEmpty: true });
+  let error = null;
+  try { build(bad.nodes, bad.componentSets, bad.relations); } catch (caught) { error = caught; }
+  assert.ok(error, '空态子树内可见填充但未渲染节点必须抛出');
+  assert.match(error.message, /C2 覆盖核验失败/);
+  assert.match(error.message, /empty-bad-inner/);
+  assert.doesNotMatch(error.message, /empty-bad-sibling/, '同变体未渲染兄弟节点不误报');
+});
