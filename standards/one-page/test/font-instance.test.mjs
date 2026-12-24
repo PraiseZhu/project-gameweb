@@ -1680,14 +1680,16 @@ test('E 真实 prepareLocale + measureLocale/verifyLocaleFontRows：多行正例
 const skipBrowser = combineSkip(skipWithoutPlaywright(), skipWithoutPngjs());
 const ALIAS = 'ProbeAlias';
 
-function browserHtml({ css = '', fontUrl = '/probe.ttf', text = 'A', families = ALIAS, width = null, extraFontFace = '' } = {}) {
+function browserHtml({ css = '', fontUrl = '/probe.ttf', text = 'A', families = ALIAS, width = null, extraFontFace = '',
+  background = '#101820', fontSize = '100px', lineHeight = '1.2', pageCss = '' } = {}) {
   const widthCss = width == null ? '' : 'width:' + width + 'px;';
   return '<!doctype html><html><head><meta charset="utf-8"><style>'
     + '@font-face{font-family:' + ALIAS + ';src:url("' + fontUrl + '") format("truetype");font-weight:100 900;font-display:block}'
     + extraFontFace
-    + 'html,body{margin:0;background:#101820}#sec{position:relative;width:800px;height:400px}'
-    + '#copy-a{margin:20px;color:#fff;font-family:' + families + ';font-size:100px;font-weight:400;line-height:1.2;letter-spacing:0;'
+    + 'html,body{margin:0;background:' + background + '}#sec{position:relative;width:800px;height:400px}'
+    + '#copy-a{margin:20px;color:#fff;font-family:' + families + ';font-size:' + fontSize + ';font-weight:400;line-height:' + lineHeight + ';letter-spacing:0;'
     + widthCss + css + '}'
+    + pageCss
     + '</style></head><body><div id="sec" data-screen="1"><p id="copy-a">' + text + '</p></div></body></html>';
 }
 
@@ -1703,6 +1705,9 @@ function browserMeta({
   singleLine = true,
   noEffects = true,
   noRotation = true,
+  fontSize = 100,
+  lineHeight = 120,
+  expectedSampleOnly = false,
 } = {}) {
   return {
     nodes: [
@@ -1719,9 +1724,10 @@ function browserMeta({
             coveredChars: [...new Set([...String(text)].filter((ch) => ![10, 13, 32].includes(ch.codePointAt(0))))],
             missingChars: [], coverageError: null,
           }],
-          fontSize: 100, fontWeight: 400, fontItalic: false, letterSpacing: 0, lineHeight: 120, text,
+          fontSize, fontWeight: 400, fontItalic: false, letterSpacing: 0, lineHeight, text,
           renderBox, layoutWidth, autoResize,
           autoWidth: autoResize === 'WIDTH_AND_HEIGHT', singleLine, noRotation, noEffects,
+          ...(expectedSampleOnly ? { expectedSampleOnly: true, projectedTranslation: false } : {}),
           source: 'style', instance: null,
         },
       },
@@ -1729,11 +1735,13 @@ function browserMeta({
   };
 }
 
-async function runBrowserTextProof(browser, baseUrl, { html, meta, screen = null, textMasks = [] }) {
+async function runBrowserTextProof(browser, baseUrl, { html, meta, screen = null, textMasks = [], afterLoad = null, scrollY = 0 }) {
   const context = await browser.newContext({ viewport: { width: 800, height: 400 }, deviceScaleFactor: 1 });
   try {
     const page = await context.newPage();
     await page.goto(baseUrl + '/case?t=' + Math.random(), { waitUntil: 'load' });
+    if (afterLoad) await page.evaluate(afterLoad);
+    if (scrollY) await page.evaluate((y) => window.scrollTo(0, y), scrollY);
     await page.evaluate(() => document.fonts.ready);
     const result = await liveTextProof(page, context, screen ?? { end: 'pc', nodeId: 'sec', domId: 'sec', textMasks }, meta);
     return result;
@@ -1972,6 +1980,70 @@ test('浏览器合成回归：正例真实测量 + 去轴 / 同宽变矮 / 窄�
     assert.ok(multiOverlay[0].measured.fontInstance.expectedLineCount >= 2);
     assert.equal(multiOverlay[0].measured.fontInstance.projectedTranslation, undefined);
     assert.equal(multiOverlay[0].measured.fontInstance.expectedAxes.XTRA, 100);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await browser.close();
+  }
+});
+
+test('浏览器测量隔离：亮白底/分数宽高/非整数字号/居中/滚动与顶层弹窗下，黑底与白底墨迹一致且不采亮边', { skip: skipBrowser }, async () => {
+  const { browser } = await launchChromium();
+  const htmlFor = (background) => browserHtml({
+    background, width: 156.4375, fontSize: '23.4375px', lineHeight: '30.22px', text: 'A',
+    css: 'text-align:center;font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 500;',
+    pageCss: 'html,body{height:1600px}#sec{height:1200px;padding-top:520px;box-sizing:border-box}',
+  });
+  let currentHtml = htmlFor('#ffffff');
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://x');
+    if (url.pathname === '/probe.ttf') {
+      res.writeHead(200, { 'Content-Type': 'font/ttf' });
+      return res.end(FIXTURE_PROBE);
+    }
+    if (url.pathname === '/case') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(currentHtml);
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+  try {
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const baseUrl = 'http://127.0.0.1:' + server.address().port;
+    const meta = browserMeta({
+      text: 'A', autoResize: 'NONE', layoutWidth: 156.4375, renderBox: null, singleLine: true,
+      fontSize: 23.4375, lineHeight: 30.22, expectedSampleOnly: true,
+    });
+    const white = await runBrowserTextProof(browser, baseUrl, {
+      html: currentHtml, meta, scrollY: 500,
+      afterLoad: () => {
+        // 顶层亮白弹窗 + 页面全局 CSS 污染：采样 host 仍必须在最顶层黑底隔离。
+        const over = document.createElement('div');
+        over.setAttribute('popover', 'manual');
+        over.style.cssText = 'position:fixed;inset:0;margin:0;border:0;background:#ffffff;z-index:2147483647;';
+        document.body.appendChild(over);
+        over.showPopover();
+      },
+    });
+    const blackMeta = meta;
+    currentHtml = htmlFor('#000000');
+    const black = await runBrowserTextProof(browser, baseUrl, { html: currentHtml, meta: blackMeta, scrollY: 500 });
+    const whiteInk = white[0].measured.fontInstance.ink;
+    const blackInk = black[0].measured.fontInstance.ink;
+    assert.deepEqual(whiteInk, blackInk, '亮白底与纯黑底必须得到相同墨迹（不能采入亮背景边缘）');
+    assert.ok(whiteInk.w <= 24 && whiteInk.h <= 28, '墨迹应为字形尺寸，不得覆盖整张采样图：' + JSON.stringify(whiteInk));
+    assert.ok(whiteInk.w >= 8 && whiteInk.h >= 10, '仍须测到真实字形墨迹：' + JSON.stringify(whiteInk));
+    assert.ok(white[0].measured.fontInstance.domLineWidths[0] > 0);
+    assert.equal(white[0].measured.fontInstance.expectedLineCount, white[0].measured.fontInstance.domLineCount);
+
+    // 无墨迹仍必须拦截（字号 0 时采样层没有可见字形像素）。
+    currentHtml = browserHtml({
+      background: '#ffffff', width: 156.4375, fontSize: '0px', lineHeight: '30.22px', text: 'A',
+      css: 'text-align:center;font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 500;',
+      pageCss: 'html,body{height:1600px}#sec{height:1200px;padding-top:520px;box-sizing:border-box}',
+    });
+    await assert.rejects(() => runBrowserTextProof(browser, baseUrl, { html: currentHtml, meta, scrollY: 500 }),
+      (error) => error.fontInstanceFatal === true && /没有可测墨迹/.test(error.message));
   } finally {
     await new Promise((resolve) => server.close(resolve));
     await browser.close();

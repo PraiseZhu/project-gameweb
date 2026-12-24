@@ -195,84 +195,6 @@ function inkBoundsFromPng(bytes) {
   return { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 };
 }
 
-// 对实际 DOM 文本样式克隆到隔离黑底白字容器，局部截图解码取亮度 >=64 的 ink bounds。
-// 只用于可变字体活文字的字形宽高核验，finally 清理克隆节点。
-async function measureGlyphInk(page, selector, trace) {
-  const wrapperId = '__c3-font-ink-' + createHash('sha256').update(selector + Math.random()).digest('hex').slice(0, 12);
-  try {
-    const setup = await page.locator(selector).evaluate((node, { wrapperId, trace }) => {
-      const style = getComputedStyle(node);
-      const wrap = document.createElement('div');
-      wrap.id = wrapperId;
-      wrap.style.cssText = 'position:fixed;left:0;top:0;z-index:2147483647;background:#000;color:#fff;margin:0;padding:8px;border:0;border-radius:0;box-shadow:none;overflow:visible;opacity:1;visibility:visible;pointer-events:none;transform:none;filter:none;contain:none;isolation:isolate;';
-      const clone = document.createElement('div');
-      const props = ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'fontStretch', 'fontVariant',
-        'fontFeatureSettings', 'fontVariationSettings', 'fontKerning', 'fontOpticalSizing', 'fontSynthesis',
-        'letterSpacing', 'lineHeight', 'wordSpacing', 'textTransform', 'textAlign', 'whiteSpace',
-        'overflowWrap', 'wordBreak', 'direction', 'textIndent', 'textRendering', 'tabSize'];
-      for (const prop of props) clone.style[prop] = style[prop];
-      clone.style.color = '#fff';
-      clone.style.background = 'transparent';
-      clone.style.textShadow = 'none';
-      clone.style.filter = 'none';
-      clone.style.webkitTextStroke = '0';
-      clone.style.webkitTextFillColor = '#fff';
-      clone.style.paintOrder = 'normal';
-      clone.style.opacity = '1';
-      clone.style.margin = '0';
-      clone.style.padding = '0';
-      clone.style.border = '0';
-      clone.style.boxShadow = 'none';
-      clone.style.transform = 'none';
-      clone.style.display = 'block';
-      clone.style.position = 'static';
-      clone.style.minWidth = '0';
-      clone.style.maxWidth = 'none';
-      clone.style.maxHeight = 'none';
-      clone.style.overflow = 'visible';
-      const shown = node.matches?.('input,textarea') ? (node.getAttribute('placeholder') ?? '') : node.textContent;
-      clone.textContent = shown;
-      const autoWidthSingle = trace.fontInstance?.autoWidth && trace.fontInstance?.singleLine
-        && !String(shown).includes('\n');
-      if (autoWidthSingle) {
-        clone.style.width = 'max-content';
-        clone.style.whiteSpace = 'pre';
-      } else {
-        const box = node.getBoundingClientRect();
-        clone.style.whiteSpace = style.whiteSpace;
-        clone.style.width = (box.width > 0 ? box.width : node.clientWidth) + 'px';
-      }
-      wrap.appendChild(clone);
-      document.body.appendChild(wrap);
-      return { ok: true };
-    }, { wrapperId, trace });
-    if (!setup?.ok) throw fontInstanceFatal('可变字体墨迹克隆失败：' + trace.domId);
-    const png = await page.locator('#' + wrapperId).screenshot({ scale: 'css', animations: 'allow' });
-    const ink = inkBoundsFromPng(png);
-    if (!ink) throw fontInstanceFatal('可变字体活文字没有可测墨迹：' + trace.domId);
-    return ink;
-  } finally {
-    await page.evaluate((id) => document.getElementById(id)?.remove(), wrapperId).catch(() => {});
-  }
-}
-
-function lineRectsOf(range) {
-  const rects = [...range.getClientRects()].filter((rect) => rect.width > 0 && rect.height > 0)
-    .map((rect) => ({ left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom }))
-    .sort((a, b) => a.top - b.top || a.left - b.left);
-  const lines = [];
-  for (const rect of rects) {
-    const line = lines.find((row) => Math.abs(row.top - rect.top) <= Math.max(2, (rect.bottom - rect.top) * 0.35));
-    if (line) {
-      line.left = Math.min(line.left, rect.left);
-      line.right = Math.max(line.right, rect.right);
-      line.top = Math.min(line.top, rect.top);
-      line.bottom = Math.max(line.bottom, rect.bottom);
-    } else lines.push({ ...rect });
-  }
-  return lines.map((line) => ({ width: line.right - line.left, left: line.left, top: line.top }));
-}
-
 // 对实际 DOM 文本样式克隆到隔离黑底白字容器（expected=true 时按 trace 预期字体/
 // 字号/轴单独排版），局部截图解码取亮度 >=64 的墨迹，并读 Range 逐行宽度/行数。
 // finally 清理克隆节点。预期轴绝不从当前 computed 复制。
@@ -282,9 +204,20 @@ async function measureTextSample(page, selector, trace, { expected = false } = {
     const setup = await page.locator(selector).evaluate((node, { wrapperId, trace, expected }) => {
       const style = getComputedStyle(node);
       const info = trace.fontInstance;
+      // 隔离采样：顶层 popover + shadow root，避免页面 CSS/已打开弹窗/滚动影响；
+      // 采样 host 使用整数 border-box 宽高与纯黑外延，杜绝 locator.screenshot 向外
+      // 取整把页面亮背景边缘像素采进墨迹框。
       const wrap = document.createElement('div');
       wrap.id = wrapperId;
-      wrap.style.cssText = 'position:fixed;left:0;top:0;z-index:2147483647;background:#000;color:#fff;margin:0;padding:8px;border:0;border-radius:0;box-shadow:none;overflow:visible;opacity:1;visibility:visible;pointer-events:none;transform:none;filter:none;contain:none;isolation:isolate;';
+      wrap.setAttribute('popover', 'manual');
+      wrap.style.cssText = 'all:initial !important;'
+        + 'position:fixed !important;left:0 !important;top:0 !important;right:auto !important;bottom:auto !important;'
+        + 'display:block !important;box-sizing:border-box !important;margin:0 !important;padding:16px !important;'
+        + 'border:0 !important;border-radius:0 !important;'
+        + 'background:#000 !important;color:#fff !important;'
+        + 'overflow:visible !important;opacity:1 !important;visibility:visible !important;'
+        + 'pointer-events:none !important;transform:none !important;filter:none !important;contain:none !important;'
+        + 'isolation:isolate !important;z-index:2147483647 !important;';
       const clone = document.createElement('div');
       const props = ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'fontStretch', 'fontVariant',
         'fontFeatureSettings', 'fontVariationSettings', 'fontKerning', 'fontOpticalSizing', 'fontSynthesis',
@@ -354,8 +287,30 @@ async function measureTextSample(page, selector, trace, { expected = false } = {
       clone.style.maxHeight = 'none';
       clone.style.overflow = 'visible';
       clone.textContent = shown;
-      wrap.appendChild(clone);
-      document.body.appendChild(wrap);
+      const shadow = wrap.attachShadow({ mode: 'open' });
+      shadow.appendChild(clone);
+      document.documentElement.appendChild(wrap);
+      if (typeof wrap.showPopover === 'function') wrap.showPopover();
+      else wrap.removeAttribute('popover');
+      // 先按 clone 原始尺寸测量（不改变 clone 宽/行高），再把 host 的 border-box 外框
+      // 向上取整为整数，并确保 content-box 不小于 clone，黑色 padding 覆盖整张截图。
+      const beforeWrap = wrap.getBoundingClientRect();
+      const cloneBox = clone.getBoundingClientRect();
+      const pad = 16;
+      const outerWidth = Math.ceil(cloneBox.width) + pad * 2;
+      const outerHeight = Math.ceil(cloneBox.height) + pad * 2;
+      wrap.style.setProperty('box-sizing', 'border-box', 'important');
+      wrap.style.setProperty('width', outerWidth + 'px', 'important');
+      wrap.style.setProperty('height', outerHeight + 'px', 'important');
+      const afterWrap = wrap.getBoundingClientRect();
+      const cloneAfter = clone.getBoundingClientRect();
+      if (Math.abs(cloneAfter.width - cloneBox.width) > 0.01 || Math.abs(cloneAfter.height - cloneBox.height) > 0.01) {
+        throw new Error('测量隔离改变 clone 尺寸：' + JSON.stringify({ before: cloneBox, after: cloneAfter }));
+      }
+      if (!(afterWrap.width > 0 && afterWrap.height > 0 && Math.abs(afterWrap.width - Math.round(afterWrap.width)) <= 0.01
+        && Math.abs(afterWrap.height - Math.round(afterWrap.height)) <= 0.01)) {
+        throw new Error('测量隔离外框未取整：' + JSON.stringify({ before: beforeWrap, after: afterWrap }));
+      }
       const range = document.createRange();
       range.selectNodeContents(clone);
       const linesFrom = (target) => {
