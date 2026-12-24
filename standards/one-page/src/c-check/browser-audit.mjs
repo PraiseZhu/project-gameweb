@@ -6,7 +6,7 @@ import { launchChromium, resolveModule } from '../../../stop1-figma-pixel/tool/s
 import { observed, finding, usesData } from './static-audit.mjs';
 import { auditDataPresentation, auditIndicators, auditTouchPages, dataValue } from './data-presentation.mjs';
 import { allNodesOf } from '../../../figma-naming/tool/src/inventory.mjs';
-import { scaledRect } from './pixel-scope.mjs';
+import { scaledRect, viewportScale } from './pixel-scope.mjs';
 import { viewportRail } from '../viewport-layout.mjs';
 import { readRgba } from '../foreground-bitmap.mjs';
 import { bitmapToDesign, bottomAnchorCandidate, bottomAnchorHits, canSplitForeground, designScale, foregroundAnchor, heroKvCover, opaquePixelBox, pieceGridStable, sameAnchor, sideFix, splitTransparentIslands } from '../foreground-layout.mjs';
@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import { foregroundPieceBoxes, hasHiddenPaginationEvidence, pixelScope } from './pixel-scope.mjs';
 import { activateCarouselPanel, auditPaging, observeIndicatorCount } from './pagination-audit.mjs';
 import { fullscreenModal, soleCornerClose, visibleBackdrop } from '../c-page-render.mjs';
+import { applyAffine, buildGeometryIndex, computeWorldTransform, geometryKey, localCorners, resolveLocalSize } from '../rotation-geometry.mjs';
 import { collectModalAcceptancePlan, compositeOverlayReference, judgeModalAcceptance, judgeVectorCoverage, overlayPlacement, sameColor, MODAL_ACCEPTANCE_RULE } from './overlay-reference.mjs';
 
 export const ASSET_MEDIA_TYPES = Object.freeze({ svg: 'image/svg+xml', webp: 'image/webp', png: 'image/png' });
@@ -349,8 +350,8 @@ async function enterScreenState(page, { end, domId, selectedTabs, activation }) 
 
 const enterPagingState = (page, { screen, selectedTabs }) => enterScreenState(page, { ...screen, selectedTabs });
 
-export async function contentChecks(page, meta, end, bindings = {}) {
-  return page.evaluate(({ nodes, end, listIds }) => {
+export async function contentChecks(page, meta, end, bindings = {}, options = {}) {
+  return page.evaluate(({ nodes, end, listIds, extraNodes }) => {
     const indexOf = (root) => {
       const index = new Map();
       for (const node of root.querySelectorAll('[id]')) {
@@ -403,9 +404,79 @@ export async function contentChecks(page, meta, end, bindings = {}) {
       }
       return false;
     };
+    const identityLinear = () => ({ a: 1, b: 0, c: 0, d: 1 });
+    const multiplyLinear = (left, right) => ({
+      a: left.a * right.a + left.c * right.b,
+      b: left.b * right.a + left.d * right.b,
+      c: left.a * right.c + left.c * right.d,
+      d: left.b * right.c + left.d * right.d,
+    });
+    const measureLinear = (node) => {
+      const win = node.ownerDocument.defaultView;
+      let total = identityLinear();
+      for (let current = node; current && current.nodeType === 1; current = current.parentElement) {
+        const transform = win.getComputedStyle(current).transform;
+        if (!transform || transform === 'none') continue;
+        try {
+          const matrix = new win.DOMMatrixReadOnly(transform);
+          const own = { a: matrix.a, b: matrix.b, c: matrix.c, d: matrix.d };
+          if ([own.a, own.b, own.c, own.d].every(Number.isFinite)) total = multiplyLinear(own, total);
+        } catch {}
+      }
+      return total;
+    };
+    const measureGeometry = (node) => {
+      if (!node || typeof node.getBoundingClientRect !== 'function') return null;
+      const win = node.ownerDocument.defaultView;
+      // 隐藏面板（hidden 属性/display:none）不跳过：临时隔离显示后量测，随后原样恢复。
+      const restores = [];
+      const chain = [];
+      for (let current = node; current && current.nodeType === 1; current = current.parentElement) chain.push(current);
+      chain.reverse();
+      try {
+        for (const current of chain) {
+          const computed = win.getComputedStyle(current);
+          if (computed.display === 'none' || current.hasAttribute('hidden')) {
+            restores.push({ node: current, hadHidden: current.hasAttribute('hidden'), style: current.getAttribute('style') });
+            if (current.hasAttribute('hidden')) current.removeAttribute('hidden');
+            if (win.getComputedStyle(current).display === 'none') current.style.display = 'block';
+          }
+        }
+        const style = win.getComputedStyle(node);
+        if (style.display === 'contents' || style.display === 'none') return null;
+        const rect = node.getBoundingClientRect();
+        const computedWidth = Number.parseFloat(style.width);
+        const computedHeight = Number.parseFloat(style.height);
+        const width = Number.isFinite(computedWidth) && computedWidth > 0 ? computedWidth : (node.offsetWidth || 0);
+        const height = Number.isFinite(computedHeight) && computedHeight > 0 ? computedHeight : (node.offsetHeight || 0);
+        const linear = measureLinear(node);
+        const center = { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 };
+        const section = node.closest('[data-screen]');
+        const originNode = section?.querySelector(':scope > .screen-content') ?? section;
+        const originRect = originNode?.getBoundingClientRect();
+        const origin = { x: originRect?.left ?? 0, y: originRect?.top ?? 0 };
+        const corners = [[-width / 2, -height / 2], [width / 2, -height / 2], [width / 2, height / 2], [-width / 2, height / 2]]
+          .map(([dx, dy]) => ({
+            x: center.x + linear.a * dx + linear.c * dy - origin.x,
+            y: center.y + linear.b * dx + linear.d * dy - origin.y,
+          }));
+        return {
+          localSize: { w: width, h: height }, linear, center, corners, screenOrigin: origin,
+          viewportRect: { x: rect.x, y: rect.y, w: rect.width, h: rect.height },
+          sectionId: section?.id ?? null,
+          visible: typeof node.checkVisibility === 'function' ? node.checkVisibility({ visibilityProperty: true, opacityProperty: true }) : true,
+        };
+      } finally {
+        for (const item of restores.reverse()) {
+          if (item.style === null) item.node.removeAttribute('style');
+          else item.node.setAttribute('style', item.style);
+          if (item.hadHidden) item.node.setAttribute('hidden', '');
+        }
+      }
+    };
     // issue #245：内联形状原语行（shapeArt）不参与常规内容断言（无 asset/text 对象），
     // 由 D08 shape-coverage 专门核验存在性与几何。
-    return nodes.filter((row) => row.end === end && !row.shapeArt).map((row) => {
+    const rows = nodes.filter((row) => row.end === end && !row.shapeArt).map((row) => {
       const found = index.get(row.domId) ?? [];
       const node = found[0];
       const screen = node?.closest('[data-screen]');
@@ -431,9 +502,19 @@ export async function contentChecks(page, meta, end, bindings = {}) {
         return { x: rect.x, y: rect.y, w: rect.width, h: rect.height, position: style.position, display: style.display };
       })();
       return { id: row.domId, matches: found.length, text: copies(row, node), location: !module || screen?.id === module.domId,
-        image: art(row, node), device: node?.closest('[data-device]')?.dataset.device === end, blueprintScopes, measured };
+        image: art(row, node), device: node?.closest('[data-device]')?.dataset.device === end, blueprintScopes, measured,
+        scope: row.scope, nodeId: row.nodeId, role: row.role, module: row.module,
+        geometry: measureGeometry(node) };
     });
-  }, { nodes: meta.nodes, end, listIds: Object.entries(bindings).filter(([, binding]) => binding.data?.kind === 'list').map(([id]) => id) });
+    const geometryRows = (extraNodes ?? []).filter((row) => row.end === end).map((row) => {
+      const found = index.get(row.domId) ?? [];
+      return { id: row.domId, matches: found.length, geometryOnly: true, scope: row.scope, nodeId: row.nodeId,
+        role: row.role, module: row.module, text: true, image: true, location: true, device: true, blueprintScopes: [],
+        measured: null, geometry: measureGeometry(found[0]) };
+    });
+    return rows.concat(geometryRows);
+  }, { nodes: meta.nodes, end, listIds: Object.entries(bindings).filter(([, binding]) => binding.data?.kind === 'list').map(([id]) => id),
+    extraNodes: options.extraNodes ?? [] });
 }
 
 async function waitForHoverFilter(page) {
@@ -1423,6 +1504,418 @@ export function positionConsistent(expected, measured) {
     detail: { expected: { x: Math.round(expected.x * 10) / 10, y: Math.round(expected.y * 10) / 10, w: Math.round(expected.w * 10) / 10, h: Math.round(expected.h * 10) / 10 },
       measured: { x: Math.round(measured.x * 10) / 10, y: Math.round(measured.y * 10) / 10, w: Math.round(measured.w * 10) / 10, h: Math.round(measured.h * 10) / 10 },
       overlapRatio: Math.round(overlap / area * 100) / 100 } };
+}
+
+const rotationHasPaint = (node) => {
+  if (node?.role || node?.text?.characters?.trim()) return true;
+  const style = node?.style ?? {};
+  const fills = (style.fills ?? []).some((fill) => fill && fill.visible !== false);
+  const stroke = (style.strokeWeight ?? 0) > 0 && Boolean(style.strokeColor);
+  return fills || stroke;
+};
+
+export function buildRotationExpectations({ inventory, end, metaNodes = [], assets = [], viewport, baseLanguage = null }) {
+  const allNodes = allNodesOf(inventory);
+  const byKey = new Map(allNodes.map((node) => [geometryKey(node), node]));
+  const index = buildGeometryIndex(inventory);
+  const assetByNode = new Map();
+  for (const asset of (assets ?? []).filter((item) => !item.end || item.end === end)) {
+    if (asset?.nodeId) assetByNode.set(asset.nodeId, asset);
+  }
+  const wholeAssetBakes = (node) => {
+    const asset = assetByNode.get(node.id);
+    if (!asset) return false;
+    const box = node.pageBox ?? node.box;
+    if (!asset.box || !box) return true;
+    return Math.abs(asset.box.x - box.x) <= 1 && Math.abs(asset.box.y - box.y) <= 1
+      && Math.abs(asset.box.w - box.w) <= 1 && Math.abs(asset.box.h - box.h) <= 1;
+  };
+  const endMeta = metaNodes.filter((item) => item.end === end);
+  const metaKeys = new Set(endMeta.map((row) => geometryKey({ scope: row.scope ?? 'page', id: row.nodeId })));
+  const isLiveText = (node) => node?.role === 'copy' || node?.type === 'TEXT' || node?.text?.characters !== undefined;
+  const relations = (inventory.relations ?? []).filter((row) => row?.status === 'determined' && row.kind === 'instance-uses-variant');
+  const variantsBySet = new Map();
+  for (const set of inventory.attachments?.componentSets ?? []) {
+    const ids = new Set([...(set.variants ?? []).map((item) => item.id),
+      ...(set.nodes ?? []).filter((item) => item.type === 'COMPONENT').map((item) => item.id)]);
+    variantsBySet.set(String(set.id), ids);
+  }
+  const parentNode = (node) => node?.parentId !== undefined && node?.parentId !== null
+    ? byKey.get(geometryKey({ scope: node.scope ?? 'page', id: node.parentId })) : null;
+  const ancestorIdsOf = (node) => {
+    const out = [];
+    const seen = new Set();
+    let current = parentNode(node);
+    while (current && !seen.has(current.id)) {
+      seen.add(current.id);
+      out.push(current.id);
+      current = parentNode(current);
+    }
+    return out;
+  };
+  const isDescendantOf = (node, ancestorId) => Boolean(node && ancestorId
+    && (node.parentId === ancestorId || (node.ancestorIds ?? []).includes(ancestorId) || ancestorIdsOf(node).includes(ancestorId)));
+  const sameNumber = (left, right, tolerance = 1e-6) => Number.isFinite(left) && Number.isFinite(right)
+    && Math.abs(left - right) <= tolerance;
+  const findScreen = (node) => {
+    const seen = new Set();
+    for (let current = node; current && !seen.has(current.id); ) {
+      if (current.role === 'sec') return current;
+      seen.add(current.id);
+      current = byKey.get(geometryKey({ scope: node.scope ?? 'page', id: current.parentId }))
+        ?? [...(current.ancestorIds ?? [])].reverse().map((id) => byKey.get(geometryKey({ scope: node.scope ?? 'page', id }))).find(Boolean);
+    }
+    return null;
+  };
+  const findScreenForRow = (row, source) => {
+    if (row.module) {
+      const sectionMeta = endMeta.find((item) => item.role === 'sec' && item.nodeId === row.module);
+      const section = byKey.get(geometryKey({ scope: sectionMeta?.scope ?? 'page', id: row.module }));
+      if (section) return section;
+    }
+    return findScreen(source);
+  };
+  const foreignLanguage = (node) => {
+    const seen = new Set();
+    let current = node;
+    while (current && !seen.has(current.id)) {
+      if (Array.isArray(current.langs) && current.langs.length && baseLanguage && !current.langs.includes(baseLanguage)) return true;
+      seen.add(current.id);
+      current = byKey.get(geometryKey({ scope: node.scope ?? 'page', id: current.parentId }))
+        ?? [...(current.ancestorIds ?? [])].reverse().map((id) => byKey.get(geometryKey({ scope: node.scope ?? 'page', id }))).find(Boolean);
+    }
+    return false;
+  };
+  const issue = (row, reason, detail = {}) => ({
+    domId: row.domId ?? null, scope: row.scope ?? 'page', nodeId: row.nodeId, reason, ...detail,
+  });
+  const resolveMetaRow = (row) => {
+    const key = geometryKey({ scope: row.scope ?? 'page', id: row.nodeId });
+    const source = byKey.get(key);
+    if (!source || source.role === 'sec' || !isLiveText(source) || wholeAssetBakes(source)) {
+      return { source, claim: null, issues: [] };
+    }
+    const componentScope = typeof row.scope === 'string' && row.scope.startsWith('component-set:');
+    const hidden = row.hiddenOverlay;
+    const sourcePage = row.sourceNodeId
+      ? byKey.get(geometryKey({ scope: row.sourceScope ?? 'page', id: row.sourceNodeId })) : null;
+    if (!componentScope) return { source, claim: null, issues: [] };
+    const masterEntry = index.get(key);
+    if (!masterEntry?.transformed) return { source, claim: null, issues: [] };
+    const hiddenOwner = hidden?.ownerNodeId ?? null;
+    const expectedHiddenId = hiddenOwner
+      ? (String(hiddenOwner).startsWith('I') ? String(hiddenOwner) : 'I' + hiddenOwner) + ';' + source.id : null;
+    const hiddenFlattenedExists = Boolean(expectedHiddenId && byKey.has(geometryKey({
+      scope: row.sourceScope ?? 'page', id: expectedHiddenId,
+    })));
+    const mappingRequired = Boolean(row.sourceNodeId || hiddenFlattenedExists);
+    if (!mappingRequired) return { source, claim: null, issues: [] };
+    const issues = [];
+    const addIssue = (reason, detail = {}) => issues.push(issue(row, reason, detail));
+    const setId = String(row.scope).slice('component-set:'.length);
+    const variantIds = variantsBySet.get(setId) ?? new Set();
+    const masterVariants = ancestorIdsOf(source).filter((id) => variantIds.has(id));
+    const variantId = masterVariants.length === 1 ? masterVariants[0] : null;
+    if (!variantId) addIssue(masterVariants.length > 1 ? 'instance-variant-chain-ambiguous' : 'instance-variant-parent-missing', { setId });
+    let ownerId = hidden?.ownerNodeId ?? null;
+    if (!ownerId && sourcePage) {
+      const owners = [...new Set(ancestorIdsOf(sourcePage).filter((id) => {
+        const candidate = byKey.get(geometryKey({ scope: sourcePage.scope ?? 'page', id }));
+        return candidate?.type === 'INSTANCE' && (!variantId || relations.some((relation) =>
+          relation.from?.id === candidate.id && (relation.from?.scope ?? 'page') === (candidate.scope ?? 'page') && relation.to?.id === variantId));
+      }))];
+      if (owners.length === 1) ownerId = owners[0];
+      else if (owners.length > 1) addIssue('instance-owner-ambiguous', { setId });
+    }
+    if (!ownerId && variantId) {
+      const owners = [...new Set(relations.filter((relation) => relation.to?.id === variantId
+        && (relation.to?.componentSetId === setId || relation.to?.scope === row.scope))
+        .map((relation) => relation.from?.id).filter(Boolean))];
+      if (owners.length === 1) ownerId = owners[0];
+      else addIssue(owners.length > 1 ? 'instance-owner-ambiguous' : 'instance-owner-missing', { setId });
+    }
+    let owner = null;
+    let ownerRelation = null;
+    if (ownerId) {
+      const matchingRelations = relations.filter((relation) => relation.from?.id === ownerId
+        && (!variantId || relation.to?.id === variantId));
+      const scopes = [...new Set(matchingRelations.map((relation) => relation.from?.scope ?? 'page'))];
+      const preferredScope = sourcePage?.scope && scopes.includes(sourcePage.scope) ? sourcePage.scope
+        : scopes.includes('page') ? 'page' : scopes[0];
+      if (preferredScope) owner = byKey.get(geometryKey({ scope: preferredScope, id: ownerId })) ?? null;
+      if (!owner) owner = allNodes.find((node) => node.id === ownerId && node.type === 'INSTANCE') ?? null;
+      ownerRelation = matchingRelations.find((relation) => (relation.from?.scope ?? 'page') === (owner?.scope ?? 'page'))
+        ?? matchingRelations[0] ?? null;
+      if (!owner) addIssue('instance-owner-node-missing', { ownerId });
+      else {
+        if (!ownerRelation) addIssue('instance-owner-relation-missing', { ownerId });
+        else {
+          if (variantId && ownerRelation.to?.id !== variantId) addIssue('instance-owner-variant-mismatch', { ownerId, variantId });
+          if (variantId && ownerRelation.to?.componentSetId !== setId && ownerRelation.to?.scope !== row.scope) addIssue('instance-owner-set-mismatch', { ownerId, setId });
+          if (owner.componentId && variantId && owner.componentId !== variantId) addIssue('instance-owner-component-mismatch', { ownerId });
+        }
+      }
+      if (hidden?.variantNodeId && variantId && hidden.variantNodeId !== variantId) addIssue('instance-overlay-variant-mismatch', { ownerId });
+      if (hidden && (!hidden.container || !hidden.opener)) addIssue('instance-overlay-container-missing', { ownerId });
+    }
+    let candidate = null;
+    if (owner && variantId) {
+      const expectedId = (owner.id.startsWith('I') ? owner.id : 'I' + owner.id) + ';' + source.id;
+      const candidateScope = row.sourceScope ?? owner.scope ?? 'page';
+      candidate = byKey.get(geometryKey({ scope: candidateScope, id: expectedId })) ?? null;
+      const candidateBox = candidate ? (candidate.pageBox ?? candidate.box) : null;
+      if (!candidate) addIssue('instance-source-missing', { ownerId });
+      else {
+        if (candidate.type !== source.type || (candidate.role ?? null) !== (source.role ?? null)) addIssue('instance-source-child-mismatch', { ownerId });
+        if (!isDescendantOf(candidate, owner.id)) addIssue('instance-source-parent-mismatch', { ownerId });
+        if (row.sourceNodeId && candidate.id !== row.sourceNodeId) addIssue('instance-source-trace-mismatch', { ownerId });
+        if (row.sourceScope && candidate.scope !== row.sourceScope) addIssue('instance-source-trace-mismatch', { ownerId });
+        if (sourcePage && sourcePage.id !== candidate.id) addIssue('instance-trace-cross-owner', { ownerId });
+        if (sourcePage && sourcePage.scope !== candidateScope) addIssue('instance-trace-cross-owner', { ownerId });
+        if (!candidateBox) addIssue('instance-source-box-missing', { ownerId });
+        else if (!row.pageDesignBox || ['x', 'y', 'w', 'h'].some((side) => !sameNumber(row.pageDesignBox[side], candidateBox[side], 0.5))) {
+          addIssue('instance-pagebox-mismatch', { ownerId });
+        }
+        const masterSize = source.localSize, pageSize = candidate.localSize;
+        if (masterSize || pageSize) {
+          if (!masterSize || !pageSize || !sameNumber(masterSize.w, pageSize.w, 0.01) || !sameNumber(masterSize.h, pageSize.h, 0.01)) {
+            addIssue('instance-geometry-size-mismatch', { ownerId });
+          }
+        }
+        if (!sameNumber(Number(source.rotation ?? 0), Number(candidate.rotation ?? 0), 1e-6)) {
+          addIssue('instance-geometry-rotation-mismatch', { ownerId });
+        }
+      }
+    }
+    const ownerMeta = owner ? endMeta.find((item) => (item.scope ?? 'page') === (owner.scope ?? 'page') && item.nodeId === owner.id) : null;
+    const requiresContainer = Boolean(hidden);
+    if (requiresContainer && !ownerMeta) addIssue('instance-owner-trace-missing', { ownerId });
+    if (issues.length) return { source, claim: null, issues };
+    const sourceBox = candidate.pageBox ?? candidate.box;
+    return {
+      source,
+      issues: [],
+      claim: {
+        end, domId: row.domId, scope: row.scope ?? 'page', nodeId: row.nodeId,
+        ownerId: owner.id, ownerScope: owner.scope ?? 'page', ownerKey: geometryKey(owner),
+        ownerDomId: ownerMeta?.domId ?? null, variantId, setId, masterKey: key,
+        pageKey: geometryKey(candidate), pageNodeId: candidate.id, pageScope: candidate.scope ?? 'page',
+        sourceBox: { x: sourceBox.x, y: sourceBox.y, w: sourceBox.w, h: sourceBox.h },
+        containerId: hidden?.container ?? null, openerId: hidden?.opener ?? null, requiresContainer,
+      },
+    };
+  };
+  const resolvedByDom = new Map();
+  const rawClaims = [];
+  const issues = [];
+  for (const row of endMeta) {
+    const resolved = resolveMetaRow(row);
+    resolvedByDom.set(row.domId, resolved);
+    if (resolved.claim) rawClaims.push(resolved.claim);
+    issues.push(...resolved.issues);
+  }
+  const claimsByPageKey = new Map();
+  for (const claim of rawClaims) {
+    const list = claimsByPageKey.get(claim.pageKey) ?? [];
+    list.push(claim);
+    claimsByPageKey.set(claim.pageKey, list);
+  }
+  const invalidClaims = new Set();
+  for (const [pageKey, list] of claimsByPageKey) {
+    if (list.length > 1) {
+      for (const claim of list) {
+        invalidClaims.add(claim);
+        issues.push({ domId: claim.domId, scope: claim.scope, nodeId: claim.nodeId, pageKey, reason: 'instance-claim-duplicate' });
+      }
+    }
+    if (metaKeys.has(pageKey)) {
+      for (const claim of list) {
+        if (invalidClaims.has(claim)) continue;
+        invalidClaims.add(claim);
+        issues.push({ domId: claim.domId, scope: claim.scope, nodeId: claim.nodeId, pageKey, reason: 'instance-page-trace-duplicate' });
+      }
+    }
+  }
+  const claims = rawClaims.filter((claim) => !invalidClaims.has(claim));
+  const claimByDom = new Map(claims.map((claim) => [claim.domId, claim]));
+  const expectedOf = (row) => {
+    const key = geometryKey({ scope: row.scope ?? 'page', id: row.nodeId });
+    const source = byKey.get(key);
+    if (!source || source.role === 'sec') return null;
+    if (!isLiveText(source) || wholeAssetBakes(source)) return null;
+    const claim = claimByDom.get(row.domId) ?? null;
+    const sourceKey = claim ? claim.pageKey : key;
+    const entry = index.get(sourceKey);
+    if (!entry?.transformed) return null;
+    const screen = findScreenForRow(row, source);
+    const screenBox = screen?.pageBox ?? screen?.box;
+    const box = claim
+      ? claim.sourceBox
+      : (row.pageDesignBox ?? source.pageBox ?? source.box);
+    if (!screenBox || !box || !(box.w > 0 && box.h > 0)) return null;
+    const scale = viewportScale({ end, designBox: screenBox, box: screenBox }, viewport);
+    const linear = entry.linear;
+    const size = resolveLocalSize(source, box, linear);
+    const world = computeWorldTransform(linear, size, box);
+    const corners = localCorners(size).map((point) => {
+      const placed = applyAffine(world, point.x, point.y);
+      return { x: (placed.x - screenBox.x) * scale, y: (placed.y - screenBox.y) * scale };
+    });
+    const screenMeta = row.module ? endMeta.find((item) => item.role === 'sec' && item.nodeId === row.module) : null;
+    return {
+      key, end, scope: row.scope ?? 'page', nodeId: row.nodeId, domId: row.domId, role: source.role ?? null,
+      mode: 'css', size: { w: size.w * scale, h: size.h * scale }, designSize: size,
+      linear: { a: world.a, b: world.b, c: world.c, d: world.d },
+      corners, scale, screenId: screen.id, screenBox, screenDomId: screenMeta?.domId ?? null,
+    };
+  };
+  const byDom = new Map();
+  for (const row of endMeta) {
+    const expected = expectedOf(row);
+    if (expected) byDom.set(row.domId, expected);
+  }
+  const expectedTargets = [];
+  for (const node of allNodes) {
+    if (!node || typeof node.scope === 'string' && node.scope.startsWith('component-set:')) continue;
+    if (!isLiveText(node) || wholeAssetBakes(node)) continue;
+    if (foreignLanguage(node)) continue;
+    if (node.role === 'sec' || node.visible === false || node.designVisible === false) continue;
+    if (['ref', 'invisible', 'slice-child', 'fixed-asset-child'].includes(node.why)) continue;
+    const key = geometryKey(node);
+    const entry = index.get(key);
+    if (!entry?.transformed) continue;
+    const box = node.pageBox ?? node.box;
+    if (!box || !(box.w > 0 && box.h > 0)) continue;
+    if (!rotationHasPaint(node)) continue;
+    const modalAncestor = (() => {
+      const seen = new Set();
+      let current = node;
+      while (current && !seen.has(current.id)) {
+        if (current.role === 'modal') return true;
+        seen.add(current.id);
+        current = byKey.get(geometryKey({ scope: node.scope ?? 'page', id: current.parentId }))
+          ?? [...(current.ancestorIds ?? [])].reverse().map((id) => byKey.get(geometryKey({ scope: node.scope ?? 'page', id }))).find(Boolean);
+      }
+      return false;
+    })();
+    if (modalAncestor) continue;
+    expectedTargets.push({ key, scope: node.scope ?? 'page', nodeId: node.id, role: node.role ?? null, hasMeta: metaKeys.has(key) });
+  }
+  return { byDom, expectedTargets, index, claims, issues };
+}
+
+export function judgeRotationGeometry(expected, measured) {
+  if (!expected) return { verdict: null };
+  if (!measured || !measured.localSize || !(measured.localSize.w > 0) || !(measured.localSize.h > 0)) {
+    return { verdict: false, detail: { mode: expected.mode, reason: 'missing-or-zero', expectedSize: expected.size } };
+  }
+  const cornerErrors = expected.corners.map((corner, index) => {
+    const actual = measured.corners?.[index];
+    if (!actual) return { index, dx: null, dy: null };
+    return { index, dx: Math.abs(actual.x - corner.x), dy: Math.abs(actual.y - corner.y) };
+  });
+  const maxCornerDx = Math.max(...cornerErrors.map((item) => item.dx ?? Infinity));
+  const maxCornerDy = Math.max(...cornerErrors.map((item) => item.dy ?? Infinity));
+  const sizeDx = Math.abs(measured.localSize.w - expected.size.w);
+  const sizeDy = Math.abs(measured.localSize.h - expected.size.h);
+  const linearError = Math.max(
+    Math.abs(measured.linear.a - expected.linear.a), Math.abs(measured.linear.b - expected.linear.b),
+    Math.abs(measured.linear.c - expected.linear.c), Math.abs(measured.linear.d - expected.linear.d));
+  const tolerance = 1 + 1e-6;
+  const ok = Number.isFinite(maxCornerDx) && Number.isFinite(maxCornerDy)
+    && maxCornerDx <= tolerance && maxCornerDy <= tolerance
+    && sizeDx <= tolerance && sizeDy <= tolerance && linearError <= 0.05;
+  const round = (value) => Number.isFinite(value) ? Math.round(value * 100) / 100 : null;
+  return {
+    verdict: ok,
+    detail: ok ? null : {
+      mode: expected.mode,
+      maxCornerError: { x: round(maxCornerDx), y: round(maxCornerDy) },
+      sizeError: { x: round(sizeDx), y: round(sizeDy) },
+      linearError: round(linearError),
+      expectedSize: { w: round(expected.size.w), h: round(expected.size.h) },
+      measuredSize: { w: round(measured.localSize.w), h: round(measured.localSize.h) },
+      expectedCorners: expected.corners.map((point) => ({ x: round(point.x), y: round(point.y) })),
+      measuredCorners: (measured.corners ?? []).map((point) => ({ x: round(point.x), y: round(point.y) })),
+      expectedLinear: expected.linear,
+      measuredLinear: measured.linear,
+    },
+  };
+}
+
+export async function collectRotationClaimDomFacts(page, claims = []) {
+  return page.evaluate((items) => {
+    const idCounts = new Map();
+    for (const node of document.querySelectorAll('[id]')) idCounts.set(node.id, (idCounts.get(node.id) ?? 0) + 1);
+    return items.map((claim) => {
+      const node = document.getElementById(claim.domId);
+      const container = claim.containerId ? document.getElementById(claim.containerId) : null;
+      const opener = claim.openerId ? document.getElementById(claim.openerId) : null;
+      const owner = claim.ownerDomId ? document.getElementById(claim.ownerDomId) : null;
+      let inContainer = false;
+      for (let current = node; current; current = current.parentElement) {
+        if (container && current === container) { inContainer = true; break; }
+      }
+      return {
+        domId: claim.domId, exists: Boolean(node), count: idCounts.get(claim.domId) ?? 0,
+        inContainer, containerExists: Boolean(container), openerExists: Boolean(opener), ownerExists: Boolean(owner),
+        containerUnderOwner: Boolean(container && owner && container.parentElement === owner),
+        openerUnderOwner: Boolean(opener && owner && opener.parentElement === owner),
+        containerIsMenu: Boolean(container && (container.hasAttribute('data-menu') || container.classList.contains('menu-panel'))),
+        containerHidden: Boolean(container && container.closest('[hidden]')),
+        hiddenByAttr: Boolean(node && node.closest('[hidden]')),
+      };
+    });
+  }, claims);
+}
+
+export function judgeRotationInstanceClaims({ model, checks = [], domFacts = [] }) {
+  const measuredByDom = new Map(checks.map((row) => [row.id, row]));
+  const factByDom = new Map((domFacts ?? []).map((fact) => [fact.domId, fact]));
+  const validPageKeys = new Set();
+  const validClaims = [];
+  const failures = [];
+  for (const claim of model?.claims ?? []) {
+    const fail = (reason, detail = {}) => failures.push({
+      domId: claim.domId, scope: claim.scope, nodeId: claim.nodeId, pageKey: claim.pageKey, reason, ...detail,
+    });
+    const measured = measuredByDom.get(claim.domId);
+    if (!measured || measured.matches !== 1 || !measured.geometry) {
+      fail('instance-dom-not-unique', { matches: measured?.matches ?? 0 });
+      continue;
+    }
+    const fact = factByDom.get(claim.domId);
+    if (!fact || !fact.exists || fact.count !== 1) {
+      fail('instance-dom-not-unique', { exists: fact?.exists ?? false, count: fact?.count ?? 0 });
+      continue;
+    }
+    if (claim.requiresContainer && (!fact.containerExists || !fact.inContainer || !fact.openerExists
+      || !fact.ownerExists || !fact.containerUnderOwner || !fact.openerUnderOwner)) {
+      fail('instance-owner-container', {
+        containerExists: fact.containerExists, inContainer: fact.inContainer, openerExists: fact.openerExists,
+        ownerExists: fact.ownerExists, containerUnderOwner: fact.containerUnderOwner, openerUnderOwner: fact.openerUnderOwner,
+      });
+      continue;
+    }
+    const expected = model?.byDom?.get(claim.domId);
+    if (!expected) { fail('instance-expected-missing'); continue; }
+    if (expected.screenDomId && measured.geometry.sectionId !== expected.screenDomId) {
+      fail('instance-screen-mismatch', { expected: expected.screenDomId, actual: measured.geometry.sectionId });
+      continue;
+    }
+    const geometry = judgeRotationGeometry(expected, measured.geometry);
+    if (geometry.verdict !== true) {
+      fail('instance-geometry-evidence', { geometry: geometry.detail ?? null });
+      continue;
+    }
+    if (validPageKeys.has(claim.pageKey)) {
+      fail('instance-claim-duplicate', { pageKey: claim.pageKey });
+      continue;
+    }
+    validPageKeys.add(claim.pageKey);
+    validClaims.push(claim);
+  }
+  return { validPageKeys, validClaims, failures };
 }
 
 export function designFixUnit(viewport, stage, box, kind) {
@@ -3101,6 +3594,10 @@ export function offlineImageProbeOk({ rendered, attempts, prior = 0 }) {
   return rendered.length > 0 && rendered.every((row) => row.fallback) && attempts <= 1 && prior + attempts === 1;
 }
 
+function metaNodesForDom(meta, end, domId) {
+  return (meta.nodes ?? []).find((node) => node.end === end && node.domId === domId) ?? null;
+}
+
 export async function auditBrowser({ root, meta, config, manifest, samples, referenceCases, sourceRails, designDialogs, capture, sourceInventories = null, dataContract = null, obligations = null }) {
   const server = createSafeStaticServer(root);
   const watchdog = setInterval(() => {}, 60000);
@@ -3347,7 +3844,17 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
             visible: image.checkVisibility({ visibilityProperty: true }), loaded: image.complete && image.naturalWidth > 0 })) })));
         add('D01', end + ':no-js', fact.length > 0 && fact.every((screen) => screen.screenVisible
           && screen.images.every((image) => image.source ? image.loaded : !image.visible)), fact);
-        const checks = await contentChecks(staticPage, meta, end, config.bindings);
+        const rotationModel = sourceInventories?.[end] ? buildRotationExpectations({
+          inventory: sourceInventories[end], end, metaNodes: meta.nodes ?? [],
+          assets: manifest?.assets ?? [], viewport: { width, height }, baseLanguage: meta.baseLanguage ?? null,
+        }) : null;
+        const geometryNodes = (meta.nodes ?? []).filter((node) => node.end === end && (node.shapeArt || node.rasterPrimitive));
+        const checks = await contentChecks(staticPage, meta, end, config.bindings, { extraNodes: geometryNodes });
+        const measuredByDom = new Map(checks.map((row) => [row.id, row]));
+        const rotationClaimFacts = rotationModel?.claims?.length
+          ? await collectRotationClaimDomFacts(staticPage, rotationModel.claims) : [];
+        const rotationClaims = rotationModel
+          ? judgeRotationInstanceClaims({ model: rotationModel, checks, domFacts: rotationClaimFacts }) : null;
         // D02 位置断言：元素必须在正确屏内（row.location）且几何上不能错得离谱。
         // 用与 D04 相同的 scaledRect 模型在参考视口算期望框——渲染几何确定性部分
         // （absolute/exactRow/fix）由此覆盖；错过半（交集 < 期望面积 50%）才判红，
@@ -3359,6 +3866,7 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         // scaledRect 是「屏内相对视口」几何：只对首屏在视口内的元素、以及 fix 视口锚定
         // 元素可解——后续屏在文档流里位于视口外（量测被裁掉），不可比，跳过不判。
         for (const row of checks) {
+          if (row.geometryOnly) continue;
           let position = null;
           const trace = traceByDom.get(row.id);
           const screen = trace?.module ? screenByNode.get(trace.module) : null;
@@ -3374,8 +3882,43 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
             } catch { position = null; }
           }
           const positionPass = !position || position.verdict !== false;
-          add('D02', row.id, row.matches === 1 && row.text && row.location && row.image && row.device && positionPass
-            && row.blueprintScopes.every(({ valid }) => valid), position?.verdict === false ? { ...row, positionMismatch: position.detail } : row);
+          const rotationExpected = rotationModel?.byDom.get(row.id);
+          const rotationResult = rotationExpected ? judgeRotationGeometry(rotationExpected, row.geometry) : null;
+          const rotationPass = !rotationResult || rotationResult.verdict !== false;
+          const detail = { ...row };
+          if (position?.verdict === false) detail.positionMismatch = position.detail;
+          if (rotationResult?.verdict === false) detail.rotationMismatch = rotationResult.detail;
+          add('D02', row.id, row.matches === 1 && row.text && row.location && row.image && row.device && positionPass && rotationPass
+            && row.blueprintScopes.every(({ valid }) => valid), detail);
+        }
+        if (rotationModel) {
+          for (const row of checks.filter((item) => item.geometryOnly)) {
+            const expected = rotationModel.byDom.get(row.id);
+            if (!expected) continue;
+            const result = judgeRotationGeometry(expected, row.geometry);
+            if (result.verdict === false) add('D02', row.id + ':rotation', false, { ...result.detail, scope: row.scope, nodeId: row.nodeId });
+          }
+          for (const item of rotationModel.issues ?? []) {
+            add('D02', (item.domId ?? end + ':rotation-claim:' + item.scope + ':' + item.nodeId) + ':rotation-claim', false, item);
+          }
+          for (const failure of rotationClaims?.failures ?? []) {
+            add('D02', failure.domId + ':rotation-claim', false, failure);
+          }
+          const claimedPageKeys = rotationClaims?.validPageKeys ?? new Set();
+          for (const target of rotationModel.expectedTargets) {
+            if (target.hasMeta || claimedPageKeys.has(target.key)) continue;
+            add('D02', end + ':rotation:' + target.scope + ':' + target.nodeId + ':missing', false, {
+              reason: 'expected-measurable-missing-trace', scope: target.scope, nodeId: target.nodeId, role: target.role,
+            });
+          }
+          for (const expected of rotationModel.byDom.values()) {
+            const measured = measuredByDom.get(expected.domId);
+            if (measured && measured.matches >= 1) continue;
+            if (!metaNodesForDom(meta, end, expected.domId)) continue;
+            add('D02', expected.domId + ':rotation', false, {
+              reason: 'expected-measurable-missing-dom', scope: expected.scope, nodeId: expected.nodeId, mode: expected.mode,
+            });
+          }
         }
         // issue #245：内联形状原语覆盖核验——凡 trace 记了 shapeArt 的节点，DOM 里必须有
         // 这颗 span 且内部有可见 svg（rect-art/vector-art）。生成期 C2 已硬性拦住未渲染

@@ -1,0 +1,757 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { buildPage } from '../src/c-page-render.mjs';
+import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
+import { skipWithoutPlaywright } from './helpers/env.mjs';
+import { collectRotationClaimDomFacts, contentChecks, buildRotationExpectations, judgeRotationGeometry, judgeRotationInstanceClaims } from '../src/c-check/browser-audit.mjs';
+import {
+  buildGeometryIndex, computeWorldTransform, deriveLocalSizeFromAabb, geometryKey, localCorners,
+  parseLocalSize, parseRelativeTransform, relativeTransformIn, relativeUprightTransformIn,
+} from '../src/rotation-geometry.mjs';
+
+const PI = Math.PI;
+const rect = (x, y, w, h) => ({ x, y, w, h });
+const font = { sha256: '9'.repeat(64), faces: ['Face/400'], path: 'css/font/' + '9'.repeat(64) + '.woff2' };
+const fonts = { resources: { face: { digest: 'sha256:' + font.sha256, axes: { wght: { min: 100, max: 900 } } } } };
+const solid = { fills: [{ type: 'SOLID', color: { r: 1, g: 1, b: 1, a: 1 } }] };
+const PNG_1X1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2nWQAAAAASUVORK5CYII=', 'base64');
+
+// ——— 独立手算：只使用 cos/sin 与矩阵乘法，不调用被测几何函数 ———
+const rot = (angle) => ({ a: Math.cos(angle), b: Math.sin(angle), c: -Math.sin(angle), d: Math.cos(angle) });
+const mul = (L, R) => ({
+  a: L.a * R.a + L.c * R.b, b: L.b * R.a + L.d * R.b,
+  c: L.a * R.c + L.c * R.d, d: L.b * R.c + L.d * R.d,
+});
+const placeBox = (center, w, h, linear) => {
+  const tx = center.x - (linear.a * w / 2 + linear.c * h / 2);
+  const ty = center.y - (linear.b * w / 2 + linear.d * h / 2);
+  const points = [[0, 0], [w, 0], [w, h], [0, h]].map(([x, y]) => ({
+    x: tx + linear.a * x + linear.c * y, y: ty + linear.b * x + linear.d * y,
+  }));
+  const xs = points.map((p) => p.x), ys = points.map((p) => p.y);
+  const box = rect(Math.min(...xs), Math.min(...ys), Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
+  return { box, points, tx, ty };
+};
+const relativeBox = (child, parent) => rect(child.x - parent.x, child.y - parent.y, child.w, child.h);
+
+// ——— 纯函数 ———
+test('旋转几何纯函数：局部尺寸、矩阵优先、四角顺序、锚点与拒绝非法输入', () => {
+  assert.deepEqual(parseLocalSize({ localSize: { w: 80, h: 24 } }), { w: 80, h: 24 });
+  assert.deepEqual(parseLocalSize({ size: { x: 80, y: 24 } }), { w: 80, h: 24 });
+  assert.equal(parseLocalSize({}), null);
+  assert.deepEqual(parseRelativeTransform({ relativeTransform: [[0, -1, 12], [1, 0, 34]] }),
+    { a: 0, b: 1, c: -1, d: 0, e: 12, f: 34 });
+  assert.deepEqual(localCorners({ w: 80, h: 24 }),
+    [{ x: 0, y: 0 }, { x: 80, y: 0 }, { x: 80, y: 24 }, { x: 0, y: 24 }]);
+
+  for (const angle of [0, PI / 6, -PI / 6, PI / 4]) {
+    const linear = rot(angle);
+    const box = placeBox({ x: 140, y: 120 }, 80, 24, linear).box;
+    const world = computeWorldTransform(linear, { w: 80, h: 24 }, box);
+    const placed = localCorners({ w: 80, h: 24 }).map((p) => ({
+      x: world.a * p.x + world.c * p.y + world.e, y: world.b * p.x + world.d * p.y + world.f,
+    }));
+    const hand = placeBox({ x: 140, y: 120 }, 80, 24, linear).points;
+    for (let i = 0; i < 4; i++) {
+      assert.ok(Math.abs(placed[i].x - hand[i].x) < 1e-9);
+      assert.ok(Math.abs(placed[i].y - hand[i].y) < 1e-9);
+    }
+  }
+
+  // 矩阵优先于 rotation 标量
+  const index = buildGeometryIndex([
+    { id: 'root', scope: 'page', role: 'sec', pageBox: rect(0, 0, 750, 1624), box: rect(0, 0, 750, 1624) },
+    { id: 'm', scope: 'page', parentId: 'root', pageBox: rect(10, 20, 80, 24), localSize: { w: 80, h: 24 },
+      rotation: PI / 2, relativeTransform: [[1, 0, 10], [0, 1, 20]] },
+  ]);
+  assert.equal(index.get(geometryKey({ scope: 'page', id: 'm' })).transformed, false);
+
+  // 无 localSize 时从 AABB 与角度反解；方形 45° AABB 反解不可逆必须拒绝
+  const derived = deriveLocalSizeFromAabb(placeBox({ x: 100, y: 100 }, 80, 24, rot(PI / 6)).box, rot(PI / 6));
+  assert.ok(Math.abs(derived.w - 80) < 1e-6 && Math.abs(derived.h - 24) < 1e-6);
+  assert.throws(() => deriveLocalSizeFromAabb({ x: 0, y: 0, w: 100, h: 100 }, rot(PI / 4)), /旋转几何无效/);
+
+  // 非有限/奇异按需严格拒绝（未参与节点不在建索引时全局求逆）；循环建索引即拒绝
+  const badNonfinite = buildGeometryIndex([{ id: 'bad', scope: 'page', localSize: { w: 10, h: 24 }, rotation: NaN }]);
+  assert.throws(() => badNonfinite.get(geometryKey({ scope: 'page', id: 'bad' })).transformed, /旋转几何无效/);
+  const badSingular = buildGeometryIndex([{ id: 'bad', scope: 'page', localSize: { w: 10, h: 10 },
+    relativeTransform: [[1, 2, 0], [2, 4, 0]], pageBox: rect(0, 0, 10, 10) }]);
+  assert.throws(() => badSingular.get(geometryKey({ scope: 'page', id: 'bad' })).transformed, /旋转几何无效/);
+  assert.throws(() => buildGeometryIndex([
+    { id: 'a', scope: 'page', parentId: 'b', rotation: 0.1, localSize: { w: 10, h: 10 }, pageBox: rect(0, 0, 10, 10) },
+    { id: 'b', scope: 'page', parentId: 'a', rotation: 0.1, localSize: { w: 10, h: 10 }, pageBox: rect(0, 0, 10, 10) },
+  ]), /旋转几何无效/);
+
+  // 近零浮点角度必须按普通文本处理（无旋转、未进入 transformed）
+  const nearZero = buildGeometryIndex([{ id: 'nz', scope: 'page', type: 'TEXT', role: 'copy', text: { characters: 'x' },
+    localSize: { w: 80, h: 24 }, rotation: 1e-7, pageBox: rect(0, 0, 80, 24), box: rect(0, 0, 80, 24) }]);
+  assert.equal(nearZero.get(geometryKey({ scope: 'page', id: 'nz' })).transformed, false);
+
+  // components 附件同样进入几何索引（allNodesOf 口径，不只 inventory.nodes）
+  const withComponents = buildGeometryIndex({
+    nodes: [{ id: 'sec', scope: 'page', role: 'sec', pageBox: rect(0, 0, 750, 1624), box: rect(0, 0, 750, 1624) }],
+    attachments: { components: [{ nodes: [{ id: 'attached', scope: 'component-set:cs', type: 'VECTOR',
+      localSize: { w: 80, h: 24 }, rotation: PI / 6, pageBox: rect(10, 10, 81, 61), box: rect(10, 10, 81, 61) }] }] },
+  });
+  assert.equal(withComponents.get(geometryKey({ scope: 'component-set:cs', id: 'attached' })).transformed, true);
+
+  // 父子旋转与展平：子节点相对实际 DOM 父抵消父旋转，烘焙节点抵消已施加祖先变换
+  const lp = rot(PI / 6), lc = rot(-PI / 6);
+  const parentBox = placeBox({ x: 500, y: 500 }, 160, 60, lp).box;
+  const childBox = placeBox({ x: 520, y: 530 }, 80, 24, mul(lp, lc)).box;
+  const nested = buildGeometryIndex([
+    { id: 'sec', scope: 'page', role: 'sec', pageBox: rect(0, 0, 750, 1624), box: rect(0, 0, 750, 1624) },
+    { id: 'p', scope: 'page', parentId: 'sec', pageBox: parentBox, localSize: { w: 160, h: 60 }, rotation: PI / 6 },
+    { id: 'c', scope: 'page', parentId: 'p', pageBox: childBox, localSize: { w: 80, h: 24 }, rotation: -PI / 6 },
+  ]);
+  const relChild = relativeTransformIn(nested, geometryKey({ scope: 'page', id: 'c' }), geometryKey({ scope: 'page', id: 'p' }));
+  assert.ok(Math.abs(relChild.a - lc.a) < 1e-9 && Math.abs(relChild.b - lc.b) < 1e-9);
+  const relBaked = relativeUprightTransformIn(nested, geometryKey({ scope: 'page', id: 'c' }), childBox, geometryKey({ scope: 'page', id: 'p' }));
+  const total = mul({ a: lp.a, b: lp.b, c: lp.c, d: lp.d },
+    { a: relBaked.a, b: relBaked.b, c: relBaked.c, d: relBaked.d });
+  assert.ok(Math.abs(total.a - 1) < 1e-9 && Math.abs(total.b) < 1e-9 && Math.abs(total.c) < 1e-9 && Math.abs(total.d - 1) < 1e-9);
+});
+
+test('按需解算：同树无关零矩阵与45°无尺寸非文本不阻断文本，目标奇异仍报错', () => {
+  const angle = PI / 6, linear = rot(angle);
+  const placed = placeBox({ x: 200, y: 180 }, 80, 24, linear);
+  const sec = { id: 'sec', scope: 'page', role: 'sec', type: 'FRAME', status: 'determined',
+    box: rect(0, 0, 750, 1624), pageBox: rect(0, 0, 750, 1624) };
+  const zeroPrimitive = { id: 'zeroPrim', scope: 'page', type: 'BOOLEAN_OPERATION', role: 'img', status: 'determined',
+    rotation: 0, relativeTransform: [[0, 0, 0], [0, 0, 0]], parentId: 'sec', ancestorIds: ['sec'],
+    box: rect(30, 30, 40, 20), pageBox: rect(30, 30, 40, 20), parentBox: rect(30, 30, 40, 20),
+    fillGeometry: [{ path: 'M0 0L40 0L40 20L0 20Z', windingRule: 'NONZERO' }], style: solid };
+  const noSize45 = { id: 'noSize45', scope: 'page', type: 'RECTANGLE', status: 'skipped', why: 'art-fragment',
+    rotation: PI / 4, parentId: 'sec', ancestorIds: ['sec'],
+    box: rect(40, 400, 50, 50), pageBox: rect(40, 400, 50, 50), parentBox: rect(40, 400, 50, 50), style: solid };
+  const text = { id: 'text', scope: 'page', role: 'copy', type: 'TEXT', status: 'determined', parentId: 'sec',
+    ancestorIds: ['sec'], localSize: { w: 80, h: 24 }, rotation: angle, text: { characters: 'Hi', fontSize: 20, lineHeight: 24, fontFamily: 'Face', fontWeight: 400, color: { r: 1, g: 1, b: 1 } },
+    box: placed.box, pageBox: placed.box, parentBox: placed.box };
+  const inventory = { nodes: [sec, zeroPrimitive, noSize45, text], attachments: {}, relations: [] };
+  const index = buildGeometryIndex(inventory);
+  assert.equal(index.get(geometryKey({ scope: 'page', id: 'text' })).transformed, true);
+  assert.doesNotThrow(() => index.get(geometryKey({ scope: 'page', id: 'text' })).world);
+  assert.throws(() => index.get(geometryKey({ scope: 'page', id: 'zeroPrim' })).transformed, /旋转几何无效/);
+  assert.throws(() => index.get(geometryKey({ scope: 'page', id: 'noSize45' })).world, /旋转几何无效/);
+  assert.doesNotThrow(() => buildPage({ baseLanguage: 'cn', ends: ['mobile'], manifest: { fonts: [font], assets: [] },
+    pairing: {}, inventories: { mobile: inventory } }));
+
+  // 需要使用的真实奇异目标：文本自身或所需祖先链奇异必须报错，不吞异常
+  const singularText = { ...text, id: 'singularText', relativeTransform: [[0, 0, 0], [0, 0, 0]] };
+  const badInventory = { nodes: [sec, singularText], attachments: {}, relations: [] };
+  assert.doesNotThrow(() => buildGeometryIndex(badInventory));
+  assert.throws(() => buildPage({ baseLanguage: 'cn', ends: ['mobile'], manifest: { fonts: [font], assets: [] },
+    pairing: {}, inventories: { mobile: badInventory } }), /旋转几何无效/);
+  assert.throws(() => buildRotationExpectations({
+    inventory: badInventory, end: 'mobile', assets: [], viewport: { width: 300, height: 700 },
+    metaNodes: [
+      { end: 'mobile', scope: 'page', role: 'sec', nodeId: 'sec', domId: 'screen' },
+      { end: 'mobile', scope: 'page', role: 'copy', nodeId: 'singularText', domId: 'singular-dom', module: 'sec',
+        pageDesignBox: singularText.pageBox, designBox: singularText.pageBox },
+    ],
+  }), /旋转几何无效/);
+  const singularParent = { ...zeroPrimitive, id: 'singularParent', relativeTransform: [[0, 0, 0], [0, 0, 0]] };
+  const childText = { ...text, id: 'childOfSingular', parentId: 'singularParent', ancestorIds: ['sec', 'singularParent'] };
+  const badChain = { nodes: [sec, singularParent, childText], attachments: {}, relations: [] };
+  assert.throws(() => buildPage({ baseLanguage: 'cn', ends: ['mobile'], manifest: { fonts: [font], assets: [] },
+    pairing: {}, inventories: { mobile: badChain } }), /旋转几何无效/);
+});
+
+test('allNodesOf 组件展开文本按实例 pageDesignBox 取锚点并保留角度', () => {
+  const angle = PI / 6;
+  const linear = rot(angle);
+  const local = placeBox({ x: 40, y: 40 }, 80, 24, linear);
+  const actual = placeBox({ x: 300, y: 400 }, 80, 24, linear);
+  const inventory = {
+    nodes: [{ id: 'sec', scope: 'page', role: 'sec', type: 'FRAME', status: 'determined',
+      box: rect(0, 0, 750, 1624), pageBox: rect(0, 0, 750, 1624) }],
+    attachments: { componentSets: [{ id: 'cs', nodes: [{ id: 'compText', scope: 'component-set:cs', role: 'copy',
+      type: 'TEXT', status: 'determined', localSize: { w: 80, h: 24 }, rotation: angle,
+      text: { characters: 'Hi' }, box: local.box, pageBox: local.box }] }] },
+    relations: [],
+  };
+  const metaNodes = [
+    { end: 'mobile', scope: 'page', role: 'sec', nodeId: 'sec', domId: 'screen' },
+    { end: 'mobile', scope: 'component-set:cs', role: 'copy', nodeId: 'compText', domId: 'comp-dom',
+      module: 'sec', designBox: local.box, pageDesignBox: actual.box, ancestors: [] },
+  ];
+  const viewport = { width: 300, height: 700 };
+  const scale = scaleFor('mobile', 750, 1624, viewport);
+  const model = buildRotationExpectations({ inventory, end: 'mobile', metaNodes, assets: [], viewport });
+  const expected = model.byDom.get('comp-dom');
+  assert.ok(expected, '组件展开实例必须进入 D02 期望');
+  assert.equal(expected.mode, 'css');
+  const hand = actual.points.map((p) => ({ x: p.x * scale, y: p.y * scale }));
+  for (let i = 0; i < 4; i++) {
+    assert.ok(Math.abs(expected.corners[i].x - hand[i].x) < 1e-6);
+    assert.ok(Math.abs(expected.corners[i].y - hand[i].y) < 1e-6);
+  }
+});
+
+function makeExpandedFixture({ owners = ['ownerA', 'ownerB'], metaOwners = owners, pageBoxShift = 0,
+  wrongOwnerFor = null, duplicateFor = null } = {}) {
+  const angle = PI / 6, L = rot(angle);
+  const masterLocal = placeBox({ x: 40, y: 40 }, 80, 24, L);
+  const totalCenter = { ownerA: { x: 200, y: 300 }, ownerB: { x: 520, y: 620 } };
+  const sec = { id: 'sec', scope: 'page', role: 'sec', type: 'FRAME', name: 'sec/1', label: '1', status: 'determined',
+    parentId: null, ancestorIds: [], box: rect(0, 0, 750, 1624), pageBox: rect(0, 0, 750, 1624), parentBox: rect(0, 0, 750, 1624) };
+  const nodes = [sec];
+  const relations = [];
+  const metaNodes = [{ end: 'mobile', scope: 'page', role: 'sec', nodeId: 'sec', domId: 'screen', module: null }];
+  const placements = new Map();
+  for (const owner of owners) {
+    const center = totalCenter[owner];
+    const ownerBox = rect(center.x - 100, center.y - 60, 200, 120);
+    nodes.push({ id: owner, scope: 'page', role: 'dropmenu', type: 'INSTANCE', status: 'determined',
+      parentId: 'sec', ancestorIds: ['sec'], box: ownerBox, pageBox: ownerBox, parentBox: ownerBox, componentId: 'variant' });
+    relations.push({ kind: 'instance-uses-variant', status: 'determined', evidence: 'test:componentId',
+      from: { id: owner, scope: 'page' }, to: { id: 'variant', scope: 'component-set:cs', componentSetId: 'cs' } });
+    const placed = placeBox(center, 80, 24, L);
+    placements.set(owner, placed);
+    const flatId = 'I' + owner + ';masterText';
+    nodes.push({ id: flatId, scope: 'page', role: 'copy', type: 'TEXT', status: 'determined',
+      parentId: owner, ancestorIds: ['sec', owner], localSize: { w: 80, h: 24 }, rotation: angle,
+      text: { characters: 'Hi', fontSize: 20, lineHeight: 24, fontFamily: 'Face', fontWeight: 400, color: { r: 1, g: 1, b: 1 } },
+      box: placed.box, pageBox: placed.box, parentBox: relativeBox(placed.box, ownerBox) });
+    metaNodes.push({ end: 'mobile', scope: 'page', role: 'dropmenu', nodeId: owner, domId: 'owner-dom-' + owner, module: 'sec' });
+  }
+  const masterNodes = [
+    { id: 'cs', scope: 'component-set:cs', role: 'dropmenu', type: 'COMPONENT_SET', status: 'determined',
+      parentId: null, ancestorIds: [], box: rect(0, 0, 200, 160), pageBox: rect(0, 0, 200, 160) },
+    { id: 'variant', scope: 'component-set:cs', role: 'dropmenu', type: 'COMPONENT', status: 'determined',
+      parentId: 'cs', ancestorIds: ['cs'], box: rect(0, 0, 160, 120), pageBox: rect(0, 0, 160, 120) },
+    { id: 'masterText', scope: 'component-set:cs', role: 'copy', type: 'TEXT', status: 'determined',
+      parentId: 'variant', ancestorIds: ['cs', 'variant'], localSize: { w: 80, h: 24 }, rotation: angle,
+      text: { characters: 'Hi', fontSize: 20, lineHeight: 24, fontFamily: 'Face', fontWeight: 400, color: { r: 1, g: 1, b: 1 } },
+      box: masterLocal.box, pageBox: masterLocal.box, parentBox: masterLocal.box },
+  ];
+  const inventory = {
+    nodes,
+    attachments: { componentSets: [{ id: 'cs', type: 'COMPONENT_SET',
+      nodes: masterNodes, variants: [{ id: 'variant', name: 'State=on', nodes: masterNodes }] }] },
+    relations,
+  };
+  const addTargetRow = (owner, domSuffix = '') => {
+    const placed = placements.get(owner);
+    const actualOwner = wrongOwnerFor === owner ? (owner === 'ownerA' ? 'ownerB' : 'ownerA') : owner;
+    const rowBox = { ...placed.box, x: placed.box.x + pageBoxShift, y: placed.box.y + pageBoxShift };
+    const row = { end: 'mobile', scope: 'component-set:cs', role: 'copy', nodeId: 'masterText', domId: 'target-dom-' + owner + domSuffix,
+      module: 'sec', designBox: masterLocal.box, pageDesignBox: rowBox, ancestors: [],
+      sourceNodeId: 'I' + owner + ';masterText', sourceScope: 'page',
+      hiddenOverlay: { ownerNodeId: actualOwner, variantNodeId: 'variant', container: 'container-' + owner,
+        opener: 'opener-' + owner } };
+    metaNodes.push(row);
+  };
+  for (const owner of metaOwners) {
+    addTargetRow(owner);
+    if (duplicateFor === owner) addTargetRow(owner, '-dup');
+  }
+  return { inventory, meta: { baseLanguage: 'cn', ends: ['mobile'], nodes: metaNodes, tabBindings: [] },
+    placements, angle, L, masterLocal };
+}
+
+function syntheticChecksAndDomFacts(model, checksOverride = {}, factOverride = {}) {
+  const checks = [];
+  const domFacts = [];
+  for (const claim of model.claims) {
+    const expected = model.byDom.get(claim.domId);
+    const geometry = { localSize: { w: expected.size.w, h: expected.size.h }, linear: { ...expected.linear },
+      corners: expected.corners.map((point) => ({ ...point })), center: { x: 0, y: 0 },
+      sectionId: 'screen', visible: true, screenOrigin: { x: 0, y: 0 } };
+    const check = { id: claim.domId, matches: 1, geometry, ...(checksOverride[claim.domId] ?? {}) };
+    if (check.geometry === null) delete check.geometry;
+    checks.push(check);
+    domFacts.push({ domId: claim.domId, exists: true, count: 1, inContainer: true, containerExists: true,
+      openerExists: true, ownerExists: true, containerUnderOwner: true, openerUnderOwner: true,
+      containerHidden: true, ...(factOverride[claim.domId] ?? {}) });
+  }
+  return { checks, domFacts };
+}
+
+test('D02 实例对账：多 owner 复用同源唯一认领，少实例/错 owner/歧义/几何错误均判红', () => {
+  const viewport = { width: 750, height: 1624 };
+  const positive = makeExpandedFixture({ owners: ['ownerA', 'ownerB'], metaOwners: ['ownerA', 'ownerB'] });
+  const positiveModel = buildRotationExpectations({ inventory: positive.inventory, end: 'mobile',
+    metaNodes: positive.meta.nodes, assets: [], viewport });
+  assert.deepEqual(positiveModel.issues, []);
+  assert.equal(positiveModel.claims.length, 2, '两个 owner 各自唯一认领自己的实例源');
+  assert.equal(new Set(positiveModel.claims.map((claim) => claim.pageKey)).size, 2);
+  const pageTargets = positiveModel.expectedTargets.filter((target) => target.nodeId.startsWith('I'));
+  assert.equal(pageTargets.length, 2);
+  assert.ok(pageTargets.every((target) => target.hasMeta === false));
+  const positiveFacts = syntheticChecksAndDomFacts(positiveModel);
+  const positiveVerdict = judgeRotationInstanceClaims({ model: positiveModel, ...positiveFacts });
+  assert.deepEqual(positiveVerdict.failures, []);
+  assert.equal(positiveVerdict.validPageKeys.size, 2);
+
+  // 少一个实例：未被 trace 认领的 page 实例仍保持缺 trace
+  const missing = makeExpandedFixture({ owners: ['ownerA', 'ownerB'], metaOwners: ['ownerA'] });
+  const missingModel = buildRotationExpectations({ inventory: missing.inventory, end: 'mobile',
+    metaNodes: missing.meta.nodes, assets: [], viewport });
+  const missingFacts = syntheticChecksAndDomFacts(missingModel);
+  const missingVerdict = judgeRotationInstanceClaims({ model: missingModel, ...missingFacts });
+  const missingTargets = missingModel.expectedTargets.filter((target) => target.nodeId.startsWith('I')
+    && !target.hasMeta && !missingVerdict.validPageKeys.has(target.key));
+  assert.equal(missingTargets.length, 1, '少一个实例必须留下 expected-measurable-missing-trace');
+  assert.equal(missingTargets[0].nodeId, 'IownerB;masterText');
+
+  // 错 owner：trace 指到另一 owner 的源实例，必须报错且不得认领
+  const wrong = makeExpandedFixture({ owners: ['ownerA', 'ownerB'], metaOwners: ['ownerA'], wrongOwnerFor: 'ownerA' });
+  const wrongModel = buildRotationExpectations({ inventory: wrong.inventory, end: 'mobile',
+    metaNodes: wrong.meta.nodes, assets: [], viewport });
+  assert.equal(wrongModel.claims.length, 0);
+  assert.ok(wrongModel.issues.some((item) => /cross-owner|trace-mismatch|owner/.test(item.reason)), JSON.stringify(wrongModel.issues));
+
+  // 同一实例被两条 trace 重复认领：歧义必须判红
+  const duplicate = makeExpandedFixture({ owners: ['ownerA'], metaOwners: ['ownerA'], duplicateFor: 'ownerA' });
+  const duplicateModel = buildRotationExpectations({ inventory: duplicate.inventory, end: 'mobile',
+    metaNodes: duplicate.meta.nodes, assets: [], viewport });
+  assert.equal(duplicateModel.claims.length, 0);
+  assert.ok(duplicateModel.issues.some((item) => item.reason === 'instance-claim-duplicate'));
+
+  // 独立源坐标核对实例 pageBox：实例坐标偏移必须判红
+  const badBox = makeExpandedFixture({ owners: ['ownerA'], metaOwners: ['ownerA'], pageBoxShift: 5 });
+  const badBoxModel = buildRotationExpectations({ inventory: badBox.inventory, end: 'mobile',
+    metaNodes: badBox.meta.nodes, assets: [], viewport });
+  assert.equal(badBoxModel.claims.length, 0);
+  assert.ok(badBoxModel.issues.some((item) => item.reason === 'instance-pagebox-mismatch'));
+
+  // 运行期：容器归属错、重复 DOM、实际几何角点错都必须拒绝认领
+  const wrongContainer = syntheticChecksAndDomFacts(positiveModel, {}, {
+    'target-dom-ownerA': { inContainer: false, containerUnderOwner: false },
+  });
+  const wrongContainerVerdict = judgeRotationInstanceClaims({ model: positiveModel, ...wrongContainer });
+  assert.ok(wrongContainerVerdict.failures.some((item) => item.domId === 'target-dom-ownerA' && item.reason === 'instance-owner-container'));
+  assert.equal(wrongContainerVerdict.validPageKeys.size, 1);
+
+  const duplicateDom = syntheticChecksAndDomFacts(positiveModel, {}, { 'target-dom-ownerA': { count: 2 } });
+  const duplicateDomVerdict = judgeRotationInstanceClaims({ model: positiveModel, ...duplicateDom });
+  assert.ok(duplicateDomVerdict.failures.some((item) => item.reason === 'instance-dom-not-unique'));
+
+  const badGeometry = syntheticChecksAndDomFacts(positiveModel);
+  const targetCheck = badGeometry.checks.find((item) => item.id === 'target-dom-ownerA');
+  targetCheck.geometry.corners[0].x += 8;
+  const badGeometryVerdict = judgeRotationInstanceClaims({ model: positiveModel, ...badGeometry });
+  assert.ok(badGeometryVerdict.failures.some((item) => item.reason === 'instance-geometry-evidence'));
+  assert.equal(badGeometryVerdict.validPageKeys.size, 1);
+});
+
+test('隐藏展开实例：默认隔离测量恢复 hidden，激活后实例对账仍通过', { skip: skipWithoutPlaywright() }, async () => {
+  const fixture = makeExpandedFixture({ owners: ['ownerA'], metaOwners: ['ownerA'] });
+  const viewport = { width: 750, height: 1624 };
+  const model = buildRotationExpectations({ inventory: fixture.inventory, end: 'mobile',
+    metaNodes: fixture.meta.nodes, assets: [], viewport });
+  assert.equal(model.claims.length, 1);
+  assert.deepEqual(model.issues, []);
+  const expected = model.byDom.get('target-dom-ownerA');
+  const placed = fixture.placements.get('ownerA');
+  const matrix = [fixture.L.a, fixture.L.b, fixture.L.c, fixture.L.d].map((n) => Number(n.toFixed(9))).join(', ');
+  const html = '<main data-device="mobile"><section data-screen="sec" id="screen" style="position:relative;width:750px;height:1624px">'
+    + '<div class="screen-content" style="position:relative;width:750px;height:1624px">'
+    + '<div id="owner-dom-ownerA" style="position:absolute;left:0;top:0;width:200px;height:120px">'
+    + '<button id="opener-ownerA" type="button"></button>'
+    + '<div id="container-ownerA" class="menu-panel" data-menu hidden style="position:absolute;left:0;top:0;width:200px;height:120px">'
+    + '<p id="target-dom-ownerA" style="position:absolute;margin:0;width:80px;height:24px;left:'
+    + placed.tx.toFixed(3) + 'px;top:' + placed.ty.toFixed(3) + 'px;transform-origin:0 0;transform:matrix(' + matrix + ', 0, 0)">Hi</p>'
+    + '</div></div></div></section></main>';
+  const { browser } = await launchChromium();
+  try {
+    const page = await browser.newPage({ viewport });
+    await page.setContent(html);
+    const checksHidden = await contentChecks(page, fixture.meta, 'mobile');
+    const rowHidden = checksHidden.find((item) => item.id === 'target-dom-ownerA');
+    assert.ok(rowHidden?.geometry, '默认隐藏面板必须隔离量测');
+    assert.equal(judgeRotationGeometry(expected, rowHidden.geometry).verdict, true);
+    const factsHidden = await collectRotationClaimDomFacts(page, model.claims);
+    assert.equal(factsHidden[0].containerHidden, true, '隔离量测后默认 hidden 必须原样恢复');
+    assert.equal(factsHidden[0].inContainer, true);
+    const verdictHidden = judgeRotationInstanceClaims({ model, checks: checksHidden, domFacts: factsHidden });
+    assert.deepEqual(verdictHidden.failures, []);
+    assert.equal(verdictHidden.validPageKeys.size, 1);
+    const afterRestore = await page.evaluate(() => {
+      const panel = document.getElementById('container-ownerA');
+      return { hidden: panel.hasAttribute('hidden'), display: getComputedStyle(panel).display };
+    });
+    assert.deepEqual(afterRestore, { hidden: true, display: 'none' });
+
+    // 激活面板后再核对
+    await page.evaluate(() => {
+      document.getElementById('container-ownerA').removeAttribute('hidden');
+      document.getElementById('opener-ownerA').setAttribute('aria-expanded', 'true');
+    });
+    const checksActive = await contentChecks(page, fixture.meta, 'mobile');
+    const rowActive = checksActive.find((item) => item.id === 'target-dom-ownerA');
+    assert.equal(judgeRotationGeometry(expected, rowActive.geometry).verdict, true);
+    const factsActive = await collectRotationClaimDomFacts(page, model.claims);
+    assert.equal(factsActive[0].containerHidden, false);
+    const verdictActive = judgeRotationInstanceClaims({ model, checks: checksActive, domFacts: factsActive });
+    assert.deepEqual(verdictActive.failures, []);
+    assert.equal(verdictActive.validPageKeys.size, 1);
+  } finally { await browser.close(); }
+});
+
+test('隐藏面板不因 display:none 跳过：隔离量测旋转文本并恢复 hidden 状态'
+, { skip: skipWithoutPlaywright() }, async () => {
+  const angle = PI / 6, L = rot(angle);
+  const placed = placeBox({ x: 200, y: 300 }, 80, 24, L);
+  const inventory = {
+    nodes: [
+      { id: 'sec', scope: 'page', role: 'sec', type: 'FRAME', status: 'determined',
+        box: rect(0, 0, 750, 1624), pageBox: rect(0, 0, 750, 1624) },
+      { id: 'hiddenText', scope: 'page', role: 'copy', type: 'TEXT', status: 'determined', parentId: 'sec',
+        localSize: { w: 80, h: 24 }, rotation: angle, text: { characters: 'Hi' },
+        box: placed.box, pageBox: placed.box, parentBox: placed.box, ancestorIds: ['sec'] },
+    ],
+    attachments: {}, relations: [],
+  };
+  const meta = { baseLanguage: 'cn', ends: ['mobile'], tabBindings: [], nodes: [
+    { end: 'mobile', scope: 'page', role: 'sec', nodeId: 'sec', domId: 'screen', module: null },
+    { end: 'mobile', scope: 'page', role: 'copy', nodeId: 'hiddenText', domId: 'hidden-text', module: 'sec',
+      designBox: placed.box, ancestors: ['sec'] },
+  ] };
+  const matrix = [L.a, L.b, L.c, L.d].map((n) => Number(n.toFixed(9))).join(', ');
+  const html = '<main data-device="mobile"><section data-screen="sec" id="screen" style="position:relative;width:750px;height:1624px">'
+    + '<div class="screen-content" style="position:relative;width:750px;height:1624px">'
+    + '<div id="hidden-panel" hidden><p id="hidden-text" style="position:absolute;margin:0;width:80px;height:24px;left:'
+    + placed.tx.toFixed(3) + 'px;top:' + placed.ty.toFixed(3) + 'px;transform-origin:0 0;transform:matrix(' + matrix + ', 0, 0)">Hi</p></div>'
+    + '</div></section></main>';
+  const { browser } = await launchChromium();
+  try {
+    const page = await browser.newPage({ viewport: { width: 750, height: 1624 } });
+    await page.setContent(html);
+    const rows = await contentChecks(page, meta, 'mobile');
+    const row = rows.find((item) => item.id === 'hidden-text');
+    assert.ok(row?.geometry, '隐藏面板节点必须有隔离量测几何');
+    const model = buildRotationExpectations({ inventory, end: 'mobile', metaNodes: meta.nodes, assets: [], viewport: { width: 750, height: 1624 } });
+    const verdict = judgeRotationGeometry(model.byDom.get('hidden-text'), row.geometry);
+    assert.equal(verdict.verdict, true, JSON.stringify(verdict.detail));
+    const restored = await page.evaluate(() => {
+      const panel = document.getElementById('hidden-panel');
+      return { hidden: panel.hasAttribute('hidden'), display: getComputedStyle(panel).display };
+    });
+    assert.equal(restored.hidden, true);
+    assert.equal(restored.display, 'none');
+  } finally { await browser.close(); }
+});
+
+// ——— 双端合成 fixture ———
+function makeEnd(end, W, H, origin) {
+  const sec = { id: 'sec', role: 'sec', name: 'sec/1', label: '1', status: 'determined', scope: 'page', type: 'FRAME',
+    parentId: null, ancestorIds: [], box: rect(0, 0, W, H), parentBox: rect(0, 0, W, H), pageBox: rect(0, 0, W, H) };
+  const nodes = [sec];
+  const assets = [];
+  const add = (node) => { nodes.push(node); return node; };
+  const base = (id, role, type, parentId, box, extra = {}) => ({
+    id, role, type, name: (role ?? 'shape') + '/' + id, status: 'determined', scope: 'page', parentId,
+    ancestorIds: [], box, pageBox: box, parentBox: box, ...extra,
+  });
+  const textExtra = (id, w, h, angle, box, linear, extra = {}) => base(id, 'copy', 'TEXT', 'sec', box, {
+    localSize: { w, h }, rotation: angle, ancestorIds: ['sec'],
+    text: { characters: 'Hi ' + id, fontSize: 20, lineHeight: 24, fontFamily: 'Face', fontWeight: 400, color: { r: 1, g: 1, b: 1 } },
+    ...extra,
+  });
+
+  // 0° 无旋转链原样；±π/6、π/4 使用 cos/sin（无 relativeTransform）
+  const zeroBox = placeBox({ x: origin.x + 120, y: origin.y + 100 }, 80, 24, rot(0)).box;
+  add(textExtra('rot0', 80, 24, 0, zeroBox, rot(0)));
+  const nearBox = placeBox({ x: origin.x + 170, y: origin.y + 160 }, 80, 24, rot(0)).box;
+  add(textExtra('nearZero', 80, 24, 1e-7, nearBox, rot(0)));
+  const specs = [];
+  for (const [id, angle, dx, dy] of [['rotPos', PI / 6, 380, 180], ['rotNeg', -PI / 6, 700, 260], ['rotQuarter', PI / 4, 520, 520]]) {
+    const linear = rot(angle);
+    const placed = placeBox({ x: origin.x + dx, y: origin.y + dy }, 80, 24, linear);
+    const node = add(textExtra(id, 80, 24, angle, placed.box, linear));
+    specs.push({ node, linear, angle, expect: 'rotated' });
+  }
+
+  // 多层父子旋转：父 +π/6，子 -π/6（相对父）
+  const parentL = rot(PI / 6);
+  const parentPlaced = placeBox({ x: origin.x + 980, y: origin.y + 760 }, 160, 60, parentL);
+  const parent = add(base('parentRot', 'grp', 'FRAME', 'sec', parentPlaced.box, {
+    localSize: { w: 160, h: 60 }, rotation: PI / 6, ancestorIds: ['sec'], style: solid,
+    layout: { layoutMode: 'VERTICAL' },
+  }));
+  const childL = mul(parentL, rot(PI / 4));
+  const childPlaced = placeBox({ x: origin.x + 1010, y: origin.y + 780 }, 80, 24, childL);
+  const child = add(textExtra('childRot', 80, 24, PI / 4, childPlaced.box, childL, {
+    parentId: 'parentRot', ancestorIds: ['sec', 'parentRot'], parentBox: relativeBox(childPlaced.box, parentPlaced.box),
+  }));
+  specs.push({ node: parent, linear: parentL, angle: PI / 6, expect: 'upright' });
+  specs.push({ node: child, linear: childL, angle: PI / 4, expect: 'rotated' });
+
+  // 展平：跳过的祖先带旋转，子节点自身 rotation=0，必须继承祖先旋转并转换原点
+  const skipL = rot(PI / 6);
+  const skipPlaced = placeBox({ x: origin.x + 1500, y: origin.y + 980 }, 220, 90, skipL);
+  const skipped = add(base('skipRot', null, 'FRAME', 'sec', skipPlaced.box, {
+    status: 'skipped', why: 'art-fragment', localSize: { w: 220, h: 90 }, rotation: PI / 6,
+    ancestorIds: ['sec'], parentBox: skipPlaced.box,
+  }));
+  const flatPlaced = placeBox({ x: origin.x + 1540, y: origin.y + 1010 }, 80, 24, skipL);
+  const flat = add(textExtra('flatChild', 80, 24, 0, flatPlaced.box, skipL, {
+    parentId: 'skipRot', ancestorIds: ['sec', 'skipRot'], parentBox: relativeBox(flatPlaced.box, skipPlaced.box),
+  }));
+  specs.push({ node: flat, linear: skipL, angle: PI / 6, expect: 'rotated' });
+
+  // 未烘焙原语：旋转 RECTANGLE 走 shapePrimitive 早返回，局部视口 + 外层线性变换
+  const rectAngle = -PI / 6, rectL = rot(rectAngle);
+  const rectPlaced = placeBox({ x: origin.x + 240, y: origin.y + 420 }, 80, 24, rectL);
+  const rectPrimitive = add(base('rotRect', null, 'RECTANGLE', 'sec', rectPlaced.box, {
+    status: 'skipped', why: 'art-fragment', localSize: { w: 80, h: 24 }, rotation: rectAngle,
+    style: solid, ancestorIds: ['sec'],
+  }));
+  specs.push({ node: rectPrimitive, linear: rectL, angle: rectAngle, expect: 'upright' });
+
+  // 单次 SVG：VECTOR 带 relativeTransform（SVG 内已有 matrix，外层不得重复旋转）
+  const svgAngle = PI / 6, svgL = rot(svgAngle);
+  const svgPlaced = placeBox({ x: origin.x + 260, y: origin.y + 1200 }, 80, 24, svgL);
+  const svg = add(base('singleSvg', null, 'VECTOR', 'sec', svgPlaced.box, {
+    status: 'skipped', why: 'art-fragment', localSize: { w: 80, h: 24 },
+    relativeTransform: [[svgL.a, svgL.c, svgPlaced.tx], [svgL.b, svgL.d, svgPlaced.ty]],
+    fillGeometry: [{ path: 'M0 0L80 0L80 24L0 24Z', windingRule: 'NONZERO' }],
+    style: solid, ancestorIds: ['sec'],
+  }));
+  specs.push({ node: svg, linear: { a: 1, b: 0, c: 0, d: 1 }, angle: svgAngle, svg: true, expect: 'upright' });
+
+  // 整体导出（C1 烘焙）：自身旋转已烘焙，外层无额外旋转
+  const bakedL = rot(PI / 4);
+  const bakedPlaced = placeBox({ x: origin.x + 900, y: origin.y + 1380 }, 80, 24, bakedL);
+  const baked = add(base('bakedWhole', 'img', 'FRAME', 'sec', bakedPlaced.box, {
+    localSize: { w: 80, h: 24 }, rotation: PI / 4, ancestorIds: ['sec'],
+  }));
+  const bakedPath = 'assets/' + end + '-baked.png';
+  assets.push({ end, nodeId: 'bakedWhole', path: bakedPath, box: bakedPlaced.box, width: bakedPlaced.box.w, height: bakedPlaced.box.h, sha256: 'a'.repeat(64) });
+  specs.push({ node: baked, linear: { a: 1, b: 0, c: 0, d: 1 }, angle: PI / 4, baked: true, expect: 'upright' });
+
+  // 嵌套烘焙（局部素材）：烘焙子层位于旋转父层内，必须抵消祖先旋转且不影响父层/无关节点
+  const nestParentL = rot(PI / 6);
+  const nestParentPlaced = placeBox({ x: origin.x + 420, y: origin.y + 1480 }, 200, 70, nestParentL);
+  const nestParent = add(base('nestParent', 'grp', 'FRAME', 'sec', nestParentPlaced.box, {
+    localSize: { w: 200, h: 70 }, rotation: PI / 6, ancestorIds: ['sec'], style: solid,
+  }));
+  const nestChildL = mul(nestParentL, rot(-PI / 6));
+  const nestChildPlaced = placeBox({ x: origin.x + 450, y: origin.y + 1500 }, 80, 24, nestChildL);
+  const nestChild = add(base('nestBaked', 'img', 'FRAME', 'nestParent', nestChildPlaced.box, {
+    localSize: { w: 80, h: 24 }, rotation: -PI / 6, ancestorIds: ['sec', 'nestParent'],
+    parentBox: relativeBox(nestChildPlaced.box, nestParentPlaced.box),
+  }));
+  const nestPath = 'assets/' + end + '-nest.png';
+  assets.push({ end, nodeId: 'nestBaked', path: nestPath, box: nestChildPlaced.box, width: nestChildPlaced.box.w, height: nestChildPlaced.box.h, sha256: 'b'.repeat(64) });
+  specs.push({ node: nestParent, linear: nestParentL, angle: PI / 6, expect: 'upright' });
+  specs.push({ node: nestChild, linear: { a: 1, b: 0, c: 0, d: 1 }, angle: 0, baked: true, nested: true, expect: 'upright' });
+
+  // 非首屏：第二屏旋转节点同样必须按所属屏实测原点比较
+  const sec2Box = rect(0, H, W, H);
+  const sec2 = add(base('sec2', 'sec', 'FRAME', null, sec2Box, {
+    name: 'sec/2', label: '2', box: sec2Box, pageBox: sec2Box, parentBox: sec2Box, ancestorIds: [],
+  }));
+  const secondAngle = PI / 4, secondL = rot(secondAngle);
+  const secondPlaced = placeBox({ x: origin.x + 300, y: H + origin.y + 220 }, 80, 24, secondL);
+  const secondCopy = add(textExtra('secondCopy', 80, 24, secondAngle, secondPlaced.box, secondL, {
+    parentId: 'sec2', ancestorIds: ['sec2'],
+  }));
+  specs.push({ node: secondCopy, linear: secondL, angle: secondAngle, expect: 'rotated' });
+
+  // 与文本无关的奇异零矩阵/45°无尺寸非文本同树：不得阻断几何索引或文本旋转
+  add(base('zeroMatrixPrim', 'img', 'BOOLEAN_OPERATION', 'sec', rect(origin.x + 600, origin.y + 360, 40, 20), {
+    rotation: 0, relativeTransform: [[0, 0, 0], [0, 0, 0]], ancestorIds: ['sec'], style: solid,
+  }));
+  add(base('noSize45NonText', null, 'RECTANGLE', 'sec', rect(origin.x + 620, origin.y + 420, 50, 50), {
+    status: 'skipped', why: 'art-fragment', rotation: PI / 4, ancestorIds: ['sec'], style: solid,
+  }));
+
+  // 0° 无矩阵节点不进入 transformed 期望，但渲染必须仍是 80×24 原框
+  const zero = { node: nodes.find((n) => n.id === 'rot0'), linear: rot(0) };
+  return { inventory: { nodes, attachments: {}, fonts, relations: [] }, assets, specs, zero, end, W, H };
+}
+
+function makeBuilt() {
+  const pc = makeEnd('pc', 3840, 2160, { x: 0, y: 0 });
+  const mobile = makeEnd('mobile', 750, 1624, { x: 0, y: 0 });
+  const manifest = { fonts: [font], assets: [...pc.assets, ...mobile.assets] };
+  const inventories = { pc: pc.inventory, mobile: mobile.inventory };
+  const snapshot = JSON.stringify(inventories);
+  const built = buildPage({ baseLanguage: 'cn', ends: ['pc', 'mobile'], manifest, pairing: {}, inventories });
+  assert.equal(JSON.stringify(inventories), snapshot, 'buildPage 不得改写原始 inventory box');
+  const meta = { baseLanguage: 'cn', ends: ['pc', 'mobile'], nodes: built.trace.nodes, tabBindings: [] };
+  return { built, meta, manifest, pc, mobile };
+}
+
+async function withPage(built, viewport, run, { extraCss = '' } = {}) {
+  const { browser } = await launchChromium();
+  const context = await browser.newContext({ viewport, deviceScaleFactor: 1 });
+  const page = await context.newPage();
+  await page.route('http://rotation.invalid/**', (route) => {
+    const path = new URL(route.request().url()).pathname.slice(1);
+    if (path.startsWith('assets/')) return route.fulfill({ body: PNG_1X1, contentType: 'image/png' });
+    if (path === 'js/main.js') return route.fulfill({ body: '', contentType: 'application/javascript' });
+    let body = built.files[path] ?? built.files['cn.html'];
+    if (extraCss && path.endsWith('.css')) body += '\n' + extraCss;
+    return route.fulfill({ body, contentType: path.endsWith('.css') ? 'text/css' : path.endsWith('.js') ? 'application/javascript' : 'text/html' });
+  });
+  await page.goto('http://rotation.invalid/cn.html');
+  try { await run(page); } finally { await browser.close(); }
+}
+
+const scaleFor = (end, W, H, viewport) => end === 'pc' ? viewport.width / W : Math.min(viewport.width / W, viewport.height / H);
+const expectedHandCorners = (spec, fixture, scale) => {
+  const box = spec.node.pageBox;
+  const nodes = fixture.inventory.nodes;
+  const findScreen = (node) => {
+    let current = node;
+    while (current && current.role !== 'sec') current = nodes.find((item) => item.id === current.parentId);
+    return current;
+  };
+  const screen = findScreen(spec.node);
+  const originX = screen?.pageBox.x ?? 0, originY = screen?.pageBox.y ?? 0;
+  if (spec.expect === 'upright' || (spec.linear.a === 1 && spec.linear.b === 0 && spec.linear.c === 0 && spec.linear.d === 1)) {
+    return [{ x: (box.x - originX) * scale, y: (box.y - originY) * scale },
+      { x: (box.x + box.w - originX) * scale, y: (box.y - originY) * scale },
+      { x: (box.x + box.w - originX) * scale, y: (box.y + box.h - originY) * scale },
+      { x: (box.x - originX) * scale, y: (box.y + box.h - originY) * scale }];
+  }
+  // 从 pageBox(AABB) 中心 + 世界线性重建有序四角（独立于被测模块）
+  const size = { w: spec.node.localSize.w, h: spec.node.localSize.h };
+  const center = { x: box.x + box.w / 2, y: box.y + box.h / 2 };
+  const L = spec.linear;
+  const tx = center.x - (L.a * size.w / 2 + L.c * size.h / 2);
+  const ty = center.y - (L.b * size.w / 2 + L.d * size.h / 2);
+  return localCorners(size).map((p) => ({
+    x: (tx + L.a * p.x + L.c * p.y - originX) * scale,
+    y: (ty + L.b * p.x + L.d * p.y - originY) * scale,
+  }));
+};
+
+test('旋转渲染 + 真实 Chromium + D02：双端不同屏宽、角点≤1px、SVG/烘焙不重复旋转', { skip: skipWithoutPlaywright() }, async () => {
+  const { built, meta, manifest, pc, mobile } = makeBuilt();
+  const ends = [['pc', pc, { width: 1920, height: 1080 }], ['mobile', mobile, { width: 300, height: 700 }]];
+  for (const [end, fixture, viewport] of ends) {
+    const scale = scaleFor(end, fixture.W, fixture.H, viewport);
+    const extraNodes = meta.nodes.filter((node) => node.end === end && (node.shapeArt || node.rasterPrimitive));
+    const model = buildRotationExpectations({ inventory: fixture.inventory, end, metaNodes: meta.nodes, assets: manifest.assets, viewport });
+    await withPage(built, viewport, async (page) => {
+      const rows = await contentChecks(page, meta, end, {}, { extraNodes });
+      const byDom = new Map(rows.map((row) => [row.id, row]));
+      for (const spec of fixture.specs) {
+        const trace = meta.nodes.find((node) => node.end === end && node.nodeId === spec.node.id);
+        assert.ok(trace, '缺 trace：' + end + '/' + spec.node.id);
+        assert.deepEqual(trace.designBox, spec.node.pageBox, 'trace 原始设计框必须保持不变');
+        const row = byDom.get(trace.domId);
+        assert.ok(row?.geometry, '缺实测几何：' + end + '/' + spec.node.id);
+        if (spec.expect === 'rotated') {
+          const expected = model.byDom.get(trace.domId);
+          assert.ok(expected, '缺 D02 旋转期望：' + end + '/' + spec.node.id);
+          const judged = judgeRotationGeometry(expected, row.geometry);
+          assert.equal(judged.verdict, true, end + '/' + spec.node.id + ' ' + JSON.stringify(judged.detail));
+        } else {
+          assert.ok(!model.byDom.has(trace.domId), '非 live 旋转文本不进入 D02 旋转期望：' + end + '/' + spec.node.id);
+        }
+        // 独立手算角点，每轴误差 ≤1 CSS px
+        const hand = expectedHandCorners(spec, fixture, scale);
+        for (let i = 0; i < 4; i++) {
+          assert.ok(Math.abs(row.geometry.corners[i].x - hand[i].x) <= 1 + 1e-6,
+            end + '/' + spec.node.id + ' corner ' + i + ' x ' + JSON.stringify({ actual: row.geometry.corners[i], hand: hand[i] }));
+          assert.ok(Math.abs(row.geometry.corners[i].y - hand[i].y) <= 1 + 1e-6,
+            end + '/' + spec.node.id + ' corner ' + i + ' y ' + JSON.stringify({ actual: row.geometry.corners[i], hand: hand[i] }));
+        }
+        const expectedSize = spec.expect === 'upright' || spec.baked || spec.svg
+          ? { w: spec.node.pageBox.w * scale, h: spec.node.pageBox.h * scale }
+          : { w: spec.node.localSize.w * scale, h: spec.node.localSize.h * scale };
+        assert.ok(Math.abs(row.geometry.localSize.w - expectedSize.w) <= 1 + 1e-6, end + '/' + spec.node.id + ' w ' + JSON.stringify({ actual: row.geometry.localSize, expected: expectedSize }));
+        assert.ok(Math.abs(row.geometry.localSize.h - expectedSize.h) <= 1 + 1e-6, end + '/' + spec.node.id + ' h ' + JSON.stringify({ actual: row.geometry.localSize, expected: expectedSize }));
+        if (spec.expect === 'upright') {
+          assert.ok(Math.abs(row.geometry.linear.a - 1) < 0.01 && Math.abs(row.geometry.linear.b) < 0.01
+            && Math.abs(row.geometry.linear.c) < 0.01 && Math.abs(row.geometry.linear.d - 1) < 0.01,
+          end + '/' + spec.node.id + ' 烘焙/非文本原语不得有额外旋转：' + JSON.stringify(row.geometry.linear));
+        }
+      }
+      // 0° 无旋转节点保留 80×24 原框、角点不旋转
+      const zeroTrace = meta.nodes.find((node) => node.end === end && node.nodeId === 'rot0');
+      const zeroRow = byDom.get(zeroTrace.domId);
+      const zeroHand = expectedHandCorners({ node: fixture.zero.node, linear: rot(0) }, fixture, scale);
+      assert.ok(Math.abs(zeroRow.geometry.localSize.w - 80 * scale) <= 1);
+      assert.ok(Math.abs(zeroRow.geometry.localSize.h - 24 * scale) <= 1);
+      for (let i = 0; i < 4; i++) {
+        assert.ok(Math.abs(zeroRow.geometry.corners[i].x - zeroHand[i].x) <= 1);
+        assert.ok(Math.abs(zeroRow.geometry.corners[i].y - zeroHand[i].y) <= 1);
+      }
+      const css = built.files['css/styles.css'] + '\n' + built.files['css/mobile.css'];
+      // 近零浮点角度保持普通文本：无 matrix、无旋转期望、恒等线性
+      const nearTrace = meta.nodes.find((node) => node.end === end && node.nodeId === 'nearZero');
+      const nearRow = byDom.get(nearTrace.domId);
+      assert.ok(!model.byDom.has(nearTrace.domId), '近零角度不应进入旋转期望');
+      assert.ok(Math.abs(nearRow.geometry.linear.a - 1) < 0.01 && Math.abs(nearRow.geometry.linear.b) < 0.01
+        && Math.abs(nearRow.geometry.linear.c) < 0.01 && Math.abs(nearRow.geometry.linear.d - 1) < 0.01);
+      const nearRule = [...css.matchAll(new RegExp('\\.' + nearTrace.domId + '\\{([^}]*)\\}', 'g'))].map((m) => m[1]).join(';');
+      assert.doesNotMatch(nearRule, /transform:matrix\(/);
+      // SVG 内部只有一次 matrix，外层元素规则没有重复旋转矩阵
+      const svgTrace = meta.nodes.find((node) => node.end === end && node.nodeId === 'singleSvg');
+      const svgId = svgTrace.domId;
+      const vectorArtCount = await page.evaluate((id) => {
+        const host = document.getElementById(id);
+        const svgs = [...host.querySelectorAll('svg.vector-art')];
+        return { svgs: svgs.length, matrices: svgs.flatMap((svg) => [...svg.querySelectorAll('[transform]')]).filter((el) => /matrix\(/.test(el.getAttribute('transform'))).length };
+      }, svgId);
+      assert.equal(vectorArtCount.svgs, 1);
+      assert.equal(vectorArtCount.matrices, 1, 'SVG 矩阵只出现一次');
+      const svgRule = [...css.matchAll(new RegExp('\\.' + svgId + '\\{([^}]*)\\}', 'g'))].map((m) => m[1]).join(';');
+      assert.doesNotMatch(svgRule, /transform:matrix\(/);
+      const bakedTrace = meta.nodes.find((node) => node.end === end && node.nodeId === 'bakedWhole');
+      const bakedRule = [...css.matchAll(new RegExp('\\.' + bakedTrace.domId + '\\{([^}]*)\\}', 'g'))].map((m) => m[1]).join(';');
+      assert.doesNotMatch(bakedRule, /transform:matrix\(/);
+      // 被撤出范围的容器/烘焙/原语不施加额外旋转；旋转文本仍有自身矩阵
+      const nestTrace = meta.nodes.find((node) => node.end === end && node.nodeId === 'nestBaked');
+      const parentTrace = meta.nodes.find((node) => node.end === end && node.nodeId === 'nestParent');
+      const rotPosTrace = meta.nodes.find((node) => node.end === end && node.nodeId === 'rotPos');
+      const flatTrace = meta.nodes.find((node) => node.end === end && node.nodeId === 'flatChild');
+      const nestRule = [...css.matchAll(new RegExp('\\.' + nestTrace.domId + '\\{([^}]*)\\}', 'g'))].map((m) => m[1]).join(';');
+      const parentRule = [...css.matchAll(new RegExp('\\.' + parentTrace.domId + '\\{([^}]*)\\}', 'g'))].map((m) => m[1]).join(';');
+      const rotPosRule = [...css.matchAll(new RegExp('\\.' + rotPosTrace.domId + '\\{([^}]*)\\}', 'g'))].map((m) => m[1]).join(';');
+      const flatRule = [...css.matchAll(new RegExp('\\.' + flatTrace.domId + '\\{([^}]*)\\}', 'g'))].map((m) => m[1]).join(';');
+      assert.doesNotMatch(parentRule, /transform:matrix\(/);
+      assert.doesNotMatch(nestRule, /transform:matrix\(/);
+      assert.match(rotPosRule, /transform:matrix\(0\.866025404, 0\.5, -0\.5, 0\.866025404, 0, 0\)/);
+      assert.match(flatRule, /transform:matrix\(0\.866025404, 0\.5, -0\.5, 0\.866025404, 0, 0\)/);
+    });
+  }
+});
+
+test('D02 旋转几何篡改：取消/反向/双转/错锚/错尺寸/缺 DOM 均失败', { skip: skipWithoutPlaywright() }, async () => {
+  const { built, meta, manifest, mobile } = makeBuilt();
+  const viewport = { width: 300, height: 700 };
+  const end = 'mobile';
+  const scale = scaleFor(end, mobile.W, mobile.H, viewport);
+  const model = buildRotationExpectations({ inventory: mobile.inventory, end, metaNodes: meta.nodes, assets: manifest.assets, viewport });
+  const trace = (id) => meta.nodes.find((node) => node.end === end && node.nodeId === id);
+  const expectedRow = (id, rows) => {
+    const t = trace(id);
+    return { expected: model.byDom.get(t.domId), row: rows.find((r) => r.id === t.domId) };
+  };
+  const angle = PI / 6;
+  const c = Math.cos(angle), s = Math.sin(angle);
+  const c2 = Math.cos(2 * angle), s2 = Math.sin(2 * angle);
+  const mutations = [
+    ['取消', (id) => '#' + id + '{transform:none!important}'],
+    ['反向', (id) => '#' + id + '{transform:matrix(' + [c, -s, s, c].map((n) => n.toFixed(9)).join(', ') + ', 0, 0)!important}'],
+    ['双转', (id) => '#' + id + '{transform:matrix(' + [c2, s2, -s2, c2].map((n) => n.toFixed(9)).join(', ') + ', 0, 0)!important}'],
+    ['改原点', (id) => '#' + id + '{left:calc(var(--left) + 6px)!important;top:calc(var(--top) + 4px)!important}'],
+    ['改偏移', (id) => '#' + id + '{margin-left:5px!important;margin-top:5px!important}'],
+    ['换外框尺寸', (id) => '#' + id + '{width:calc(var(--width) + 8px)!important;height:calc(var(--height) + 4px)!important}'],
+  ];
+  const targetId = trace('rotPos').domId;
+  for (const [name, cssFor] of mutations) {
+    await withPage(built, viewport, async (page) => {
+      const rows = await contentChecks(page, meta, end);
+      const { expected, row } = expectedRow('rotPos', rows);
+      const verdict = judgeRotationGeometry(expected, row?.geometry);
+      assert.equal(verdict.verdict, false, name + ' 必须 D02 fail');
+      assert.ok(verdict.detail && (verdict.detail.maxCornerError || verdict.detail.sizeError), name + ' 需给数值证据');
+    }, { extraCss: cssFor(targetId) });
+  }
+  await withPage(built, viewport, async (page) => {
+    await page.evaluate((id) => document.getElementById(id)?.remove(), trace('rotNeg').domId);
+    const rows = await contentChecks(page, meta, end);
+    const { expected, row } = expectedRow('rotNeg', rows);
+    assert.equal(row.matches, 0);
+    assert.equal(judgeRotationGeometry(expected, row.geometry).verdict, false, '缺 DOM 必须 fail');
+  });
+});

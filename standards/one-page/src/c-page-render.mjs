@@ -19,6 +19,7 @@ import { runtime } from './c-page-runtime.mjs';
 import { authoredDisabledArrow, c2NodeView } from './c2-contract.mjs';
 import { variantPropertyName, variantPropertyPairs, variantPropertyRaw } from '../../figma-naming/tool/src/lang-axis.mjs';
 import { isTabExpandedInstance, rejectStructuralOverride, tabInstanceVariantValues } from './variant-overrides.mjs';
+import { buildGeometryIndex, geometryKey, invertAffine, isIdentityLinear, multiplyAffine } from './rotation-geometry.mjs';
 
 export { rejectStructuralOverride } from './variant-overrides.mjs';
 
@@ -27,6 +28,22 @@ const attr = (name, value) => value == null ? '' : ' ' + name + '="' + escape(va
 const ref = (node) => JSON.stringify([node?.scope, node?.id]);
 // 五码 → 页面语言 tag 的唯一真源：language-selfnames.mjs 共享双向映射
 const langTag = langTagOf;
+
+const cssNumber = (value) => {
+  const rounded = Number(value.toFixed(9));
+  return Object.is(rounded, -0) ? '0' : String(rounded);
+};
+
+function rotationDeclarations(rotation, size) {
+  if (!rotation) return '';
+  const linear = rotation.linear;
+  const transform = isIdentityLinear(linear) ? 'transform:none;transform-origin:0 0;'
+    : 'transform-origin:0 0;transform:matrix(' + [linear.a, linear.b, linear.c, linear.d].map(cssNumber).join(', ') + ', 0, 0);';
+  return 'position:absolute;' + size('left', rotation.offset.x) + size('top', rotation.offset.y)
+    + 'right:auto;bottom:auto;margin:0;justify-self:start;align-self:start;'
+    + size('width', rotation.size.w) + size('height', rotation.size.h) + transform;
+}
+
 
 function variantValues(variant) {
   return new Map([...variantPropertyPairs(variant.name).map(({key,value}) => [key,value]),
@@ -701,7 +718,7 @@ function textAppearance(text, box, reset = false) {
   return css;
 }
 
-function rule(node, parent, key, index, family, asset, cover = false, gridChildren = [], design = {}, decorativeImg = false, fixUnit = false, pointerEvents = undefined, shapePrimitive = false) {
+function rule(node, parent, key, index, family, asset, cover = false, gridChildren = [], design = {}, decorativeImg = false, fixUnit = false, pointerEvents = undefined, shapePrimitive = false, rotation = null) {
   const box = node.role === 'sec' ? null
     : (parent && node.parentId !== parent.id && node.pageBox && parent.pageBox
       ? { x: node.pageBox.x - parent.pageBox.x, y: node.pageBox.y - parent.pageBox.y, w: node.pageBox.w, h: node.pageBox.h }
@@ -715,6 +732,7 @@ function rule(node, parent, key, index, family, asset, cover = false, gridChildr
     const number = value / 200;
     return '--fix-n-' + property + ':' + number + ';--' + property + ':calc(var(--fix-n-' + property + ') * var(--fix-unit));' + property + ':var(--' + property + ');';
   };
+  const frame = rotation ? rotation.size : box;
   // 内联形状原语（shapePrimitive，真实稿 C3 修复）：叶子原语没有自动布局参与语义——
   // 父容器里其它命名兄弟按稿上坐标绝对摆放时，原语留在 flex/grid 流里会落到流起点
   // （真稿里导航竖分隔线跑进「进入官网」按钮重叠区）。一律按 parentBox 设计坐标绝对
@@ -723,7 +741,7 @@ function rule(node, parent, key, index, family, asset, cover = false, gridChildr
     return '.' + key + '{' + size('width', box?.w) + size('height', box?.h) + '--layer:' + index + ';z-index:var(--layer);'
       + 'position:absolute;' + size('left', box?.x) + size('top', box?.y) + '}\n';
   }
-  let css = size('width', box?.w) + size('height', box?.h) + '--layer:' + index + ';z-index:var(--layer);'
+  let css = size('width', frame?.w) + size('height', frame?.h) + '--layer:' + index + ';z-index:var(--layer);'
     + (pointerEvents === 'auto' ? 'pointer-events:auto;' : (decorativeImg || pointerEvents === 'none' ? 'pointer-events:none;' : ''));
   const mode = layout.layoutMode ?? ({ row:'HORIZONTAL', column:'VERTICAL', grid:'GRID' }[node.dataBinding?.layout?.mode]);
   if (['HORIZONTAL','VERTICAL'].includes(mode)) {
@@ -797,12 +815,13 @@ function rule(node, parent, key, index, family, asset, cover = false, gridChildr
     if (String(node.text.color?.type ?? '').startsWith('GRADIENT') && linearGradient(node.text.color,box)
       && node.text.lineHeight === node.text.fontSize) css += 'top:' + node.text.fontSize * (3 / 130) / 200 + 'rem;';
     if (node.text.truncation === 'ENDING') css += 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
-    else if (typeof node.text.characters === 'string' && !node.text.characters.includes('\n') && Number.isFinite(box?.h) && Number.isFinite(node.text.fontSize) && box.h < node.text.fontSize * 1.85) {
+    else if (!rotation && typeof node.text.characters === 'string' && !node.text.characters.includes('\n') && Number.isFinite(box?.h) && Number.isFinite(node.text.fontSize) && box.h < node.text.fontSize * 1.85) {
       css += 'white-space:pre;width:max-content;min-width:var(--width);';
     }
     const textTransform = { UPPER:'uppercase', LOWER:'lowercase', TITLE:'capitalize' }[node.text.textCase];
     if (textTransform) css += 'text-transform:' + textTransform + ';';
   }
+  if (rotation) css += rotationDeclarations(rotation, size);
   const localArt = asset?.box && node.pageBox && node.role !== 'bg' && !cover ? '.' + key + '>.art{inset:auto;' + size('left', asset.box.x - node.pageBox.x)
     + size('top', asset.box.y - node.pageBox.y) + size('width', asset.box.w) + size('height', asset.box.h) + 'max-width:none;}\n' : '';
   return '.' + key + '{' + css + '}\n' + negSpacing + localArt;
@@ -993,6 +1012,32 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     const productNodes = [...inventory.nodes, ...(inventory.attachments?.modals ?? []).flatMap((part) => part.nodes)];
     const nodes = [...productNodes, ...(inventory.attachments?.componentSets ?? []).flatMap((part) => part.nodes)];
     const byRef = new Map(nodes.map((node) => [ref(node), node]));
+    const geometry = buildGeometryIndex(inventory);
+    const appliedWorlds = new Map();
+    const uprightWorldOf = (node) => {
+      const box = node?.pageBox ?? node?.box;
+      return { a: 1, b: 0, c: 0, d: 1, e: Number.isFinite(box?.x) ? box.x : 0, f: Number.isFinite(box?.y) ? box.y : 0 };
+    };
+    const appliedWorldOf = (node) => {
+      if (!node) return { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+      return appliedWorlds.get(geometryKey(node)) ?? uprightWorldOf(node);
+    };
+    const liveTextNode = (node) => node.role === 'copy' || node.type === 'TEXT' || node.text?.characters !== undefined;
+    const packedLiveText = (node) => liveTextNode(node) && !assets.has(node.id);
+    const rotationActiveChild = (node) => packedLiveText(node) && Boolean(geometry.get(geometryKey(node))?.transformed);
+    const rotationPlanFor = (node, parent) => {
+      if (!packedLiveText(node)) return null; // 非文本原语/容器与烘焙节点不参与全局求逆/不重转
+      const entry = geometry.get(geometryKey(node));
+      if (!entry || !entry.transformed) return null;
+      const parentWorld = appliedWorldOf(parent);
+      const relative = multiplyAffine(invertAffine(parentWorld), entry.world);
+      return { mode: 'css', transformed: true, size: entry.size,
+        offset: { x: relative.e, y: relative.f }, linear: { a: relative.a, b: relative.b, c: relative.c, d: relative.d },
+        appliedWorld: entry.world };
+    };
+    const recordAppliedWorld = (node, plan) => {
+      appliedWorlds.set(geometryKey(node), plan?.appliedWorld ?? uprightWorldOf(node));
+    };
     const originOf = (node) => byRef.get(ref({ id: node.parentId, scope: node.scope }));
     const enclosingModal = (node) => {
       const seen = new Set();
@@ -1320,7 +1365,9 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           // 无名 IMAGE 填充形状（左阶段底图修复）：位图内容按 C1 导出素材原样渲染，
           // 定位/层级与内联 shapeArt 同一套原语机制（-art 后缀 id + rule 原语分支）。
           const visualId = slug(end, node) + projection + '-art';
-          layouts[end].push(rule(node, parent, visualId, index, null, null, false, [], {}, false, false, undefined, true));
+          const plan = rotationPlanFor(node, parent);
+          layouts[end].push(rule(node, parent, visualId, index, null, null, false, [], {}, false, false, undefined, true, plan));
+          recordAppliedWorld(node, plan);
           layouts[end].push('.' + visualId + '>.raster-art{width:100%;height:100%;object-fit:fill;display:block}\n');
           nodesTrace.push({ end, scope: node.scope, nodeId: node.id, role: null, module: section?.id ?? null, domId: visualId,
             rasterPrimitive: true, asset: raster.path ?? null, text: null, designBox: node.pageBox ?? null, ancestors: node.ancestorIds ?? [] });
@@ -1330,7 +1377,9 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         const painting = shapeArt(node, end + artIndex(node));
         if (!painting) return '';
         const visualId = slug(end, node) + projection + '-art';
-        layouts[end].push(rule(node, parent, visualId, index, null, null, false, [], {}, false, false, undefined, true));
+        const plan = rotationPlanFor(node, parent);
+        layouts[end].push(rule(node, parent, visualId, index, null, null, false, [], {}, false, false, undefined, true, plan));
+        recordAppliedWorld(node, plan);
         // issue #245：内联原语也进 trace——覆盖核验按 paintedSet 判定「画过了」，
         // C3 可以按 shapeArt 行核验 DOM 存在性与几何。不计入 contentChecks 常规行
         // （无 asset/text 断言对象）。
@@ -1514,10 +1563,12 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           }
         }
       }
+      const rotationPlan = rotationPlanFor(node, parent);
+      recordAppliedWorld(node, rotationPlan);
       const ruleIndex = layouts[end].length;
       layouts[end].push(rule(node, parent, id, index, family, asset, cover, children, (section ?? parent)?.box ?? {}, decorativeImg, fixUnit,
-        pointerEvents));
-      if (!projection && end === 'mobile' && parent?.role === 'sec' && node.parentBox && node.part !== 'foreground' && !['bg','kv','fix'].includes(node.role)) {
+        pointerEvents, false, rotationPlan));
+      if (!rotationPlan && !projection && end === 'mobile' && parent?.role === 'sec' && node.parentBox && node.part !== 'foreground' && !['bg','kv','fix'].includes(node.role)) {
         const railH = collectChildren(parent).find((item) => viewportRail(item, parent) === 'bottom')?.parentBox?.h ?? 0;
         const decision = bottomAnchorCandidate(node.parentBox, parent.box, railH);
         const siblings = collectChildren(parent).filter((item) => item !== node).map((item) => ({ ...item, rail: viewportRail(item, parent) }));
@@ -1529,7 +1580,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const railEdge = node.parentId===section?.id ? viewportRail(node,section) : null;
       const parentRail = parent && parent.parentId===section?.id && viewportRail(parent,section);
       let railBleed = false;
-      if (parentRail && node.pageBox && parent.pageBox) {
+      if (!rotationPlan && parentRail && node.pageBox && parent.pageBox) {
         const {w:width}=parent.pageBox;
         const {w,x:pageX}=node.pageBox;
         const left=pageX-parent.pageBox.x;
@@ -1897,7 +1948,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const becameInteractive = tag === 'button' || (tabBound && !nestedButton) || fields.field?.target === 'link';
       if ((passive || decorativeImg) && becameInteractive) {
         layouts[end][ruleIndex] = rule(node, parent, id, index, family, asset, cover, children, (section ?? parent)?.box ?? {},
-          false, fixUnit, null);
+          false, fixUnit, null, false, rotationPlan);
       }
       const provedList = listFor(node);
       const data = confirmedData ?? instanceSource?.dataBinding ?? node.dataBinding ?? (provedList ? { kind: 'list', path: provedList.listPathTokens, template: provedList.hostRef } : null);
@@ -1989,6 +2040,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           // auto-layout sec 里混着 ABSOLUTE 直子（导航/按钮列/面板），旧逻辑第一个
           // ABSOLUTE 孩子就 return，in-flow 孩子全部留在流起点（联动标题/日期条错位）。
           if (child.part === 'foreground' || child.layout?.layoutPositioning === 'ABSOLUTE') continue;
+          if (rotationActiveChild(child)) continue;
           if (!child.parentBox) return;
           // 累加 parentBox 链直到容器本体（穿过被跳过的中间层）；这就是子节点相对
           // 容器的设计坐标（Figma parentBox 语义），无论直子还是跨层展平。
@@ -2212,6 +2264,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           return '<div id="' + owner + '" class="module ' + owner + '" data-foreground-group>' + parts.join('') + '</div>';
         };
         for (const child of children) {
+          if (rotationActiveChild(child)) continue;
           const rail = viewportRail(child, node);
           if (end === 'pc' && rail === 'top' && child.parentBox) layouts[end].push('.' + slug(end, child) + '{--fix-h:' + (child.parentBox.h / 200) + ';height:calc(var(--fix-h) * var(--fix-unit))}\n');
           const side = sideFix(child, node, collectChildren(child));
