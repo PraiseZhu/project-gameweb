@@ -133,6 +133,46 @@ test('shape-coverage：隐藏轮播面板内原语初始隐藏、切面后可见
     assert.equal(faceFact.inHiddenPanel, false);
     assert.equal(faceFact.needsRuntime, true);
 
+    // HIGH-2 回归 1：隐藏弹层内的初始可见面板不是隐藏面板（panelId 必须为 null）。
+    await page.setContent('<main data-device="pc">'
+      + '<div id="overlay-hidden" data-overlay hidden>'
+      + '<div id="ov-panel" data-carousel-item><span id="shape-ov-panel"><svg class="rect-art" width="20" height="20"></svg></span></div>'
+      + '<div id="ov-tabpanel" role="tabpanel"><span id="shape-ov-tab"><svg class="rect-art" width="20" height="20"></svg></span></div>'
+      + '</div></main>');
+    const hiddenOverlayGroups = await page.evaluate(shapeRuntimeGroups, ['shape-ov-panel', 'shape-ov-tab']);
+    for (const row of hiddenOverlayGroups.flatMap((group) => group.rows)) {
+      assert.equal(row.panelId, null, row.domId + ' 隐藏弹层内的可见面板不得判为隐藏面板');
+      assert.equal(row.carouselOwnerId, null);
+      assert.equal(row.tabPanelId, null);
+    }
+    // HIGH-2 回归 2：非当前屏 inert 内的初始可见面板也不是隐藏面板。
+    await page.setContent('<main data-device="pc">'
+      + '<section id="other-screen" data-screen="2" inert>'
+      + '<div id="screen-panel" data-carousel-item><span id="shape-screen-panel"><svg class="rect-art" width="20" height="20"></svg></span></div>'
+      + '<div id="screen-tabpanel" role="tabpanel"><span id="shape-screen-tab"><svg class="rect-art" width="20" height="20"></svg></span></div>'
+      + '</section></main>');
+    const otherScreenGroups = await page.evaluate(shapeRuntimeGroups, ['shape-screen-panel', 'shape-screen-tab']);
+    for (const row of otherScreenGroups.flatMap((group) => group.rows)) {
+      assert.equal(row.panelId, null, row.domId + ' 非当前屏 inert 内的可见面板不得判为隐藏面板');
+      assert.equal(row.carouselOwnerId, null);
+      assert.equal(row.tabPanelId, null);
+    }
+    // 正例：真正带 hidden/inert 的非初始面板仍正确赋 panelId 及归属。
+    await page.setContent('<main data-device="pc">'
+      + '<div id="owner" data-carousel="c">'
+      + '<div id="real-hidden-panel" data-carousel-item hidden><span id="shape-real-panel"><svg class="rect-art" width="20" height="20"></svg></span></div>'
+      + '</div>'
+      + '<div id="real-hidden-tab" role="tabpanel" hidden><span id="shape-real-tab"><svg class="rect-art" width="20" height="20"></svg></span></div>'
+      + '</main>');
+    const positiveGroups = await page.evaluate(shapeRuntimeGroups, ['shape-real-panel', 'shape-real-tab']);
+    const positiveRows = positiveGroups.flatMap((group) => group.rows);
+    const realPanelRow = positiveRows.find((row) => row.domId === 'shape-real-panel');
+    assert.equal(realPanelRow?.panelId, 'real-hidden-panel');
+    assert.equal(realPanelRow?.carouselOwnerId, 'owner');
+    const realTabRow = positiveRows.find((row) => row.domId === 'shape-real-tab');
+    assert.equal(realTabRow?.panelId, 'real-hidden-tab');
+    assert.equal(realTabRow?.tabPanelId, 'real-hidden-tab');
+
     // HIGH-2：多组 Tab 恢复时只在目标 tab 的同一 data-tab-group 里寻找初始可见面板，不跨组误选。
     await page.setContent('<main data-device="pc">'
       + '<button id="tab-b1" role="tab" data-tab-group="gb" data-content-key="b1" aria-controls="panel-b1">B</button>'

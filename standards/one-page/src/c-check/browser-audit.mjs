@@ -2383,11 +2383,10 @@ export function shapeRuntimeGroups(domIds) {
     }
     const overlayId = overlay?.id ?? '';
     const screenId = host.closest('[data-screen]')?.id ?? null;
-    const panel = host.closest('[data-carousel-item], [role="tabpanel"]');
-    const hiddenPanel = Boolean(panel && (panel.hidden || panel.inert || panel.closest('[hidden],[inert]')));
-    const panelId = hiddenPanel ? panel?.id ?? null : null;
-    const carouselOwnerId = hiddenPanel ? host.closest('[data-carousel-item]')?.closest('[data-carousel]')?.id ?? null : null;
-    const tabPanelId = hiddenPanel ? host.closest('[role="tabpanel"]')?.id ?? null : null;
+    const panel = host.closest('[data-carousel-item][hidden], [data-carousel-item][inert], [role="tabpanel"][hidden], [role="tabpanel"][inert]');
+    const panelId = panel?.id ?? null;
+    const carouselOwnerId = panel?.matches('[data-carousel-item]') ? (panel.closest('[data-carousel]')?.id ?? null) : null;
+    const tabPanelId = panel?.matches('[role="tabpanel"]') ? panel.id : null;
     const key = panelId ? [overlayId, screenId ?? '', panelId].join('::') : overlayId;
     if (!out.has(key)) out.set(key, []);
     out.get(key).push({ domId, overlayId,
@@ -4278,6 +4277,13 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
           // 定位与 aria-expanded 标注，空 opener 属滥用入口。
           const openerId = group.rows.find((row) => row.openerId)?.openerId ?? null;
           const chain = group.rows.find((row) => row.chain?.length)?.chain ?? null;
+          const panelRow = group.rows.find((row) => row.panelId) ?? null;
+          const panelId = panelRow?.panelId ?? null;
+          // 隐藏面板在非当前屏时，即使所属弹层也要先切屏，避免祖先屏 inert 导致面板无法激活。
+          if (panelId && panelRow.screenId && currentScreen !== panelRow.screenId) {
+            await showScreen(page, end, panelRow.screenId);
+            currentScreen = panelRow.screenId;
+          }
           if (group.overlayId) opened = await page.evaluate(({ overlayId, openerId, chain }) => {
             const node = document.getElementById(overlayId);
             const opener = openerId ? document.getElementById(openerId) : null;
@@ -4285,15 +4291,9 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
             window.dispatchEvent(new CustomEvent('onepage-audit-open-overlay', { detail: { overlayId, openerId, chain } }));
             return Boolean(node && !node.hidden);
           }, { overlayId: group.overlayId, openerId, chain }).catch(() => false);
-          const panelRow = group.rows.find((row) => row.panelId) ?? null;
-          const panelId = panelRow?.panelId ?? null;
           let panelActivated = true;
           let panelRestore = null;
           if (panelId) {
-            if (!group.overlayId && panelRow.screenId && currentScreen !== panelRow.screenId) {
-              await showScreen(page, end, panelRow.screenId);
-              currentScreen = panelRow.screenId;
-            }
             panelRestore = await page.evaluate(shapePanelRestoreTarget,
               { targetEnd: end, targetPanelId: panelId, carouselOwnerId: panelRow.carouselOwnerId, tabPanelId: panelRow.tabPanelId });
             if (panelRow.tabPanelId) {
