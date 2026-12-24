@@ -1056,8 +1056,11 @@ test('声明式宿主纯 Node：page/modal/list 无 bindings/action 只登记请
   assert.deepEqual(fromProved.issues, []);
   assert.equal(fromProved.claims.length, 2);
   // 直接调用模型未传 dataContract 时，仍按 C2 实际渲染的 owner 投影识别声明式状态面
-  const inferred = buildRotationExpectations({ inventory: page.inventory, end: 'mobile',
-    metaNodes: pageBuilt.trace.nodes, assets: [], viewport, baseLanguage: 'cn' });
+  const inferredFixture = makeDeclaredOwnersFixture({ ownerIds: ['btnA'], axisOptions: ['on', 'off'] });
+  const inferredBuilt = buildPage({ baseLanguage: 'cn', ends: ['mobile'], manifest: { fonts: [font], assets: [] }, pairing: {},
+    inventories: { mobile: inferredFixture.inventory }, dataContract: inferredFixture.dataContract });
+  const inferred = buildRotationExpectations({ inventory: inferredFixture.inventory, end: 'mobile',
+    metaNodes: inferredBuilt.trace.nodes, assets: [], viewport, baseLanguage: 'cn' });
   assert.deepEqual(inferred.issues, []);
   assert.equal(inferred.byDom.size, 2);
   assert.equal(inferred.claims.length, 2);

@@ -1945,6 +1945,7 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
   const occurrenceList = new Map();
   const occurrenceByOwnerDom = new Map();
   const rootOccurrenceIds = new Set();
+  const occurrencesForOwner = (owner) => occurrenceList.get(geometryKey(owner)) ?? [];
   const addOccurrence = (occurrence) => {
     const ownerKey = geometryKey(occurrence.owner);
     const list = occurrenceList.get(ownerKey) ?? [];
@@ -2012,7 +2013,6 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
     addOccurrence(occurrence);
     expandOccurrence(occurrence, new Set());
   }
-  const occurrencesForOwner = (owner) => occurrenceList.get(geometryKey(owner)) ?? [];
   const mirrorNodeForOccurrence = (occurrence) => {
     if (!occurrence?.parent) return null;
     const matches = [];
