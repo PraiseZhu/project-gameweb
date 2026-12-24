@@ -277,29 +277,20 @@ export function buildGeometryIndex(input) {
   return index;
 }
 
-// 组件实例文本的独立世界变换：owner 世界线性 × inverse(variantRoot 世界线性) × master 世界线性，
-// 将 master 中心相对 variant 根的偏移绕 owner 中心变换，投影局部四角得到实例 AABB 与原点。
-export function instanceTextWorld({ ownerWorld, ownerSize, variantWorld, variantSize, masterWorld, masterSize }) {
+// 组件实例文本的独立世界变换：完整仿射 O * inv(V) * M（含平移），
+// 再投影 master 本地中心及四角得到世界变换、包围盒与有序四角；文本局部尺寸不变。
+// 零角且尺寸不等时局部原点对齐 owner.x + master.x - variant.x，不按尺寸差居中或缩放。
+export function instanceTextWorld({ ownerWorld, variantWorld, masterWorld, masterSize }) {
   for (const [name, world] of [['owner', ownerWorld], ['variant', variantWorld], ['master', masterWorld]]) {
     if (!world || ![world.a, world.b, world.c, world.d, world.e, world.f].every(finite)) fail(name + ' 世界变换非有限');
   }
-  for (const [name, size] of [['owner', ownerSize], ['variant', variantSize], ['master', masterSize]]) {
-    if (!size || !finite(size.w) || !finite(size.h) || size.w <= 0 || size.h <= 0) fail(name + ' 尺寸无效');
+  if (!masterSize || !finite(masterSize.w) || !finite(masterSize.h) || masterSize.w <= 0 || masterSize.h <= 0) {
+    fail('master 尺寸无效');
   }
-  const ownerCenter = applyAffine(ownerWorld, ownerSize.w / 2, ownerSize.h / 2);
-  const variantCenter = applyAffine(variantWorld, variantSize.w / 2, variantSize.h / 2);
-  const masterCenter = applyAffine(masterWorld, masterSize.w / 2, masterSize.h / 2);
-  const ownerLinear = { a: ownerWorld.a, b: ownerWorld.b, c: ownerWorld.c, d: ownerWorld.d };
-  const variantLinear = { a: variantWorld.a, b: variantWorld.b, c: variantWorld.c, d: variantWorld.d };
-  const masterLinear = { a: masterWorld.a, b: masterWorld.b, c: masterWorld.c, d: masterWorld.d };
-  const variantInverse = invertAffine({ ...variantLinear, e: 0, f: 0 });
-  const linear = multiplyLinear(ownerLinear, multiplyLinear(variantInverse, masterLinear));
-  const offset = { x: masterCenter.x - variantCenter.x, y: masterCenter.y - variantCenter.y };
-  const rotated = applyLinear(ownerLinear, offset.x, offset.y);
-  const center = { x: ownerCenter.x + rotated.x, y: ownerCenter.y + rotated.y };
-  const mappedHalf = applyLinear(linear, masterSize.w / 2, masterSize.h / 2);
-  const world = { ...linear, e: center.x - mappedHalf.x, f: center.y - mappedHalf.y };
+  const world = multiplyAffine(ownerWorld, multiplyAffine(invertAffine(variantWorld), masterWorld));
+  const linear = { a: world.a, b: world.b, c: world.c, d: world.d };
   const corners = localCorners(masterSize).map((point) => applyAffine(world, point.x, point.y));
+  const center = applyAffine(world, masterSize.w / 2, masterSize.h / 2);
   const xs = corners.map((point) => point.x);
   const ys = corners.map((point) => point.y);
   const minX = Math.min(...xs), minY = Math.min(...ys);
