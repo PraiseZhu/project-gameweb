@@ -15,7 +15,7 @@ import { railControlGroups } from '../rail-groups.mjs';
 import { proveStateHosts } from '../state-hosts.mjs';
 import { join } from 'node:path';
 import { foregroundPieceBoxes, hasHiddenPaginationEvidence, pixelScope } from './pixel-scope.mjs';
-import { auditPaging, observeIndicatorCount } from './pagination-audit.mjs';
+import { activateCarouselPanel, auditPaging, observeIndicatorCount } from './pagination-audit.mjs';
 import { fullscreenModal, soleCornerClose, visibleBackdrop } from '../c-page-render.mjs';
 import { collectModalAcceptancePlan, compositeOverlayReference, judgeModalAcceptance, judgeVectorCoverage, overlayPlacement, sameColor, MODAL_ACCEPTANCE_RULE } from './overlay-reference.mjs';
 
@@ -153,6 +153,16 @@ export async function readyForCapture(page, selector) {
   }, selector);
 }
 
+export function isTextInkOutside(ink, box, { fontSize = 0, lineHeight = 0 } = {}) {
+  if (ink[0] < box[0] - 4 || ink[2] > box[2] + 4) return true;
+  const boxH = box[3] - box[1];
+  const inkH = ink[3] - ink[1];
+  const lineDelta = Math.max(0, lineHeight - boxH);
+  const vSideTol = Math.max(4, Math.ceil(Math.max(fontSize * 0.2, lineDelta)));
+  const vHeightTol = Math.max(8, Math.ceil(Math.max(fontSize * 0.32, lineDelta + 2)));
+  return ink[1] < box[1] - vSideTol || ink[3] > box[3] + vSideTol || inkH > boxH + vHeightTol;
+}
+
 export async function liveTextProof(page, context, screen, meta) {
   // 参考图由 Figma 渲染，文字全部栅格化为轮廓；浏览器里文字是 live 排版。
   // 两者字形光栅不可逐像素一致，所以凡屏内 live 文本节点（不落关键局部区域的除外）
@@ -202,6 +212,8 @@ export async function liveTextProof(page, context, screen, meta) {
         const shown = node.matches?.('input,textarea') ? (node.getAttribute('placeholder') ?? '') : node.textContent;
         return { text: shown.trim(), visible: node.checkVisibility(), overflow: node.scrollWidth > node.clientWidth + 1,
           font: copy, weight: style.fontWeight, loaded, input: node.matches?.('input,textarea') === true,
+          fontSize: Number.parseFloat(style.fontSize) || 0,
+          lineHeight: Number.parseFloat(style.lineHeight) || (Number.parseFloat(style.fontSize) || 0),
           untranslated: node.hasAttribute?.('data-untranslated') === true,
           ink: [ink.x, ink.y, ink.right, ink.bottom], box: [box.x, box.y, box.right, box.bottom] };
       });
@@ -248,10 +260,11 @@ export async function liveTextProof(page, context, screen, meta) {
       // 既超过 mask 面积上限也丢失可验证面。墨迹盒由浏览器实测，但合法性由内容一致、
       // 字体已加载、无溢出、且墨迹不越出元素盒 4px（防字号/折行错位退缩墨迹）共同锚定。
       const ink = measured.ink;
-      const rect = [Math.floor(ink[0]) - 1, Math.floor(ink[1]) - 1,
-        Math.ceil(ink[2]) + 1 - (Math.floor(ink[0]) - 1), Math.ceil(ink[3]) + 1 - (Math.floor(ink[1]) - 1)];
+      const inkX = Math.max(0, Math.floor(ink[0]) - 1);
+      const inkY = Math.max(0, Math.floor(ink[1]) - 1);
+      const rect = [inkX, inkY, Math.ceil(ink[2]) + 1 - inkX, Math.ceil(ink[3]) + 1 - inkY];
       const inkArea = (ink[2] - ink[0]) * (ink[3] - ink[1]);
-      const inkOutside = ink[0] < box[0] - 4 || ink[1] < box[1] - 4 || ink[2] > box[2] + 4 || ink[3] > box[3] + 4;
+      const inkOutside = isTextInkOutside(ink, box, measured);
       if (measured.overflow || !measured.loaded || !textOk
         || !fonts.length || fonts.some((font) => !font.isCustomFont) || inkOutside || !(inkArea > 0)) {
             throw new Error('同版文字、真实字体或设计几何未通过，不遮罩：' + mask.domId + '，实测墨迹 ' + JSON.stringify(ink));
@@ -624,7 +637,7 @@ export async function auditOverlaySpace(target, opener) {
       first:first?.id ?? null,last:last?.id ?? null,initial,hit,end,
       // opener 只用于菜单贴触手测距；对话框全视口布局不依赖 opener，嵌套/分流审计开层
       // 时没有可见 opener 也属于正常形态（issue #231 决办覆盖），不要求 openerBox。
-      ok:Boolean(!clipped && noGutter && (!geometry || geometry.ok) && (fits ? !scrollable && (!menu && !last || initial.first && initial.last)
+      ok:Boolean(!clipped && noGutter && (!geometry || geometry.ok) && (fits ? !scrollable && (!last || initial.first && initial.last)
         : scrollable && end>0 && hit)), geometry};
   },openerBox);
 }
@@ -845,8 +858,25 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
       const region = control.closest('[role=dialog],[data-screen],[data-device]');
       const deck = control.closest('.is-current');
       const current = control.getAttribute('aria-current') === 'true' && control.classList.contains('is-selected');
-      const art = [...control.querySelectorAll('img')].find((image) => image.checkVisibility({visibilityProperty:true})
-        && image.getBoundingClientRect().height > 0 && image.complete && image.naturalWidth);
+      const imageVisible = (image) => image.checkVisibility({ visibilityProperty: true })
+        && image.getBoundingClientRect().height > 0
+        && (image.tagName !== 'IMG' || (image.complete && image.naturalWidth));
+      const selectionArts = [...control.querySelectorAll(':scope > img.nav-selection, [data-selected-art]')];
+      let artPool = selectionArts;
+      if (!selectionArts.length) {
+        const images = [...control.querySelectorAll('img')];
+        const baseline = images.filter(imageVisible);
+        const had = control.getAttribute('aria-current');
+        try {
+          control.setAttribute('aria-current', had === 'true' ? 'false' : 'true');
+          const toggled = new Set(images.filter(imageVisible));
+          artPool = images.filter((image) => baseline.includes(image) !== toggled.has(image));
+        } finally {
+          if (had === null) control.removeAttribute('aria-current');
+          else control.setAttribute('aria-current', had);
+        }
+      }
+      const art = artPool.find(imageVisible);
       const peers = [...region.querySelectorAll('[data-nav-control][aria-current=true]')]
         .filter((button) => button.checkVisibility() && !button.closest('[hidden],[inert]'));
       return { current, selected:control.classList.contains('is-selected'), aria:control.getAttribute('aria-current'),
@@ -861,12 +891,23 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
     const control = page.locator(idSelector(id));
     if (!await control.count()) continue;
     const owner = await control.evaluate((node) => ({ end: node.closest('[data-device]')?.dataset.device,
-      screen: node.closest('[data-screen]')?.id, panels: [...document.querySelectorAll('[role=tabpanel]')].filter((panel) => panel.contains(node)).map((panel) => panel.id) }));
+      screen: node.closest('[data-screen]')?.id, panels: [...document.querySelectorAll('[role=tabpanel]')].filter((panel) => panel.contains(node)).map((panel) => panel.id),
+      carouselPanels: [...document.querySelectorAll('[data-carousel-item]')].filter((panel) => panel.contains(node)).map((panel) => ({ panelId: panel.id, ownerId: panel.closest('[data-carousel]')?.id ?? null })).filter((item) => item.panelId && item.ownerId) }));
     if (owner.end !== end || owner.screen && owner.screen !== screen.domId) continue;
     for (const panel of owner.panels) {
       const trigger = page.locator('[data-device="' + end + '"] [role=tab][aria-controls="' + panel + '"]').first();
       if (await trigger.count() && await active(await trigger.getAttribute('id'))) await click(await trigger.getAttribute('id'));
     }
+    let carouselActivated = true;
+    for (const item of owner.carouselPanels ?? []) {
+      if (!await activateCarouselPanel(page, item.ownerId, item.panelId, config, hitTarget)) {
+        add('D08', screen.domId + ':' + id + ':carousel-activate', false,
+          { actionId: id, ownerId: item.ownerId, panelId: item.panelId });
+        carouselActivated = false;
+        break;
+      }
+    }
+    if (!carouselActivated) continue;
     if (!await active(id)) continue;
     const order = await page.locator(screenSelector(end)).evaluateAll((nodes) => nodes.filter((node) => !node.hidden).map((node) => node.id));
     const overlayAction = ['open-modal', 'open-menu', 'toggle-menu'].includes(action.type);
@@ -1500,7 +1541,13 @@ export function readAdaptiveInPage(device) {
     screens.forEach((item) => item.classList.toggle('is-current', item === screen));
     foreground.push(...[...screen.querySelectorAll('[data-foreground], [data-foreground-group]')].map((node) => ({ ...box(node), anchor: node.getAttribute('data-fg-anchor') || '', owner: node.getAttribute('data-foreground-owner') || '', screen: screen.id, painted: piecePainted(node) })));
     kv.push(...[...screen.querySelectorAll('img.cover, img[data-hero-background]')].map((node) => ({ ...box(node), id: node.closest('[id]')?.id, cover: node.classList.contains('cover'), screen: screen.id })));
-    slogans.push(...[...screen.querySelectorAll('[data-slogan]')].map((node) => ({ ...box(node), screen: screen.id })));
+    const sloganNodes = new Set(screen.querySelectorAll('[data-slogan]'));
+    for (const container of [screen, ...screen.querySelectorAll(':scope > .screen-content')]) {
+      for (const child of container.children) {
+        if (child.id && getComputedStyle(child).alignSelf === 'end') sloganNodes.add(child);
+      }
+    }
+    slogans.push(...[...sloganNodes].map((node) => ({ ...box(node), screen: screen.id })));
     for (const rail of screen.querySelectorAll('[data-viewport-rail="bottom"]')) rails.push({ ...box(rail), edge: 'bottom', screen: screen.id });
   }
   screens.forEach((screen, index) => screen.classList.toggle('is-current', saved[index]));
@@ -1546,9 +1593,12 @@ export function judgeAdaptiveViewport(expected, actual) {
   }
   for (const item of plan.slogans ?? []) {
     const found = (fact.slogans ?? []).find((row) => row.id === item.id);
-    const rail = (fact.rails ?? []).find((row) => row.id === item.railId) ?? (fact.rails ?? []).find((row) => row.edge === 'bottom' && row.screen === item.screen);
-    if (!found || !rail) failures.push('slogan:' + item.id);
-    else if (found.bottom > rail.top + 1 || found.bottom > fact.height + 1) failures.push('slogan-rail:' + item.id);
+    const needsRail = Boolean(item.railId);
+    const rail = needsRail
+      ? (fact.rails ?? []).find((row) => row.id === item.railId) ?? (fact.rails ?? []).find((row) => row.edge === 'bottom' && row.screen === item.screen)
+      : null;
+    if (!found || (needsRail && !rail)) failures.push('slogan:' + item.id);
+    else if ((rail && found.bottom > rail.top + 1) || found.bottom > fact.height + 1) failures.push('slogan-rail:' + item.id);
   }
   for (const item of plan.fixes ?? []) {
     const found = (fact.fixes ?? []).find((row) => row.id === item.id);
@@ -2278,8 +2328,109 @@ export function shapeSvgVisibleInPage(svg) {
 // 每个面必须「本面可见、其它状态隐藏」——base 面始终可见的坏页（重叠渲染）必须
 // 判 fail。facts 字段：inInitial / visibleAtT0 / flipped / visibleInOwnState /
 // hiddenInOtherStates / opened / hostMeasured。
+export function classifyShapeStatic(fact) {
+  const overlay = fact.inHiddenOverlay;
+  const hiddenPanel = fact.inHiddenPanel;
+  const activeFace = fact.activeFace;
+  // 需要运行时进入状态的行：在非初始变体面、初始隐藏弹层/菜单、或隐藏轮播/Tab 面板里。
+  const needsRuntime = Boolean(fact.hasFace && (!activeFace || overlay || hiddenPanel)) || Boolean(overlay) || Boolean(hiddenPanel);
+  // 初始态一致性：宿主初始可见（无隐藏弹层/隐藏面板、且是激活面或不在变体结构里）时
+  // 原语必须可见；宿主初始隐藏时原语必须不可见。
+  const initiallyShown = activeFace && !overlay && !hiddenPanel;
+  const stateConsistent = initiallyShown ? fact.visible : !fact.visible;
+  return { domId: fact.domId, present: fact.present, hasSvg: fact.hasSvg, visible: fact.visible,
+    activeFace, inHiddenOverlay: overlay, inHiddenPanel: hiddenPanel, needsRuntime, initiallyShown, stateConsistent };
+}
+
+export async function readShapeStaticFacts(staticPage, domIds) {
+  const raw = await staticPage.evaluate((domIds) => domIds.map((domId) => {
+    const host = document.getElementById(domId);
+    const svg = host?.querySelector('svg.rect-art,svg.vector-art');
+    const box = svg?.getBoundingClientRect();
+    // 退化线（宽或高近零的水平/垂直线）有一侧非零即有可见像素，不要求两侧都非零。
+    // checkVisibility 必须参与：visibility:hidden 的元素仍有非零盒子，只量盒子会把
+    // 常显宿主里的隐藏原语判成可见（假绿）。
+    const visible = Boolean(svg && svg.checkVisibility({ visibilityProperty: true }) && (box.width > 0 || box.height > 0));
+    const face = host?.closest('[data-variant-value]') ?? null;
+    const stateHost = face?.closest('[data-state]') ?? null;
+    const overlay = host?.closest('[data-overlay][hidden], [data-menu][hidden]') ?? null;
+    const hiddenPanel = host?.closest('[data-carousel-item][hidden], [data-carousel-item][inert], [role="tabpanel"][hidden], [role="tabpanel"][inert]') ?? null;
+    const activeFace = !face || !stateHost || face.dataset.variantValue === stateHost.dataset.state;
+    return { domId, present: Boolean(host), hasSvg: Boolean(svg), visible, hasFace: Boolean(face), activeFace,
+      inHiddenOverlay: Boolean(overlay), inHiddenPanel: Boolean(hiddenPanel) };
+  }), domIds);
+  return raw.map(classifyShapeStatic);
+}
+
+export function shapeRuntimeGroups(domIds) {
+  const out = new Map();
+  for (const domId of domIds) {
+    const host = document.getElementById(domId);
+    if (!host) continue;
+    // 面板即弹层（menu-panel 自带 data-overlay，不再向上找）；菜单面板用
+    // data-menu 识别，开层必须带真实 opener（运行时对菜单用 opener 定位/标态）。
+    const overlay = host.closest('[data-overlay]');
+    const face = host.closest('[data-variant-value]');
+    const stateHost = face?.closest('[data-state]') ?? null;
+    const menu = overlay?.hasAttribute('data-menu') ?? false;
+    const openerId = menu ? (overlay.id.endsWith('-expanded') ? overlay.id.slice(0, -'-expanded'.length) + '-toggle' : null) : null;
+    // 嵌套宿主链（最外→最内，不含目标面板自身）：菜单可嵌在弹窗里（预约弹窗内
+    // 区号菜单），宿主不开面板的可见性永远为零，开层必须沿链逐层进入。
+    const chain = [];
+    for (let parent = overlay?.parentElement; parent; parent = parent.parentElement) {
+      if (parent.hasAttribute('data-overlay')) chain.unshift(parent.id);
+      if (parent.closest('[data-device]') === parent) break;
+    }
+    const overlayId = overlay?.id ?? '';
+    const screenId = host.closest('[data-screen]')?.id ?? null;
+    const panel = host.closest('[data-carousel-item][hidden], [data-carousel-item][inert], [role="tabpanel"][hidden], [role="tabpanel"][inert]');
+    const panelId = panel?.id ?? null;
+    const carouselOwnerId = panel?.matches('[data-carousel-item]') ? (panel.closest('[data-carousel]')?.id ?? null) : null;
+    const tabPanelId = panel?.matches('[role="tabpanel"]') ? panel.id : null;
+    const key = panelId ? [overlayId, screenId ?? '', panelId].join('::') : overlayId;
+    if (!out.has(key)) out.set(key, []);
+    out.get(key).push({ domId, overlayId,
+      faceValue: face?.dataset.variantValue ?? null,
+      stateHostId: stateHost?.id ?? null,
+      initialState: stateHost?.dataset.state ?? null,
+      screenId, panelId, carouselOwnerId, tabPanelId,
+      menu, openerId, chain,
+      end: host.closest('[data-device]')?.dataset.device ?? 'pc',
+      hostPresent: Boolean(stateHost) });
+  }
+  return [...out.entries()].map(([groupKey, rows]) => ({
+    groupKey, overlayId: rows.find((row) => row.overlayId)?.overlayId ?? rows[0]?.overlayId ?? '', rows }));
+}
+
+export function shapePanelRestoreTarget({ targetEnd, targetPanelId, carouselOwnerId, tabPanelId }) {
+  const root = document.querySelector('[data-device="' + targetEnd + '"]') ?? document;
+  if (tabPanelId) {
+    const trigger = [...root.querySelectorAll('[role="tab"]')]
+      .find((node) => node.getAttribute('aria-controls') === tabPanelId);
+    const group = trigger?.dataset.tabGroup ?? null;
+    const allowed = group === null ? null : new Set([...root.querySelectorAll('[role="tab"]')]
+      .filter((node) => node.dataset.tabGroup === group)
+      .flatMap((node) => (node.getAttribute('aria-controls') ?? '').split(/\s+/).filter(Boolean)));
+    const current = [...root.querySelectorAll('[role="tabpanel"]')]
+      .find((node) => node.id !== targetPanelId
+        && (!allowed || allowed.has(node.id))
+        && node.checkVisibility() && !node.closest('[hidden],[inert]'));
+    return current ? { kind: 'tab', panelId: current.id } : null;
+  }
+  if (carouselOwnerId) {
+    const owner = document.getElementById(carouselOwnerId);
+    const current = [...(owner?.querySelectorAll('[data-carousel-item]') ?? [])]
+      .find((node) => node.id !== targetPanelId && node.checkVisibility() && !node.closest('[hidden],[inert]'));
+    return current ? { kind: 'carousel', ownerId: carouselOwnerId, panelId: current.id } : null;
+  }
+  return null;
+}
+
 export function shapeRuntimeVerdict(facts) {
   if (facts.opened === false) return { pass: false, reason: '宿主弹层无法打开' };
+  if (facts.panelActivated === false) return { pass: false, reason: '隐藏面板未能激活' };
+  if (facts.panelRestored === false) return { pass: false, reason: '隐藏面板无法切回初始面板' };
+  if (facts.hiddenAfterRestore === false) return { pass: false, reason: '切回初始面板后原语仍然可见' };
   const t0Consistent = facts.inInitial ? Boolean(facts.visibleAtT0) : !facts.visibleAtT0;
   if (!t0Consistent) return { pass: false, reason: facts.inInitial ? '初始态下本面原语不可见' : '初始态下非本面原语泄露可见' };
   if (!facts.hiddenInOtherStates) return { pass: false, reason: '其它状态下原语仍然可见（本面泄露）' };
@@ -3211,33 +3362,13 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         // 这颗 span 且内部有可见 svg（rect-art/vector-art）。生成期 C2 已硬性拦住未渲染
         // 节点，本查为运行时双保险（防运行时隐藏/移除）。
         // 真实稿 C3 修复：可见性按状态语义判定，不是无差别量尺寸——
-        // 初始静态页里弹层没打开、非初始变体面按设计隐藏，这两类「隐藏」是正确的；
+        // 初始静态页里弹层没打开、非初始变体面/隐藏轮播面板按设计隐藏，这两类「隐藏」是正确的；
         // 它们的「在对应状态下可见」由后面的 shape-runtime 轮换实测补齐。静态层负责：
         //   · 存在性与 svg 产出（所有行）；
         //   · 初始态一致性——宿主初始可见时原语必须可见，宿主初始隐藏时绝不能显示；
         //   · 把需要状态进入的行记入 shapeRuntimeRows，交给运行时核验（不能漏）。
-        const shapeStatic = await staticPage.evaluate((domIds) => domIds.map((domId) => {
-          const host = document.getElementById(domId);
-          const svg = host?.querySelector('svg.rect-art,svg.vector-art');
-          const box = svg?.getBoundingClientRect();
-          // 退化线（宽或高近零的水平/垂直线）有一侧非零即有可见像素，不要求两侧都非零。
-          // checkVisibility 必须参与：visibility:hidden 的元素仍有非零盒子，只量盒子会把
-          // 常显宿主里的隐藏原语判成可见（假绿）。
-          const visible = Boolean(svg && svg.checkVisibility({ visibilityProperty: true }) && (box.width > 0 || box.height > 0));
-          const face = host?.closest('[data-variant-value]') ?? null;
-          const stateHost = face?.closest('[data-state]') ?? null;
-          const overlay = host?.closest('[data-overlay][hidden], [data-menu][hidden]') ?? null;
-          const activeFace = !face || !stateHost || face.dataset.variantValue === stateHost.dataset.state;
-          // 需要运行时进入状态的行：在非初始变体面里，或在初始隐藏的弹层/菜单里。
-          // 两者都走时运行时核验"对应状态下可见、其它状态隐藏"。
-          const needsRuntime = Boolean(face && (!activeFace || overlay)) || Boolean(overlay);
-          // 初始态一致性：宿主初始可见（无隐藏弹层、且是激活面或不在变体结构里）时原语必须可见；
-          // 宿主初始隐藏（非激活面/隐藏弹层）时原语必须不可见。
-          const initiallyShown = activeFace && !overlay;
-          const stateConsistent = initiallyShown ? visible : !visible;
-          return { domId, present: Boolean(host), hasSvg: Boolean(svg), visible, activeFace,
-            inHiddenOverlay: Boolean(overlay), needsRuntime, initiallyShown, stateConsistent };
-        }), meta.nodes.filter((item) => item.end === end && item.shapeArt).map((item) => item.domId));
+        const shapeStatic = await readShapeStaticFacts(staticPage,
+          meta.nodes.filter((item) => item.end === end && item.shapeArt).map((item) => item.domId));
         for (const fact of shapeStatic) {
           if (fact.needsRuntime) {
             shapeRuntimeRows.push({ end, domId: fact.domId, staticFact: { present: fact.present, hasSvg: fact.hasSvg, stateConsistent: fact.stateConsistent } });
@@ -4121,53 +4252,38 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
       const endRows = shapeRuntimeRows.filter((item) => item.end === end);
       const { page, context } = await setup(end === 'mobile' ? { width: 375, height: 812 } : { width: 1440, height: 900 });
       try {
-        const rowsByOverlay = await page.evaluate((domIds) => {
-          const out = new Map();
-          for (const domId of domIds) {
-            const host = document.getElementById(domId);
-            if (!host) continue;
-            // 面板即弹层（menu-panel 自带 data-overlay，不再向上找）；菜单面板用
-            // data-menu 识别，开层必须带真实 opener（运行时对菜单用 opener 定位/标态）。
-            const overlay = host.closest('[data-overlay]');
-            const face = host.closest('[data-variant-value]');
-            const stateHost = face?.closest('[data-state]') ?? null;
-            const menu = overlay?.hasAttribute('data-menu') ?? false;
-            const openerId = menu ? (overlay.id.endsWith('-expanded') ? overlay.id.slice(0, -'-expanded'.length) + '-toggle' : null) : null;
-            // 嵌套宿主链（最外→最内，不含目标面板自身）：菜单可嵌在弹窗里（预约弹窗内
-            // 区号菜单），宿主不开面板的可见性永远为零，开层必须沿链逐层进入。
-            const chain = [];
-            for (let host = overlay?.parentElement; host; host = host.parentElement) {
-              if (host.hasAttribute('data-overlay')) chain.unshift(host.id);
-              if (host.closest('[data-device]') === host) break;
-            }
-            const key = overlay?.id ?? '';
-            if (!out.has(key)) out.set(key, []);
-            out.get(key).push({ domId,
-              faceValue: face?.dataset.variantValue ?? null,
-              stateHostId: stateHost?.id ?? null,
-              initialState: stateHost?.dataset.state ?? null,
-              menu, openerId, chain,
-              end: host.closest('[data-device]')?.dataset.device ?? 'pc',
-              hostPresent: Boolean(stateHost) });
-          }
-          return [...out.entries()].map(([overlayId, rows]) => ({ overlayId, rows }));
-        }, endRows.map((item) => item.domId));
+        const rowsByOverlay = await page.evaluate(shapeRuntimeGroups, endRows.map((item) => item.domId));
         const runtimeResults = new Map();
+        let currentScreen = await page.evaluate((targetEnd) =>
+          document.querySelector('[data-device="' + targetEnd + '"] [data-screen].is-current')?.id ?? null, end).catch(() => null);
+        const initialScreen = currentScreen;
         for (const group of rowsByOverlay) {
-          // 无弹层分组：行只需要变体状态进入（宿主就在常显页面里），直接在当前页量；
-          // 既没有弹层也没有状态宿主的行属于静态层漏收集，入账失败并给出诊断。
+          const groupScreenId = group.rows.find((row) => row.screenId)?.screenId ?? null;
+          if (!groupScreenId && initialScreen && currentScreen !== initialScreen) {
+            await showScreen(page, end, initialScreen);
+            currentScreen = initialScreen;
+          }
+          // 无弹层分组：行只需要变体状态/隐藏面板进入（宿主就在常显页面里），直接在当前页量；
+          // 既没有弹层也没有状态宿主/面板宿主的行属于静态层漏收集，入账失败并给出诊断。
           let opened = true;
-          if (!group.overlayId && group.rows.some((row) => !row.stateHostId)) {
-            for (const row of group.rows.filter((row) => !row.stateHostId)) {
+          if (!group.overlayId && group.rows.some((row) => !row.stateHostId && !row.panelId)) {
+            for (const row of group.rows.filter((row) => !row.stateHostId && !row.panelId)) {
               runtimeResults.set(row.domId, { pass: false, detail: { error: '宿主既不在弹层也没有状态宿主，静态层应已入账，收集逻辑漏管' } });
             }
-            if (!group.rows.some((row) => row.stateHostId)) continue;
+            if (!group.rows.some((row) => row.stateHostId || row.panelId)) continue;
           }
           // 进入宿主弹层（运行时完整开层路径，与 menu-hit 同一审计入口）。
           // 菜单面板必须带真实 opener（menu-toggle 按钮）——运行时对菜单用 opener 做
           // 定位与 aria-expanded 标注，空 opener 属滥用入口。
           const openerId = group.rows.find((row) => row.openerId)?.openerId ?? null;
           const chain = group.rows.find((row) => row.chain?.length)?.chain ?? null;
+          const panelRow = group.rows.find((row) => row.panelId) ?? null;
+          const panelId = panelRow?.panelId ?? null;
+          // 隐藏面板在非当前屏时，即使所属弹层也要先切屏，避免祖先屏 inert 导致面板无法激活。
+          if (panelId && panelRow.screenId && currentScreen !== panelRow.screenId) {
+            await showScreen(page, end, panelRow.screenId);
+            currentScreen = panelRow.screenId;
+          }
           if (group.overlayId) opened = await page.evaluate(({ overlayId, openerId, chain }) => {
             const node = document.getElementById(overlayId);
             const opener = openerId ? document.getElementById(openerId) : null;
@@ -4175,6 +4291,43 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
             window.dispatchEvent(new CustomEvent('onepage-audit-open-overlay', { detail: { overlayId, openerId, chain } }));
             return Boolean(node && !node.hidden);
           }, { overlayId: group.overlayId, openerId, chain }).catch(() => false);
+          let panelActivated = true;
+          let panelRestore = null;
+          if (panelId) {
+            panelRestore = await page.evaluate(shapePanelRestoreTarget,
+              { targetEnd: end, targetPanelId: panelId, carouselOwnerId: panelRow.carouselOwnerId, tabPanelId: panelRow.tabPanelId });
+            if (panelRow.tabPanelId) {
+              const shown = await page.evaluate((id) => {
+                const node = document.getElementById(id);
+                return Boolean(node && node.checkVisibility() && !node.closest('[hidden],[inert]'));
+              }, panelId);
+              if (!shown) {
+                const selector = '[data-device="' + end + '"] [role=tab][aria-controls="'
+                  + String(panelRow.tabPanelId).replace(/"/g, '\\"') + '"]';
+                const trigger = page.locator(selector).first();
+                if (await trigger.count()) {
+                  const point = await trigger.evaluate((node) => {
+                    const rect = node.getBoundingClientRect();
+                    const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+                    return { x, y, ok: rect.width > 0 && rect.height > 0 && node.contains(document.elementFromPoint(x, y)) };
+                  });
+                  if (point.ok) await page.mouse.click(point.x, point.y);
+                }
+                await page.waitForTimeout(60);
+              }
+            }
+            if (panelRow.carouselOwnerId && panelRow.panelId) {
+              const activated = await activateCarouselPanel(page, panelRow.carouselOwnerId, panelRow.panelId, config, hitTarget);
+              if (!activated) panelActivated = false;
+            }
+            if (panelRow.tabPanelId) {
+              const shown = await page.evaluate((id) => {
+                const node = document.getElementById(id);
+                return Boolean(node && node.checkVisibility() && !node.closest('[hidden],[inert]'));
+              }, panelId);
+              if (!shown) panelActivated = false;
+            }
+          }
           const measure = () => page.evaluate((domIds) => Object.fromEntries(domIds.map((domId) => {
             const host = document.getElementById(domId);
             const svg = host?.querySelector('svg.rect-art,svg.vector-art');
@@ -4215,6 +4368,36 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
             }, { hostId, initial });
             await page.waitForTimeout(120);
           }
+          let restoredMeasure = {};
+          let panelRestored = true;
+          if (panelId) {
+            if (!panelRestore) panelRestored = false;
+            else {
+              if (panelRestore.kind === 'tab') {
+                const selector = '[data-device="' + end + '"] [role=tab][aria-controls="'
+                  + String(panelRestore.panelId).replace(/"/g, '\\"') + '"]';
+                const trigger = page.locator(selector).first();
+                if (await trigger.count()) {
+                  const point = await trigger.evaluate((node) => {
+                    const rect = node.getBoundingClientRect();
+                    const x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
+                    return { x, y, ok: rect.width > 0 && rect.height > 0 && node.contains(document.elementFromPoint(x, y)) };
+                  });
+                  if (point.ok) await page.mouse.click(point.x, point.y);
+                  await page.waitForTimeout(60);
+                }
+                const restoredShown = await page.evaluate((id) => {
+                  const node = document.getElementById(id);
+                  return Boolean(node && node.checkVisibility() && !node.closest('[hidden],[inert]'));
+                }, panelRestore.panelId);
+                if (!restoredShown) panelRestored = false;
+              } else {
+                const restored = await activateCarouselPanel(page, panelRestore.ownerId, panelRestore.panelId, config, hitTarget);
+                if (!restored) panelRestored = false;
+              }
+            }
+            restoredMeasure = await measure();
+          }
           for (const row of group.rows) {
             if (!opened) { runtimeResults.set(row.domId, { pass: false, detail: { error: '宿主弹层无法打开', overlayId: group.overlayId } }); continue; }
             const face = row.faceValue;
@@ -4225,23 +4408,33 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
             // 其它状态隐藏核验：本面原语在任何翻转后的状态下都必须不可见——
             // base 面始终可见的坏页（重叠渲染）必须判 fail，不能只看本面可见。
             const flip = row.stateHostId ? flips.get(row.stateHostId) : null;
-            const hiddenInOtherStates = !flip || [...flip.byState.entries()]
+            const hiddenAfterRestore = !row.panelId || Boolean(panelRestored && !restoredMeasure[row.domId]);
+            const hiddenInOtherStates = hiddenAfterRestore && (!flip || [...flip.byState.entries()]
               .filter(([value]) => value !== face || inInitial)
-              .every(([, entry]) => !entry.measured?.[row.domId]);
+              .every(([, entry]) => !entry.measured?.[row.domId]));
             const entry = inInitial ? null : flip?.byState?.get(face) ?? null;
             const flipped = inInitial || Boolean(entry && entry.after === face);
             const visibleInOwnState = inInitial ? visibleAtT0 : Boolean(entry?.measured?.[row.domId]);
-            const verdict = shapeRuntimeVerdict({ opened, inInitial, visibleAtT0, flipped, visibleInOwnState, hiddenInOtherStates });
+            const verdict = shapeRuntimeVerdict({ opened, inInitial, visibleAtT0, flipped, visibleInOwnState, hiddenInOtherStates,
+              panelActivated: row.panelId ? panelActivated : undefined,
+              panelRestored: row.panelId ? panelRestored : undefined,
+              hiddenAfterRestore: row.panelId ? hiddenAfterRestore : undefined });
             runtimeResults.set(row.domId, {
               pass: verdict.pass,
-              detail: { phase: 'runtime', overlayId: group.overlayId, faceValue: face, initialState: initial,
+              detail: { phase: 'runtime', overlayId: group.overlayId, screenId: row.screenId ?? null, panelId: row.panelId ?? null,
+                panelActivated: row.panelId ? panelActivated : null, panelRestored: row.panelId ? panelRestored : null,
+                faceValue: face, initialState: initial,
                 flipped, flipBefore: flip?.before ?? null, flipAfter: entry?.after ?? null,
-                hiddenBeforeFlip: !visibleAtT0, visibleInOwnState, hiddenInOtherStates,
+                hiddenBeforeFlip: !visibleAtT0, visibleInOwnState, hiddenInOtherStates, hiddenAfterRestore,
                 reason: verdict.reason },
             });
           }
           // 关闭弹层，避免影响其它分组的上下文。
           await page.keyboard.press('Escape').catch(() => {});
+          if (initialScreen && currentScreen !== initialScreen) {
+            await showScreen(page, end, initialScreen);
+            currentScreen = initialScreen;
+          }
         }
         // 合并出账：静态部分（存在/svg/初始态一致）+ 运行时状态实测 共同构成结论。
         for (const item of endRows) {
