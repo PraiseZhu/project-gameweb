@@ -3686,7 +3686,7 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
     await assertSnapshotStable(hiddenOwnVisSnap, 'ancestor hidden + own visibility hidden');
     await removeStyle('probe-hidden-vis-style');
     await restoreAttrs(hiddenAncestorSnap);
-    await restoreAncestorAttr(screenContentSelector, 'hidden', hiddenOrig);
+    await setAncestorAttr(screenContentSelector, 'hidden', hiddenOrig);
     assert.deepEqual(await snapshot(), baseline);
 
     // display:none：继承隐藏合法；活动面自身 opacity:0 / visibility:hidden 分别必须红
@@ -3724,7 +3724,7 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
     assert.deepEqual(out.verdict.failures, []);
     assert.equal(out.verdict.validPageKeys.size, 2);
     await assertSnapshotStable(deviceSnap, 'device hidden');
-    await restoreAncestorAttr(deviceSelector, 'hidden', deviceHiddenOrig);
+    await setAncestorAttr(deviceSelector, 'hidden', deviceHiddenOrig);
     assert.deepEqual(await snapshot(), baseline);
 
     // 激活切换 off 后恢复 on，属性逐项一致
