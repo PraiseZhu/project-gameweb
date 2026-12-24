@@ -457,3 +457,43 @@ test('isTextInkOutside：CJK 行高容差放行，折行/字号错/横向越界�
   assert.equal(isTextInkOutside([95, 202, 240, 253], box, { fontSize: 46, lineHeight: 55.2 }), true);
   assert.equal(isTextInkOutside([102, 202, 306, 253], box, { fontSize: 46, lineHeight: 55.2 }), true);
 });
+
+test('issue #322: only D10 may probe around an independent control at center', { skip: skipWithoutPlaywright() }, async () => {
+  const { browser } = await launchChromium();
+  try {
+    const page = await browser.newPage({ viewport: { width: 400, height: 300 } });
+    const setup = (cover, targetAttrs = '') => page.setContent(
+      '<style>button, #cover {position:absolute;left:80px;top:60px;width:160px;height:80px;border:0;padding:0}'
+      + '#cover{left:140px;width:40px}span{display:block;height:100%}</style>'
+      + '<section data-screen><div data-carousel-item><button id="target" ' + targetAttrs + '>target</button>'
+      + cover + '</div></section>');
+    const probe = () => hitTarget(page, '#target', { d10Link: true });
+    await setup('');
+    assert.deepEqual(await probe(), { x: 160, y: 100, hit: 'target', ok: true });
+    await setup('<button id="cover"><span id="child"></span></button>');
+    await page.evaluate(() => {
+      window.clicked = [];
+      document.addEventListener('click', (event) => window.clicked.push(event.target.id));
+    });
+    assert.deepEqual(await hitTarget(page, '#target'), { x: 160, y: 100, hit: 'child', ok: false });
+    const hit = await probe();
+    assert.deepEqual(hit, { x: 120, y: 100, hit: 'target', ok: true });
+    await page.mouse.click(hit.x, hit.y);
+    assert.deepEqual(await page.evaluate(() => window.clicked), ['target']);
+    for (const cover of [
+      '<div id="cover"></div>', '<div id="cover" data-action></div>',
+      '<button id="cover" style="left:80px;width:160px"></button>',
+      '<button id="cover" disabled></button>', '<button id="cover" aria-disabled="true"></button>',
+      '<button id="cover" style="opacity:0"></button>', '<button id="cover" aria-hidden="true"></button>',
+      '<div data-carousel-item><button id="cover"></button></div>',
+      '<section data-screen><button id="cover"></button></section>',
+    ]) {
+      await setup(cover);
+      assert.equal((await probe()).ok, false, cover);
+    }
+    for (const attrs of ['hidden', 'inert', 'style="opacity:0"', 'style="width:0"', 'style="left:-200px"']) {
+      await setup('', attrs);
+      assert.equal((await probe()).ok, false, attrs);
+    }
+  } finally { await browser.close(); }
+});
