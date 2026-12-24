@@ -639,7 +639,7 @@ const common = [
   // 视口左右边缘。规范同步修订见 items/07-layout-adapt.md 7.2、items/03-page-skeleton.md 3.2。
   '@media (min-width:1025px) and (min-aspect-ratio:16/9){:root{--fix-unit:var(--nav-unit)}}@media (min-width:1025px) and (min-aspect-ratio:8/3){[data-viewport-side="right"] :is(.menu-panel,[data-side-popover],[data-overlay-inline]){left:auto;right:100%}[data-viewport-side="left"] :is(.menu-panel,[data-side-popover],[data-overlay-inline]){right:auto;left:100%}}',
   '@media (max-width:1024px) and (min-aspect-ratio:750/1600){html[data-page-platform="mobile"] .screen-content,html[data-page-platform="dual"] [data-device="mobile"] .screen-content{height:min(var(--stage-height),100vh);height:min(var(--stage-height),100dvh)}}',
-  '*,*::before,*::after{box-sizing:border-box}[data-action],[data-tab-group],[data-carousel-page],[data-dynamic-link],input[data-input-kind]{pointer-events:auto}body{margin:0;font-size:.16rem;user-select:none;background:#0a0b10;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}input,textarea,[contenteditable],[data-copy]{user-select:text}button{margin:0;padding:0;border:0;background:none;color:inherit;font:inherit;cursor:pointer;-webkit-font-smoothing:auto;-moz-osx-font-smoothing:auto}img{display:block;max-width:100%;-webkit-user-drag:none}button:focus-visible,a:focus-visible{outline:.03rem solid var(--focus-color);outline-offset:.05rem}[hidden]{display:none!important}',
+  '*,*::before,*::after{box-sizing:border-box}[data-action],[data-tab-group],[data-carousel-page],[data-dynamic-link],input[data-input-kind]{pointer-events:auto}[data-scrollable],a[href]{pointer-events:auto}body{margin:0;font-size:.16rem;user-select:none;background:#0a0b10;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}input,textarea,[contenteditable],[data-copy]{user-select:text}button{margin:0;padding:0;border:0;background:none;color:inherit;font:inherit;cursor:pointer;-webkit-font-smoothing:auto;-moz-osx-font-smoothing:auto}img{display:block;max-width:100%;-webkit-user-drag:none}button:focus-visible,a:focus-visible{outline:.03rem solid var(--focus-color);outline-offset:.05rem}[hidden]{display:none!important}',
   ':root{font-synthesis:none}.vector-art{overflow:visible}.overlay.overlay-fullscreen:popover-open,.overlay.overlay-fullscreen{background:#0a0b10;isolation:isolate;display:grid;grid-template-rows:minmax(0,1fr);place-items:stretch;overflow:hidden}.overlay-fullscreen>.overlay-backdrop{pointer-events:none}.overlay-fullscreen>.overlay-content{display:block;min-height:0;width:100%;max-height:100%;overflow:auto;overscroll-behavior:contain;touch-action:pan-y}.overlay-fullscreen .overlay-layout{display:grid;position:relative;isolation:isolate;margin-inline:auto;width:var(--overlay-width);height:var(--overlay-height);max-width:100%}.overlay-fullscreen .overlay-layout>.module{grid-area:1/1}.overlay-fullscreen .overlay-layout button{flex-shrink:0}.carousel-design{display:contents}[data-carousel-page]{flex:1 1 0;min-width:0;height:100%;background:#dce5f5;box-shadow:0 0 0 1px #25233b;border-radius:1em;opacity:.65}[data-carousel-page][aria-pressed=true]{opacity:1;background:#fff}[data-carousel-page][data-ind-artwork]{background:none;box-shadow:none;opacity:1}',
   'button[data-page-arrow]:disabled{cursor:not-allowed}button[data-page-arrow]:disabled:not([data-authored-disabled]){filter:grayscale(1) brightness(.7);opacity:.55}'
     + 'button[data-authored-disabled]>.disabled-arrow-art,button[data-authored-disabled]:disabled>:not(.disabled-arrow-art){visibility:hidden}'
@@ -723,7 +723,8 @@ function rule(node, parent, key, index, family, asset, cover = false, gridChildr
     return '.' + key + '{' + size('width', box?.w) + size('height', box?.h) + '--layer:' + index + ';z-index:var(--layer);'
       + 'position:absolute;' + size('left', box?.x) + size('top', box?.y) + '}\n';
   }
-  let css = size('width', box?.w) + size('height', box?.h) + '--layer:' + index + ';z-index:var(--layer);' + (decorativeImg || pointerEvents === 'none' ? 'pointer-events:none;' : '');
+  let css = size('width', box?.w) + size('height', box?.h) + '--layer:' + index + ';z-index:var(--layer);'
+    + (pointerEvents === 'auto' ? 'pointer-events:auto;' : (decorativeImg || pointerEvents === 'none' ? 'pointer-events:none;' : ''));
   const mode = layout.layoutMode ?? ({ row:'HORIZONTAL', column:'VERTICAL', grid:'GRID' }[node.dataBinding?.layout?.mode]);
   if (['HORIZONTAL','VERTICAL'].includes(mode)) {
     css += 'display:flex;flex-direction:' + (mode === 'HORIZONTAL' ? 'row' : 'column') + ';';
@@ -1394,14 +1395,46 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       // 所以可交互的元素必须显式 pointer-events:auto 恢复。弹层 overlay/menu 与分屏 sec
       // 保持原命中语义，不参与。义务合同推出的交互（下滑箭头等稿上 img/ 的 next-section）
       // 同样算交互，漏算会给按钮刷 pointer-events:none，点在固定条里却打不中（#233 ⑤）。
-      const INTERACTIVE_ROLES = new Set(['btn', 'hot', 'tab', 'dropmenu', 'scroll', 'switch']);
+      const INTERACTIVE_ROLES = new Set(['btn', 'hot', 'tab', 'dropmenu', 'scroll']);
       const selfInteractive = (item) => Boolean(item.action || INTERACTIVE_ROLES.has(item.role)
-        || item.bindings?.field?.target === 'link' || item.input?.kind || item.pagination
+        || item.bindings?.field?.target === 'link' || item.input?.kind
         || item.bindings?.state || item.implicitClick);
       const hasInteractiveSubtree = (item) => Boolean(selfInteractive(item) || collectChildren(item).some(hasInteractiveSubtree));
       const obligationInteractive = Boolean(confirmed('next-section', node)
         || confirmed('external-link', node) || confirmed('language-action', node));
-      const passive = !['sec', 'modal'].includes(node.role) && !hasInteractiveSubtree(node) && !obligationInteractive;
+      const boxesOverlap = (a, b) => Boolean(a && b && a.w > 0 && a.h > 0 && b.w > 0 && b.h > 0
+        && a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y);
+      const switchCoversStageWidth = (target) => Boolean(target?.pageBox && section?.box?.w > 0 && target.pageBox.w >= section.box.w * 0.8);
+      const variantActionInteractive = (item) => (obligations?.obligations ?? []).some((row) => row.end === end
+        && row.kind === 'variant-action' && row.status === 'determined'
+        && ref(row.subject) === ref(item) && row.contract?.action && row.contract.action.type !== 'decorative');
+      const tabBoundInteractive = (item) => tabBindings.some((binding) => binding.end === end && ref(binding.tab) === ref(item));
+      const isInteractiveLike = (item, container) => Boolean(item && (selfInteractive(item)
+        || confirmed('next-section', item) || confirmed('external-link', item) || confirmed('language-action', item)
+        || (item.role === 'ind' && confirmed('indicator', item)?.mode !== 'static')
+        || (item.role === 'switch' && !isPassThroughSwitch(item, container))
+        || variantActionInteractive(item) || tabBoundInteractive(item)));
+      const hasInteractiveDescendant = (item, container) => Boolean(isInteractiveLike(item, container)
+        || collectChildren(item).some((child) => hasInteractiveDescendant(child, item)));
+      const hasLowerInteractiveOverlap = (target, container) => {
+        if (!target?.pageBox || !container) return false;
+        const siblings = collectChildren(container);
+        let pos = siblings.indexOf(target);
+        if (pos < 0) pos = siblings.findIndex((sib) => (sib.ancestorIds ?? []).includes(target.id));
+        return pos > 0 && siblings.slice(0, pos).some((sib) => hasInteractiveDescendant(sib, container) && boxesOverlap(target.pageBox, sib.pageBox));
+      };
+      const isPassThroughSwitch = (target, container) => Boolean(target?.role === 'switch'
+        && !selfInteractive(target)
+        && !Boolean(confirmed('next-section', target) || confirmed('external-link', target) || confirmed('language-action', target))
+        && (switchCoversStageWidth(target) || hasLowerInteractiveOverlap(target, container)));
+      const layoutSwitchContainer = node.role === 'switch'
+        ? isPassThroughSwitch(node, parent ?? section)
+        : (parent?.role === 'switch' && !['sec', 'modal'].includes(node.role) && !selfInteractive(node) && !obligationInteractive
+          ? isPassThroughSwitch(parent, byRef.get(ref({ scope: parent.scope, id: parent.parentId })) ?? section)
+          : false);
+      const passive = !['sec', 'modal'].includes(node.role)
+        && (node.role === 'switch' ? layoutSwitchContainer
+          : (layoutSwitchContainer || (!hasInteractiveSubtree(node) && !obligationInteractive)));
       const decorativeImg = node.role === 'img' && !node.action && !ownTab && !obligationInteractive && !hasInteractiveSubtree(node);
       const navOwner = parent?.action?.type === 'go-section' ? navArt(parent) : null;
       if (navOwner?.authored && descendantId(parent,node) === navOwner.layer.id) {
@@ -1409,8 +1442,52 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       }
       const hostFix = !projection && parent?.role === 'sec' && end === 'pc' && (sideFix(node, section, children) || viewportRail(node, section) === 'top');
       const fixUnit = Boolean(inheritedFix || hostFix);
+      let pointerEvents = passive ? 'none' : null;
+      if (node.role === 'switch' && !layoutSwitchContainer) pointerEvents = 'auto';
+      if (placement?.panel && placement.owner?.pagination?.panels?.length > 1 && node.role === 'img' && asset) {
+        const nodePageBox = node.box?.w > 0 && node.box?.h > 0
+          ? instancePageBox(node, placement.root, placement.owner, originOf) : node.pageBox;
+        const ownerBox = placement.owner.pageBox;
+        const fullPanelImage = Boolean(ownerBox?.w > 0 && ownerBox?.h > 0
+          && nodePageBox?.w >= ownerBox.w * 0.9 && nodePageBox?.h >= ownerBox.h * 0.9);
+        let overlapsLowerBtn = false;
+        for (let cur = placement.owner; cur; cur = originOf(cur)) {
+          const curParent = originOf(cur);
+          if (!curParent) break;
+          const siblings = collectChildren(curParent);
+          let pos = siblings.indexOf(cur);
+          if (pos < 0) {
+            pos = siblings.findIndex((sib) => sib === placement.owner || (sib.ancestorIds ?? []).includes(cur.id));
+          }
+          if (pos > 0 && siblings.slice(0, pos).some((sib) =>
+            hasInteractiveDescendant(sib, curParent) && boxesOverlap(nodePageBox, sib.pageBox))) {
+            overlapsLowerBtn = true;
+            break;
+          }
+          if (cur === section) break;
+        }
+        const panelPeers = Array.isArray(placement.variantNodes) ? placement.variantNodes : [];
+        const peerPanelRow = panelData.find((row) => row.subject.id === placement.root.id
+          && row.subject.scope === placement.root.scope && row.evidence.owner?.id === placement.owner.id);
+        const isPanelDynamicLink = (peer) => {
+          const pf = peerPanelRow?.contract.fields?.find((field) => field.nodeId === peer.id || ref(field.node) === ref(peer));
+          if (!pf) return false;
+          const pb = normalizePanelBinding(pf, peerPanelRow?.evidence?.projection,
+            { roleHint: peer.role === 'copy' ? 'text' : peer.role === 'img' ? 'image' : null });
+          return pb?.field?.target === 'link';
+        };
+        const overlapsPanelInteractive = panelPeers.some((peer) => {
+          if (peer === node || ref(peer) === ref(placement.root)) return false;
+          if (!(isInteractiveLike(peer, placement.root) || isPanelDynamicLink(peer))) return false;
+          const peerPageBox = peer.box?.w > 0 && peer.box?.h > 0
+            ? instancePageBox(peer, placement.root, placement.owner, originOf) : peer.pageBox;
+          return boxesOverlap(nodePageBox, peerPageBox);
+        });
+        if (!fullPanelImage && !overlapsLowerBtn && !overlapsPanelInteractive) pointerEvents = 'auto';
+      }
+      const ruleIndex = layouts[end].length;
       layouts[end].push(rule(node, parent, id, index, family, asset, cover, children, (section ?? parent)?.box ?? {}, decorativeImg, fixUnit,
-        passive ? 'none' : null));
+        pointerEvents));
       if (!projection && end === 'mobile' && parent?.role === 'sec' && node.parentBox && node.part !== 'foreground' && !['bg','kv','fix'].includes(node.role)) {
         const railH = collectChildren(parent).find((item) => viewportRail(item, parent) === 'bottom')?.parentBox?.h ?? 0;
         const decision = bottomAnchorCandidate(node.parentBox, parent.box, railH);
@@ -1788,6 +1865,11 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         if (!action) attrs += ' type="button"';
         attrs += ' data-dynamic-link=""' + attr('data-missing-link',fields.field.missingMessage?.[baseLanguage]);
       }
+      const becameInteractive = tag === 'button' || (tabBound && !nestedButton) || fields.field?.target === 'link';
+      if ((passive || decorativeImg) && becameInteractive) {
+        layouts[end][ruleIndex] = rule(node, parent, id, index, family, asset, cover, children, (section ?? parent)?.box ?? {},
+          false, fixUnit, null);
+      }
       const provedList = listFor(node);
       const data = confirmedData ?? instanceSource?.dataBinding ?? node.dataBinding ?? (provedList ? { kind: 'list', path: provedList.listPathTokens, template: provedList.hostRef } : null);
       const slotDomId = (target) => {
@@ -1959,7 +2041,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           const variant = cs?.variants?.find((item) => item.id === variantRoot.id);
           const panelBox = variantRoot.pageBox ?? node.pageBox;
           const panelNode = { ...variantRoot, parentId: node.id, pageBox: node.pageBox, parentBox: { x: 0, y: 0, w: node.box?.w ?? variantRoot.box?.w, h: node.box?.h ?? variantRoot.box?.h } };
-          layouts[end].push(rule(panelNode, node, panelId, vIndex, null, assets.get(variantRoot.id), false, [], section?.box ?? {}));
+          layouts[end].push(rule(panelNode, node, panelId, vIndex, null, assets.get(variantRoot.id), false, [], section?.box ?? {}, false, false, variantRoot.role === 'scroll' ? 'auto' : (layoutSwitchContainer ? 'none' : null)));
           const hostRef = inventory.relations.find((row) => row.kind === 'instance-uses-variant' && row.status === 'determined' && ref(row.from) === ref(node));
           const sameSet = inventory.relations.some((row) => row.kind === 'component-set-has-variant' && row.status === 'determined'
             && ref(row.to) === ref(variantRoot) && row.from.id === cs?.id);
@@ -1979,10 +2061,11 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           const sources = variant ? instanceSources(node,variantRoot,variant.nodes) : new Map();
           const vBody = vChildren.map((child, order) => render(child, variantRoot, order, section, suffix,
             panelCtx ? { bindings: panelCtx, ...(vIndex === 0 ? { embeddedMap: embeddedTabDomByPanel } : {}) } : null,
-            panelTrace.panelState ? { root:variantRoot, owner:node, panel:panelTrace, sources } : null, null, fixUnit, chain)).join('');
+            panelTrace.panelState ? { root:variantRoot, owner:node, panel:panelTrace, sources, variantNodes: variant?.nodes ?? [] } : null, null, fixUnit, chain)).join('');
           const isTabPanel = tabBindings.some((item) => item.end === end && ref(item.panel) === ref(variantRoot));
           return '<div' + attr('id', panelId) + attr('class', 'module ' + panelId) + (isTabPanel ? ' role="tabpanel"' + motionAttrs(tabChangeMotion) : '')
-            + ' data-carousel-item' + attr('data-item-key', groupKey(variantRoot)) + (vIndex > 0 ? ' hidden inert' : '') + '>' + vBody + '</div>';
+            + ' data-carousel-item' + attr('data-item-key', groupKey(variantRoot)) + (variantRoot.role === 'scroll' ? ' data-scrollable' : '')
+            + (vIndex > 0 ? ' hidden inert' : '') + '>' + vBody + '</div>';
         }).join('');
         if (embeddedTabDomByPanel.size) {
           for (const binding of tabBindings.filter((item) => !item.inferred && item.end === end && ref(item.switch) === ref(node))) {
