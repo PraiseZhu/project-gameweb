@@ -11,15 +11,17 @@ const pageRef = (id) => ({ id, scope: 'page' });
 const setScope = 'component-set:cs-1';
 const link = (tail) => ({ type: 'open-link', url: 'https://demo.public/' + tail });
 
-function makeFixture({ variants = ['a', 'b'], indicator = true, controls = false, bottomBtn = false, hostBox = box(0, 0, 400, 400), bottomBox = box(80, 80, 140, 80), panelImage = false, overlapPeerBtn = false, wrapInGrp = false, panelSwitch = true, variantScroll = false, lateInteractive = false, tabBound = false } = {}) {
+function makeFixture({ variants = ['a', 'b'], indicator = true, controls = false, bottomBtn = false, hostBox = box(0, 0, 400, 400), bottomBox = box(80, 80, 140, 80), panelImage = false, overlapPeerBtn = false, wrapInGrp = false, panelSwitch = true, variantScroll = false, lateInteractive = false, tabBound = false, bottomAtSection = false, skippedWrapper = false, panelDataLink = false, lateOverlap = null } = {}) {
   const secBox = box(0, 0, 750, 1600);
   const section = {
     id: 'sec-1', scope: 'page', type: 'FRAME', role: 'sec', label: '1', name: 'sec/1', status: 'determined',
     parentId: null, ancestorIds: [], box: secBox, parentBox: secBox, pageBox: secBox,
   };
   const panels = variants.map((value) => ({ id: 'var-cs-1-' + value, scope: setScope }));
-  const hostParent = wrapInGrp ? 'grp-1' : 'sec-1';
-  const hostAncestors = wrapInGrp ? ['sec-1', 'grp-1'] : ['sec-1'];
+  const hostParent = skippedWrapper ? 'wrap-skip-1' : (wrapInGrp ? 'grp-1' : 'sec-1');
+  const hostAncestors = skippedWrapper ? ['sec-1', 'wrap-skip-1'] : (wrapInGrp ? ['sec-1', 'grp-1'] : ['sec-1']);
+  const bottomParent = (bottomAtSection || skippedWrapper) ? 'sec-1' : hostParent;
+  const bottomAncestors = bottomParent === 'sec-1' ? ['sec-1'] : hostAncestors;
   const host = {
     id: 'sw-1', scope: 'page', type: 'INSTANCE', role: 'switch', name: 'switch/demo', status: 'determined',
     parentId: hostParent, ancestorIds: hostAncestors, box: hostBox, parentBox: hostBox, pageBox: hostBox,
@@ -27,13 +29,6 @@ function makeFixture({ variants = ['a', 'b'], indicator = true, controls = false
     layout: { layoutPositioning: 'ABSOLUTE' },
   };
   const nodes = [section];
-  if (wrapInGrp) {
-    nodes.push({
-      id: 'grp-1', scope: 'page', type: 'FRAME', role: 'grp', name: 'grp/demo', status: 'determined',
-      parentId: 'sec-1', ancestorIds: ['sec-1'], box: hostBox, parentBox: hostBox, pageBox: hostBox,
-      layout: { layoutPositioning: 'ABSOLUTE' },
-    });
-  }
   const assets = [];
   const tabDeclarations = [];
   let bottom = null;
@@ -41,11 +36,25 @@ function makeFixture({ variants = ['a', 'b'], indicator = true, controls = false
     const b = bottomBox;
     bottom = {
       id: 'bottom-btn', scope: 'page', type: 'FRAME', role: 'btn', name: 'btn/demo', status: 'determined',
-      parentId: hostParent, ancestorIds: hostAncestors, box: b, parentBox: b, pageBox: b,
+      parentId: bottomParent, ancestorIds: bottomAncestors, box: b, parentBox: b, pageBox: b,
       action: link('bottom'), layout: { layoutPositioning: 'ABSOLUTE' },
     };
-    nodes.push(bottom);
+    if (bottomParent === 'sec-1') nodes.push(bottom);
   }
+  if (wrapInGrp) {
+    nodes.push({
+      id: 'grp-1', scope: 'page', type: 'FRAME', role: 'grp', name: 'grp/demo', status: 'determined',
+      parentId: 'sec-1', ancestorIds: ['sec-1'], box: hostBox, parentBox: hostBox, pageBox: hostBox,
+      layout: { layoutPositioning: 'ABSOLUTE' },
+    });
+  }
+  if (skippedWrapper) {
+    nodes.push({
+      id: 'wrap-skip-1', scope: 'page', type: 'FRAME', name: 'wrap/skip', status: 'skipped', why: 'art-fragment',
+      parentId: 'sec-1', ancestorIds: ['sec-1'], box: hostBox, parentBox: hostBox, pageBox: hostBox,
+    });
+  }
+  if (bottom && bottomParent !== 'sec-1') nodes.push(bottom);
   nodes.push(host);
 
   const relations = panelSwitch ? [
@@ -130,9 +139,22 @@ function makeFixture({ variants = ['a', 'b'], indicator = true, controls = false
         box: imageBox, parentBox: imageBox, pageBox: imageBox,
       });
     }
+    if (panelImage && panelDataLink) {
+      const id = 'panel-link-' + value;
+      addChild({
+        id, role: 'copy', type: 'FRAME', name: 'copy/panel-link',
+        box: imageBox, parentBox: imageBox, pageBox: imageBox,
+      });
+      indicatorRows.push({
+        end: 'mobile', kind: 'panel-data', status: 'determined',
+        subject: { id: rootId, scope: setScope },
+        evidence: { owner: pageRef('sw-1') },
+        contract: { fields: [{ node: { id, scope: setScope }, field: { path: ['panelLink'], target: 'link', raw: 'panelLink', source: 'synthetic' } }] },
+      });
+    }
     if (lateInteractive) {
       const variantId = 'late-variant-' + value;
-      const variantBox = box(0, 360, 120, 40);
+      const variantBox = panelImage && lateOverlap === 'variant' ? imageBox : box(0, 360, 120, 40);
       addChild({
         id: variantId, role: 'copy', type: 'FRAME', name: 'copy/late-variant',
         box: variantBox, parentBox: variantBox, pageBox: variantBox,
@@ -153,7 +175,7 @@ function makeFixture({ variants = ['a', 'b'], indicator = true, controls = false
     }
     if (tabBound && value === variants[0]) {
       const tabId = 'tab-bound-' + value;
-      const tabBox = box(0, 480, 120, 40);
+      const tabBox = panelImage && lateOverlap === 'tab' ? imageBox : box(0, 480, 120, 40);
       addChild({
         id: tabId, role: 'copy', type: 'FRAME', name: 'copy/tab-bound',
         box: tabBox, parentBox: tabBox, pageBox: tabBox,
@@ -493,7 +515,7 @@ test('issue #318: panel artwork does not swallow lower interactive sibling insid
   const buttonBox = box(300, 720, 120, 80);
   const { built } = buildFixture({
     variants: ['a', 'b'], indicator: false, panelImage: true, bottomBtn: true, wrapInGrp: true,
-    hostBox: box(0, 0, 750, 1600), bottomBox: buttonBox,
+    bottomAtSection: true, hostBox: box(0, 0, 750, 1600), bottomBox: buttonBox,
   });
   const imageId = domId(built, 'panel-image-a');
   const buttonId = domId(built, 'bottom-btn');
@@ -594,4 +616,106 @@ test('issue #318: late-promoted variant-action, tab-bound and dynamic-link contr
   assert.match(html, /data-dynamic-link/);
   assert.match(html, /data-tab-group/);
   assert.match(html, /data-action/);
+});
+
+test('issue #318: skipped unnamed wrapper ancestor still blocks overlapping panel artwork', { skip: skipWithoutPlaywright() }, async () => {
+  const buttonBox = box(300, 720, 120, 80);
+  const { built } = buildFixture({
+    variants: ['a', 'b'], indicator: false, panelImage: true, bottomBtn: true, skippedWrapper: true,
+    hostBox: box(0, 0, 750, 1600), bottomBox: buttonBox,
+  });
+  const imageId = domId(built, 'panel-image-a');
+  const buttonId = domId(built, 'bottom-btn');
+  assert.ok(imageId && buttonId);
+  const css = layoutCss(built);
+  assert.match(ruleBody(css, imageId), /pointer-events:none/);
+  assert.match(ruleBody(css, domId(built, 'sw-1')), /pointer-events:none/);
+  assert.match(ruleBody(css, domId(built, 'var-cs-1-a')), /pointer-events:none/);
+
+  const { browser } = await launchChromium();
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 800 } });
+    await page.setContent(inlinePage(built));
+    const buttonCenter = await centerOf(page, '#' + buttonId);
+    assert.ok(buttonCenter && buttonCenter.width > 0 && buttonCenter.height > 0);
+    const hitButton = await page.evaluate((query) => {
+      const element = document.querySelector(query);
+      const rect = element.getBoundingClientRect();
+      const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+      window.__skippedWrapperClicks = 0;
+      element.addEventListener('click', () => { window.__skippedWrapperClicks += 1; });
+      return hit === element || element.contains(hit);
+    }, '#' + buttonId);
+    assert.equal(hitButton, true);
+    await page.mouse.click(buttonCenter.x, buttonCenter.y);
+    assert.equal(await page.evaluate(() => window.__skippedWrapperClicks), 1);
+  } finally { await browser.close(); }
+});
+
+test('issue #318: panel-data dynamic link peer blocks overlapping panel artwork', { skip: skipWithoutPlaywright() }, async () => {
+  const { built } = buildFixture({
+    variants: ['a', 'b'], indicator: false, panelImage: true, panelDataLink: true, hostBox: box(0, 0, 750, 1600),
+  });
+  const imageId = domId(built, 'panel-image-a');
+  const linkId = domId(built, 'panel-link-a');
+  assert.ok(imageId && linkId);
+  const css = layoutCss(built);
+  assert.match(ruleBody(css, imageId), /pointer-events:none/);
+  assert.doesNotMatch(ruleBody(css, linkId), /pointer-events:none/);
+  assert.match(built.files['cn.html'], /data-dynamic-link/);
+
+  const { browser } = await launchChromium();
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 800 } });
+    await page.setContent(inlinePage(built));
+    const linkCenter = await centerOf(page, '#' + linkId);
+    assert.ok(linkCenter && linkCenter.width > 0 && linkCenter.height > 0);
+    const facts = await page.evaluate((query) => {
+      const element = document.querySelector(query);
+      const rect = element.getBoundingClientRect();
+      const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+      return { hitSelf: hit === element || element.contains(hit), pointerEvents: getComputedStyle(element).pointerEvents };
+    }, '#' + linkId);
+    assert.deepEqual(facts, { hitSelf: true, pointerEvents: 'auto' });
+  } finally { await browser.close(); }
+});
+
+test('issue #318: late-promoted variant-action and tab-bound buttons win over overlapping panel artwork', { skip: skipWithoutPlaywright() }, async () => {
+  const cases = [
+    {
+      name: 'variant-action',
+      options: { variants: ['a', 'b'], indicator: false, panelImage: true, lateInteractive: true, lateOverlap: 'variant', hostBox: box(0, 0, 750, 1600) },
+      nodeId: 'late-variant-a',
+    },
+    {
+      name: 'tab-bound',
+      options: { variants: ['a', 'b'], indicator: false, panelImage: true, tabBound: true, lateOverlap: 'tab', hostBox: box(0, 0, 750, 1600) },
+      nodeId: 'tab-bound-a',
+    },
+  ];
+  const { browser } = await launchChromium();
+  try {
+    for (const item of cases) {
+      const { built } = buildFixture(item.options);
+      const imageId = domId(built, 'panel-image-a');
+      const buttonId = domId(built, item.nodeId);
+      assert.ok(imageId && buttonId, item.name + ' renders');
+      const css = layoutCss(built);
+      assert.match(ruleBody(css, imageId), /pointer-events:none/, item.name + ' image none');
+      assert.doesNotMatch(ruleBody(css, buttonId), /pointer-events:none/, item.name + ' button auto');
+      const page = await browser.newPage({ viewport: { width: 390, height: 800 } });
+      try {
+        await page.setContent(inlinePage(built));
+        const center = await centerOf(page, '#' + buttonId);
+        assert.ok(center && center.width > 0 && center.height > 0, item.name + ' geometry');
+        const hitSelf = await page.evaluate((query) => {
+          const element = document.querySelector(query);
+          const rect = element.getBoundingClientRect();
+          const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+          return hit === element || element.contains(hit);
+        }, '#' + buttonId);
+        assert.equal(hitSelf, true, item.name + ' hitSelf');
+      } finally { await page.close(); }
+    }
+  } finally { await browser.close(); }
 });

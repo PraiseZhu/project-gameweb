@@ -1419,7 +1419,8 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const hasLowerInteractiveOverlap = (target, container) => {
         if (!target?.pageBox || !container) return false;
         const siblings = collectChildren(container);
-        const pos = siblings.indexOf(target);
+        let pos = siblings.indexOf(target);
+        if (pos < 0) pos = siblings.findIndex((sib) => (sib.ancestorIds ?? []).includes(target.id));
         return pos > 0 && siblings.slice(0, pos).some((sib) => hasInteractiveDescendant(sib, container) && boxesOverlap(target.pageBox, sib.pageBox));
       };
       const isPassThroughSwitch = (target, container) => Boolean(target?.role === 'switch'
@@ -1454,7 +1455,10 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           const curParent = originOf(cur);
           if (!curParent) break;
           const siblings = collectChildren(curParent);
-          const pos = siblings.indexOf(cur);
+          let pos = siblings.indexOf(cur);
+          if (pos < 0) {
+            pos = siblings.findIndex((sib) => sib === placement.owner || (sib.ancestorIds ?? []).includes(cur.id));
+          }
           if (pos > 0 && siblings.slice(0, pos).some((sib) =>
             hasInteractiveDescendant(sib, curParent) && boxesOverlap(nodePageBox, sib.pageBox))) {
             overlapsLowerBtn = true;
@@ -1463,9 +1467,18 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           if (cur === section) break;
         }
         const panelPeers = Array.isArray(placement.variantNodes) ? placement.variantNodes : [];
+        const peerPanelRow = panelData.find((row) => row.subject.id === placement.root.id
+          && row.subject.scope === placement.root.scope && row.evidence.owner?.id === placement.owner.id);
+        const isPanelDynamicLink = (peer) => {
+          const pf = peerPanelRow?.contract.fields?.find((field) => field.nodeId === peer.id || ref(field.node) === ref(peer));
+          if (!pf) return false;
+          const pb = normalizePanelBinding(pf, peerPanelRow?.evidence?.projection,
+            { roleHint: peer.role === 'copy' ? 'text' : peer.role === 'img' ? 'image' : null });
+          return pb?.field?.target === 'link';
+        };
         const overlapsPanelInteractive = panelPeers.some((peer) => {
           if (peer === node || ref(peer) === ref(placement.root)) return false;
-          if (!isInteractiveLike(peer, placement.root)) return false;
+          if (!(isInteractiveLike(peer, placement.root) || isPanelDynamicLink(peer))) return false;
           const peerPageBox = peer.box?.w > 0 && peer.box?.h > 0
             ? instancePageBox(peer, placement.root, placement.owner, originOf) : peer.pageBox;
           return boxesOverlap(nodePageBox, peerPageBox);
