@@ -638,7 +638,7 @@ export async function auditOverlaySpace(target, opener) {
       // opener 只用于菜单贴触手测距；对话框全视口布局不依赖 opener，嵌套/分流审计开层
       // 时没有可见 opener 也属于正常形态（issue #231 决办覆盖），不要求 openerBox。
       ok:Boolean(!clipped && noGutter && (!geometry || geometry.ok) && (fits ? !scrollable && (!last || initial.first && initial.last)
-        : scrollable && end>0 && (!last || hit))), geometry};
+        : scrollable && end>0 && hit)), geometry};
   },openerBox);
 }
 

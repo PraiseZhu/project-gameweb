@@ -109,10 +109,12 @@ export async function activateCarouselPanel(page, ownerId, targetPanelId, config
   }, { ownerId, listId: paging?.list ?? null, declared: paging?.panels ?? null });
   const targetIndex = panels.indexOf(targetPanelId);
   if (targetIndex < 0) return false;
+  const size = paging?.list && Number.isSafeInteger(paging.perPage) && paging.perPage >= 1 ? paging.perPage : 1;
+  const targetPage = Math.floor(targetIndex / size);
   const waitTrack = () => page.waitForFunction(() => !document.querySelector('[data-moving-track]'), undefined, { timeout: 3000 }).catch(() => {});
-  const indicator = await page.evaluate(({ ownerId, targetIndex }) => {
+  const indicator = await page.evaluate(({ ownerId, targetPage }) => {
     const nodes = [...document.querySelectorAll('button[data-carousel-target="' + CSS.escape(ownerId)
-      + '"][data-carousel-page="' + targetIndex + '"]')]
+      + '"][data-carousel-page="' + targetPage + '"]')]
       .filter((node) => node.checkVisibility() && !node.closest('[hidden],[inert]'));
     for (const node of nodes) {
       const rect = node.getBoundingClientRect();
@@ -137,7 +139,7 @@ export async function activateCarouselPanel(page, ownerId, targetPanelId, config
       }
     }
     return { ok: false };
-  }, { ownerId, targetIndex });
+  }, { ownerId, targetPage });
   if (indicator.ok) {
     if (!indicator.dispatched) await page.mouse.click(indicator.x, indicator.y);
     await waitTrack();

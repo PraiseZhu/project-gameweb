@@ -187,6 +187,52 @@ test('shape-coverage：隐藏轮播面板内原语初始隐藏、切面后可见
   } finally { await browser.close(); }
 });
 
+test('pagination-audit：perPage>1 指示点按页下标激活面板，缺目标页指示点或面板不存在失败', { skip: skipWithoutPlaywright() }, async () => {
+  const { browser } = await launchChromium();
+  try {
+    const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+    const setup = async ({ withPageOne = true } = {}) => {
+      const panels = ['panel-a', 'panel-b', 'panel-c', 'panel-d'];
+      await page.setContent('<style>div[data-carousel-item]{width:240px;height:80px}button{display:inline-block;width:52px;height:28px}</style>'
+        + '<main data-device="pc"><section id="screen" data-screen="1" class="is-current">'
+        + '<div id="owner" data-carousel="cards"><div id="list">'
+        + panels.map((id, index) => '<div id="' + id + '" data-carousel-item data-item-key="' + id + '"'
+          + (index < 2 ? '' : ' hidden inert') + '>' + id + '</div>').join('')
+        + '</div></div>'
+        + '<div data-ind-for="owner">'
+        + '<button type="button" data-carousel-target="owner" data-carousel-page="0">1</button>'
+        + (withPageOne ? '<button type="button" data-carousel-target="owner" data-carousel-page="1">2</button>' : '')
+        + '</div></section></main>');
+      await page.evaluate(() => {
+        document.addEventListener('click', (event) => {
+          const button = event.target.closest('button[data-carousel-page]');
+          if (!button) return;
+          const pageIndex = Number(button.dataset.carouselPage);
+          const items = [...document.querySelectorAll('#list > [data-carousel-item]')];
+          items.forEach((item, position) => {
+            const active = Math.floor(position / 2) === pageIndex;
+            item.hidden = !active;
+            item.inert = !active;
+          });
+        });
+      });
+      return baseConfig({ owner: { pagination: { kind: 'cards', list: 'list', perPage: 2, panels } } });
+    };
+    // 正例：4 个面板、perPage=2，点击页下标 1 的指示点后激活目标面板。
+    const config = await setup();
+    assert.equal(await activateCarouselPanel(page, 'owner', 'panel-c', config, hitTarget), true);
+    const active = await page.evaluate(() => [...document.querySelectorAll('#list > [data-carousel-item]')]
+      .filter((item) => item.checkVisibility() && !item.hidden).map((item) => item.id));
+    assert.deepEqual(active, ['panel-c', 'panel-d']);
+    // 负例 1：缺少目标页指示点且无翻页箭头时失败。
+    const missingIndicator = await setup({ withPageOne: false });
+    assert.equal(await activateCarouselPanel(page, 'owner', 'panel-c', missingIndicator, hitTarget), false);
+    // 负例 2：目标面板不存在时失败。
+    const absentPanel = await setup();
+    assert.equal(await activateCarouselPanel(page, 'owner', 'panel-missing', absentPanel, hitTarget), false);
+  } finally { await browser.close(); }
+});
+
 test('pagination-audit：面板内各自翻页按钮可从任意起点连续翻完，缺按钮或不切页严格失败', { skip: skipWithoutPlaywright() }, async () => {
   const { browser } = await launchChromium();
   try {
@@ -343,6 +389,23 @@ test('overlay-space：纯展示下拉菜单无交互控件不误报，含按钮�
     const clipped = await auditOverlaySpace(page.locator('#menu'), page.locator('#opener'));
     assert.equal(clipped.last, 'last');
     assert.equal(clipped.ok, false, JSON.stringify(clipped));
+
+    // 负例 1：无交互控件的纯展示菜单内容溢出（fits:false）必须失败。
+    await page.setContent('<div id="opener" style="position:absolute;left:20px;top:100px;width:100px;height:30px"></div>'
+      + '<div id="menu" data-menu style="position:absolute;left:20px;top:130px;width:200px;height:60px;overflow:hidden;scrollbar-width:none">'
+      + '<div style="height:500px">info</div></div>');
+    const overflowMenu = await auditOverlaySpace(page.locator('#menu'), page.locator('#opener'));
+    assert.equal(overflowMenu.fits, false, JSON.stringify(overflowMenu));
+    assert.equal(overflowMenu.ok, false, JSON.stringify(overflowMenu));
+
+    // 负例 2：无交互控件的弹窗内容溢出视口高度（fits:false）必须失败。
+    await page.setContent(
+      '<div id="opener" style="position:absolute;left:20px;top:100px;width:100px;height:30px"></div>'
+      + '<div id="dialog" data-overlay-content style="position:absolute;left:20px;top:20px;width:300px;height:200px;overflow:hidden;scrollbar-width:none">'
+      + '<div style="height:1200px">info</div></div>');
+    const overflowDialog = await auditOverlaySpace(page.locator('#dialog'), page.locator('#opener'));
+    assert.equal(overflowDialog.fits, false, JSON.stringify(overflowDialog));
+    assert.equal(overflowDialog.ok, false, JSON.stringify(overflowDialog));
   } finally { await browser.close(); }
 });
 
