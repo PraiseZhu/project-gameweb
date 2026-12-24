@@ -28,6 +28,7 @@ export function runtime() {
   // 宿主身份与宿主外 inert 链暂存这里，菜单关闭后恢复宿主为当前弹层（issue #231）。
   let menuHost = null;
   let menuHostOutside = [];
+  let widthPanelState = null;
   // 父弹窗里打开的子弹窗叠在父层之上，关闭子弹窗回到父层，而不是把父层一起清掉。
   let overlayStack = [];
   let transition = 0;
@@ -37,6 +38,7 @@ export function runtime() {
   let wheelSum = 0;
   let wheelUsed = false;
   let start;
+  let gestureEpoch = 0;
   let suppressClick = 0;
   let footerOpen = false;
   let footerUntil = 0;
@@ -71,7 +73,8 @@ export function runtime() {
   function images(within) {
     for (const image of query('img[data-src]', within)) {
       if (!visible(image)) continue;
-      image.loading = image.hasAttribute('data-hero-background') ? 'eager' : 'lazy';
+      const eager = image.hasAttribute('data-hero-background') || Boolean(image.closest('[data-carousel-segment]'));
+      image.loading = eager ? 'eager' : 'lazy';
       if (image.hasAttribute('data-hero-background')) image.fetchPriority = 'high';
       const fallback = image.dataset.src;
       const dynamic = http(image.dataset.remoteSrc);
@@ -254,6 +257,10 @@ export function runtime() {
   function closeOverlay(restore = true) {
     if (!overlay) return;
     const previous = overlay;
+    if (widthPanelState?.node === previous) {
+      widthPanelState.content.removeEventListener('scroll', widthPanelState.onScroll);
+      widthPanelState = null;
+    }
     markMenuHost(previous, false);
     if (previous.hasAttribute('data-menu')) {
       trigger?.setAttribute('aria-expanded', 'false');
@@ -290,6 +297,7 @@ export function runtime() {
     } else trigger = null;
     if (overlay && previous?.hasAttribute('data-menu')) trigger = null;
     if (!overlay) root.classList.remove('is-locked');
+    if (overlay?.hasAttribute('data-width-panel')) syncWidthPanel(overlay, false);
     if (restore && visible(childTrigger)) childTrigger.focus({ preventScroll: true });
     if (!overlay) trigger = null;
   }
@@ -343,6 +351,56 @@ export function runtime() {
     if (owner.hasAttribute('data-foreground-group')) return [...owner.querySelectorAll('[data-foreground-owner="' + domId + '"]')];
     return [owner];
   }
+  function positionWidthPanelClose(node) {
+    const close = node.querySelector(':scope > [data-dialog-close]') ?? node.querySelector('[data-dialog-close]');
+    const layout = node.querySelector('.overlay-layout');
+    if (!close || !layout) return;
+    const frameWidth = Number(node.dataset.widthPanelFrameWidth);
+    const parts = (node.dataset.widthPanelCloseBox || '').split(',').map(Number);
+    if (!(frameWidth > 0) || parts.length !== 4 || !parts.every(Number.isFinite)) return;
+    const layoutRect = layout.getBoundingClientRect();
+    if (!(layoutRect.width > 0)) return;
+    const ratio = layoutRect.width / frameWidth;
+    const closeRect = close.getBoundingClientRect();
+    const closeWidth = closeRect.width || 0;
+    const closeHeight = closeRect.height || 0;
+    const hostRect = node.getBoundingClientRect();
+    const viewport = window.visualViewport;
+    const visibleTop = Math.max(hostRect.top, viewport?.offsetTop ?? 0);
+    const visibleBottom = Math.min(hostRect.bottom, (viewport?.offsetTop ?? 0) + Math.min(innerHeight, viewport?.height ?? innerHeight));
+    const visibleLeft = Math.max(hostRect.left, viewport?.offsetLeft ?? 0);
+    const visibleRight = Math.min(hostRect.right, (viewport?.offsetLeft ?? 0) + Math.min(innerWidth, viewport?.width ?? innerWidth));
+    const desiredX = layoutRect.left + (parts[0] + parts[2] / 2) * ratio - closeWidth / 2;
+    const desiredY = layoutRect.top + (parts[1] + parts[3] / 2) * ratio - closeHeight / 2;
+    const left = Math.min(Math.max(desiredX, visibleLeft), Math.max(visibleLeft, visibleRight - closeWidth));
+    const top = Math.min(Math.max(desiredY, visibleTop), Math.max(visibleTop, visibleBottom - closeHeight));
+    close.style.left = (left - hostRect.left) + 'px';
+    close.style.top = (top - hostRect.top) + 'px';
+    close.style.right = 'auto';
+    close.style.margin = '0';
+    close.style.transform = 'none';
+    close.style.zoom = '1';
+  }
+  function syncWidthPanel(node, resetScroll = false) {
+    if (!node || !node.hasAttribute('data-width-panel')) return;
+    const content = node.querySelector(':scope > .overlay-content') ?? node.querySelector('.overlay-content');
+    const layout = node.querySelector('.overlay-layout');
+    if (!content || !layout) return;
+    const frameWidth = Number(node.dataset.widthPanelFrameWidth);
+    const rootFont = Number.parseFloat(getComputedStyle(root).fontSize) || 16;
+    const designWidth = frameWidth / 200 * rootFont;
+    if (!(designWidth > 0) || !(content.clientWidth > 0)) return;
+    const zoom = content.clientWidth / designWidth;
+    if (Number.isFinite(zoom) && zoom > 0) layout.style.zoom = String(Math.round(zoom * 1000000) / 1000000);
+    if (resetScroll) content.scrollTop = 0;
+    if (!widthPanelState || widthPanelState.node !== node) {
+      if (widthPanelState) widthPanelState.content.removeEventListener('scroll', widthPanelState.onScroll);
+      const onScroll = () => positionWidthPanelClose(node);
+      content.addEventListener('scroll', onScroll, { passive: true });
+      widthPanelState = { node, content, onScroll };
+    }
+    positionWidthPanelClose(node);
+  }
   function openOverlay(node, opener) {
     if (!node || !node.closest('[data-device]') || node.closest('[data-device]') !== device) return;
     if (overlay === node) return;
@@ -350,6 +408,7 @@ export function runtime() {
     // 单弹层语义只对「弹层→另一个独立弹层」成立——后者不在当前弹层内才先关宿主（issue #231）。
     const nestedMenu = node.hasAttribute('data-menu') && overlay && overlay.contains(node);
     const nestedModal = Boolean(overlay && overlay.contains(node) && !node.hasAttribute('data-menu') && !overlay.hasAttribute('data-menu'));
+    gestureEpoch += 1;
     if (nestedMenu) {
       // 记住宿主，但不关宿主、不解其 inert 链；菜单关闭时在 closeOverlay 恢复。
       if (!menuHost) { menuHost = overlay; menuHostOutside = overlayOutside; overlayOutside = []; }
@@ -393,6 +452,7 @@ export function runtime() {
     root.classList.add('is-locked');
     images(overlay);
     (query('button,input,a[href],[tabindex="0"]', overlay).find(visible) ?? overlay).focus({ preventScroll: true });
+    if (overlay?.hasAttribute('data-width-panel')) syncWidthPanel(overlay, true);
   }
   function moveFooter(open) {
     if (!footer) return false;
@@ -408,6 +468,7 @@ export function runtime() {
   }
   function present(screen, animate = false, fromSwipe = false) {
     if (screen !== current) {
+      gestureEpoch += 1;
       if (!fromSwipe) suppressClick = 0;
       intro = undefined;
       finishTracks();
@@ -586,6 +647,7 @@ export function runtime() {
       for (const { item, slot, inactive } of slots) {
         hide(item, inactive);
         slot.replaceWith(item);
+        if (!inactive && visible(item)) images(item);
       }
       layer.remove();
     }
@@ -687,7 +749,10 @@ export function runtime() {
         else control.removeAttribute('aria-disabled');
       }
     }
-    if (visible(container)) images(container);
+    if (visible(container)) {
+      for (const panel of panels.slice(index * size, (index + 1) * size)) if (visible(panel)) images(panel);
+      images(container);
+    }
     if (index !== old && (move || page != null)) {
       cancelEntrances();
       const host = list ?? (panels.every((panel) => panel.parentElement === first.parentElement) ? first.parentElement : container);
@@ -711,6 +776,7 @@ export function runtime() {
     const next = chooseDevice();
     const screenKey = current?.dataset.screen;
     const changed = device !== next;
+    if (changed) gestureEpoch += 1;
     const recoverFocus = changed && device.contains(document.activeElement);
     const focusedTab = recoverFocus && document.activeElement.closest('[data-tab-group]');
     const preservePair = changed && overlay && !overlay.hasAttribute('data-menu') ? (overlay.dataset.modalPair || '') : '';
@@ -752,6 +818,7 @@ export function runtime() {
     }
     if (overlay?.hasAttribute('data-menu')) fitMenu(overlay,trigger);
     root.style.setProperty('--vh', (innerHeight / 100) + 'px');
+    if (overlay?.hasAttribute('data-width-panel')) syncWidthPanel(overlay, false);
   }
   function actionAddress(key) {
     const language = own(config.languageUrls, key);
@@ -918,6 +985,9 @@ export function runtime() {
         const existing = button.querySelector(':scope > [data-video-inline]');
         if (existing) {
           const media = existing.querySelector('video');
+          // 点在 video 本体或原生控件（event target 为 media / composedPath 包含 media）时
+          // 交给浏览器原生播放/暂停行为，不再叠一次运行时切换，避免 pause→play 双切。
+          if (media && (node === media || event.composedPath?.().includes(media))) break;
           if (media?.paused) media.play().catch(() => {}); else media?.pause();
           break;
         }
@@ -998,21 +1068,154 @@ export function runtime() {
     wheelSum += event.deltaY * ([1, 16, innerHeight][event.deltaMode] ?? 1);
     if (!wheelUsed && Math.abs(wheelSum) >= 28) { wheelUsed = true; step(Math.sign(wheelSum)); }
   }, { passive: false });
+  const fallbackCarouselBlocked = ignore + ',a,button,[role="button"],[role="tab"],[data-action],[data-tab-group],[data-carousel-page],'
+    + '[data-dynamic-link],input,textarea,select,form,[contenteditable]:not([contenteditable="false"]),[data-input-kind],'
+    + '[data-overlay],[data-menu],[data-scrollable],[data-onepage-ignore],[data-copy],.copy,.copy-text,[data-text-slot],'
+    + '[data-field-key],p,h1,h2,h3,h4,h5,h6,svg,video,audio,canvas,[role]';
+  function coversScreen(node, screen) {
+    if (!node || !screen) return false;
+    const rect = node.getBoundingClientRect(), host = screen.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0
+      && rect.left <= host.left + 2 && rect.top <= host.top + 2
+      && rect.right >= host.right - 2 && rect.bottom >= host.bottom - 2;
+  }
+  function screenBackgroundTarget(target, screen) {
+    if (!(target instanceof Element) || !screen || !(screen === target || screen.contains(target))) return false;
+    if (target.closest(fallbackCarouselBlocked)) return false;
+    if (target === screen || target.matches('.screen-content')) return true;
+    const marked = target.closest('[data-screen-bg],[data-hero-background]');
+    if (marked && screen.contains(marked) && coversScreen(marked, screen)) return true;
+    if (!target.matches('img.raster-art')) return false;
+    const span = target.parentElement, content = span?.parentElement;
+    return Boolean(span && span.matches('span.module[aria-hidden="true"]')
+      && content && content.matches('.screen-content') && screen.contains(content)
+      && coversScreen(target, screen));
+  }
+  function passiveCarouselAtPoint(x, y, screen) {
+    if (!screen || !visible(screen) || !screen.checkVisibility?.({ visibilityProperty: true })) return null;
+    const hits = query('[data-carousel]', screen).filter((node) => {
+      if (!visible(node) || !node.checkVisibility?.({ visibilityProperty: true })) return false;
+      const style = getComputedStyle(node);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+      const rect = node.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0
+        && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+    });
+    if (hits.length !== 1) return null;
+    const node = hits[0];
+    if (getComputedStyle(node).pointerEvents !== 'none') return null;
+    const paging = own(config.bindings, node.id)?.pagination;
+    if (!paging) return null;
+    const list = paging.list && get(paging.list);
+    const panels = list ? [...list.children].filter((child) => child.tagName !== 'TEMPLATE' && child.hasAttribute('data-carousel-item'))
+      : (paging.panels ?? []).map(get).filter(Boolean);
+    const size = list ? paging.perPage : 1;
+    if (!(size >= 1) || !(Math.ceil(panels.length / size) > 1)) return null;
+    const hasSegment = query('[data-carousel-segment]:not([data-carousel-segment-static])', screen).some((segment) => {
+      if (segment.dataset.carouselTarget !== node.id && segment.dataset.indFor !== node.id) return false;
+      if (!visible(segment) || !segment.checkVisibility?.({ visibilityProperty: true })) return false;
+      const rect = segment.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    });
+    return hasSegment ? node : null;
+  }
+  function backgroundUnder(bg, owner) {
+    const zOf = (node) => {
+      for (let cur = node; cur && cur !== document.documentElement; cur = cur.parentElement) {
+        const style = getComputedStyle(cur);
+        if (style.position !== 'static' && style.zIndex !== 'auto') return Number(style.zIndex) || 0;
+      }
+      return 0;
+    };
+    const bgZ = zOf(bg), ownerZ = zOf(owner);
+    if (bgZ !== ownerZ) return ownerZ > bgZ;
+    return !(owner.compareDocumentPosition(bg) & Node.DOCUMENT_POSITION_FOLLOWING);
+  }
+  function fallbackCarouselAt(event) {
+    const target = event.target;
+    if (!screenBackgroundTarget(target, current)) return null;
+    const x = event.clientX, y = event.clientY;
+    const node = passiveCarouselAtPoint(x, y, current);
+    if (!node) return null;
+    const blank = target === current || target.matches('.screen-content');
+    const bg = target.closest('[data-screen-bg],[data-hero-background]') ?? target;
+    if (!blank && !backgroundUnder(bg, node)) return null;
+    return node;
+  }
+  function clearStart() {
+    if (start?.guardObserver) start.guardObserver.disconnect();
+    start = undefined;
+  }
   document.addEventListener('pointerdown', (event) => {
     if (!event.isPrimary || event.button !== 0 || event.target.closest(ignore) || overlay) return;
+    if (start?.guardObserver) start.guardObserver.disconnect();
+    const directCarousel = event.target.closest('[data-carousel]');
+    const fallback = directCarousel ? null : fallbackCarouselAt(event);
     start = { id: event.pointerId, x: event.clientX, y: event.clientY, touch: event.pointerType === 'touch',
-      carousel: event.target.closest('[data-carousel]'), interactive: event.target.closest('a,button,[role="button"]') };
+      carousel: directCarousel, fallbackCarousel: fallback, cancelled: false,
+      screen: current, device, epoch: gestureEpoch,
+      interactive: event.target.closest('a,button,[role="button"]') };
+    if (fallback) {
+      const origin = start;
+      const screen = current;
+      const structuralAttrs = ['hidden', 'inert', 'data-carousel', 'data-carousel-segment',
+        'data-carousel-segment-static', 'data-ind-for', 'data-carousel-target', 'data-carousel-page', 'data-item-key'];
+      const touchesScreen = (node) => Boolean(node && (node === screen || screen.contains(node) || node.contains?.(screen)));
+      const relevantMutation = (record) => {
+        if (!screen) return true;
+        if (record.type === 'childList') {
+          if (touchesScreen(record.target)) return true;
+          return [...record.addedNodes, ...record.removedNodes].some((node) => node.nodeType === 1
+            && (touchesScreen(node) || node === fallback || node.contains(fallback) || fallback.contains(node)));
+        }
+        if (record.type === 'attributes') {
+          const target = record.target;
+          if (!(target instanceof Element)) return false;
+          if (structuralAttrs.includes(record.attributeName)) return touchesScreen(target);
+          if (record.attributeName !== 'class' && record.attributeName !== 'style') return false;
+          if (target === screen || target === fallback || fallback.contains(target)) return true;
+          if (target.contains(fallback) && target !== document.documentElement && target !== document.body) return true;
+          return Boolean(target.matches('[data-carousel],[data-carousel-segment]') && screen.contains(target));
+        }
+        return false;
+      };
+      const observer = new MutationObserver((records) => {
+        if (!records.some(relevantMutation)) return;
+        origin.cancelled = true;
+        observer.disconnect();
+        if (origin.guardObserver === observer) origin.guardObserver = null;
+      });
+      observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true,
+        attributeFilter: ['hidden', 'inert', 'style', 'class', 'data-carousel', 'data-carousel-segment',
+          'data-carousel-segment-static', 'data-ind-for', 'data-carousel-target', 'data-carousel-page', 'data-item-key'] });
+      start.guardObserver = observer;
+    }
   });
-  document.addEventListener('pointercancel', () => { start = undefined; });
+  document.addEventListener('pointercancel', () => { clearStart(); });
   document.addEventListener('pointerup', (event) => {
     if (!start || start.id !== event.pointerId) return;
     const origin = start;
+    origin.guardObserver?.disconnect();
     start = undefined;
     const dx = event.clientX - origin.x;
     const dy = event.clientY - origin.y;
     if (Math.max(Math.abs(dx), Math.abs(dy)) < 12) return;
     suppressClick = performance.now() + 350;
-    if (Math.abs(dx) >= 40 && Math.abs(dx) > 1.25 * Math.abs(dy) && origin.carousel) carousel(origin.carousel, -Math.sign(dx));
+    if (Math.abs(dx) >= 40 && Math.abs(dx) > 1.25 * Math.abs(dy)) {
+      if (origin.carousel) carousel(origin.carousel, -Math.sign(dx));
+      else if (origin.fallbackCarousel) {
+        const owner = origin.fallbackCarousel;
+        const valid = !origin.cancelled && event.isPrimary && origin.epoch === gestureEpoch
+          && current === origin.screen && device === origin.device
+          && owner.isConnected && current?.contains(owner) && visible(owner)
+          && owner.checkVisibility?.({ visibilityProperty: true })
+          && passiveCarouselAtPoint(origin.x, origin.y, current) === owner;
+        if (valid) {
+          const landed = document.elementFromPoint(event.clientX, event.clientY);
+          if (landed && owner.contains(landed)) carousel(owner, -Math.sign(dx));
+        }
+      }
+    }
     else if (Math.abs(dy) >= (footerOpen && origin.touch ? 30 : 64) && Math.abs(dy) > 1.25 * Math.abs(dx) && (origin.touch || !origin.interactive)) step(-Math.sign(dy), false, undefined, true);
   });
   for (const type of ['contextmenu','copy','cut','selectstart','dragstart']) document.addEventListener(type, (event) => {

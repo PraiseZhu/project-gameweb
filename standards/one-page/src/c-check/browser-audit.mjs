@@ -5,8 +5,10 @@ import { createSafeStaticServer } from '../../../stop1-figma-pixel/tool/src/safe
 import { launchChromium, resolveModule } from '../../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
 import { observed, finding, usesData } from './static-audit.mjs';
 import { auditDataPresentation, auditIndicators, auditTouchPages, dataValue } from './data-presentation.mjs';
+import { buildIndicatorExpectation } from './indicator-audit.mjs';
 import { allNodesOf } from '../../../figma-naming/tool/src/inventory.mjs';
-import { scaledRect } from './pixel-scope.mjs';
+import { variantPropertyName, variantPropertyPairs, variantPropertyRaw } from '../../../figma-naming/tool/src/lang-axis.mjs';
+import { scaledRect, viewportScale } from './pixel-scope.mjs';
 import { viewportRail } from '../viewport-layout.mjs';
 import { readRgba } from '../foreground-bitmap.mjs';
 import { bitmapToDesign, bottomAnchorCandidate, bottomAnchorHits, canSplitForeground, designScale, foregroundAnchor, heroKvCover, opaquePixelBox, pieceGridStable, sameAnchor, sideFix, splitTransparentIslands } from '../foreground-layout.mjs';
@@ -16,16 +18,56 @@ import { proveStateHosts } from '../state-hosts.mjs';
 import { join } from 'node:path';
 import { foregroundPieceBoxes, hasHiddenPaginationEvidence, pixelScope } from './pixel-scope.mjs';
 import { activateCarouselPanel, auditPaging, observeIndicatorCount } from './pagination-audit.mjs';
-import { fullscreenModal, soleCornerClose, visibleBackdrop } from '../c-page-render.mjs';
+import { floatingVideoPlayer, floatingVideoRelativeBox, fullscreenModal, soleCornerClose, visibleBackdrop } from '../c-page-render.mjs';
 import { parseVariationSettings, sameVariationAxes } from '../font-instance.mjs';
+import { c2NodeView } from '../c2-contract.mjs';
+import { applyAffine, buildGeometryIndex, computeWorldTransform, geometryKey, invertAffine, isIdentityLinear, localCorners, multiplyAffine, multiplyLinear, resolveLocalSize } from '../rotation-geometry.mjs';
 import { collectModalAcceptancePlan, compositeOverlayReference, judgeModalAcceptance, judgeVectorCoverage, overlayPlacement, sameColor, MODAL_ACCEPTANCE_RULE } from './overlay-reference.mjs';
 
 export const ASSET_MEDIA_TYPES = Object.freeze({ svg: 'image/svg+xml', webp: 'image/webp', png: 'image/png' });
 
-export function planFullscreenDialogs(inventories) {
+function planVisibleNodes(inventory, baseLanguage = 'cn') {
+  const nodes = allNodesOf(inventory ?? {});
+  const view = c2NodeView(inventory ?? {}, baseLanguage);
+  const byKey = new Map(nodes.map((node) => [String(node.scope ?? '') + '\0' + String(node.id), node]));
+  const parentOf = (node) => byKey.get(String(node.scope ?? '') + '\0' + String(node.parentId));
+  const hiddenNode = (node) => !node || node.visible === false || node.designVisible === false
+    || ['ref', 'invisible', 'slice-child', 'fixed-asset-child'].includes(node.why);
+  const languageVisible = (node) => {
+    const seen = new Set();
+    for (let cur = node; cur && !seen.has(cur); cur = parentOf(cur)) {
+      seen.add(cur);
+      if (Array.isArray(cur.langs) && cur.langs.length && !cur.langs.includes(baseLanguage)) return false;
+    }
+    return true;
+  };
+  const hiddenAncestor = (node) => {
+    const seen = new Set();
+    for (let cur = parentOf(node); cur && !seen.has(cur); cur = parentOf(cur)) {
+      seen.add(cur);
+      if (hiddenNode(cur)) return true;
+      if (['skipped', 'unknown'].includes(cur.status) && cur.role) return true;
+    }
+    return false;
+  };
+  const keep = (node) => {
+    if (hiddenNode(node) || hiddenAncestor(node)) return false;
+    // 旧合成夹具没有 status：按 determined 处理，但仍执行 C2 可见语言链过滤。
+    if (node.status === undefined) return languageVisible(node);
+    if (view.visible(node)) return true;
+    if (!['skipped', 'unknown'].includes(node.status)) return false;
+    if (!languageVisible(node)) return false;
+    // skipped/unknown 带 role 的节点外观已由宿主宿主切图承载（渲染不内联）；无名图元保留，
+    // 避免把实际渲染的 shapeArt/位图原语无差别丢弃。
+    return !node.role;
+  };
+  return nodes.filter(keep);
+}
+
+export function planFullscreenDialogs(inventories, baseLanguage = 'cn') {
   const groups = new Map();
   for (const [end, inventory] of Object.entries(inventories ?? {})) {
-    const nodes = allNodesOf(inventory).filter((node) => node.designVisible !== false && node.visible !== false);
+    const nodes = planVisibleNodes(inventory, baseLanguage);
     const childrenOf = (node) => nodes.filter((item) => item.parentId === node.id && item.scope === node.scope);
     for (const opener of nodes.filter((node) => node.action?.type === 'open-modal')) {
       const target = opener.action.targets?.[0];
@@ -57,6 +99,540 @@ export function planFullscreenDialogs(inventories) {
     }
   }
   return [...groups.values()].map((group) => ({ ...group, targets: [...group.targets.values()] }));
+}
+
+function floatingVideoVisible(item) {
+  return Boolean(item) && item.visible !== false && item.designVisible !== false
+    && item.why !== 'ref' && item.why !== 'invisible'
+    && item.why !== 'slice-child' && item.why !== 'fixed-asset-child';
+}
+
+function floatingVideoCloseNode(children, kidsOf) {
+  const all = [];
+  const seen = new Set();
+  const walk = (list) => {
+    for (const item of list ?? []) {
+      if (!item || seen.has(item) || !floatingVideoVisible(item)) continue;
+      seen.add(item);
+      all.push(item);
+      walk(kidsOf(item));
+    }
+  };
+  walk(children);
+  return all.find((item) => item.action?.type === 'close-modal') ?? null;
+}
+
+function opaqueSolidHotFill(node) {
+  if (!node || node.role !== 'hot' || node.exportPath || node.asset || node.sliceExport) return null;
+  const style = node.style ?? {};
+  const nodeOpacity = Number.isFinite(style.opacity) ? style.opacity : (Number.isFinite(node.opacity) ? node.opacity : 1);
+  if (nodeOpacity < 0.99) return null;
+  if ((style.effects ?? []).some((effect) => effect && effect.visible !== false)) return null;
+  const fills = (style.fills ?? []).filter((fill) => fill && fill.visible !== false);
+  if (fills.length !== 1) return null;
+  const fill = fills[0];
+  if (fill.type !== 'SOLID') return null;
+  const opacity = Number.isFinite(fill.opacity) ? fill.opacity : 1;
+  const alpha = Number.isFinite(fill.color?.a) ? fill.color.a : 1;
+  if (opacity * alpha < 0.99) return null;
+  const channels = [fill.color?.r, fill.color?.g, fill.color?.b];
+  if (!channels.every(Number.isFinite)) return null;
+  return {
+    r: Math.round(Math.max(0, Math.min(1, channels[0])) * 255),
+    g: Math.round(Math.max(0, Math.min(1, channels[1])) * 255),
+    b: Math.round(Math.max(0, Math.min(1, channels[2])) * 255),
+  };
+}
+
+/**
+ * issue #329：从源清单独立建立悬浮视频浮层必验清单。不读取 DOM fullscreen 或 trace.fullscreen
+ * 决定是否需要核验；按 meta.nodes 的 end/nodeId/scope 对齐 domId，缺映射显式记录。
+ */
+export function planFloatingVideoOverlays(inventories, meta, options = {}) {
+  const plans = [];
+  const metaNodes = meta?.nodes ?? [];
+  const baseLanguage = meta?.baseLanguage ?? 'cn';
+  const declaredAssets = options?.manifest?.assets ?? options?.assets ?? [];
+  const hasAsset = (end, node) => declaredAssets.some((item) => item && item.nodeId === node.id && (!item.end || item.end === end));
+  const findMeta = (end, node) => node
+    ? metaNodes.find((row) => row.end === end && row.nodeId === node.id && row.scope === node.scope && row.domId) ?? null
+    : null;
+  for (const [end, inventory] of Object.entries(inventories ?? {})) {
+    if (!inventory) continue;
+    const nodes = planVisibleNodes(inventory, baseLanguage);
+    const childrenOf = (owner) => nodes.filter((item) => item.parentId === owner.id && item.scope === owner.scope);
+    const findUp = (node, predicate) => {
+      let cur = node;
+      const seen = new Set();
+      while (cur && !seen.has(String(cur.scope) + '\0' + String(cur.id))) {
+        seen.add(String(cur.scope) + '\0' + String(cur.id));
+        if (predicate(cur)) return cur;
+        cur = nodes.find((item) => item.id === cur.parentId && item.scope === cur.scope);
+      }
+      return null;
+    };
+    const targetsModal = (action, modal) => {
+      const targets = [...(action?.targets ?? []), ...Object.values(action?.langTargets ?? {})];
+      return targets.some((target) => target && target.id === modal.id && (!target.scope || target.scope === modal.scope));
+    };
+    for (const modal of nodes.filter((node) => node.role === 'modal')) {
+      const openers = nodes.filter((node) => node.action?.type === 'open-modal' && targetsModal(node.action, modal));
+      const opener = openers.find((node) => findMeta(end, node))
+        ?? openers.find((node) => findUp(node, (item) => item.role === 'sec'))
+        ?? openers[0] ?? null;
+      const screen = (opener && findUp(opener, (item) => item.role === 'sec'))
+        ?? findUp(modal, (item) => item.role === 'sec')
+        ?? null;
+      const stage = screen?.box ?? modal.parentBox ?? modal.box;
+      const children = childrenOf(modal);
+      const player = floatingVideoPlayer(modal, children, stage, childrenOf);
+      if (!player) continue;
+      const close = floatingVideoCloseNode(children, childrenOf);
+      const modalRow = findMeta(end, modal);
+      const playerRow = findMeta(end, player);
+      const closeRow = findMeta(end, close);
+      const openerRow = findMeta(end, opener);
+      const screenRow = screen ? findMeta(end, screen) : null;
+      const missing = [];
+      if (!modalRow) missing.push('modal');
+      if (!playerRow) missing.push('player');
+      if (!close) missing.push('close-node');
+      else if (!closeRow) missing.push('close');
+      if (!opener) missing.push('opener-node');
+      else if (!openerRow) missing.push('opener');
+      if (!screenRow) missing.push('screen');
+      const modalBox = modal.box ?? modal.parentBox;
+      const playerBox = floatingVideoRelativeBox(modal, player, childrenOf);
+      if (!playerBox) missing.push('player-box');
+      const closeBox = close ? floatingVideoRelativeBox(modal, close, childrenOf) : null;
+      const solidFill = hasAsset(end, player) ? null : opaqueSolidHotFill(player);
+      plans.push({
+        end,
+        modalNodeId: modal.id,
+        modalScope: modal.scope,
+        modalDomId: modalRow?.domId ?? null,
+        playerNodeId: player.id,
+        playerScope: player.scope,
+        playerDomId: playerRow?.domId ?? null,
+        playerKey: player.action?.key ?? null,
+        closeNodeId: close?.id ?? null,
+        closeScope: close?.scope ?? null,
+        closeDomId: closeRow?.domId ?? null,
+        openerNodeId: opener?.id ?? null,
+        openerScope: opener?.scope ?? null,
+        openerDomId: openerRow?.domId ?? null,
+        hostScreenDomId: screenRow?.domId ?? null,
+        modalDesign: { w: modalBox?.w ?? 0, h: modalBox?.h ?? 0 },
+        playerDesign: { x: playerBox?.x ?? 0, y: playerBox?.y ?? 0, w: playerBox?.w ?? 0, h: playerBox?.h ?? 0 },
+        closeDesign: closeBox ? { x: closeBox.x, y: closeBox.y, w: closeBox.w, h: closeBox.h } : null,
+        playerSolidFill: solidFill,
+        missing,
+      });
+    }
+  }
+  return plans;
+}
+
+function floatingVideoTarget(row) {
+  return (row.modalDomId ?? (row.end + ':' + row.modalNodeId)) + ':floating-video';
+}
+
+async function waitForPageAnimations(page) {
+  await page.waitForFunction(() => {
+    if (document.fonts?.status === 'loading') return false;
+    return !document.getAnimations().some((animation) => {
+      const timing = animation.effect?.getComputedTiming?.();
+      return Number.isFinite(timing?.endTime) && (animation.pending || animation.playState === 'running');
+    });
+  }, null, { timeout: 3000 }).catch(() => {});
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+}
+
+function sampleFloatingVideoScrim({ base, open, playerBox, closeBox }) {
+  const width = base.width, height = base.height;
+  if (open.width !== width || open.height !== height) return { error: 'screenshot-size-mismatch' };
+  const edge = 4;
+  const inRect = (x, y, box, pad = 0) => Boolean(box && x >= box.left - pad && x <= box.right + pad
+    && y >= box.top - pad && y <= box.bottom + pad);
+  const step = Math.max(8, Math.floor(Math.min(width, height) / 40));
+  const candidates = [];
+  for (let y = edge; y < height - edge; y += step) {
+    for (let x = edge; x < width - edge; x += step) {
+      if (inRect(x, y, playerBox, 2) || inRect(x, y, closeBox, 2)) continue;
+      const offset = (y * width + x) * 4;
+      const basePx = [base.data[offset], base.data[offset + 1], base.data[offset + 2]];
+      const brightness = Math.max(...basePx);
+      if (brightness < 40) continue;
+      candidates.push({ x, y, basePx, brightness });
+    }
+  }
+  candidates.sort((left, right) => right.brightness - left.brightness);
+  const picked = [];
+  const minSep = Math.max(8, step);
+  for (const candidate of candidates) {
+    if (picked.length >= 24) break;
+    if (picked.some((point) => Math.hypot(point.x - candidate.x, point.y - candidate.y) < minSep)) continue;
+    picked.push(candidate);
+  }
+  const samples = picked.map((point) => {
+    const offset = (point.y * width + point.x) * 4;
+    const openPx = [open.data[offset], open.data[offset + 1], open.data[offset + 2]];
+    const expected = point.basePx.map((value) => Math.round(value * 0.4));
+    const deviation = Math.max(...openPx.map((value, channel) => Math.abs(value - expected[channel])));
+    return { x: point.x, y: point.y, brightness: point.brightness, basePx: point.basePx, openPx, expected, deviation };
+  });
+  const maxDeviation = samples.length ? Math.max(...samples.map((sample) => sample.deviation)) : null;
+  return {
+    count: samples.length,
+    maxDeviation,
+    separated: samples.length >= 2,
+    pass: samples.length >= 2 && samples.every((sample) => sample.deviation <= 2),
+    samples,
+  };
+}
+
+function interiorSamplePoints(box, width, height, { columns = 3, rows = 3, exclude = [] } = {}) {
+  if (!box) return [];
+  const left = Number.isFinite(box.left) ? box.left : box.x;
+  const top = Number.isFinite(box.top) ? box.top : box.y;
+  const boxWidth = Number.isFinite(box.width) ? box.width : (Number.isFinite(box.right) && Number.isFinite(left) ? box.right - left : 0);
+  const boxHeight = Number.isFinite(box.height) ? box.height : (Number.isFinite(box.bottom) && Number.isFinite(top) ? box.bottom - top : 0);
+  const right = Number.isFinite(box.right) ? box.right : left + boxWidth;
+  const bottom = Number.isFinite(box.bottom) ? box.bottom : top + boxHeight;
+  if (![left, top, right, bottom].every(Number.isFinite) || !(boxWidth > 0) || !(boxHeight > 0)) return [];
+  const inset = Math.max(2, Math.min(8, Math.floor(Math.min(boxWidth, boxHeight) * 0.15)));
+  const innerLeft = Math.ceil(left + inset);
+  const innerRight = Math.floor(right - inset);
+  const innerTop = Math.ceil(top + inset);
+  const innerBottom = Math.floor(bottom - inset);
+  const inExcluded = (x, y) => (exclude ?? []).some((rect) => rect
+    && Number.isFinite(rect.left) && Number.isFinite(rect.top)
+    && x >= rect.left - 2 && x <= rect.right + 2 && y >= rect.top - 2 && y <= rect.bottom + 2);
+  const points = [];
+  const push = (x, y) => {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    if (x < 0 || y < 0 || x >= width || y >= height) return;
+    if (inExcluded(x, y)) return;
+    if (points.some((point) => point.x === x && point.y === y)) return;
+    points.push({ x, y });
+  };
+  if (innerLeft > innerRight || innerTop > innerBottom) {
+    push(Math.floor(left + boxWidth / 2), Math.floor(top + boxHeight / 2));
+    return points;
+  }
+  for (let row = 0; row < rows; row += 1) {
+    const y = Math.round(innerTop + (innerBottom - innerTop) * (rows === 1 ? 0.5 : row / (rows - 1)));
+    for (let column = 0; column < columns; column += 1) {
+      const x = Math.round(innerLeft + (innerRight - innerLeft) * (columns === 1 ? 0.5 : column / (columns - 1)));
+      push(x, y);
+    }
+  }
+  return points;
+}
+
+/**
+ * issue #329：单个悬浮视频弹窗的独立 D04 实测。真实 opener 点击开层，检查玩家区几何/视口/
+ * 中心命中，网格采样外部遮罩（底图*0.4，排除玩家区/关闭控件/边缘），真实点击关闭并验证
+ * hidden 与像素恢复。任何激活/几何/样本/不透明/叠遮罩/关闭失败都写 D04 fail。
+ */
+export async function auditFloatingVideoOverlay(page, row, add) {
+  const target = floatingVideoTarget(row);
+  const finish = (ok, detail) => {
+    add('D04', target, ok, detail);
+    return { ok, ...detail };
+  };
+  try {
+    const missing = row.missing ?? [];
+    if (!row.modalDomId || !row.playerDomId || !row.closeDomId || !row.openerDomId || missing.length) {
+      return finish(false, { reason: '浮层映射缺失', missing, end: row.end, modalNodeId: row.modalNodeId });
+    }
+    if (!(Number.isFinite(row.modalDesign.w) && row.modalDesign.w > 0
+      && Number.isFinite(row.modalDesign.h) && row.modalDesign.h > 0
+      && Number.isFinite(row.playerDesign.x) && Number.isFinite(row.playerDesign.y)
+      && Number.isFinite(row.playerDesign.w) && row.playerDesign.w > 0
+      && Number.isFinite(row.playerDesign.h) && row.playerDesign.h > 0)) {
+      return finish(false, { reason: '浮层设计几何无效', modalDesign: row.modalDesign, playerDesign: row.playerDesign });
+    }
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    if (row.hostScreenDomId) {
+      await showScreen(page, row.end, row.hostScreenDomId);
+      await readyForCapture(page, idSelector(row.hostScreenDomId));
+    }
+    await page.mouse.move(-1, -1);
+    await waitForHoverFilter(page);
+    await waitForPageAnimations(page);
+    const { PNG } = require(resolveModule('pngjs'));
+    const base = PNG.sync.read(await page.screenshot({ scale: 'css' }));
+    const openerSelector = idSelector(row.openerDomId);
+    if (await page.locator(openerSelector).count() !== 1) return finish(false, { reason: '真实触发器缺失' });
+    const openerHit = await hitTarget(page, openerSelector);
+    if (!openerHit.ok) return finish(false, { reason: '触发器不可命中', openerHit });
+    await page.mouse.click(openerHit.x, openerHit.y);
+    const modalLocator = page.locator(idSelector(row.modalDomId));
+    await modalLocator.waitFor({ state: 'visible', timeout: 3000 }).catch(() => {});
+    await waitForPageAnimations(page);
+    if (row.hostScreenDomId) await readyForCapture(page, idSelector(row.hostScreenDomId));
+    await page.mouse.move(-1, -1);
+    await waitForHoverFilter(page);
+    const state = await page.evaluate(({ modalId, playerId, closeId, design }) => {
+      const modal = document.getElementById(modalId);
+      if (!modal) return { error: 'modal-missing' };
+      const player = document.getElementById(playerId);
+      const close = document.getElementById(closeId);
+      const layout = modal.querySelector('.overlay-layout') ?? modal;
+      const lb = layout.getBoundingClientRect();
+      const pb = player?.getBoundingClientRect();
+      const cb = close?.getBoundingClientRect();
+      const hit = pb && pb.width > 0 ? document.elementFromPoint(pb.left + pb.width / 2, pb.top + pb.height / 2) : null;
+      const scale = design.modalW > 0 ? lb.width / design.modalW : 0;
+      return {
+        opened: !modal.hidden && modal.checkVisibility({ visibilityProperty: true, opacityProperty: true }),
+        playerExists: Boolean(player),
+        playerVisible: Boolean(player?.checkVisibility({ visibilityProperty: true, opacityProperty: true })),
+        closeExists: Boolean(close),
+        modalBox: { left: lb.left, top: lb.top, right: lb.right, bottom: lb.bottom, width: lb.width, height: lb.height },
+        playerBox: pb ? { left: pb.left, top: pb.top, right: pb.right, bottom: pb.bottom, width: pb.width, height: pb.height } : null,
+        closeBox: cb ? { left: cb.left, top: cb.top, right: cb.right, bottom: cb.bottom, width: cb.width, height: cb.height } : null,
+        expected: {
+          left: lb.left + design.player.x * scale,
+          top: lb.top + design.player.y * scale,
+          width: design.player.w * scale,
+          height: design.player.h * scale,
+        },
+        scale,
+        centerHit: Boolean(player && hit && (hit === player || player.contains(hit))),
+        centerHitId: hit?.id ?? hit?.tagName ?? null,
+        styleIssues: (() => {
+          const issues = [];
+          for (let el = player; el; el = el.parentElement) {
+            const style = getComputedStyle(el);
+            if (style.filter && style.filter !== 'none') issues.push({ element: el.id || el.tagName, property: 'filter', value: style.filter });
+            const opacity = Number(style.opacity);
+            if (Number.isFinite(opacity) && opacity < 0.999) issues.push({ element: el.id || el.tagName, property: 'opacity', value: style.opacity });
+            if (style.visibility !== 'visible') issues.push({ element: el.id || el.tagName, property: 'visibility', value: style.visibility });
+          }
+          return issues;
+        })(),
+        viewport: { width: innerWidth, height: innerHeight },
+      };
+    }, { modalId: row.modalDomId, playerId: row.playerDomId, closeId: row.closeDomId, design: { modalW: row.modalDesign.w, modalH: row.modalDesign.h, player: row.playerDesign } });
+    if (state.error) return finish(false, { reason: state.error, ...state });
+    if (!state.opened || !state.playerExists || !state.playerVisible || !state.closeExists || !state.playerBox) {
+      return finish(false, { reason: '浮层激活失败', activation: state });
+    }
+    const pb = state.playerBox;
+    const inViewport = pb.left >= -1 && pb.top >= -1 && pb.right <= state.viewport.width + 1
+      && pb.bottom <= state.viewport.height + 1 && pb.width > 0 && pb.height > 0;
+    const geometryError = {
+      left: Math.abs(pb.left - state.expected.left),
+      top: Math.abs(pb.top - state.expected.top),
+      width: Math.abs(pb.width - state.expected.width),
+      height: Math.abs(pb.height - state.expected.height),
+    };
+    const geometryMatched = Object.values(geometryError).every((value) => value <= 2);
+    const open = PNG.sync.read(await page.screenshot({ scale: 'css' }));
+    const scrim = sampleFloatingVideoScrim({ base, open, playerBox: pb, closeBox: state.closeBox });
+    let solidProof = null;
+    if (row.playerSolidFill) {
+      const points = interiorSamplePoints(pb, open.width, open.height, { columns: 3, rows: 3, exclude: state.closeBox ? [state.closeBox] : [] });
+      const samples = points.map((point) => {
+        const offset = (point.y * open.width + point.x) * 4;
+        const pixel = [open.data[offset], open.data[offset + 1], open.data[offset + 2]];
+        const expected = [row.playerSolidFill.r, row.playerSolidFill.g, row.playerSolidFill.b];
+        const deviation = Math.max(...pixel.map((value, channel) => Math.abs(value - expected[channel])));
+        return { x: point.x, y: point.y, pixel, expected, deviation };
+      });
+      const maxDeviation = samples.length ? Math.max(...samples.map((sample) => sample.deviation)) : null;
+      solidProof = {
+        expected: [row.playerSolidFill.r, row.playerSolidFill.g, row.playerSolidFill.b],
+        count: samples.length,
+        maxDeviation,
+        pass: samples.length >= 2 && samples.every((sample) => sample.deviation <= 2),
+        samples,
+      };
+    }
+    const closeSelector = idSelector(row.closeDomId);
+    const closeHit = await hitTarget(page, closeSelector).catch(() => ({ ok: false }));
+    let closeClicked = false;
+    let closeHidden = false;
+    let restore = { count: 0, externalCount: 0, playerCount: 0, closeCount: 0, maxDeviation: null, pass: false };
+    let locked = true;
+    if (closeHit.ok) {
+      await page.mouse.click(closeHit.x, closeHit.y);
+      closeClicked = true;
+      await page.waitForFunction((id) => {
+        const node = document.getElementById(id);
+        return !node || node.hidden === true || !node.checkVisibility({ visibilityProperty: true });
+      }, row.modalDomId, { timeout: 2000 }).catch(() => {});
+      await waitForPageAnimations(page);
+      const closedFacts = await page.evaluate((id) => {
+        const node = document.getElementById(id);
+        return { hidden: Boolean(node && node.hidden === true && !node.checkVisibility({ visibilityProperty: true })),
+          locked: document.documentElement.classList.contains('is-locked') };
+      }, row.modalDomId);
+      closeHidden = closedFacts.hidden;
+      locked = closedFacts.locked;
+      const closed = PNG.sync.read(await page.screenshot({ scale: 'css' }));
+      if (closed.width === base.width && closed.height === base.height) {
+        const pixelAt = (x, y) => {
+          const offset = (y * closed.width + x) * 4;
+          return [base.data[offset], base.data[offset + 1], base.data[offset + 2],
+            closed.data[offset], closed.data[offset + 1], closed.data[offset + 2]];
+        };
+        const externalPoints = (scrim.samples ?? []).map((sample) => ({ x: sample.x, y: sample.y, area: 'external' }));
+        const playerPoints = interiorSamplePoints(pb, base.width, base.height, { columns: 3, rows: 3 })
+          .map((point) => ({ ...point, area: 'player' }));
+        const closePoints = state.closeBox
+          ? interiorSamplePoints(state.closeBox, base.width, base.height, { columns: 3, rows: 3 }).map((point) => ({ ...point, area: 'close' }))
+          : [];
+        const restorePoints = [...externalPoints, ...playerPoints, ...closePoints];
+        const restoreSamples = restorePoints.map((point) => {
+          const values = pixelAt(point.x, point.y);
+          const deviation = Math.max(...[0, 1, 2].map((channel) => Math.abs(values[channel] - values[channel + 3])));
+          return { ...point, basePx: values.slice(0, 3), closedPx: values.slice(3), deviation };
+        });
+        const maxDeviation = restoreSamples.length ? Math.max(...restoreSamples.map((sample) => sample.deviation)) : null;
+        const externalCount = externalPoints.length;
+        const playerCount = playerPoints.length;
+        const closeCount = closePoints.length;
+        restore = {
+          count: restoreSamples.length,
+          externalCount,
+          playerCount,
+          closeCount,
+          maxDeviation,
+          pass: externalCount >= 2 && playerCount >= 1 && closeCount >= 1
+            && restoreSamples.every((sample) => sample.deviation <= 2),
+          samples: restoreSamples.filter((sample) => sample.deviation > 2).slice(0, 12),
+        };
+      }
+    }
+    const reasons = [];
+    if (!inViewport) reasons.push('玩家区超出视口');
+    if (!geometryMatched) reasons.push('玩家区几何不匹配');
+    if (!state.centerHit) reasons.push('玩家区中心未命中');
+    if (state.styleIssues?.length) reasons.push('播放器或祖先存在意外 filter/opacity/visibility');
+    if (scrim.error) reasons.push(scrim.error);
+    else if (scrim.count < 2) reasons.push('有效遮罩样本不足');
+    else if (!scrim.pass) reasons.push('遮罩像素不符（不透明或叠遮罩）');
+    if (solidProof && !solidProof.pass) reasons.push('纯色 hot 内部颜色不符');
+    if (!closeClicked) reasons.push('关闭控件不可点击');
+    if (closeClicked && !closeHidden) reasons.push('关闭后弹层未 hidden');
+    if (closeClicked && locked) reasons.push('关闭后页面仍锁定');
+    if (closeClicked && !restore.pass) reasons.push('关闭后页面或玩家/关闭区底图未恢复');
+    const detail = {
+      ok: reasons.length === 0,
+      reason: reasons.length ? reasons.join('；') : null,
+      end: row.end,
+      modalNodeId: row.modalNodeId,
+      playerNodeId: row.playerNodeId,
+      closeNodeId: row.closeNodeId,
+      activation: { opened: state.opened, playerVisible: state.playerVisible, closeExists: state.closeExists },
+      geometry: {
+        inViewport,
+        matched: geometryMatched,
+        playerBox: pb,
+        expected: state.expected,
+        maxError: Math.max(...Object.values(geometryError)),
+        error: geometryError,
+      },
+      centerHit: state.centerHit,
+      centerHitId: state.centerHitId,
+      styleIssues: state.styleIssues ?? [],
+      solidProof,
+      sampleCount: scrim.count ?? 0,
+      maxScrimDiff: scrim.maxDeviation ?? null,
+      scrim,
+      close: { clicked: closeClicked, hidden: closeHidden, locked },
+      restore,
+      maxRestoreDiff: restore.maxDeviation,
+    };
+    return finish(reasons.length === 0, detail);
+  } catch (error) {
+    return finish(false, { reason: '浮层核验异常：' + error.message, end: row.end, modalNodeId: row.modalNodeId });
+  }
+}
+
+export function judgeFloatingVideoCoverage(plans, results) {
+  const rows = plans ?? [];
+  const targets = rows.map(floatingVideoTarget);
+  const missingResults = targets.filter((target) => !(results ?? []).some((item) => item.check === 'D04' && item.target === target));
+  const missingMappings = rows.filter((row) => row.missing?.length)
+    .map((row) => ({ target: floatingVideoTarget(row), missing: row.missing }));
+  return {
+    total: rows.length,
+    missingResults,
+    missingMappings,
+    ok: missingResults.length === 0 && missingMappings.length === 0,
+  };
+}
+
+function floatingVideoOutputMismatch(row, config) {
+  if (!config || !row?.playerDomId || !row?.closeDomId) return null;
+  const sourceKey = row.playerKey;
+  if (typeof sourceKey !== 'string' || !sourceKey.trim()) return 'source-key-missing';
+  const actions = config.actions;
+  if (!actions || typeof actions !== 'object' || Array.isArray(actions)
+    || !Object.hasOwn(actions, row.playerDomId)) return 'player-action-missing';
+  const player = actions[row.playerDomId];
+  if (!player || player.type !== 'play-video') return 'player-action-type';
+  if (!Object.hasOwn(player, 'key')) return 'player-key-missing';
+  if (player.key !== sourceKey) return 'player-key-mismatch';
+  const videos = config.videos;
+  if (!videos || typeof videos !== 'object' || Array.isArray(videos)
+    || !Object.hasOwn(videos, sourceKey)) return 'video-config-missing';
+  const entry = videos[sourceKey];
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)
+    || !Object.hasOwn(entry, 'url')) return 'video-url-missing';
+  const url = entry.url;
+  if (url !== null) {
+    if (typeof url !== 'string' || !url.trim()) return 'video-url-invalid';
+    let parsed;
+    try { parsed = new URL(url); } catch { return 'video-url-invalid'; }
+    if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) return 'video-url-invalid';
+  }
+  const close = actions[row.closeDomId];
+  if (close?.type !== 'close-modal') return 'close-action-missing';
+  return null;
+}
+
+/**
+ * issue #329 生产 D04 悬浮视频清单执行 + 覆盖闭环（auditBrowser 原位置调用）。
+ * 源清单独立建表，核对实际输出动作，逐条专用 context 实测；缺映射/动作不符/无执行记录都写 D04 fail。
+ */
+export async function auditFloatingVideoOverlays({ sourceInventories, meta, config = null, manifest = null, setup, add, results, deferredOverlays = [], sizes: sizeTable = sizes }) {
+  const plans = planFloatingVideoOverlays(sourceInventories, meta, { manifest });
+  if (!plans.length) return { plans, coverage: { total: 0, missingResults: [], missingMappings: [], ok: true } };
+  for (const row of plans) {
+    const target = floatingVideoTarget(row);
+    if (row.missing?.length) {
+      add('D04', target, false, { reason: '浮层映射缺失', missing: row.missing, end: row.end, modalNodeId: row.modalNodeId });
+      continue;
+    }
+    const mismatch = floatingVideoOutputMismatch(row, config);
+    if (mismatch) {
+      add('D04', target, false, { reason: '实际输出动作不匹配', mismatch, end: row.end, modalNodeId: row.modalNodeId,
+        playerDomId: row.playerDomId, closeDomId: row.closeDomId });
+      continue;
+    }
+    const viewportList = sizeTable?.[row.end] ?? sizes[row.end];
+    const viewport = { width: viewportList?.[0]?.[0] ?? 1280, height: viewportList?.[0]?.[1] ?? 720 };
+    let page = null;
+    let context = null;
+    try {
+      ({ page, context } = await setup(viewport, { reducedMotion: 'reduce' }));
+      await auditFloatingVideoOverlay(page, row, add);
+    } catch (error) {
+      add('D04', target, false, { reason: error.message, end: row.end, modalNodeId: row.modalNodeId });
+    } finally {
+      if (context) await context.close().catch(() => {});
+    }
+  }
+  // deferred 条目来自参考像素分流，不影响独立源清单必验；保留参数仅作调用口径对齐。
+  void deferredOverlays;
+  const coverage = judgeFloatingVideoCoverage(plans, results);
+  add('D04', 'floating-video-coverage', coverage.ok, coverage);
+  return { plans, coverage };
 }
 
 export function screenDialogGroups(designDialogs, end, screenId) {
@@ -810,8 +1386,8 @@ async function enterScreenState(page, { end, domId, selectedTabs, activation }) 
 
 const enterPagingState = (page, { screen, selectedTabs }) => enterScreenState(page, { ...screen, selectedTabs });
 
-export async function contentChecks(page, meta, end, bindings = {}) {
-  return page.evaluate(({ nodes, end, listIds }) => {
+export async function contentChecks(page, meta, end, bindings = {}, options = {}) {
+  return page.evaluate(({ nodes, end, listIds, extraNodes }) => {
     const indexOf = (root) => {
       const index = new Map();
       for (const node of root.querySelectorAll('[id]')) {
@@ -864,9 +1440,147 @@ export async function contentChecks(page, meta, end, bindings = {}) {
       }
       return false;
     };
+    const identityLinear = () => ({ a: 1, b: 0, c: 0, d: 1 });
+    const multiplyLinear = (left, right) => ({
+      a: left.a * right.a + left.c * right.b,
+      b: left.b * right.a + left.d * right.b,
+      c: left.a * right.c + left.c * right.d,
+      d: left.b * right.c + left.d * right.d,
+    });
+    const measureLinear = (node) => {
+      const win = node.ownerDocument.defaultView;
+      let total = identityLinear();
+      for (let current = node; current && current.nodeType === 1; current = current.parentElement) {
+        const transform = win.getComputedStyle(current).transform;
+        if (!transform || transform === 'none') continue;
+        try {
+          const matrix = new win.DOMMatrixReadOnly(transform);
+          const own = { a: matrix.a, b: matrix.b, c: matrix.c, d: matrix.d };
+          if ([own.a, own.b, own.c, own.d].every(Number.isFinite)) total = multiplyLinear(own, total);
+        } catch {}
+      }
+      return total;
+    };
+    const measureGeometry = (node) => {
+      if (!node || typeof node.getBoundingClientRect !== 'function') return null;
+      const win = node.ownerDocument.defaultView;
+      const originalAttrs = new Map();
+      const originalStyles = new Map();
+      const touched = [];
+      const rememberNode = (element) => {
+        if (!touched.includes(element)) touched.push(element);
+      };
+      const rememberAttr = (element, name) => {
+        if (!originalAttrs.has(element)) originalAttrs.set(element, new Map());
+        const attrs = originalAttrs.get(element);
+        if (!attrs.has(name)) attrs.set(name, element.getAttribute(name));
+        rememberNode(element);
+      };
+      const rememberStyle = (element) => {
+        if (!originalStyles.has(element)) originalStyles.set(element, element.getAttribute('style'));
+        rememberNode(element);
+      };
+      const setAttr = (element, name, value) => {
+        rememberAttr(element, name);
+        if (value === null) element.removeAttribute(name);
+        else element.setAttribute(name, value);
+      };
+      const chain = [];
+      for (let current = node; current && current.nodeType === 1; current = current.parentElement) chain.push(current);
+      chain.reverse();
+      try {
+        // 隐藏状态面按真实 setVariant 语义隔离：暂时只显示目标 face，同级其他 face 隐藏；
+        // 嵌套状态面逐层处理；touch 到的属性/style/data-state 全部记录原值，finally 逆序恢复。
+        for (const current of chain) {
+          const isStateFace = Boolean(current.classList?.contains('variant-face') && current.hasAttribute('data-variant-value'));
+          const host = isStateFace ? current.parentElement : null;
+          if (isStateFace && host && host.hasAttribute('data-state-host')) {
+            const computedFace = win.getComputedStyle(current);
+            const faceHidden = current.hasAttribute('hidden') || computedFace.display === 'none';
+            if (faceHidden) {
+              const faceValue = current.getAttribute('data-variant-value');
+              if (faceValue !== null) setAttr(host, 'data-state', faceValue);
+              const siblingFaces = [...host.children].filter((child) => child.classList?.contains('variant-face')
+                && child.hasAttribute('data-variant-value'));
+              for (const sibling of siblingFaces) {
+                if (sibling === current) {
+                  setAttr(sibling, 'hidden', null);
+                  setAttr(sibling, 'inert', null);
+                } else {
+                  setAttr(sibling, 'hidden', '');
+                  setAttr(sibling, 'inert', '');
+                }
+              }
+              continue;
+            }
+          }
+          const computed = win.getComputedStyle(current);
+          if (computed.display === 'none' || current.hasAttribute('hidden')) {
+            rememberAttr(current, 'hidden');
+            if (current.hasAttribute('hidden')) current.removeAttribute('hidden');
+            if (win.getComputedStyle(current).display === 'none') {
+              rememberStyle(current);
+              current.style.display = 'block';
+            }
+          }
+        }
+        const style = win.getComputedStyle(node);
+        if (style.display === 'contents' || style.display === 'none') return null;
+        const rect = node.getBoundingClientRect();
+        const computedWidth = Number.parseFloat(style.width);
+        const computedHeight = Number.parseFloat(style.height);
+        const width = Number.isFinite(computedWidth) && computedWidth > 0 ? computedWidth : (node.offsetWidth || 0);
+        const height = Number.isFinite(computedHeight) && computedHeight > 0 ? computedHeight : (node.offsetHeight || 0);
+        const linear = measureLinear(node);
+        const center = { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 };
+        const section = node.closest('[data-screen]');
+        let originNode = null;
+        let originKind = null;
+        let modalId = null;
+        if (section) {
+          originNode = section.querySelector(':scope > .screen-content') ?? section;
+          originKind = 'screen';
+        } else {
+          const overlayLayout = node.closest('.overlay-layout');
+          if (overlayLayout) {
+            originNode = overlayLayout;
+            originKind = 'modal';
+            modalId = (node.closest('[data-overlay]') ?? node.closest('.overlay'))?.id ?? null;
+          }
+        }
+        const originRect = originNode?.getBoundingClientRect();
+        const origin = originRect ? { x: originRect.left, y: originRect.top } : { x: 0, y: 0 };
+        const corners = [[-width / 2, -height / 2], [width / 2, -height / 2], [width / 2, height / 2], [-width / 2, height / 2]]
+          .map(([dx, dy]) => ({
+            x: center.x + linear.a * dx + linear.c * dy - origin.x,
+            y: center.y + linear.b * dx + linear.d * dy - origin.y,
+          }));
+        return {
+          localSize: { w: width, h: height }, linear, center, corners, screenOrigin: origin,
+          viewportRect: { x: rect.x, y: rect.y, w: rect.width, h: rect.height },
+          sectionId: section?.id ?? null, originKind, modalId,
+          visible: typeof node.checkVisibility === 'function' ? node.checkVisibility({ visibilityProperty: true, opacityProperty: true }) : true,
+        };
+      } finally {
+        for (const element of [...touched].reverse()) {
+          if (originalStyles.has(element)) {
+            const style = originalStyles.get(element);
+            if (style === null) element.removeAttribute('style');
+            else element.setAttribute('style', style);
+          }
+          const attrs = originalAttrs.get(element);
+          if (attrs) {
+            for (const [name, value] of attrs) {
+              if (value === null) element.removeAttribute(name);
+              else element.setAttribute(name, value);
+            }
+          }
+        }
+      }
+    };
     // issue #245：内联形状原语行（shapeArt）不参与常规内容断言（无 asset/text 对象），
     // 由 D08 shape-coverage 专门核验存在性与几何。
-    return nodes.filter((row) => row.end === end && !row.shapeArt).map((row) => {
+    const rows = nodes.filter((row) => row.end === end && !row.shapeArt).map((row) => {
       const found = index.get(row.domId) ?? [];
       const node = found[0];
       const screen = node?.closest('[data-screen]');
@@ -892,9 +1606,19 @@ export async function contentChecks(page, meta, end, bindings = {}) {
         return { x: rect.x, y: rect.y, w: rect.width, h: rect.height, position: style.position, display: style.display };
       })();
       return { id: row.domId, matches: found.length, text: copies(row, node), location: !module || screen?.id === module.domId,
-        image: art(row, node), device: node?.closest('[data-device]')?.dataset.device === end, blueprintScopes, measured };
+        image: art(row, node), device: node?.closest('[data-device]')?.dataset.device === end, blueprintScopes, measured,
+        scope: row.scope, nodeId: row.nodeId, role: row.role, module: row.module,
+        geometry: measureGeometry(node) };
     });
-  }, { nodes: meta.nodes, end, listIds: Object.entries(bindings).filter(([, binding]) => binding.data?.kind === 'list').map(([id]) => id) });
+    const geometryRows = (extraNodes ?? []).filter((row) => row.end === end).map((row) => {
+      const found = index.get(row.domId) ?? [];
+      return { id: row.domId, matches: found.length, geometryOnly: true, scope: row.scope, nodeId: row.nodeId,
+        role: row.role, module: row.module, text: true, image: true, location: true, device: true, blueprintScopes: [],
+        measured: null, geometry: measureGeometry(found[0]) };
+    });
+    return rows.concat(geometryRows);
+  }, { nodes: meta.nodes, end, listIds: Object.entries(bindings).filter(([, binding]) => binding.data?.kind === 'list').map(([id]) => id),
+    extraNodes: options.extraNodes ?? [] });
 }
 
 async function waitForHoverFilter(page) {
@@ -1188,53 +1912,248 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
   const auditPlayVideo = async (screenDomId, id, action, hostPrefix = '') => {
     const entry = action.key && config.videos ? config.videos[action.key] : null;
     const url = entry && typeof entry.url === 'string' ? entry.url : null;
-    await page.evaluate(() => window.c3Opened.splice(0));
     await page.evaluate(() => {
-      // 动作侦测挂原型：点击序列后读回 play/pause 调用数，避免 autoplay 被策略拦截
-      // 时 paused 永远为 true 造成的误判（审计关心的是「再点触发暂停/续播动作」）。
-      if (!window.c3VideoSpy) {
-        window.c3VideoSpy = { play: 0, pause: 0 };
-        const originalPlay = HTMLMediaElement.prototype.play;
-        const originalPause = HTMLMediaElement.prototype.pause;
-        HTMLMediaElement.prototype.play = function () { window.c3VideoSpy.play += 1; return originalPlay.call(this); };
-        HTMLMediaElement.prototype.pause = function () { window.c3VideoSpy.pause += 1; return originalPause.call(this); };
+      window.c3Opened.splice(0);
+      window.c3VideoEvents = [];
+      window.c3VideoClicks = [];
+      if (!window.c3VideoEventHooked) {
+        window.c3VideoEventHooked = true;
+        for (const type of ['play', 'pause', 'playing', 'ended']) {
+          document.addEventListener(type, (event) => {
+            const media = event.target;
+            if (!media || media.tagName !== 'VIDEO') return;
+            const host = media.closest('[data-video-inline]')?.parentElement;
+            window.c3VideoEvents.push({
+              type, at: performance.now(), hostId: host?.id ?? null,
+              paused: media.paused, currentTime: media.currentTime, readyState: media.readyState,
+            });
+          }, true);
+        }
+        document.addEventListener('click', (event) => {
+          const action = event.target?.closest?.('[data-action]');
+          if (!action) return;
+          window.c3VideoClicks?.push({
+            id: action.id, at: performance.now(), trusted: event.isTrusted,
+            targetTag: event.target?.tagName ?? null, targetId: event.target?.id ?? null,
+          });
+        }, true);
       }
     });
-    const before = await page.evaluate(() => ({ ...window.c3VideoSpy }));
-    const first = await click(id);
-    await page.waitForTimeout(150);
-    const state1 = await page.evaluate(({ domId }) => {
-      const button = document.getElementById(domId);
+    const clearVideoEvents = () => page.evaluate(() => { window.c3VideoEvents = []; });
+    const readMediaState = (domId) => page.evaluate((targetId) => {
+      const button = document.getElementById(targetId);
       const wraps = button ? [...button.querySelectorAll(':scope > [data-video-inline]')] : [];
       const media = wraps[0]?.querySelector('video') ?? null;
+      const box = media?.getBoundingClientRect();
       return {
         wraps: wraps.length,
         controls: media?.controls ?? null,
         playsInline: media?.playsInline ?? null,
         src: media?.src ?? null,
-        spy: { ...window.c3VideoSpy },
+        paused: media?.paused ?? null,
+        currentTime: Number.isFinite(media?.currentTime) ? media.currentTime : null,
+        readyState: media?.readyState ?? null,
+        box: box ? { x: box.x, y: box.y, width: box.width, height: box.height } : null,
+        events: (window.c3VideoEvents ?? []).filter((event) => event.hostId === targetId).map((event) => event.type),
         status: document.getElementById('site-status')?.textContent ?? '',
+      };
+    }, domId);
+    const playPauseSeq = (events) => (events ?? []).filter((type) => type === 'play' || type === 'pause');
+    const nativeControlBoxes = async (domId) => {
+      const session = await page.context().newCDPSession(page);
+      try {
+        await session.send('DOM.enable');
+        await session.send('Accessibility.enable');
+        let hostBackendNodeId = null;
+        try {
+          const { root } = await session.send('DOM.getDocument', { depth: 0 });
+          const { nodeId } = await session.send('DOM.querySelector', { nodeId: root.nodeId, selector: '#' + domId });
+          if (nodeId) {
+            const { node } = await session.send('DOM.describeNode', { nodeId });
+            hostBackendNodeId = node?.backendNodeId ?? null;
+          }
+        } catch { /* host button lookup optional */ }
+        const boxOf = (quad) => ({
+          left: Math.min(quad[0], quad[2], quad[4], quad[6]), top: Math.min(quad[1], quad[3], quad[5], quad[7]),
+          right: Math.max(quad[0], quad[2], quad[4], quad[6]), bottom: Math.max(quad[1], quad[3], quad[5], quad[7]),
+        });
+        const controls = [];
+        const { nodes } = await session.send('Accessibility.getFullAXTree');
+        for (const node of nodes ?? []) {
+          const role = node.role?.value;
+          if (!['button', 'slider'].includes(role) || !node.backendDOMNodeId) continue;
+          if (hostBackendNodeId && node.backendDOMNodeId === hostBackendNodeId) continue;
+          try {
+            const { model } = await session.send('DOM.getBoxModel', { backendNodeId: node.backendDOMNodeId });
+            controls.push({ role, name: String(node.name?.value ?? ''), source: 'Accessibility.getFullAXTree', box: boxOf(model.border ?? model.content) });
+          } catch { /* skip unboxed control */ }
+        }
+        try {
+          const { root } = await session.send('DOM.getDocument', { depth: -1, pierce: true });
+          const uaButtons = [];
+          const walk = (node, inUa) => {
+            if (!node) return;
+            const inside = inUa || node.shadowRootType === 'user-agent';
+            if (inside && node.nodeName === 'BUTTON' && node.nodeId) uaButtons.push(node);
+            for (const child of node.children ?? []) walk(child, inside);
+            for (const shadow of node.shadowRoots ?? []) walk(shadow, inside || shadow.shadowRootType === 'user-agent');
+          };
+          walk(root, false);
+          for (const node of uaButtons) {
+            try {
+              const { model } = await session.send('DOM.getBoxModel', { nodeId: node.nodeId });
+              controls.push({ role: 'ua-button', name: '', source: 'DOM.getDocument(pierce)', box: boxOf(model.border ?? model.content) });
+            } catch { /* skip unboxed UA button */ }
+          }
+        } catch { /* pierce fallback optional */ }
+        return controls;
+      } finally { await session.detach(); }
+    };
+    const inControl = (point, controls) => (controls ?? []).find((control) => control?.box
+      && point.x >= control.box.left - 1 && point.x <= control.box.right + 1
+      && point.y >= control.box.top - 1 && point.y <= control.box.bottom + 1) ?? null;
+    const chooseVideoPoint = (box, controls) => {
+      const candidates = [{ fx: 0.5, fy: 0.5, reason: 'center' }];
+      for (const fy of [0.08, 0.92, 0.2, 0.8, 0.35, 0.65]) {
+        for (const fx of [0.08, 0.92, 0.2, 0.8, 0.35, 0.65]) {
+          candidates.push({ fx, fy, reason: 'grid:' + fx + ',' + fy });
+        }
+      }
+      const points = candidates.map((item) => ({
+        ...item,
+        x: Math.round(box.x + box.width * item.fx),
+        y: Math.round(box.y + box.height * item.fy),
+      }));
+      const center = points[0];
+      const centerOverlap = inControl(center, controls);
+      for (const point of points) {
+        if (inControl(point, controls)) continue;
+        const reason = centerOverlap
+          ? 'center-covered(' + (centerOverlap.role || 'control') + (centerOverlap.name ? ':' + centerOverlap.name : '') + ');chosen-uncovered(' + point.reason + ')'
+          : 'center-uncovered';
+        return { point: { x: point.x, y: point.y }, reason, controls, centerOverlap };
+      }
+      return { point: null, reason: 'no-uncovered-video-point', controls, centerOverlap };
+    };
+    const first = await click(id);
+    let loaded = false;
+    if (first && url) {
+      loaded = await page.waitForFunction((domId) => {
+        const media = document.getElementById(domId)?.querySelector(':scope > [data-video-inline] video');
+        return Boolean(media && media.readyState >= 2 && !media.paused && media.currentTime > 0.02);
+      }, id, { timeout: 5000 }).then(() => true, () => false);
+    } else if (first) {
+      await page.waitForTimeout(150);
+    }
+    const state1 = await readMediaState(id);
+    const firstActivation = await page.evaluate(({ domId }) => {
+      const clicks = (window.c3VideoClicks ?? []).filter((click) => click.id === domId);
+      const events = (window.c3VideoEvents ?? []).filter((event) => event.hostId === domId).map((event) => event.type);
+      const firstPlayingIndex = events.indexOf('playing');
+      const beforeFirstPlaying = firstPlayingIndex >= 0 ? events.slice(0, firstPlayingIndex) : events.slice();
+      return {
+        hotClickCount: clicks.length,
+        clickTargets: clicks.map((click) => ({ targetTag: click.targetTag, targetId: click.targetId, trusted: click.trusted === true })),
+        mediaEvents: events,
+        firstPlayingIndex,
+        beforeFirstPlaying,
+        pauseBeforePlaying: beforeFirstPlaying.includes('pause'),
       };
     }, { domId: id });
     const missingText = videoLocalized[config.language] ?? videoLocalized.en;
     if (url) {
-      const second = first && await click(id);
-      await page.waitForTimeout(120);
-      const state2 = await page.evaluate((domId) => {
-        const button = document.getElementById(domId);
-        return {
-          wraps: button ? button.querySelectorAll(':scope > [data-video-inline]').length : 0,
-          spy: { ...window.c3VideoSpy },
-        };
-      }, id);
       const srcMatches = typeof state1.src === 'string' && state1.src === new URL(url, page.url()).href;
-      const toggles = state2.spy.pause > state1.spy.pause || state2.spy.play > state1.spy.play;
-      add('D08', screenDomId + ':' + hostPrefix + id + ':video-inline',
-        first && second && state1.wraps === 1 && state1.controls === true && state1.playsInline === true
-          && srcMatches && state2.wraps === 1 && toggles,
-        { actionId: id, key: action.key, inserted: state1.wraps, controls: state1.controls,
-          playsInline: state1.playsInline, srcMatches, src: state1.src,
-          duplicateAfterSecond: state2.wraps, toggled: toggles });
+      const firstClick = Boolean(first && state1.wraps === 1 && state1.controls === true && state1.playsInline === true && srcMatches && loaded);
+      let pauseClick = false;
+      let resumeClick = false;
+      let pauseState = null;
+      let pauseAfter = null;
+      let resumeState = null;
+      let pauseSeq = [];
+      let resumeSeq = [];
+      let pauseOk = false;
+      let resumeOk = false;
+      let pauseChoice = null;
+      let resumeChoice = null;
+      if (firstClick && state1.box && state1.box.width > 0 && state1.box.height > 0) {
+        const controls = await nativeControlBoxes(id).catch(() => []);
+        pauseChoice = chooseVideoPoint(state1.box, controls);
+        if (pauseChoice.point) {
+          await clearVideoEvents();
+          await page.mouse.click(pauseChoice.point.x, pauseChoice.point.y);
+          pauseClick = true;
+          await page.waitForFunction((domId) => document.getElementById(domId)?.querySelector(':scope > [data-video-inline] video')?.paused === true,
+            id, { timeout: 1500 }).catch(() => {});
+          await page.waitForTimeout(250);
+          pauseState = await readMediaState(id);
+          pauseSeq = playPauseSeq(pauseState.events);
+          const pausedAt = pauseState.currentTime;
+          await page.waitForTimeout(250);
+          pauseAfter = await readMediaState(id);
+          const stopped = pauseState.paused === true && pauseAfter.paused === true
+            && Number.isFinite(pausedAt) && Number.isFinite(pauseAfter.currentTime)
+            && Math.abs(pauseAfter.currentTime - pausedAt) <= 0.05;
+          pauseOk = pauseClick && pauseSeq.length === 1 && pauseSeq[0] === 'pause'
+            && pauseState.paused === true && pauseState.wraps === 1 && stopped;
+          if (pauseState.paused === true) {
+            const resumeControls = await nativeControlBoxes(id).catch(() => controls);
+            resumeChoice = chooseVideoPoint(state1.box, resumeControls.map((control) => control));
+            if (resumeChoice.point) {
+              await clearVideoEvents();
+              await page.mouse.click(resumeChoice.point.x, resumeChoice.point.y);
+              resumeClick = true;
+              await page.waitForFunction((domId) => {
+                const media = document.getElementById(domId)?.querySelector(':scope > [data-video-inline] video');
+                return Boolean(media && media.paused === false && media.currentTime > 0.02);
+              }, id, { timeout: 2500 }).catch(() => {});
+              await page.waitForTimeout(300);
+              resumeState = await readMediaState(id);
+              resumeSeq = playPauseSeq(resumeState.events);
+              resumeOk = resumeClick && resumeSeq.length === 1 && resumeSeq[0] === 'play'
+                && resumeState.paused === false && resumeState.wraps === 1
+                && Number.isFinite(pausedAt) && Number.isFinite(resumeState.currentTime)
+                && resumeState.currentTime > pausedAt + 0.05;
+            }
+          }
+        }
+      }
+      const toggles = pauseOk && resumeOk;
+      const ok = Boolean(firstClick && pauseClick && resumeClick && pauseOk && resumeOk
+        && (resumeState?.wraps ?? pauseState?.wraps ?? state1.wraps) === 1);
+      add('D08', screenDomId + ':' + hostPrefix + id + ':video-inline', ok, {
+        actionId: id, key: action.key, inserted: state1.wraps, controls: state1.controls,
+        playsInline: state1.playsInline, srcMatches, src: state1.src,
+        firstClick, loaded, firstActivation, duplicateAfterSecond: pauseState?.wraps ?? state1.wraps,
+        duplicateAfterResume: resumeState?.wraps ?? pauseState?.wraps ?? state1.wraps,
+        toggled: toggles, pauseSeq, resumeSeq,
+        pause: {
+          clicked: pauseClick, sequence: pauseSeq, paused: pauseState?.paused ?? null,
+          currentTime: pauseState?.currentTime ?? null,
+          afterTime: pauseAfter?.currentTime ?? null,
+          point: pauseChoice?.point ?? null, pointReason: pauseChoice?.reason ?? null,
+          controls: (pauseChoice?.controls ?? []).map((control) => ({ role: control.role, name: control.name, box: control.box })),
+          stopped: Boolean(pauseState && pauseAfter && Math.abs((pauseAfter.currentTime ?? 0) - (pauseState.currentTime ?? 0)) <= 0.05),
+          ok: pauseOk,
+        },
+        resume: {
+          clicked: resumeClick, sequence: resumeSeq, paused: resumeState?.paused ?? null,
+          currentTime: resumeState?.currentTime ?? null,
+          point: resumeChoice?.point ?? null, pointReason: resumeChoice?.reason ?? null,
+          controls: (resumeChoice?.controls ?? []).map((control) => ({ role: control.role, name: control.name, box: control.box })),
+          ok: resumeOk,
+        },
+        reason: ok ? null : [
+          !first && 'trigger-not-hit',
+          !loaded && 'playback-not-started',
+          state1.wraps !== 1 && 'player-count-not-one',
+          state1.controls !== true && 'controls-missing',
+          state1.playsInline !== true && 'playsinline-missing',
+          !srcMatches && 'src-mismatch',
+          pauseChoice && !pauseChoice.point && 'no-uncovered-video-point',
+          !pauseOk && 'pause-not-single-or-not-stopped',
+          !resumeOk && 'resume-not-single-or-not-progressed',
+        ].filter(Boolean).join(','),
+      });
     } else {
       const opened = await page.evaluate(() => window.c3Opened.splice(0));
       add('D08', screenDomId + ':' + hostPrefix + id + ':video-pending',
@@ -1404,6 +2323,10 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
       const faces = node ? [...node.children].filter((child) => child.hasAttribute('data-variant-value')) : [];
       return { state: node?.dataset.state ?? null, faces: faces.map((child) => child.dataset.variantValue) };
     }), action.targets ?? [action.target]) : null;
+    if (action.type === 'play-video') {
+      await auditPlayVideo(screen.domId, id, action);
+      continue;
+    }
     const clicked = await click(id, action.type === 'open-link' ? { d10Link: true } : undefined);
     if (action.type === 'copy-text') {
       const copied = clicked && await page.waitForFunction(async (value) => await navigator.clipboard.readText() === String(value), action.value,
@@ -1419,10 +2342,6 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
       const opened = await page.evaluate(() => window.c3Opened.splice(0));
       add('D10', screen.domId + ':link:' + id, clicked && (expected ? opened.length === 1 && opened[0].url === new URL(expected).href
         && opened[0].target === '_blank' && opened[0].features?.includes('noopener') : opened.length === 0), { actionId: id, count: opened.length });
-      continue;
-    }
-    if (action.type === 'play-video') {
-      await auditPlayVideo(screen.domId, id, action);
       continue;
     }
     if (['show-target', 'hide-target', 'set-state'].includes(action.type)) {
@@ -1712,8 +2631,10 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
       add('D08', screen.domId + ':' + id + ':drag', hit.ok && JSON.stringify(after) === JSON.stringify(expected), { hit, expected, after });
       if (paging.panels?.length > 1 && !meta.nodes.some((row) => row.panelState?.owner === id)) {
         await readyForCapture(page,idSelector(screen.domId));
-        const swipe = await auditTouchPages(page,page.context(),{ owner:id,id,ids:panels,perPage:size,pageCount:count });
-        for (const fact of await auditIndicators(page,id)) add('D08',fact.id+':indicator:initial',fact.ok,fact);
+        const expected = paging.kind === 'panels' && Array.isArray(paging.panels) && paging.panels.length > 1
+          ? buildIndicatorExpectation({ meta, config, end, owner: id }) : null;
+        const swipe = await auditTouchPages(page,page.context(),{ owner:id,id,ids:panels,perPage:size,pageCount:count },expected);
+        for (const fact of await auditIndicators(page,id,expected)) add('D08',fact.id+':indicator:initial',fact.ok,fact);
         add('D08', id + ':touch:@initial',swipe.ok,swipe);
       }
     }
@@ -1884,6 +2805,1469 @@ export function positionConsistent(expected, measured) {
     detail: { expected: { x: Math.round(expected.x * 10) / 10, y: Math.round(expected.y * 10) / 10, w: Math.round(expected.w * 10) / 10, h: Math.round(expected.h * 10) / 10 },
       measured: { x: Math.round(measured.x * 10) / 10, y: Math.round(measured.y * 10) / 10, w: Math.round(measured.w * 10) / 10, h: Math.round(measured.h * 10) / 10 },
       overlapRatio: Math.round(overlap / area * 100) / 100 } };
+}
+
+const rotationHasPaint = (node) => {
+  if (node?.role || node?.text?.characters?.trim()) return true;
+  const style = node?.style ?? {};
+  const fills = (style.fills ?? []).some((fill) => fill && fill.visible !== false);
+  const stroke = (style.strokeWeight ?? 0) > 0 && Boolean(style.strokeColor);
+  return fills || stroke;
+};
+
+function contractForStateEnd(dataContract, end) {
+  if (!dataContract) return null;
+  const fields = [];
+  for (const field of dataContract.fields ?? []) {
+    if (field?.bindingKind === 'state') {
+      const locations = (field.locations ?? []).filter((location) => location?.end === end);
+      if (!locations.length) continue;
+      const mappingByEnd = Object.prototype.hasOwnProperty.call(field.mappingByEnd ?? {}, end)
+        ? { [end]: field.mappingByEnd[end] } : undefined;
+      fields.push({ ...field, locations, ...(mappingByEnd ? { mappingByEnd } : {}), ...(field.mapping !== undefined ? { mapping: field.mapping } : {}) });
+    } else if (field?.bindingKind === 'list') {
+      const locations = (field.locations ?? []).filter((location) => location?.end === end);
+      const templateByEnd = Object.prototype.hasOwnProperty.call(field.templateByEnd ?? {}, end)
+        ? { [end]: field.templateByEnd[end] } : undefined;
+      if (!locations.length && !templateByEnd) continue;
+      const slotsByEnd = Object.prototype.hasOwnProperty.call(field.slotsByEnd ?? {}, end)
+        ? { [end]: field.slotsByEnd[end] } : undefined;
+      fields.push({ ...field, locations, ...(templateByEnd ? { templateByEnd } : {}), ...(slotsByEnd ? { slotsByEnd } : {}) });
+    } else if (field?.bindingKind === 'slots') {
+      const slotsByEnd = Object.prototype.hasOwnProperty.call(field.slotsByEnd ?? {}, end)
+        ? { [end]: field.slotsByEnd[end] } : undefined;
+      fields.push({ ...field, ...(slotsByEnd ? { slotsByEnd } : {}) });
+    }
+  }
+  return { ...dataContract, fields };
+}
+
+export function buildRotationExpectations({ inventory, end, metaNodes = [], assets = [], viewport, baseLanguage = null,
+  dataContract = null, provedStateHosts = null, inventories = null }) {
+  const declaredStateHosts = (() => {
+    if (Array.isArray(provedStateHosts)) return provedStateHosts.filter((host) => !host?.end || host.end === end);
+    if (!dataContract) return [];
+    const full = inventories && inventories[end] ? inventories : null;
+    const contract = full ? dataContract : contractForStateEnd(dataContract, end);
+    return proveStateHosts({ inventories: full ?? { [end]: inventory }, dataContract: contract })
+      .filter((host) => host.end === end);
+  })();
+  const nodeSlug = (node) => (node?.role ?? 'panel') + '-'
+    + createHash('sha256').update(JSON.stringify([end, node?.scope, node?.id]), 'utf8').digest('hex').slice(0, 16);
+  const allNodes = allNodesOf(inventory);
+  const byKey = new Map(allNodes.map((node) => [geometryKey(node), node]));
+  const index = buildGeometryIndex(inventory);
+  const assetByNode = new Map();
+  for (const asset of (assets ?? []).filter((item) => !item.end || item.end === end)) {
+    if (asset?.nodeId) assetByNode.set(asset.nodeId, asset);
+  }
+  const wholeAssetBakes = (node) => {
+    const asset = assetByNode.get(node.id);
+    if (!asset) return false;
+    const box = node.pageBox ?? node.box;
+    if (!asset.box || !box) return true;
+    return Math.abs(asset.box.x - box.x) <= 1 && Math.abs(asset.box.y - box.y) <= 1
+      && Math.abs(asset.box.w - box.w) <= 1 && Math.abs(asset.box.h - box.h) <= 1;
+  };
+  const endMeta = metaNodes.filter((item) => item.end === end);
+  const metaKeys = new Set(endMeta.map((row) => geometryKey({ scope: row.scope ?? 'page', id: row.nodeId })));
+  const isLiveText = (node) => node?.role === 'copy' || node?.type === 'TEXT' || node?.text?.characters !== undefined;
+  const relations = (inventory.relations ?? []).filter((row) => row?.status === 'determined' && row.kind === 'instance-uses-variant');
+  const variantsBySet = new Map();
+  for (const set of inventory.attachments?.componentSets ?? []) {
+    const ids = new Set([...(set.variants ?? []).map((item) => item.id),
+      ...(set.nodes ?? []).filter((item) => item.type === 'COMPONENT').map((item) => item.id)]);
+    variantsBySet.set(String(set.id), ids);
+  }
+  const relationSetMatches = (relation, setId) => {
+    const to = relation?.to;
+    if (!to || relation?.status !== 'determined' || relation.kind !== 'instance-uses-variant') return false;
+    const scopeSet = typeof to.scope === 'string' && to.scope.startsWith('component-set:')
+      ? to.scope.slice('component-set:'.length) : null;
+    if (to.componentSetId !== undefined && to.componentSetId !== null && String(to.componentSetId) !== setId) return false;
+    if (scopeSet && scopeSet !== setId) return false;
+    if (String(to.componentSetId ?? '') !== setId && scopeSet !== setId) return false;
+    const variantIds = variantsBySet.get(setId);
+    return Boolean(variantIds && variantIds.has(to.id));
+  };
+  const ownersBySet = new Map();
+  for (const relation of relations) {
+    const to = relation.to;
+    if (!to) continue;
+    const setId = to.componentSetId ?? (typeof to.scope === 'string' && to.scope.startsWith('component-set:')
+      ? to.scope.slice('component-set:'.length) : null);
+    if (!setId || !relationSetMatches(relation, setId)) continue;
+    const owner = byKey.get(geometryKey({ scope: relation.from?.scope ?? 'page', id: relation.from?.id }));
+    if (!owner || owner.type !== 'INSTANCE') continue;
+    const owners = ownersBySet.get(setId) ?? new Map();
+    owners.set(geometryKey(owner), owner);
+    ownersBySet.set(setId, owners);
+  }
+  const parentNode = (node) => node?.parentId !== undefined && node?.parentId !== null
+    ? byKey.get(geometryKey({ scope: node.scope ?? 'page', id: node.parentId })) : null;
+  const ancestorIdsOf = (node) => {
+    const out = [];
+    const seen = new Set();
+    let current = parentNode(node);
+    while (current && !seen.has(current.id)) {
+      seen.add(current.id);
+      out.push(current.id);
+      current = parentNode(current);
+    }
+    return out;
+  };
+  const isDescendantOf = (node, ancestorId) => Boolean(node && ancestorId
+    && (node.parentId === ancestorId || (node.ancestorIds ?? []).includes(ancestorId) || ancestorIdsOf(node).includes(ancestorId)));
+  const sameNumber = (left, right, tolerance = 1e-6) => Number.isFinite(left) && Number.isFinite(right)
+    && Math.abs(left - right) <= tolerance;
+  const findScreen = (node) => {
+    const seen = new Set();
+    for (let current = node; current && !seen.has(current.id); ) {
+      if (current.role === 'sec') return current;
+      seen.add(current.id);
+      current = byKey.get(geometryKey({ scope: node.scope ?? 'page', id: current.parentId }))
+        ?? [...(current.ancestorIds ?? [])].reverse().map((id) => byKey.get(geometryKey({ scope: node.scope ?? 'page', id }))).find(Boolean);
+    }
+    return null;
+  };
+  const findScreenForRow = (row, source) => {
+    if (row.module) {
+      const sectionMeta = endMeta.find((item) => item.role === 'sec' && item.nodeId === row.module);
+      const section = byKey.get(geometryKey({ scope: sectionMeta?.scope ?? 'page', id: row.module }));
+      if (section) return section;
+    }
+    return findScreen(source);
+  };
+  const foreignLanguage = (node) => {
+    const seen = new Set();
+    let current = node;
+    while (current && !seen.has(current.id)) {
+      if (Array.isArray(current.langs) && current.langs.length && baseLanguage && !current.langs.includes(baseLanguage)) return true;
+      seen.add(current.id);
+      current = byKey.get(geometryKey({ scope: node.scope ?? 'page', id: current.parentId }))
+        ?? [...(current.ancestorIds ?? [])].reverse().map((id) => byKey.get(geometryKey({ scope: node.scope ?? 'page', id }))).find(Boolean);
+    }
+    return false;
+  };
+  const issue = (row, reason, detail = {}) => ({
+    domId: row.domId ?? null, scope: row.scope ?? 'page', nodeId: row.nodeId, reason, ...detail,
+  });
+  const componentSetsById = new Map((inventory.attachments?.componentSets ?? []).map((set) => [String(set.id), set]));
+  const componentIdToSet = new Map();
+  for (const set of componentSetsById.values()) {
+    const setId = String(set.id);
+    for (const variant of set.variants ?? []) {
+      componentIdToSet.set(String(variant.id), { setId, variantId: String(variant.id) });
+      for (const node of variant.nodes ?? []) {
+        if (node?.type === 'COMPONENT') componentIdToSet.set(String(node.id), { setId, variantId: String(node.id) });
+      }
+    }
+    for (const node of set.nodes ?? []) {
+      if (node?.type === 'COMPONENT' && variantsBySet.get(setId)?.has(node.id)) {
+        componentIdToSet.set(String(node.id), { setId, variantId: String(node.id) });
+      }
+    }
+  }
+  const potentialOwnersBySet = new Map();
+  for (const node of allNodes) {
+    if (!node || node.type !== 'INSTANCE' || node.componentId === undefined || node.componentId === null) continue;
+    const mapped = componentIdToSet.get(String(node.componentId));
+    if (!mapped) continue;
+    const owners = potentialOwnersBySet.get(mapped.setId) ?? new Map();
+    owners.set(geometryKey(node), node);
+    potentialOwnersBySet.set(mapped.setId, owners);
+  }
+  const variantValuesMap = (variant) => new Map([
+    ...variantPropertyPairs(variant?.name ?? '').map(({ key, value }) => [variantPropertyName(key), String(value)]),
+    ...Object.entries(variant?.componentProperties ?? {}).map(([key, value]) => [variantPropertyName(key), String(variantPropertyRaw(value))]),
+  ]);
+  const stateRequestCache = new Map();
+  const declaredHostsFor = (owner, setId) => declaredStateHosts.filter((host) => host.end === end
+    && ((host.hostRef?.id === owner.id && (!host.hostRef?.scope || host.hostRef.scope === (owner.scope ?? 'page')))
+      || (String(host.componentSetId) === String(setId) && host.leafField && owner?.params?.state === host.leafField)));
+  const stateRequestFor = (owner, setId) => {
+    const cacheKey = geometryKey(owner) + '\0' + String(setId ?? '');
+    if (stateRequestCache.has(cacheKey)) return stateRequestCache.get(cacheKey);
+    const properties = new Set();
+    const wanted = [];
+    let toggle = false;
+    let fromBinding = false;
+    const addMapping = (mapping) => {
+      if (!mapping || typeof mapping !== 'object') return;
+      if (mapping.property !== undefined && mapping.property !== null) properties.add(variantPropertyName(mapping.property));
+      for (const value of Object.values(mapping.values ?? {})) if (value !== undefined && value !== null) wanted.push(String(value));
+    };
+    const binding = owner?.bindings?.state?.mapping;
+    if (binding && typeof binding === 'object') {
+      fromBinding = true;
+      addMapping(binding);
+    }
+    if (owner?.params?.state) {
+      for (const host of declaredHostsFor(owner, setId)) addMapping(host.mapping);
+    }
+    // 声明式宿主即使没有 bindings/action，也按 C2 请求表登记其映射与值。
+    for (const host of declaredHostsFor(owner, setId)) {
+      if (host.hostRef?.id === owner.id && (!host.hostRef?.scope || host.hostRef.scope === (owner.scope ?? 'page'))) addMapping(host.mapping);
+      else if (owner?.params?.state && host.leafField === owner.params.state) addMapping(host.mapping);
+    }
+    for (const node of allNodes) {
+      const action = node?.action;
+      if (!action || !['set-state', 'toggle-state'].includes(action.type)) continue;
+      const targets = action.targets ?? (action.target ? [action.target] : []);
+      if (!targets.some((target) => target && (target.id ?? target) === owner.id
+        && ((target.scope ?? owner.scope ?? 'page') === (owner.scope ?? 'page')))) continue;
+      if (action.property !== undefined && action.property !== null) properties.add(variantPropertyName(action.property));
+      if (action.type === 'toggle-state') toggle = true;
+      else if (action.value !== undefined && action.value !== null) wanted.push(String(action.value));
+    }
+    const property = properties.size === 1 ? [...properties][0] : (properties.size > 1 ? '__conflict__' : null);
+    const inferredVariantIds = new Set();
+    if (!(fromBinding || properties.size > 0 || wanted.length > 0 || toggle)) {
+      // 直接调用模型未传 dataContract 时，声明式宿主仍可由 C2 实际渲染的该 owner 投影 trace 反推请求面。
+      const ownerOccurrences = occurrencesForOwner(owner);
+      const suffixes = ownerOccurrences.length
+        ? ownerOccurrences.map((occurrence) => '-' + occurrence.ownerDomId)
+        : ['-' + nodeSlug(owner)];
+      for (const traceRow of endMeta) {
+        if (traceRow?.scope !== `component-set:${setId}` || typeof traceRow.domId !== 'string') continue;
+        if (!suffixes.some((suffix) => traceRow.domId.endsWith(suffix))) continue;
+        const traceSource = byKey.get(geometryKey({ scope: traceRow.scope, id: traceRow.nodeId }));
+        if (!traceSource) continue;
+        const ownersInChain = ancestorIdsOf(traceSource).filter((id) => variantsBySet.get(String(setId))?.has(id));
+        if (ownersInChain.length === 1) inferredVariantIds.add(ownersInChain[0]);
+      }
+    }
+    const result = { requested: fromBinding || properties.size > 0 || wanted.length > 0 || toggle || inferredVariantIds.size > 0,
+      property, wanted, toggle, conflictProperty: properties.size > 1, inferredVariantIds };
+    stateRequestCache.set(cacheKey, result);
+    return result;
+  };
+  const statePlanCache = new Map();
+  const stateFacePlanFor = (owner, setId) => {
+    const cacheKey = geometryKey(owner) + '\0' + setId;
+    if (statePlanCache.has(cacheKey)) return statePlanCache.get(cacheKey);
+    const request = stateRequestFor(owner, setId);
+    const set = componentSetsById.get(String(setId));
+    if (!request.requested || request.conflictProperty || !set) { statePlanCache.set(cacheKey, null); return null; }
+    const ownerRelation = relations.find((relation) => relation.from?.id === owner.id
+      && (relation.from?.scope ?? 'page') === (owner.scope ?? 'page') && relationSetMatches(relation, setId));
+    const initialVariantId = ownerRelation?.to?.id ?? componentIdToSet.get(String(owner.componentId))?.variantId ?? null;
+    const initialDef = (set.variants ?? []).find((variant) => variant.id === initialVariantId);
+    if (!initialDef) { statePlanCache.set(cacheKey, null); return null; }
+    const axes = Object.entries(set.componentPropertyDefinitions ?? {}).filter(([, definition]) => definition?.type === 'VARIANT');
+    let axisEntries = request.property
+      ? axes.filter(([key]) => variantPropertyName(key) === variantPropertyName(request.property)) : [];
+    if (!axisEntries.length) {
+      axisEntries = axes.filter(([, definition]) => definition.variantOptions?.length === 2
+        && request.wanted.every((value) => definition.variantOptions.includes(value)));
+    }
+    if (axisEntries.length !== 1 && axes.length === 1) axisEntries = axes;
+    if (axisEntries.length !== 1) { statePlanCache.set(cacheKey, null); return null; }
+    const [axisKey, axisDefinition] = axisEntries[0];
+    const propertyName = variantPropertyName(axisKey);
+    const rawOptions = (axisDefinition.variantOptions ?? []).map(String);
+    const rawOf = (face) => rawOptions.includes(face) ? face
+      : rawOptions.find((option) => option.trim().toLowerCase() === String(face).trim().toLowerCase());
+    const initialValues = variantValuesMap(initialDef);
+    const initialRaw = initialValues.get(propertyName);
+    // 仅登记实际请求的面（mapping/action 请求值 + 初始面）；toggle-state 与 C2 一致画同轴全部状态。
+    // 未传 dataContract 的直接调用按 C2 实际渲染的投影 trace 只推断实际存在的面。
+    const inferredFaces = request.inferredVariantIds?.size
+      ? [...request.inferredVariantIds].map((variantId) => {
+        const variantDef = (set.variants ?? []).find((variant) => variant.id === variantId);
+        return variantDef ? variantValuesMap(variantDef).get(propertyName) : null;
+      }).filter((face) => face !== undefined && face !== null).map(String) : [];
+    const faceValues = [...new Set([...request.wanted, ...(initialRaw !== undefined ? [String(initialRaw)] : []),
+      ...(request.toggle ? rawOptions : []), ...inferredFaces])];
+    const faces = new Map();
+    const variantToFace = new Map();
+    for (const face of faceValues) {
+      if (faces.has(face)) continue;
+      const raw = rawOf(face);
+      if (typeof raw !== 'string') continue;
+      const candidates = (set.variants ?? []).filter((variant) => {
+        const properties = variantValuesMap(variant);
+        if (properties.get(propertyName) !== raw) return false;
+        return axes.every(([otherKey]) => {
+          const otherName = variantPropertyName(otherKey);
+          return otherName === propertyName
+            || (properties.has(otherName) && properties.get(otherName) === initialValues.get(otherName));
+        });
+      });
+      if (candidates.length !== 1) continue;
+      const variantDef = candidates[0];
+      const variantRoot = byKey.get(geometryKey({ scope: `component-set:${setId}`, id: variantDef.id }));
+      if (!variantRoot) continue;
+      faces.set(face, { face, variantId: variantDef.id, variantRoot, variantDef });
+      variantToFace.set(variantDef.id, face);
+    }
+    const plan = faces.size ? { faces, variantToFace, initialFace: initialRaw !== undefined ? String(initialRaw) : null, property: propertyName, setId } : null;
+    statePlanCache.set(cacheKey, plan);
+    return plan;
+  };
+  const ownerTraceRowsFor = (owner, ownerDomId = null) => owner
+    ? endMeta.filter((item) => (item.scope ?? 'page') === (owner.scope ?? 'page') && item.nodeId === owner.id
+      && (ownerDomId === null || item.domId === ownerDomId)) : [];
+  const panelClueFor = (owner, setId, row = null) => {
+    if (!owner) return false;
+    if (owner.role === 'switch') return true;
+    if ((owner.pagination?.panels ?? []).some((panel) => variantsBySet.get(setId)?.has(panel?.id ?? panel))) return true;
+    const traces = ownerTraceRowsFor(owner);
+    if (traces.length === 1 && traces[0].domId && endMeta.some((item) => item.panelState?.owner === traces[0].domId)) return true;
+    return Boolean(row?.panelOwnerDomId && row.panelOwnerDomId === traces[0]?.domId);
+  };
+
+  const identityLinear = () => ({ a: 1, b: 0, c: 0, d: 1 });
+  const affineLinear = (matrix) => ({ a: matrix.a, b: matrix.b, c: matrix.c, d: matrix.d });
+  const affineCornersBox = (world, size) => {
+    const corners = localCorners(size).map((point) => applyAffine(world, point.x, point.y));
+    const xs = corners.map((point) => point.x), ys = corners.map((point) => point.y);
+    return { x: Math.min(...xs), y: Math.min(...ys), w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys) };
+  };
+  const occurrenceNodeSize = (node, entry) => {
+    if (entry?.transformed) return entry.size;
+    const box = node.pageBox ?? node.box;
+    return resolveLocalSize(node, box, identityLinear());
+  };
+  const canonicalPath = (value) => String(value ?? '').split(';').map((part) => part.replace(/^I/, '')).join(';');
+  const canonicalPageCandidates = (owner, source, occurrence = null) => {
+    if (!owner || !source) return [];
+    const rootOwner = occurrence ? occurrence.rootPageOwner : owner;
+    const lookupScope = rootOwner?.scope ?? owner.scope ?? 'page';
+    const prefix = occurrence ? occurrence.mirrorPrefix : canonicalPath(owner.id);
+    const sourcePath = canonicalPath(source.id);
+    const fullPath = prefix && sourcePath.startsWith(prefix + ';') ? sourcePath : canonicalPath(prefix + ';' + sourcePath);
+    const modalRootId = lookupScope.startsWith('modal:') ? lookupScope.slice('modal:'.length) : null;
+    const seen = new Set();
+    const found = [];
+    for (const node of allNodes) {
+      if (!node || (node.scope ?? 'page') !== lookupScope || node.id === owner.id) continue;
+      const id = String(node.id ?? '');
+      if (!id.startsWith('I')) continue;
+      if (canonicalPath(id) !== fullPath) continue;
+      if (rootOwner && !isDescendantOf(node, rootOwner.id)) continue;
+      if (modalRootId) {
+        if (!(rootOwner.id === modalRootId || isDescendantOf(rootOwner, modalRootId))) continue;
+        const nodeInModal = node.id === modalRootId || isDescendantOf(node, modalRootId);
+        if (!nodeInModal) continue;
+      }
+      // 同 scope 重复镜像必须保留给歧义判定，不能去重取首条。
+      found.push(node);
+    }
+    return found;
+  };
+  const ownerMapHas = (maps, owner) => {
+    const key = geometryKey(owner);
+    return maps.some((map) => {
+      if (!map) return false;
+      if (map.has?.(key)) return true;
+      for (const inner of map.values()) if (inner?.has?.(key)) return true;
+      return false;
+    });
+  };
+  const ownerSetEntriesFor = (owner) => [...ownersBySet.entries()]
+    .filter(([, map]) => map.has(geometryKey(owner)));
+  const renderedVariantIdsForOwner = (owner, setId, occurrence) => {
+    const variantIds = variantsBySet.get(setId) ?? new Set();
+    if (owner.role === 'dropmenu') {
+      const onOff = [...variantIds].filter((variantId) => {
+        const node = byKey.get(geometryKey({ scope: `component-set:${setId}`, id: variantId }));
+        const state = String(node?.name ?? '').split('=').at(-1).trim().toLowerCase();
+        return state === 'on' || state === 'off';
+      });
+      return onOff.length ? onOff : [...variantIds];
+    }
+    const statePlan = stateFacePlanFor(owner, setId);
+    if (statePlan) return [...statePlan.faces.values()].map((item) => item.variantId).filter((id) => variantIds.has(id));
+    if (panelClueFor(owner, setId, null)) {
+      const ownerDomIds = occurrence ? [occurrence.ownerDomId] : ownerTraceRowsFor(owner).map((item) => item.domId).filter(Boolean);
+      const panelVariantIds = [...new Set([
+        ...(owner.pagination?.panels ?? []).map((panel) => panel?.id ?? panel).filter(Boolean),
+        ...endMeta.filter((item) => item.panelState && ownerDomIds.includes(item.panelState.owner))
+          .map((item) => item.nodeId).filter(Boolean),
+      ])].filter((variantId) => variantIds.has(variantId));
+      return panelVariantIds.length ? panelVariantIds : [...variantIds];
+    }
+    return [];
+  };
+  const occurrenceList = new Map();
+  const occurrenceByOwnerDom = new Map();
+  const rootOccurrenceIds = new Set();
+  const occurrencesForOwner = (owner) => occurrenceList.get(geometryKey(owner)) ?? [];
+  const addOccurrence = (occurrence) => {
+    const ownerKey = geometryKey(occurrence.owner);
+    const list = occurrenceList.get(ownerKey) ?? [];
+    list.push(occurrence);
+    occurrenceList.set(ownerKey, list);
+    const domKey = ownerKey + '\0' + occurrence.ownerDomId;
+    const byDom = occurrenceByOwnerDom.get(domKey) ?? [];
+    byDom.push(occurrence);
+    occurrenceByOwnerDom.set(domKey, byDom);
+  };
+  const expandOccurrence = (occurrence, ancestry) => {
+    const owner = occurrence.owner;
+    for (const [setId] of ownerSetEntriesFor(owner)) {
+      for (const variantId of renderedVariantIdsForOwner(owner, setId, occurrence)) {
+        const variantRoot = byKey.get(geometryKey({ scope: `component-set:${setId}`, id: variantId }));
+        if (!variantRoot) continue;
+        const variantBox = variantRoot.pageBox ?? variantRoot.box;
+        const nestedOwners = allNodes.filter((node) => node?.type === 'INSTANCE'
+          && node.scope === `component-set:${setId}` && isDescendantOf(node, variantId)
+          && ownerMapHas([ownersBySet, potentialOwnersBySet], node));
+        for (const nested of nestedOwners) {
+          const nestedDomId = nodeSlug(nested) + '-' + occurrence.ownerDomId;
+          const pathKey = geometryKey(nested) + '\0' + nestedDomId + '\0' + variantId;
+          if (ancestry.has(pathKey)) continue;
+          const variantEntry = index.get(geometryKey({ scope: `component-set:${setId}`, id: variantId }));
+          const nestedEntry = index.get(geometryKey(nested));
+          if (!variantEntry || !nestedEntry) continue;
+          const nestedWorld = multiplyAffine(occurrence.world,
+            multiplyAffine(invertAffine(variantEntry.world), nestedEntry.world));
+          const nestedSize = occurrenceNodeSize(nested, nestedEntry);
+          const pageBox = nestedSize ? affineCornersBox(nestedWorld, nestedSize) : null;
+          const nextAncestry = new Set(ancestry);
+          nextAncestry.add(pathKey);
+          const mirrorPrefix = occurrence.mirrorPrefix + ';' + canonicalPath(nested.id);
+          const nestedTransformed = Boolean(occurrence.transformed) || Boolean(variantEntry.transformed)
+            || Boolean(nestedEntry.transformed) || !isIdentityLinear(affineLinear(nestedWorld));
+          const nestedDomOrigin = occurrence.domOrigin ? {
+            x: occurrence.domOrigin.x + (nested.parentBox?.x ?? (nested.pageBox?.x ?? nested.box?.x ?? 0) - variantBox.x),
+            y: occurrence.domOrigin.y + (nested.parentBox?.y ?? (nested.pageBox?.y ?? nested.box?.y ?? 0) - variantBox.y),
+          } : null;
+          const nestedOccurrence = {
+            ...occurrence,
+            owner: nested,
+            ownerDomId: nestedDomId,
+            parent: occurrence,
+            parentVariantId: variantId,
+            world: nestedWorld,
+            transformed: nestedTransformed,
+            domOrigin: nestedDomOrigin,
+            pageBox,
+            mirrorPrefix,
+            ancestry: nextAncestry,
+          };
+          addOccurrence(nestedOccurrence);
+          expandOccurrence(nestedOccurrence, nextAncestry);
+        }
+      }
+    }
+  };
+  for (const node of allNodes) {
+    if (node?.type !== 'INSTANCE') continue;
+    const scope = node.scope ?? 'page';
+    if (scope !== 'page' && !String(scope).startsWith('modal:')) continue;
+    if (!ownerMapHas([ownersBySet, potentialOwnersBySet], node)) continue;
+    const ownerEntry = index.get(geometryKey(node));
+    const world = ownerEntry?.world ?? {
+      ...identityLinear(),
+      e: Number.isFinite(node.pageBox?.x) ? node.pageBox.x : (node.box?.x ?? 0),
+      f: Number.isFinite(node.pageBox?.y) ? node.pageBox.y : (node.box?.y ?? 0),
+    };
+    const ownerSize = occurrenceNodeSize(node, ownerEntry);
+    const occurrence = {
+      owner: node,
+      ownerDomId: nodeSlug(node),
+      world,
+      transformed: Boolean(ownerEntry?.transformed) || !isIdentityLinear(affineLinear(world)),
+      pageBox: ownerSize ? affineCornersBox(world, ownerSize) : (node.pageBox ?? node.box ?? null),
+      domOrigin: { x: node.pageBox?.x ?? node.box?.x ?? 0, y: node.pageBox?.y ?? node.box?.y ?? 0 },
+      parent: null,
+      rootPageOwner: node,
+      mirrorPrefix: canonicalPath(node.id),
+      ancestry: new Set(),
+    };
+    rootOccurrenceIds.add(geometryKey(node) + '\0' + occurrence.ownerDomId);
+    addOccurrence(occurrence);
+    expandOccurrence(occurrence, new Set());
+  }
+  const mirrorNodeForOccurrence = (occurrence) => {
+    if (!occurrence?.parent) return null;
+    const rootOwner = occurrence.rootPageOwner;
+    const lookupScope = rootOwner?.scope ?? occurrence.owner?.scope ?? 'page';
+    const modalRootId = lookupScope.startsWith('modal:') ? lookupScope.slice('modal:'.length) : null;
+    if (modalRootId && !(rootOwner.id === modalRootId || isDescendantOf(rootOwner, modalRootId))) return null;
+    const matches = [];
+    for (const node of allNodes) {
+      if (!node || (node.scope ?? 'page') !== lookupScope || !String(node.id).startsWith('I')) continue;
+      if (canonicalPath(node.id) !== occurrence.mirrorPrefix) continue;
+      if (!isDescendantOf(node, rootOwner.id)) continue;
+      if (modalRootId && !(node.id === modalRootId || isDescendantOf(node, modalRootId))) continue;
+      matches.push(node);
+    }
+    return matches.length === 1 ? matches[0] : null;
+  };
+  const stateHostAttrForOccurrence = (owner, occurrence) => {
+    const mirror = mirrorNodeForOccurrence(occurrence);
+    const declared = declaredStateHosts.find((host) => host.declared && host.end === end
+      && (host.hostRef?.id === owner.id
+        || (mirror && host.hostRef?.id === mirror.id)
+        || String(host.hostRef?.id ?? '').endsWith(';' + String(owner.id).replace(/^I/, ''))));
+    if (declared) return declared.hostRef.id;
+    if (occurrence.parent && mirror?.bindings?.state) return mirror.id;
+    return owner.id;
+  };
+  const expectedStateDomId = (source, occurrence) => nodeSlug(source) + '-' + occurrence.ownerDomId;
+  const instanceGeometryFor = (owner, variantRoot, source, occurrence = null) => {
+    const ownerEntry = index.get(geometryKey(owner));
+    const variantEntry = index.get(geometryKey(variantRoot));
+    const masterEntry = index.get(geometryKey(source));
+    if (!variantEntry || !masterEntry) throw new Error('缺少实例几何');
+    const ownerWorld = occurrence?.world ?? ownerEntry?.world;
+    const variantWorld = variantEntry.world;
+    const masterWorld = masterEntry.world;
+    if (!ownerWorld || !variantWorld || !masterWorld) throw new Error('实例几何缺少世界变换');
+    const masterBox = source.pageBox ?? source.box;
+    const masterSize = masterEntry.transformed ? masterEntry.size : resolveLocalSize(source, masterBox, identityLinear());
+    if (!masterSize) throw new Error('实例几何缺少局部尺寸');
+    const world = multiplyAffine(ownerWorld, multiplyAffine(invertAffine(variantWorld), masterWorld));
+    const linear = affineLinear(world);
+    const corners = localCorners(masterSize).map((point) => applyAffine(world, point.x, point.y));
+    const center = applyAffine(world, masterSize.w / 2, masterSize.h / 2);
+    const xs = corners.map((point) => point.x), ys = corners.map((point) => point.y);
+    const box = { x: Math.min(...xs), y: Math.min(...ys), w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys) };
+    const ownerRotated = Boolean(occurrence?.transformed)
+      || !isIdentityLinear(affineLinear(ownerWorld))
+      || !isIdentityLinear(affineLinear(variantWorld))
+      || Boolean(variantEntry.transformed);
+    return { ownerRotated, world, linear, size: masterSize, corners, center, box };
+  };
+
+  const resolveMetaRow = (row) => {
+    const key = geometryKey({ scope: row.scope ?? 'page', id: row.nodeId });
+    const source = byKey.get(key);
+    if (!source || source.role === 'sec' || !isLiveText(source) || wholeAssetBakes(source)) {
+      return { source, claim: null, issues: [] };
+    }
+    const componentScope = typeof row.scope === 'string' && row.scope.startsWith('component-set:');
+    if (!componentScope) return { source, claim: null, issues: [] };
+    const masterEntry = index.get(key);
+    const setId = String(row.scope).slice('component-set:'.length);
+    const relevantOwners = ownersBySet.get(setId);
+    const potentialOwners = potentialOwnersBySet.get(setId);
+    const moduleFilter = (owner) => !row.module || (owner.ancestorIds ?? []).includes(row.module) || ancestorIdsOf(owner).includes(row.module);
+    const allRelevantOwners = relevantOwners ? [...relevantOwners.values()] : [];
+    const moduleOwners = allRelevantOwners.filter(moduleFilter);
+    const scopedOwners = row.module && moduleOwners.length ? moduleOwners : allRelevantOwners;
+    const allPotentialOwners = potentialOwners ? [...potentialOwners.values()] : [];
+    const potentialModuleOwners = allPotentialOwners.filter(moduleFilter);
+    const scopedPotentialOwners = row.module && potentialModuleOwners.length ? potentialModuleOwners : allPotentialOwners;
+    // 预判该目标是否属于旋转投影：按真实 occurrence 世界变换/投影区分，
+    // 不能用同集任意 owner 一票通过（会误标无旋转兄弟），也不能仅看 trace 字段（删/伪造会漏检）。
+    if (!masterEntry?.transformed) {
+      const rotationCandidates = [...new Set([...scopedOwners, ...scopedPotentialOwners])];
+      const occurrenceStates = [];
+      for (const candidateOwner of rotationCandidates) {
+        const ownerEntry = index.get(geometryKey(candidateOwner));
+        const directRotated = Boolean(ownerEntry?.transformed && !isIdentityLinear(ownerEntry.linear));
+        const occurrences = occurrencesForOwner(candidateOwner);
+        if (!occurrences.length) {
+          occurrenceStates.push({ owner: candidateOwner, occurrence: null, transformed: directRotated });
+          continue;
+        }
+        for (const occurrence of occurrences) {
+          occurrenceStates.push({ owner: candidateOwner, occurrence,
+            transformed: Boolean(occurrence.transformed) || directRotated });
+        }
+      }
+      const rotated = occurrenceStates.filter((item) => item.transformed);
+      const unrotated = occurrenceStates.filter((item) => !item.transformed);
+      if (!rotated.length) return { source, claim: null, issues: [] };
+      if (unrotated.length) {
+        const rotatedDomIds = new Set(rotated.filter((item) => item.occurrence)
+          .map((item) => expectedStateDomId(source, item.occurrence)));
+        const unrotatedDomIds = new Set(unrotated.filter((item) => item.occurrence)
+          .map((item) => expectedStateDomId(source, item.occurrence)));
+        const rowDomId = typeof row.domId === 'string' ? row.domId : null;
+        if (rowDomId && unrotatedDomIds.has(rowDomId) && !rotatedDomIds.has(rowDomId)) {
+          return { source, claim: null, issues: [] };
+        }
+      }
+    }
+    const issues = [];
+    const addIssue = (reason, detail = {}) => issues.push(issue(row, reason, detail));
+    if (!relevantOwners || !relevantOwners.size) {
+      return { source, claim: null, issues: [issue(row, 'instance-owner-relation-missing', { setId })] };
+    }
+    const hidden = row.hiddenOverlay && typeof row.hiddenOverlay === 'object' ? row.hiddenOverlay : null;
+    const variantIds = variantsBySet.get(setId) ?? new Set();
+    const masterVariants = ancestorIdsOf(source).filter((id) => variantIds.has(id));
+    const variantId = masterVariants.length === 1 ? masterVariants[0] : null;
+    if (!variantId) addIssue(masterVariants.length > 1 ? 'instance-variant-chain-ambiguous' : 'instance-variant-parent-missing', { setId });
+    const variantRoot = variantId ? byKey.get(geometryKey({ scope: row.scope, id: variantId })) : null;
+    if (!variantRoot) addIssue('instance-variant-root-missing', { setId, variantId });
+    if (variantId && !isDescendantOf(source, variantId)) addIssue('instance-variant-chain-mismatch', { setId, variantId });
+
+    // 由 B3 owner 实际角色/状态请求/面板线索与变体状态决定真实模式，不按 trace 字段分流。
+    const ownerNodes = scopedOwners;
+    const panelSignal = typeof row.panelOwnerDomId === 'string' && row.panelOwnerDomId.trim().length > 0;
+    const variantState = String(variantRoot?.name ?? '').split('=').at(-1).trim().toLowerCase();
+    const ownerModes = new Set();
+    for (const candidateOwner of ownerNodes) {
+      if (candidateOwner.role === 'dropmenu') { ownerModes.add('dropmenu'); continue; }
+      if (stateFacePlanFor(candidateOwner, setId)) { ownerModes.add('state'); continue; }
+      if (panelClueFor(candidateOwner, setId, row)) { ownerModes.add('panel'); continue; }
+      ownerModes.add('unknown');
+    }
+    let mode = null;
+    if (ownerModes.size === 1) {
+      const ownerMode = [...ownerModes][0];
+      if (ownerMode === 'dropmenu') {
+        if (variantState === 'on') mode = 'overlay';
+        else if (variantState === 'off') mode = 'inline';
+        else if (hidden) mode = 'overlay';
+        else if (panelSignal) mode = 'panel';
+        else mode = 'inline';
+      } else if (ownerMode === 'state' || ownerMode === 'panel') {
+        mode = ownerMode;
+      } else {
+        addIssue('instance-owner-mode-ambiguous', { setId });
+        mode = 'unknown';
+      }
+    } else {
+      addIssue('instance-owner-mode-ambiguous', { setId });
+      mode = 'unknown';
+    }
+    let owner = null;
+    let ownerDomId = null;
+    let ownerOccurrence = null;
+    let ownerMeta = null;
+    let panelTrace = null;
+    let containerId = null;
+    let openerId = null;
+    let stateFaceValue = null;
+    let stateHostAttr = null;
+    let statePlan = null;
+    if (mode === 'overlay') {
+      if (row.panelOwnerDomId) addIssue('instance-mode-mismatch', { setId, mode });
+      if (!hidden) addIssue('instance-overlay-missing', { setId });
+      else {
+        if (!hidden.ownerNodeId) addIssue('instance-overlay-owner-missing', { setId });
+        if (!hidden.variantNodeId) addIssue('instance-overlay-variant-missing', { setId });
+        else if (variantId && hidden.variantNodeId !== variantId) addIssue('instance-overlay-variant-mismatch', { setId, variantId });
+        if (!hidden.container || !hidden.opener) addIssue('instance-overlay-container-missing', { setId });
+      }
+      const ownerId = hidden?.ownerNodeId ?? null;
+      if (ownerId) {
+        const matchingRelations = relations.filter((relation) => relation.from?.id === ownerId && relationSetMatches(relation, setId));
+        const scopes = [...new Set(matchingRelations.map((relation) => relation.from?.scope ?? 'page'))];
+        const preferredScope = row.sourceScope && scopes.includes(row.sourceScope) ? row.sourceScope
+          : scopes.includes('page') ? 'page' : scopes[0];
+        if (preferredScope) owner = byKey.get(geometryKey({ scope: preferredScope, id: ownerId })) ?? null;
+        if (!owner) owner = allNodes.find((node) => node.id === ownerId && node.type === 'INSTANCE') ?? null;
+        if (!owner) addIssue('instance-owner-node-missing', { ownerId });
+        else {
+          if (owner.type !== 'INSTANCE') addIssue('instance-owner-not-instance', { ownerId });
+          if (owner.role !== 'dropmenu') addIssue('instance-owner-role-mismatch', { ownerId });
+          if (!matchingRelations.some((relation) => (relation.from?.scope ?? 'page') === (owner.scope ?? 'page'))) {
+            addIssue('instance-owner-relation-missing', { ownerId });
+          }
+          if (owner.componentId && !variantIds.has(owner.componentId)) addIssue('instance-owner-component-mismatch', { ownerId });
+        }
+      }
+      const ownerTraces = owner ? endMeta.filter((item) => (item.scope ?? 'page') === (owner.scope ?? 'page') && item.nodeId === owner.id) : [];
+      if (owner && !ownerTraces.length) addIssue('instance-owner-trace-missing', { ownerId: owner.id });
+      if (owner && ownerTraces.length > 1) addIssue('instance-owner-trace-ambiguous', { ownerId: owner.id });
+      ownerMeta = ownerTraces[0] ?? null;
+      ownerDomId = ownerMeta?.domId ?? null;
+      containerId = hidden?.container ?? null;
+      openerId = hidden?.opener ?? null;
+    } else if (mode === 'inline') {
+      if (hidden) addIssue('instance-mode-mismatch', { setId, mode });
+      if (row.panelOwnerDomId) addIssue('instance-mode-mismatch', { setId, mode });
+      let ownerCandidates = scopedOwners;
+      if (row.sourceNodeId && row.sourceScope) {
+        const withMirror = ownerCandidates.filter((candidateOwner) => canonicalPageCandidates(candidateOwner, source)
+          .some((candidate) => candidate.id === row.sourceNodeId && (candidate.scope ?? 'page') === row.sourceScope));
+        if (withMirror.length === 1) ownerCandidates = withMirror;
+        else if (withMirror.length > 1) { addIssue('instance-owner-ambiguous', { setId }); ownerCandidates = []; }
+      }
+      if (ownerCandidates.length !== 1) {
+        addIssue(ownerCandidates.length > 1 ? 'instance-owner-ambiguous' : 'instance-owner-missing', { setId });
+      } else {
+        owner = ownerCandidates[0];
+        if (owner.role !== 'dropmenu') addIssue('instance-owner-role-mismatch', { ownerId: owner.id });
+        const matchingRelations = relations.filter((relation) => relation.from?.id === owner.id
+          && (relation.from?.scope ?? 'page') === (owner.scope ?? 'page') && relationSetMatches(relation, setId));
+        if (!matchingRelations.length) addIssue('instance-owner-relation-missing', { ownerId: owner.id });
+        if (owner.componentId && !variantIds.has(owner.componentId)) addIssue('instance-owner-component-mismatch', { ownerId: owner.id });
+        const ownerTraces = endMeta.filter((item) => (item.scope ?? 'page') === (owner.scope ?? 'page') && item.nodeId === owner.id);
+        if (ownerTraces.length !== 1) {
+          addIssue(ownerTraces.length > 1 ? 'instance-owner-trace-ambiguous' : 'instance-owner-trace-missing', { ownerId: owner.id });
+        } else {
+          ownerMeta = ownerTraces[0];
+          ownerDomId = ownerMeta.domId ?? null;
+          containerId = ownerDomId;
+        }
+        openerId = null;
+      }
+    } else if (mode === 'state') {
+      if (hidden) addIssue('instance-mode-mismatch', { setId, mode });
+      if (row.panelState) addIssue('instance-mode-mismatch', { setId, mode });
+      const moduleForOccurrence = (occurrence) => {
+        const rootOwner = occurrence.rootPageOwner;
+        const viaAncestors = [...(rootOwner.ancestorIds ?? []), ...ancestorIdsOf(rootOwner)]
+          .find((id) => byKey.get(geometryKey({ scope: rootOwner.scope ?? 'page', id }))?.role === 'sec');
+        if (viaAncestors) return viaAncestors;
+        if (rootOwner.role === 'sec') return rootOwner.id;
+        return null;
+      };
+      const stateCandidates = [];
+      const requestedOwners = ownerNodes.filter((candidateOwner) => stateFacePlanFor(candidateOwner, setId)?.variantToFace?.has(variantId));
+      // 只登记实际请求的状态面；同集其他未请求面即使被 C2 画出也不进入 D02 门禁。
+      if (!requestedOwners.length) return { source, claim: null, issues: [] };
+      for (const candidateOwner of requestedOwners) {
+        const plan = stateFacePlanFor(candidateOwner, setId);
+        for (const occurrence of occurrencesForOwner(candidateOwner)) {
+          if (expectedStateDomId(source, occurrence) !== row.domId) continue;
+          const expectedModule = moduleForOccurrence(occurrence);
+          if (row.module && expectedModule && row.module !== expectedModule) continue;
+          stateCandidates.push({ owner: candidateOwner, occurrence, plan });
+        }
+      }
+      if (stateCandidates.length === 0) {
+        addIssue('state-owner-projection-mismatch', { setId, variantId });
+      }
+      if (stateCandidates.length !== 1) {
+        addIssue(stateCandidates.length > 1 ? 'instance-owner-ambiguous' : 'instance-owner-missing', { setId });
+      } else {
+        owner = stateCandidates[0].owner;
+        ownerOccurrence = stateCandidates[0].occurrence;
+        statePlan = stateCandidates[0].plan;
+        if (!statePlan?.variantToFace?.has(variantId)) addIssue('state-face-unrequested', { setId, variantId });
+        else stateFaceValue = statePlan.variantToFace.get(variantId);
+        const matchingRelations = relations.filter((relation) => relation.from?.id === owner.id
+          && (relation.from?.scope ?? 'page') === (owner.scope ?? 'page') && relationSetMatches(relation, setId));
+        if (!matchingRelations.length) addIssue('instance-owner-relation-missing', { ownerId: owner.id });
+        if (owner.componentId && !variantIds.has(owner.componentId)) addIssue('instance-owner-component-mismatch', { ownerId: owner.id });
+        const ownerTraces = ownerTraceRowsFor(owner, ownerOccurrence.ownerDomId);
+        if (ownerTraces.length !== 1) {
+          addIssue(ownerTraces.length > 1 ? 'state-host-trace-ambiguous' : 'state-host-trace-missing', { ownerId: owner.id });
+        } else if (typeof ownerTraces[0].domId !== 'string' || !ownerTraces[0].domId.trim()) {
+          addIssue('state-host-trace-missing', { ownerId: owner.id });
+        } else {
+          ownerMeta = ownerTraces[0];
+          ownerDomId = ownerMeta.domId;
+          stateHostAttr = stateHostAttrForOccurrence(owner, ownerOccurrence);
+          if (row.panelOwnerDomId && ownerMeta.panelOwnerDomId !== row.panelOwnerDomId) {
+            addIssue('instance-mode-mismatch', { setId, mode });
+          }
+        }
+        containerId = null;
+        openerId = null;
+      }
+    } else if (mode === 'panel') {
+      if (hidden) addIssue('instance-mode-mismatch', { setId, mode });
+      const panelOwnerDomId = typeof row.panelOwnerDomId === 'string' && row.panelOwnerDomId.trim().length > 0
+        ? row.panelOwnerDomId.trim() : null;
+      if (!panelOwnerDomId) addIssue('panel-owner-trace-missing', { setId });
+      else {
+        const ownerTraces = endMeta.filter((item) => item.end === end && item.domId === panelOwnerDomId);
+        if (ownerTraces.length !== 1) {
+          addIssue(ownerTraces.length > 1 ? 'panel-owner-trace-ambiguous' : 'panel-owner-trace-missing', { setId, panelOwnerDomId });
+        } else {
+          const trace = ownerTraces[0];
+          const ownerNode = byKey.get(geometryKey({ scope: trace.scope ?? 'page', id: trace.nodeId }));
+          if (!ownerNode || ownerNode.type !== 'INSTANCE') addIssue('panel-owner-node-missing', { setId, panelOwnerDomId });
+          else {
+            owner = ownerNode;
+            if (owner.role === 'dropmenu') addIssue('instance-owner-role-mismatch', { ownerId: owner.id });
+            const matchingRelations = relations.filter((relation) => relation.from?.id === owner.id
+              && (relation.from?.scope ?? 'page') === (owner.scope ?? 'page') && relationSetMatches(relation, setId));
+            if (!matchingRelations.length) addIssue('instance-owner-relation-missing', { ownerId: owner.id });
+            if (owner.componentId && !variantIds.has(owner.componentId)) addIssue('instance-owner-component-mismatch', { ownerId: owner.id });
+            ownerMeta = trace;
+            ownerDomId = panelOwnerDomId;
+          }
+        }
+        const panelTraces = endMeta.filter((item) => item.end === end && item.scope === row.scope && item.panelState
+          && item.panelState.owner === panelOwnerDomId && item.nodeId === variantId);
+        if (panelTraces.length !== 1) {
+          addIssue(panelTraces.length > 1 ? 'panel-trace-ambiguous' : 'panel-trace-missing', { setId, panelOwnerDomId, variantId });
+        } else {
+          panelTrace = panelTraces[0];
+          if (typeof panelTrace.domId !== 'string' || !panelTrace.domId.trim()) addIssue('panel-container-missing', { setId, panelOwnerDomId });
+          else containerId = panelTrace.domId;
+          if (panelTrace.panelOwnerDomId && panelTrace.panelOwnerDomId !== panelOwnerDomId) {
+            addIssue('panel-owner-mismatch', { setId, panelOwnerDomId });
+          }
+        }
+      }
+    }
+
+    if (!ownerOccurrence && owner) {
+      const exactOccurrences = ownerDomId ? occurrenceByOwnerDom.get(geometryKey(owner) + '\0' + ownerDomId) ?? [] : [];
+      if (exactOccurrences.length === 1) ownerOccurrence = exactOccurrences[0];
+      else {
+        const candidates = occurrencesForOwner(owner);
+        ownerOccurrence = candidates.find((item) => !item.parent)
+          ?? (candidates.length === 1 ? candidates[0] : null);
+      }
+    }
+    const ownerBox = ownerOccurrence?.pageBox ?? (owner ? (owner.pageBox ?? owner.box) : null);
+    const variantBox = variantRoot ? (variantRoot.pageBox ?? variantRoot.box) : null;
+    const masterBox = source.pageBox ?? source.box;
+    let derivedBox = null;
+    let instanceGeom = null;
+    if (owner && variantRoot && source && ownerBox && variantBox && masterBox) {
+      try {
+        instanceGeom = instanceGeometryFor(owner, variantRoot, source, ownerOccurrence);
+      } catch {
+        addIssue('instance-geometry-invalid', { ownerId: owner.id, variantId });
+      }
+      if (instanceGeom) derivedBox = instanceGeom.box;
+    }
+    const boxMatches = (box, rowBox) => Boolean(rowBox) && ['x', 'y', 'w', 'h']
+      .every((side) => sameNumber(rowBox[side], box[side], 0.5));
+    if (!derivedBox) addIssue('instance-derived-box-missing', { ownerId: owner?.id, variantId });
+    else if (!boxMatches(derivedBox, row.pageDesignBox)) {
+      addIssue('instance-pagebox-mismatch', { ownerId: owner?.id, variantId });
+    }
+    if (mode === 'panel' && panelTrace && ownerBox && variantBox) {
+      const panelOrigin = ownerOccurrence?.domOrigin ?? { x: ownerBox.x, y: ownerBox.y };
+      const expectedPanelBox = { x: panelOrigin.x, y: panelOrigin.y, w: variantBox.w, h: variantBox.h };
+      if (!panelTrace.pageDesignBox || ['x', 'y', 'w', 'h'].some((side) => !sameNumber(panelTrace.pageDesignBox[side], expectedPanelBox[side], 0.5))) {
+        addIssue('panel-pagebox-mismatch', { setId, panelOwnerDomId: ownerDomId });
+      }
+    }
+
+    let candidate = null;
+    if (owner && variantId) {
+      const canonical = canonicalPageCandidates(owner, source, mode === 'state' ? ownerOccurrence : null);
+      if (canonical.length > 1) addIssue('instance-source-ambiguous', { ownerId: owner.id });
+      else if (canonical.length === 1) candidate = canonical[0];
+      const hasRowSource = Boolean(row.sourceNodeId && row.sourceScope);
+      if (candidate) {
+        const nestedOccurrence = Boolean(ownerOccurrence?.parent);
+        if (!hasRowSource) {
+          if (!nestedOccurrence) addIssue('instance-source-trace-missing', { ownerId: owner.id });
+        } else {
+          if (candidate.id !== row.sourceNodeId) addIssue('instance-source-trace-mismatch', { ownerId: owner.id });
+          if ((candidate.scope ?? 'page') !== row.sourceScope) addIssue('instance-source-trace-mismatch', { ownerId: owner.id });
+        }
+        if (candidate.type !== source.type || (candidate.role ?? null) !== (source.role ?? null)) addIssue('instance-source-child-mismatch', { ownerId: owner.id });
+        const candidateOwnerId = ownerOccurrence?.rootPageOwner?.id ?? owner.id;
+        if (!isDescendantOf(candidate, candidateOwnerId)) addIssue('instance-source-parent-mismatch', { ownerId: owner.id });
+        const candidateBox = candidate.pageBox ?? candidate.box;
+        if (!candidateBox || !['x', 'y', 'w', 'h'].every((side) => Number.isFinite(candidateBox[side]))) {
+          addIssue('instance-source-box-missing', { ownerId: owner.id });
+        } else if (derivedBox && ['x', 'y', 'w', 'h'].some((side) => !sameNumber(candidateBox[side], derivedBox[side], 0.5))) {
+          addIssue('instance-source-pagebox-mismatch', { ownerId: owner.id });
+        }
+        const masterSize = source.localSize, pageSize = candidate.localSize;
+        if (masterSize || pageSize) {
+          if (!masterSize || !pageSize || !sameNumber(masterSize.w, pageSize.w, 0.01) || !sameNumber(masterSize.h, pageSize.h, 0.01)) {
+            addIssue('instance-geometry-size-mismatch', { ownerId: owner.id });
+          }
+        }
+        if (!sameNumber(Number(source.rotation ?? 0), Number(candidate.rotation ?? 0), 1e-6)) {
+          addIssue('instance-geometry-rotation-mismatch', { ownerId: owner.id });
+        }
+        if (instanceGeom?.ownerRotated) {
+          try {
+            const mirrorEntry = index.get(geometryKey(candidate));
+            const mirrorLinear = mirrorEntry?.linear;
+            const maxLinearError = mirrorLinear ? Math.max(
+              Math.abs(mirrorLinear.a - instanceGeom.linear.a), Math.abs(mirrorLinear.b - instanceGeom.linear.b),
+              Math.abs(mirrorLinear.c - instanceGeom.linear.c), Math.abs(mirrorLinear.d - instanceGeom.linear.d)) : Infinity;
+            if (!(maxLinearError <= 1e-4)) addIssue('instance-mirror-geometry-mismatch', { ownerId: owner.id });
+          } catch {
+            addIssue('instance-mirror-geometry-mismatch', { ownerId: owner.id });
+          }
+        }
+      } else if (hasRowSource || mode === 'panel') {
+        addIssue('instance-source-missing', { ownerId: owner.id });
+      }
+    }
+    if (!ownerDomId && (mode === 'overlay' || mode === 'panel')) addIssue('instance-owner-trace-missing', { ownerId: owner?.id ?? null });
+    if (issues.length) return { source, claim: null, issues };
+    const ownerRotated = Boolean(instanceGeom?.ownerRotated);
+    const sourceBox = instanceGeom?.box ?? derivedBox ?? candidate?.pageBox ?? candidate?.box;
+    const pageKey = candidate
+      ? geometryKey(candidate)
+      : mode === 'state'
+        ? 'expanded\0' + end + '\0' + geometryKey(owner) + '\0' + (ownerOccurrence?.ownerDomId ?? ownerDomId ?? '') + '\0' + variantId + '\0' + key
+        : 'expanded\0' + end + '\0' + geometryKey(owner) + '\0' + variantId + '\0' + key;
+    const entryKey = candidate ? geometryKey(candidate) : key;
+    return {
+      source,
+      issues: [],
+      claim: {
+        end, domId: row.domId, scope: row.scope ?? 'page', nodeId: row.nodeId, mode,
+        ownerId: owner.id, ownerScope: owner.scope ?? 'page', ownerKey: geometryKey(owner),
+        rootOwnerId: ownerOccurrence?.rootPageOwner?.id ?? owner.id,
+        rootOwnerScope: ownerOccurrence?.rootPageOwner?.scope ?? owner.scope ?? 'page',
+        ownerDomId, ownerProjection: ownerOccurrence ? ownerOccurrence.parent?.ownerDomId ?? null : null,
+        variantId, setId, masterKey: key,
+        pageKey, pageNodeId: candidate?.id ?? null, pageScope: candidate?.scope ?? null, entryKey,
+        sourceBox: { x: sourceBox.x, y: sourceBox.y, w: sourceBox.w, h: sourceBox.h },
+        containerId, openerId, requiresContainer: mode !== 'inline' && mode !== 'state' || Boolean(containerId), requiresOpener: mode === 'overlay',
+        containerIsOwner: mode === 'inline',
+        stateFaceValue, stateHostAttr,
+        stateHostValues: statePlan ? [...statePlan.faces.keys()] : null,
+        stateInitialFace: statePlan?.initialFace ?? null,
+        ownerRotated,
+        linear: ownerRotated ? { a: instanceGeom.linear.a, b: instanceGeom.linear.b, c: instanceGeom.linear.c, d: instanceGeom.linear.d } : null,
+        size: ownerRotated ? { w: instanceGeom.size.w, h: instanceGeom.size.h } : null,
+      },
+    };
+  };
+  const rawClaims = [];
+  const issues = [];
+  for (const row of endMeta) {
+    const resolved = resolveMetaRow(row);
+    if (resolved.claim) rawClaims.push(resolved.claim);
+    issues.push(...resolved.issues);
+  }
+  const claimsByPageKey = new Map();
+  for (const claim of rawClaims) {
+    const list = claimsByPageKey.get(claim.pageKey) ?? [];
+    list.push(claim);
+    claimsByPageKey.set(claim.pageKey, list);
+  }
+  const invalidClaims = new Set();
+  for (const [pageKey, list] of claimsByPageKey) {
+    if (list.length > 1) {
+      for (const claim of list) {
+        invalidClaims.add(claim);
+        issues.push({ domId: claim.domId, scope: claim.scope, nodeId: claim.nodeId, pageKey, reason: 'instance-claim-duplicate' });
+      }
+    }
+    if (metaKeys.has(pageKey)) {
+      for (const claim of list) {
+        if (invalidClaims.has(claim)) continue;
+        invalidClaims.add(claim);
+        issues.push({ domId: claim.domId, scope: claim.scope, nodeId: claim.nodeId, pageKey, reason: 'instance-page-trace-duplicate' });
+      }
+    }
+  }
+  const claims = rawClaims.filter((claim) => !invalidClaims.has(claim));
+  const claimByDom = new Map(claims.map((claim) => [claim.domId, claim]));
+  const findModalRoot = (source) => {
+    const seen = new Set();
+    let current = source;
+    while (current && !seen.has(current.id)) {
+      if (current.role === 'modal') return current;
+      seen.add(current.id);
+      current = parentNode(current);
+    }
+    return null;
+  };
+  const stageScreen = allNodes.find((node) => node.role === 'sec' && !String(node.scope ?? '').startsWith('modal:'));
+  const expectedOf = (row) => {
+    const key = geometryKey({ scope: row.scope ?? 'page', id: row.nodeId });
+    const source = byKey.get(key);
+    if (!source || source.role === 'sec') return null;
+    if (!isLiveText(source) || wholeAssetBakes(source)) return null;
+    const componentScope = typeof row.scope === 'string' && row.scope.startsWith('component-set:');
+    const claim = claimByDom.get(row.domId) ?? null;
+    if (componentScope && !claim) return null;
+    const modalScope = typeof row.scope === 'string' && row.scope.startsWith('modal:');
+    let box = null;
+    let linear = null;
+    let geometrySource = source;
+    if (claim) {
+      box = claim.sourceBox;
+      if (claim.ownerRotated) {
+        linear = claim.linear;
+        geometrySource = source;
+      } else if (claim.pageNodeId) {
+        const pageEntry = index.get(claim.pageKey);
+        if (!pageEntry?.transformed) return null;
+        linear = pageEntry.linear;
+        geometrySource = byKey.get(claim.pageKey) ?? source;
+      } else {
+        const ownerEntry = index.get(claim.ownerKey);
+        const masterEntry = index.get(claim.masterKey ?? key);
+        if (!masterEntry?.transformed) return null;
+        linear = ownerEntry ? multiplyLinear(ownerEntry.linear, masterEntry.linear) : masterEntry.linear;
+        geometrySource = source;
+      }
+    } else {
+      const entry = index.get(key);
+      if (!entry?.transformed) return null;
+      linear = entry.linear;
+      if (modalScope) {
+        const sourceBox = source.pageBox;
+        const validSourceBox = Boolean(sourceBox)
+          && ['x', 'y', 'w', 'h'].every((side) => Number.isFinite(sourceBox[side]))
+          && sourceBox.w > 0 && sourceBox.h > 0;
+        if (!validSourceBox) {
+          issues.push(issue(row, sourceBox ? 'modal-sourcebox-invalid' : 'modal-sourcebox-missing', { scope: row.scope ?? 'page' }));
+          return null;
+        }
+        if (row.designBox && ['x', 'y', 'w', 'h'].some((side) => !sameNumber(row.designBox[side], sourceBox[side], 0.5))) {
+          issues.push(issue(row, 'modal-sourcebox-mismatch', { scope: row.scope ?? 'page' }));
+          return null;
+        }
+        box = { x: sourceBox.x, y: sourceBox.y, w: sourceBox.w, h: sourceBox.h };
+      } else {
+        // 普通 page-scope 旋转文本只信同版 B3 源框；trace.pageDesignBox 不得自证。
+        const sourceBox = source.pageBox;
+        const validSourceBox = Boolean(sourceBox)
+          && ['x', 'y', 'w', 'h'].every((side) => Number.isFinite(sourceBox[side]))
+          && sourceBox.w > 0 && sourceBox.h > 0;
+        if (!validSourceBox) {
+          issues.push(issue(row, sourceBox ? 'page-sourcebox-invalid' : 'page-sourcebox-missing', { scope: row.scope ?? 'page' }));
+          return null;
+        }
+        if (row.pageDesignBox && ['x', 'y', 'w', 'h'].some((side) => !sameNumber(row.pageDesignBox[side], sourceBox[side], 0.5))) {
+          issues.push(issue(row, 'page-sourcebox-mismatch', { scope: row.scope ?? 'page' }));
+          return null;
+        }
+        box = { x: sourceBox.x, y: sourceBox.y, w: sourceBox.w, h: sourceBox.h };
+      }
+    }
+    if (!box || !(box.w > 0 && box.h > 0)) return null;
+    let scale, origin, screenBox, screenId, screenDomId = null, originKind = null, modalDomId = null, coordinateKind = 'screen';
+    const claimOwnerScope = claim?.rootOwnerScope ?? claim?.ownerScope;
+    const claimModalScope = claimOwnerScope && String(claimOwnerScope).startsWith('modal:') ? claimOwnerScope : null;
+    if ((modalScope && !claim) || claimModalScope) {
+      const modalRoot = modalScope && !claim ? findModalRoot(source)
+        : (allNodes.find((node) => node?.role === 'modal' && (node.scope ?? 'page') === claimModalScope)
+          ?? findModalRoot(byKey.get(claim.ownerKey)));
+      if (!modalRoot) {
+        issues.push(issue(row, 'modal-root-missing', { scope: row.scope }));
+        return null;
+      }
+      const rootMetas = endMeta.filter((item) => (item.scope ?? 'page') === (modalRoot.scope ?? 'page')
+        && item.role === 'modal' && item.nodeId === modalRoot.id);
+      const nonEmpty = rootMetas.filter((item) => typeof item.domId === 'string' && item.domId.trim().length > 0);
+      const uniqueDomIds = new Set(nonEmpty.map((item) => item.domId));
+      if (rootMetas.length !== 1 || nonEmpty.length !== 1 || uniqueDomIds.size !== 1) {
+        issues.push(issue(row, nonEmpty.length === 0 ? 'modal-root-trace-missing' : 'modal-root-trace-ambiguous',
+          { scope: row.scope, rootId: modalRoot.id, rootTraceCount: rootMetas.length }));
+        return null;
+      }
+      const rootBox = modalRoot.pageBox ?? modalRoot.box;
+      const stageBox = stageScreen?.box ?? stageScreen?.pageBox;
+      if (!rootBox || !stageBox) return null;
+      scale = viewportScale({ end, designBox: stageBox, box: stageBox }, viewport);
+      origin = { x: Number.isFinite(rootBox.x) ? rootBox.x : 0, y: Number.isFinite(rootBox.y) ? rootBox.y : 0 };
+      screenBox = rootBox;
+      screenId = modalRoot.id;
+      coordinateKind = 'modal';
+      originKind = 'modal';
+      modalDomId = nonEmpty[0].domId;
+    } else {
+      const screen = findScreenForRow(row, source);
+      screenBox = screen?.pageBox ?? screen?.box;
+      if (!screenBox) return null;
+      scale = viewportScale({ end, designBox: screenBox, box: screenBox }, viewport);
+      origin = { x: Number.isFinite(screenBox.x) ? screenBox.x : 0, y: Number.isFinite(screenBox.y) ? screenBox.y : 0 };
+      screenId = screen.id;
+      originKind = 'screen';
+      const screenMeta = row.module ? endMeta.find((item) => item.role === 'sec' && item.nodeId === row.module) : null;
+      screenDomId = screenMeta?.domId ?? null;
+    }
+    const linearSource = geometrySource;
+    const size = claim?.ownerRotated ? claim.size : resolveLocalSize(linearSource, box, linear);
+    const world = computeWorldTransform(linear, size, box);
+    const corners = localCorners(size).map((point) => {
+      const placed = applyAffine(world, point.x, point.y);
+      return { x: (placed.x - origin.x) * scale, y: (placed.y - origin.y) * scale };
+    });
+    return {
+      key, end, scope: row.scope ?? 'page', nodeId: row.nodeId, domId: row.domId, role: source.role ?? null,
+      mode: 'css', size: { w: size.w * scale, h: size.h * scale }, designSize: size,
+      linear: { a: world.a, b: world.b, c: world.c, d: world.d },
+      corners, scale, screenId, screenBox, screenDomId, originKind, modalDomId, coordinateKind,
+    };
+  };
+  const byDom = new Map();
+  for (const row of endMeta) {
+    const expected = expectedOf(row);
+    if (expected) byDom.set(row.domId, expected);
+  }
+  const expectedMap = new Map();
+  for (const node of allNodes) {
+    if (!node || typeof node.scope === 'string' && node.scope.startsWith('component-set:')) continue;
+    if (!isLiveText(node) || wholeAssetBakes(node)) continue;
+    if (foreignLanguage(node)) continue;
+    if (node.role === 'sec' || node.visible === false || node.designVisible === false) continue;
+    if (['ref', 'invisible', 'slice-child', 'fixed-asset-child'].includes(node.why)) continue;
+    const key = geometryKey(node);
+    const entry = index.get(key);
+    if (!entry?.transformed) continue;
+    expectedMap.set(key, { key, scope: node.scope ?? 'page', nodeId: node.id, role: node.role ?? null, hasMeta: metaKeys.has(key) });
+  }
+  const registrationOwnersBySet = new Map();
+  for (const sourceMap of [ownersBySet, potentialOwnersBySet]) {
+    for (const [setId, ownerMap] of sourceMap) {
+      const merged = registrationOwnersBySet.get(setId) ?? new Map();
+      for (const [ownerKey, owner] of ownerMap) merged.set(ownerKey, owner);
+      registrationOwnersBySet.set(setId, merged);
+    }
+  }
+  for (const [setId, ownerMap] of registrationOwnersBySet) {
+    const variantIds = variantsBySet.get(setId) ?? new Set();
+    for (const owner of ownerMap.values()) {
+      const ownerEntry = index.get(geometryKey(owner));
+      const ownerRotated = Boolean(ownerEntry?.transformed && !isIdentityLinear(ownerEntry.linear));
+      const statePlan = stateFacePlanFor(owner, setId);
+      const targets = [];
+      let ownerMode = 'panel';
+      let faceValue = null;
+      if (owner.role === 'dropmenu') {
+        ownerMode = 'dropmenu';
+        const onOff = [...variantIds].filter((variantId) => {
+          const node = byKey.get(geometryKey({ scope: `component-set:${setId}`, id: variantId }));
+          const state = String(node?.name ?? '').split('=').at(-1).trim().toLowerCase();
+          return state === 'on' || state === 'off';
+        });
+        for (const variantId of (onOff.length ? onOff : [...variantIds])) targets.push({ variantId, face: null });
+      } else if (statePlan) {
+        ownerMode = 'state';
+        for (const [face, item] of statePlan.faces) targets.push({ variantId: item.variantId, face });
+      } else if (panelClueFor(owner, setId, null)) {
+        ownerMode = 'panel';
+        const ownerDomIds = ownerTraceRowsFor(owner).map((item) => item.domId).filter(Boolean);
+        const panelVariantIds = [...new Set([
+          ...(owner.pagination?.panels ?? []).map((panel) => panel?.id ?? panel).filter(Boolean),
+          ...endMeta.filter((item) => item.panelState && ownerDomIds.includes(item.panelState.owner))
+            .map((item) => item.nodeId).filter(Boolean),
+        ])].filter((variantId) => variantIds.has(variantId));
+        for (const variantId of (panelVariantIds.length ? panelVariantIds : [...variantIds])) targets.push({ variantId, face: null });
+      } else {
+        continue;
+      }
+      for (const { variantId, face } of targets) {
+        const variantRoot = byKey.get(geometryKey({ scope: `component-set:${setId}`, id: variantId }));
+        if (!variantRoot) continue;
+        const occurrenceListForOwner = ownerMode === 'state' ? occurrencesForOwner(owner) : [null];
+        if (ownerMode === 'state' && !occurrenceListForOwner.length) continue;
+        for (const occurrence of occurrenceListForOwner) {
+          for (const node of allNodes) {
+            if (node.scope !== `component-set:${setId}` || !isLiveText(node) || wholeAssetBakes(node)) continue;
+            if (node.role === 'sec' || node.visible === false || node.designVisible === false) continue;
+            if (['ref', 'invisible', 'slice-child', 'fixed-asset-child'].includes(node.why)) continue;
+            if (foreignLanguage(node) || !isDescendantOf(node, variantId)) continue;
+            const nodeKey = geometryKey(node);
+            const entry = index.get(nodeKey);
+            if (!entry?.transformed && !ownerRotated && !occurrence?.transformed) continue;
+            const canonical = canonicalPageCandidates(owner, node, occurrence);
+            const candidate = canonical.length === 1 ? canonical[0] : null;
+            const key = candidate
+              ? geometryKey(candidate)
+              : ownerMode === 'state' && occurrence
+                ? 'expanded\0' + end + '\0' + geometryKey(owner) + '\0' + occurrence.ownerDomId + '\0' + variantId + '\0' + nodeKey
+                : 'expanded\0' + end + '\0' + geometryKey(owner) + '\0' + variantId + '\0' + nodeKey;
+            const existing = expectedMap.get(key);
+            if (existing) {
+              Object.assign(existing, { ownerId: owner.id, ownerDomId: occurrence?.ownerDomId ?? existing.ownerDomId ?? null,
+                variantId, expanded: true, mode: ownerMode, face: face ?? null });
+              continue;
+            }
+            expectedMap.set(key, { key, scope: node.scope ?? 'page', nodeId: node.id, role: node.role ?? null,
+              ownerId: owner.id, ownerDomId: occurrence?.ownerDomId ?? null,
+              variantId, expanded: true, mode: ownerMode, face: face ?? null,
+              hasMeta: candidate ? metaKeys.has(key) : false });
+          }
+        }
+      }
+    }
+  }
+  const expectedTargets = [...expectedMap.values()];
+  return { byDom, expectedTargets, index, claims, issues };
+}
+
+export function judgeRotationGeometry(expected, measured) {
+  if (!expected) return { verdict: null };
+  if (!measured || !measured.localSize || !(measured.localSize.w > 0) || !(measured.localSize.h > 0)) {
+    return { verdict: false, detail: { mode: expected.mode, reason: 'missing-or-zero', expectedSize: expected.size } };
+  }
+  if (expected.originKind && measured.originKind !== expected.originKind) {
+    return { verdict: false, detail: { mode: expected.mode, reason: 'origin-kind-mismatch',
+      expectedOriginKind: expected.originKind, measuredOriginKind: measured.originKind ?? null } };
+  }
+  const modalExpected = expected.originKind === 'modal' || expected.coordinateKind === 'modal';
+  if (modalExpected) {
+    if (typeof expected.modalDomId !== 'string' || !expected.modalDomId.trim()) {
+      return { verdict: false, detail: { mode: expected.mode, reason: 'modal-root-id-missing',
+        expectedModalDomId: expected.modalDomId ?? null } };
+    }
+    if (typeof measured.modalId !== 'string' || !measured.modalId.trim() || measured.modalId !== expected.modalDomId) {
+      return { verdict: false, detail: { mode: expected.mode, reason: 'modal-root-mismatch',
+        expectedModalDomId: expected.modalDomId, measuredModalId: measured.modalId ?? null } };
+    }
+  } else if (expected.modalDomId && measured.modalId !== expected.modalDomId) {
+    return { verdict: false, detail: { mode: expected.mode, reason: 'modal-root-mismatch',
+      expectedModalDomId: expected.modalDomId, measuredModalId: measured.modalId ?? null } };
+  }
+  const cornerErrors = expected.corners.map((corner, index) => {
+    const actual = measured.corners?.[index];
+    if (!actual) return { index, dx: null, dy: null };
+    return { index, dx: Math.abs(actual.x - corner.x), dy: Math.abs(actual.y - corner.y) };
+  });
+  const maxCornerDx = Math.max(...cornerErrors.map((item) => item.dx ?? Infinity));
+  const maxCornerDy = Math.max(...cornerErrors.map((item) => item.dy ?? Infinity));
+  const sizeDx = Math.abs(measured.localSize.w - expected.size.w);
+  const sizeDy = Math.abs(measured.localSize.h - expected.size.h);
+  const linearError = Math.max(
+    Math.abs(measured.linear.a - expected.linear.a), Math.abs(measured.linear.b - expected.linear.b),
+    Math.abs(measured.linear.c - expected.linear.c), Math.abs(measured.linear.d - expected.linear.d));
+  const tolerance = 1 + 1e-6;
+  const ok = Number.isFinite(maxCornerDx) && Number.isFinite(maxCornerDy)
+    && maxCornerDx <= tolerance && maxCornerDy <= tolerance
+    && sizeDx <= tolerance && sizeDy <= tolerance && linearError <= 0.05;
+  const round = (value) => Number.isFinite(value) ? Math.round(value * 100) / 100 : null;
+  return {
+    verdict: ok,
+    detail: ok ? null : {
+      mode: expected.mode,
+      maxCornerError: { x: round(maxCornerDx), y: round(maxCornerDy) },
+      sizeError: { x: round(sizeDx), y: round(sizeDy) },
+      linearError: round(linearError),
+      expectedSize: { w: round(expected.size.w), h: round(expected.size.h) },
+      measuredSize: { w: round(measured.localSize.w), h: round(measured.localSize.h) },
+      expectedCorners: expected.corners.map((point) => ({ x: round(point.x), y: round(point.y) })),
+      measuredCorners: (measured.corners ?? []).map((point) => ({ x: round(point.x), y: round(point.y) })),
+      expectedLinear: expected.linear,
+      measuredLinear: measured.linear,
+    },
+  };
+}
+
+export async function collectRotationClaimDomFacts(page, claims = []) {
+  return page.evaluate((items) => {
+    const idCounts = new Map();
+    for (const node of document.querySelectorAll('[id]')) idCounts.set(node.id, (idCounts.get(node.id) ?? 0) + 1);
+    const visibilityProbeByHost = new Map();
+    const scratchStyle = document.createElement('div').style;
+    return items.map((claim) => {
+      const node = document.getElementById(claim.domId);
+      const container = claim.containerId ? document.getElementById(claim.containerId) : null;
+      const opener = claim.openerId ? document.getElementById(claim.openerId) : null;
+      const owner = claim.ownerDomId ? document.getElementById(claim.ownerDomId) : null;
+      let inContainer = false;
+      for (let current = node; current; current = current.parentElement) {
+        if (container && current === container) { inContainer = true; break; }
+      }
+      let state = null;
+      if (claim.mode === 'state') {
+        const stateHosts = [...document.querySelectorAll('[data-state-host]')];
+        const hostEl = claim.ownerDomId ? document.getElementById(claim.ownerDomId) : null;
+        const hostCount = stateHosts.filter((host) => host.id === claim.ownerDomId).length;
+        const face = node?.closest('.variant-face[data-variant-value]') ?? node?.closest('[data-variant-value]') ?? null;
+        const faceParent = face?.parentElement ?? null;
+        const nearestHost = face?.closest('[data-state-host]') ?? node?.closest('[data-state-host]') ?? null;
+        const directFaces = hostEl
+          ? [...hostEl.children].filter((child) => child.classList.contains('variant-face') && child.hasAttribute('data-variant-value'))
+          : [];
+        const matchingFaces = directFaces.filter((child) => child.getAttribute('data-variant-value') === claim.stateFaceValue);
+        let insideFace = false;
+        for (let current = node; current; current = current.parentElement) {
+          if (face && current === face) { insideFace = true; break; }
+        }
+        const visibilityOptions = { checkVisibilityCSS: true, visibilityProperty: true, checkOpacity: true };
+        const isVisible = (element) => {
+          if (!element) return false;
+          if (typeof element.checkVisibility === 'function') return element.checkVisibility(visibilityOptions);
+          const style = getComputedStyle(element);
+          return !element.closest('[hidden]') && style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) > 0;
+        };
+        const hostVisibility = hostEl ? getComputedStyle(hostEl).visibility : null;
+        const directFaceStyles = directFaces.map((child) => getComputedStyle(child));
+        let visibilityProbe = null;
+        if (hostEl && ['hidden', 'collapse'].includes(hostVisibility)
+          && directFaceStyles.some((style) => ['hidden', 'collapse'].includes(style.visibility))) {
+          // 继承 visibility 的歧义情形：仅在直接宿主上临时 visibility:visible!important 一次，
+          // 读取 face 自身规则下的 computed visibility；原各面 facts 保持未改动，finally 恢复宿主原 style 属性。
+          if (!visibilityProbeByHost.has(hostEl)) {
+            const originalHostStyle = hostEl.getAttribute('style');
+            // 只在脱离 DOM 的 scratch style 上复制原 cssText 并合并临时规则；
+            // 宿主仅用 setAttribute 写入，finally 按原属性原值（null/空串/含 !important）逐字恢复。
+            scratchStyle.cssText = hostEl.style.cssText;
+            scratchStyle.setProperty('visibility', 'visible', 'important');
+            const probeStyleText = scratchStyle.cssText;
+            const readings = new Map();
+            try {
+              hostEl.setAttribute('style', probeStyleText);
+              for (const child of directFaces) readings.set(child, getComputedStyle(child).visibility);
+            } finally {
+              if (originalHostStyle === null) hostEl.removeAttribute('style');
+              else hostEl.setAttribute('style', originalHostStyle);
+            }
+            visibilityProbeByHost.set(hostEl, readings);
+          }
+          visibilityProbe = visibilityProbeByHost.get(hostEl);
+        }
+        const faceFacts = directFaces.map((child, index) => {
+          const style = directFaceStyles[index];
+          return {
+            value: child.getAttribute('data-variant-value'),
+            hidden: child.hasAttribute('hidden'),
+            inert: child.hasAttribute('inert'),
+            display: style.display,
+            visibility: style.visibility,
+            opacity: Number.parseFloat(style.opacity),
+            visible: isVisible(child),
+            ...(visibilityProbe?.has(child) ? { ownVisibility: visibilityProbe.get(child) } : {}),
+          };
+        });
+        const faceStyle = face ? getComputedStyle(face) : null;
+        state = {
+          hostExists: Boolean(hostEl), hostCount, hostId: hostEl?.id ?? null,
+          hostStateHostAttr: hostEl?.getAttribute('data-state-host') ?? null,
+          hostStateValue: hostEl?.getAttribute('data-state') ?? null,
+          hostVisible: isVisible(hostEl),
+          hostVisibility,
+          faces: faceFacts,
+          faceExists: Boolean(face), faceValue: face?.getAttribute('data-variant-value') ?? null,
+          faceDirect: Boolean(face && faceParent === hostEl), insideFace,
+          nearestHostId: nearestHost?.id ?? null, matchingFaceCount: matchingFaces.length,
+          faceHidden: Boolean(face && face.hasAttribute('hidden')),
+          faceInert: Boolean(face && face.hasAttribute('inert')),
+          faceVisible: isVisible(face),
+          faceDisplay: faceStyle?.display ?? null,
+          faceVisibility: faceStyle?.visibility ?? null,
+        };
+      }
+      return {
+        domId: claim.domId, exists: Boolean(node), count: idCounts.get(claim.domId) ?? 0,
+        inContainer, containerExists: Boolean(container), openerExists: Boolean(opener), ownerExists: Boolean(owner),
+        containerUnderOwner: Boolean(container && owner && container.parentElement === owner),
+        openerUnderOwner: Boolean(opener && owner && opener.parentElement === owner),
+        containerIsMenu: Boolean(container && (container.hasAttribute('data-menu') || container.classList.contains('menu-panel'))),
+        containerHidden: Boolean(container && container.closest('[hidden]')),
+        hiddenByAttr: Boolean(node && node.closest('[hidden]')),
+        state,
+      };
+    });
+  }, claims);
+}
+
+export function judgeRotationInstanceClaims({ model, checks = [], domFacts = [] }) {
+  const measuredByDom = new Map(checks.map((row) => [row.id, row]));
+  const factByDom = new Map((domFacts ?? []).map((fact) => [fact.domId, fact]));
+  const validPageKeys = new Set();
+  const validClaims = [];
+  const failures = [];
+  for (const claim of model?.claims ?? []) {
+    const fail = (reason, detail = {}) => failures.push({
+      domId: claim.domId, scope: claim.scope, nodeId: claim.nodeId, pageKey: claim.pageKey, reason, ...detail,
+    });
+    const measured = measuredByDom.get(claim.domId);
+    if (!measured || measured.matches !== 1 || !measured.geometry) {
+      fail('instance-dom-not-unique', { matches: measured?.matches ?? 0 });
+      continue;
+    }
+    const fact = factByDom.get(claim.domId);
+    if (!fact || !fact.exists || fact.count !== 1) {
+      fail('instance-dom-not-unique', { exists: fact?.exists ?? false, count: fact?.count ?? 0 });
+      continue;
+    }
+    if (claim.mode === 'state') {
+      const state = fact.state;
+      if (!state || !state.hostExists || state.hostCount !== 1 || !state.hostId || state.hostId !== claim.ownerDomId) {
+        fail('state-host-missing-or-ambiguous', { state });
+        continue;
+      }
+      if (state.hostStateHostAttr !== claim.stateHostAttr) {
+        fail('state-host-attr-mismatch', { expected: claim.stateHostAttr, actual: state.hostStateHostAttr });
+        continue;
+      }
+      if (!state.hostStateValue || !Array.isArray(claim.stateHostValues) || !claim.stateHostValues.includes(state.hostStateValue)) {
+        fail('state-host-state-mismatch', { expected: claim.stateHostValues ?? null, actual: state.hostStateValue });
+        continue;
+      }
+      if (!state.faceExists || !state.insideFace || !state.faceDirect || state.nearestHostId !== state.hostId) {
+        fail('state-face-wrong-host', { state });
+        continue;
+      }
+      if (state.faceValue !== claim.stateFaceValue) {
+        fail('state-face-wrong-value', { expected: claim.stateFaceValue, actual: state.faceValue });
+        continue;
+      }
+      if (state.matchingFaceCount !== 1) {
+        fail('state-face-ambiguous', { state });
+        continue;
+      }
+      if (Array.isArray(state.faces)) {
+        // 隔离完全恢复后按真实 setVariant 语义核对：宿主 data-state 对应唯一直接活动面，
+        // 活动面非 hidden/inert 且自身 computed display/visibility 可见；非活动面 hidden+inert
+        // 且 computed 不可见。hidden 祖先/弹窗/设备只放宽屏幕可见性，不放宽自身属性语义。
+        const active = state.faces.filter((face) => !face.hidden && !face.inert);
+        if (active.length !== 1 || !state.hostStateValue || active[0].value !== state.hostStateValue) {
+          fail('state-active-face-mismatch', { expectedState: state.hostStateValue, active,
+            faces: state.faces });
+          continue;
+        }
+        if (!state.faces.some((face) => face.value === claim.stateFaceValue)) {
+          fail('state-face-missing', { expected: claim.stateFaceValue, faces: state.faces });
+          continue;
+        }
+        let faceSemanticFailure = null;
+        for (const face of state.faces) {
+          const isActive = face.value === state.hostStateValue;
+          if (isActive) {
+            if (face.hidden || face.inert) { faceSemanticFailure = 'state-active-face-attributes'; break; }
+            if (face.display === 'none') { faceSemanticFailure = 'state-active-face-display'; break; }
+            // opacity 不继承：无论宿主/祖先是否可见，活动面自身有限 opacity<=0 一律拒绝。
+            if (Number.isFinite(face.opacity) && face.opacity <= 0) {
+              faceSemanticFailure = 'state-active-face-display'; break;
+            }
+            if (face.visibility === 'hidden' || face.visibility === 'collapse') {
+              const hostVisibility = typeof state.hostVisibility === 'string' ? state.hostVisibility : null;
+              if (state.hostVisible !== false) {
+                faceSemanticFailure = 'state-active-face-display'; break;
+              }
+              if (hostVisibility !== null && !['hidden', 'collapse'].includes(hostVisibility)) {
+                faceSemanticFailure = 'state-active-face-display'; break;
+              }
+              if (hostVisibility !== null && ['hidden', 'collapse'].includes(hostVisibility)
+                && (face.ownVisibility === 'hidden' || face.ownVisibility === 'collapse')) {
+                faceSemanticFailure = 'state-active-face-display'; break;
+              }
+            }
+            if (state.hostVisible !== false && face.visible !== true) {
+              faceSemanticFailure = 'state-active-face-invisible'; break;
+            }
+          } else {
+            if (!face.hidden || !face.inert) { faceSemanticFailure = 'state-inactive-face-attributes'; break; }
+            if (face.display !== 'none' || face.visible === true) {
+              faceSemanticFailure = 'state-inactive-face-display'; break;
+            }
+          }
+        }
+        if (faceSemanticFailure) {
+          fail(faceSemanticFailure, { state });
+          continue;
+        }
+      }
+    }
+    const needsOpener = claim.requiresOpener !== false;
+    const containerOkay = claim.containerIsOwner
+      ? fact.containerExists && fact.inContainer && fact.ownerExists
+      : fact.containerExists && fact.inContainer && fact.ownerExists && fact.containerUnderOwner
+        && (!needsOpener || (fact.openerExists && fact.openerUnderOwner));
+    if (claim.requiresContainer && !containerOkay) {
+      fail('instance-owner-container', {
+        containerExists: fact.containerExists, inContainer: fact.inContainer, openerExists: fact.openerExists,
+        ownerExists: fact.ownerExists, containerUnderOwner: fact.containerUnderOwner, openerUnderOwner: fact.openerUnderOwner,
+        requiresOpener: needsOpener,
+      });
+      continue;
+    }
+    const expected = model?.byDom?.get(claim.domId);
+    if (!expected) { fail('instance-expected-missing'); continue; }
+    if (expected.screenDomId && measured.geometry.sectionId !== expected.screenDomId) {
+      fail('instance-screen-mismatch', { expected: expected.screenDomId, actual: measured.geometry.sectionId });
+      continue;
+    }
+    const geometry = judgeRotationGeometry(expected, measured.geometry);
+    if (geometry.verdict !== true) {
+      fail('instance-geometry-evidence', { geometry: geometry.detail ?? null });
+      continue;
+    }
+    if (validPageKeys.has(claim.pageKey)) {
+      fail('instance-claim-duplicate', { pageKey: claim.pageKey });
+      continue;
+    }
+    validPageKeys.add(claim.pageKey);
+    validClaims.push(claim);
+  }
+  return { validPageKeys, validClaims, failures };
 }
 
 export function designFixUnit(viewport, stage, box, kind) {
@@ -3128,6 +5512,27 @@ export function unreachableModalFinding(row, target) {
   return finding('D08', target, 'n_a', '父弹窗没有可达页面入口链：' + row.nestedParentDomId);
 }
 
+export const WIDTH_PANEL_SHORT_VIEWPORT = Object.freeze({ width: 430, height: 540 });
+
+export function widthPanelShortViewportEligible(row, panelMeta, viewport) {
+  if (!panelMeta || !row) return false;
+  if (row.deferred || row.expectClosed || row.unreachableParent || !row.openerDomId || !row.modalId) return false;
+  return !(viewport?.width === WIDTH_PANEL_SHORT_VIEWPORT.width
+    && viewport?.height === WIDTH_PANEL_SHORT_VIEWPORT.height);
+}
+
+export async function probeWidthPanelShortViewport({ row, panelMeta, viewport, setup, probe }) {
+  if (!widthPanelShortViewportEligible(row, panelMeta, viewport)) return [];
+  if (typeof setup !== 'function' || typeof probe !== 'function') throw new Error('短宽复测缺 setup/probe');
+  const shortViewport = { ...WIDTH_PANEL_SHORT_VIEWPORT };
+  const short = await setup(shortViewport);
+  try {
+    return [{ viewport: shortViewport, observation: await probe(short.page, row, shortViewport) }];
+  } finally {
+    await short.context.close();
+  }
+}
+
 export async function probeModalEntry(page, row, meta, viewport) {
   if (row?.deferred) return { skipped: true, plan: row, reason: 'foreign-deferred' };
   if (row?.unreachableParent) return { skipped: true, plan: row, reason: 'unreachable-parent' };
@@ -3168,7 +5573,19 @@ export async function probeModalEntry(page, row, meta, viewport) {
     if (node && !node.hidden) return node.id;
     return [...document.querySelectorAll('[data-overlay]')].find((item) => !item.hidden && !item.hasAttribute('data-menu'))?.id ?? null;
   }, row.modalId);
-  const measured = visible ? await modal.evaluate((node) => {
+  const modalMeta = (meta?.nodes ?? []).find((item) => item.domId === row.modalId && (!row.end || item.end === row.end));
+  const expectedWidthPanel = modalMeta?.widthPanel ?? null;
+  if (visible && expectedWidthPanel) {
+    await page.waitForFunction(({ modalId, artId }) => {
+      const host = document.getElementById(modalId);
+      if (!host || host.hidden) return false;
+      if (host.getAnimations?.().some((animation) => animation.playState === 'running')) return false;
+      const artHost = artId ? document.getElementById(artId) : null;
+      const image = artHost ? (artHost.tagName === 'IMG' ? artHost : artHost.querySelector('img')) : null;
+      return Boolean(image && image.complete && image.naturalWidth > 0);
+    }, { modalId: row.modalId, artId: expectedWidthPanel.artId }, { timeout: 1500 }).catch(() => {});
+  }
+  const measured = visible ? await modal.evaluate((node, expectedPanel) => {
     const color = getComputedStyle(node).backgroundColor;
     const parts = color.match(/rgba?\(([^)]+)\)/)?.[1].split(',').map((part) => part.trim()) ?? [];
     const alpha = parts.length >= 4 ? Number(parts[3]) : (color === 'transparent' ? 0 : 1);
@@ -3186,8 +5603,124 @@ export async function probeModalEntry(page, row, meta, viewport) {
     const layoutScale = scaleOf(layout);
     const closeScale = scaleOf(close);
     const scroller = node.querySelector('.overlay-content');
+    const domWidthPanel = node.hasAttribute('data-width-panel');
+    const panelMode = Boolean(expectedPanel || domWidthPanel);
+    let widthPanel = null;
+    let panelNeeded = false;
+    const panelScroller = content ?? scroller ?? node;
+    if (panelMode) {
+      panelScroller.scrollTop = 0;
+      const panelArtId = expectedPanel?.artId ?? node.getAttribute('data-width-panel-art');
+      const artHost = panelArtId ? document.getElementById(panelArtId) : null;
+      const artImage = artHost ? (artHost.tagName === 'IMG' ? artHost : artHost.querySelector('img')) : null;
+      const artBox = artImage ? artImage.getBoundingClientRect() : null;
+      const chainVisible = (element) => {
+        for (let current = element; current; current = current.parentElement) {
+          const style = getComputedStyle(current);
+          if (current.hidden || current.inert || style.display === 'none' || style.visibility === 'hidden'
+            || Number(style.opacity) <= 0.01) return false;
+          if (current === node) break;
+        }
+        return true;
+      };
+      const artLoaded = Boolean(artImage && artImage.complete && artImage.naturalWidth > 0);
+      const artVisible = Boolean(artImage && artBox && artBox.width > 0 && artBox.height > 0
+        && artLoaded && chainVisible(artImage));
+      const layoutBox = layout?.getBoundingClientRect();
+      const closeBoxNow = close?.getBoundingClientRect();
+      const frameWidth = Number(expectedPanel?.frameWidth ?? node.dataset.widthPanelFrameWidth);
+      const ratio = frameWidth > 0 ? innerWidth / frameWidth : null;
+      const expectedCloseBox = expectedPanel?.closeBox ?? null;
+      const rootFont = Number.parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+      const closeSizeExpected = expectedCloseBox
+        ? { width: expectedCloseBox.w * rootFont / 200, height: expectedCloseBox.h * rootFont / 200 }
+        : null;
+      const expectedClose = layoutBox && expectedCloseBox && ratio
+        ? { x: (expectedCloseBox.x + expectedCloseBox.w / 2) * ratio,
+          y: layoutBox.top + (expectedCloseBox.y + expectedCloseBox.h / 2) * ratio }
+        : null;
+      const actualClose = closeBoxNow && closeBoxNow.width > 0
+        ? { x: closeBoxNow.left + closeBoxNow.width / 2, y: closeBoxNow.top + closeBoxNow.height / 2,
+          width: closeBoxNow.width, height: closeBoxNow.height }
+        : null;
+      const closeHit = Boolean(close && closeBoxNow && closeBoxNow.width > 0
+        && close.contains(document.elementFromPoint(closeBoxNow.left + closeBoxNow.width / 2, closeBoxNow.top + closeBoxNow.height / 2)));
+      const scrollMaxBefore = Math.max(0, panelScroller.scrollHeight - panelScroller.clientHeight);
+      panelNeeded = scrollMaxBefore > 1 || Boolean(layoutBox && layoutBox.height > innerHeight + 2);
+      widthPanel = {
+        expected: expectedPanel,
+        domMarker: domWidthPanel,
+        artId: panelArtId,
+        artPresent: Boolean(artImage),
+        artVisible,
+        artLoaded,
+        artRect: artBox ? { left: artBox.left, right: artBox.right, top: artBox.top, bottom: artBox.bottom, width: artBox.width, height: artBox.height } : null,
+        layoutRect: layoutBox ? { left: layoutBox.left, right: layoutBox.right, top: layoutBox.top, bottom: layoutBox.bottom, width: layoutBox.width, height: layoutBox.height } : null,
+        viewport: { width: innerWidth, height: innerHeight },
+        closePresent: Boolean(actualClose),
+        closeRect: actualClose,
+        closeExpected: expectedClose,
+        closeCenterError: expectedClose && actualClose ? { x: Math.abs(actualClose.x - expectedClose.x), y: Math.abs(actualClose.y - expectedClose.y) } : null,
+        closeSizeExpected,
+        closeSizeError: closeSizeExpected && actualClose
+          ? { width: Math.abs(actualClose.width - closeSizeExpected.width), height: Math.abs(actualClose.height - closeSizeExpected.height) }
+          : null,
+        closeHit,
+        scroll: { needed: panelNeeded },
+      };
+    }
     const needed = Boolean(scroller && scroller.scrollHeight > scroller.clientHeight + 2);
     if (needed) scroller.scrollTop = scroller.scrollHeight;
+    const scrolledTop = scroller ? scroller.scrollTop : 0;
+    if (panelMode) {
+      const scrollHost = panelScroller;
+      scrollHost.scrollTop = scrollHost.scrollHeight;
+      const scrollMax = Math.max(0, scrollHost.scrollHeight - scrollHost.clientHeight);
+      const endTop = scrollHost.scrollTop;
+      const maxReached = Math.abs(endTop - scrollMax) <= 1;
+      const layoutAfter = layout?.getBoundingClientRect();
+      const controls = layout ? [...layout.querySelectorAll('button,[data-action],[href]')].filter((element) => {
+        if (element.closest('[hidden],[inert]')) return false;
+        if (typeof element.checkVisibility === 'function') {
+          if (!element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+        } else if (element.offsetParent === null) return false;
+        const box = element.getBoundingClientRect();
+        return box.width > 0 && box.height > 0;
+      }) : [];
+      let bottomReachable = false;
+      if (controls.length) {
+        const last = controls.sort((left, right) => right.getBoundingClientRect().bottom - left.getBoundingClientRect().bottom)[0];
+        const scrollRect = scrollHost.getBoundingClientRect();
+        let lastBox = last.getBoundingClientRect();
+        if (lastBox.top < scrollRect.top - 1 || lastBox.bottom > scrollRect.bottom + 1) {
+          scrollHost.scrollTop += (lastBox.top + lastBox.height / 2) - (scrollRect.top + scrollRect.height / 2);
+          lastBox = last.getBoundingClientRect();
+        }
+        const insideView = lastBox.top >= -2 && lastBox.bottom <= innerHeight + 2
+          && lastBox.left >= -2 && lastBox.right <= innerWidth + 2;
+        const centerX = Math.min(innerWidth - 1, Math.max(1, lastBox.left + lastBox.width / 2));
+        const centerY = Math.min(innerHeight - 1, Math.max(1, lastBox.top + lastBox.height / 2));
+        const hit = last.contains(document.elementFromPoint(centerX, centerY));
+        bottomReachable = insideView && hit;
+      } else {
+        const bottomEdge = layoutAfter?.bottom;
+        bottomReachable = maxReached && Number.isFinite(bottomEdge)
+          && bottomEdge <= innerHeight + 2 && bottomEdge >= -2;
+      }
+      widthPanel.scroll = {
+        needed: panelNeeded,
+        max: scrollMax,
+        endTop,
+        maxReached,
+        scrolled: endTop > 0.5,
+        bottomReachable,
+        controlCount: controls.length,
+        scrollHeight: scrollHost.scrollHeight,
+        clientHeight: scrollHost.clientHeight,
+      };
+      scrollHost.scrollTop = 0;
+      widthPanel.scroll.backTop = scrollHost.scrollTop <= 0.5;
+    }
     return {
       scrimAlpha: alpha,
       backdrop: color,
@@ -3195,10 +5728,14 @@ export async function probeModalEntry(page, row, meta, viewport) {
       layered: Boolean(content && content !== node),
       closeInside,
       layoutScale, closeScale,
-      scroll: { needed, scrolled: needed ? scroller.scrollTop > 0 : true },
+      scroll: { needed, scrolled: needed ? scrolledTop > 0 : true },
       pair: node.dataset.modalPair || '',
+      widthPanel,
     };
-  }) : { scrimAlpha: 0, layered: false, fullscreen: false, scroll: { needed: false, scrolled: true }, closeInside: false, layoutScale: 1, closeScale: 1, pair: '' };
+  }, expectedWidthPanel) : { scrimAlpha: 0, layered: false, fullscreen: false, scroll: { needed: false, scrolled: true }, closeInside: false, layoutScale: 1, closeScale: 1, pair: '', widthPanel: null };
+  if (visible && (expectedWidthPanel || measured.widthPanel?.domMarker)) {
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  }
   let nested = null;
   if (row.nestedParentDomId) {
     nested = await page.evaluate((ids) => {
@@ -3295,7 +5832,6 @@ export async function probeModalEntry(page, row, meta, viewport) {
   }
   await page.keyboard.press('Escape').catch(() => {});
   await page.keyboard.press('Escape').catch(() => {});
-  const modalMeta = (meta?.nodes ?? []).find((item) => item.domId === row.modalId && (!row.end || item.end === row.end));
   const expectedFullscreen = modalMeta ? modalMeta.fullscreen === true : undefined;
   return {
     plan: row,
@@ -3309,6 +5845,8 @@ export async function probeModalEntry(page, row, meta, viewport) {
     closeOwnSize: { layoutScale: measured.layoutScale, closeScale: measured.closeScale, closeInsideLayout: measured.closeInside },
     close, escape, backdropDismiss, nested,
     scroll: measured.scroll,
+    widthPanel: measured.widthPanel,
+    widthPanelExpected: expectedWidthPanel,
     resize, switchEnd, switchLanguage,
   };
 }
@@ -3563,6 +6101,10 @@ export function offlineImageProbeOk({ rendered, attempts, prior = 0 }) {
   return rendered.length > 0 && rendered.every((row) => row.fallback) && attempts <= 1 && prior + attempts === 1;
 }
 
+function metaNodesForDom(meta, end, domId) {
+  return (meta.nodes ?? []).find((node) => node.end === end && node.domId === domId) ?? null;
+}
+
 export async function auditBrowser({ root, meta, config, manifest, samples, referenceCases, sourceRails, designDialogs, capture, sourceInventories = null, dataContract = null, obligations = null }) {
   const server = createSafeStaticServer(root);
   const watchdog = setInterval(() => {}, 60000);
@@ -3571,8 +6113,12 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
   // shape-coverage 需要进入弹层/变体状态才能量的行（静态层收集），运行时核验后合并出账。
   const shapeRuntimeRows = [];
   let browser;
+  let provedStateHosts = null;
   const add = (check, target, ok, detail) => results.push(observed(check, target, ok, detail));
   try {
+    if (sourceInventories && dataContract) {
+      provedStateHosts = proveStateHosts({ inventories: sourceInventories, dataContract });
+    }
     const origin = await server.listen();
     ({ browser } = await launchChromium(null, { headless: true }));
     browser.on('disconnected', () => auditLog('BROWSER-DISCONNECTED'));
@@ -3809,7 +6355,18 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
             visible: image.checkVisibility({ visibilityProperty: true }), loaded: image.complete && image.naturalWidth > 0 })) })));
         add('D01', end + ':no-js', fact.length > 0 && fact.every((screen) => screen.screenVisible
           && screen.images.every((image) => image.source ? image.loaded : !image.visible)), fact);
-        const checks = await contentChecks(staticPage, meta, end, config.bindings);
+        const rotationModel = sourceInventories?.[end] ? buildRotationExpectations({
+          inventory: sourceInventories[end], end, metaNodes: meta.nodes ?? [],
+          assets: manifest?.assets ?? [], viewport: { width, height }, baseLanguage: meta.baseLanguage ?? null,
+          provedStateHosts: provedStateHosts ? provedStateHosts.filter((host) => host.end === end) : null,
+        }) : null;
+        const geometryNodes = (meta.nodes ?? []).filter((node) => node.end === end && (node.shapeArt || node.rasterPrimitive));
+        const checks = await contentChecks(staticPage, meta, end, config.bindings, { extraNodes: geometryNodes });
+        const measuredByDom = new Map(checks.map((row) => [row.id, row]));
+        const rotationClaimFacts = rotationModel?.claims?.length
+          ? await collectRotationClaimDomFacts(staticPage, rotationModel.claims) : [];
+        const rotationClaims = rotationModel
+          ? judgeRotationInstanceClaims({ model: rotationModel, checks, domFacts: rotationClaimFacts }) : null;
         // D02 位置断言：元素必须在正确屏内（row.location）且几何上不能错得离谱。
         // 用与 D04 相同的 scaledRect 模型在参考视口算期望框——渲染几何确定性部分
         // （absolute/exactRow/fix）由此覆盖；错过半（交集 < 期望面积 50%）才判红，
@@ -3821,6 +6378,7 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
         // scaledRect 是「屏内相对视口」几何：只对首屏在视口内的元素、以及 fix 视口锚定
         // 元素可解——后续屏在文档流里位于视口外（量测被裁掉），不可比，跳过不判。
         for (const row of checks) {
+          if (row.geometryOnly) continue;
           let position = null;
           const trace = traceByDom.get(row.id);
           const screen = trace?.module ? screenByNode.get(trace.module) : null;
@@ -3836,8 +6394,44 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
             } catch { position = null; }
           }
           const positionPass = !position || position.verdict !== false;
-          add('D02', row.id, row.matches === 1 && row.text && row.location && row.image && row.device && positionPass
-            && row.blueprintScopes.every(({ valid }) => valid), position?.verdict === false ? { ...row, positionMismatch: position.detail } : row);
+          const rotationExpected = rotationModel?.byDom.get(row.id);
+          const rotationResult = rotationExpected ? judgeRotationGeometry(rotationExpected, row.geometry) : null;
+          const rotationPass = !rotationResult || rotationResult.verdict !== false;
+          const detail = { ...row };
+          if (rotationExpected) detail.rotationVerified = rotationResult?.verdict === true;
+          if (position?.verdict === false) detail.positionMismatch = position.detail;
+          if (rotationResult?.verdict === false) detail.rotationMismatch = rotationResult.detail;
+          add('D02', row.id, row.matches === 1 && row.text && row.location && row.image && row.device && positionPass && rotationPass
+            && row.blueprintScopes.every(({ valid }) => valid), detail);
+        }
+        if (rotationModel) {
+          for (const row of checks.filter((item) => item.geometryOnly)) {
+            const expected = rotationModel.byDom.get(row.id);
+            if (!expected) continue;
+            const result = judgeRotationGeometry(expected, row.geometry);
+            if (result.verdict === false) add('D02', row.id + ':rotation', false, { ...result.detail, scope: row.scope, nodeId: row.nodeId });
+          }
+          for (const item of rotationModel.issues ?? []) {
+            add('D02', (item.domId ?? end + ':rotation-claim:' + item.scope + ':' + item.nodeId) + ':rotation-claim', false, item);
+          }
+          for (const failure of rotationClaims?.failures ?? []) {
+            add('D02', failure.domId + ':rotation-claim', false, failure);
+          }
+          const claimedPageKeys = rotationClaims?.validPageKeys ?? new Set();
+          for (const target of rotationModel.expectedTargets) {
+            if (target.hasMeta || claimedPageKeys.has(target.key)) continue;
+            add('D02', end + ':rotation:' + target.scope + ':' + target.nodeId + ':missing', false, {
+              reason: 'expected-measurable-missing-trace', scope: target.scope, nodeId: target.nodeId, role: target.role,
+            });
+          }
+          for (const expected of rotationModel.byDom.values()) {
+            const measured = measuredByDom.get(expected.domId);
+            if (measured && measured.matches >= 1) continue;
+            if (!metaNodesForDom(meta, end, expected.domId)) continue;
+            add('D02', expected.domId + ':rotation', false, {
+              reason: 'expected-measurable-missing-dom', scope: expected.scope, nodeId: expected.nodeId, mode: expected.mode,
+            });
+          }
         }
         // issue #245：内联形状原语覆盖核验——凡 trace 记了 shapeArt 的节点，DOM 里必须有
         // 这颗 span 且内部有可见 svg（rect-art/vector-art）。生成期 C2 已硬性拦住未渲染
@@ -4512,12 +7106,18 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
               const fact=await observeIndicatorCount(page,owner,segments.map(row=>({domId:row.domId,ind:'segment'})),pages);
               add('D08',owner+':indicator-count:'+reference.caseId,fact.ok,fact);
             }
-            const owners = await page.locator(idSelector(state) + ' [data-ind-for]:visible:not([inert] *)')
-              .evaluateAll(nodes => [...new Set(nodes.filter(node => node.hasAttribute('data-carousel-segment'))
-                .map(node => node.dataset.indFor))]);
+            const ownerRows = meta.nodes.filter(row => row.end === reference.end
+              && (!row.module || row.module === reference.nodeId)
+              && row.indicator?.segment && row.indicator.mode === 'interactive' && row.indicator.owner);
+            const owners = [...new Set(ownerRows.map(row => row.indicator.owner))];
             if (owners.length && touchProof) await page.waitForTimeout(350);
-            for (const owner of owners) for (const fact of await auditIndicators(page,owner)) {
-              add('D08',fact.id+':indicator:'+reference.caseId,fact.ok,fact);
+            for (const owner of owners) {
+              const pages = config.bindings[owner]?.pagination?.panels?.length ?? 0;
+              if (pages <= 1) continue;
+              const expectation = buildIndicatorExpectation({ meta, config, end: reference.end, owner });
+              for (const fact of await auditIndicators(page,owner,expectation)) {
+                add('D08',fact.id+':indicator:'+reference.caseId,fact.ok,fact);
+              }
             }
           }
           const host = reference.panelDomId ?? reference.domId;
@@ -4576,8 +7176,13 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
     // 两边都没有意味着核验静默漏掉（例如开层失败中断后续），必须显式 fail。
     const uncovered = judgeOverlayCoverage(referenceCases.overlayRefs ?? [], screenshots, deferredOverlays);
     add('D04', 'overlay-coverage', uncovered.length === 0, { total: (referenceCases.overlayRefs ?? []).length, uncovered });
+    // issue #329：悬浮视频浮层必验清单。从源清单独立识别，不随 deferred 分流跳过；
+    // 专用新 context 独立实测，避免影响上面的参考截图。缺映射/动作不符/无检查结果都显式 D04 fail。
+    if (sourceInventories) {
+      await auditFloatingVideoOverlays({ sourceInventories, meta, config, manifest, setup, add, results, deferredOverlays });
+    }
     if (sourceInventories && dataContract) {
-      const hosts = proveStateHosts({ inventories: sourceInventories, dataContract });
+      const hosts = provedStateHosts ?? proveStateHosts({ inventories: sourceInventories, dataContract });
       for (const round of stateAuditRounds({ dataContract, hosts, manifest })) {
         const { page, context } = await setup(round.viewport);
         try {
@@ -4947,8 +7552,15 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
               continue;
             }
             const observation = await probeModalEntry(page, row, meta, viewport);
-            const failures = judgeModalAcceptance(observation);
-            add('D08', target, failures.length === 0, { failures });
+            const panelMeta = (meta?.nodes ?? []).find((item) => item.domId === row.modalId && (!row.end || item.end === row.end))?.widthPanel;
+            const shortObservations = await probeWidthPanelShortViewport({
+              row, panelMeta, viewport, setup,
+              probe: (shortPage, shortRow, shortViewport) => probeModalEntry(shortPage, shortRow, meta, shortViewport),
+            });
+            const observations = [observation, ...shortObservations.map((item) => item.observation)];
+            const failures = [...new Set(observations.flatMap((item) => judgeModalAcceptance(item)))];
+            add('D08', target, failures.length === 0, { failures,
+              ...(shortObservations.length ? { shortViewport: shortObservations } : {}) });
           }
           const manifest = await readVectorManifest(page);
           const endManifest = (manifest ?? []).filter((row) => !row.end || row.end === end);

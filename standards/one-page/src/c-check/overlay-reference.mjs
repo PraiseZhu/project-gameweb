@@ -423,6 +423,45 @@ export function judgeModalAcceptance(observation) {
     }
   }
   if (observation.scroll?.needed && !observation.scroll.scrolled) failures.push('scroll');
+  const widthPanelExpected = observation.widthPanelExpected ?? observation.widthPanel?.expected ?? null;
+  const widthPanel = observation.widthPanel ?? null;
+  if (widthPanelExpected || widthPanel?.domMarker) {
+    if (!widthPanel) {
+      failures.push('width-panel-missing');
+    } else {
+      if (widthPanelExpected && !widthPanel.domMarker) failures.push('width-panel-missing');
+      if (!widthPanelExpected && widthPanel.domMarker) failures.push('width-panel-meta-missing');
+      const tolerance = 2;
+      const viewportWidth = widthPanel.viewport?.width ?? 0;
+      if (!widthPanel.artPresent || !widthPanel.artVisible || !widthPanel.artRect) {
+        failures.push('width-panel-art-missing');
+      } else if (Math.abs(widthPanel.artRect.left) > tolerance
+        || Math.abs(widthPanel.artRect.right - viewportWidth) > tolerance) {
+        failures.push('width-panel-art-offset');
+      }
+      if (!widthPanel.layoutRect || !(widthPanel.layoutRect.width > 0)) {
+        failures.push('width-panel-layout-missing');
+      } else if (Math.abs(widthPanel.layoutRect.left) > tolerance
+        || Math.abs(widthPanel.layoutRect.right - viewportWidth) > tolerance) {
+        failures.push('width-panel-layout-offset');
+      }
+      const needsClose = Boolean(widthPanelExpected?.closeBox || widthPanelExpected?.closeId);
+      if (needsClose && (!widthPanel.closePresent || !widthPanel.closeRect)) {
+        failures.push('width-panel-close-missing');
+      } else if (widthPanel.closePresent && widthPanel.closeRect) {
+        if (!widthPanel.closeHit) failures.push('width-panel-close-hit');
+        const error = widthPanel.closeCenterError;
+        if (needsClose && (!error || error.x > tolerance || error.y > tolerance)) failures.push('width-panel-close-offset');
+        if (needsClose) {
+          const sizeError = widthPanel.closeSizeError;
+          if (!sizeError || sizeError.width > 1 || sizeError.height > 1) failures.push('width-panel-close-size');
+        }
+      }
+      const scroll = widthPanel.scroll;
+      if (!scroll || !scroll.backTop) failures.push('width-panel-scroll');
+      else if (scroll.needed && (!scroll.scrolled || !scroll.bottomReachable)) failures.push('width-panel-scroll');
+    }
+  }
   if (observation.resize && observation.resize.open === false) failures.push('resize-lost');
   if (observation.switchEnd?.applicable && observation.switchEnd.open === false) failures.push('switch-end-lost');
   if (observation.switchLanguage?.applicable && observation.switchLanguage.open === false) failures.push('switch-language-lost');

@@ -320,7 +320,7 @@ async function auditRound(options, round) {
   const foreignLangMasks = [];
   try {
     browser = await auditBrowser({ root: join(pack, 'page'), meta, config, manifest, samples, referenceCases: references, sourceRails, sourceInventories: referenceInventories, dataContract: referenceContract, obligations: obligationBytes ? JSON.parse(obligationBytes) : null,
-      designDialogs: planFullscreenDialogs(referenceInventories ?? {}),
+      designDialogs: planFullscreenDialogs(referenceInventories ?? {}, meta.baseLanguage),
       capture: async (item, screenshot, readiness, diagnostics) => (await Promise.all([{ domId: item.panelDomId ?? item.domId, region: null }, ...item.local.filter((target) =>
         item.panelSize || !item.approved.some((approval) => approval.domId === target.domId))].map(async (target) => {
         try {
