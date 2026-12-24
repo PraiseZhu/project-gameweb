@@ -2801,6 +2801,7 @@ export async function collectRotationClaimDomFacts(page, claims = []) {
     const idCounts = new Map();
     for (const node of document.querySelectorAll('[id]')) idCounts.set(node.id, (idCounts.get(node.id) ?? 0) + 1);
     const visibilityProbeByHost = new Map();
+    const scratchStyle = document.createElement('div').style;
     return items.map((claim) => {
       const node = document.getElementById(claim.domId);
       const container = claim.containerId ? document.getElementById(claim.containerId) : null;
@@ -2842,9 +2843,14 @@ export async function collectRotationClaimDomFacts(page, claims = []) {
           // 读取 face 自身规则下的 computed visibility；原各面 facts 保持未改动，finally 恢复宿主原 style 属性。
           if (!visibilityProbeByHost.has(hostEl)) {
             const originalHostStyle = hostEl.getAttribute('style');
+            // 只在脱离 DOM 的 scratch style 上复制原 cssText 并合并临时规则；
+            // 宿主仅用 setAttribute 写入，finally 按原属性原值（null/空串/含 !important）逐字恢复。
+            scratchStyle.cssText = hostEl.style.cssText;
+            scratchStyle.setProperty('visibility', 'visible', 'important');
+            const probeStyleText = scratchStyle.cssText;
             const readings = new Map();
             try {
-              hostEl.style.setProperty('visibility', 'visible', 'important');
+              hostEl.setAttribute('style', probeStyleText);
               for (const child of directFaces) readings.set(child, getComputedStyle(child).visibility);
             } finally {
               if (originalHostStyle === null) hostEl.removeAttribute('style');

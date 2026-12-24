@@ -3501,9 +3501,11 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
   assert.equal(model.claims.length, 2);
   const hostId = model.claims[0].ownerDomId;
   await withPage(built, viewport, async (page) => {
-    const inspect = async () => {
+    const inspect = async (expected = null, label = 'inspect') => {
       const checks = await contentChecks(page, meta, 'mobile');
+      if (expected) assert.deepEqual(await snapshot(), expected, label + ' [contentChecks 后] 宿主/面/祖先原值必须一致');
       const facts = await collectRotationClaimDomFacts(page, model.claims);
+      if (expected) assert.deepEqual(await snapshot(), expected, label + ' [collectRotationClaimDomFacts 后] 宿主/面/祖先原值必须一致');
       return { checks, facts, verdict: judgeRotationInstanceClaims({ model, checks, domFacts: facts }) };
     };
     const snapshot = () => page.evaluate((id) => {
@@ -3573,17 +3575,17 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
     };
 
     // 基线可见宿主
-    let out = await inspect();
+    const baseline = await snapshot();
+    let out = await inspect(baseline, 'baseline');
     assert.deepEqual(out.verdict.failures, []);
     assert.equal(out.verdict.validPageKeys.size, 2);
-    const baseline = await snapshot();
     assert.equal(out.facts.every((fact) => fact.state.hostVisible === true && fact.state.hostVisibility === 'visible'), true);
 
     // 活动面自身 opacity:0（CSS 类规则）必须红
     await injectStyle('probe-opacity-style', '.probe-opacity-zero > .variant-face[data-variant-value="on"]{opacity:0 !important}');
     await page.evaluate((id) => document.getElementById(id).classList.add('probe-opacity-zero'), hostId);
     const beforeOpacity = await snapshot();
-    out = await inspect();
+    out = await inspect(beforeOpacity, 'opacity probe');
     assert.ok(out.verdict.failures.some((item) => item.reason === 'state-active-face-display'), '活动面 opacity:0 必须红');
     assert.equal(out.verdict.validPageKeys.size, 0);
     assert.equal(out.facts.some((fact) => fact.state.hostVisible), true);
@@ -3596,7 +3598,7 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
     await injectStyle('probe-vis-style', '.probe-vis-hidden > .variant-face[data-variant-value="on"]{visibility:hidden !important}');
     await page.evaluate((id) => document.getElementById(id).classList.add('probe-vis-hidden'), hostId);
     const beforeVis = await snapshot();
-    out = await inspect();
+    out = await inspect(beforeVis, 'visibility class probe');
     assert.ok(out.verdict.failures.some((item) => item.reason === 'state-active-face-display'), '活动面自身 visibility:hidden 必须红');
     assert.equal(out.verdict.validPageKeys.size, 0);
     await assertSnapshotStable(beforeVis, 'visibility class probe');
@@ -3607,7 +3609,7 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
     // 宿主自身 visibility:hidden：纯继承合法，且探测后宿主 style 原值逐项恢复
     await page.evaluate((id) => document.getElementById(id).style.setProperty('visibility', 'hidden'), hostId);
     const hostHiddenSnap = await snapshot();
-    out = await inspect();
+    out = await inspect(hostHiddenSnap, 'host visibility hidden');
     assert.deepEqual(out.verdict.failures, []);
     assert.equal(out.verdict.validPageKeys.size, 2);
     assert.equal(out.facts.every((fact) => fact.state.hostVisible === false), true);
@@ -3619,7 +3621,7 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
     await injectStyle('probe-both-style', '.probe-both > .variant-face[data-variant-value="on"]{visibility:hidden !important}');
     await page.evaluate((id) => document.getElementById(id).classList.add('probe-both'), hostId);
     const bothSnap = await snapshot();
-    out = await inspect();
+    out = await inspect(bothSnap, 'both hidden probe');
     assert.ok(out.verdict.failures.some((item) => item.reason === 'state-active-face-display'), '父与面同为 hidden 时必须红');
     assert.equal(out.verdict.validPageKeys.size, 0);
     await assertSnapshotStable(bothSnap, 'both hidden probe');
@@ -3631,7 +3633,7 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
     const screenContentSelector = '[data-screen] .screen-content';
     const visOrig = await setAncestorStyle(screenContentSelector, 'visibility', 'hidden');
     const ancestorVisSnap = await snapshot();
-    out = await inspect();
+    out = await inspect(ancestorVisSnap, 'ancestor visibility hidden');
     assert.deepEqual(out.verdict.failures, []);
     assert.equal(out.verdict.validPageKeys.size, 2);
     assert.equal(out.facts.every((fact) => fact.state.hostVisible === false), true);
@@ -3639,7 +3641,7 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
     await injectStyle('probe-inherit-style', '.probe-inherit > .variant-face[data-variant-value="on"]{visibility:hidden !important}');
     await page.evaluate((id) => document.getElementById(id).classList.add('probe-inherit'), hostId);
     const inheritConflictSnap = await snapshot();
-    out = await inspect();
+    out = await inspect(inheritConflictSnap, 'inherit + explicit hidden');
     assert.ok(out.verdict.failures.some((item) => item.reason === 'state-active-face-display'), '继承隐藏上叠显式隐藏必须红');
     assert.equal(out.verdict.validPageKeys.size, 0);
     await assertSnapshotStable(inheritConflictSnap, 'inherit + explicit hidden');
@@ -3651,7 +3653,7 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
     // 祖先 opacity:0：opacity 不继承，活动面自身 opacity:1 合法
     const opOrig = await setAncestorStyle(screenContentSelector, 'opacity', '0');
     const ancestorOpacitySnap = await snapshot();
-    out = await inspect();
+    out = await inspect(ancestorOpacitySnap, 'ancestor opacity 0');
     assert.deepEqual(out.verdict.failures, []);
     assert.equal(out.verdict.validPageKeys.size, 2);
     assert.equal(out.facts.every((fact) => fact.state.hostVisible === false), true);
@@ -3662,14 +3664,14 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
     // 祖先 [hidden]：继承隐藏合法；活动面自身 opacity:0 / visibility:hidden 分别必须红
     const hiddenOrig = await setAncestorAttr(screenContentSelector, 'hidden', '');
     const hiddenAncestorSnap = await snapshot();
-    out = await inspect();
+    out = await inspect(hiddenAncestorSnap, 'ancestor hidden');
     assert.deepEqual(out.verdict.failures, []);
     assert.equal(out.verdict.validPageKeys.size, 2);
     await assertSnapshotStable(hiddenAncestorSnap, 'ancestor hidden');
     await injectStyle('probe-hidden-opacity-style', '.probe-hidden-opacity > .variant-face[data-variant-value="on"]{opacity:0 !important}');
     await page.evaluate((id) => document.getElementById(id).classList.add('probe-hidden-opacity'), hostId);
     const hiddenOwnOpacitySnap = await snapshot();
-    out = await inspect();
+    out = await inspect(hiddenOwnOpacitySnap, 'ancestor hidden + own opacity 0');
     assert.ok(out.verdict.failures.some((item) => item.reason === 'state-active-face-display'), '祖先 hidden 下活动面自身 opacity:0 必须红');
     assert.equal(out.verdict.validPageKeys.size, 0);
     await assertSnapshotStable(hiddenOwnOpacitySnap, 'ancestor hidden + own opacity 0');
@@ -3678,7 +3680,7 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
     await injectStyle('probe-hidden-vis-style', '.probe-hidden-vis > .variant-face[data-variant-value="on"]{visibility:hidden !important}');
     await page.evaluate((id) => document.getElementById(id).classList.add('probe-hidden-vis'), hostId);
     const hiddenOwnVisSnap = await snapshot();
-    out = await inspect();
+    out = await inspect(hiddenOwnVisSnap, 'ancestor hidden + own visibility hidden');
     assert.ok(out.verdict.failures.some((item) => item.reason === 'state-active-face-display'), '祖先 hidden 下活动面自身 visibility:hidden 必须红');
     assert.equal(out.verdict.validPageKeys.size, 0);
     await assertSnapshotStable(hiddenOwnVisSnap, 'ancestor hidden + own visibility hidden');
@@ -3690,14 +3692,14 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
     // display:none：继承隐藏合法；活动面自身 opacity:0 / visibility:hidden 分别必须红
     const displayOrig = await setAncestorStyle(screenContentSelector, 'display', 'none');
     const displaySnap = await snapshot();
-    out = await inspect();
+    out = await inspect(displaySnap, 'ancestor display none');
     assert.deepEqual(out.verdict.failures, []);
     assert.equal(out.verdict.validPageKeys.size, 2);
     await assertSnapshotStable(displaySnap, 'ancestor display none');
     await injectStyle('probe-display-opacity-style', '.probe-display-opacity > .variant-face[data-variant-value="on"]{opacity:0 !important}');
     await page.evaluate((id) => document.getElementById(id).classList.add('probe-display-opacity'), hostId);
     const displayOwnOpacitySnap = await snapshot();
-    out = await inspect();
+    out = await inspect(displayOwnOpacitySnap, 'ancestor display none + own opacity 0');
     assert.ok(out.verdict.failures.some((item) => item.reason === 'state-active-face-display'), '祖先 display:none 下活动面自身 opacity:0 必须红');
     assert.equal(out.verdict.validPageKeys.size, 0);
     await assertSnapshotStable(displayOwnOpacitySnap, 'ancestor display none + own opacity 0');
@@ -3706,7 +3708,7 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
     await injectStyle('probe-display-vis-style', '.probe-display-vis > .variant-face[data-variant-value="on"]{visibility:hidden !important}');
     await page.evaluate((id) => document.getElementById(id).classList.add('probe-display-vis'), hostId);
     const displayOwnVisSnap = await snapshot();
-    out = await inspect();
+    out = await inspect(displayOwnVisSnap, 'ancestor display none + own visibility hidden');
     assert.ok(out.verdict.failures.some((item) => item.reason === 'state-active-face-display'), '祖先 display:none 下活动面自身 visibility:hidden 必须红');
     assert.equal(out.verdict.validPageKeys.size, 0);
     await assertSnapshotStable(displayOwnVisSnap, 'ancestor display none + own visibility hidden');
@@ -3718,7 +3720,7 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
     const deviceSelector = '[data-device="mobile"]';
     const deviceHiddenOrig = await setAncestorAttr(deviceSelector, 'hidden', '');
     const deviceSnap = await snapshot();
-    out = await inspect();
+    out = await inspect(deviceSnap, 'device hidden');
     assert.deepEqual(out.verdict.failures, []);
     assert.equal(out.verdict.validPageKeys.size, 2);
     await assertSnapshotStable(deviceSnap, 'device hidden');
@@ -3735,12 +3737,12 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
       }
     }, hostId);
     const offSnap = await snapshot();
-    out = await inspect();
+    out = await inspect(offSnap, 'activation off');
     assert.deepEqual(out.verdict.failures, []);
     assert.equal(out.verdict.validPageKeys.size, 2);
     await assertSnapshotStable(offSnap, 'activation off');
     await restoreAttrs(baseline);
-    out = await inspect();
+    out = await inspect(baseline, 'activation restore on');
     assert.deepEqual(out.verdict.failures, []);
     assert.deepEqual(await snapshot(), baseline);
   });
@@ -3756,9 +3758,11 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
   assert.equal(modalModel.claims.length, 2);
   await withPage(modalBuilt, viewport, async (page) => {
     const modalHostId = modalModel.claims[0].ownerDomId;
-    const inspectModal = async () => {
+    const inspectModal = async (expected = null, label = 'modal') => {
       const checks = await contentChecks(page, modalMeta, 'mobile');
+      if (expected) assert.deepEqual(await snap(), expected, label + ' [contentChecks 后] 宿主/面/祖先原值一致');
       const facts = await collectRotationClaimDomFacts(page, modalModel.claims);
+      if (expected) assert.deepEqual(await snap(), expected, label + ' [collectRotationClaimDomFacts 后] 宿主/面/祖先原值一致');
       return { checks, facts, verdict: judgeRotationInstanceClaims({ model: modalModel, checks, domFacts: facts }) };
     };
     const snap = () => page.evaluate((id) => {
@@ -3797,7 +3801,7 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
       }
     }, { id: modalHostId, snapshot });
     const before = await snap();
-    let out = await inspectModal();
+    let out = await inspectModal(before, 'hidden modal');
     assert.deepEqual(out.verdict.failures, []);
     assert.equal(out.verdict.validPageKeys.size, 2);
     assert.deepEqual(await snap(), before, 'hidden modal 量测前后宿主/面/祖先原值一致');
@@ -3806,7 +3810,7 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
       if (overlay) { overlay.removeAttribute('hidden'); overlay.removeAttribute('inert'); }
     });
     const openSnap = await snap();
-    out = await inspectModal();
+    out = await inspectModal(openSnap, 'open modal');
     assert.deepEqual(out.verdict.failures, []);
     assert.equal(out.verdict.validPageKeys.size, 2);
     assert.deepEqual(await snap(), openSnap, '打开弹窗后量测前后宿主/面/祖先原值一致');
@@ -3820,15 +3824,73 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
       }
     }, modalHostId);
     const offSnap = await snap();
-    out = await inspectModal();
+    out = await inspectModal(offSnap, 'modal off');
     assert.deepEqual(out.verdict.failures, []);
     assert.equal(out.verdict.validPageKeys.size, 2);
     assert.deepEqual(await snap(), offSnap, '弹窗 off 量测前后宿主/面/祖先原值一致');
     await restoreModal(openSnap);
-    out = await inspectModal();
+    out = await inspectModal(openSnap, 'modal restore open');
     assert.deepEqual(out.verdict.failures, []);
     assert.deepEqual(await snap(), openSnap);
     await restoreModal(before);
     assert.deepEqual(await snap(), before);
+  });
+});
+
+test('state 探针恢复原 style 三态与优先级 Chromium 直接用例', { skip: skipWithoutPlaywright() }, async () => {
+  const viewport = { width: 750, height: 1624 };
+  const fixture = makeStateFixture({ withMirror: true });
+  const built = buildPage({ baseLanguage: 'cn', ends: ['mobile'], manifest: { fonts: [font], assets: [] }, pairing: {},
+    inventories: { mobile: fixture.inventory } });
+  const meta = { baseLanguage: 'cn', ends: ['mobile'], nodes: built.trace.nodes, tabBindings: [] };
+  const model = buildRotationExpectations({ inventory: fixture.inventory, end: 'mobile',
+    metaNodes: built.trace.nodes, assets: [], viewport, baseLanguage: 'cn' });
+  assert.deepEqual(model.issues, []);
+  const hostId = model.claims[0].ownerDomId;
+  await withPage(built, viewport, async (page) => {
+    const selector = '[data-screen] .screen-content';
+    const originalAncestorStyle = await page.evaluate((selector) => {
+      const ancestor = document.querySelector(selector);
+      const original = ancestor.getAttribute('style');
+      ancestor.style.setProperty('visibility', 'hidden');
+      return original;
+    }, selector);
+    const checkState = async (mode, label) => {
+      await page.evaluate(({ hostId, mode }) => {
+        const host = document.getElementById(hostId);
+        if (mode === 'absent') host.removeAttribute('style');
+        else if (mode === 'empty') host.setAttribute('style', '');
+        else host.setAttribute('style', 'visibility: hidden !important; color: rgb(1, 2, 3);');
+      }, { hostId, mode });
+      const original = await page.evaluate((hostId) => {
+        const host = document.getElementById(hostId);
+        return { styleAttr: host.getAttribute('style'), visibility: host.style.getPropertyValue('visibility'),
+          priority: host.style.getPropertyPriority('visibility') };
+      }, hostId);
+      await contentChecks(page, meta, 'mobile');
+      const afterChecks = await page.evaluate((hostId) => {
+        const host = document.getElementById(hostId);
+        return { styleAttr: host.getAttribute('style'), visibility: host.style.getPropertyValue('visibility'),
+          priority: host.style.getPropertyPriority('visibility') };
+      }, hostId);
+      assert.deepEqual(afterChecks, original, label + ' contentChecks 后原 style/优先级必须逐项一致');
+      await collectRotationClaimDomFacts(page, model.claims);
+      const afterCollect = await page.evaluate((hostId) => {
+        const host = document.getElementById(hostId);
+        return { styleAttr: host.getAttribute('style'), visibility: host.style.getPropertyValue('visibility'),
+          priority: host.style.getPropertyPriority('visibility') };
+      }, hostId);
+      assert.deepEqual(afterCollect, original, label + ' collectRotationClaimDomFacts 后原 style/优先级必须逐项一致');
+    };
+    try {
+      await checkState('absent', '原无 style（null）');
+      await checkState('empty', '原空 style（""）');
+      await checkState('important', '原已有 inline !important');
+    } finally {
+      await page.evaluate(({ selector, style }) => {
+        const ancestor = document.querySelector(selector);
+        if (style === null) ancestor.removeAttribute('style'); else ancestor.setAttribute('style', style);
+      }, { selector, style: originalAncestorStyle });
+    }
   });
 });
