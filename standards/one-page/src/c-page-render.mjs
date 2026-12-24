@@ -639,7 +639,7 @@ const common = [
   // 视口左右边缘。规范同步修订见 items/07-layout-adapt.md 7.2、items/03-page-skeleton.md 3.2。
   '@media (min-width:1025px) and (min-aspect-ratio:16/9){:root{--fix-unit:var(--nav-unit)}}@media (min-width:1025px) and (min-aspect-ratio:8/3){[data-viewport-side="right"] :is(.menu-panel,[data-side-popover],[data-overlay-inline]){left:auto;right:100%}[data-viewport-side="left"] :is(.menu-panel,[data-side-popover],[data-overlay-inline]){right:auto;left:100%}}',
   '@media (max-width:1024px) and (min-aspect-ratio:750/1600){html[data-page-platform="mobile"] .screen-content,html[data-page-platform="dual"] [data-device="mobile"] .screen-content{height:min(var(--stage-height),100vh);height:min(var(--stage-height),100dvh)}}',
-  '*,*::before,*::after{box-sizing:border-box}[data-action],[data-tab-group],[data-carousel-page],[data-dynamic-link],input[data-input-kind]{pointer-events:auto}body{margin:0;font-size:.16rem;user-select:none;background:#0a0b10;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}input,textarea,[contenteditable],[data-copy]{user-select:text}button{margin:0;padding:0;border:0;background:none;color:inherit;font:inherit;cursor:pointer;-webkit-font-smoothing:auto;-moz-osx-font-smoothing:auto}img{display:block;max-width:100%;-webkit-user-drag:none}button:focus-visible,a:focus-visible{outline:.03rem solid var(--focus-color);outline-offset:.05rem}[hidden]{display:none!important}',
+  '*,*::before,*::after{box-sizing:border-box}[data-action],[data-tab-group],[data-carousel-page],[data-dynamic-link],input[data-input-kind]{pointer-events:auto}[data-scrollable],a[href]{pointer-events:auto}body{margin:0;font-size:.16rem;user-select:none;background:#0a0b10;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}input,textarea,[contenteditable],[data-copy]{user-select:text}button{margin:0;padding:0;border:0;background:none;color:inherit;font:inherit;cursor:pointer;-webkit-font-smoothing:auto;-moz-osx-font-smoothing:auto}img{display:block;max-width:100%;-webkit-user-drag:none}button:focus-visible,a:focus-visible{outline:.03rem solid var(--focus-color);outline-offset:.05rem}[hidden]{display:none!important}',
   ':root{font-synthesis:none}.vector-art{overflow:visible}.overlay.overlay-fullscreen:popover-open,.overlay.overlay-fullscreen{background:#0a0b10;isolation:isolate;display:grid;grid-template-rows:minmax(0,1fr);place-items:stretch;overflow:hidden}.overlay-fullscreen>.overlay-backdrop{pointer-events:none}.overlay-fullscreen>.overlay-content{display:block;min-height:0;width:100%;max-height:100%;overflow:auto;overscroll-behavior:contain;touch-action:pan-y}.overlay-fullscreen .overlay-layout{display:grid;position:relative;isolation:isolate;margin-inline:auto;width:var(--overlay-width);height:var(--overlay-height);max-width:100%}.overlay-fullscreen .overlay-layout>.module{grid-area:1/1}.overlay-fullscreen .overlay-layout button{flex-shrink:0}.carousel-design{display:contents}[data-carousel-page]{flex:1 1 0;min-width:0;height:100%;background:#dce5f5;box-shadow:0 0 0 1px #25233b;border-radius:1em;opacity:.65}[data-carousel-page][aria-pressed=true]{opacity:1;background:#fff}[data-carousel-page][data-ind-artwork]{background:none;box-shadow:none;opacity:1}',
   'button[data-page-arrow]:disabled{cursor:not-allowed}button[data-page-arrow]:disabled:not([data-authored-disabled]){filter:grayscale(1) brightness(.7);opacity:.55}'
     + 'button[data-authored-disabled]>.disabled-arrow-art,button[data-authored-disabled]:disabled>:not(.disabled-arrow-art){visibility:hidden}'
@@ -1394,14 +1394,17 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       // 所以可交互的元素必须显式 pointer-events:auto 恢复。弹层 overlay/menu 与分屏 sec
       // 保持原命中语义，不参与。义务合同推出的交互（下滑箭头等稿上 img/ 的 next-section）
       // 同样算交互，漏算会给按钮刷 pointer-events:none，点在固定条里却打不中（#233 ⑤）。
-      const INTERACTIVE_ROLES = new Set(['btn', 'hot', 'tab', 'dropmenu', 'scroll', 'switch']);
+      const INTERACTIVE_ROLES = new Set(['btn', 'hot', 'tab', 'dropmenu', 'scroll']);
       const selfInteractive = (item) => Boolean(item.action || INTERACTIVE_ROLES.has(item.role)
-        || item.bindings?.field?.target === 'link' || item.input?.kind || item.pagination
+        || item.bindings?.field?.target === 'link' || item.input?.kind
         || item.bindings?.state || item.implicitClick);
       const hasInteractiveSubtree = (item) => Boolean(selfInteractive(item) || collectChildren(item).some(hasInteractiveSubtree));
       const obligationInteractive = Boolean(confirmed('next-section', node)
         || confirmed('external-link', node) || confirmed('language-action', node));
-      const passive = !['sec', 'modal'].includes(node.role) && !hasInteractiveSubtree(node) && !obligationInteractive;
+      const layoutSwitchContainer = (node.role === 'switch' || (parent?.role === 'switch' && !['sec', 'modal'].includes(node.role)))
+        && !selfInteractive(node) && !obligationInteractive;
+      const passive = !['sec', 'modal'].includes(node.role)
+        && (layoutSwitchContainer || (!hasInteractiveSubtree(node) && !obligationInteractive));
       const decorativeImg = node.role === 'img' && !node.action && !ownTab && !obligationInteractive && !hasInteractiveSubtree(node);
       const navOwner = parent?.action?.type === 'go-section' ? navArt(parent) : null;
       if (navOwner?.authored && descendantId(parent,node) === navOwner.layer.id) {
@@ -1409,6 +1412,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       }
       const hostFix = !projection && parent?.role === 'sec' && end === 'pc' && (sideFix(node, section, children) || viewportRail(node, section) === 'top');
       const fixUnit = Boolean(inheritedFix || hostFix);
+      const ruleIndex = layouts[end].length;
       layouts[end].push(rule(node, parent, id, index, family, asset, cover, children, (section ?? parent)?.box ?? {}, decorativeImg, fixUnit,
         passive ? 'none' : null));
       if (!projection && end === 'mobile' && parent?.role === 'sec' && node.parentBox && node.part !== 'foreground' && !['bg','kv','fix'].includes(node.role)) {
@@ -1788,6 +1792,11 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         if (!action) attrs += ' type="button"';
         attrs += ' data-dynamic-link=""' + attr('data-missing-link',fields.field.missingMessage?.[baseLanguage]);
       }
+      const becameInteractive = tag === 'button' || (tabBound && !nestedButton) || fields.field?.target === 'link';
+      if ((passive || decorativeImg) && becameInteractive) {
+        layouts[end][ruleIndex] = rule(node, parent, id, index, family, asset, cover, children, (section ?? parent)?.box ?? {},
+          false, fixUnit, null);
+      }
       const provedList = listFor(node);
       const data = confirmedData ?? instanceSource?.dataBinding ?? node.dataBinding ?? (provedList ? { kind: 'list', path: provedList.listPathTokens, template: provedList.hostRef } : null);
       const slotDomId = (target) => {
@@ -1959,7 +1968,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           const variant = cs?.variants?.find((item) => item.id === variantRoot.id);
           const panelBox = variantRoot.pageBox ?? node.pageBox;
           const panelNode = { ...variantRoot, parentId: node.id, pageBox: node.pageBox, parentBox: { x: 0, y: 0, w: node.box?.w ?? variantRoot.box?.w, h: node.box?.h ?? variantRoot.box?.h } };
-          layouts[end].push(rule(panelNode, node, panelId, vIndex, null, assets.get(variantRoot.id), false, [], section?.box ?? {}));
+          layouts[end].push(rule(panelNode, node, panelId, vIndex, null, assets.get(variantRoot.id), false, [], section?.box ?? {}, false, false, variantRoot.role === 'scroll' ? null : 'none'));
           const hostRef = inventory.relations.find((row) => row.kind === 'instance-uses-variant' && row.status === 'determined' && ref(row.from) === ref(node));
           const sameSet = inventory.relations.some((row) => row.kind === 'component-set-has-variant' && row.status === 'determined'
             && ref(row.to) === ref(variantRoot) && row.from.id === cs?.id);
