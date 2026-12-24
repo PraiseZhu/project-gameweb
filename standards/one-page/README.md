@@ -50,6 +50,17 @@ npm --prefix standards/one-page test
 
 当前入口：[auto-one_page](SKILL.md)。A～H 各阶段及 `auto-onepage` 命令见下文；真稿单语全链已跑通一次；多语交付包的完整验收和正式上线仍未验证。
 
+## B2 重选翻译表段落
+
+普通补问沿用同一候选指纹的选择。需要调整范围时，用同一份译文快照重新出卡，收到用户确认后按最新卡片的编号和指纹提交答案及确认回执。
+
+```sh
+npm --prefix standards/one-page run b:supplement -- --run-dir <目录> --l10n-snapshot <快照> --reselect-l10n-batches
+npm --prefix standards/one-page run b:answer -- --run-dir <目录> --l10n-snapshot <快照> --answers <答案文件>
+```
+
+重开只影响本轮，确认前保留原选择。勾选会排除标题并纳入其后到下一候选前的行。非空选择也纳入首个候选前的数据。空选只保留可能是正文的候选单行，不扩到整表。
+
 ## B2 三级找字
 
 - 已存在的项目字体映射保留并照常校验。待补项先读运行根目录的 `fonts-library/`，复查唯一真实身份、原文件摘要、字重/轴、许可和当前文案字形；只有全部通过才直接复用。

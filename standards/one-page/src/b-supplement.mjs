@@ -25,7 +25,7 @@ const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const DEFAULT_RUN_ROOT = resolve(PACKAGE_ROOT, '../..');
 
 export const USAGE = `用法：
-  npm --prefix standards/one-page run b:supplement -- --run-dir <A/B1 的运行目录> [--dynamic-naming]
+  npm --prefix standards/one-page run b:supplement -- --run-dir <A/B1 的运行目录> [--dynamic-naming] [--reselect-l10n-batches]
 
 读最新有效 B1 记录，把稿上定不了的项合并成卡片。可选 --l10n-snapshot <飞书表快照>。字体文件按配置 fonts.resources[].file 相对项目配置目录读取。
 不出交接包。`;
@@ -215,6 +215,7 @@ async function runBSupplementInner(options) {
       meta: { ...loaded.config.meta, dynamicNaming: { ...loaded.config.meta?.dynamicNaming, enabled: true } },
     } : loaded.config,
     l10nSnapshot: l10n,
+    reselectL10nBatches: options.reselectL10nBatches,
     configDir: dirname(loaded.path),
     fontDiscovery: options.fontDiscovery,
   });
@@ -414,6 +415,7 @@ export async function main(argv, extras = {}) {
     runDir: args.runDir,
     runId: args.runId,
     dynamicNaming,
+    reselectL10nBatches: args.reselectL10nBatches === true,
     l10nSnapshot: args.l10nSnapshot,
     tokenValue: extras.tokenValue,
     fontDiscovery: extras.fontDiscovery,

@@ -5,7 +5,7 @@ import { StoppedError, isStoppedError, stoppedResult } from './stopped.mjs';
 import { hasRunPointer, resolveExistingRunDir } from './run-dir.mjs';
 import { parseArgv, prepareEnv } from './a-scope.mjs';
 import { loadProjectConfig, writeProjectConfigAtomic } from './project-config.mjs';
-import { jsonContentDigest, loadCurrentB1, loadLatestSupplement } from './stage-record.mjs';
+import { jsonContentDigest, loadCurrentB1, loadLatestSupplement, verifySupplementRecord } from './stage-record.mjs';
 import { runBSupplement } from './b-supplement.mjs';
 import { applyAnswers } from './apply-answers.mjs';
 import { collectB2 } from './b-collect.mjs';
@@ -157,24 +157,36 @@ async function runBAnswerInner(options) {
   const l10n = options.l10nSnapshot
     ? loadL10n(options.l10nSnapshot)
     : (existsSync(join(existing.dir, 'l10n-snapshot.json')) ? loadL10n(join(existing.dir, 'l10n-snapshot.json')) : null);
-  assertFreshSupplement({ dir: existing.dir, b1, config: loaded.config, l10n });
-  const latest = loadLatestSupplement(existing.dir);
-  if (!latest.ok) throw new StoppedError('b2-missing', latest.reason);
+  const latest = assertFreshSupplement({ dir: existing.dir, b1, config: loaded.config, l10n });
   const previousOutput = JSON.parse(readFileSync(latest.record.output.path, 'utf8'));
+  const verified = verifySupplementRecord(previousOutput);
+  if (!verified.ok || verified.digest !== latest.record.output.digest || verified.version !== latest.record.output.version) {
+    throw new StoppedError('b2-stale', 'B2 补充成果已变，请重跑 b:supplement。');
+  }
   const previousQuestionsPath = previousOutput.artifacts?.questions?.path;
   if (!previousQuestionsPath || !existsSync(previousQuestionsPath)) {
     throw new StoppedError('b2-missing', '上一轮 B2 缺 questions.json，无法绑定用户确认回执。');
   }
   const previousQuestions = JSON.parse(readFileSync(previousQuestionsPath, 'utf8'));
+  const questionsDigest = jsonContentDigest(previousQuestions);
+  if (!Array.isArray(previousQuestions) || questionsDigest !== previousOutput.artifacts.questions.digest) {
+    throw new StoppedError('b2-stale', 'B2 问题清单已变，请重跑 b:supplement。');
+  }
+  const batchCard = previousQuestions.find((card) => card.type === 'l10n-batches');
   const collected = collectB2({
     snapshot,
     scope,
     config: loaded.config,
     l10nSnapshot: l10n,
+    reselectL10nBatches: Boolean(batchCard),
     configDir: dirname(loaded.path),
     fontDiscovery: options.fontDiscovery,
   });
-  const questions = options.questions || collected.questions;
+  const questions = collected.questions;
+  const currentBatch = questions.find((card) => card.type === 'l10n-batches');
+  if (batchCard?.id !== currentBatch?.id || batchCard?.fingerprint !== currentBatch?.fingerprint) {
+    throw new StoppedError('answer-stale', '翻译表段落卡已变，请重跑 b:supplement。');
+  }
   const objectInput = options.answersValue !== undefined;
   const confirmation = resolveB2Confirmation({
     rawAnswers,
@@ -182,7 +194,7 @@ async function runBAnswerInner(options) {
     confirmSource: options.confirmSource,
     confirmQuote: options.confirmQuote,
     confirmedAt: options.confirmedAt,
-    questionsDigest: sha256Hex(previousQuestions),
+    questionsDigest,
     answersDigest: answerPayloadDigest(rawAnswers),
     now: options.now,
   });
