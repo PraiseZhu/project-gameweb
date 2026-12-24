@@ -650,46 +650,95 @@ test('buildPage + Chromium D02 面板集成：owner 0/±0.2 正例、容器归�
       assert.deepEqual(verdict.failures, []);
       assert.equal(verdict.validPageKeys.size, 1);
       const measure = async () => (await contentChecks(page, meta, 'mobile')).find((item) => item.id === trace.domId);
+      const originalStyle = await page.evaluate((id) => document.getElementById(id).getAttribute('style'), trace.domId);
+      const restoreStyle = async () => {
+        await page.evaluate(({ id, style }) => {
+          const node = document.getElementById(id);
+          if (style === null) node.removeAttribute('style');
+          else node.setAttribute('style', style);
+        }, { id: trace.domId, style: originalStyle });
+      };
       const setTransform = async (transform) => {
+        await restoreStyle();
         await page.evaluate(({ id, transform }) => { document.getElementById(id).style.transform = transform; }, { id: trace.domId, transform });
         return judgeRotationGeometry(expected, (await measure()).geometry).verdict;
       };
-      const originalTransform = await page.evaluate((id) => document.getElementById(id).style.transform, trace.domId);
       assert.equal(await setTransform('none'), false, '漏转必须失败');
       const linear = expected.linear;
       const doubleAngle = 2 * Math.atan2(linear.b, linear.a);
       const dbl = rot(doubleAngle);
       assert.equal(await setTransform('matrix(' + [dbl.a, dbl.b, dbl.c, dbl.d].map((n) => n.toFixed(9)).join(', ') + ', 0, 0)'), false, '双转必须失败');
-      assert.equal(await setTransform(originalTransform), true);
-      await page.evaluate((id) => { const node = document.getElementById(id); node.style.left = (parseFloat(node.style.left) + 7) + 'px'; }, trace.domId);
-      assert.equal(judgeRotationGeometry(expected, (await measure()).geometry).verdict, false, '错位必须失败');
-      await page.evaluate(({ id, transform }) => {
+      await restoreStyle();
+      assert.equal(judgeRotationGeometry(expected, (await measure()).geometry).verdict, true, '恢复原始行内状态后应通过');
+
+      // 用 computed transform 左乘 +7px 平移，注入可靠生效的错位；先验证四角仅 x+7、线性/尺寸不变
+      const before = (await measure()).geometry;
+      await page.evaluate((id) => {
         const node = document.getElementById(id);
-        node.style.left = (parseFloat(node.style.left) - 7) + 'px';
-        node.style.transform = transform;
-      }, { id: trace.domId, transform: originalTransform });
+        const computed = getComputedStyle(node).transform;
+        node.style.transform = 'translate(7px, 0px)' + (computed && computed !== 'none' ? ' ' + computed : '');
+      }, trace.domId);
+      const shiftedRow = await measure();
+      const shifted = shiftedRow.geometry;
+      assert.ok(shifted, '错位注入后必须可量测');
+      for (let i = 0; i < 4; i++) {
+        assert.ok(Math.abs((shifted.corners[i].x - before.corners[i].x) - 7) <= 0.2,
+          '错位注入后每角 x 应 +7：' + JSON.stringify({ before: before.corners[i], shifted: shifted.corners[i] }));
+        assert.ok(Math.abs(shifted.corners[i].y - before.corners[i].y) <= 0.2,
+          '错位注入后每角 y 应不变：' + JSON.stringify({ before: before.corners[i], shifted: shifted.corners[i] }));
+      }
+      for (const axis of ['a', 'b', 'c', 'd']) assert.ok(Math.abs(shifted.linear[axis] - before.linear[axis]) <= 1e-4);
+      assert.ok(Math.abs(shifted.localSize.w - before.localSize.w) <= 0.05 && Math.abs(shifted.localSize.h - before.localSize.h) <= 0.05);
+      assert.equal(judgeRotationGeometry(expected, shifted).verdict, false, '错位必须失败');
+      await restoreStyle();
+      assert.equal(judgeRotationGeometry(expected, (await measure()).geometry).verdict, true, '错位恢复后应通过');
       await page.evaluate((id) => document.getElementById(id).remove(), trace.domId);
       const missingRow = await measure();
       assert.equal(missingRow.matches, 0);
       assert.equal(judgeRotationGeometry(expected, missingRow.geometry).verdict, false, '缺 DOM 必须失败');
     });
   }
-  // 面板结构错属/歧义/缺源/伪造以及 dropmenu 删 overlay 伪造在模型层具名失败
+});
+
+test('buildPage 面板负例纯 Node：错属/歧义/缺源/伪造均按唯一实际 trace 具名判红', () => {
+  const viewport = { width: 375, height: 812 };
   const base = buildPanelPageFixture(0, PI / 6);
-  const targetRow = (meta) => meta.nodes.find((row) => row.nodeId === 'Iinner;masterText');
-  const mutations = [
-    [(meta) => { targetRow(meta).panelOwnerDomId = 'wrong-owner'; }, /panel-owner-trace-missing|panel-trace-missing/],
-    [(meta) => { delete targetRow(meta).panelOwnerDomId; }, /panel-owner-trace-missing/],
-    [(meta) => { delete targetRow(meta).sourceNodeId; delete targetRow(meta).sourceScope; }, /instance-source/],
-    [(meta) => { targetRow(meta).hiddenOverlay = { ownerNodeId: 'switchOwner', variantNodeId: 'variant', container: 'panel-root', opener: 'x' }; }, /instance-mode-mismatch/],
-    [(meta) => { meta.nodes.push({ ...meta.nodes.find((row) => row.domId === 'panel-root'), domId: 'panel-root-2' }); }, /panel-trace-ambiguous/],
+  const targetRows = base.meta.nodes.filter((row) => row.nodeId === 'Iinner;masterText');
+  const ownerTraces = base.meta.nodes.filter((row) => (row.scope ?? 'page') === 'page' && row.nodeId === 'switchOwner');
+  assert.equal(ownerTraces.length, 1, '前置：唯一 owner trace');
+  const ownerDomId = ownerTraces[0].domId;
+  const panelTraces = base.meta.nodes.filter((row) => row.scope === 'component-set:cs' && row.panelState && row.panelState.owner === ownerDomId);
+  assert.equal(targetRows.length, 1, '前置：唯一目标 trace');
+  assert.equal(panelTraces.length, 1, '前置：唯一 panelTrace');
+  assert.equal(targetRows[0].panelOwnerDomId, ownerDomId, '前置：目标 panelOwnerDomId 指向实际 owner trace');
+  const actualPanelDomId = panelTraces[0].domId;
+  assert.ok(actualPanelDomId && actualPanelDomId.trim(), '前置：buildPage 产生非空真实 panel domId');
+  assert.equal(base.model.claims.length, 1);
+  assert.equal(base.model.claims[0].containerId, actualPanelDomId);
+  assert.equal(base.model.byDom.has(targetRows[0].domId), true);
+  const targetRow = (meta) => {
+    const rows = meta.nodes.filter((row) => row.nodeId === 'Iinner;masterText');
+    assert.equal(rows.length, 1, '变异前置：唯一目标 trace');
+    return rows[0];
+  };
+  const cases = [
+    ['错属', (meta) => { const row = targetRow(meta); assert.ok(row.panelOwnerDomId); row.panelOwnerDomId = 'wrong-owner'; }, /panel-owner-trace-missing|panel-trace-missing/],
+    ['缺 owner', (meta) => { const row = targetRow(meta); assert.ok(row.panelOwnerDomId); delete row.panelOwnerDomId; }, /panel-owner-trace-missing/],
+    ['缺源', (meta) => { const row = targetRow(meta); assert.ok(row.sourceNodeId && row.sourceScope); delete row.sourceNodeId; delete row.sourceScope; }, /instance-source/],
+    ['伪造 overlay', (meta) => { const row = targetRow(meta); assert.equal(row.hiddenOverlay, undefined); row.hiddenOverlay = { ownerNodeId: 'switchOwner', variantNodeId: 'variant', container: actualPanelDomId, opener: 'x' }; }, /instance-mode-mismatch/],
+    ['panelTrace 歧义', (meta) => {
+      const traces = meta.nodes.filter((row) => row.scope === 'component-set:cs' && row.panelState && row.panelState.owner === ownerDomId);
+      assert.equal(traces.length, 1, '变异前置：唯一 panelTrace');
+      meta.nodes.push({ ...traces[0], domId: actualPanelDomId + '-dup' });
+      assert.equal(meta.nodes.filter((row) => row.scope === 'component-set:cs' && row.panelState && row.panelState.owner === ownerDomId).length, 2);
+    }, /panel-trace-ambiguous/],
   ];
-  for (const [mutate, pattern] of mutations) {
+  for (const [name, mutate, pattern] of cases) {
     const metaCopy = JSON.parse(JSON.stringify(base.meta));
     mutate(metaCopy);
     const badModel = buildRotationExpectations({ inventory: base.fixture.inventory, end: 'mobile', metaNodes: metaCopy.nodes, assets: [], viewport });
-    assert.equal(badModel.claims.length, 0);
-    assert.ok(badModel.issues.some((item) => pattern.test(item.reason)), JSON.stringify(badModel.issues));
+    assert.equal(badModel.claims.length, 0, name + ' 不得产生 claim');
+    assert.ok(badModel.issues.some((item) => pattern.test(item.reason)), name + ' ' + JSON.stringify(badModel.issues));
   }
 });
 
