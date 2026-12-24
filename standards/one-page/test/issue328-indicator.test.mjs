@@ -6,6 +6,10 @@ import { runtime } from '../src/c-page-runtime.mjs';
 import { attachRotatedIndicatorSizes } from '../src/b-handoff.mjs';
 import { auditIndicators, auditTouchPages } from '../src/c-check/data-presentation.mjs';
 import { buildIndicatorExpectation, inspectIndicatorState } from '../src/c-check/indicator-audit.mjs';
+import { auditObligations } from '../src/c-check/source-audit.mjs';
+import { OBLIGATIONS_RULE } from '../src/obligations.mjs';
+import { sha256Hex } from '../src/canonical.mjs';
+import { byteDigest } from '../src/handoff-check.mjs';
 import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
 import { combineSkip, loadPngClass, skipWithoutPngjs, skipWithoutPlaywright } from './helpers/env.mjs';
 
@@ -119,27 +123,42 @@ function endFixture(end, opts = {}) {
         box: segBox, parentBox: segBox, pageBox: segBox });
       obligations.push({ end, kind: 'indicator', status: 'determined', subject: { id: segId, scope: setScope },
         contract: { owner: pageRef(swId), mode: 'interactive' } });
-      const imgId = 'seg-img-' + prefix + '-' + value + '-' + segIndex;
-      const imgLocal = box(4, 4, 24, 24);
-      const imgBox = box(segBox.x + imgLocal.x, segBox.y + imgLocal.y, imgLocal.w, imgLocal.h);
-      addChild({ id: imgId, role: 'img', type: 'RECTANGLE', name: 'img/seg-' + segIndex,
-        parentId: segId, ancestorIds: [setId, rootId, segId], box: imgBox, parentBox: imgLocal, pageBox: imgBox });
-      assets.push({ end, nodeId: imgId, path: 'assets/' + end + '-seg-' + value + '-' + segIndex + '.png',
-        box: imgBox, width: 24, height: 24 });
-      const palette = [[255, 40, 40, 255], [40, 220, 60, 255], [40, 80, 255, 255]];
-      assetBytes['assets/' + end + '-seg-' + value + '-' + segIndex + '.png'] = rgbaPng(palette[(segIndex + vIndex) % palette.length]);
-      if (!options.noRotated && segIndex === 0) {
-        const rotId = 'seg-rot-' + prefix + '-' + value;
-        const rw = 80, rh = 20;
-        const aabb = rotatedAabb(rw, rh, rotation);
+      if (!options.noSegmentImages) {
+        const imgId = 'seg-img-' + prefix + '-' + value + '-' + segIndex;
+        const imgLocal = box(4, 4, 24, 24);
+        const imgBox = box(segBox.x + imgLocal.x, segBox.y + imgLocal.y, imgLocal.w, imgLocal.h);
+        addChild({ id: imgId, role: 'img', type: 'RECTANGLE', name: 'img/seg-' + segIndex,
+          parentId: segId, ancestorIds: [setId, rootId, segId], box: imgBox, parentBox: imgLocal, pageBox: imgBox });
+        assets.push({ end, nodeId: imgId, path: 'assets/' + end + '-seg-' + value + '-' + segIndex + '.png',
+          box: imgBox, width: 24, height: 24 });
+        const palette = [[255, 40, 40, 255], [40, 220, 60, 255], [40, 80, 255, 255]];
+        assetBytes['assets/' + end + '-seg-' + value + '-' + segIndex + '.png'] = rgbaPng(palette[(segIndex + vIndex) % palette.length]);
+      }
+      if (!options.noRotated && (segIndex === 0 || options.rotatedEverySegment)) {
+        const rotId = 'seg-rot-' + prefix + '-' + value + (segIndex ? '-' + segIndex : '');
+        const rw = segIndex ? 70 : 80, rh = segIndex ? 30 : 20;
+        const theta = segIndex ? rotation - Math.PI / 5 : rotation;
+        const aabb = rotatedAabb(rw, rh, theta);
         const rotLocal = box(30, 2, aabb.w, aabb.h);
         const rotBox = box(segBox.x + rotLocal.x, segBox.y + rotLocal.y, rotLocal.w, rotLocal.h);
         addChild({ id: rotId, type: 'RECTANGLE', name: '', status: 'skipped', why: 'art-fragment',
           parentId: segId, ancestorIds: [setId, rootId, segId], box: rotBox, parentBox: rotLocal, pageBox: rotBox,
-          rotation, localSize: { w: rw, h: rh },
-          style: { fills: [{ type: 'SOLID', color: red }], strokeWeight: 4, strokeAlign: 'INSIDE', strokeColor: blue } });
-        if (options.omittedLocalSize) delete variantNodes[variantNodes.length - 1].localSize;
-        if (options.tamperedLocalSize) variantNodes[variantNodes.length - 1].localSize = { w: 50, h: 50 };
+          rotation: theta, localSize: { w: rw, h: rh },
+          style: { fills: [segIndex === 0 && options.gradientRotated
+            ? { type: 'GRADIENT_LINEAR', gradientHandlePositions: [{ x: 0, y: 0 }, { x: 1, y: 0 }],
+              gradientStops: [{ position: 0, color: red }, { position: 1, color: blue }] }
+            : { type: 'SOLID', color: segIndex ? blue : red }], strokeWeight: 4, strokeAlign: 'INSIDE',
+            strokeColor: segIndex ? red : blue } });
+        if (segIndex === 0 && options.omittedLocalSize) delete variantNodes[variantNodes.length - 1].localSize;
+        if (segIndex === 0 && options.tamperedLocalSize) variantNodes[variantNodes.length - 1].localSize = { w: 50, h: 50 };
+      }
+      if (!options.noRotated && options.transparentVector && segIndex === 0) {
+        const tvLocal = box(70, 4, 20, 20);
+        const tvBox = box(segBox.x + tvLocal.x, segBox.y + tvLocal.y, tvLocal.w, tvLocal.h);
+        addChild({ id: 'seg-trans-' + prefix + '-' + value, type: 'VECTOR', name: '', status: 'skipped', why: 'art-fragment',
+          parentId: segId, ancestorIds: [setId, rootId, segId], box: tvBox, parentBox: tvLocal, pageBox: tvBox,
+          localSize: { w: 20, h: 20 }, fillGeometry: [{ path: 'M0 0H20V20H0Z', windingRule: 'NONZERO' }],
+          style: { fills: [{ type: 'SOLID', color: { r: 1, g: 0, b: 0, a: 0 } }] } });
       }
       if (!options.noRaster && segIndex === 1) {
         const rasterId = 'raster-rot-' + prefix + '-' + value;
@@ -178,6 +197,66 @@ function buildDual(options = {}) {
     inventories: { pc: pc.inventory, mobile: mobile.inventory },
   });
   return { built, assets, assetBytes: { ...pc.assetBytes, ...mobile.assetBytes }, ends: { pc, mobile } };
+}
+
+function buildPairedDual(flags = {}) {
+  const pc = endFixture('pc', flags.pc || {});
+  const mobile = endFixture('mobile', flags.mobile || {});
+  const pairing = { paired: [
+    { pcId: 'pc-sw', mobileId: 'mobile-sw', key: 'switch' },
+    { pcId: 'var-cs-pc-a', mobileId: 'var-cs-mobile-a', key: 'panel-a' },
+    { pcId: 'var-cs-pc-b', mobileId: 'var-cs-mobile-b', key: 'panel-b' },
+  ] };
+  const built = buildPage({
+    baseLanguage: 'cn', ends: ['pc', 'mobile'],
+    manifest: { fonts: [], assets: [...pc.assets, ...mobile.assets] }, pairing,
+    obligations: { obligations: [...pc.obligations, ...mobile.obligations] },
+    inventories: { pc: pc.inventory, mobile: mobile.inventory },
+  });
+  return { built, assetBytes: { ...pc.assetBytes, ...mobile.assetBytes }, pc, mobile };
+}
+
+function indicatorObligationPack(built, fixture) {
+  const rows = fixture.obligations.map((row, index) => ({
+    id: 'indicator:mobile:' + (index + 1), kind: 'indicator', end: 'mobile', status: 'determined',
+    basis: 'a'.repeat(64), subject: row.subject, evidence: { owner: row.contract.owner }, contract: row.contract,
+  }));
+  const body = { ruleVersion: OBLIGATIONS_RULE, source: {}, obligations: rows };
+  const bytes = Buffer.from(JSON.stringify({ ...body, digest: sha256Hex(body) }));
+  const meta = { baseLanguage: 'cn', ends: ['pc', 'mobile'], nodes: built.trace.nodes,
+    tabBindings: built.trace.tabBindings,
+    obligations: { version: OBLIGATIONS_RULE, digest: sha256Hex(body), sha256: byteDigest(bytes) } };
+  return { bytes, meta, rows };
+}
+
+function buildSingle(flags = {}) {
+  const pc = endFixture('pc', flags);
+  const built = buildPage({
+    baseLanguage: 'cn', ends: ['pc'], manifest: { fonts: [], assets: pc.assets }, pairing: {},
+    obligations: { obligations: pc.obligations },
+    inventories: { pc: pc.inventory },
+  });
+  return { built, assetBytes: pc.assetBytes, fixture: pc };
+}
+
+function pageLevelIndInventory(rects) {
+  const secBox = box(0, 0, 750, 1200);
+  const indBox = box(20, 20, 500, 300);
+  const section = { id: 'pg-sec', scope: 'page', type: 'FRAME', role: 'sec', label: '1', name: 'sec/1', status: 'determined',
+    parentId: null, ancestorIds: [], box: secBox, parentBox: secBox, pageBox: secBox };
+  const ind = { id: 'pg-ind', scope: 'page', type: 'FRAME', role: 'ind', name: 'ind/page', status: 'determined',
+    parentId: 'pg-sec', ancestorIds: ['pg-sec'], box: indBox, parentBox: indBox, pageBox: indBox };
+  const nodes = [section, ind];
+  for (const rect of rects) {
+    const aabb = rotatedAabb(rect.size.w, rect.size.h, rect.rotation);
+    const localBox = box(rect.x, rect.y, aabb.w, aabb.h);
+    const pageBox = box(indBox.x + rect.x, indBox.y + rect.y, aabb.w, aabb.h);
+    nodes.push({ id: rect.id, scope: 'page', type: 'RECTANGLE', name: '', status: 'skipped', why: 'art-fragment',
+      parentId: 'pg-ind', ancestorIds: ['pg-sec', 'pg-ind'], box: pageBox, parentBox: localBox, pageBox,
+      rotation: rect.rotation, ...(rect.localSize === undefined ? {} : { localSize: rect.localSize }),
+      style: { fills: [{ type: 'SOLID', color: red }], strokeWeight: 4, strokeAlign: 'INSIDE', strokeColor: blue } });
+  }
+  return { section, ind, nodes, inventory: { nodes, attachments: { componentSets: [] }, relations: [], fonts: { resources: {} } } };
 }
 
 function inlinePage(built, base = 'http://demo.test/') {
@@ -337,6 +416,73 @@ test('issue #328 B3：错作用域/错类型/错 ID/缺证/冲突/歧义/版本�
   assert.throws(() => attachRotatedIndicatorSizes({ ...version, expectedFileVersion: 'v2' }), /版本/);
 });
 
+test('issue #328 B3：同 ID 跨端/跨 scope 角色隔离与仅目标版本门禁', () => {
+  const fixture = b3Fixture();
+  const theta = Math.PI / 6;
+  const sharedSize = { x: 20, y: 10 };
+  const aabb = rotatedAabb(sharedSize.x, sharedSize.y, theta);
+  const sharedNode = (x = 0) => ({ id: 'shared-rot', name: '', type: 'RECTANGLE', rotation: theta, size: sharedSize,
+    absoluteBoundingBox: { x, y: 0, width: aabb.w, height: aabb.h }, children: [] });
+  const pcPage = fixture.document.children[0];
+  const pcInd = pcPage.children[0].children[0];
+  pcInd.children.push(sharedNode(400));
+  fixture.inventories.pc.nodes.push({ id: 'shared-rot', scope: 'page', type: 'RECTANGLE', rotation: theta,
+    ancestorIds: ['page-pc', 'sec-pc', 'ind-pc'] });
+  // 同端 component-set scope：同 ID/同旋转但祖先不是 ind，必须保持非目标不动。
+  const csVariant = fixture.document.children[2].children[0];
+  const csPlain = { id: 'plane-cs', name: 'grp/plain', type: 'FRAME', absoluteBoundingBox: { x: 0, y: 0, width: 100, height: 100 },
+    children: [sharedNode(500)] };
+  csVariant.children.push(csPlain);
+  fixture.inventories.pc.attachments.componentSets[0].nodes.push(
+    { id: 'plane-cs', scope: 'component-set:set-1', type: 'FRAME', role: 'grp', ancestorIds: ['set-1', 'var-a'] },
+    { id: 'shared-rot', scope: 'component-set:set-1', type: 'RECTANGLE', rotation: theta,
+      ancestorIds: ['set-1', 'var-a', 'plane-cs'] });
+  fixture.inventories.pc.attachments.componentSets[0].variants[0].nodes.push(
+    { id: 'shared-rot', scope: 'component-set:set-1', type: 'RECTANGLE', rotation: theta,
+      ancestorIds: ['set-1', 'var-a', 'plane-cs'] });
+  // 跨端 scope：mobile 页同 ID/同旋转但祖先角色不是 ind。
+  const mobileSec = fixture.document.children[1].children[0];
+  const mobilePlain = { id: 'plane-mobile', name: 'grp/plain', type: 'FRAME',
+    absoluteBoundingBox: { x: 0, y: 0, width: 100, height: 100 }, children: [sharedNode(600)] };
+  mobileSec.children.push(mobilePlain);
+  fixture.inventories.mobile.nodes.push(
+    { id: 'plane-mobile', scope: 'page', type: 'FRAME', role: 'grp', ancestorIds: ['page-mobile', 'sec-mobile'] },
+    { id: 'shared-rot', scope: 'page', type: 'RECTANGLE', rotation: theta,
+      ancestorIds: ['page-mobile', 'sec-mobile', 'plane-mobile'] });
+  const result = attachRotatedIndicatorSizes({ ...fixture, scopeFileVersion: 'v1' });
+  assert.ok(result.updated > 0);
+  const sharedPage = fixture.inventories.pc.nodes.find((row) => row.id === 'shared-rot');
+  assert.deepEqual(sharedPage.localSize, { w: 20, h: 10 }, '当前端当前 page scope 的 ind 目标仍应补尺寸');
+  assert.equal(fixture.inventories.mobile.nodes.find((row) => row.id === 'shared-rot').localSize, undefined,
+    '跨端同 ID 但角色非 ind 不得被另一端的 ind 角色污染');
+  for (const rows of [fixture.inventories.pc.attachments.componentSets[0].nodes,
+    fixture.inventories.pc.attachments.componentSets[0].variants[0].nodes]) {
+    assert.equal(rows.find((row) => row.id === 'shared-rot').localSize, undefined,
+      '同端跨 scope 同 ID 但角色非 ind 必须保持非目标不动');
+  }
+  // 仅需补目标时 snapshot.fileVersion 与 scope.fileVersion 必须非空且相等。
+  for (const mutate of [
+    (fx) => { delete fx.snapshot.fileVersion; },
+    (fx) => { fx.snapshot.fileVersion = ''; },
+    (fx) => { fx.snapshot.fileVersion = null; },
+  ]) {
+    const bad = b3Fixture();
+    mutate(bad);
+    assert.throws(() => attachRotatedIndicatorSizes({ ...bad, scopeFileVersion: 'v1' }), /版本|fileVersion/);
+  }
+  for (const scopeVersion of ['', null, undefined, 'v2']) {
+    const bad = b3Fixture();
+    assert.throws(() => attachRotatedIndicatorSizes({ ...bad, scopeFileVersion: scopeVersion }), /版本|fileVersion/);
+  }
+  // 无目标旧包不受版本门禁影响：snapshot/scope 版本缺失也返回 0 且不改清单。
+  const noTarget = {
+    snapshot: { document: { id: 'doc2', type: 'CANVAS', children: [{ id: 'page-pc2', name: 'pc', type: 'FRAME', children: [] }] } },
+    inventories: { pc: { page: { id: 'page-pc2' }, nodes: [], attachments: { componentSets: [] } } },
+    scopeFileVersion: '',
+  };
+  assert.deepEqual(attachRotatedIndicatorSizes(noTarget), { updated: 0 });
+});
+
 // ── C2：旋转矩形局部尺寸、AABB、像素与描边；旧包/篡改拒绝；已栅格化不二次旋转 ──
 test('issue #328 C2：旋转矩形沿用原外框和 viewBox，同 AABB 不同长宽各自旋转，局部尺寸缺/错显式失败', () => {
   const { built, ends } = buildDual();
@@ -419,6 +565,77 @@ test('issue #328 C2：旋转矩形沿用原外框和 viewBox，同 AABB 不同�
   // 旧包（缺 localSize）与篡改（localSize 与外框不符）显式失败，不从 AABB 反推。
   assert.throws(() => buildDual({ pc: { omittedLocalSize: true } }), /缺可靠局部尺寸|旧包/);
   assert.throws(() => buildDual({ pc: { tamperedLocalSize: true } }), /不符|拒绝从 AABB/);
+});
+
+test('issue #328 C2：页级 ind 下旋转矩形同样走 localSize，缺证据/篡改显式失败', () => {
+  const theta = -Math.PI / 6;
+  const fixture = pageLevelIndInventory([{ id: 'page-rot', x: 20, y: 20, rotation: theta, size: { w: 80, h: 20 }, localSize: { w: 80, h: 20 } }]);
+  const built = buildPage({ baseLanguage: 'cn', ends: ['pc'], manifest: { fonts: [], assets: [] }, pairing: {},
+    inventories: { pc: fixture.inventory } });
+  const shapeRow = built.trace.nodes.find((row) => row.nodeId === 'page-rot');
+  assert.ok(shapeRow?.shapeArt && shapeRow.shapeSvg, '页级 ind 目标应渲染并带预期 SVG 证据');
+  const html = built.files['cn.html'];
+  const block = html.slice(html.indexOf('id="' + shapeRow.domId + '"'), html.indexOf('</span>', html.indexOf('id="' + shapeRow.domId + '"')));
+  assert.match(block, /<g transform="translate\([0-9.]+ [0-9.]+\) rotate\(-29\.9[0-9]+\) translate\(-40 -10\)">/);
+  assert.match(block, /<rect width="80" height="20"/);
+  const missing = pageLevelIndInventory([{ id: 'page-rot', x: 20, y: 20, rotation: theta, size: { w: 80, h: 20 } }]);
+  assert.throws(() => buildPage({ baseLanguage: 'cn', ends: ['pc'], manifest: { fonts: [], assets: [] }, pairing: {},
+    inventories: { pc: missing.inventory } }), /缺可靠局部尺寸|旧包/);
+  const tampered = pageLevelIndInventory([{ id: 'page-rot', x: 20, y: 20, rotation: theta, size: { w: 80, h: 20 }, localSize: { w: 50, h: 50 } }]);
+  assert.throws(() => buildPage({ baseLanguage: 'cn', ends: ['pc'], manifest: { fonts: [], assets: [] }, pairing: {},
+    inventories: { pc: tampered.inventory } }), /不符|拒绝从 AABB/);
+  // 非 ind 目标不改旋转、不写预期证据。
+  const nonTarget = pageLevelIndInventory([{ id: 'page-rot', x: 20, y: 20, rotation: theta, size: { w: 80, h: 20 }, localSize: { w: 80, h: 20 } }]);
+  nonTarget.nodes.push({ id: 'plain-rot', scope: 'page', type: 'RECTANGLE', name: '', status: 'skipped', why: 'art-fragment',
+    parentId: 'pg-sec', ancestorIds: ['pg-sec'], box: box(300, 20, 79.282, 57.320), parentBox: box(300, 20, 79.282, 57.320),
+    pageBox: box(300, 20, 79.282, 57.320), rotation: theta, localSize: { w: 80, h: 20 },
+    style: { fills: [{ type: 'SOLID', color: red }] } });
+  const plainBuilt = buildPage({ baseLanguage: 'cn', ends: ['pc'], manifest: { fonts: [], assets: [] }, pairing: {},
+    inventories: { pc: nonTarget.inventory } });
+  const plainRow = plainBuilt.trace.nodes.find((row) => row.nodeId === 'plain-rot');
+  assert.ok(plainRow?.shapeArt && plainRow.shapeSvg === undefined, '非 ind 原语不写预期 SVG 证据');
+  const plainBlock = plainBuilt.files['cn.html'].slice(plainBuilt.files['cn.html'].indexOf('id="' + plainRow.domId + '"'));
+  assert.doesNotMatch(plainBlock.slice(0, plainBlock.indexOf('</span>') + 7), /<g transform=/);
+});
+
+test('issue #328 页级 ind 负角度/近 45° 像素对照', {
+  skip: combineSkip(skipWithoutPlaywright(), skipWithoutPngjs()),
+}, async () => {
+  const { browser } = await launchChromium();
+  const PNG = loadPngClass();
+  const rects = [
+    { id: 'page-neg', x: 20, y: 20, rotation: -Math.PI / 6, size: { w: 80, h: 20 }, localSize: { w: 80, h: 20 } },
+    { id: 'page-45', x: 180, y: 20, rotation: Math.PI / 4, size: { w: 80, h: 20 }, localSize: { w: 80, h: 20 } },
+  ];
+  const fixture = pageLevelIndInventory(rects);
+  const built = buildPage({ baseLanguage: 'cn', ends: ['pc'], manifest: { fonts: [], assets: [] }, pairing: {},
+    inventories: { pc: fixture.inventory } });
+  try {
+    const page = await browser.newPage({ viewport: { width: 1200, height: 800 } });
+    await page.setContent(inlinePage(built), { waitUntil: 'load' });
+    for (const rect of rects) {
+      const row = built.trace.nodes.find((item) => item.nodeId === rect.id);
+      const svgBox = await page.locator('#' + row.domId + ' svg.rect-art').boundingBox();
+      const aabb = rotatedAabb(rect.size.w, rect.size.h, rect.rotation);
+      assert.ok(Math.abs(svgBox.width / svgBox.height - aabb.w / aabb.h) < 0.05, rect.id + ' AABB 比例');
+      const png = PNG.sync.read(await page.screenshot({ clip: svgBox }));
+      const pixel = (x, y) => {
+        const px = Math.round(x), py = Math.round(y);
+        const i = (py * png.width + px) * 4;
+        return [png.data[i], png.data[i + 1], png.data[i + 2]];
+      };
+      const center = pixel(png.width / 2, png.height / 2);
+      assert.ok(center[0] > 180 && center[1] < 100 && center[2] < 100, rect.id + ' 中心填充 ' + center);
+      const corner = pixel(2, 2);
+      assert.ok(corner[0] < 60 && corner[1] < 60 && corner[2] < 80, rect.id + ' AABB 角底 ' + corner);
+      const scale = png.width / aabb.w;
+      const sx = png.width / 2 + 38 * Math.cos(rect.rotation) * scale;
+      const sy = png.height / 2 + 38 * Math.sin(rect.rotation) * scale;
+      const stroke = pixel(sx, sy);
+      assert.ok(stroke[2] > 150 && stroke[0] < 120, rect.id + ' 内描边 ' + stroke);
+    }
+    await page.close();
+  } finally { await browser.close(); }
 });
 
 test('issue #328 浏览器：透明角、中心/边角像素、描边与真实加载/点击/切回/真实拖拽', {
@@ -633,6 +850,149 @@ test('issue #328 负例：丢图/坏 src/仅 data-src/错 pressed/错面板/漏 
   } finally { await browser.close(); }
 });
 
+test('issue #328 D08 SVG 预期绘制证据：互换/错色/错旋转/错几何/额外图片/缺预期/透明占位', {
+  skip: combineSkip(skipWithoutPlaywright(), skipWithoutPngjs()),
+}, async () => {
+  const { browser } = await launchChromium();
+  const { built, assetBytes } = buildSingle({ rotatedEverySegment: true, transparentVector: true });
+  const config = configOf(built);
+  const owner = traceId(built, 'pc', 'pc-sw');
+  const expectation = buildIndicatorExpectation({ meta: { nodes: built.trace.nodes }, config, end: 'pc', owner });
+  const rectShapes = expectation.panels[0].segments.map((segment) =>
+    segment.shapes.find((shape) => shape.nodeId?.startsWith('seg-rot-')));
+  const transShape = expectation.panels[0].segments[0].shapes.find((shape) => shape.nodeId?.startsWith('seg-trans-'));
+  assert.ok(rectShapes[0]?.expectedSvg && rectShapes[1]?.expectedSvg && transShape?.expectedSvg);
+  const shape0 = rectShapes[0], shape1 = rectShapes[1];
+  const PIXEL = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+  try {
+    // 正常对照通过（含透明占位：无可见描绘不要求 painted）。
+    {
+      const context = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+      const page = await context.newPage();
+      try {
+        await openBuilt(page, built, assetBytes);
+        const facts = await auditIndicators(page, owner, expectation);
+        assert.ok(facts.every((row) => row.ok), JSON.stringify(facts.filter((row) => !row.ok)));
+      } finally { await context.close(); }
+    }
+    const defects = [
+      ['已绘制 SVG 互换', 'swap-svg', { a: shape0.domId, b: shape1.domId }, /shape-drawing-mismatch|shape-viewbox-mismatch/],
+      ['CSS 覆盖错色', 'css-color', { id: shape0.domId }, /shape-drawing-mismatch/],
+      ['错旋转', 'wrong-rotate', { id: shape0.domId }, /shape-drawing-mismatch/],
+      ['错几何', 'wrong-geometry', { id: shape0.domId }, /shape-drawing-mismatch/],
+      ['透明占位变有色', 'opaque-transparent', { id: transShape.domId }, /shape-drawing-mismatch/],
+    ];
+    for (const [name, kind, data, pattern] of defects) {
+      const context = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+      const page = await context.newPage();
+      try {
+        await openBuilt(page, built, assetBytes);
+        await page.evaluate(({ kind, data }) => {
+          const dom = document;
+          if (kind === 'swap-svg') {
+            const a = dom.getElementById(data.a).querySelector('svg');
+            const b = dom.getElementById(data.b).querySelector('svg');
+            const temp = a.innerHTML;
+            a.innerHTML = b.innerHTML;
+            b.innerHTML = temp;
+          } else if (kind === 'css-color') {
+            const style = dom.createElement('style');
+            style.textContent = '#' + data.id + ' svg rect, #' + data.id + ' svg path { fill: rgb(0, 255, 0) !important; }';
+            dom.head.append(style);
+          } else if (kind === 'wrong-rotate') {
+            const g = dom.getElementById(data.id).querySelector('svg g');
+            if (g) g.setAttribute('transform', 'translate(40 40) rotate(90) translate(-40 -10)');
+          } else if (kind === 'wrong-geometry') {
+            const rect = [...dom.getElementById(data.id).querySelectorAll('svg rect')].find((node) => !node.closest('clipPath'));
+            if (rect) rect.setAttribute('width', '40');
+          } else if (kind === 'opaque-transparent') {
+            const path = dom.getElementById(data.id).querySelector('svg path');
+            if (path) path.setAttribute('fill', 'rgb(255, 0, 0)');
+          }
+        }, { kind, data });
+        const pressed = await page.evaluate((owner) => [...document.querySelectorAll('button[data-carousel-segment][data-carousel-target="' + owner + '"]')]
+          .filter((node) => node.checkVisibility() && !node.closest('[hidden],[inert]'))
+          .filter((node) => node.getAttribute('aria-pressed') === 'true').map((node) => node.dataset.carouselPage), owner);
+        assert.deepEqual(pressed, ['0'], name + ' 注入时 pressed 仍正确');
+        const facts = await auditIndicators(page, owner, expectation);
+        const failures = facts.filter((row) => !row.ok);
+        assert.ok(failures.length > 0, name + ' 必须失败：' + JSON.stringify(facts));
+        assert.match(JSON.stringify(failures), pattern, name + ' 失败归因');
+      } finally { await context.close(); }
+    }
+    // 缺预期不能默默 pass。
+    {
+      const broken = structuredClone(expectation);
+      const target = broken.panels[0].segments[0].shapes.find((shape) => shape.domId === shape0.domId);
+      target.expectedSvg = null;
+      const context = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+      const page = await context.newPage();
+      try {
+        await openBuilt(page, built, assetBytes);
+        const facts = await auditIndicators(page, owner, broken);
+        assert.match(JSON.stringify(facts.filter((row) => !row.ok)), /shape-evidence-missing/);
+      } finally { await context.close(); }
+    }
+    // 渐变 id 正规化：改 id 与引用但保留同一梯度仍可通过；改色标必须失败。
+    {
+      const gradient = buildSingle({ rotatedEverySegment: true, gradientRotated: true });
+      const gradientConfig = configOf(gradient.built);
+      const gradientOwner = traceId(gradient.built, 'pc', 'pc-sw');
+      const gradientExpectation = buildIndicatorExpectation({ meta: { nodes: gradient.built.trace.nodes }, config: gradientConfig, end: 'pc', owner: gradientOwner });
+      const gradientShape = gradientExpectation.panels[0].segments[0].shapes.find((shape) => shape.nodeId === 'seg-rot-pc-a');
+      assert.match(gradientShape.expectedSvg, /linearGradient/);
+      const context = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+      const page = await context.newPage();
+      try {
+        await openBuilt(page, gradient.built, gradient.assetBytes);
+        await page.evaluate((id) => {
+          const host = document.getElementById(id);
+          const svg = host.querySelector('svg');
+          const grad = svg.querySelector('linearGradient');
+          if (!grad) return;
+          const oldId = grad.id;
+          const newId = 'renamed-gradient-id';
+          grad.id = newId;
+          for (const node of svg.querySelectorAll('[fill]')) {
+            if (node.getAttribute('fill') === 'url(#' + oldId + ')') node.setAttribute('fill', 'url(#' + newId + ')');
+          }
+        }, gradientShape.domId);
+        const baseline = await auditIndicators(page, gradientOwner, gradientExpectation);
+        assert.ok(baseline.every((row) => row.ok), JSON.stringify(baseline.filter((row) => !row.ok)));
+        await page.evaluate((id) => {
+          const stop = document.getElementById(id).querySelector('svg linearGradient stop');
+          if (stop) stop.setAttribute('stop-color', 'rgb(0, 255, 0)');
+        }, gradientShape.domId);
+        const changed = await auditIndicators(page, gradientOwner, gradientExpectation);
+        assert.match(JSON.stringify(changed.filter((row) => !row.ok)), /shape-drawing-mismatch/);
+      } finally { await context.close(); }
+    }
+    // 纯矢量段额外图片也失败。
+    {
+      const pure = buildSingle({ rotatedEverySegment: true, noSegmentImages: true, noRaster: true });
+      const pureConfig = configOf(pure.built);
+      const pureOwner = traceId(pure.built, 'pc', 'pc-sw');
+      const pureExpectation = buildIndicatorExpectation({ meta: { nodes: pure.built.trace.nodes }, config: pureConfig, end: 'pc', owner: pureOwner });
+      assert.ok(pureExpectation.panels[0].segments.every((segment) => segment.assets.length === 0 && segment.shapes.length > 0));
+      const context = await browser.newContext({ viewport: { width: 1200, height: 800 } });
+      const page = await context.newPage();
+      try {
+        await openBuilt(page, pure.built, pure.assetBytes);
+        const baseline = await auditIndicators(page, pureOwner, pureExpectation);
+        assert.ok(baseline.every((row) => row.ok), JSON.stringify(baseline.filter((row) => !row.ok)));
+        await page.evaluate(({ segId, pixel }) => {
+          const img = document.createElement('img');
+          img.src = pixel;
+          img.style.cssText = 'position:absolute;left:0;top:0;width:8px;height:8px;display:block';
+          document.getElementById(segId).append(img);
+        }, { segId: pureExpectation.panels[0].segments[0].domId, pixel: PIXEL });
+        const facts = await auditIndicators(page, pureOwner, pureExpectation);
+        assert.match(JSON.stringify(facts.filter((row) => !row.ok)), /segment-image-count|segment-wrong-image/);
+      } finally { await context.close(); }
+    }
+  } finally { await browser.close(); }
+});
+
 test('issue #328 D08 验收：两阶段正常对照通过，首次显示/首次激活故障注入逐项失败且证据可归因', {
   skip: combineSkip(skipWithoutPlaywright(), skipWithoutPngjs()),
 }, async () => {
@@ -764,6 +1124,144 @@ test('issue #328 D08 验收：两阶段正常对照通过，首次显示/首次�
           assert.deepEqual(pressed, [['0', 'true']], '错配故障注入不得同时改错 pressed');
         }
         await assertD08Fail(page, name, pattern);
+      } finally { await context.close(); }
+    }
+  } finally { await browser.close(); }
+});
+
+test('issue #328 生产接线：C2 鼠标拖拽/切回、auditTouchPages 指示段/roundtrip 与 D08/D13 正反证据', {
+  skip: combineSkip(skipWithoutPlaywright(), skipWithoutPngjs()),
+}, async () => {
+  const { browser } = await launchChromium();
+  const { built, assetBytes, mobile } = buildPairedDual();
+  const config = configOf(built);
+  const owner = traceId(built, 'mobile', 'mobile-sw');
+  const expectation = buildIndicatorExpectation({ meta: { nodes: built.trace.nodes }, config, end: 'mobile', owner });
+  const row = { owner, id: owner, ids: expectation.panels.map((panel) => panel.domId), perPage: 1, pageCount: 2 };
+  const pack = indicatorObligationPack(built, mobile);
+  const open = async (context, viewport = { width: 390, height: 800 }) => {
+    const page = await context.newPage();
+    await page.setViewportSize(viewport);
+    await openBuilt(page, built, assetBytes);
+    return page;
+  };
+  const directDrag = async (page, fromFraction, toFraction) => {
+    const coords = await page.evaluate(({ owner, fromFraction, toFraction }) => {
+      const el = document.getElementById(owner);
+      const rect = el.getBoundingClientRect();
+      for (const fy of [0.5, 0.3, 0.7]) {
+        const y = rect.top + rect.height * fy;
+        const x0 = rect.left + rect.width * fromFraction;
+        const x1 = rect.left + rect.width * toFraction;
+        const first = document.elementFromPoint(x0, y), last = document.elementFromPoint(x1, y);
+        if (el.contains(first) && el.contains(last) && Math.abs(x1 - x0) >= 45) return { x0, y, x1 };
+      }
+      return null;
+    }, { owner, fromFraction, toFraction });
+    assert.ok(coords, '应找到 owner 内可直达拖动点');
+    await page.mouse.move(coords.x0, coords.y);
+    await page.mouse.down();
+    await page.mouse.move((coords.x0 + coords.x1) / 2, coords.y, { steps: 3 });
+    await page.mouse.move(coords.x1, coords.y, { steps: 3 });
+    await page.mouse.up();
+    await page.waitForFunction(() => !document.querySelector('[data-moving-track]'));
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  };
+  const browserResults = (facts, swipe) => {
+    const rows = facts.map((fact) => ({ id: 'D08:' + fact.id + ':indicator:@initial', check: 'D08',
+      target: fact.id + ':indicator:@initial', status: fact.ok ? 'pass' : 'fail', detail: fact }));
+    rows.push({ id: 'D08:' + owner + ':touch:@initial', check: 'D08', target: owner + ':touch:@initial',
+      status: swipe.ok ? 'pass' : 'fail', detail: swipe });
+    if (swipe.roundtrip) rows.push({ id: 'D07:' + owner + ':state-roundtrip:@initial', check: 'D07',
+      target: owner + ':state-roundtrip:@initial', status: swipe.roundtrip.ok ? 'pass' : 'fail', detail: swipe.roundtrip });
+    return rows;
+  };
+  const obligationFor = (nodeId) => pack.rows.find((item) => item.subject?.id === nodeId)?.id;
+  try {
+    // 真实 C2 生成页鼠标拖拽及切回，pressed/面板同步。
+    {
+      const context = await browser.newContext({ viewport: { width: 390, height: 800 } });
+      const page = await open(context);
+      try {
+        await directDrag(page, 0.75, 0.3);
+        const next = await inspectIndicatorState(page, owner, expectation, { panelIndex: 1 });
+        assert.equal(next.ok, true, JSON.stringify(next.failures));
+        assert.equal(next.panelId, expectation.panels[1].domId);
+        assert.deepEqual(next.pressed, [1]);
+        await directDrag(page, 0.3, 0.75);
+        const back = await inspectIndicatorState(page, owner, expectation, { panelIndex: 0 });
+        assert.equal(back.ok, true, JSON.stringify(back.failures));
+        assert.equal(back.panelId, expectation.panels[0].domId);
+        assert.deepEqual(back.pressed, [0]);
+      } finally { await context.close(); }
+    }
+    // 基线：auditTouchPages 指示段/roundtrip 通过 -> D08 pass -> auditObligations D13 pass。
+    {
+      const context = await browser.newContext({ viewport: { width: 390, height: 800 }, hasTouch: true });
+      const page = await open(context);
+      try {
+        const swipe = await auditTouchPages(page, context, row, expectation);
+        assert.equal(swipe.ok, true, JSON.stringify({ vertical: swipe.vertical, steps: swipe.steps.map((s) => ({ ok: s.ok, indicator: s.indicator?.ok, failures: s.indicator?.failures })) }));
+        assert.ok(swipe.roundtrip && swipe.roundtrip.ok && swipe.roundtrip.indicator?.ok,
+          JSON.stringify({ roundtrip: swipe.roundtrip && { ok: swipe.roundtrip.ok, anchor: swipe.roundtrip.anchor, peer: swipe.roundtrip.peerHasAnchor, ind: swipe.roundtrip.indicator } }));
+        assert.ok(swipe.steps.every((step) => step.indicator?.ok));
+        await page.waitForTimeout(400);
+        const facts = await auditIndicators(page, owner, expectation);
+        assert.ok(facts.every((fact) => fact.ok), JSON.stringify(facts.filter((fact) => !fact.ok)));
+        const results = auditObligations(pack.bytes, pack.meta, config, browserResults(facts, swipe));
+        assert.equal(results.length, pack.rows.length);
+        assert.ok(results.every((item) => item.status === 'pass'), JSON.stringify(results));
+      } finally { await context.close(); }
+    }
+    // 指示段故障：auditTouchPages 指示段失败 -> D08 fail -> D13 对应义务 fail。
+    {
+      const context = await browser.newContext({ viewport: { width: 390, height: 800 }, hasTouch: true });
+      const page = await open(context);
+      try {
+        const segment = expectation.panels[0].segments[0];
+        const shapeId = segment.shapes[0].domId;
+        await page.evaluate((id) => { document.getElementById(id).style.display = 'none'; }, shapeId);
+        const swipe = await auditTouchPages(page, context, row, expectation);
+        assert.equal(swipe.ok, false, JSON.stringify(swipe));
+        assert.ok(swipe.steps.some((step) => step.indicator && !step.indicator.ok), 'auditTouchPages 指示段应失败');
+        await page.waitForTimeout(400);
+        const facts = await auditIndicators(page, owner, expectation);
+        assert.ok(facts.some((fact) => fact.id === segment.domId && !fact.ok), '生产 D08 指示段应失败');
+        const results = auditObligations(pack.bytes, pack.meta, config, browserResults(facts, swipe));
+        const obligationId = obligationFor(segment.nodeId);
+        assert.ok(obligationId, '应找到对应段义务');
+        assert.equal(results.find((item) => item.id === obligationId)?.status, 'fail', JSON.stringify(results));
+      } finally { await context.close(); }
+    }
+    // roundtrip 故障：切端恢复后指标段被破坏，roundtrip 指示段失败并反向进 D08/D13。
+    {
+      const context = await browser.newContext({ viewport: { width: 390, height: 800 }, hasTouch: true });
+      const page = await open(context);
+      try {
+        const segment = expectation.panels[1].segments[0];
+        const shapeId = segment.shapes[0].domId;
+        await page.evaluate((id) => {
+          window.__roundtripFault = false;
+          window.addEventListener('resize', () => {
+            if (window.__roundtripFault || innerWidth > 1024) return;
+            window.__roundtripFault = true;
+            const host = document.getElementById(id);
+            if (host) host.style.display = 'none';
+          });
+        }, shapeId);
+        const swipe = await auditTouchPages(page, context, row, expectation);
+        assert.ok(swipe.roundtrip, '配对端应触发 roundtrip 证据');
+        assert.equal(swipe.roundtrip.ok, false, JSON.stringify(swipe.roundtrip));
+        assert.equal(swipe.roundtrip.indicator?.ok, false, '恢复后指示段核验应失败');
+        assert.equal(swipe.ok, false, 'roundtrip 失败必须让 auditTouchPages ok 失败');
+        await page.waitForTimeout(400);
+        const facts = await auditIndicators(page, owner, expectation);
+        const failedFact = facts.find((fact) => fact.id === segment.domId);
+        assert.ok(failedFact && !failedFact.ok, '恢复后生产 D08 指示段应失败');
+        const results = auditObligations(pack.bytes, pack.meta, config, browserResults(facts, swipe));
+        const obligationId = obligationFor(segment.nodeId);
+        assert.ok(obligationId);
+        assert.equal(results.find((item) => item.id === obligationId)?.status, 'fail', JSON.stringify(results));
       } finally { await context.close(); }
     }
   } finally { await browser.close(); }
@@ -1222,6 +1720,37 @@ test('issue #328 触摸隐式捕获/真实落点、取消与严格屏背景白�
         const after = await panelState(page);
         if (shouldFlip) assert.deepEqual(after, { aHidden: true, aInert: true, bHidden: false, bInert: false, pressed: ['1'] }, name);
         else assert.deepEqual(after, baseState, name);
+      } finally { await context.close(); }
+    }
+    // P1-1：壳内背景到背景（移动超阈值但真实落点未命中 owner 有效区域）不翻页。
+    {
+      const context = await browser.newContext({ viewport: { width: 1200, height: 700 } });
+      const page = await context.newPage();
+      try {
+        await setup(page, { body: shellMarkup(), bindings: binding() });
+        const target = await page.evaluate(() => document.elementFromPoint(150, 120)?.id);
+        assert.equal(target, 'bg');
+        await mouseDrag(page, { x: 80, y: 120 }, { x: 150, y: 120 });
+        assert.deepEqual(await panelState(page), baseState, '背景到背景横拖超过阈值也不得翻页');
+      } finally { await context.close(); }
+    }
+    // MutationObserver 不因无关 class/style 变化取消合法手势。
+    {
+      const context = await browser.newContext({ viewport: { width: 1200, height: 700 } });
+      const page = await context.newPage();
+      try {
+        await setup(page, { body: shellMarkup() + '<div id="unrelated" style="position:absolute;left:10px;top:10px;width:10px;height:10px"></div>',
+          bindings: binding() });
+        await mouseDrag(page, { x: 80, y: 120 }, { x: 300, y: 120 }, async () => {
+          await page.evaluate(() => {
+            const node = document.getElementById('unrelated');
+            node.classList.add('harmless-change');
+            node.style.opacity = '0.5';
+          });
+          await page.waitForTimeout(10);
+        });
+        assert.deepEqual(await panelState(page), { aHidden: true, aInert: true, bHidden: false, bInert: false, pressed: ['1'] },
+          '无关 class/style 变化不得取消合法手势');
       } finally { await context.close(); }
     }
   } finally { await browser.close(); }

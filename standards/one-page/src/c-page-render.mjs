@@ -1352,17 +1352,19 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           return '<span id="' + visualId + '" class="module ' + visualId + '" aria-hidden="true"><img class="raster-art" alt="" draggable="false"'
             + attr('width', raster.width) + attr('height', raster.height) + ' data-src="' + escape(raster.path) + '"><noscript><img class="raster-art" alt="" src="' + escape(raster.path) + '"></noscript></span>';
         }
-        const indicatorPanelRect = Boolean(placement?.panel && node.type === 'RECTANGLE'
-          && (node.ancestorIds ?? []).some((ancestorId) => byRef.get(ref({ scope: node.scope, id: ancestorId }))?.role === 'ind'));
-        const painting = shapeArt(node, end + artIndex(node), indicatorPanelRect ? { indicatorPanel: true } : null);
+        const indicatorAncestor = (node.ancestorIds ?? []).some((ancestorId) =>
+          byRef.get(ref({ scope: node.scope, id: ancestorId }))?.role === 'ind');
+        const painting = shapeArt(node, end + artIndex(node), indicatorAncestor ? { indicatorPanel: true } : null);
         if (!painting) return '';
         const visualId = slug(end, node) + projection + '-art';
         layouts[end].push(rule(node, parent, visualId, index, null, null, false, [], {}, false, false, undefined, true));
         // issue #245：内联原语也进 trace——覆盖核验按 paintedSet 判定「画过了」，
         // C3 可以按 shapeArt 行核验 DOM 存在性与几何。不计入 contentChecks 常规行
-        // （无 asset/text 断言对象）。
+        // （无 asset/text 断言对象）。#328：ind 目标把预期 SVG 原样存入 trace（不加页面属性），
+        // 供 D08 独立对比运行 DOM 的绘制，不依赖页面属性或后验 DOM。
         nodesTrace.push({ end, scope: node.scope, nodeId: node.id, role: null, module: section?.id ?? null, domId: visualId,
-          shapeArt: true, asset: null, text: null, designBox: node.pageBox ?? null, ancestors: node.ancestorIds ?? [] });
+          shapeArt: true, asset: null, text: null, designBox: node.pageBox ?? null, ancestors: node.ancestorIds ?? [],
+          ...(indicatorAncestor ? { shapeSvg: painting } : {}) });
         return '<span id="' + visualId + '" class="module ' + visualId + '" data-vector-node="' + escape(node.id) + '" aria-hidden="true">' + painting + '</span>';
       }
       const componentInput = componentInputs.find((item) => item.end === end && item.nodeId === node.id);

@@ -196,14 +196,10 @@ function snapshotRotated(theta) {
 // issue #328：B3 仅按已验证同版 B1 snapshot 给「ind 祖先下的旋转 RECTANGLE」
 // 透传本地尺寸 localSize.w/h。端设计根与 componentSets 分作用域按完整 ID /
 // 类型 / 实际祖先链精确匹配；缺证据、冲突、歧义显式失败，非目标不动。
-export function attachRotatedIndicatorSizes({ snapshot, inventories, expectedFileVersion = null }) {
+export function attachRotatedIndicatorSizes({ snapshot, inventories, expectedFileVersion = null, scopeFileVersion = expectedFileVersion }) {
   const document = snapshot?.document ?? snapshot;
   if (!document || typeof document !== 'object' || !Array.isArray(document.children)) {
     failAt('B3', 'snapshot', false, '缺同版 B1 snapshot 文档，无法核对指示器旋转矩形局部尺寸');
-  }
-  if (expectedFileVersion != null && snapshot && typeof snapshot === 'object' && snapshot.fileVersion != null
-    && String(snapshot.fileVersion) !== String(expectedFileVersion)) {
-    failAt('B3', 'snapshot', false, 'B1 snapshot 文件版本与本轮不一致，拒绝透传指示器局部尺寸');
   }
   const findById = (id) => {
     const hits = [];
@@ -249,7 +245,6 @@ export function attachRotatedIndicatorSizes({ snapshot, inventories, expectedFil
     for (const id of ambiguous) roles.delete(id);
     return { roles, ambiguous };
   };
-  const allIndIds = new Set();
   const groups = new Map();
   const addGroup = (end, scopeName, scope, roleInfo, rows, id) => {
     const key = [end, scopeName, id].join('|');
@@ -277,16 +272,13 @@ export function attachRotatedIndicatorSizes({ snapshot, inventories, expectedFil
     }
   }
   for (const { end, scopeName, scope, roleInfo, rows } of inventoryRows) {
-    for (const [id, role] of roleInfo.roles) if (role === 'ind') allIndIds.add(id);
-  }
-  for (const { end, scopeName, scope, roleInfo, rows } of inventoryRows) {
     for (const node of rows) {
       if (typeof node.id !== 'string' || !node.id) continue;
       const group = addGroup(end, scopeName, scope, roleInfo, rows, node.id);
       group.occurrences.push(node);
     }
   }
-  const plan = [];
+  const targets = [];
   for (const group of groups.values()) {
     const { end, scopeName, scope, roleInfo, id, occurrences } = group;
     const label = end + '/' + scopeName + '/' + id;
@@ -297,10 +289,23 @@ export function attachRotatedIndicatorSizes({ snapshot, inventories, expectedFil
     const rawRotated = raw ? snapshotRotated(rawTheta) : false;
     const inventoryRotated = occurrences.some((node) => snapshotRotated(Number(node.rotation ?? 0)));
     const inventoryInd = occurrences.some((node) => Array.isArray(node.ancestorIds)
-      && node.ancestorIds.some((ancestorId) => roleInfo.roles.get(ancestorId) === 'ind' || allIndIds.has(ancestorId)));
+      && node.ancestorIds.some((ancestorId) => roleInfo.roles.get(ancestorId) === 'ind'));
     const actualInd = rawEntry ? rawEntry.ancestors.some((ancestorId) => roleInfo.roles.get(ancestorId) === 'ind') : false;
     const mentionsRect = occurrences.some((node) => node.type === 'RECTANGLE' || raw?.type === 'RECTANGLE');
     if (!(mentionsRect && (rawRotated || inventoryRotated) && (inventoryInd || actualInd))) continue;
+    targets.push({ ...group, label, rawAmbiguous, rawEntry, raw, rawTheta, actualInd });
+  }
+  if (!targets.length) return { updated: 0 };
+  const snapshotVersion = snapshot && typeof snapshot === 'object' ? snapshot.fileVersion : undefined;
+  const versionPresent = (value) => (typeof value === 'string' || typeof value === 'number') && String(value).trim().length > 0;
+  failAt('B3', 'snapshot', versionPresent(snapshotVersion) && versionPresent(scopeFileVersion),
+    '透传指示器局部尺寸缺文件版本证据（snapshot.fileVersion 与 scope.fileVersion 都必须非空）');
+  failAt('B3', 'snapshot', String(snapshotVersion) === String(scopeFileVersion),
+    'B1 snapshot 文件版本与范围记录不一致，拒绝透传指示器局部尺寸：' + snapshotVersion + ' != ' + scopeFileVersion);
+  const plan = [];
+  for (const group of targets) {
+    const { scope, roleInfo, occurrences, label, rawAmbiguous, rawEntry, raw, rawTheta, actualInd } = group;
+    const id = group.id;
     failAt('B3', label, !rawAmbiguous, 'B1 snapshot 中节点 ID 重复，无法唯一匹配指示器旋转矩形：' + label);
     failAt('B3', label, Boolean(raw), 'B1 snapshot 同作用域找不到节点（错 ID/错作用域）：' + label);
     failAt('B3', label, raw.type === 'RECTANGLE', '节点类型与 snapshot 不符，仅旋转 RECTANGLE 可透传局部尺寸：' + label);
@@ -349,7 +354,7 @@ function createContents({ scope, snapshot, artifacts, collected, upstream, fontB
   const inventories = collected.inventories;
   const ends = Object.keys(inventories);
   const fingerprints = indexVisualFingerprints(snapshot.document);
-  attachRotatedIndicatorSizes({ snapshot, inventories, expectedFileVersion: upstream.fileVersion });
+  attachRotatedIndicatorSizes({ snapshot, inventories, scopeFileVersion: scope.fileVersion });
   for (const [end, inventory] of Object.entries(inventories)) {
     for (const node of allNodesOf(inventory)) node.visualFingerprint = fingerprints.get(node.id);
     if (config.fonts) inventory.fonts = config.fonts;

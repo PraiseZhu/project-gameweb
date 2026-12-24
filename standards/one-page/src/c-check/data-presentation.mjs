@@ -261,5 +261,5 @@ export async function auditTouchPages(page, context, row, indicatorExpected = nu
   } finally { await session.detach(); }
   const clicks = control ? await page.evaluate(() => window.c3DragClicks) : [];
   if (control && clicks.length !== steps.length) clicks.push(false);
-  return { ok: vertical.ok && steps.every((step) => step.ok), steps, clicks, roundtrip, vertical };
+  return { ok: vertical.ok && steps.every((step) => step.ok) && (!roundtrip || roundtrip.ok), steps, clicks, roundtrip, vertical };
 }

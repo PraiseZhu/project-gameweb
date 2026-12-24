@@ -1096,7 +1096,30 @@ export function runtime() {
       interactive: event.target.closest('a,button,[role="button"]') };
     if (fallback) {
       const origin = start;
-      const observer = new MutationObserver(() => {
+      const screen = current;
+      const structuralAttrs = ['hidden', 'inert', 'data-carousel', 'data-carousel-segment',
+        'data-carousel-segment-static', 'data-ind-for', 'data-carousel-target', 'data-carousel-page', 'data-item-key'];
+      const touchesScreen = (node) => Boolean(node && (node === screen || screen.contains(node) || node.contains?.(screen)));
+      const relevantMutation = (record) => {
+        if (!screen) return true;
+        if (record.type === 'childList') {
+          if (touchesScreen(record.target)) return true;
+          return [...record.addedNodes, ...record.removedNodes].some((node) => node.nodeType === 1
+            && (touchesScreen(node) || node === fallback || node.contains(fallback) || fallback.contains(node)));
+        }
+        if (record.type === 'attributes') {
+          const target = record.target;
+          if (!(target instanceof Element)) return false;
+          if (structuralAttrs.includes(record.attributeName)) return touchesScreen(target);
+          if (record.attributeName !== 'class' && record.attributeName !== 'style') return false;
+          if (target === screen || target === fallback || fallback.contains(target)) return true;
+          if (target.contains(fallback) && target !== document.documentElement && target !== document.body) return true;
+          return Boolean(target.matches('[data-carousel],[data-carousel-segment]') && screen.contains(target));
+        }
+        return false;
+      };
+      const observer = new MutationObserver((records) => {
+        if (!records.some(relevantMutation)) return;
         origin.cancelled = true;
         observer.disconnect();
         if (origin.guardObserver === observer) origin.guardObserver = null;
