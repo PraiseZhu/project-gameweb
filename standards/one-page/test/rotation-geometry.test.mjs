@@ -160,7 +160,7 @@ test('按需解算：同树无关零矩阵与45°无尺寸非文本不阻断文�
     pairing: {}, inventories: { mobile: badChain } }), /旋转几何无效/);
 });
 
-test('allNodesOf 组件展开文本按实例 pageDesignBox 取锚点并保留角度', () => {
+test('组件展开文本缺真实 owner 关系必须具名失败且不生成旋转期望', () => {
   const angle = PI / 6;
   const linear = rot(angle);
   const local = placeBox({ x: 40, y: 40 }, 80, 24, linear);
@@ -179,16 +179,10 @@ test('allNodesOf 组件展开文本按实例 pageDesignBox 取锚点并保留角
       module: 'sec', designBox: local.box, pageDesignBox: actual.box, ancestors: [] },
   ];
   const viewport = { width: 300, height: 700 };
-  const scale = scaleFor('mobile', 750, 1624, viewport);
   const model = buildRotationExpectations({ inventory, end: 'mobile', metaNodes, assets: [], viewport });
-  const expected = model.byDom.get('comp-dom');
-  assert.ok(expected, '组件展开实例必须进入 D02 期望');
-  assert.equal(expected.mode, 'css');
-  const hand = actual.points.map((p) => ({ x: p.x * scale, y: p.y * scale }));
-  for (let i = 0; i < 4; i++) {
-    assert.ok(Math.abs(expected.corners[i].x - hand[i].x) < 1e-6);
-    assert.ok(Math.abs(expected.corners[i].y - hand[i].y) < 1e-6);
-  }
+  assert.ok(model.issues.some((item) => item.reason === 'instance-owner-relation-missing'));
+  assert.equal(model.byDom.size, 0, '无有效 owner 关系不得生成旋转证据');
+  assert.equal(model.claims.length, 0);
 });
 
 function makeExpandedFixture({ owners = ['ownerA', 'ownerB'], metaOwners = owners, pageBoxShift = 0,
@@ -542,7 +536,133 @@ test('auditBrowser D02 成功行带 rotationVerified 证据', { skip: skipWithou
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('D02 关系证据纯 Node 正反例：无关系/未确定/错集/去 hidden 均失败，未展开定义与正常正例不误报', () => {
+  const viewport = { width: 750, height: 1624 };
+  // 无 page 副本、无 sourceNodeId，同时去掉 hiddenOverlay，关系也全部缺失：仍须具名失败、无旋转证据
+  const noRelations = makeExpandedFixture({ owners: ['ownerA', 'ownerB'], metaOwners: ['ownerA', 'ownerB'], pageCopies: false });
+  noRelations.inventory.relations = [];
+  for (const row of noRelations.meta.nodes) if (row.scope === 'component-set:cs') delete row.hiddenOverlay;
+  const noRelationsModel = buildRotationExpectations({ inventory: noRelations.inventory, end: 'mobile',
+    metaNodes: noRelations.meta.nodes, assets: [], viewport });
+  assert.equal(noRelationsModel.claims.length, 0);
+  assert.equal(noRelationsModel.byDom.size, 0);
+  assert.ok(noRelationsModel.issues.some((item) => item.reason === 'instance-owner-relation-missing'));
+  assert.equal(noRelationsModel.issues.some((item) => item.reason === 'instance-overlay-missing'), false);
+  // 保留正确几何也必须失败且无 rotationVerified
+  const noGeometryEvidence = syntheticChecksAndDomFacts({ claims: [], byDom: noRelationsModel.byDom });
+  assert.equal(noGeometryEvidence.checks.length, 0);
+
+  // 同集关系全部未确定：不得当作有效 owner 关系
+  const undetermined = makeExpandedFixture({ owners: ['ownerA'], metaOwners: ['ownerA'], pageCopies: false });
+  for (const relation of undetermined.inventory.relations) relation.status = 'unknown';
+  const undeterminedModel = buildRotationExpectations({ inventory: undetermined.inventory, end: 'mobile',
+    metaNodes: undetermined.meta.nodes, assets: [], viewport });
+  assert.equal(undeterminedModel.claims.length, 0);
+  assert.equal(undeterminedModel.byDom.size, 0);
+  assert.ok(undeterminedModel.issues.some((item) => item.reason === 'instance-owner-relation-missing'));
+
+  // 其他集合有关系、本集合无有效关系：不可冒用
+  const otherSet = makeExpandedFixture({ owners: ['ownerA'], metaOwners: ['ownerA'], pageCopies: false });
+  otherSet.inventory.relations = [{ kind: 'instance-uses-variant', status: 'determined', evidence: 'test:other',
+    from: { id: 'ownerA', scope: 'page' }, to: { id: 'otherVariant', scope: 'component-set:other', componentSetId: 'other' } }];
+  otherSet.inventory.attachments.componentSets.push({ id: 'other', type: 'COMPONENT_SET', nodes: [
+    { id: 'other', scope: 'component-set:other', type: 'COMPONENT_SET', status: 'determined' },
+    { id: 'otherVariant', scope: 'component-set:other', type: 'COMPONENT', status: 'determined', parentId: 'other' },
+  ], variants: [{ id: 'otherVariant', name: 'State=on', nodes: [] }] });
+  const otherSetModel = buildRotationExpectations({ inventory: otherSet.inventory, end: 'mobile',
+    metaNodes: otherSet.meta.nodes, assets: [], viewport });
+  assert.equal(otherSetModel.claims.length, 0);
+  assert.equal(otherSetModel.byDom.size, 0);
+  assert.ok(otherSetModel.issues.some((item) => item.reason === 'instance-owner-relation-missing'));
+
+  // 同集但关系指向不存在的变体：不得冒用
+  const wrongSameSet = makeExpandedFixture({ owners: ['ownerA'], metaOwners: ['ownerA'], pageCopies: false });
+  wrongSameSet.inventory.relations = [{ kind: 'instance-uses-variant', status: 'determined', evidence: 'test:wrong',
+    from: { id: 'ownerA', scope: 'page' }, to: { id: 'missingVariant', scope: 'component-set:cs', componentSetId: 'cs' } }];
+  const wrongSameSetModel = buildRotationExpectations({ inventory: wrongSameSet.inventory, end: 'mobile',
+    metaNodes: wrongSameSet.meta.nodes, assets: [], viewport });
+  assert.equal(wrongSameSetModel.claims.length, 0);
+  assert.equal(wrongSameSetModel.byDom.size, 0);
+  assert.ok(wrongSameSetModel.issues.some((item) => item.reason === 'instance-owner-relation-missing'));
+
+  // 合法未展开定义（无实际 trace）不报 issue
+  const unexpanded = makeExpandedFixture({ owners: [], metaOwners: [], pageCopies: false });
+  unexpanded.meta.nodes = unexpanded.meta.nodes.filter((row) => row.role === 'sec');
+  const unexpandedModel = buildRotationExpectations({ inventory: unexpanded.inventory, end: 'mobile',
+    metaNodes: unexpanded.meta.nodes, assets: [], viewport });
+  assert.deepEqual(unexpandedModel.issues, []);
+  assert.equal(unexpandedModel.byDom.size, 0);
+  assert.equal(unexpandedModel.expectedTargets.length, 0);
+
+  // 正常 determined（无副本多 owner）正例仍通过
+  const normal = makeExpandedFixture({ owners: ['ownerA', 'ownerB'], metaOwners: ['ownerA', 'ownerB'], pageCopies: false });
+  const normalModel = buildRotationExpectations({ inventory: normal.inventory, end: 'mobile',
+    metaNodes: normal.meta.nodes, assets: [], viewport });
+  assert.deepEqual(normalModel.issues, []);
+  assert.equal(normalModel.claims.length, 2);
+  assert.equal(normalModel.byDom.size, 2);
+});
+
+test('modal 根证据纯 Node 正反例：缺根/空ID/歧义具名失败，伪造 measured.modalId 不可漏过', () => {
+  const stageBox = rect(0, 0, 750, 1334);
+  const modalBox = rect(0, 0, 750, 1334);
+  const angle = PI / 6, L = rot(angle);
+  const placed = placeBox({ x: 210, y: 460 }, 80, 24, L);
+  const modalScope = 'modal:modalRoot';
+  const inventory = {
+    nodes: [{ id: 'sec', scope: 'page', role: 'sec', type: 'FRAME', status: 'determined', label: '1',
+      parentId: null, ancestorIds: [], box: stageBox, pageBox: stageBox, parentBox: stageBox }],
+    attachments: { modals: [{ id: 'modalRoot', nodes: [
+      { id: 'modalRoot', scope: modalScope, role: 'modal', type: 'FRAME', status: 'determined',
+        parentId: null, ancestorIds: [], box: modalBox, pageBox: modalBox, parentBox: modalBox },
+      { id: 'modalText', scope: modalScope, role: 'copy', type: 'TEXT', status: 'determined',
+        parentId: 'modalRoot', ancestorIds: ['modalRoot'], localSize: { w: 80, h: 24 }, rotation: angle,
+        text: { characters: 'Hi', fontSize: 20, lineHeight: 24, fontFamily: 'Face', fontWeight: 400, color: { r: 1, g: 1, b: 1 } },
+        box: placed.box, pageBox: placed.box, parentBox: placed.box },
+    ] }] }, relations: [],
+  };
+  const viewport = { width: 320, height: 568 };
+  const screenRow = { end: 'mobile', scope: 'page', role: 'sec', nodeId: 'sec', domId: 'screen', module: null };
+  const rootRow = { end: 'mobile', scope: modalScope, role: 'modal', nodeId: 'modalRoot', domId: 'modal-dom', module: null, designBox: modalBox };
+  const childRow = { end: 'mobile', scope: modalScope, role: 'copy', nodeId: 'modalText', domId: 'modal-text', module: null, designBox: placed.box };
+
+  // 正常正例
+  const positive = buildRotationExpectations({ inventory, end: 'mobile', metaNodes: [screenRow, rootRow, childRow], assets: [], viewport });
+  assert.deepEqual(positive.issues, []);
+  const expected = positive.byDom.get('modal-text');
+  assert.ok(expected);
+  const goodGeometry = { localSize: { w: expected.size.w, h: expected.size.h }, linear: { ...expected.linear },
+    corners: expected.corners.map((point) => ({ ...point })), originKind: 'modal', modalId: 'modal-dom' };
+  assert.equal(judgeRotationGeometry(expected, goodGeometry).verdict, true);
+  // 伪造 modalId 或空 modalId 不可通过
+  assert.equal(judgeRotationGeometry(expected, { ...goodGeometry, modalId: 'forged' }).verdict, false);
+  assert.equal(judgeRotationGeometry(expected, { ...goodGeometry, modalId: '' }).verdict, false);
+  assert.equal(judgeRotationGeometry({ ...expected, modalDomId: null }, { ...goodGeometry, modalId: 'forged' }).verdict, false);
+  assert.equal(judgeRotationGeometry({ ...expected, modalDomId: '' }, { ...goodGeometry, modalId: '' }).verdict, false);
+
+  // 缺根 trace：保留子行 + 伪造 measured.modalId 也不能通过
+  const missingRoot = buildRotationExpectations({ inventory, end: 'mobile', metaNodes: [screenRow, childRow], assets: [], viewport });
+  assert.equal(missingRoot.byDom.size, 0);
+  assert.ok(missingRoot.issues.some((item) => item.reason === 'modal-root-trace-missing'));
+  const forged = judgeRotationGeometry({ ...expected, modalDomId: null }, { ...goodGeometry, modalId: 'forged-root' });
+  assert.equal(forged.verdict, false);
+  assert.equal(forged.detail.reason, 'modal-root-id-missing');
+
+  // 根 trace 空 domId：按缺失失败
+  const emptyRoot = buildRotationExpectations({ inventory, end: 'mobile',
+    metaNodes: [screenRow, { ...rootRow, domId: '   ' }, childRow], assets: [], viewport });
+  assert.equal(emptyRoot.byDom.size, 0);
+  assert.ok(emptyRoot.issues.some((item) => item.reason === 'modal-root-trace-missing'));
+
+  // 根 trace 歧义（两个根行）：具名歧义失败，无自证
+  const ambiguousRoot = buildRotationExpectations({ inventory, end: 'mobile',
+    metaNodes: [screenRow, rootRow, { ...rootRow, domId: 'modal-dom-2' }, childRow], assets: [], viewport });
+  assert.equal(ambiguousRoot.byDom.size, 0);
+  assert.ok(ambiguousRoot.issues.some((item) => item.reason === 'modal-root-trace-ambiguous'));
+});
+
 test('隐藏展开实例：默认隔离测量恢复 hidden，激活后实例对账仍通过'
+
 
 , { skip: skipWithoutPlaywright() }, async () => {
   const fixture = makeExpandedFixture({ owners: ['ownerA'], metaOwners: ['ownerA'] });

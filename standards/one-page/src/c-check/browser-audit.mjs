@@ -1553,13 +1553,24 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
       ...(set.nodes ?? []).filter((item) => item.type === 'COMPONENT').map((item) => item.id)]);
     variantsBySet.set(String(set.id), ids);
   }
+  const relationSetMatches = (relation, setId) => {
+    const to = relation?.to;
+    if (!to || relation?.status !== 'determined' || relation.kind !== 'instance-uses-variant') return false;
+    const scopeSet = typeof to.scope === 'string' && to.scope.startsWith('component-set:')
+      ? to.scope.slice('component-set:'.length) : null;
+    if (to.componentSetId !== undefined && to.componentSetId !== null && String(to.componentSetId) !== setId) return false;
+    if (scopeSet && scopeSet !== setId) return false;
+    if (String(to.componentSetId ?? '') !== setId && scopeSet !== setId) return false;
+    const variantIds = variantsBySet.get(setId);
+    return Boolean(variantIds && variantIds.has(to.id));
+  };
   const ownersBySet = new Map();
   for (const relation of relations) {
     const to = relation.to;
     if (!to) continue;
     const setId = to.componentSetId ?? (typeof to.scope === 'string' && to.scope.startsWith('component-set:')
       ? to.scope.slice('component-set:'.length) : null);
-    if (!setId) continue;
+    if (!setId || !relationSetMatches(relation, setId)) continue;
     const owner = byKey.get(geometryKey({ scope: relation.from?.scope ?? 'page', id: relation.from?.id }));
     if (!owner || owner.type !== 'INSTANCE') continue;
     const owners = ownersBySet.get(setId) ?? new Map();
@@ -1627,7 +1638,9 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
     if (!masterEntry?.transformed) return { source, claim: null, issues: [] };
     const setId = String(row.scope).slice('component-set:'.length);
     const relevantOwners = ownersBySet.get(setId);
-    if ((!relevantOwners || !relevantOwners.size) && !row.sourceNodeId) return { source, claim: null, issues: [] };
+    if (!relevantOwners || !relevantOwners.size) {
+      return { source, claim: null, issues: [issue(row, 'instance-owner-relation-missing', { setId })] };
+    }
     const issues = [];
     const addIssue = (reason, detail = {}) => issues.push(issue(row, reason, detail));
     const hidden = row.hiddenOverlay && typeof row.hiddenOverlay === 'object' ? row.hiddenOverlay : null;
@@ -1651,8 +1664,7 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
     let owner = null;
     if (ownerId) {
       const matchingRelations = relations.filter((relation) => relation.from?.id === ownerId
-        && variantIds.has(relation.to?.id)
-        && (relation.to?.componentSetId === setId || relation.to?.scope === row.scope));
+        && relationSetMatches(relation, setId));
       const scopes = [...new Set(matchingRelations.map((relation) => relation.from?.scope ?? 'page'))];
       const preferredScope = sourcePage?.scope && scopes.includes(sourcePage.scope) ? sourcePage.scope
         : scopes.includes('page') ? 'page' : scopes[0];
@@ -1783,7 +1795,9 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
     const source = byKey.get(key);
     if (!source || source.role === 'sec') return null;
     if (!isLiveText(source) || wholeAssetBakes(source)) return null;
+    const componentScope = typeof row.scope === 'string' && row.scope.startsWith('component-set:');
     const claim = claimByDom.get(row.domId) ?? null;
+    if (componentScope && !claim) return null;
     const modalScope = typeof row.scope === 'string' && row.scope.startsWith('modal:');
     let box = null;
     let linear = null;
@@ -1814,17 +1828,29 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
     let scale, origin, screenBox, screenId, screenDomId = null, originKind = null, modalDomId = null, coordinateKind = 'screen';
     if (modalScope && !claim) {
       const modalRoot = findModalRoot(source);
-      const rootBox = modalRoot ? (modalRoot.pageBox ?? modalRoot.box) : null;
+      if (!modalRoot) {
+        issues.push(issue(row, 'modal-root-missing', { scope: row.scope }));
+        return null;
+      }
+      const rootMetas = endMeta.filter((item) => (item.scope ?? 'page') === (source.scope ?? 'page')
+        && item.role === 'modal' && item.nodeId === modalRoot.id);
+      const nonEmpty = rootMetas.filter((item) => typeof item.domId === 'string' && item.domId.trim().length > 0);
+      const uniqueDomIds = new Set(nonEmpty.map((item) => item.domId));
+      if (rootMetas.length !== 1 || nonEmpty.length !== 1 || uniqueDomIds.size !== 1) {
+        issues.push(issue(row, nonEmpty.length === 0 ? 'modal-root-trace-missing' : 'modal-root-trace-ambiguous',
+          { scope: row.scope, rootId: modalRoot.id, rootTraceCount: rootMetas.length }));
+        return null;
+      }
+      const rootBox = modalRoot.pageBox ?? modalRoot.box;
       const stageBox = stageScreen?.box ?? stageScreen?.pageBox;
-      if (!modalRoot || !rootBox || !stageBox) return null;
+      if (!rootBox || !stageBox) return null;
       scale = viewportScale({ end, designBox: stageBox, box: stageBox }, viewport);
       origin = { x: Number.isFinite(rootBox.x) ? rootBox.x : 0, y: Number.isFinite(rootBox.y) ? rootBox.y : 0 };
       screenBox = rootBox;
       screenId = modalRoot.id;
       coordinateKind = 'modal';
       originKind = 'modal';
-      const modalMeta = endMeta.find((item) => (item.scope ?? 'page') === source.scope && item.role === 'modal' && item.nodeId === modalRoot.id);
-      modalDomId = modalMeta?.domId ?? null;
+      modalDomId = nonEmpty[0].domId;
     } else {
       const screen = findScreenForRow(row, source);
       screenBox = screen?.pageBox ?? screen?.box;
@@ -1908,7 +1934,17 @@ export function judgeRotationGeometry(expected, measured) {
     return { verdict: false, detail: { mode: expected.mode, reason: 'origin-kind-mismatch',
       expectedOriginKind: expected.originKind, measuredOriginKind: measured.originKind ?? null } };
   }
-  if (expected.modalDomId && measured.modalId !== expected.modalDomId) {
+  const modalExpected = expected.originKind === 'modal' || expected.coordinateKind === 'modal';
+  if (modalExpected) {
+    if (typeof expected.modalDomId !== 'string' || !expected.modalDomId.trim()) {
+      return { verdict: false, detail: { mode: expected.mode, reason: 'modal-root-id-missing',
+        expectedModalDomId: expected.modalDomId ?? null } };
+    }
+    if (typeof measured.modalId !== 'string' || !measured.modalId.trim() || measured.modalId !== expected.modalDomId) {
+      return { verdict: false, detail: { mode: expected.mode, reason: 'modal-root-mismatch',
+        expectedModalDomId: expected.modalDomId, measuredModalId: measured.modalId ?? null } };
+    }
+  } else if (expected.modalDomId && measured.modalId !== expected.modalDomId) {
     return { verdict: false, detail: { mode: expected.mode, reason: 'modal-root-mismatch',
       expectedModalDomId: expected.modalDomId, measuredModalId: measured.modalId ?? null } };
   }
