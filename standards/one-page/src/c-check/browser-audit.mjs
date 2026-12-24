@@ -2120,11 +2120,38 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
     const allPotentialOwners = potentialOwners ? [...potentialOwners.values()] : [];
     const potentialModuleOwners = allPotentialOwners.filter(moduleFilter);
     const scopedPotentialOwners = row.module && potentialModuleOwners.length ? potentialModuleOwners : allPotentialOwners;
-    const ownerHasRotation = [...scopedOwners, ...scopedPotentialOwners].some((owner) => {
-      const ownerEntry = index.get(geometryKey(owner));
-      return ownerEntry?.transformed && !isIdentityLinear(ownerEntry.linear);
-    });
-    if (!masterEntry?.transformed && !ownerHasRotation) return { source, claim: null, issues: [] };
+    // 预判该目标是否属于旋转投影：按真实 occurrence 世界变换/投影区分，
+    // 不能用同集任意 owner 一票通过（会误标无旋转兄弟），也不能仅看 trace 字段（删/伪造会漏检）。
+    if (!masterEntry?.transformed) {
+      const rotationCandidates = [...new Set([...scopedOwners, ...scopedPotentialOwners])];
+      const occurrenceStates = [];
+      for (const candidateOwner of rotationCandidates) {
+        const ownerEntry = index.get(geometryKey(candidateOwner));
+        const directRotated = Boolean(ownerEntry?.transformed && !isIdentityLinear(ownerEntry.linear));
+        const occurrences = occurrencesForOwner(candidateOwner);
+        if (!occurrences.length) {
+          occurrenceStates.push({ owner: candidateOwner, occurrence: null, transformed: directRotated });
+          continue;
+        }
+        for (const occurrence of occurrences) {
+          occurrenceStates.push({ owner: candidateOwner, occurrence,
+            transformed: Boolean(occurrence.transformed) || directRotated });
+        }
+      }
+      const rotated = occurrenceStates.filter((item) => item.transformed);
+      const unrotated = occurrenceStates.filter((item) => !item.transformed);
+      if (!rotated.length) return { source, claim: null, issues: [] };
+      if (unrotated.length) {
+        const rotatedDomIds = new Set(rotated.filter((item) => item.occurrence)
+          .map((item) => expectedStateDomId(source, item.occurrence)));
+        const unrotatedDomIds = new Set(unrotated.filter((item) => item.occurrence)
+          .map((item) => expectedStateDomId(source, item.occurrence)));
+        const rowDomId = typeof row.domId === 'string' ? row.domId : null;
+        if (rowDomId && unrotatedDomIds.has(rowDomId) && !rotatedDomIds.has(rowDomId)) {
+          return { source, claim: null, issues: [] };
+        }
+      }
+    }
     const issues = [];
     const addIssue = (reason, detail = {}) => issues.push(issue(row, reason, detail));
     if (!relevantOwners || !relevantOwners.size) {

@@ -815,11 +815,11 @@ function makeDeclaredListFixture() {
 
 function makeNestedStateFixture({ outerOwners = ['ownerOuter'], declaration = 'nested', mirrorHost = false,
   mirrorBindings = false, mirrorAction = false, innerRelationStatus = 'determined',
-  mirrorText = false, modal = false } = {}) {
+  mirrorText = false, modal = false, innerRotation = PI / 6 } = {}) {
   const ownerScope = modal ? 'modal:modalRoot' : 'page';
   const ownerParent = modal ? 'modalRoot' : 'sec';
   const ownerAncestors = modal ? ['modalRoot'] : ['sec'];
-  const angle = PI / 6, L = rot(angle);
+  const angle = innerRotation, L = rot(angle);
   const sec = { id: 'sec', scope: 'page', role: 'sec', type: 'FRAME', name: 'sec/1', label: '1', status: 'determined',
     parentId: null, ancestorIds: [], box: rect(0, 0, 750, 1624), pageBox: rect(0, 0, 750, 1624), parentBox: rect(0, 0, 750, 1624) };
   const outerVariantBox = rect(20, 20, 220, 140);
@@ -3127,4 +3127,239 @@ test('state 宿主真实 DOM 语义 Chromium：双面/祖先隐藏/嵌套/激活
     assert.deepEqual(verdict.failures, []);
     assert.equal(facts.every((fact) => fact.state.hostVisible === false), true);
   });
+});
+
+function buildNestedZeroChildFixture({ outerOwners = ['ownerOuter'], rotations = [0.2], mirrorText = false,
+  modal = false, declaration = 'nested', mirrorHost = false, mirrorBindings = false, mirrorAction = false } = {}) {
+  const fixture = makeNestedStateFixture({ outerOwners, declaration, mirrorText, modal,
+    innerRotation: 0, mirrorHost, mirrorBindings, mirrorAction });
+  const allModals = fixture.inventory.attachments.modals?.[0]?.nodes ?? [];
+  const allNodes = [...fixture.inventory.nodes, ...allModals];
+  for (const ownerId of outerOwners) {
+    const ownerNode = allNodes.find((node) => node.id === ownerId);
+    ownerNode.rotation = rotations[outerOwners.indexOf(ownerId)];
+    ownerNode.localSize = { w: 200, h: 120 };
+  }
+  const expectedFor = (ownerId, face) => {
+    const idx = outerOwners.indexOf(ownerId);
+    const r = rotations[idx];
+    const ownerNode = allNodes.find((node) => node.id === ownerId);
+    const ownerBox = rect(400 + idx * 260, 500, 200, 120);
+    const Wowner = handWorld(ownerNode, r);
+    const WouterVariant = handTranslate(20, 20);
+    const WnestedSource = handTranslate(60, 50);
+    const Whost = handMul(Wowner, handMul(handInv(WouterVariant), WnestedSource));
+    const info = fixture.textData.get(face);
+    const WinnerVariant = handTranslate(info.variantBox.x, info.variantBox.y);
+    const Wmaster = handWorld({ pageBox: info.placed.box, localSize: { w: 80, h: 24 } }, 0);
+    const T = handMul(Whost, handMul(handInv(WinnerVariant), Wmaster));
+    const corners = [[0, 0], [80, 0], [80, 24], [0, 24]].map(([u, v]) => handApply(T, u, v));
+    const xs = corners.map((point) => point.x), ys = corners.map((point) => point.y);
+    const box = { x: Math.min(...xs), y: Math.min(...ys), w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys) };
+    const center = handApply(T, 40, 12);
+    const domOrigin = { x: ownerBox.x + (60 - 20), y: ownerBox.y + (50 - 20) };
+    return { ownerId, face, r, T, corners, box, center, domOrigin, ownerBox };
+  };
+  if (mirrorText) {
+    for (const ownerId of outerOwners) {
+      for (const face of ['on', 'off']) {
+        const exp = expectedFor(ownerId, face);
+        const info = fixture.textData.get(face);
+        const mirror = allNodes.find((node) => node.id === 'I' + ownerId + ';hostNested;' + info.textId);
+        assert.ok(mirror);
+        mirror.box = { ...exp.box }; mirror.pageBox = { ...exp.box };
+        mirror.localSize = { w: 80, h: 24 };
+        mirror.rotation = 0;
+        mirror.parentBox = relativeBox(exp.box, exp.ownerBox);
+      }
+    }
+  }
+  return { fixture, expectedFor };
+}
+
+test('修前反例3b 嵌套外层旋转子0 正例与 CSS/trace/D02', () => {
+  const viewport = { width: 750, height: 1624 };
+  const cases = [
+    { name: 'page 单投影无镜像 +0.2', outerOwners: ['ownerOuter'], rotations: [0.2], mirrorText: false },
+    { name: 'page 单投影有镜像 -0.2', outerOwners: ['ownerOuter'], rotations: [-0.2], mirrorText: true },
+    { name: 'page 混合双投影 0.2/0', outerOwners: ['ownerOuter', 'ownerOuterB'], rotations: [0.2, 0], mirrorText: false, mixed: true },
+    { name: 'modal 单投影无镜像 +0.2', outerOwners: ['ownerOuter'], rotations: [0.2], mirrorText: false, modal: true },
+    { name: 'modal 单投影有镜像 -0.2', outerOwners: ['ownerOuter'], rotations: [-0.2], mirrorText: true, modal: true },
+  ];
+  for (const spec of cases) {
+    const { fixture, expectedFor } = buildNestedZeroChildFixture(spec);
+    const built = buildPage({ baseLanguage: 'cn', ends: ['mobile'], manifest: { fonts: [font], assets: [] }, pairing: {},
+      inventories: { mobile: fixture.inventory }, dataContract: fixture.dataContract });
+    const model = buildRotationExpectations({ inventory: fixture.inventory, end: 'mobile',
+      metaNodes: built.trace.nodes, assets: [], viewport, baseLanguage: 'cn', dataContract: fixture.dataContract });
+    const rotatedIds = spec.outerOwners.filter((_, index) => spec.rotations[index] !== 0);
+    assert.deepEqual(model.issues, [], spec.name);
+    assert.equal(model.claims.length, rotatedIds.length * 2, spec.name);
+    assert.equal(model.expectedTargets.filter((target) => target.mode === 'state').length, rotatedIds.length * 2, spec.name);
+    assert.ok(model.claims.every((claim) => model.expectedTargets.some((target) => target.key === claim.pageKey && target.mode === 'state')), spec.name);
+    const css = built.files['css/mobile.css'] + '\n' + built.files['css/styles.css'];
+    for (const claim of model.claims) {
+      const outerOwnerId = spec.outerOwners.find((id) => {
+        const ownerNode = [...fixture.inventory.nodes, ...(fixture.inventory.attachments.modals?.[0]?.nodes ?? [])]
+          .find((node) => node.id === id);
+        return claim.ownerId === id
+          || (claim.pageNodeId && claim.pageNodeId.startsWith('I' + id + ';'))
+          || (ownerNode && claim.ownerDomId && claim.ownerDomId.endsWith('-' + testSlug('mobile', ownerNode)));
+      });
+      assert.ok(outerOwnerId && rotatedIds.includes(outerOwnerId), spec.name + ' claim 只能落在实际旋转投影');
+      const exp = expectedFor(outerOwnerId, claim.stateFaceValue);
+      assert.equal(claim.ownerRotated, true, spec.name + ' ownerRotated');
+      assert.ok(['x', 'y', 'w', 'h'].every((side) => Math.abs(claim.sourceBox[side] - exp.box[side]) < 0.01), spec.name + ' sourceBox');
+      for (const key of ['a', 'b', 'c', 'd']) assert.ok(Math.abs(claim.linear[key] - exp.T[key]) < 1e-6, spec.name + ' linear ' + key);
+      const trace = built.trace.nodes.find((row) => row.domId === claim.domId);
+      assert.ok(trace, spec.name + ' trace');
+      assert.ok(['x', 'y', 'w', 'h'].every((side) => Math.abs(trace.pageDesignBox[side] - exp.box[side]) < 0.05), spec.name + ' trace box');
+      const rule = [...css.matchAll(new RegExp('\\.' + claim.domId + '\\{([^}]*)\\}', 'g'))].map((match) => match[1]).join(';');
+      const matrix = rule.match(/transform:matrix\(([^)]+)\)/);
+      assert.ok(matrix, spec.name + ' CSS matrix');
+      const [a, b, c, d] = matrix[1].split(',').map(Number);
+      assert.ok(Math.abs(a - exp.T.a) < 1e-5 && Math.abs(b - exp.T.b) < 1e-5
+        && Math.abs(c - exp.T.c) < 1e-5 && Math.abs(d - exp.T.d) < 1e-5, spec.name + ' CSS 矩阵不得漏转/双转');
+      const left = rule.match(/--left:([-0-9.eE]+)rem/);
+      const top = rule.match(/--top:([-0-9.eE]+)rem/);
+      assert.ok(left && top, spec.name + ' CSS left/top');
+      assert.ok(Math.abs(Number(left[1]) * 200 - (exp.T.e - exp.domOrigin.x)) < 0.05, spec.name + ' CSS left');
+      assert.ok(Math.abs(Number(top[1]) * 200 - (exp.T.f - exp.domOrigin.y)) < 0.05, spec.name + ' CSS top');
+      const expected = model.byDom.get(claim.domId);
+      assert.ok(expected, spec.name + ' byDom');
+      assert.equal(expected.originKind, spec.modal ? 'modal' : 'screen');
+      assert.equal(expected.scale, 1);
+      for (let i = 0; i < 4; i++) {
+        assert.ok(Math.abs(expected.corners[i].x - exp.corners[i].x) < 0.05
+          && Math.abs(expected.corners[i].y - exp.corners[i].y) < 0.05, spec.name + ' 有序四角 ' + i);
+      }
+      const centerX = (expected.corners[0].x + expected.corners[2].x) / 2;
+      const centerY = (expected.corners[0].y + expected.corners[2].y) / 2;
+      assert.ok(Math.abs(centerX - exp.center.x) < 0.05 && Math.abs(centerY - exp.center.y) < 0.05, spec.name + ' 中心');
+      if (spec.mirrorText) assert.ok(claim.pageNodeId && claim.pageNodeId.startsWith('I' + outerOwnerId + ';hostNested;'));
+      else assert.equal(claim.pageNodeId, null);
+    }
+    if (spec.mixed) {
+      const rotatedOwner = [...fixture.inventory.nodes].find((node) => node.id === spec.outerOwners[0]);
+      const unrotatedOwner = [...fixture.inventory.nodes].find((node) => node.id === spec.outerOwners[1]);
+      assert.ok(model.claims.every((claim) => claim.ownerDomId.endsWith('-' + testSlug('mobile', rotatedOwner))));
+      const unrotatedSuffix = '-' + testSlug('mobile', unrotatedOwner);
+      const unrotatedRows = built.trace.nodes.filter((row) => row.scope === 'component-set:csInner'
+        && row.nodeId.startsWith('inner') && String(row.domId).endsWith(unrotatedSuffix));
+      assert.ok(unrotatedRows.length > 0, '存在同集无旋转投影的 trace 行');
+      assert.ok(unrotatedRows.every((row) => !model.claims.some((claim) => claim.domId === row.domId)), '无旋转兄弟不得被标为旋转认领');
+      assert.ok(unrotatedRows.every((row) => !model.byDom.has(row.domId)), '无旋转兄弟不得进入 byDom');
+      assert.ok(unrotatedRows.every((row) => !model.issues.some((item) => item.domId === row.domId)), '无旋转兄弟不得误报 issue');
+    }
+    if (spec.name === 'page 单投影无镜像 +0.2') {
+      const expected = model.byDom.get(model.claims[0].domId);
+      const exp = expectedFor(spec.outerOwners[0], model.claims[0].stateFaceValue);
+      const measured = (linear) => {
+        const corners = [[0, 0], [80, 0], [80, 24], [0, 24]].map(([u, v]) => {
+          const dx = u - 40, dy = v - 12;
+          return { x: exp.center.x + linear.a * dx + linear.c * dy, y: exp.center.y + linear.b * dx + linear.d * dy };
+        });
+        return { localSize: { w: 80, h: 24 }, linear, corners, originKind: 'screen', sectionId: expected.screenDomId, visible: true };
+      };
+      assert.equal(judgeRotationGeometry(expected, measured(rot(0))).verdict, false, '漏外层旋转必须红');
+      assert.equal(judgeRotationGeometry(expected, measured(rot(0.4))).verdict, false, '双转外层旋转必须红');
+    }
+  }
+});
+
+test('修前反例3b 嵌套外层旋转子0 删关系/丢行/伪造trace 反例', () => {
+  const viewport = { width: 750, height: 1624 };
+  const builtCase = buildNestedZeroChildFixture({ outerOwners: ['ownerOuter'], rotations: [0.2] });
+  const built = buildPage({ baseLanguage: 'cn', ends: ['mobile'], manifest: { fonts: [font], assets: [] }, pairing: {},
+    inventories: { mobile: builtCase.fixture.inventory }, dataContract: builtCase.fixture.dataContract });
+  const positive = buildRotationExpectations({ inventory: builtCase.fixture.inventory, end: 'mobile',
+    metaNodes: built.trace.nodes, assets: [], viewport, baseLanguage: 'cn', dataContract: builtCase.fixture.dataContract });
+  assert.deepEqual(positive.issues, []);
+  assert.equal(positive.claims.length, 2);
+  // 丢行 -> expectedTargets 仍留未认领目标
+  const dropId = positive.claims.find((claim) => claim.stateFaceValue === 'off').domId;
+  const droppedMeta = JSON.parse(JSON.stringify(built.trace.nodes)).filter((row) => row.domId !== dropId);
+  const dropped = buildRotationExpectations({ inventory: builtCase.fixture.inventory, end: 'mobile',
+    metaNodes: droppedMeta, assets: [], viewport, baseLanguage: 'cn', dataContract: builtCase.fixture.dataContract });
+  assert.equal(dropped.claims.length, 1);
+  assert.ok(dropped.expectedTargets.some((target) => target.mode === 'state'
+    && !dropped.claims.some((claim) => claim.pageKey === target.key)), '丢行必须留缺目标');
+  // 伪造 trace 字段（框/domId）：不得因伪造字段漏检
+  const forgedBoxMeta = JSON.parse(JSON.stringify(built.trace.nodes));
+  forgedBoxMeta.find((row) => row.domId === positive.claims[0].domId).pageDesignBox.x += 13;
+  const forgedBox = buildRotationExpectations({ inventory: builtCase.fixture.inventory, end: 'mobile',
+    metaNodes: forgedBoxMeta, assets: [], viewport, baseLanguage: 'cn', dataContract: builtCase.fixture.dataContract });
+  assert.equal(forgedBox.claims.some((claim) => claim.domId === positive.claims[0].domId), false);
+  assert.ok(forgedBox.issues.some((item) => item.reason === 'instance-pagebox-mismatch'));
+  const forgedDomMeta = JSON.parse(JSON.stringify(built.trace.nodes));
+  forgedDomMeta.find((row) => row.domId === positive.claims[0].domId).domId = 'forged-dom-id';
+  const forgedDom = buildRotationExpectations({ inventory: builtCase.fixture.inventory, end: 'mobile',
+    metaNodes: forgedDomMeta, assets: [], viewport, baseLanguage: 'cn', dataContract: builtCase.fixture.dataContract });
+  assert.ok(forgedDom.issues.length > 0, '伪造 trace domId 不得漏检');
+  assert.ok(forgedDom.expectedTargets.some((target) => target.mode === 'state'
+    && !forgedDom.claims.some((claim) => claim.pageKey === target.key)));
+  // 删关系拒绝：非声明式（binding/action）路径保留旧具名 relation-missing，不因子0提前返回
+  const legacyFixture = buildNestedZeroChildFixture({ outerOwners: ['ownerOuter'], rotations: [0.2],
+    declaration: null, mirrorHost: true, mirrorAction: true });
+  const legacyBuilt = buildPage({ baseLanguage: 'cn', ends: ['mobile'], manifest: { fonts: [font], assets: [] }, pairing: {},
+    inventories: { mobile: legacyFixture.fixture.inventory } });
+  const legacyLoose = JSON.parse(JSON.stringify(legacyFixture.fixture.inventory));
+  for (const relation of legacyLoose.relations) if (relation.from.id === 'hostNested') relation.status = 'unknown';
+  const looseModel = buildRotationExpectations({ inventory: legacyLoose, end: 'mobile',
+    metaNodes: legacyBuilt.trace.nodes, assets: [], viewport, baseLanguage: 'cn' });
+  assert.equal(looseModel.claims.length, 0);
+  assert.ok(looseModel.issues.some((item) => item.reason === 'instance-owner-relation-missing'), JSON.stringify(looseModel.issues));
+  assert.ok(looseModel.expectedTargets.some((target) => target.nodeId.includes('innerOn') || target.nodeId.includes('innerOff')));
+});
+
+test('state 嵌套外层旋转子0 Chromium 实测：page/modal 四角、隔离与错转反例', { skip: skipWithoutPlaywright() }, async () => {
+  const viewport = { width: 750, height: 1624 };
+  const cases = [
+    { name: 'page 无镜像 +0.2', outerOwners: ['ownerOuter'], rotations: [0.2], mirrorText: false, modal: false },
+    { name: 'modal 有镜像 -0.2', outerOwners: ['ownerOuter'], rotations: [-0.2], mirrorText: true, modal: true },
+  ];
+  for (const spec of cases) {
+    const { fixture, expectedFor } = buildNestedZeroChildFixture(spec);
+    const built = buildPage({ baseLanguage: 'cn', ends: ['mobile'], manifest: { fonts: [font], assets: [] }, pairing: {},
+      inventories: { mobile: fixture.inventory }, dataContract: fixture.dataContract });
+    const meta = { baseLanguage: 'cn', ends: ['mobile'], nodes: built.trace.nodes, tabBindings: [] };
+    const model = buildRotationExpectations({ inventory: fixture.inventory, end: 'mobile',
+      metaNodes: built.trace.nodes, assets: [], viewport, baseLanguage: 'cn', dataContract: fixture.dataContract });
+    assert.deepEqual(model.issues, [], spec.name);
+    assert.equal(model.claims.length, 2, spec.name);
+    await withPage(built, viewport, async (page) => {
+      const inspect = async () => {
+        const checks = await contentChecks(page, meta, 'mobile');
+        const facts = await collectRotationClaimDomFacts(page, model.claims);
+        return { checks, facts, verdict: judgeRotationInstanceClaims({ model, checks, domFacts: facts }) };
+      };
+      const out = await inspect();
+      assert.deepEqual(out.verdict.failures, [], spec.name);
+      assert.equal(out.verdict.validPageKeys.size, 2, spec.name);
+      for (const claim of model.claims) {
+        const expected = model.byDom.get(claim.domId);
+        const row = out.checks.find((item) => item.id === claim.domId);
+        assert.ok(row?.geometry, spec.name + ' geometry');
+        assert.equal(judgeRotationGeometry(expected, row.geometry).verdict, true, spec.name + ' judge');
+        const exp = expectedFor(spec.outerOwners[0], claim.stateFaceValue);
+        for (let index = 0; index < 4; index++) {
+          assert.ok(Math.abs(row.geometry.corners[index].x - exp.corners[index].x) < 0.5
+            && Math.abs(row.geometry.corners[index].y - exp.corners[index].y) < 0.5, spec.name + ' 实测四角 ' + index);
+        }
+      }
+      // 错转反例：取消首行矩阵必须红，恢复后重新通过
+      const target = model.claims[0];
+      const originalTransform = await page.evaluate((id) => {
+        const node = document.getElementById(id);
+        const original = node.style.transform;
+        node.style.transform = 'none';
+        return original;
+      }, target.domId);
+      const bad = await inspect();
+      assert.ok(bad.verdict.failures.some((item) => item.reason === 'instance-geometry-evidence'), spec.name + ' 错转必须红');
+      await page.evaluate(({ id, transform }) => { document.getElementById(id).style.transform = transform; }, { id: target.domId, transform: originalTransform });
+      const restored = await inspect();
+      assert.deepEqual(restored.verdict.failures, [], spec.name + ' 恢复后通过');
+    });
+  }
 });
