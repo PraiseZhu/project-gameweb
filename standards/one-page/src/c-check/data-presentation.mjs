@@ -1,3 +1,6 @@
+import { auditExpectedIndicators, buildIndicatorExpectation } from './indicator-audit.mjs';
+import { inspectIndicatorState } from './indicator-audit.mjs';
+
 export function dataValue(value, path, rowIndex, owner) {
   if (!Array.isArray(path)) return undefined;
   return path.reduce((item, token) => {
@@ -104,8 +107,11 @@ export async function auditDataPresentation({ page, context, end, config, sample
     add('D09', row.id + ':presentation:' + sample.id, row.ok, row);
     if (row.pageCount > 1 && row.ok) {
       if (enter) await enter(row.owner);
-      for (const fact of await auditIndicators(page,row.owner)) add('D08',fact.id+':indicator:'+sample.id,fact.ok,fact);
-      const swipe = await auditTouchPages(page, context, row);
+      const paging = config?.bindings?.[row.owner]?.pagination;
+      const expected = paging?.kind === 'panels' && Array.isArray(paging.panels) && paging.panels.length > 1
+        ? buildIndicatorExpectation({ meta, config, end, owner: row.owner }) : null;
+      for (const fact of await auditIndicators(page,row.owner,expected)) add('D08',fact.id+':indicator:'+sample.id,fact.ok,fact);
+      const swipe = await auditTouchPages(page, context, row, expected);
       add('D08', row.owner + ':touch:' + sample.id, swipe.ok, swipe);
       if (swipe.clicks.length) add('D08', row.owner + ':drag-click:' + sample.id, swipe.clicks.every(Boolean), { prevented: swipe.clicks });
       if (swipe.roundtrip) add('D07', row.owner + ':state-roundtrip:' + sample.id, swipe.roundtrip.ok, swipe.roundtrip);
@@ -113,7 +119,8 @@ export async function auditDataPresentation({ page, context, end, config, sample
   }
 }
 
-export async function auditIndicators(page, owner) {
+export async function auditIndicators(page, owner, expected = null) {
+  if (expected) return await auditExpectedIndicators(page, owner, expected);
   const live = page.locator('.is-current [data-carousel-page][data-carousel-target="' + owner
     + '"]:visible:not([inert] *)');
   const snapshot = () => live.evaluateAll(nodes => nodes.map(node => ({
@@ -146,7 +153,7 @@ export async function auditIndicators(page, owner) {
   return [...Map.groupBy(results,row => row.id)].map(([id,steps]) => ({id,steps,ok:steps.every(step => step.ok)}));
 }
 
-export async function auditTouchPages(page, context, row) {
+export async function auditTouchPages(page, context, row, indicatorExpected = null) {
   const owner = page.locator('#' + row.owner);
   const box = await owner.boundingBox();
   if (!box || box.width < 64) return { ok: false, reason: '轮播无可滑动区域', clicks: [] };
@@ -225,7 +232,10 @@ export async function auditTouchPages(page, context, row) {
       await page.locator('#' + row.id + ' [data-moving-track]').first().waitFor({ state: 'detached' });
       const actual = await active();
       const stayed = await page.locator('#' + screen).evaluate((node) => node.classList.contains('is-current'));
-      steps.push({ expected, actual, early, track, travel, stayed, ok: stayed && early === 0 && track === 1 && travel?.ok && JSON.stringify(actual) === JSON.stringify(expected) });
+      const indicator = indicatorExpected ? await inspectIndicatorState(page, row.owner, indicatorExpected, { panelIndex: expectedPage }) : null;
+      steps.push({ expected, actual, early, track, travel, stayed, indicator,
+        ok: stayed && early === 0 && track === 1 && travel?.ok && JSON.stringify(actual) === JSON.stringify(expected)
+          && (!indicator || indicator.ok) });
       if (index === row.pageCount - 1 && expected.length && JSON.stringify(actual) === JSON.stringify(expected)) {
         const paired = await owner.evaluate((node) => [...document.querySelectorAll('[data-carousel]')].find((other) => other !== node
           && other.closest('[data-device]') !== node.closest('[data-device]') && other.dataset.carousel === node.dataset.carousel)?.id);
@@ -241,12 +251,15 @@ export async function auditTouchPages(page, context, row) {
           await page.setViewportSize(viewport);
           await owner.waitFor({ state: 'visible' });
           const restored = await active();
-          roundtrip = { anchor, peerHasAnchor, restored, expected, ok: Boolean(anchor) && peerHasAnchor && JSON.stringify(restored) === JSON.stringify(expected) };
+          const indicator = indicatorExpected ? await inspectIndicatorState(page, row.owner, indicatorExpected, { panelIndex: expectedPage }) : null;
+          roundtrip = { anchor, peerHasAnchor, restored, expected, indicator,
+            ok: Boolean(anchor) && peerHasAnchor && JSON.stringify(restored) === JSON.stringify(expected)
+              && (!indicator || indicator.ok) };
         }
       }
     }
   } finally { await session.detach(); }
   const clicks = control ? await page.evaluate(() => window.c3DragClicks) : [];
   if (control && clicks.length !== steps.length) clicks.push(false);
-  return { ok: vertical.ok && steps.every((step) => step.ok), steps, clicks, roundtrip, vertical };
+  return { ok: vertical.ok && steps.every((step) => step.ok) && (!roundtrip || roundtrip.ok), steps, clicks, roundtrip, vertical };
 }

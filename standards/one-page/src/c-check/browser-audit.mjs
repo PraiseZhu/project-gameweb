@@ -5,6 +5,7 @@ import { createSafeStaticServer } from '../../../stop1-figma-pixel/tool/src/safe
 import { launchChromium, resolveModule } from '../../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
 import { observed, finding, usesData } from './static-audit.mjs';
 import { auditDataPresentation, auditIndicators, auditTouchPages, dataValue } from './data-presentation.mjs';
+import { buildIndicatorExpectation } from './indicator-audit.mjs';
 import { allNodesOf } from '../../../figma-naming/tool/src/inventory.mjs';
 import { scaledRect } from './pixel-scope.mjs';
 import { viewportRail } from '../viewport-layout.mjs';
@@ -1251,8 +1252,10 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
       add('D08', screen.domId + ':' + id + ':drag', hit.ok && JSON.stringify(after) === JSON.stringify(expected), { hit, expected, after });
       if (paging.panels?.length > 1 && !meta.nodes.some((row) => row.panelState?.owner === id)) {
         await readyForCapture(page,idSelector(screen.domId));
-        const swipe = await auditTouchPages(page,page.context(),{ owner:id,id,ids:panels,perPage:size,pageCount:count });
-        for (const fact of await auditIndicators(page,id)) add('D08',fact.id+':indicator:initial',fact.ok,fact);
+        const expected = paging.kind === 'panels' && Array.isArray(paging.panels) && paging.panels.length > 1
+          ? buildIndicatorExpectation({ meta, config, end, owner: id }) : null;
+        const swipe = await auditTouchPages(page,page.context(),{ owner:id,id,ids:panels,perPage:size,pageCount:count },expected);
+        for (const fact of await auditIndicators(page,id,expected)) add('D08',fact.id+':indicator:initial',fact.ok,fact);
         add('D08', id + ':touch:@initial',swipe.ok,swipe);
       }
     }
@@ -4204,12 +4207,18 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
               const fact=await observeIndicatorCount(page,owner,segments.map(row=>({domId:row.domId,ind:'segment'})),pages);
               add('D08',owner+':indicator-count:'+reference.caseId,fact.ok,fact);
             }
-            const owners = await page.locator(idSelector(state) + ' [data-ind-for]:visible:not([inert] *)')
-              .evaluateAll(nodes => [...new Set(nodes.filter(node => node.hasAttribute('data-carousel-segment'))
-                .map(node => node.dataset.indFor))]);
+            const ownerRows = meta.nodes.filter(row => row.end === reference.end
+              && (!row.module || row.module === reference.nodeId)
+              && row.indicator?.segment && row.indicator.mode === 'interactive' && row.indicator.owner);
+            const owners = [...new Set(ownerRows.map(row => row.indicator.owner))];
             if (owners.length && touchProof) await page.waitForTimeout(350);
-            for (const owner of owners) for (const fact of await auditIndicators(page,owner)) {
-              add('D08',fact.id+':indicator:'+reference.caseId,fact.ok,fact);
+            for (const owner of owners) {
+              const pages = config.bindings[owner]?.pagination?.panels?.length ?? 0;
+              if (pages <= 1) continue;
+              const expectation = buildIndicatorExpectation({ meta, config, end: reference.end, owner });
+              for (const fact of await auditIndicators(page,owner,expectation)) {
+                add('D08',fact.id+':indicator:'+reference.caseId,fact.ok,fact);
+              }
             }
           }
           const host = reference.panelDomId ?? reference.domId;
