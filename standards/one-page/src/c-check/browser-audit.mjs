@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import { foregroundPieceBoxes, hasHiddenPaginationEvidence, pixelScope } from './pixel-scope.mjs';
 import { activateCarouselPanel, auditPaging, observeIndicatorCount } from './pagination-audit.mjs';
 import { fullscreenModal, soleCornerClose, visibleBackdrop } from '../c-page-render.mjs';
-import { applyAffine, buildGeometryIndex, computeWorldTransform, geometryKey, localCorners, multiplyLinear, resolveLocalSize } from '../rotation-geometry.mjs';
+import { applyAffine, buildGeometryIndex, computeWorldTransform, geometryKey, instanceTextWorld, isIdentityLinear, localCorners, multiplyLinear, resolveLocalSize } from '../rotation-geometry.mjs';
 import { collectModalAcceptancePlan, compositeOverlayReference, judgeModalAcceptance, judgeVectorCoverage, overlayPlacement, sameColor, MODAL_ACCEPTANCE_RULE } from './overlay-reference.mjs';
 
 export const ASSET_MEDIA_TYPES = Object.freeze({ svg: 'image/svg+xml', webp: 'image/webp', png: 'image/png' });
@@ -1626,6 +1626,49 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
   const issue = (row, reason, detail = {}) => ({
     domId: row.domId ?? null, scope: row.scope ?? 'page', nodeId: row.nodeId, reason, ...detail,
   });
+  const identityLinear = () => ({ a: 1, b: 0, c: 0, d: 1 });
+  const canonicalPath = (value) => String(value ?? '').split(';').map((part) => part.replace(/^I/, '')).join(';');
+  const canonicalPageCandidates = (owner, source) => {
+    if (!owner || !source) return [];
+    const ownerScope = owner.scope ?? 'page';
+    const stem = 'I' + String(owner.id).replace(/^I/, '') + ';';
+    const sourcePath = canonicalPath(source.id);
+    const seen = new Set();
+    const found = [];
+    for (const node of allNodes) {
+      if (!node || node.id === owner.id || (node.scope ?? 'page') !== ownerScope) continue;
+      const id = String(node.id ?? '');
+      if (!id.startsWith(stem)) continue;
+      if (canonicalPath(id.slice(stem.length)) !== sourcePath) continue;
+      if (!isDescendantOf(node, owner.id)) continue;
+      const key = geometryKey(node);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      found.push(node);
+    }
+    return found;
+  };
+  const instanceGeometryFor = (owner, variantRoot, source) => {
+    const ownerEntry = index.get(geometryKey(owner));
+    if (!ownerEntry?.transformed || isIdentityLinear(ownerEntry.linear)) return { ownerRotated: false };
+    const variantEntry = index.get(geometryKey(variantRoot));
+    const masterEntry = index.get(geometryKey(source));
+    if (!variantEntry || !masterEntry) throw new Error('缺少实例几何');
+    const ownerBox = owner.pageBox ?? owner.box;
+    const variantBox = variantRoot.pageBox ?? variantRoot.box;
+    const masterBox = source.pageBox ?? source.box;
+    if (!ownerBox || !variantBox || !masterBox) throw new Error('实例几何缺少源框');
+    const ownerSize = ownerEntry.size;
+    const variantSize = variantEntry.transformed ? variantEntry.size : resolveLocalSize(variantRoot, variantBox, identityLinear());
+    const masterSize = masterEntry.transformed ? masterEntry.size : resolveLocalSize(source, masterBox, identityLinear());
+    const result = instanceTextWorld({
+      ownerWorld: ownerEntry.world, ownerSize,
+      variantWorld: variantEntry.world, variantSize,
+      masterWorld: masterEntry.world, masterSize,
+    });
+    return { ownerRotated: true, ...result };
+  };
+
   const resolveMetaRow = (row) => {
     const key = geometryKey({ scope: row.scope ?? 'page', id: row.nodeId });
     const source = byKey.get(key);
@@ -1635,14 +1678,23 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
     const componentScope = typeof row.scope === 'string' && row.scope.startsWith('component-set:');
     if (!componentScope) return { source, claim: null, issues: [] };
     const masterEntry = index.get(key);
-    if (!masterEntry?.transformed) return { source, claim: null, issues: [] };
     const setId = String(row.scope).slice('component-set:'.length);
     const relevantOwners = ownersBySet.get(setId);
+    const allRelevantOwners = relevantOwners ? [...relevantOwners.values()] : [];
+    const moduleOwners = row.module
+      ? allRelevantOwners.filter((owner) => (owner.ancestorIds ?? []).includes(row.module) || ancestorIdsOf(owner).includes(row.module))
+      : allRelevantOwners;
+    const scopedOwners = row.module && moduleOwners.length ? moduleOwners : allRelevantOwners;
+    const ownerHasRotation = scopedOwners.some((owner) => {
+      const ownerEntry = index.get(geometryKey(owner));
+      return ownerEntry?.transformed && !isIdentityLinear(ownerEntry.linear);
+    });
+    if (!masterEntry?.transformed && !ownerHasRotation) return { source, claim: null, issues: [] };
+    const issues = [];
+    const addIssue = (reason, detail = {}) => issues.push(issue(row, reason, detail));
     if (!relevantOwners || !relevantOwners.size) {
       return { source, claim: null, issues: [issue(row, 'instance-owner-relation-missing', { setId })] };
     }
-    const issues = [];
-    const addIssue = (reason, detail = {}) => issues.push(issue(row, reason, detail));
     const hidden = row.hiddenOverlay && typeof row.hiddenOverlay === 'object' ? row.hiddenOverlay : null;
     const variantIds = variantsBySet.get(setId) ?? new Set();
     const masterVariants = ancestorIdsOf(source).filter((id) => variantIds.has(id));
@@ -1651,40 +1703,149 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
     const variantRoot = variantId ? byKey.get(geometryKey({ scope: row.scope, id: variantId })) : null;
     if (!variantRoot) addIssue('instance-variant-root-missing', { setId, variantId });
     if (variantId && !isDescendantOf(source, variantId)) addIssue('instance-variant-chain-mismatch', { setId, variantId });
-    if (!hidden) addIssue('instance-overlay-missing', { setId });
-    else {
-      if (!hidden.ownerNodeId) addIssue('instance-overlay-owner-missing', { setId });
-      if (!hidden.variantNodeId) addIssue('instance-overlay-variant-missing', { setId });
-      else if (variantId && hidden.variantNodeId !== variantId) addIssue('instance-overlay-variant-mismatch', { setId, variantId });
-      if (!hidden.container || !hidden.opener) addIssue('instance-overlay-container-missing', { setId });
+
+    // 由 B3 owner 实际角色、变体状态与 panelState 决定真实模式，不按 hiddenOverlay 有无分流。
+    const ownerNodes = scopedOwners;
+    const allDropmenu = ownerNodes.length > 0 && ownerNodes.every((node) => node.role === 'dropmenu');
+    const noDropmenu = ownerNodes.length > 0 && ownerNodes.every((node) => node.role !== 'dropmenu');
+    const panelSignal = typeof row.panelOwnerDomId === 'string' && row.panelOwnerDomId.trim().length > 0;
+    const variantState = String(variantRoot?.name ?? '').split('=').at(-1).trim().toLowerCase();
+    let mode = null;
+    if (allDropmenu) {
+      if (variantState === 'on') mode = 'overlay';
+      else if (variantState === 'off') mode = 'inline';
+      else if (hidden) mode = 'overlay';
+      else if (panelSignal) mode = 'panel';
+      else mode = 'inline';
+    } else if (noDropmenu) mode = 'panel';
+    if (!mode) {
+      const overlaySignal = Boolean(hidden);
+      if (panelSignal && !overlaySignal) mode = 'panel';
+      else if (overlaySignal && !panelSignal) mode = 'overlay';
+      else { addIssue('instance-owner-mode-ambiguous', { setId }); mode = 'unknown'; }
     }
-    const sourcePage = row.sourceNodeId
-      ? byKey.get(geometryKey({ scope: row.sourceScope ?? 'page', id: row.sourceNodeId })) : null;
-    const ownerId = hidden?.ownerNodeId ?? null;
     let owner = null;
-    if (ownerId) {
-      const matchingRelations = relations.filter((relation) => relation.from?.id === ownerId
-        && relationSetMatches(relation, setId));
-      const scopes = [...new Set(matchingRelations.map((relation) => relation.from?.scope ?? 'page'))];
-      const preferredScope = sourcePage?.scope && scopes.includes(sourcePage.scope) ? sourcePage.scope
-        : scopes.includes('page') ? 'page' : scopes[0];
-      if (preferredScope) owner = byKey.get(geometryKey({ scope: preferredScope, id: ownerId })) ?? null;
-      if (!owner) owner = allNodes.find((node) => node.id === ownerId && node.type === 'INSTANCE') ?? null;
-      if (!owner) addIssue('instance-owner-node-missing', { ownerId });
+    let ownerDomId = null;
+    let ownerMeta = null;
+    let panelTrace = null;
+    let containerId = null;
+    let openerId = null;
+    if (mode === 'overlay') {
+      if (row.panelOwnerDomId) addIssue('instance-mode-mismatch', { setId, mode });
+      if (!hidden) addIssue('instance-overlay-missing', { setId });
       else {
-        if (owner.type !== 'INSTANCE') addIssue('instance-owner-not-instance', { ownerId });
-        if (!matchingRelations.some((relation) => (relation.from?.scope ?? 'page') === (owner.scope ?? 'page'))) {
-          addIssue('instance-owner-relation-missing', { ownerId });
+        if (!hidden.ownerNodeId) addIssue('instance-overlay-owner-missing', { setId });
+        if (!hidden.variantNodeId) addIssue('instance-overlay-variant-missing', { setId });
+        else if (variantId && hidden.variantNodeId !== variantId) addIssue('instance-overlay-variant-mismatch', { setId, variantId });
+        if (!hidden.container || !hidden.opener) addIssue('instance-overlay-container-missing', { setId });
+      }
+      const ownerId = hidden?.ownerNodeId ?? null;
+      if (ownerId) {
+        const matchingRelations = relations.filter((relation) => relation.from?.id === ownerId && relationSetMatches(relation, setId));
+        const scopes = [...new Set(matchingRelations.map((relation) => relation.from?.scope ?? 'page'))];
+        const preferredScope = row.sourceScope && scopes.includes(row.sourceScope) ? row.sourceScope
+          : scopes.includes('page') ? 'page' : scopes[0];
+        if (preferredScope) owner = byKey.get(geometryKey({ scope: preferredScope, id: ownerId })) ?? null;
+        if (!owner) owner = allNodes.find((node) => node.id === ownerId && node.type === 'INSTANCE') ?? null;
+        if (!owner) addIssue('instance-owner-node-missing', { ownerId });
+        else {
+          if (owner.type !== 'INSTANCE') addIssue('instance-owner-not-instance', { ownerId });
+          if (owner.role !== 'dropmenu') addIssue('instance-owner-role-mismatch', { ownerId });
+          if (!matchingRelations.some((relation) => (relation.from?.scope ?? 'page') === (owner.scope ?? 'page'))) {
+            addIssue('instance-owner-relation-missing', { ownerId });
+          }
+          if (owner.componentId && !variantIds.has(owner.componentId)) addIssue('instance-owner-component-mismatch', { ownerId });
         }
-        if (owner.componentId && !variantIds.has(owner.componentId)) addIssue('instance-owner-component-mismatch', { ownerId });
+      }
+      const ownerTraces = owner ? endMeta.filter((item) => (item.scope ?? 'page') === (owner.scope ?? 'page') && item.nodeId === owner.id) : [];
+      if (owner && !ownerTraces.length) addIssue('instance-owner-trace-missing', { ownerId: owner.id });
+      if (owner && ownerTraces.length > 1) addIssue('instance-owner-trace-ambiguous', { ownerId: owner.id });
+      ownerMeta = ownerTraces[0] ?? null;
+      ownerDomId = ownerMeta?.domId ?? null;
+      containerId = hidden?.container ?? null;
+      openerId = hidden?.opener ?? null;
+    } else if (mode === 'inline') {
+      if (hidden) addIssue('instance-mode-mismatch', { setId, mode });
+      if (row.panelOwnerDomId) addIssue('instance-mode-mismatch', { setId, mode });
+      let ownerCandidates = scopedOwners;
+      if (row.sourceNodeId && row.sourceScope) {
+        const withMirror = ownerCandidates.filter((candidateOwner) => canonicalPageCandidates(candidateOwner, source)
+          .some((candidate) => candidate.id === row.sourceNodeId && (candidate.scope ?? 'page') === row.sourceScope));
+        if (withMirror.length === 1) ownerCandidates = withMirror;
+        else if (withMirror.length > 1) { addIssue('instance-owner-ambiguous', { setId }); ownerCandidates = []; }
+      }
+      if (ownerCandidates.length !== 1) {
+        addIssue(ownerCandidates.length > 1 ? 'instance-owner-ambiguous' : 'instance-owner-missing', { setId });
+      } else {
+        owner = ownerCandidates[0];
+        if (owner.role !== 'dropmenu') addIssue('instance-owner-role-mismatch', { ownerId: owner.id });
+        const matchingRelations = relations.filter((relation) => relation.from?.id === owner.id
+          && (relation.from?.scope ?? 'page') === (owner.scope ?? 'page') && relationSetMatches(relation, setId));
+        if (!matchingRelations.length) addIssue('instance-owner-relation-missing', { ownerId: owner.id });
+        if (owner.componentId && !variantIds.has(owner.componentId)) addIssue('instance-owner-component-mismatch', { ownerId: owner.id });
+        const ownerTraces = endMeta.filter((item) => (item.scope ?? 'page') === (owner.scope ?? 'page') && item.nodeId === owner.id);
+        if (ownerTraces.length !== 1) {
+          addIssue(ownerTraces.length > 1 ? 'instance-owner-trace-ambiguous' : 'instance-owner-trace-missing', { ownerId: owner.id });
+        } else {
+          ownerMeta = ownerTraces[0];
+          ownerDomId = ownerMeta.domId ?? null;
+          containerId = ownerDomId;
+        }
+        openerId = null;
+      }
+    } else if (mode === 'panel') {
+      if (hidden) addIssue('instance-mode-mismatch', { setId, mode });
+      const panelOwnerDomId = typeof row.panelOwnerDomId === 'string' && row.panelOwnerDomId.trim().length > 0
+        ? row.panelOwnerDomId.trim() : null;
+      if (!panelOwnerDomId) addIssue('panel-owner-trace-missing', { setId });
+      else {
+        const ownerTraces = endMeta.filter((item) => item.end === end && item.domId === panelOwnerDomId);
+        if (ownerTraces.length !== 1) {
+          addIssue(ownerTraces.length > 1 ? 'panel-owner-trace-ambiguous' : 'panel-owner-trace-missing', { setId, panelOwnerDomId });
+        } else {
+          const trace = ownerTraces[0];
+          const ownerNode = byKey.get(geometryKey({ scope: trace.scope ?? 'page', id: trace.nodeId }));
+          if (!ownerNode || ownerNode.type !== 'INSTANCE') addIssue('panel-owner-node-missing', { setId, panelOwnerDomId });
+          else {
+            owner = ownerNode;
+            if (owner.role === 'dropmenu') addIssue('instance-owner-role-mismatch', { ownerId: owner.id });
+            const matchingRelations = relations.filter((relation) => relation.from?.id === owner.id
+              && (relation.from?.scope ?? 'page') === (owner.scope ?? 'page') && relationSetMatches(relation, setId));
+            if (!matchingRelations.length) addIssue('instance-owner-relation-missing', { ownerId: owner.id });
+            if (owner.componentId && !variantIds.has(owner.componentId)) addIssue('instance-owner-component-mismatch', { ownerId: owner.id });
+            ownerMeta = trace;
+            ownerDomId = panelOwnerDomId;
+          }
+        }
+        const panelTraces = endMeta.filter((item) => item.end === end && item.scope === row.scope && item.panelState
+          && item.panelState.owner === panelOwnerDomId && item.nodeId === variantId);
+        if (panelTraces.length !== 1) {
+          addIssue(panelTraces.length > 1 ? 'panel-trace-ambiguous' : 'panel-trace-missing', { setId, panelOwnerDomId, variantId });
+        } else {
+          panelTrace = panelTraces[0];
+          if (typeof panelTrace.domId !== 'string' || !panelTrace.domId.trim()) addIssue('panel-container-missing', { setId, panelOwnerDomId });
+          else containerId = panelTrace.domId;
+          if (panelTrace.panelOwnerDomId && panelTrace.panelOwnerDomId !== panelOwnerDomId) {
+            addIssue('panel-owner-mismatch', { setId, panelOwnerDomId });
+          }
+        }
       }
     }
+
     const ownerBox = owner ? (owner.pageBox ?? owner.box) : null;
     const variantBox = variantRoot ? (variantRoot.pageBox ?? variantRoot.box) : null;
     const masterBox = source.pageBox ?? source.box;
     let derivedBox = null;
+    let instanceGeom = null;
     if (owner && variantRoot && ownerBox && variantBox && masterBox) {
-      if ([ownerBox.x, ownerBox.y, variantBox.x, variantBox.y, masterBox.x, masterBox.y, masterBox.w, masterBox.h].every(Number.isFinite)) {
+      try {
+        instanceGeom = instanceGeometryFor(owner, variantRoot, source);
+      } catch {
+        addIssue('instance-geometry-invalid', { ownerId: owner.id, variantId });
+      }
+      if (instanceGeom?.ownerRotated) {
+        derivedBox = instanceGeom.box;
+      } else if ([ownerBox.x, ownerBox.y, variantBox.x, variantBox.y, masterBox.x, masterBox.y, masterBox.w, masterBox.h].every(Number.isFinite)) {
         derivedBox = {
           x: ownerBox.x + (masterBox.x - variantBox.x),
           y: ownerBox.y + (masterBox.y - variantBox.y),
@@ -1693,58 +1854,84 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
         };
       }
     }
-    if (!derivedBox) addIssue('instance-derived-box-missing', { ownerId, variantId });
+    if (!derivedBox) addIssue('instance-derived-box-missing', { ownerId: owner?.id, variantId });
     else if (!row.pageDesignBox || ['x', 'y', 'w', 'h'].some((side) => !sameNumber(row.pageDesignBox[side], derivedBox[side], 0.5))) {
-      addIssue('instance-pagebox-mismatch', { ownerId, variantId });
+      addIssue('instance-pagebox-mismatch', { ownerId: owner?.id, variantId });
     }
+    if (mode === 'panel' && panelTrace && ownerBox && variantBox) {
+      const expectedPanelBox = { x: ownerBox.x, y: ownerBox.y, w: variantBox.w, h: variantBox.h };
+      if (!panelTrace.pageDesignBox || ['x', 'y', 'w', 'h'].some((side) => !sameNumber(panelTrace.pageDesignBox[side], expectedPanelBox[side], 0.5))) {
+        addIssue('panel-pagebox-mismatch', { setId, panelOwnerDomId: ownerDomId });
+      }
+    }
+
     let candidate = null;
     if (owner && variantId) {
-      const expectedId = (owner.id.startsWith('I') ? owner.id : 'I' + owner.id) + ';' + source.id;
-      const candidateScope = row.sourceScope ?? owner.scope ?? 'page';
-      candidate = byKey.get(geometryKey({ scope: candidateScope, id: expectedId })) ?? null;
-      const candidateBox = candidate ? (candidate.pageBox ?? candidate.box) : null;
-      if (!candidate) {
-        if (row.sourceNodeId || sourcePage) addIssue('instance-source-missing', { ownerId });
-      } else {
-        if (candidate.type !== source.type || (candidate.role ?? null) !== (source.role ?? null)) addIssue('instance-source-child-mismatch', { ownerId });
-        if (!isDescendantOf(candidate, owner.id)) addIssue('instance-source-parent-mismatch', { ownerId });
-        if (row.sourceNodeId && candidate.id !== row.sourceNodeId) addIssue('instance-source-trace-mismatch', { ownerId });
-        if (row.sourceScope && candidate.scope !== row.sourceScope) addIssue('instance-source-trace-mismatch', { ownerId });
-        if (sourcePage && sourcePage.id !== candidate.id) addIssue('instance-trace-cross-owner', { ownerId });
-        if (sourcePage && sourcePage.scope !== candidateScope) addIssue('instance-trace-cross-owner', { ownerId });
-        if (!candidateBox) addIssue('instance-source-box-missing', { ownerId });
-        else if (derivedBox && ['x', 'y', 'w', 'h'].some((side) => !sameNumber(candidateBox[side], derivedBox[side], 0.5))) {
-          addIssue('instance-source-pagebox-mismatch', { ownerId });
+      const canonical = canonicalPageCandidates(owner, source);
+      if (canonical.length > 1) addIssue('instance-source-ambiguous', { ownerId: owner.id });
+      else if (canonical.length === 1) candidate = canonical[0];
+      const hasRowSource = Boolean(row.sourceNodeId && row.sourceScope);
+      if (candidate) {
+        if (!hasRowSource) addIssue('instance-source-trace-missing', { ownerId: owner.id });
+        else {
+          if (candidate.id !== row.sourceNodeId) addIssue('instance-source-trace-mismatch', { ownerId: owner.id });
+          if ((candidate.scope ?? 'page') !== row.sourceScope) addIssue('instance-source-trace-mismatch', { ownerId: owner.id });
+        }
+        if (candidate.type !== source.type || (candidate.role ?? null) !== (source.role ?? null)) addIssue('instance-source-child-mismatch', { ownerId: owner.id });
+        if (!isDescendantOf(candidate, owner.id)) addIssue('instance-source-parent-mismatch', { ownerId: owner.id });
+        const candidateBox = candidate.pageBox ?? candidate.box;
+        if (!candidateBox || !['x', 'y', 'w', 'h'].every((side) => Number.isFinite(candidateBox[side]))) {
+          addIssue('instance-source-box-missing', { ownerId: owner.id });
+        } else if (derivedBox && ['x', 'y', 'w', 'h'].some((side) => !sameNumber(candidateBox[side], derivedBox[side], 0.5))) {
+          addIssue('instance-source-pagebox-mismatch', { ownerId: owner.id });
         }
         const masterSize = source.localSize, pageSize = candidate.localSize;
         if (masterSize || pageSize) {
           if (!masterSize || !pageSize || !sameNumber(masterSize.w, pageSize.w, 0.01) || !sameNumber(masterSize.h, pageSize.h, 0.01)) {
-            addIssue('instance-geometry-size-mismatch', { ownerId });
+            addIssue('instance-geometry-size-mismatch', { ownerId: owner.id });
           }
         }
         if (!sameNumber(Number(source.rotation ?? 0), Number(candidate.rotation ?? 0), 1e-6)) {
-          addIssue('instance-geometry-rotation-mismatch', { ownerId });
+          addIssue('instance-geometry-rotation-mismatch', { ownerId: owner.id });
         }
+        if (instanceGeom?.ownerRotated) {
+          try {
+            const mirrorEntry = index.get(geometryKey(candidate));
+            const mirrorLinear = mirrorEntry?.linear;
+            const maxLinearError = mirrorLinear ? Math.max(
+              Math.abs(mirrorLinear.a - instanceGeom.linear.a), Math.abs(mirrorLinear.b - instanceGeom.linear.b),
+              Math.abs(mirrorLinear.c - instanceGeom.linear.c), Math.abs(mirrorLinear.d - instanceGeom.linear.d)) : Infinity;
+            if (!(maxLinearError <= 1e-4)) addIssue('instance-mirror-geometry-mismatch', { ownerId: owner.id });
+          } catch {
+            addIssue('instance-mirror-geometry-mismatch', { ownerId: owner.id });
+          }
+        }
+      } else if (hasRowSource || mode === 'panel') {
+        addIssue('instance-source-missing', { ownerId: owner.id });
       }
     }
-    const ownerMeta = owner ? endMeta.find((item) => (item.scope ?? 'page') === (owner.scope ?? 'page') && item.nodeId === owner.id) : null;
-    if (hidden && !ownerMeta) addIssue('instance-owner-trace-missing', { ownerId });
+    if (!ownerDomId && (mode === 'overlay' || mode === 'panel')) addIssue('instance-owner-trace-missing', { ownerId: owner?.id ?? null });
     if (issues.length) return { source, claim: null, issues };
-    const sourceBox = derivedBox ?? candidate.pageBox ?? candidate.box;
+    const ownerRotated = Boolean(instanceGeom?.ownerRotated);
+    const sourceBox = ownerRotated ? instanceGeom.box : (derivedBox ?? candidate?.pageBox ?? candidate?.box);
     const pageKey = candidate
       ? geometryKey(candidate)
-      : 'expanded\0' + end + '\0' + geometryKey(owner) + '\0' + key;
+      : 'expanded\0' + end + '\0' + geometryKey(owner) + '\0' + variantId + '\0' + key;
     const entryKey = candidate ? geometryKey(candidate) : key;
     return {
       source,
       issues: [],
       claim: {
-        end, domId: row.domId, scope: row.scope ?? 'page', nodeId: row.nodeId,
+        end, domId: row.domId, scope: row.scope ?? 'page', nodeId: row.nodeId, mode,
         ownerId: owner.id, ownerScope: owner.scope ?? 'page', ownerKey: geometryKey(owner),
-        ownerDomId: ownerMeta?.domId ?? null, variantId, setId, masterKey: key,
+        ownerDomId, variantId, setId, masterKey: key,
         pageKey, pageNodeId: candidate?.id ?? null, pageScope: candidate?.scope ?? null, entryKey,
         sourceBox: { x: sourceBox.x, y: sourceBox.y, w: sourceBox.w, h: sourceBox.h },
-        containerId: hidden?.container ?? null, openerId: hidden?.opener ?? null, requiresContainer: Boolean(hidden),
+        containerId, openerId, requiresContainer: mode !== 'inline' || Boolean(containerId), requiresOpener: mode === 'overlay',
+        containerIsOwner: mode === 'inline',
+        ownerRotated,
+        linear: ownerRotated ? { a: instanceGeom.linear.a, b: instanceGeom.linear.b, c: instanceGeom.linear.c, d: instanceGeom.linear.d } : null,
+        size: ownerRotated ? { w: instanceGeom.size.w, h: instanceGeom.size.h } : null,
       },
     };
   };
@@ -1804,7 +1991,10 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
     let geometrySource = source;
     if (claim) {
       box = claim.sourceBox;
-      if (claim.pageNodeId) {
+      if (claim.ownerRotated) {
+        linear = claim.linear;
+        geometrySource = source;
+      } else if (claim.pageNodeId) {
         const pageEntry = index.get(claim.pageKey);
         if (!pageEntry?.transformed) return null;
         linear = pageEntry.linear;
@@ -1820,9 +2010,36 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
       const entry = index.get(key);
       if (!entry?.transformed) return null;
       linear = entry.linear;
-      box = modalScope
-        ? (source.pageBox ?? row.designBox ?? source.box)
-        : (row.pageDesignBox ?? source.pageBox ?? source.box);
+      if (modalScope) {
+        const sourceBox = source.pageBox;
+        const validSourceBox = Boolean(sourceBox)
+          && ['x', 'y', 'w', 'h'].every((side) => Number.isFinite(sourceBox[side]))
+          && sourceBox.w > 0 && sourceBox.h > 0;
+        if (!validSourceBox) {
+          issues.push(issue(row, sourceBox ? 'modal-sourcebox-invalid' : 'modal-sourcebox-missing', { scope: row.scope ?? 'page' }));
+          return null;
+        }
+        if (row.designBox && ['x', 'y', 'w', 'h'].some((side) => !sameNumber(row.designBox[side], sourceBox[side], 0.5))) {
+          issues.push(issue(row, 'modal-sourcebox-mismatch', { scope: row.scope ?? 'page' }));
+          return null;
+        }
+        box = { x: sourceBox.x, y: sourceBox.y, w: sourceBox.w, h: sourceBox.h };
+      } else {
+        // 普通 page-scope 旋转文本只信同版 B3 源框；trace.pageDesignBox 不得自证。
+        const sourceBox = source.pageBox;
+        const validSourceBox = Boolean(sourceBox)
+          && ['x', 'y', 'w', 'h'].every((side) => Number.isFinite(sourceBox[side]))
+          && sourceBox.w > 0 && sourceBox.h > 0;
+        if (!validSourceBox) {
+          issues.push(issue(row, sourceBox ? 'page-sourcebox-invalid' : 'page-sourcebox-missing', { scope: row.scope ?? 'page' }));
+          return null;
+        }
+        if (row.pageDesignBox && ['x', 'y', 'w', 'h'].some((side) => !sameNumber(row.pageDesignBox[side], sourceBox[side], 0.5))) {
+          issues.push(issue(row, 'page-sourcebox-mismatch', { scope: row.scope ?? 'page' }));
+          return null;
+        }
+        box = { x: sourceBox.x, y: sourceBox.y, w: sourceBox.w, h: sourceBox.h };
+      }
     }
     if (!box || !(box.w > 0 && box.h > 0)) return null;
     let scale, origin, screenBox, screenId, screenDomId = null, originKind = null, modalDomId = null, coordinateKind = 'screen';
@@ -1862,7 +2079,7 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
       screenDomId = screenMeta?.domId ?? null;
     }
     const linearSource = geometrySource;
-    const size = resolveLocalSize(linearSource, box, linear);
+    const size = claim?.ownerRotated ? claim.size : resolveLocalSize(linearSource, box, linear);
     const world = computeWorldTransform(linear, size, box);
     const corners = localCorners(size).map((point) => {
       const placed = applyAffine(world, point.x, point.y);
@@ -1890,9 +2107,6 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
     const key = geometryKey(node);
     const entry = index.get(key);
     if (!entry?.transformed) continue;
-    const box = node.pageBox ?? node.box;
-    if (!box || !(box.w > 0 && box.h > 0)) continue;
-    if (!rotationHasPaint(node)) continue;
     expectedMap.set(key, { key, scope: node.scope ?? 'page', nodeId: node.id, role: node.role ?? null, hasMeta: metaKeys.has(key) });
   }
   for (const [setId, ownerMap] of ownersBySet) {
@@ -1908,12 +2122,14 @@ export function buildRotationExpectations({ inventory, end, metaNodes = [], asse
           if (foreignLanguage(node) || !isDescendantOf(node, variantId)) continue;
           const nodeKey = geometryKey(node);
           const entry = index.get(nodeKey);
-          if (!entry?.transformed) continue;
-          const expectedId = (owner.id.startsWith('I') ? owner.id : 'I' + owner.id) + ';' + node.id;
-          const candidate = byKey.get(geometryKey({ scope: owner.scope ?? 'page', id: expectedId }));
+          const ownerEntry = index.get(geometryKey(owner));
+          const ownerRotated = Boolean(ownerEntry?.transformed && !isIdentityLinear(ownerEntry.linear));
+          if (!entry?.transformed && !ownerRotated) continue;
+          const canonical = canonicalPageCandidates(owner, node);
+          const candidate = canonical.length === 1 ? canonical[0] : null;
           const key = candidate
             ? geometryKey(candidate)
-            : 'expanded\0' + end + '\0' + geometryKey(owner) + '\0' + nodeKey;
+            : 'expanded\0' + end + '\0' + geometryKey(owner) + '\0' + variantId + '\0' + nodeKey;
           if (expectedMap.has(key)) continue;
           expectedMap.set(key, { key, scope: node.scope ?? 'page', nodeId: node.id, role: node.role ?? null,
             ownerId: owner.id, variantId, expanded: true, hasMeta: candidate ? metaKeys.has(key) : false });
@@ -2028,11 +2244,16 @@ export function judgeRotationInstanceClaims({ model, checks = [], domFacts = [] 
       fail('instance-dom-not-unique', { exists: fact?.exists ?? false, count: fact?.count ?? 0 });
       continue;
     }
-    if (claim.requiresContainer && (!fact.containerExists || !fact.inContainer || !fact.openerExists
-      || !fact.ownerExists || !fact.containerUnderOwner || !fact.openerUnderOwner)) {
+    const needsOpener = claim.requiresOpener !== false;
+    const containerOkay = claim.containerIsOwner
+      ? fact.containerExists && fact.inContainer && fact.ownerExists
+      : fact.containerExists && fact.inContainer && fact.ownerExists && fact.containerUnderOwner
+        && (!needsOpener || (fact.openerExists && fact.openerUnderOwner));
+    if (claim.requiresContainer && !containerOkay) {
       fail('instance-owner-container', {
         containerExists: fact.containerExists, inContainer: fact.inContainer, openerExists: fact.openerExists,
         ownerExists: fact.ownerExists, containerUnderOwner: fact.containerUnderOwner, openerUnderOwner: fact.openerUnderOwner,
+        requiresOpener: needsOpener,
       });
       continue;
     }

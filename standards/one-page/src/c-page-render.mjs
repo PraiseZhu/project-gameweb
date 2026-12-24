@@ -19,7 +19,7 @@ import { runtime } from './c-page-runtime.mjs';
 import { authoredDisabledArrow, c2NodeView } from './c2-contract.mjs';
 import { variantPropertyName, variantPropertyPairs, variantPropertyRaw } from '../../figma-naming/tool/src/lang-axis.mjs';
 import { isTabExpandedInstance, rejectStructuralOverride, tabInstanceVariantValues } from './variant-overrides.mjs';
-import { buildGeometryIndex, geometryKey, invertAffine, isIdentityLinear, multiplyAffine } from './rotation-geometry.mjs';
+import { buildGeometryIndex, geometryKey, instanceTextWorld, invertAffine, isIdentityLinear, multiplyAffine, resolveLocalSize } from './rotation-geometry.mjs';
 
 export { rejectStructuralOverride } from './variant-overrides.mjs';
 
@@ -1024,9 +1024,43 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     };
     const liveTextNode = (node) => node.role === 'copy' || node.type === 'TEXT' || node.text?.characters !== undefined;
     const packedLiveText = (node) => liveTextNode(node) && !assets.has(node.id);
-    const rotationActiveChild = (node) => packedLiveText(node) && Boolean(geometry.get(geometryKey(node))?.transformed);
-    const rotationPlanFor = (node, parent) => {
+    const identityLinear = () => ({ a: 1, b: 0, c: 0, d: 1 });
+    const rotatedPlacementOwner = (placement) => {
+      if (!placement?.owner || !placement?.root) return null;
+      const ownerEntry = geometry.get(geometryKey(placement.owner));
+      return ownerEntry?.transformed && !isIdentityLinear(ownerEntry.linear) ? ownerEntry : null;
+    };
+    const placementTextInstance = (node, placement, ownerEntry) => {
+      const owner = placement.owner, variant = placement.root;
+      const variantEntry = geometry.get(geometryKey(variant));
+      const masterEntry = geometry.get(geometryKey(node));
+      const ownerBox = owner.pageBox ?? owner.box;
+      const variantBox = variant.pageBox ?? variant.box;
+      const masterBox = node.pageBox ?? node.box;
+      if (!ownerBox || !variantBox || !masterBox) throw new Error('旋转实例文本缺有效设计框：' + node.id);
+      const ownerSize = ownerEntry.size;
+      const variantSize = variantEntry?.transformed ? variantEntry.size : resolveLocalSize(variant, variantBox, identityLinear());
+      const masterSize = masterEntry?.transformed ? masterEntry.size : resolveLocalSize(node, masterBox, identityLinear());
+      const variantWorld = variantEntry?.world ?? { ...identityLinear(), e: variantBox.x, f: variantBox.y };
+      const masterWorld = masterEntry?.world ?? { ...identityLinear(), e: masterBox.x, f: masterBox.y };
+      return instanceTextWorld({ ownerWorld: ownerEntry.world, ownerSize, variantWorld, variantSize, masterWorld, masterSize });
+    };
+    const rotationActiveChild = (node, placement = null) => {
+      if (!packedLiveText(node)) return false;
+      if (rotatedPlacementOwner(placement)) return true;
+      return Boolean(geometry.get(geometryKey(node))?.transformed);
+    };
+    const rotationPlanFor = (node, parent, placement = null) => {
       if (!packedLiveText(node)) return null; // 非文本原语/容器与烘焙节点不参与全局求逆/不重转
+      const ownerEntry = rotatedPlacementOwner(placement);
+      if (ownerEntry) {
+        const instance = placementTextInstance(node, placement, ownerEntry);
+        const parentWorld = uprightWorldOf(placement.owner);
+        const relative = multiplyAffine(invertAffine(parentWorld), instance.world);
+        return { mode: 'css', transformed: true, size: instance.size,
+          offset: { x: relative.e, y: relative.f }, linear: { a: relative.a, b: relative.b, c: relative.c, d: relative.d },
+          appliedWorld: instance.world, instanceBox: instance.box };
+      }
       const entry = geometry.get(geometryKey(node));
       if (!entry || !entry.transformed) return null;
       const parentWorld = appliedWorldOf(parent);
@@ -1563,7 +1597,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           }
         }
       }
-      const rotationPlan = rotationPlanFor(node, parent);
+      const rotationPlan = rotationPlanFor(node, parent, placement);
       recordAppliedWorld(node, rotationPlan);
       const ruleIndex = layouts[end].length;
       layouts[end].push(rule(node, parent, id, index, family, asset, cover, children, (section ?? parent)?.box ?? {}, decorativeImg, fixUnit,
@@ -1622,8 +1656,8 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           vertical: node.layout?.constraints?.vertical ?? 'TOP',
         };
       }
-      if (placement && node.box?.w > 0 && node.box?.h > 0) {
-        trace.pageDesignBox = instancePageBox(node, placement.root, placement.owner, originOf);
+      if (placement && (rotationPlan?.instanceBox || (node.box?.w > 0 && node.box?.h > 0))) {
+        trace.pageDesignBox = rotationPlan?.instanceBox ?? instancePageBox(node, placement.root, placement.owner, originOf);
         if (placement.overlay) trace.hiddenOverlay = placement.overlay;
       }
       const rail = parent?.role === 'fix' && parent.layout?.constraints?.vertical === 'CENTER' && parent.layout?.layoutMode === 'VERTICAL'
@@ -2040,7 +2074,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           // auto-layout sec 里混着 ABSOLUTE 直子（导航/按钮列/面板），旧逻辑第一个
           // ABSOLUTE 孩子就 return，in-flow 孩子全部留在流起点（联动标题/日期条错位）。
           if (child.part === 'foreground' || child.layout?.layoutPositioning === 'ABSOLUTE') continue;
-          if (rotationActiveChild(child)) continue;
+          if (rotationActiveChild(child, placement)) continue;
           if (!child.parentBox) return;
           // 累加 parentBox 链直到容器本体（穿过被跳过的中间层）；这就是子节点相对
           // 容器的设计坐标（Figma parentBox 语义），无论直子还是跨层展平。
@@ -2264,7 +2298,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           return '<div id="' + owner + '" class="module ' + owner + '" data-foreground-group>' + parts.join('') + '</div>';
         };
         for (const child of children) {
-          if (rotationActiveChild(child)) continue;
+          if (rotationActiveChild(child, placement)) continue;
           const rail = viewportRail(child, node);
           if (end === 'pc' && rail === 'top' && child.parentBox) layouts[end].push('.' + slug(end, child) + '{--fix-h:' + (child.parentBox.h / 200) + ';height:calc(var(--fix-h) * var(--fix-unit))}\n');
           const side = sideFix(child, node, collectChildren(child));
