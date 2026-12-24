@@ -19,6 +19,7 @@ import { runtime } from './c-page-runtime.mjs';
 import { authoredDisabledArrow, c2NodeView } from './c2-contract.mjs';
 import { variantPropertyName, variantPropertyPairs, variantPropertyRaw } from '../../figma-naming/tool/src/lang-axis.mjs';
 import { isTabExpandedInstance, rejectStructuralOverride, tabInstanceVariantValues } from './variant-overrides.mjs';
+import { buildGeometryIndex, geometryKey, instanceTextWorld, invertAffine, isIdentityLinear, multiplyAffine, resolveLocalSize } from './rotation-geometry.mjs';
 
 export { rejectStructuralOverride } from './variant-overrides.mjs';
 
@@ -27,6 +28,22 @@ const attr = (name, value) => value == null ? '' : ' ' + name + '="' + escape(va
 const ref = (node) => JSON.stringify([node?.scope, node?.id]);
 // 五码 → 页面语言 tag 的唯一真源：language-selfnames.mjs 共享双向映射
 const langTag = langTagOf;
+
+const cssNumber = (value) => {
+  const rounded = Number(value.toFixed(9));
+  return Object.is(rounded, -0) ? '0' : String(rounded);
+};
+
+function rotationDeclarations(rotation, size) {
+  if (!rotation) return '';
+  const linear = rotation.linear;
+  const transform = isIdentityLinear(linear) ? 'transform:none;transform-origin:0 0;'
+    : 'transform-origin:0 0;transform:matrix(' + [linear.a, linear.b, linear.c, linear.d].map(cssNumber).join(', ') + ', 0, 0);';
+  return 'position:absolute;' + size('left', rotation.offset.x) + size('top', rotation.offset.y)
+    + 'right:auto;bottom:auto;margin:0;justify-self:start;align-self:start;'
+    + size('width', rotation.size.w) + size('height', rotation.size.h) + transform;
+}
+
 
 function variantValues(variant) {
   return new Map([...variantPropertyPairs(variant.name).map(({key,value}) => [key,value]),
@@ -726,7 +743,7 @@ function textAppearance(text, box, reset = false) {
   return css;
 }
 
-function rule(node, parent, key, index, family, asset, cover = false, gridChildren = [], design = {}, decorativeImg = false, fixUnit = false, pointerEvents = undefined, shapePrimitive = false) {
+function rule(node, parent, key, index, family, asset, cover = false, gridChildren = [], design = {}, decorativeImg = false, fixUnit = false, pointerEvents = undefined, shapePrimitive = false, rotation = null) {
   const box = node.role === 'sec' ? null
     : (parent && node.parentId !== parent.id && node.pageBox && parent.pageBox
       ? { x: node.pageBox.x - parent.pageBox.x, y: node.pageBox.y - parent.pageBox.y, w: node.pageBox.w, h: node.pageBox.h }
@@ -740,6 +757,7 @@ function rule(node, parent, key, index, family, asset, cover = false, gridChildr
     const number = value / 200;
     return '--fix-n-' + property + ':' + number + ';--' + property + ':calc(var(--fix-n-' + property + ') * var(--fix-unit));' + property + ':var(--' + property + ');';
   };
+  const frame = rotation ? rotation.size : box;
   // 内联形状原语（shapePrimitive，真实稿 C3 修复）：叶子原语没有自动布局参与语义——
   // 父容器里其它命名兄弟按稿上坐标绝对摆放时，原语留在 flex/grid 流里会落到流起点
   // （真稿里导航竖分隔线跑进「进入官网」按钮重叠区）。一律按 parentBox 设计坐标绝对
@@ -748,7 +766,7 @@ function rule(node, parent, key, index, family, asset, cover = false, gridChildr
     return '.' + key + '{' + size('width', box?.w) + size('height', box?.h) + '--layer:' + index + ';z-index:var(--layer);'
       + 'position:absolute;' + size('left', box?.x) + size('top', box?.y) + '}\n';
   }
-  let css = size('width', box?.w) + size('height', box?.h) + '--layer:' + index + ';z-index:var(--layer);'
+  let css = size('width', frame?.w) + size('height', frame?.h) + '--layer:' + index + ';z-index:var(--layer);'
     + (pointerEvents === 'auto' ? 'pointer-events:auto;' : (decorativeImg || pointerEvents === 'none' ? 'pointer-events:none;' : ''));
   const mode = layout.layoutMode ?? ({ row:'HORIZONTAL', column:'VERTICAL', grid:'GRID' }[node.dataBinding?.layout?.mode]);
   if (['HORIZONTAL','VERTICAL'].includes(mode)) {
@@ -822,12 +840,13 @@ function rule(node, parent, key, index, family, asset, cover = false, gridChildr
     if (String(node.text.color?.type ?? '').startsWith('GRADIENT') && linearGradient(node.text.color,box)
       && node.text.lineHeight === node.text.fontSize) css += 'top:' + node.text.fontSize * (3 / 130) / 200 + 'rem;';
     if (node.text.truncation === 'ENDING') css += 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
-    else if (typeof node.text.characters === 'string' && !node.text.characters.includes('\n') && Number.isFinite(box?.h) && Number.isFinite(node.text.fontSize) && box.h < node.text.fontSize * 1.85) {
+    else if (!rotation && typeof node.text.characters === 'string' && !node.text.characters.includes('\n') && Number.isFinite(box?.h) && Number.isFinite(node.text.fontSize) && box.h < node.text.fontSize * 1.85) {
       css += 'white-space:pre;width:max-content;min-width:var(--width);';
     }
     const textTransform = { UPPER:'uppercase', LOWER:'lowercase', TITLE:'capitalize' }[node.text.textCase];
     if (textTransform) css += 'text-transform:' + textTransform + ';';
   }
+  if (rotation) css += rotationDeclarations(rotation, size);
   const localArt = asset?.box && node.pageBox && node.role !== 'bg' && !cover ? '.' + key + '>.art{inset:auto;' + size('left', asset.box.x - node.pageBox.x)
     + size('top', asset.box.y - node.pageBox.y) + size('width', asset.box.w) + size('height', asset.box.h) + 'max-width:none;}\n' : '';
   return '.' + key + '{' + css + '}\n' + negSpacing + localArt;
@@ -1079,6 +1098,97 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     const productNodes = [...inventory.nodes, ...(inventory.attachments?.modals ?? []).flatMap((part) => part.nodes)];
     const nodes = [...productNodes, ...(inventory.attachments?.componentSets ?? []).flatMap((part) => part.nodes)];
     const byRef = new Map(nodes.map((node) => [ref(node), node]));
+    const geometry = buildGeometryIndex(inventory);
+    const appliedWorlds = new Map();
+    const uprightWorldOf = (node) => {
+      const box = node?.pageBox ?? node?.box;
+      return { a: 1, b: 0, c: 0, d: 1, e: Number.isFinite(box?.x) ? box.x : 0, f: Number.isFinite(box?.y) ? box.y : 0 };
+    };
+    const appliedWorldOf = (node) => {
+      if (!node) return { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+      return appliedWorlds.get(geometryKey(node)) ?? uprightWorldOf(node);
+    };
+    const nodeRuleBoxFor = (node, parent) => node.role === 'sec' ? null
+      : (parent && node.parentId !== parent.id && node.pageBox && parent.pageBox
+        ? { x: node.pageBox.x - parent.pageBox.x, y: node.pageBox.y - parent.pageBox.y, w: node.pageBox.w, h: node.pageBox.h }
+        : node.parentBox);
+    const sourceWorldOf = (node) => {
+      const entry = geometry.get(geometryKey(node));
+      if (entry) return entry.world;
+      const box = node?.pageBox ?? node?.box;
+      return { a: 1, b: 0, c: 0, d: 1, e: Number.isFinite(box?.x) ? box.x : 0, f: Number.isFinite(box?.y) ? box.y : 0 };
+    };
+    const placementOwnerInfo = (node, parent, worldContext) => {
+      const sourceWorld = sourceWorldOf(node);
+      const ownerWorld = worldContext
+        ? multiplyAffine(worldContext.ownerWorld, multiplyAffine(invertAffine(worldContext.variantWorld), sourceWorld))
+        : sourceWorld;
+      const ruleBox = nodeRuleBoxFor(node, parent);
+      const domOrigin = worldContext
+        ? { x: worldContext.domOrigin.x + (ruleBox?.x ?? 0), y: worldContext.domOrigin.y + (ruleBox?.y ?? 0) }
+        : { x: Number.isFinite(node.pageBox?.x) ? node.pageBox.x : (node.box?.x ?? 0),
+          y: Number.isFinite(node.pageBox?.y) ? node.pageBox.y : (node.box?.y ?? 0) };
+      const transformed = Boolean(worldContext?.transformed)
+        || !isIdentityLinear({ a: ownerWorld.a, b: ownerWorld.b, c: ownerWorld.c, d: ownerWorld.d });
+      return { ownerWorld, domOrigin, transformed };
+    };
+    const liveTextNode = (node) => node.role === 'copy' || node.type === 'TEXT' || node.text?.characters !== undefined;
+    const packedLiveText = (node) => liveTextNode(node) && !assets.has(node.id);
+    const identityLinear = () => ({ a: 1, b: 0, c: 0, d: 1 });
+    const rotatedPlacementOwner = (worldContext) => {
+      if (!worldContext) return null;
+      if (worldContext.transformed) return { transformed: true };
+      if (worldContext.ownerWorld && !isIdentityLinear(worldContext.ownerWorld)) return { transformed: true };
+      if (!worldContext.owner || !worldContext.root) return null;
+      const ownerEntry = geometry.get(geometryKey(worldContext.owner));
+      return ownerEntry?.transformed && !isIdentityLinear(ownerEntry.linear) ? ownerEntry : null;
+    };
+    const placementTextInstance = (node, worldContext) => {
+      const masterEntry = geometry.get(geometryKey(node));
+      const masterBox = node.pageBox ?? node.box;
+      if (!masterBox) throw new Error('旋转实例文本缺有效设计框：' + node.id);
+      const masterSize = masterEntry?.transformed ? masterEntry.size : resolveLocalSize(node, masterBox, identityLinear());
+      const masterWorld = masterEntry?.world ?? uprightWorldOf(node);
+      const variantEntry = worldContext?.root ? geometry.get(geometryKey(worldContext.root)) : null;
+      const variantWorld = worldContext?.variantWorld ?? variantEntry?.world
+        ?? (worldContext?.root ? uprightWorldOf(worldContext.root) : { ...identityLinear(), e: 0, f: 0 });
+      const ownerEntry = worldContext?.owner ? geometry.get(geometryKey(worldContext.owner)) : null;
+      const ownerWorld = worldContext?.ownerWorld ?? ownerEntry?.world
+        ?? (worldContext?.owner ? uprightWorldOf(worldContext.owner) : { ...identityLinear(), e: 0, f: 0 });
+      return instanceTextWorld({ ownerWorld, variantWorld, masterWorld, masterSize });
+    };
+    const rotationActiveChild = (node, worldContext = null) => {
+      if (!packedLiveText(node)) return false;
+      if (rotatedPlacementOwner(worldContext)) return true;
+      return Boolean(geometry.get(geometryKey(node))?.transformed);
+    };
+    const rotationPlanFor = (node, parent, placement = null, worldContext = null) => {
+      if (!packedLiveText(node)) return null; // 非文本原语/容器与烘焙节点不参与全局求逆/不重转
+      if (worldContext) {
+        const instance = placementTextInstance(node, worldContext);
+        const entry = geometry.get(geometryKey(node));
+        const needsPlan = Boolean(worldContext.transformed) || Boolean(entry?.transformed)
+          || !isIdentityLinear(instance.linear);
+        if (!needsPlan) return null;
+        const containingWorld = worldContext.containingWorld ?? {
+          ...identityLinear(), e: worldContext.domOrigin?.x ?? 0, f: worldContext.domOrigin?.y ?? 0,
+        };
+        const relative = multiplyAffine(invertAffine(containingWorld), instance.world);
+        return { mode: 'css', transformed: true, size: instance.size,
+          offset: { x: relative.e, y: relative.f }, linear: { a: relative.a, b: relative.b, c: relative.c, d: relative.d },
+          appliedWorld: instance.world, instanceBox: instance.box, world: instance.world };
+      }
+      const entry = geometry.get(geometryKey(node));
+      if (!entry || !entry.transformed) return null;
+      const parentWorld = appliedWorldOf(parent);
+      const relative = multiplyAffine(invertAffine(parentWorld), entry.world);
+      return { mode: 'css', transformed: true, size: entry.size,
+        offset: { x: relative.e, y: relative.f }, linear: { a: relative.a, b: relative.b, c: relative.c, d: relative.d },
+        appliedWorld: entry.world };
+    };
+    const recordAppliedWorld = (node, plan) => {
+      appliedWorlds.set(geometryKey(node), plan?.appliedWorld ?? uprightWorldOf(node));
+    };
     const originOf = (node) => byRef.get(ref({ id: node.parentId, scope: node.scope }));
     const enclosingModal = (node) => {
       const seen = new Set();
@@ -1396,9 +1506,10 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       artUseCount.set(node.id, count + 1);
       return count ? 'x' + count : '';
     };
-    function render(node, parent, index, section, projection = '', tabCtx = null, placement = null, drawnVariant = null, inheritedFix = false, chain = new Set()) {
+    function render(node, parent, index, section, projection = '', tabCtx = null, placement = null, drawnVariant = null, inheritedFix = false, chain = new Set(), worldContext = null) {
       let traceHero = null;
       let traceBottom = false;
+      let childWorldContext = worldContext;
       if (skipClose.has(node.id)) return '';
       if (!available(node)) {
         const raster = assets.get(node.id);
@@ -1406,7 +1517,9 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           // 无名 IMAGE 填充形状（左阶段底图修复）：位图内容按 C1 导出素材原样渲染，
           // 定位/层级与内联 shapeArt 同一套原语机制（-art 后缀 id + rule 原语分支）。
           const visualId = slug(end, node) + projection + '-art';
-          layouts[end].push(rule(node, parent, visualId, index, null, null, false, [], {}, false, false, undefined, true));
+          const plan = rotationPlanFor(node, parent, null, worldContext);
+          layouts[end].push(rule(node, parent, visualId, index, null, null, false, [], {}, false, false, undefined, true, plan));
+          recordAppliedWorld(node, plan);
           layouts[end].push('.' + visualId + '>.raster-art{width:100%;height:100%;object-fit:fill;display:block}\n');
           nodesTrace.push({ end, scope: node.scope, nodeId: node.id, role: null, module: section?.id ?? null, domId: visualId,
             rasterPrimitive: true, asset: raster.path ?? null, text: null, designBox: node.pageBox ?? null, ancestors: node.ancestorIds ?? [] });
@@ -1418,7 +1531,9 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         const painting = shapeArt(node, end + artIndex(node), indicatorAncestor ? { indicatorPanel: true } : null);
         if (!painting) return '';
         const visualId = slug(end, node) + projection + '-art';
-        layouts[end].push(rule(node, parent, visualId, index, null, null, false, [], {}, false, false, undefined, true));
+        const plan = rotationPlanFor(node, parent, null, worldContext);
+        layouts[end].push(rule(node, parent, visualId, index, null, null, false, [], {}, false, false, undefined, true, plan));
+        recordAppliedWorld(node, plan);
         // issue #245：内联原语也进 trace——覆盖核验按 paintedSet 判定「画过了」，
         // C3 可以按 shapeArt 行核验 DOM 存在性与几何。不计入 contentChecks 常规行
         // （无 asset/text 断言对象）。#328：ind 目标把预期 SVG 原样存入 trace（不加页面属性），
@@ -1604,10 +1719,20 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           }
         }
       }
+      const rotationPlan = rotationPlanFor(node, parent, placement, worldContext);
+      recordAppliedWorld(node, rotationPlan);
+      if (worldContext && worldContext.ownerWorld) {
+        const ownOffset = rotationPlan ? rotationPlan.offset : {
+          x: nodeRuleBoxFor(node, parent)?.x ?? 0, y: nodeRuleBoxFor(node, parent)?.y ?? 0,
+        };
+        childWorldContext = { ...worldContext, domOrigin: {
+          x: worldContext.domOrigin.x + ownOffset.x, y: worldContext.domOrigin.y + ownOffset.y,
+        } };
+      }
       const ruleIndex = layouts[end].length;
       layouts[end].push(rule(node, parent, id, index, family, asset, cover, children, (section ?? parent)?.box ?? {}, decorativeImg, fixUnit,
-        pointerEvents));
-      if (!projection && end === 'mobile' && parent?.role === 'sec' && node.parentBox && node.part !== 'foreground' && !['bg','kv','fix'].includes(node.role)) {
+        pointerEvents, false, rotationPlan));
+      if (!rotationPlan && !projection && end === 'mobile' && parent?.role === 'sec' && node.parentBox && node.part !== 'foreground' && !['bg','kv','fix'].includes(node.role)) {
         const railH = collectChildren(parent).find((item) => viewportRail(item, parent) === 'bottom')?.parentBox?.h ?? 0;
         const decision = bottomAnchorCandidate(node.parentBox, parent.box, railH);
         const siblings = collectChildren(parent).filter((item) => item !== node).map((item) => ({ ...item, rail: viewportRail(item, parent) }));
@@ -1619,7 +1744,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const railEdge = node.parentId===section?.id ? viewportRail(node,section) : null;
       const parentRail = parent && parent.parentId===section?.id && viewportRail(parent,section);
       let railBleed = false;
-      if (parentRail && node.pageBox && parent.pageBox) {
+      if (!rotationPlan && parentRail && node.pageBox && parent.pageBox) {
         const {w:width}=parent.pageBox;
         const {w,x:pageX}=node.pageBox;
         const left=pageX-parent.pageBox.x;
@@ -1661,9 +1786,14 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           vertical: node.layout?.constraints?.vertical ?? 'TOP',
         };
       }
-      if (placement && node.box?.w > 0 && node.box?.h > 0) {
-        trace.pageDesignBox = instancePageBox(node, placement.root, placement.owner, originOf);
-        if (placement.overlay) trace.hiddenOverlay = placement.overlay;
+      if (placement || rotationPlan?.instanceBox) {
+        const placementBox = rotationPlan?.instanceBox
+          ?? (packedLiveText(node) && worldContext ? placementTextInstance(node, worldContext).box : null);
+        if (placementBox || (placement && node.box?.w > 0 && node.box?.h > 0)) {
+          trace.pageDesignBox = placementBox
+            ?? (placement ? instancePageBox(node, placement.root, placement.owner, originOf) : null);
+        }
+        if (placement?.overlay) trace.hiddenOverlay = placement.overlay;
       }
       const rail = parent?.role === 'fix' && parent.layout?.constraints?.vertical === 'CENTER' && parent.layout?.layoutMode === 'VERTICAL'
         ? parent : node.ancestorIds?.map((id) => byRef.get(ref({ scope:node.scope,id })))
@@ -1765,7 +1895,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         trace.sourceNodeId = instanceSource.stateHostId || instanceSource.id;
         trace.sourceScope = instanceSource.scope;
       }
-      if (placement?.panel) trace.panelOwnerDomId = placement.panel.panelState.owner;
+      if (placement?.panel?.panelState?.owner) trace.panelOwnerDomId = placement.panel.panelState.owner;
       const nestedButton = (node.ancestorIds ?? []).some((id) => ['btn', 'hot'].includes(byRef.get(ref({ scope: node.scope, id }))?.role));
       const actionNode = instanceSource?.action ? instanceSource : node;
       const externalLang = confirmed('language-action',actionNode)
@@ -2004,7 +2134,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const becameInteractive = tag === 'button' || (tabBound && !nestedButton) || fields.field?.target === 'link';
       if ((passive || decorativeImg) && becameInteractive) {
         layouts[end][ruleIndex] = rule(node, parent, id, index, family, asset, cover, children, (section ?? parent)?.box ?? {},
-          false, fixUnit, null);
+          false, fixUnit, null, false, rotationPlan);
       }
       const provedList = listFor(node);
       const data = confirmedData ?? instanceSource?.dataBinding ?? node.dataBinding ?? (provedList ? { kind: 'list', path: provedList.listPathTokens, template: provedList.hostRef } : null);
@@ -2101,6 +2231,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           // auto-layout sec 里混着 ABSOLUTE 直子（导航/按钮列/面板），旧逻辑第一个
           // ABSOLUTE 孩子就 return，in-flow 孩子全部留在流起点（联动标题/日期条错位）。
           if (child.part === 'foreground' || child.layout?.layoutPositioning === 'ABSOLUTE') continue;
+          if (rotationActiveChild(child, worldContext)) continue;
           if (!child.parentBox) return;
           // 累加 parentBox 链直到容器本体（穿过被跳过的中间层）；这就是子节点相对
           // 容器的设计坐标（Figma parentBox 语义），无论直子还是跨层展平。
@@ -2163,7 +2294,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       };
       const renderChildren = (items) => {
         exactRow(items);
-        return items.map((child) => render(child, node, children.indexOf(child), section, projection, childTabCtx, placement, drawnVariant, fixUnit, chain)).join('');
+        return items.map((child) => render(child, node, children.indexOf(child), section, projection, childTabCtx, placement, drawnVariant, fixUnit, chain, childWorldContext)).join('');
       };
       const variantPanels = !projection && node.pagination?.kind === 'panels'
         ? (node.pagination.panels ?? []).map((panel) => resolveNode(panel)).filter(isVariantPanel)
@@ -2174,6 +2305,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         : [];
       const renderVariantPanels = () => {
         const sets = inventory.attachments?.componentSets ?? [];
+        const panelOwnerInfo = placementOwnerInfo(node, parent, worldContext);
         const embeddedTabDomByPanel = new Map();
         const htmlPanels = variantPanels.map((variantRoot, vIndex) => {
           markRenderedVariantRoot(variantRoot, node);
@@ -2200,9 +2332,17 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           const panelBinding = tabBindings.find((item) => item.end === end && ref(item.panel) === ref(variantRoot));
           const panelCtx = panelBinding ? tabGroupMaps.get(ref(panelBinding.switch)) ?? null : null;
           const sources = variant ? instanceSources(node,variantRoot,variant.nodes) : new Map();
+          const panelVariantWorld = sourceWorldOf(variantRoot);
+          const panelPlacement = panelTrace.panelState
+            ? { root:variantRoot, owner:node, panel:panelTrace, passThrough:layoutSwitchContainer, sources, variantNodes: variant?.nodes ?? [] }
+            : null;
+          const panelWorldContext = { root: variantRoot, owner: node, ownerWorld: panelOwnerInfo.ownerWorld,
+            variantWorld: panelVariantWorld, domOrigin: panelOwnerInfo.domOrigin,
+            transformed: panelOwnerInfo.transformed
+              || !isIdentityLinear({ a: panelVariantWorld.a, b: panelVariantWorld.b, c: panelVariantWorld.c, d: panelVariantWorld.d }) };
           const vBody = vChildren.map((child, order) => render(child, variantRoot, order, section, suffix,
             panelCtx ? { bindings: panelCtx, ...(vIndex === 0 ? { embeddedMap: embeddedTabDomByPanel } : {}) } : null,
-            panelTrace.panelState ? { root:variantRoot, owner:node, panel:panelTrace, passThrough:layoutSwitchContainer, sources, variantNodes: variant?.nodes ?? [] } : null, null, fixUnit, chain)).join('');
+            panelPlacement, null, fixUnit, chain, panelWorldContext)).join('');
           const isTabPanel = tabBindings.some((item) => item.end === end && ref(item.panel) === ref(variantRoot));
           return '<div' + attr('id', panelId) + attr('class', 'module ' + panelId) + (isTabPanel ? ' role="tabpanel"' + motionAttrs(tabChangeMotion) : '')
             + ' data-carousel-item' + attr('data-item-key', groupKey(variantRoot)) + (variantRoot.role === 'scroll' ? ' data-scrollable' : '')
@@ -2324,6 +2464,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           return '<div id="' + owner + '" class="module ' + owner + '" data-foreground-group>' + parts.join('') + '</div>';
         };
         for (const child of children) {
+          if (rotationActiveChild(child, worldContext)) continue;
           const rail = viewportRail(child, node);
           if (end === 'pc' && rail === 'top' && child.parentBox) layouts[end].push('.' + slug(end, child) + '{--fix-h:' + (child.parentBox.h / 200) + ';height:calc(var(--fix-h) * var(--fix-unit))}\n');
           const side = sideFix(child, node, collectChildren(child));
@@ -2365,6 +2506,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         requireAssets(!node.bindings?.field, '缺状态变体上字段对应关系：' + end + ' / ' + node.id);
         const request = menu ? { wanted:['off','on'] } : requests.get(ref(node));
         const plan = variantPlan(inventory, node, request.property, request.wanted, end);
+        const variantOwnerInfo = placementOwnerInfo(node, parent, worldContext);
         const draw = (variant, overlay) => {
           const root = variant.nodes.find((item) => item.id === variant.id);
           if (root) markRenderedVariantRoot(root, node);
@@ -2377,8 +2519,19 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           // 弹层里的 dropmenu（如预约弹窗的地区下拉）没有 section 上下文，但展平后代
           // 映射与来源追溯不依赖 section；缺 placement 会让 trace 丢 sourceNodeId，
           // D13 language-action/variant-action 无法定位（issue #231）。
+          const variantSourceWorld = root ? sourceWorldOf(root) : null;
+          const drawPlacement = root && node.pageBox
+            ? { root, owner: node, overlay, sources, panel: placement?.panel, ownerDomId: id }
+            : null;
+          const drawWorldContext = root && node.pageBox ? {
+            root, owner: node, ownerWorld: variantOwnerInfo.ownerWorld, variantWorld: variantSourceWorld,
+            domOrigin: variantOwnerInfo.domOrigin,
+            transformed: variantOwnerInfo.transformed || !isIdentityLinear({
+              a: variantSourceWorld.a, b: variantSourceWorld.b, c: variantSourceWorld.c, d: variantSourceWorld.d,
+            }),
+          } : null;
           const body = vChildren.map((item, order) => render(item, root, order, section, suffix, null,
-            root && node.pageBox ? { root, owner:node, overlay, sources, panel: placement?.panel, ownerDomId:id } : null, {root,owner:node}, fixUnit, nextChain)).join('');
+            drawPlacement, {root,owner:node}, fixUnit, nextChain, drawWorldContext)).join('');
           requireAssets(body || art, '组件变体缺可发布素材或内容：' + end + ' / ' + node.id + ' / ' + variant.id);
           return (art ? '<img class="art" alt="" data-src="' + escape(art.path) + '">' : '') + body;
         };
