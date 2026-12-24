@@ -286,6 +286,11 @@ function rejectTestData(value, path) {
   for (const item of Object.values(value)) rejectTestData(item, path);
 }
 
+export function matchesHandoffObligations(actual, inputs) {
+  return same(actual, deriveObligations(inputs))
+    || same(actual, deriveObligations(inputs, { legacyIndicatorDefinitions:true }));
+}
+
 function checkContents(payloads, manifest, consumer, legacy) {
   const read = (path) => {
     try { return JSON.parse(payloads.get(path).toString()); }
@@ -325,7 +330,7 @@ function checkContents(payloads, manifest, consumer, legacy) {
     nodesByEnd[end] = new Map(nodes.map((node) => [node.id, node]));
     rejectTestData(inventory, path);
   }
-  if (!legacy) requireAt(same(read(PACK_FILES.obligations), deriveObligations({ inventories, scope, config, upstream })),
+  if (!legacy) requireAt(matchesHandoffObligations(read(PACK_FILES.obligations), { inventories, scope, config, upstream }),
     PACK_FILES.obligations, '义务条目、规则版本或源事实不一致');
   requireAt(same(read(PACK_FILES.pairing), pairEnds({ platform: scope.platform, ...inventories, pairingConfig: config.pairing ?? null })), PACK_FILES.pairing, '配对与清单不一致');
   const assets = read(PACK_FILES.assets);

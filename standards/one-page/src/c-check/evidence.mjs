@@ -4,9 +4,9 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, join, sep } from 'node:path';
 import { canonicalJson, sha256Hex, strictIsoTime } from '../canonical.mjs';
 import { checkPage, PAGE_KIND } from '../c-page-check.mjs';
-import { byteDigest, isDigest, safeRelative } from '../handoff-check.mjs';
+import { byteDigest, endFile, isDigest, safeRelative } from '../handoff-check.mjs';
 import { affectedDomIds, caseTargetRegion, criticalModules, hasHiddenPaginationEvidence, overlayExceptions, panelGeometry, pixelScope, targetRegion } from './pixel-scope.mjs';
-import { auditObligations } from './source-audit.mjs';
+import { auditObligations, definitionEvidencePaths } from './source-audit.mjs';
 import { auditStatic } from './static-audit.mjs';
 import { hasPagingResult, requiredPaging } from './pagination-audit.mjs';
 import { approvedDesignRegions, designRule, verifyDesign } from '../c-patch-design.mjs';
@@ -52,6 +52,24 @@ export function assertSeparated(left, right) {
   if (one === two || one.startsWith(two + sep) || two.startsWith(one + sep)) throw new Error('成品和证据必须物理分离');
 }
 
+export function verifyDefinitionEvidence(obligations, bytes, meta, read) {
+  const paths = definitionEvidencePaths(bytes,obligations.proof);
+  if (!paths && obligations.definitionEvidence === undefined) return {};
+  if (!paths || !obligations.definitionEvidence || !same(paths,obligations.definitionEvidence)) {
+    throw new Error('指示条定义证据端或路径不符');
+  }
+  const manifestBytes = read(paths.manifest);
+  if (byteDigest(manifestBytes) !== meta.b3.digest) throw new Error('指示条定义证据缺同版 B3');
+  const manifest = JSON.parse(manifestBytes);
+  return Object.fromEntries(Object.entries(paths.inventories).map(([end,path]) => {
+    const inventoryBytes = read(path);
+    if (!manifest.ends.includes(end) || byteDigest(inventoryBytes) !== manifest.files[endFile(end)]?.sha256) {
+      throw new Error('指示条定义证据缺同版节点清单');
+    }
+    return [end,JSON.parse(inventoryBytes).inventory];
+  }));
+}
+
 export function checkSinglePageEntry(path, options) {
   try {
     const { expectedStage, expectedOutputVersion, scopeVersion, pagePack, pageVersion } = options;
@@ -78,10 +96,15 @@ export function checkSinglePageEntry(path, options) {
           && row.detail && typeof row.detail === 'object' && row.detail.reason === 'foreign-lang-excluded'
           && typeof row.detail.nodeId === 'string' && Array.isArray(row.detail.langs) && typeof row.detail.screenNodeId === 'string'))) throw new Error('报告缺证、未通过或绑定不符');
     const files = ['browser-log.json',...navigationEvidenceFiles(report.navigationSelection),...indicatorEvidenceFiles(report.indicatorEvidence)];
+    let definitionInventories;
     if (page.manifest.obligations) {
       if (report.obligations?.source !== 'obligations.json') throw new Error('缺同版 B3 义务证据');
       files.push(report.obligations.source);
-    }
+      definitionInventories = verifyDefinitionEvidence(report.obligations,readRegular(root,report.obligations.source),
+        page.manifest,path => readRegular(root,path));
+      const paths = report.obligations.definitionEvidence;
+      if (paths) files.push(paths.manifest,...Object.values(paths.inventories));
+    } else if (report.obligations?.definitionEvidence !== undefined) throw new Error('多余指示条定义证据');
     let tweaks = [];
     if (page.manifest.c4) {
       files.push('c4-patch-meta.json');
@@ -207,7 +230,7 @@ export function checkSinglePageEntry(path, options) {
       || !log.findings.every((row) => report.findings.some((finding) => same(finding, row)))) throw new Error('缺同版浏览器实跑日志');
     const { config } = auditStatic(pagePack, page.manifest);
     if (page.manifest.obligations) {
-      const rows = auditObligations(readRegular(root,report.obligations.source),page.manifest,config,log.findings);
+      const rows = auditObligations(readRegular(root,report.obligations.source),page.manifest,config,log.findings,definitionInventories);
       const findings = report.findings.filter((item) => item.id.startsWith('D13:obligation:'));
       if (!same(rows,report.obligations.proof) || findings.length !== rows.length || rows.some((row) =>
         !['pass','n_a'].includes(row.status) || findings.filter((item) => item.id === 'D13:obligation:'+row.id

@@ -9,7 +9,7 @@ import { sha256Hex, strictIsoTime } from '../canonical.mjs';
 import { checkPage } from '../c-page-check.mjs';
 import { buildStageRecord } from '../stage-record.mjs';
 import { auditStatic, finding, usesData } from './static-audit.mjs';
-import { auditObligations, auditSource, handoffObligations } from './source-audit.mjs';
+import { auditObligations, auditSource, definitionEvidencePaths, handoffObligations } from './source-audit.mjs';
 import { auditBrowser, planFullscreenDialogs } from './browser-audit.mjs';
 import { reachableModalIds } from './overlay-reference.mjs';
 import { assertSeparated, CHECKS, inputBinding, readRegular, REPORT, SINGLE_PAGE, summarizeChecks } from './evidence.mjs';
@@ -421,8 +421,16 @@ async function auditRound(options, round) {
   if (config?.components?.backgroundVideo?.src) findings.push(finding('D11', 'video', 'not_run', '尚缺已配置视频的异常和再入场场景'));
   if (obligationBytes) {
     try {
-      const proof = auditObligations(obligationBytes,meta,config,browser.results);
+      const proof = auditObligations(obligationBytes,meta,config,browser.results,referenceInventories);
       obligations = {source:write('obligations.json',obligationBytes),proof};
+      const paths = definitionEvidencePaths(obligationBytes,proof);
+      if (paths) {
+        const manifest = readRegular(options.handoffPack,'manifest.json');
+        if (byteDigest(manifest) !== meta.b3.digest) throw new Error('检查期间 B3 指示条定义来源发生改变');
+        write(paths.manifest,manifest);
+        for (const [end,path] of Object.entries(paths.inventories)) write(path,referenceHandoff.payloads.get(endFile(end)));
+        obligations.definitionEvidence = paths;
+      }
       for (const entry of proof) {
         findings.push(finding('D13','obligation:'+entry.id,entry.status,
           entry.status === 'n_a' ? (entry.reason || 'B3 确认不适用') : entry));
