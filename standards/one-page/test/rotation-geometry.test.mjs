@@ -846,8 +846,29 @@ test('状态面 Chromium D02 集成：默认隐藏/激活正例与错 face/错�
       const verdict = judgeRotationInstanceClaims({ model, checks, domFacts: facts });
       return { checks, facts, verdict };
     };
-    // 默认初始 on 面可见、off 面隐藏；隔离量测仍通过两面
+    const hostSnapshot = () => page.evaluate((id) => {
+      const host = document.getElementById(id);
+      return {
+        state: host.getAttribute('data-state'),
+        stateHost: host.getAttribute('data-state-host'),
+        hidden: host.getAttribute('hidden'),
+        inert: host.getAttribute('inert'),
+        style: host.getAttribute('style'),
+        faces: [...host.children].filter((child) => child.classList.contains('variant-face')
+          && child.hasAttribute('data-variant-value')).map((face) => ({
+          value: face.getAttribute('data-variant-value'),
+          hidden: face.getAttribute('hidden'),
+          inert: face.getAttribute('inert'),
+          style: face.getAttribute('style'),
+        })),
+      };
+    }, hostDomId);
+    const sameCorners = (left, right) => left.corners.every((corner, index) =>
+      Math.abs(corner.x - right.corners[index].x) <= 0.05 && Math.abs(corner.y - right.corners[index].y) <= 0.05);
+    // 默认初始 on 面可见、off 面隐藏；隔离量测仍通过两面，且宿主/host/face 原属性逐项恢复
+    const initialSnapshot = await hostSnapshot();
     let state = await inspect();
+    assert.deepEqual(await hostSnapshot(), initialSnapshot, '隔离测量后宿主与 face 属性必须逐项恢复');
     assert.deepEqual(state.verdict.failures, []);
     assert.equal(state.verdict.validPageKeys.size, 2);
     const initialOn = state.facts.find((fact) => fact.domId === onDom).state;
@@ -858,7 +879,11 @@ test('状态面 Chromium D02 集成：默认隐藏/激活正例与错 face/错�
       const row = state.checks.find((item) => item.id === claim.domId);
       assert.equal(judgeRotationGeometry(model.byDom.get(claim.domId), row.geometry).verdict, true);
     }
-    // 激活 off 面后核对仍通过
+    const initialGeometry = {
+      on: state.checks.find((item) => item.id === onDom).geometry,
+      off: state.checks.find((item) => item.id === offDom).geometry,
+    };
+    // 激活 off 面后核对仍通过；隐藏 on 面隔离量测的四角必须与初始真实可见单面一致
     await page.evaluate((id) => {
       const host = document.getElementById(id);
       host.setAttribute('data-state', 'off');
@@ -868,11 +893,42 @@ test('状态面 Chromium D02 集成：默认隐藏/激活正例与错 face/错�
         face.toggleAttribute('inert', !show);
       }
     }, hostDomId);
+    const activeSnapshot = await hostSnapshot();
     state = await inspect();
+    assert.deepEqual(await hostSnapshot(), activeSnapshot, '激活态隔离测量后宿主与 face 属性必须逐项恢复');
     assert.deepEqual(state.verdict.failures, []);
     assert.equal(state.verdict.validPageKeys.size, 2);
     assert.equal(state.facts.find((fact) => fact.domId === offDom).state.faceHidden, false);
     assert.equal(state.facts.find((fact) => fact.domId === onDom).state.faceHidden, true);
+    const activeGeometry = {
+      on: state.checks.find((item) => item.id === onDom).geometry,
+      off: state.checks.find((item) => item.id === offDom).geometry,
+    };
+    assert.ok(sameCorners(initialGeometry.off, activeGeometry.off), '隐藏 off 面隔离量测四角必须与激活后真实单面一致');
+    assert.ok(sameCorners(initialGeometry.on, activeGeometry.on), '隐藏 on 面隔离量测四角必须与初始真实单面一致');
+
+    // 真实错位（computed transform 左乘 +7px）仍必须失败，并核验四角仅 x+7
+    const offStyleBefore = await page.evaluate((id) => document.getElementById(id).getAttribute('style'), offDom);
+    await page.evaluate((id) => {
+      const node = document.getElementById(id);
+      const computed = getComputedStyle(node).transform;
+      node.style.transform = 'translate(7px, 0px)' + (computed && computed !== 'none' ? ' ' + computed : '');
+    }, offDom);
+    const shiftedState = await inspect();
+    const shiftedGeometry = shiftedState.checks.find((item) => item.id === offDom).geometry;
+    for (let i = 0; i < 4; i++) {
+      assert.ok(Math.abs((shiftedGeometry.corners[i].x - activeGeometry.off.corners[i].x) - 7) <= 0.2);
+      assert.ok(Math.abs(shiftedGeometry.corners[i].y - activeGeometry.off.corners[i].y) <= 0.2);
+    }
+    assert.equal(judgeRotationGeometry(model.byDom.get(offDom), shiftedGeometry).verdict, false, '错位必须失败');
+    await page.evaluate(({ id, style }) => {
+      const node = document.getElementById(id);
+      if (style === null) node.removeAttribute('style');
+      else node.setAttribute('style', style);
+    }, { id: offDom, style: offStyleBefore });
+    state = await inspect();
+    assert.equal(judgeRotationGeometry(model.byDom.get(offDom),
+      state.checks.find((item) => item.id === offDom).geometry).verdict, true, '错位恢复后必须通过');
 
     // 错 face 值
     await page.evaluate((id) => { document.getElementById(id).closest('.variant-face').setAttribute('data-variant-value', 'bogus'); }, onDom);

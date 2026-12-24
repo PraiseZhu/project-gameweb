@@ -429,18 +429,64 @@ export async function contentChecks(page, meta, end, bindings = {}, options = {}
     const measureGeometry = (node) => {
       if (!node || typeof node.getBoundingClientRect !== 'function') return null;
       const win = node.ownerDocument.defaultView;
-      // 隐藏面板（hidden 属性/display:none）不跳过：临时隔离显示后量测，随后原样恢复。
-      const restores = [];
+      const originalAttrs = new Map();
+      const originalStyles = new Map();
+      const touched = [];
+      const rememberNode = (element) => {
+        if (!touched.includes(element)) touched.push(element);
+      };
+      const rememberAttr = (element, name) => {
+        if (!originalAttrs.has(element)) originalAttrs.set(element, new Map());
+        const attrs = originalAttrs.get(element);
+        if (!attrs.has(name)) attrs.set(name, element.getAttribute(name));
+        rememberNode(element);
+      };
+      const rememberStyle = (element) => {
+        if (!originalStyles.has(element)) originalStyles.set(element, element.getAttribute('style'));
+        rememberNode(element);
+      };
+      const setAttr = (element, name, value) => {
+        rememberAttr(element, name);
+        if (value === null) element.removeAttribute(name);
+        else element.setAttribute(name, value);
+      };
       const chain = [];
       for (let current = node; current && current.nodeType === 1; current = current.parentElement) chain.push(current);
       chain.reverse();
       try {
+        // 隐藏状态面按真实 setVariant 语义隔离：暂时只显示目标 face，同级其他 face 隐藏；
+        // 嵌套状态面逐层处理；touch 到的属性/style/data-state 全部记录原值，finally 逆序恢复。
         for (const current of chain) {
+          const isStateFace = Boolean(current.classList?.contains('variant-face') && current.hasAttribute('data-variant-value'));
+          const host = isStateFace ? current.parentElement : null;
+          if (isStateFace && host && host.hasAttribute('data-state-host')) {
+            const computedFace = win.getComputedStyle(current);
+            const faceHidden = current.hasAttribute('hidden') || computedFace.display === 'none';
+            if (faceHidden) {
+              const faceValue = current.getAttribute('data-variant-value');
+              if (faceValue !== null) setAttr(host, 'data-state', faceValue);
+              const siblingFaces = [...host.children].filter((child) => child.classList?.contains('variant-face')
+                && child.hasAttribute('data-variant-value'));
+              for (const sibling of siblingFaces) {
+                if (sibling === current) {
+                  setAttr(sibling, 'hidden', null);
+                  setAttr(sibling, 'inert', null);
+                } else {
+                  setAttr(sibling, 'hidden', '');
+                  setAttr(sibling, 'inert', '');
+                }
+              }
+              continue;
+            }
+          }
           const computed = win.getComputedStyle(current);
           if (computed.display === 'none' || current.hasAttribute('hidden')) {
-            restores.push({ node: current, hadHidden: current.hasAttribute('hidden'), style: current.getAttribute('style') });
+            rememberAttr(current, 'hidden');
             if (current.hasAttribute('hidden')) current.removeAttribute('hidden');
-            if (win.getComputedStyle(current).display === 'none') current.style.display = 'block';
+            if (win.getComputedStyle(current).display === 'none') {
+              rememberStyle(current);
+              current.style.display = 'block';
+            }
           }
         }
         const style = win.getComputedStyle(node);
@@ -481,10 +527,19 @@ export async function contentChecks(page, meta, end, bindings = {}, options = {}
           visible: typeof node.checkVisibility === 'function' ? node.checkVisibility({ visibilityProperty: true, opacityProperty: true }) : true,
         };
       } finally {
-        for (const item of restores.reverse()) {
-          if (item.style === null) item.node.removeAttribute('style');
-          else item.node.setAttribute('style', item.style);
-          if (item.hadHidden) item.node.setAttribute('hidden', '');
+        for (const element of [...touched].reverse()) {
+          if (originalStyles.has(element)) {
+            const style = originalStyles.get(element);
+            if (style === null) element.removeAttribute('style');
+            else element.setAttribute('style', style);
+          }
+          const attrs = originalAttrs.get(element);
+          if (attrs) {
+            for (const [name, value] of attrs) {
+              if (value === null) element.removeAttribute(name);
+              else element.setAttribute(name, value);
+            }
+          }
         }
       }
     };
