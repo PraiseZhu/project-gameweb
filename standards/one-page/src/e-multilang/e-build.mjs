@@ -893,7 +893,7 @@ export async function runEBuild(options = {}) {
         if (jobs.length) {
           const artifactFiles = new Map();
           const proofs = await measureOverlayProofs({ browser, pageRoot: join(scratch, 'page'), lang: locale.lang,
-            deferredEntries: jobs, meta,
+            deferredEntries: jobs, meta, locale,
             write: (entry, name, bytes) => {
               const path = 'browser-screenshots/overlay-' + locale.lang + '-' + entry.overlayId + '-' + name;
               artifactFiles.set(path, bytes);

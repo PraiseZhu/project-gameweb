@@ -1,0 +1,1979 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { spawnSync } from 'node:child_process';
+import { test } from 'node:test';
+import { buildPage, effectiveTextFont } from '../src/c-page-render.mjs';
+import { inspectFontBytes } from '../src/font-identity.mjs';
+import {
+  FontInstanceError,
+  resolveFontInstance,
+  parseVariationSettings,
+  sameVariationAxes,
+} from '../src/font-instance.mjs';
+import { liveTextProof } from '../src/c-check/browser-audit.mjs';
+import { prepareLocale } from '../src/e-multilang/locale-html.mjs';
+import { projectLocaleMeta } from '../src/e-multilang/overlay-proof.mjs';
+import { judgeLocaleFontRow, measureLocale, verifyLocaleFontRows } from '../src/e-multilang/e-check.mjs';
+import { localeSelector } from '../src/e-multilang/locale-css-fit.mjs';
+import { PACK_FILES, endFile } from '../src/handoff-check.mjs';
+import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
+import { combineSkip, loadPngClass, skipWithoutPngjs, skipWithoutPlaywright } from './helpers/env.mjs';
+
+// ---------- 合成 SFNT（name / OS/2 / cmap / maxp / fvar）----------
+
+const u16 = (...values) => {
+  const buf = Buffer.alloc(values.length * 2);
+  values.forEach((value, index) => buf.writeUInt16BE(value, index * 2));
+  return buf;
+};
+const u32 = (...values) => {
+  const buf = Buffer.alloc(values.length * 4);
+  values.forEach((value, index) => buf.writeUInt32BE(value >>> 0, index * 4));
+  return buf;
+};
+const fixed = (value) => Math.round(value * 65536);
+
+function nameTable(records) {
+  const strings = [];
+  const rows = [];
+  let stringOffset = 0;
+  for (const record of records) {
+    const value = Buffer.from(record.value, 'utf16le').swap16();
+    rows.push(u16(record.platformID ?? 3, record.encodingID ?? 1, record.languageID ?? 0x0409,
+      record.nameID, value.length, stringOffset));
+    strings.push(value);
+    stringOffset += value.length;
+  }
+  return Buffer.concat([u16(0, rows.length, 6 + rows.length * 12), ...rows, ...strings]);
+}
+
+function fvarTable(axes, instances, { omitPostScript = false } = {}) {
+  const hasPost = !omitPostScript;
+  const instanceSize = 4 + axes.length * 4 + (hasPost ? 2 : 0);
+  const header = u16(1, 0, 16, 2, axes.length, 20, instances.length, instanceSize);
+  const axisData = axes.map((axis, index) => Buffer.concat([
+    Buffer.from(axis.tag, 'ascii'),
+    u32(fixed(axis.min), fixed(axis.default), fixed(axis.max)),
+    u16(0, 256 + index),
+  ]));
+  const instanceData = instances.map((instance) => {
+    const coords = instance.coords.map((value) => fixed(value));
+    const post = instance.postScriptNameID ?? 0xffff;
+    return Buffer.concat([
+      u16(instance.subfamilyNameID ?? 2),
+      u16(instance.flags ?? 0),
+      ...coords.map((value) => u32(value)),
+      ...(hasPost ? [u16(post)] : []),
+    ]);
+  });
+  return Buffer.concat([header, ...axisData, ...instanceData]);
+}
+
+function buildSfnt(tables) {
+  const header = Buffer.concat([u32(0x00010000), u16(tables.length), u16(16 * tables.length), u16(1), u16(0)]);
+  let offset = 12 + tables.length * 16;
+  const directory = Buffer.alloc(tables.length * 16);
+  const data = [];
+  tables.forEach(([tag, table], index) => {
+    const pad = (4 - (offset % 4)) % 4;
+    offset += pad;
+    if (pad) data.push(Buffer.alloc(pad));
+    directory.write(tag, index * 16, 'ascii');
+    directory.writeUInt32BE(offset, index * 16 + 8);
+    directory.writeUInt32BE(table.length, index * 16 + 12);
+    data.push(table);
+    offset += table.length;
+  });
+  return Buffer.concat([header, directory, ...data]);
+}
+
+function cmapTable(chars = 'A') {
+  const codes = [...chars].map((ch) => ch.codePointAt(0)).sort((a, b) => a - b);
+  const segments = codes.map((code) => ({ start: code, end: code }));
+  segments.push({ start: 0xffff, end: 0xffff });
+  const count = segments.length;
+  const body = Buffer.concat([
+    u16(4), u16(16 + count * 8), u16(0),
+    u16(count * 2), u16(2), u16(0), u16(count * 2 - 2),
+    Buffer.concat(segments.map((row) => u16(row.end))), u16(0),
+    Buffer.concat(segments.map((row) => u16(row.start))),
+    Buffer.concat(segments.map((row) => u16(row.start === 0xffff ? 1 : ((1 - row.start) & 0xffff)))),
+    Buffer.alloc(count * 2),
+  ]);
+  return Buffer.concat([u16(0, 1, 3, 1), u32(12), body]);
+}
+
+function syntheticFont({
+  family = 'Probe Face',
+  weight = 400,
+  axes = [
+    { tag: 'wght', min: 100, default: 400, max: 900 },
+    { tag: 'XTRA', min: 0, default: 50, max: 100 },
+    { tag: 'YTLC', min: 100, default: 500, max: 1000 },
+  ],
+  instances = [],
+  nameRecords = null,
+  omitPostScript = false,
+  fvar = null,
+} = {}) {
+  const records = nameRecords ?? [
+    { nameID: 1, value: family },
+    { nameID: 2, value: 'Regular' },
+    { nameID: 4, value: family + ' Regular' },
+    { nameID: 6, value: family.replace(/\s+/g, '') + '-Regular' },
+  ];
+  const os2 = Buffer.alloc(96);
+  os2.writeUInt16BE(4, 0);
+  os2.writeUInt16BE(weight, 4);
+  const maxp = Buffer.alloc(32);
+  maxp.writeUInt32BE(0x10000, 0);
+  maxp.writeUInt16BE(2, 4);
+  const tables = [
+    ['OS/2', os2],
+    ['cmap', cmapTable('A')],
+    ['maxp', maxp],
+    ['name', nameTable(records)],
+  ];
+  if (axes) tables.push(['fvar', fvar ?? fvarTable(axes, instances, { omitPostScript })]);
+  return buildSfnt(tables);
+}
+
+const PROBE_AXES = [
+  { tag: 'wght', min: 100, default: 400, max: 900 },
+  { tag: 'XTRA', min: 0, default: 50, max: 100 },
+  { tag: 'YTLC', min: 100, default: 500, max: 1000 },
+];
+
+const PROBE_NAMES = [
+  { nameID: 1, value: 'Probe Face' },
+  { nameID: 2, languageID: 0x0409, value: 'Regular' },
+  { nameID: 2, languageID: 0x0804, value: '常规' },
+  { nameID: 4, value: 'Probe Face Regular' },
+  { nameID: 6, value: 'ProbeFace-Regular' },
+  { nameID: 200, languageID: 0x0409, value: 'Wide Tall' },
+  { nameID: 200, languageID: 0x0804, value: '宽高' },
+  { nameID: 201, value: 'ProbeFace-WideTall' },
+  { nameID: 202, languageID: 0x0409, value: 'Wide Short' },
+  { nameID: 203, value: 'ProbeFace-WideShort' },
+  { nameID: 204, value: 'Narrow' },
+  { nameID: 205, value: 'ProbeFace-Narrow' },
+  { nameID: 206, value: 'Twin' },
+  { nameID: 207, value: 'ProbeFace-TwinA' },
+  { nameID: 208, value: 'ProbeFace-TwinB' },
+  { nameID: 209, value: 'UnnamedPS' },
+];
+
+const PROBE_INSTANCES = [
+  { subfamilyNameID: 200, postScriptNameID: 201, coords: [650, 80, 500] },
+  { subfamilyNameID: 202, postScriptNameID: 203, coords: [650, 80, 320] },
+  { subfamilyNameID: 204, postScriptNameID: 205, coords: [650, 20, 500] },
+  { subfamilyNameID: 206, postScriptNameID: 207, coords: [650, 40, 500] },
+  { subfamilyNameID: 206, postScriptNameID: 208, coords: [650, 60, 500] },
+  { subfamilyNameID: 209, postScriptNameID: 0xffff, coords: [400, 50, 500] },
+];
+
+function probeFont(overrides = {}) {
+  return syntheticFont({
+    family: 'Probe Face',
+    axes: PROBE_AXES,
+    instances: PROBE_INSTANCES,
+    nameRecords: PROBE_NAMES,
+    ...overrides,
+  });
+}
+
+// ---------- 1. font-identity：fvar / namedInstances / 损坏检查 ----------
+
+test('namedInstances 保留原 instances、全轴 16.16 映射、可选 PS 与本地化别名', () => {
+  const identity = inspectFontBytes(probeFont());
+  assert.equal(identity.fvarCorrupt, false);
+  assert.equal(identity.ok, true);
+  assert.deepEqual(identity.instances[0], { weight: 650, coords: [650, 80, 500] });
+  assert.equal(identity.instances.length, 6);
+  const wide = identity.namedInstances[0];
+  assert.equal(wide.subfamilyNameID, 200);
+  assert.equal(wide.subfamilyName, 'Wide Tall');
+  assert.deepEqual(wide.aliases, ['Wide Tall', '宽高']);
+  assert.equal(wide.postScriptNameID, 201);
+  assert.equal(wide.postScriptName, 'ProbeFace-WideTall');
+  assert.deepEqual(wide.coordinates, {
+    wght: 650 * 65536,
+    XTRA: 80 * 65536,
+    YTLC: 500 * 65536,
+  });
+  assert.deepEqual(Object.keys(wide.coordinates), ['wght', 'XTRA', 'YTLC']);
+  assert.equal(wide.coordsByTag.YTLC, 500);
+  const short = identity.namedInstances[1];
+  assert.equal(short.postScriptName, 'ProbeFace-WideShort');
+  assert.equal(short.coordinates.wght, wide.coordinates.wght);
+  assert.equal(short.coordinates.XTRA, wide.coordinates.XTRA);
+  assert.equal(short.coordinates.YTLC, 320 * 65536);
+  const unnamed = identity.namedInstances.at(-1);
+  assert.equal(unnamed.postScriptNameID, null);
+  assert.equal(unnamed.postScriptName, null);
+  assert.equal(identity.namedInstances[4].aliases.length, 1);
+});
+
+test('fvar 缺失可选 PS 字段（instanceSize 正好）也合法；不含 wght 的多轴映射保留全部 tag', () => {
+  const axes = [
+    { tag: 'XTRA', min: 0, default: 50, max: 100 },
+    { tag: 'YTLC', min: 100, default: 500, max: 1000 },
+  ];
+  const font = syntheticFont({
+    axes,
+    omitPostScript: true,
+    instances: [{ subfamilyNameID: 200, coords: [80, 320] }],
+  });
+  const identity = inspectFontBytes(font);
+  assert.equal(identity.fvarCorrupt, false);
+  // 原 instances 接口保持既有「只保留有限 weight」过滤；无 wght 实例在 namedInstances 保留。
+  assert.deepEqual(identity.instances, []);
+  const named = identity.namedInstances[0];
+  assert.equal(named.postScriptNameID, null);
+  assert.deepEqual(named.coordinates, { XTRA: 80 * 65536, YTLC: 320 * 65536 });
+  assert.deepEqual(Object.keys(named.coordinates), ['XTRA', 'YTLC']);
+});
+
+test('fvar 非标准 instanceSize（只允许 min 或 min+2）判损坏', () => {
+  const min = 4 + PROBE_AXES.length * 4;
+  for (const size of [min + 1, min + 3, min + 4]) {
+    const raw = fvarTable(PROBE_AXES, [PROBE_INSTANCES[0]]);
+    const forged = Buffer.concat([raw, Buffer.alloc(8)]);
+    forged.writeUInt16BE(size, 14);
+    const identity = inspectFontBytes(syntheticFont({
+      axes: PROBE_AXES, nameRecords: PROBE_NAMES, instances: [PROBE_INSTANCES[0]], fvar: forged,
+    }));
+    assert.equal(identity.fvarCorrupt, true, 'instanceSize=' + size);
+    assert.deepEqual(identity.namedInstances, []);
+  }
+  const standardMin = fvarTable(PROBE_AXES, [PROBE_INSTANCES[0]], { omitPostScript: true });
+  const identity = inspectFontBytes(syntheticFont({
+    axes: PROBE_AXES, nameRecords: PROBE_NAMES, instances: [PROBE_INSTANCES[0]], fvar: standardMin,
+  }));
+  assert.equal(identity.fvarCorrupt, false);
+  assert.equal(identity.namedInstances[0].postScriptNameID, null);
+});
+
+test('fvar 损坏检查：重复 tag / 非法 tag / 越界坐标 / 非法 nameID / 倒序轴全部 corrupt', () => {
+  const cases = [
+    syntheticFont({ axes: [{ tag: 'wght', min: 100, default: 400, max: 900 }, { tag: 'wght', min: 0, default: 50, max: 100 }], instances: [] }),
+    syntheticFont({ axes: [{ tag: 'w\x01ht', min: 100, default: 400, max: 900 }], instances: [] }),
+    syntheticFont({ axes: [{ tag: '\u00ffght', min: 100, default: 400, max: 900 }], instances: [] }),
+    syntheticFont({ axes: PROBE_AXES, nameRecords: PROBE_NAMES, instances: [{ subfamilyNameID: 200, postScriptNameID: 201, coords: [650, 80, 1200] }] }),
+    syntheticFont({ axes: PROBE_AXES, nameRecords: PROBE_NAMES, instances: [{ subfamilyNameID: 200, postScriptNameID: 40000, coords: [650, 80, 500] }] }),
+    syntheticFont({ axes: PROBE_AXES, nameRecords: PROBE_NAMES, instances: [{ subfamilyNameID: 0, postScriptNameID: 201, coords: [650, 80, 500] }] }),
+    syntheticFont({ axes: [{ tag: 'wght', min: 900, default: 400, max: 100 }], instances: [] }),
+  ];
+  for (const font of cases) {
+    const identity = inspectFontBytes(font);
+    assert.equal(identity.fvarCorrupt, true);
+    assert.deepEqual(identity.axes, {});
+    assert.deepEqual(identity.instances, []);
+    assert.deepEqual(identity.namedInstances, []);
+    assert.equal(identity.variable, false);
+  }
+});
+
+// ---------- 2. font-instance resolver 纯逻辑 ----------
+
+function resolve(identity, text, resource = null) {
+  return resolveFontInstance({ identity, resource, text });
+}
+
+test('PS 完整唯一匹配优先，并按 wght=650 XTRA=80 区分 YTLC=500 / 320', () => {
+  const identity = inspectFontBytes(probeFont());
+  const tall = resolve(identity, { fontPostScriptName: 'ProbeFace-WideTall', fontStyle: null, fontWeight: 650 });
+  const short = resolve(identity, { fontPostScriptName: 'ProbeFace-WideShort', fontStyle: null, fontWeight: 650 });
+  assert.equal(tall.applied, true);
+  assert.equal(tall.source, 'postscript');
+  assert.deepEqual(tall.axes, { wght: 650, XTRA: 80, YTLC: 500 });
+  assert.deepEqual(short.axes, { wght: 650, XTRA: 80, YTLC: 320 });
+  assert.equal(short.axes.XTRA, tall.axes.XTRA);
+  assert.notEqual(short.axes.YTLC, tall.axes.YTLC);
+  assert.equal(short.instance.postScriptName, 'ProbeFace-WideShort');
+  assert.match(short.variationSettings, /"wght" 650/);
+  assert.match(short.variationSettings, /"XTRA" 80/);
+  assert.match(short.variationSettings, /"YTLC" 320/);
+});
+
+test('style 规范化精确匹配 + 核 wght：本地化别名可匹配，字重不符拒绝', () => {
+  const identity = inspectFontBytes(probeFont());
+  const byStyle = resolve(identity, { fontStyle: '  WIDE   tall ', fontWeight: 650 });
+  assert.equal(byStyle.source, 'style');
+  assert.deepEqual(byStyle.axes, { wght: 650, XTRA: 80, YTLC: 500 });
+  const localized = resolve(identity, { fontStyle: '宽高', fontWeight: 650 });
+  assert.deepEqual(localized.axes, { wght: 650, XTRA: 80, YTLC: 500 });
+  assert.throws(() => resolve(identity, { fontStyle: 'Wide Tall', fontWeight: 400 }),
+    (error) => error instanceof FontInstanceError && error.code === 'FONT_INSTANCE_WEIGHT_MISMATCH');
+});
+
+test('禁止 contains；PS 仅在无 style 时用已知族前缀后完整子名', () => {
+  const identity = inspectFontBytes(probeFont());
+  // 该资源命名实例不写 postScriptNameID（0xffff），完整 PS 无命中，
+  // 仅在无 style 时用已知族前缀 ProbeFace- 后的完整子名 WideShort 匹配。
+  const noPs = inspectFontBytes(syntheticFont({
+    axes: PROBE_AXES,
+    nameRecords: PROBE_NAMES,
+    instances: [{ subfamilyNameID: 202, postScriptNameID: 0xffff, coords: [650, 80, 320] }],
+  }));
+  const fallback = resolve(noPs, { fontPostScriptName: 'ProbeFace-WideShort', fontStyle: null, fontWeight: 650 });
+  assert.equal(fallback.source, 'postscript-subfamily');
+  assert.deepEqual(fallback.axes, { wght: 650, XTRA: 80, YTLC: 320 });
+  // 有 style 时不再回退 PS 子名；且 "WideTallExtra" 不是精确匹配，不 contains。
+  const withStyle = resolve(noPs, { fontStyle: 'WideShortExtra', fontPostScriptName: 'ProbeFace-WideShort', fontWeight: 650 });
+  assert.equal(withStyle.source, 'default');
+  const extraPS = resolve(noPs, { fontPostScriptName: 'ProbeFace-WideShortExtra', fontStyle: null, fontWeight: 650 });
+  assert.equal(extraPS.source, 'default');
+});
+
+test('冲突 / 歧义 / 非默认与默认同页场景不猜，诊断明确', () => {
+  const identity = inspectFontBytes(probeFont());
+  // PS 与 style 指向不同实例：冲突。
+  assert.throws(() => resolve(identity, {
+    fontPostScriptName: 'ProbeFace-WideShort', fontStyle: 'Wide Tall', fontWeight: 650,
+  }), (error) => error.code === 'FONT_INSTANCE_CONFLICT');
+  // 两个同名 Twin 且 wght 相同：歧义。
+  assert.throws(() => resolve(identity, { fontStyle: 'Twin', fontWeight: 650 }),
+    (error) => error.code === 'FONT_INSTANCE_AMBIGUOUS');
+});
+
+test('多轴无命名默认按 fvar default + 合法源 weight；仅 wght 与静态保留既有 CSS', () => {
+  const identity = inspectFontBytes(probeFont());
+  const defaults = resolve(identity, { fontStyle: 'NotARealInstance', fontWeight: 650 });
+  assert.equal(defaults.source, 'default');
+  assert.deepEqual(defaults.axes, { wght: 650, XTRA: 50, YTLC: 500 });
+  const onlyWght = inspectFontBytes(syntheticFont({
+    axes: [{ tag: 'wght', min: 100, default: 400, max: 900 }],
+    instances: [],
+  }));
+  const css = resolve(onlyWght, { fontStyle: 'Regular', fontWeight: 700 });
+  assert.equal(css.applied, false);
+  assert.equal(css.mode, 'css');
+  assert.equal(css.css, '');
+  const staticFont = inspectFontBytes(syntheticFont({ axes: null }));
+  assert.equal(resolve(staticFont, { fontWeight: 400 }).applied, false);
+});
+
+test('资源摘要不一致 / 损坏 fvar / 非法轴坐标拒绝；轴顺序按 fvar 记录顺序输出', () => {
+  const identity = inspectFontBytes(probeFont());
+  assert.throws(() => resolve(identity, { fontStyle: 'Wide Tall', fontWeight: 650 }, { sha256: 'other' }),
+    (error) => error.code === 'FONT_INSTANCE_RESOURCE_MISMATCH');
+  const corrupt = { ...identity, fvarCorrupt: true };
+  assert.throws(() => resolve(corrupt, { fontStyle: 'Wide Tall', fontWeight: 650 }),
+    (error) => error.code === 'FONT_INSTANCE_INVALID');
+  const reordered = inspectFontBytes(syntheticFont({
+    axes: [
+      { tag: 'YTLC', min: 100, default: 500, max: 1000 },
+      { tag: 'wght', min: 100, default: 400, max: 900 },
+      { tag: 'XTRA', min: 0, default: 50, max: 100 },
+    ],
+    nameRecords: PROBE_NAMES,
+    instances: [{ subfamilyNameID: 200, postScriptNameID: 201, coords: [500, 650, 80] }],
+  }));
+  const out = resolve(reordered, { fontStyle: 'Wide Tall', fontWeight: 650 });
+  assert.deepEqual(Object.keys(out.axes), ['YTLC', 'wght', 'XTRA']);
+  assert.equal(out.axes.YTLC, 500);
+  assert.equal(out.axes.wght, 650);
+  assert.equal(out.axes.XTRA, 80);
+  assert.equal(parseVariationSettings(out.variationSettings).YTLC, 500);
+  assert.equal(sameVariationAxes({ wght: 650, XTRA: 80 }, { XTRA: 80, wght: 650 }), true);
+  assert.equal(sameVariationAxes({ wght: 650, XTRA: 80 }, { wght: 650, XTRA: 81 }), false);
+});
+
+// ---------- 3. buildPage 接入：C1 字节读取、局部样式、trace ----------
+
+const FIXTURE_PROBE = readFileSync(new URL('./fixtures/fonts/instance-probe.ttf', import.meta.url));
+const FIXTURE_WRONG = readFileSync(new URL('./fixtures/fonts/instance-probe-wrong.ttf', import.meta.url));
+// 两份夹具的独立核对 SHA-256（sha256sum 核对后写死，测试不拿生成值自证）。
+const FIXTURE_FALLBACK = readFileSync(new URL('./fixtures/fonts/instance-probe-fallback.ttf', import.meta.url));
+const PROBE_SHA = '577f1d808119ddd7891cc67fab5f4d6b2fbbc5162903401b46411ac0a423837e';
+const WRONG_PROBE_SHA = '6d1cfa19e557dbce52e93d2d8274e8f8fc0cde4e86512ba1d3c8b46cce4c6d72';
+const FALLBACK_SHA = '50299dbbe8b1e1475a88e129d3ab77e8dee27df691e42bd946a2163bd5e7baff';
+
+function buildVariablePage() {
+  assert.equal(createHash('sha256').update(FIXTURE_PROBE).digest('hex'), PROBE_SHA);
+  assert.equal(createHash('sha256').update(FIXTURE_WRONG).digest('hex'), WRONG_PROBE_SHA);
+  const sha = PROBE_SHA;
+  const root = mkdtempSync(join(tmpdir(), 'onepage-font-instance-'));
+  mkdirSync(join(root, 'css/font'), { recursive: true });
+  writeFileSync(join(root, 'css/font', sha + '.ttf'), FIXTURE_PROBE);
+  const frame = { x: 0, y: 0, w: 750, h: 1200 };
+  const textNode = (id, style, y) => ({
+    id, name: id, type: 'TEXT', role: 'copy', status: 'determined', scope: 'page', parentId: 'root', ancestorIds: ['root'],
+    box: { x: 20, y, w: 400, h: 120 }, parentBox: { x: 20, y, w: 400, h: 120 }, pageBox: { x: 20, y, w: 400, h: 120 },
+    renderBox: { x: 20, y, w: 50, h: 70 }, rotation: 0,
+    text: { characters: 'A', fontFamily: 'Instance Probe', fontWeight: 400, fontSize: 100, lineHeight: 120, autoResize: 'WIDTH_AND_HEIGHT', ...style },
+  });
+  const inventory = {
+    nodes: [
+      { id: 'root', scope: 'page', type: 'FRAME', role: 'sec', name: 'sec/1', label: '1', parentId: null, ancestorIds: [],
+        status: 'determined', box: frame, parentBox: frame, pageBox: frame },
+      textNode('wide', { fontStyle: 'Wide', fontPostScriptName: 'InstanceProbe-Wide' }, 20),
+      textNode('squat', { fontStyle: 'Squat', fontPostScriptName: 'InstanceProbe-Squat' }, 160),
+      textNode('regular', { fontStyle: 'Regular', fontPostScriptName: 'InstanceProbe-Regular' }, 300),
+    ],
+    relations: [],
+    fonts: { resources: { probe: { digest: 'sha256:' + sha, axes: { wght: { min: 100, max: 900 } } } } },
+  };
+  const snapshot = JSON.stringify(inventory);
+  const built = buildPage({
+    baseLanguage: 'cn', ends: ['pc'], pairing: {},
+    inventories: { pc: inventory },
+    manifest: {
+      assets: [],
+      fonts: [{ sha256: sha, path: 'css/font/' + sha + '.ttf', faces: ['Instance Probe/400'] }],
+    },
+    assetsRoot: root,
+  });
+  return { built, root, sha, snapshot, inventory };
+}
+
+test('buildPage 读 C1 字节一次并按 digest 校验：局部输出全轴 font-variation-settings、保留 font-weight 与 trace', () => {
+  const { built, root, snapshot, inventory } = buildVariablePage();
+  try {
+    const css = built.files['css/styles.css'];
+    assert.match(css, /font-variation-settings:"wght" 400, "XTRA" 100, "YTLC" 500/);
+    assert.match(css, /font-variation-settings:"wght" 400, "XTRA" 100, "YTLC" 100/);
+    assert.match(css, /font-variation-settings:"wght" 400, "XTRA" 50, "YTLC" 500/);
+    assert.match(css, /font-weight:400/);
+    const traces = built.trace.nodes.filter((row) => row.fontInstance);
+    assert.equal(traces.length, 3);
+    const wide = traces.find((row) => row.nodeId === 'wide').fontInstance;
+    const squat = traces.find((row) => row.nodeId === 'squat').fontInstance;
+    assert.deepEqual(wide.expectedAxes, { wght: 400, XTRA: 100, YTLC: 500 });
+    assert.deepEqual(squat.expectedAxes, { wght: 400, XTRA: 100, YTLC: 100 });
+    assert.equal(wide.expectedAxes.XTRA, squat.expectedAxes.XTRA);
+    for (const row of traces) {
+      assert.equal(row.fontInstance.firstAlias, 'type-' + PROBE_SHA.slice(0, 16));
+      assert.match(row.fontInstance.firstAlias, /^type-[a-f0-9]{16}$/);
+      assert.equal(row.fontInstance.postscript, 'InstanceProbe-Regular');
+      assert.equal(row.fontInstance.family, 'Instance Probe');
+      assert.equal(row.fontInstance.fontSize, 100);
+      assert.deepEqual(row.fontInstance.renderBox, { w: 50, h: 70 });
+      assert.equal(row.fontInstance.autoResize, 'WIDTH_AND_HEIGHT');
+      assert.equal(row.fontInstance.autoWidth, true);
+      assert.equal(row.fontInstance.singleLine, true);
+    }
+    assert.equal(JSON.stringify(inventory), snapshot, '源 inventory 不得被修改');
+    assert.equal(JSON.stringify(built.files).includes(root), false, '不得泄漏资源路径');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('buildPage 无 assetsRoot 的合成旧调用保持兼容，不输出可变轴也不产生 trace.fontInstance', () => {
+  const sha = 'a'.repeat(64);
+  const frame = { x: 0, y: 0, w: 750, h: 1200 };
+  const inventory = {
+    nodes: [
+      { id: 'root', scope: 'page', type: 'FRAME', role: 'sec', name: 'sec/1', label: '1', parentId: null, ancestorIds: [], status: 'determined', box: frame, parentBox: frame, pageBox: frame },
+      { id: 'txt', name: 'txt', type: 'TEXT', role: 'copy', status: 'determined', scope: 'page', parentId: 'root', ancestorIds: ['root'],
+        box: { x: 20, y: 20, w: 100, h: 50 }, parentBox: { x: 20, y: 20, w: 100, h: 50 }, pageBox: { x: 20, y: 20, w: 100, h: 50 }, renderBox: { x: 20, y: 20, w: 40, h: 40 },
+        text: { characters: 'A', fontFamily: 'Fixture', fontWeight: 400, fontSize: 40, lineHeight: 48, fontStyle: 'Wide' } },
+    ],
+    relations: [],
+  };
+  const built = buildPage({
+    baseLanguage: 'cn', ends: ['pc'], pairing: {},
+    inventories: { pc: inventory },
+    manifest: { assets: [], fonts: [{ sha256: sha, path: 'css/font/' + sha + '.woff2', faces: ['Fixture/400'] }] },
+  });
+  assert.doesNotMatch(built.files['css/styles.css'], /font-variation-settings/);
+  assert.equal(built.trace.nodes.some((row) => row.fontInstance), false);
+});
+
+// ---------- 3b. 富文本 characterStyleOverrides 生效字体 ----------
+
+function faceNames(family, ps) {
+  return [
+    { nameID: 1, value: family },
+    { nameID: 2, value: 'Regular' },
+    { nameID: 4, value: family + ' Regular' },
+    { nameID: 6, value: ps },
+  ];
+}
+
+function richPageBuild({ fonts, baseText, overrides = null, text = 'AB', extraTextNodes = [] }) {
+  const root = mkdtempSync(join(tmpdir(), 'onepage-font-override-'));
+  mkdirSync(join(root, 'css/font'), { recursive: true });
+  const manifestFonts = [];
+  const aliases = new Map();
+  const resources = {};
+  for (const font of fonts) {
+    const sha = createHash('sha256').update(font.bytes).digest('hex');
+    writeFileSync(join(root, 'css/font', sha + '.ttf'), font.bytes);
+    const faces = font.faces ?? [font.face];
+    manifestFonts.push({ sha256: sha, path: 'css/font/' + sha + '.ttf', faces });
+    resources['res-' + sha.slice(0, 8)] = {
+      digest: 'sha256:' + sha,
+      axes: font.axes ?? { wght: { min: 100, default: 400, max: 900 } },
+    };
+    for (const face of faces) aliases.set(face, 'type-' + sha.slice(0, 16));
+  }
+  const frame = { x: 0, y: 0, w: 750, h: 1200 };
+  const textNode = (id, y, styleOverride) => ({
+    id, name: id, type: 'TEXT', role: 'copy', status: 'determined', scope: 'page', parentId: 'root', ancestorIds: ['root'],
+    box: { x: 20, y, w: 400, h: 120 }, parentBox: { x: 20, y, w: 400, h: 120 }, pageBox: { x: 20, y, w: 400, h: 120 },
+    renderBox: { x: 20, y, w: 50, h: 70 }, rotation: 0,
+    text: {
+      characters: text, fontFamily: baseText.fontFamily, fontWeight: baseText.fontWeight,
+      fontStyle: baseText.fontStyle ?? null, fontPostScriptName: baseText.fontPostScriptName ?? null,
+      fontSize: 100, lineHeight: 120, autoResize: 'WIDTH_AND_HEIGHT',
+      ...(styleOverride ? { characterStyleOverrides: styleOverride.overrides, styleOverrideTable: styleOverride.table } : {}),
+    },
+  });
+  const nodes = [
+    { id: 'root', scope: 'page', type: 'FRAME', role: 'sec', name: 'sec/1', label: '1', parentId: null, ancestorIds: [],
+      status: 'determined', box: frame, parentBox: frame, pageBox: frame },
+    textNode('txt', 20, overrides),
+    ...extraTextNodes.map((entry, index) => textNode(entry.id, 160 + index * 140, entry.overrides)),
+  ];
+  const inventory = { nodes, relations: [], fonts: { resources } };
+  const snapshot = JSON.stringify(inventory);
+  const built = buildPage({
+    baseLanguage: 'cn', ends: ['pc'], pairing: {},
+    inventories: { pc: inventory },
+    manifest: { assets: [], fonts: manifestFonts },
+    assetsRoot: root,
+  });
+  return { built, root, aliases, snapshot, inventory };
+}
+
+function nodeRule(css, domId) {
+  const match = new RegExp('\\.' + domId + '\\{[^}]*\\}').exec(css);
+  assert.ok(match, '找不到节点规则：' + domId);
+  return match[0];
+}
+
+test('富文本全段 override 到静态或仅 wght 字体：不触发父多轴命名 600 冲突，无父轴且 face 正确', () => {
+  const parent = syntheticFont({
+    family: 'Parent Face',
+    axes: PROBE_AXES,
+    nameRecords: faceNames('Parent Face', 'ParentFace-Regular'),
+    instances: [{ subfamilyNameID: 2, postScriptNameID: 6, coords: [600, 50, 500] }],
+  });
+  const staticFace = syntheticFont({
+    family: 'Static Face', axes: null, nameRecords: faceNames('Static Face', 'StaticFace-Regular'),
+  });
+  const onlyWeight = syntheticFont({
+    family: 'Only Wght', axes: [{ tag: 'wght', min: 100, default: 400, max: 900 }],
+    nameRecords: faceNames('Only Wght', 'OnlyWght-Regular'), instances: [],
+  });
+  for (const overrideFont of [
+    { family: 'Static Face', face: 'Static Face/400', bytes: staticFace },
+    { family: 'Only Wght', face: 'Only Wght/400', bytes: onlyWeight },
+  ]) {
+    const fonts = [
+      { face: 'Parent Face/400', bytes: parent },
+      { face: overrideFont.face, bytes: overrideFont.bytes },
+    ];
+    const { built, root, aliases, snapshot, inventory } = richPageBuild({
+      fonts,
+      baseText: { fontFamily: 'Parent Face', fontWeight: 400, fontStyle: 'Regular', fontPostScriptName: 'ParentFace-Regular' },
+      overrides: { overrides: [1, 1], table: { 1: { fontFamily: overrideFont.family, fontWeight: 400 } } },
+    });
+    try {
+      const trace = built.trace.nodes.find((row) => row.nodeId === 'txt');
+      const rule = nodeRule(built.files['css/styles.css'], trace.domId);
+      const overrideAlias = aliases.get(overrideFont.face);
+      assert.match(rule, new RegExp('font-family:var\\(--' + overrideAlias + '\\)'));
+      assert.equal(rule.includes(aliases.get('Parent Face/400')), false, '不得绑定父多轴字体 face');
+      assert.equal(rule.includes('font-variation-settings'), false, '静态/仅 wght 覆盖字体不得输出父轴样式');
+      assert.equal(trace.fontInstance, undefined);
+      assert.equal(JSON.stringify(inventory), snapshot, '不得修改源 inventory');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test('富文本全段 override 到多轴字体：按实际生效 family/weight/style/PS 解析，换族不继承旧 PS/style', () => {
+  const base = syntheticFont({
+    family: 'Base Face', axes: null, nameRecords: faceNames('Base Face', 'BaseFace-Wide'),
+  });
+  const fonts = [
+    { face: 'Base Face/400', bytes: base },
+    { face: 'Instance Probe/400', bytes: FIXTURE_PROBE },
+  ];
+  const { built, root, aliases, snapshot, inventory } = richPageBuild({
+    fonts,
+    baseText: { fontFamily: 'Base Face', fontWeight: 400, fontStyle: 'Wide', fontPostScriptName: 'BaseFace-Wide' },
+    overrides: {
+      overrides: [1, 1],
+      table: { 1: { fontFamily: 'Instance Probe', fontWeight: 400, fontStyle: 'Wide', fontPostScriptName: 'InstanceProbe-Wide' } },
+    },
+    extraTextNodes: [{
+      id: 'txt-fallback-default',
+      overrides: {
+        overrides: [1, 1],
+        // 只换族/重，不写 style/PS：不得继承父级 Wide PS/style 而误选 Wide 命名实例。
+        table: { 1: { fontFamily: 'Instance Probe', fontWeight: 400 } },
+      },
+    }],
+  });
+  try {
+    const probeAlias = 'type-' + PROBE_SHA.slice(0, 16);
+    assert.equal(aliases.get('Instance Probe/400'), probeAlias);
+    const wideTrace = built.trace.nodes.find((row) => row.nodeId === 'txt');
+    const wideRule = nodeRule(built.files['css/styles.css'], wideTrace.domId);
+    assert.match(wideRule, new RegExp('font-family:var\\(--' + probeAlias + '\\)'));
+    assert.match(wideRule, /font-variation-settings:"wght" 400, "XTRA" 100, "YTLC" 500/);
+    assert.deepEqual(wideTrace.fontInstance.expectedAxes, { wght: 400, XTRA: 100, YTLC: 500 });
+    assert.equal(wideTrace.fontInstance.firstAlias, probeAlias);
+    assert.equal(wideTrace.fontInstance.effectiveFont.family, 'Instance Probe');
+    assert.equal(wideTrace.fontInstance.effectiveFont.style, 'Wide');
+    assert.equal(wideTrace.fontInstance.effectiveFont.source, 'override');
+
+    const defaultTrace = built.trace.nodes.find((row) => row.nodeId === 'txt-fallback-default');
+    const defaultRule = nodeRule(built.files['css/styles.css'], defaultTrace.domId);
+    assert.match(defaultRule, /font-variation-settings:"wght" 400, "XTRA" 50, "YTLC" 500/);
+    assert.deepEqual(defaultTrace.fontInstance.expectedAxes, { wght: 400, XTRA: 50, YTLC: 500 });
+    assert.equal(defaultTrace.fontInstance.effectiveFont.style, null);
+    assert.equal(defaultTrace.fontInstance.effectiveFont.postScriptName, null);
+    assert.equal(JSON.stringify(inventory), snapshot, '不得修改源 inventory');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('反例：父级生效冲突仍拦；混合/部分覆盖不得用首字符 override 套整段绕过', () => {
+  const parent = syntheticFont({
+    family: 'Parent Face',
+    axes: PROBE_AXES,
+    nameRecords: faceNames('Parent Face', 'ParentFace-Regular'),
+    instances: [{ subfamilyNameID: 2, postScriptNameID: 6, coords: [600, 50, 500] }],
+  });
+  const staticFace = syntheticFont({
+    family: 'Static Face', axes: null, nameRecords: faceNames('Static Face', 'StaticFace-Regular'),
+  });
+  const fonts = [
+    { face: 'Parent Face/400', bytes: parent },
+    { face: 'Static Face/400', bytes: staticFace },
+  ];
+  const baseText = { fontFamily: 'Parent Face', fontWeight: 400, fontStyle: 'Regular', fontPostScriptName: 'ParentFace-Regular' };
+
+  // 无覆盖：父级多轴样式实际生效，命名 Regular 是 wght=600，与源 400 冲突仍必须拦。
+  let created;
+  assert.throws(() => {
+    created = richPageBuild({ fonts, baseText });
+    return created.built;
+  }, (error) => error.code === 'FONT_INSTANCE_WEIGHT_MISMATCH');
+  if (created?.root) rmSync(created.root, { recursive: true, force: true });
+
+  // 部分覆盖：首字符是静态 override，第二字符仍走父级冲突字体；混合态不得整体套首字符。
+  created = undefined;
+  assert.throws(() => {
+    created = richPageBuild({
+      fonts, baseText,
+      overrides: { overrides: [1, 0], table: { 1: { fontFamily: 'Static Face', fontWeight: 400 } } },
+    });
+    return created.built;
+  }, (error) => error.code === 'FONT_INSTANCE_WEIGHT_MISMATCH');
+  if (created?.root) rmSync(created.root, { recursive: true, force: true });
+
+  // 覆盖字体本身冲突：父级无冲突，但全段 override 到一个命名 Regular=600 的多轴字体，
+  // 生效字重 Regular400 与命名实例 600 不一致仍必须失败，不能因走覆盖分支放宽。
+  const baseStatic = syntheticFont({
+    family: 'Base Face', axes: null, nameRecords: faceNames('Base Face', 'BaseFace-Regular'),
+  });
+  const conflictingOverride = syntheticFont({
+    family: 'Named Six Override',
+    axes: PROBE_AXES,
+    nameRecords: faceNames('Named Six Override', 'NamedSixOverride-Regular'),
+    instances: [{ subfamilyNameID: 2, postScriptNameID: 6, coords: [600, 50, 500] }],
+  });
+  created = undefined;
+  assert.throws(() => {
+    created = richPageBuild({
+      fonts: [
+        { face: 'Base Face/400', bytes: baseStatic },
+        { face: 'Named Six Override/400', bytes: conflictingOverride },
+      ],
+      baseText: { fontFamily: 'Base Face', fontWeight: 400, fontStyle: 'Regular', fontPostScriptName: 'BaseFace-Regular' },
+      overrides: { overrides: [1, 1], table: { 1: {
+        fontFamily: 'Named Six Override', fontWeight: 400, fontStyle: 'Regular', fontPostScriptName: 'NamedSixOverride-Regular',
+      } } },
+    });
+    return created.built;
+  }, (error) => error.code === 'FONT_INSTANCE_WEIGHT_MISMATCH');
+  if (created?.root) rmSync(created.root, { recursive: true, force: true });
+
+  // 混合覆盖：父级静态无冲突，只有第一个字符 override 到冲突多轴字体，第二字符留在父级；
+  // 不得因回退父级显示而忽略已生效 override 自身的冲突（必须按错误码拦）。
+  created = undefined;
+  assert.throws(() => {
+    created = richPageBuild({
+      fonts: [
+        { face: 'Base Face/400', bytes: baseStatic },
+        { face: 'Named Six Override/400', bytes: conflictingOverride },
+      ],
+      baseText: { fontFamily: 'Base Face', fontWeight: 400, fontStyle: 'Regular', fontPostScriptName: 'BaseFace-Regular' },
+      overrides: { overrides: [1, 0], table: { 1: {
+        fontFamily: 'Named Six Override', fontWeight: 400, fontStyle: 'Regular', fontPostScriptName: 'NamedSixOverride-Regular',
+      } } },
+    });
+    return created.built;
+  }, (error) => error.code === 'FONT_INSTANCE_WEIGHT_MISMATCH');
+  if (created?.root) rmSync(created.root, { recursive: true, force: true });
+});
+
+test('父级多轴仅登记 /900：全段 override 按目标静态/仅 wght 与多轴 Bold900 各自 fvar 合法解析，同族 Regular400 对命名600 仍报错', () => {
+  const parent = syntheticFont({
+    family: 'Parent Face',
+    axes: PROBE_AXES,
+    nameRecords: faceNames('Parent Face', 'ParentFace-Regular'),
+    instances: [{ subfamilyNameID: 2, postScriptNameID: 6, coords: [600, 50, 500] }],
+  });
+  const onlyWeight = syntheticFont({
+    family: 'Only Wght',
+    axes: [{ tag: 'wght', min: 100, default: 400, max: 900 }],
+    nameRecords: [
+      { nameID: 1, value: 'Only Wght' },
+      { nameID: 2, value: 'Regular' },
+      { nameID: 4, value: 'Only Wght Regular' },
+      { nameID: 6, value: 'OnlyWght-Regular' },
+    ],
+    instances: [{ subfamilyNameID: 2, postScriptNameID: 6, coords: [400] }],
+  });
+  const legal = syntheticFont({
+    family: 'Legal Face',
+    axes: PROBE_AXES,
+    nameRecords: [
+      { nameID: 1, value: 'Legal Face' },
+      { nameID: 2, value: 'Regular' },
+      { nameID: 4, value: 'Legal Face Regular' },
+      { nameID: 6, value: 'LegalFace-Regular' },
+      { nameID: 20, value: 'Bold' },
+      { nameID: 21, value: 'LegalFace-Bold' },
+    ],
+    instances: [
+      { subfamilyNameID: 2, postScriptNameID: 6, coords: [400, 50, 500] },
+      { subfamilyNameID: 20, postScriptNameID: 21, coords: [900, 80, 500] },
+    ],
+  });
+  const sixHundred = syntheticFont({
+    family: 'Six Hundred Face',
+    axes: PROBE_AXES,
+    nameRecords: faceNames('Six Hundred Face', 'SixHundredFace-Regular'),
+    instances: [{ subfamilyNameID: 2, postScriptNameID: 6, coords: [600, 50, 500] }],
+  });
+  const fonts = [
+    { faces: ['Parent Face/900'], bytes: parent },
+    { faces: ['Only Wght/400', 'Only Wght/700'], bytes: onlyWeight },
+    { faces: ['Legal Face/400', 'Legal Face/900'], bytes: legal },
+    { faces: ['Six Hundred Face/600'], bytes: sixHundred },
+  ];
+  const baseText = { fontFamily: 'Parent Face', fontWeight: 400, fontStyle: 'Regular', fontPostScriptName: 'ParentFace-Regular' };
+  const { built, root: builtRoot, aliases } = richPageBuild({
+    fonts,
+    baseText,
+    overrides: { overrides: [1, 1], table: { 1: { fontFamily: 'Only Wght', fontWeight: 400 } } },
+    extraTextNodes: [
+      { id: 'txt-only-bold700', overrides: { overrides: [1, 1], table: { 1: { fontFamily: 'Only Wght', fontWeight: 700 } } } },
+      { id: 'txt-legal-regular400', overrides: { overrides: [1, 1], table: { 1: {
+        fontFamily: 'Legal Face', fontWeight: 400, fontStyle: 'Regular', fontPostScriptName: 'LegalFace-Regular',
+      } } } },
+      { id: 'txt-legal-bold900', overrides: { overrides: [1, 1], table: { 1: {
+        fontFamily: 'Legal Face', fontWeight: 900, fontStyle: 'Bold', fontPostScriptName: 'LegalFace-Bold',
+      } } } },
+      { id: 'txt-six600', overrides: { overrides: [1, 1], table: { 1: {
+        fontFamily: 'Six Hundred Face', fontWeight: 600, fontStyle: 'Regular', fontPostScriptName: 'SixHundredFace-Regular',
+      } } } },
+    ],
+  });
+  try {
+    const css = built.files['css/styles.css'];
+    const onlyAlias = aliases.get('Only Wght/400');
+    const legalAlias = aliases.get('Legal Face/400');
+    const sixAlias = aliases.get('Six Hundred Face/600');
+    const parentAlias = aliases.get('Parent Face/900');
+    assert.equal(aliases.get('Only Wght/700'), onlyAlias);
+    assert.equal(aliases.get('Legal Face/900'), legalAlias);
+
+    const regularTrace = built.trace.nodes.find((row) => row.nodeId === 'txt');
+    const regularRule = nodeRule(css, regularTrace.domId);
+    assert.match(regularRule, new RegExp('font-family:var\\(--' + onlyAlias + '\\)'));
+    assert.match(regularRule, /font-weight:400/);
+    assert.equal(regularRule.includes(parentAlias), false);
+    assert.equal(regularRule.includes('font-variation-settings'), false);
+    assert.equal(regularTrace.fontInstance, undefined);
+
+    const bold700Rule = nodeRule(css, built.trace.nodes.find((row) => row.nodeId === 'txt-only-bold700').domId);
+    assert.match(bold700Rule, new RegExp('font-family:var\\(--' + onlyAlias + '\\)'));
+    assert.match(bold700Rule, /font-weight:700/);
+    assert.equal(bold700Rule.includes(parentAlias), false);
+    assert.equal(bold700Rule.includes('font-variation-settings'), false);
+
+    const legalRegular = built.trace.nodes.find((row) => row.nodeId === 'txt-legal-regular400');
+    const legalRegularRule = nodeRule(css, legalRegular.domId);
+    assert.match(legalRegularRule, new RegExp('font-family:var\\(--' + legalAlias + '\\)'));
+    assert.match(legalRegularRule, /font-variation-settings:"wght" 400, "XTRA" 50, "YTLC" 500/);
+    assert.deepEqual(legalRegular.fontInstance.expectedAxes, { wght: 400, XTRA: 50, YTLC: 500 });
+
+    const legalBold = built.trace.nodes.find((row) => row.nodeId === 'txt-legal-bold900');
+    const legalBoldRule = nodeRule(css, legalBold.domId);
+    assert.match(legalBoldRule, new RegExp('font-family:var\\(--' + legalAlias + '\\)'));
+    assert.match(legalBoldRule, /font-variation-settings:"wght" 900, "XTRA" 80, "YTLC" 500/);
+    assert.deepEqual(legalBold.fontInstance.expectedAxes, { wght: 900, XTRA: 80, YTLC: 500 });
+    assert.equal(legalBold.fontInstance.effectiveFont.weight, 900);
+    assert.equal(legalBold.fontInstance.effectiveFont.style, 'Bold');
+
+    const six = built.trace.nodes.find((row) => row.nodeId === 'txt-six600');
+    const sixRule = nodeRule(css, six.domId);
+    assert.match(sixRule, new RegExp('font-family:var\\(--' + sixAlias + '\\)'));
+    assert.match(sixRule, /font-variation-settings:"wght" 600, "XTRA" 50, "YTLC" 500/);
+    assert.deepEqual(six.fontInstance.expectedAxes, { wght: 600, XTRA: 50, YTLC: 500 });
+  } finally {
+    rmSync(builtRoot, { recursive: true, force: true });
+  }
+
+  // 父级多轴资源仅登记 /900 时，真实生效的同族 Regular400 对命名 Regular600 仍必须报错。
+  let failed;
+  assert.throws(() => {
+    failed = richPageBuild({ fonts: [{ faces: ['Parent Face/900'], bytes: parent }], baseText });
+    return failed.built;
+  }, (error) => error.code === 'FONT_INSTANCE_WEIGHT_MISMATCH');
+  if (failed?.root) rmSync(failed.root, { recursive: true, force: true });
+});
+
+test('富文本非 BMP A😀B：按 overrides.length 区分 UTF-16 与码点数组，尾字符冲突两种长度都不漏', () => {
+  // 仅改 PS 的 override 不沿用冲突旧 style。
+  const onlyPs = effectiveTextFont({
+    characters: 'AB', fontFamily: 'Parent Face', fontWeight: 400,
+    fontStyle: 'Regular', fontPostScriptName: 'ParentFace-Regular',
+    characterStyleOverrides: [1, 1],
+    styleOverrideTable: { 1: { fontPostScriptName: 'ParentFace-Other' } },
+  });
+  assert.equal(onlyPs.uniform, true);
+  assert.equal(onlyPs.style, null, '仅改 PS 必须丢掉旧 style');
+  assert.equal(onlyPs.postScriptName, 'ParentFace-Other');
+
+  const parent = syntheticFont({
+    family: 'Parent Face',
+    axes: PROBE_AXES,
+    nameRecords: faceNames('Parent Face', 'ParentFace-Regular'),
+    instances: [{ subfamilyNameID: 2, postScriptNameID: 6, coords: [600, 50, 500] }],
+  });
+  const staticFace = syntheticFont({
+    family: 'Static Face', axes: null, nameRecords: faceNames('Static Face', 'StaticFace-Regular'),
+  });
+  const fonts = [
+    { face: 'Parent Face/400', bytes: parent },
+    { face: 'Static Face/400', bytes: staticFace },
+  ];
+  const baseText = { fontFamily: 'Parent Face', fontWeight: 400, fontStyle: 'Regular', fontPostScriptName: 'ParentFace-Regular' };
+
+  // 仅改 PS：父命名 Regular=600 与旧 style 冲突，但 PS 覆盖后不继承旧 style => 合法通过。
+  const onlyPsBuild = richPageBuild({
+    fonts, baseText,
+    overrides: { overrides: [1, 1], table: { 1: { fontPostScriptName: 'ParentFace-Other' } } },
+  });
+  try {
+    assert.match(nodeRule(onlyPsBuild.built.files['css/styles.css'], onlyPsBuild.built.trace.nodes.find((row) => row.nodeId === 'txt').domId),
+      /font-family:var\(--type-/);
+  } finally {
+    rmSync(onlyPsBuild.root, { recursive: true, force: true });
+  }
+
+  const text = 'A😀B';
+  assert.equal(text.length, 4);
+  assert.equal([...text].length, 3);
+  for (const overrides of [[1, 1, 1, 1], [1, 1, 1]]) {
+    const outcome = richPageBuild({
+      fonts, baseText, text,
+      overrides: { overrides, table: { 1: { fontFamily: 'Static Face', fontWeight: 400 } } },
+    });
+    try {
+      const trace = outcome.built.trace.nodes.find((row) => row.nodeId === 'txt');
+      assert.match(nodeRule(outcome.built.files['css/styles.css'], trace.domId),
+        new RegExp('font-family:var\\(--' + outcome.aliases.get('Static Face/400') + '\\)'));
+    } finally {
+      rmSync(outcome.root, { recursive: true, force: true });
+    }
+  }
+  // 尾字符 B 仍留父级冲突：UTF-16 长度 4 与码点长度 3 两种数组都必须拦住，不能读错下标漏掉尾字符。
+  for (const overrides of [[1, 1, 1, 0], [1, 1, 0]]) {
+    let failed;
+    assert.throws(() => {
+      failed = richPageBuild({
+        fonts, baseText, text,
+        overrides: { overrides, table: { 1: { fontFamily: 'Static Face', fontWeight: 400 } } },
+      });
+      return failed.built;
+    }, (error) => error.code === 'FONT_INSTANCE_WEIGHT_MISMATCH');
+    if (failed?.root) rmSync(failed.root, { recursive: true, force: true });
+  }
+});
+
+// ---------- 3c. E 多语言目标字体轴投影 ----------
+
+function prepareLocaleFixture({
+  baseBytes, targetBytes, baseFamily = 'Instance Probe', basePS = 'InstanceProbe-Wide', baseStyle = 'Wide',
+  translation = 'A', missingTranslation = false, fallbackBytes = null,
+}) {
+  const baseSha = createHash('sha256').update(baseBytes).digest('hex');
+  const targetSha = createHash('sha256').update(targetBytes).digest('hex');
+  const fallbackSha = fallbackBytes ? createHash('sha256').update(fallbackBytes).digest('hex') : null;
+  const resource = (path, sha, axes) => ({
+    path, sha256: sha, format: 'ttf', source: 'test', license: 'OFL',
+    licenseReview: { status: 'confirmed', evidence: 'fixture' }, weights: [400],
+    ...(axes ? { axes: { wght: axes } } : {}),
+  });
+  const node = {
+    id: 't1', name: 't1', type: 'TEXT', role: 'copy', status: 'determined', scope: 'page', parentId: 'sec', ancestorIds: ['sec'],
+    box: { x: 0, y: 0, w: 400, h: 100 }, parentBox: { x: 0, y: 0, w: 400, h: 100 }, pageBox: { x: 0, y: 0, w: 400, h: 100 },
+    renderBox: { x: 0, y: 0, w: 50, h: 70 }, rotation: 0,
+    text: {
+      characters: 'A', fontFamily: baseFamily, fontWeight: 400, fontStyle: baseStyle, fontPostScriptName: basePS,
+      fontSize: 100, lineHeight: 120, autoResize: 'WIDTH_AND_HEIGHT',
+    },
+  };
+  const fonts = {
+    faces: [{
+      key: baseFamily + '/400',
+      locations: [{ end: 'pc', nodeId: 't1' }],
+      langs: { cn: { resource: 'base', digest: baseSha }, en: { resource: 'target', digest: targetSha } },
+      ...(fallbackBytes ? { substitution: { reason: '合成补字测试', fallbacks: ['fallback'] } } : {}),
+    }],
+    resources: {
+      base: resource('resources/fonts/base.ttf', baseSha, { min: 100, max: 900 }),
+      target: resource('resources/fonts/target.ttf', targetSha, { min: 100, max: 900 }),
+      ...(fallbackBytes ? { fallback: resource('resources/fonts/fallback.ttf', fallbackSha) } : {}),
+    },
+  };
+  const b3 = {
+    payloads: new Map([
+      [PACK_FILES.fonts, JSON.stringify(fonts)],
+      [PACK_FILES.translations, JSON.stringify({
+        matched: [{ end: 'pc', nodeId: 't1', characters: 'A', byLang: missingTranslation ? {} : { en: translation } }], pending: [],
+      })],
+      [PACK_FILES.assets, JSON.stringify({ assets: [], retained: [] })],
+      [endFile('pc'), JSON.stringify({ inventory: { nodes: [node], relations: [], attachments: {} } })],
+      ['resources/fonts/base.ttf', baseBytes],
+      ['resources/fonts/target.ttf', targetBytes],
+      ...(fallbackBytes ? [['resources/fonts/fallback.ttf', fallbackBytes]] : []),
+    ]),
+  };
+  const meta = {
+    ends: ['pc'], baseLanguage: 'cn',
+    nodes: [{ end: 'pc', nodeId: 't1', domId: 'copy-a', role: 'copy', module: 'sec', text: 'A',
+      ancestors: ['sec'], designBox: { x: 0, y: 0, w: 400, h: 100 } }],
+  };
+  const locale = prepareLocale({
+    b3, meta, lang: 'en', runtimeSource: "const m={en:['A','A']};", originalCss: '', scopeLanguages: ['cn', 'en'],
+  });
+  return { locale, meta };
+}
+
+test('E 基础多轴 → 译文静态：目标 CSS 清基础语残留；投影移除基础语 fontInstance 并更新译文', () => {
+  const { locale, meta } = prepareLocaleFixture({
+    baseBytes: FIXTURE_PROBE, targetBytes: FIXTURE_FALLBACK, translation: '字',
+  });
+  const row = locale.rows.find((item) => item.id === 'copy-a');
+  assert.equal(row.text, '字');
+  assert.equal(row.targetFont.styleApplied, false);
+  assert.equal(row.targetFont.expectedAxes, null);
+  const rule = [...locale.rules].find((item) => item.startsWith(localeSelector('en', 'copy-a') + '{'));
+  assert.ok(rule, '应生成目标 locale 字体规则');
+  assert.match(rule, /font-variation-settings:normal;/);
+  assert.equal(rule.includes('font-variation-settings:"'), false, '静态目标不得沿用基础语轴');
+
+  const baseMeta = { ...meta, nodes: [{ ...meta.nodes[0], fontInstance: {
+    expectedAxes: { wght: 400, XTRA: 100, YTLC: 500 }, firstAlias: 'base-alias',
+    postscript: 'InstanceProbe-Wide', family: 'Instance Probe', fontSize: 100,
+  } }] };
+  const projected = projectLocaleMeta(baseMeta, locale);
+  assert.equal(projected.nodes[0].text, '字');
+  assert.equal(projected.nodes[0].fontInstance, undefined, '译文静态不得保留基础语多轴 trace');
+
+  assert.throws(() => judgeLocaleFontRow(row, {
+    computedFontFamily: row.targetFont.alias + ',sans-serif',
+    computedVariation: '"wght" 400, "XTRA" 100, "YTLC" 500',
+  }), /未清除基础语多轴残留/);
+  assert.equal(judgeLocaleFontRow(row, {
+    computedFontFamily: row.targetFont.alias + ',sans-serif', computedVariation: 'normal',
+  }).ok, true);
+});
+
+test('E 译文不同多轴：按目标资源重新解析输出目标轴并投影目标身份/轴 trace；错轴回归拦截', () => {
+  const targetBytes = syntheticFont({
+    family: 'Target Face',
+    axes: PROBE_AXES,
+    nameRecords: [
+      { nameID: 1, value: 'Target Face' },
+      { nameID: 2, value: 'Regular' },
+      { nameID: 4, value: 'Target Face Regular' },
+      { nameID: 6, value: 'TargetFace-Regular' },
+      { nameID: 200, value: 'Wide' },
+      { nameID: 201, value: 'TargetFace-Wide' },
+      { nameID: 202, value: 'Other' },
+      { nameID: 203, value: 'TargetFace-Other' },
+    ],
+    instances: [
+      { subfamilyNameID: 200, postScriptNameID: 201, coords: [400, 80, 300] },
+      { subfamilyNameID: 202, postScriptNameID: 203, coords: [400, 20, 800] },
+    ],
+  });
+  const { locale, meta } = prepareLocaleFixture({
+    baseBytes: FIXTURE_PROBE, targetBytes, translation: 'A',
+    // 源族不同且源 PS 恰好指向目标另一命名实例：若带源 PS 会错选 Other(20/800)，
+    // 必须因异族丢掉源 PS 而按 style Wide 选中 Wide(80/300)。
+    baseStyle: 'Wide', basePS: 'TargetFace-Other',
+  });
+  const row = locale.rows.find((item) => item.id === 'copy-a');
+  assert.equal(row.targetFont.styleApplied, true);
+  assert.deepEqual(row.targetFont.expectedAxes, { wght: 400, XTRA: 80, YTLC: 300 });
+  const rule = [...locale.rules].find((item) => item.startsWith(localeSelector('en', 'copy-a') + '{'));
+  assert.match(rule, /font-variation-settings:"wght" 400, "XTRA" 80, "YTLC" 300/);
+
+  const baseMeta = { ...meta, nodes: [{ ...meta.nodes[0], fontInstance: {
+    expectedAxes: { wght: 400, XTRA: 100, YTLC: 500 }, firstAlias: 'base-alias',
+    postscript: 'InstanceProbe-Wide', family: 'Instance Probe', fontSize: 100,
+  } }] };
+  const projected = projectLocaleMeta(baseMeta, locale);
+  const info = projected.nodes[0].fontInstance;
+  assert.ok(info, '目标多轴必须生成目标 fontInstance trace');
+  assert.deepEqual(info.expectedAxes, { wght: 400, XTRA: 80, YTLC: 300 });
+  assert.equal(info.firstAlias, row.targetFont.alias);
+  assert.equal(info.postscript, 'TargetFace-Regular');
+  assert.equal(info.family, 'Target Face');
+  assert.equal(info.projectedTranslation, true);
+  assert.equal(info.expectedSampleOnly, true);
+  assert.equal(info.renderBox, null);
+  assert.equal(info.resources[0].alias, row.targetFont.alias);
+  assert.deepEqual(info.resources[0].coveredChars, ['A']);
+
+  assert.equal(judgeLocaleFontRow(row, {
+    computedFontFamily: row.targetFont.alias + ',sans-serif',
+    computedVariation: '"wght" 400, "XTRA" 80, "YTLC" 300',
+  }).ok, true);
+  assert.throws(() => judgeLocaleFontRow(row, {
+    computedFontFamily: row.targetFont.alias + ',sans-serif',
+    computedVariation: '"wght" 400, "XTRA" 100, "YTLC" 500',
+  }), /外语目标多轴 computed 轴与预期不符/);
+});
+
+test('E 未翻译保留实际显示字体与缺失处置；合法缺字按 face 补位栈输出有序 CSS/资源覆盖', () => {
+  const untranslated = prepareLocaleFixture({
+    baseBytes: FIXTURE_PROBE, targetBytes: FIXTURE_FALLBACK, missingTranslation: true,
+  });
+  const row = untranslated.locale.rows.find((item) => item.id === 'copy-a');
+  assert.equal(row.text, '—');
+  assert.equal(row.untranslated, true);
+  assert.equal(untranslated.locale.lists.missingTranslations.some((item) => item.id === 'copy-a'), true);
+  assert.equal(row.targetFont.family, 'Fallback Probe');
+  assert.equal(row.targetFont.postscript, 'FallbackProbe-Regular');
+  const rule = [...untranslated.locale.rules].find((item) => item.startsWith(localeSelector('en', 'copy-a') + '{'));
+  assert.match(rule, new RegExp('font-family:' + row.targetFont.alias + ',sans-serif'));
+  assert.match(rule, /font-variation-settings:normal;/);
+  assert.deepEqual(row.targetFont.resources[0].coveredChars, []);
+
+  const fallback = prepareLocaleFixture({
+    baseBytes: FIXTURE_PROBE, targetBytes: FIXTURE_PROBE, fallbackBytes: FIXTURE_FALLBACK,
+    translation: 'A字', baseStyle: 'Wide', basePS: 'InstanceProbe-Wide',
+  });
+  const fallbackRow = fallback.locale.rows.find((item) => item.id === 'copy-a');
+  assert.equal(fallbackRow.text, 'A字');
+  assert.equal(fallbackRow.untranslated, false);
+  assert.equal(fallbackRow.targetFont.resources.length, 2);
+  assert.deepEqual(fallbackRow.targetFont.resources[0].coveredChars, ['A']);
+  assert.deepEqual(fallbackRow.targetFont.resources[1].coveredChars, ['A', '字']);
+  const fallbackRule = [...fallback.locale.rules].find((item) => item.startsWith(localeSelector('en', 'copy-a') + '{'));
+  assert.match(fallbackRule, new RegExp([
+    'font-family:' + fallbackRow.targetFont.resources[0].alias + ',' + fallbackRow.targetFont.resources[1].alias + ',sans-serif',
+  ].join('').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  const projected = projectLocaleMeta(fallback.meta, fallback.locale);
+  assert.equal(projected.nodes[0].text, 'A字');
+  assert.equal(projected.nodes[0].fontInstance.resources.length, 2);
+  assert.equal(projected.nodes[0].fontInstance.resources[0].alias, fallbackRow.targetFont.resources[0].alias);
+  assert.equal(projected.nodes[0].fontInstance.resources[1].alias, fallbackRow.targetFont.resources[1].alias);
+});
+
+test('E 目标覆盖自身冲突在真实 prepareLocale 即按 FONT_INSTANCE_WEIGHT_MISMATCH 拦截', () => {
+  const conflicting = syntheticFont({
+    family: 'Target Conflict',
+    axes: PROBE_AXES,
+    nameRecords: faceNames('Target Conflict', 'TargetConflict-Regular'),
+    instances: [{ subfamilyNameID: 2, postScriptNameID: 6, coords: [600, 50, 500] }],
+  });
+  assert.throws(() => prepareLocaleFixture({
+    baseBytes: FIXTURE_PROBE, targetBytes: conflicting,
+    baseStyle: 'Regular', basePS: 'InstanceProbe-Regular', translation: 'A',
+  }), (error) => error.code === 'FONT_INSTANCE_WEIGHT_MISMATCH');
+});
+
+function materializeLocalePage(root, locale, { cssOverride = '', text = null } = {}) {
+  for (const [path, data] of locale.files) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), data);
+  }
+  writeFileSync(join(root, 'css/locales.css'), [...locale.rules].join('\n') + '\n' + cssOverride);
+  const row = locale.rows.find((item) => item.id === 'copy-a');
+  const shown = text ?? row.text;
+  const escaped = String(shown).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+  writeFileSync(join(root, 'en.html'), '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+    + '<link rel="stylesheet" href="css/locales.css"><style>'
+    + 'html{font-size:100px}body{margin:0}[data-device="pc"]{width:800px;height:400px}'
+    + '.screen{position:relative;width:800px;height:400px}'
+    + '#copy-a{margin:0;font-size:1em;line-height:1.2;width:160px;color:#fff}'
+    + '</style></head><body><div data-device="pc"><section class="screen is-current" data-screen="one" id="sec">'
+    + '<p id="copy-a">' + escaped + '</p></section></div></body></html>');
+}
+
+function serveStaticRoot(root) {
+  const types = { '.html': 'text/html; charset=utf-8', '.css': 'text/css; charset=utf-8', '.ttf': 'font/ttf', '.otf': 'font/otf', '.woff': 'font/woff', '.woff2': 'font/woff2' };
+  const server = createServer((req, res) => {
+    const path = new URL(req.url, 'http://x').pathname.replace(/^\/+/, '');
+    const file = join(root, path);
+    try {
+      const bytes = readFileSync(file);
+      const ext = file.slice(file.lastIndexOf('.'));
+      res.writeHead(200, { 'Content-Type': types[ext] ?? 'application/octet-stream' });
+      res.end(bytes);
+    } catch {
+      res.writeHead(404);
+      res.end('not found');
+    }
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({
+    url: 'http://127.0.0.1:' + server.address().port,
+    close: () => new Promise((done) => server.close(done)),
+  })));
+}
+
+test('E 投影拒绝重复制作行、end/lang 串用与无 locale；静态/仅 wght 与多轴缺失证据成对 fail closed', () => {
+  const base = prepareLocaleFixture({
+    baseBytes: FIXTURE_PROBE, targetBytes: FIXTURE_PROBE,
+    translation: 'A', baseStyle: 'Wide', basePS: 'InstanceProbe-Wide',
+  });
+  const baseMeta = { ...base.meta, nodes: [{ ...base.meta.nodes[0], fontInstance: {
+    expectedAxes: { wght: 400, XTRA: 100, YTLC: 500 }, firstAlias: 'base-alias',
+    postscript: 'InstanceProbe-Wide', family: 'Instance Probe', fontSize: 100,
+  } }] };
+  const locale = base.locale;
+  assert.equal(locale.lang, 'en');
+  assert.ok(locale.rows.every((row) => row.lang === 'en' && row.end === 'pc'));
+
+  // 重复制作行：与 localeHtml visited.has 同约定，不静默取最后。
+  assert.throws(() => projectLocaleMeta(baseMeta, { ...locale, rows: [...locale.rows, { ...locale.rows[0] }] }),
+    /重复制作锚点：copy-a/);
+  // end/lang 归属与串用。
+  assert.throws(() => projectLocaleMeta(baseMeta, locale, 'jp'), /语言串用/);
+  assert.throws(() => projectLocaleMeta(baseMeta, { ...locale, rows: locale.rows.map((row) => ({ ...row, lang: 'jp' })) }),
+    /语言归属不符/);
+  assert.throws(() => projectLocaleMeta(baseMeta, { ...locale, rows: locale.rows.map((row) => ({ ...row, end: 'mobile' })) }),
+    /end 归属不符/);
+  assert.throws(() => projectLocaleMeta(baseMeta, { ...locale, rows: [] }), /缺对应可见翻译行/);
+  assert.throws(() => projectLocaleMeta(baseMeta, null), /缺目标 locale 投影/);
+  // 多轴目标缺 targetFont / expectedAxes / resources / 覆盖证据不得退成静态。
+  for (const [mutate, pattern] of [
+    [(row) => { delete row.targetFont; }, /缺已读字体身份证据/],
+    [(row) => { delete row.targetFont.expectedAxes; }, /多轴缺预期轴/],
+    [(row) => { delete row.targetFont.resources; }, /多轴缺预期轴或资源覆盖证据/],
+    [(row) => { delete row.targetFont.resources[0].coveredChars; }, /多轴缺预期轴或资源覆盖证据/],
+    [(row) => { row.targetFont.multiAxis = false; row.targetFont.identityMode = 'static'; row.targetFont.expectedAxes = { wght: 400 }; }, /静态\/仅 wght 目标不得携带多轴预期/],
+    [(row) => { row.targetFont.multiAxis = false; row.targetFont.identityMode = 'multi-axis'; delete row.targetFont.expectedAxes; }, /多轴缺预期轴或资源覆盖证据/],
+  ]) {
+    const rows = locale.rows.map((row) => {
+      const copy = structuredClone(row);
+      mutate(copy);
+      return copy;
+    });
+    assert.throws(() => projectLocaleMeta(baseMeta, { ...locale, rows }), pattern);
+  }
+  // 合法多轴投影正常带目标轴。
+  const multi = projectLocaleMeta(baseMeta, locale);
+  assert.deepEqual(multi.nodes[0].fontInstance.expectedAxes, { wght: 400, XTRA: 100, YTLC: 500 });
+  assert.equal(multi.nodes[0].fontInstance.projectedTranslation, true);
+
+  // 合法静态/仅 wght 成对：身份明确才清基础轴；其余保持原合同。
+  const onlyWghtBytes = syntheticFont({
+    family: 'Only Wght Target',
+    axes: [{ tag: 'wght', min: 100, default: 400, max: 900 }],
+    nameRecords: faceNames('Only Wght Target', 'OnlyWghtTarget-Regular'),
+    instances: [{ subfamilyNameID: 2, postScriptNameID: 6, coords: [400] }],
+  });
+  const wghtCase = prepareLocaleFixture({
+    baseBytes: FIXTURE_PROBE, targetBytes: onlyWghtBytes,
+    translation: 'A', baseStyle: 'Regular', basePS: 'InstanceProbe-Regular',
+  });
+  const wghtRow = wghtCase.locale.rows.find((row) => row.id === 'copy-a');
+  assert.equal(wghtRow.targetFont.identityMode, 'wght-only');
+  assert.equal(wghtRow.targetFont.multiAxis, false);
+  assert.equal(wghtRow.targetFont.styleApplied, false);
+  const wghtProjected = projectLocaleMeta(baseMeta, wghtCase.locale);
+  assert.equal(wghtProjected.nodes[0].fontInstance, undefined);
+  const wghtRule = [...wghtCase.locale.rules].find((item) => item.startsWith(localeSelector('en', 'copy-a') + '{'));
+  assert.match(wghtRule, /font-variation-settings:normal;/);
+
+  const staticCase = prepareLocaleFixture({
+    baseBytes: FIXTURE_PROBE, targetBytes: FIXTURE_FALLBACK, translation: '字',
+  });
+  const staticRow = staticCase.locale.rows.find((row) => row.id === 'copy-a');
+  assert.equal(staticRow.targetFont.identityMode, 'static');
+  assert.equal(staticRow.targetFont.multiAxis, false);
+  assert.equal(projectLocaleMeta(baseMeta, staticCase.locale).nodes[0].fontInstance, undefined);
+
+  // 隐藏行按原合同原样返回，不要求 targetFont。
+  const hiddenRows = wghtCase.locale.rows.map((row) => ({ ...row, hidden: true }));
+  delete hiddenRows[0].targetFont;
+  const hiddenProjected = projectLocaleMeta(baseMeta, { ...wghtCase.locale, rows: hiddenRows });
+  assert.equal(hiddenProjected.nodes[0].text, baseMeta.nodes[0].text);
+});
+
+function messageCoverFont() {
+  const os2 = Buffer.alloc(96);
+  os2.writeUInt16BE(4, 0);
+  os2.writeUInt16BE(400, 4);
+  const maxp = Buffer.alloc(32);
+  maxp.writeUInt32BE(0x10000, 0);
+  maxp.writeUInt16BE(0xffff, 4);
+  const sub = Buffer.concat([u16(12, 0), u32(28, 0, 1), u32(0, 0xfffd, 1)]);
+  const cmap = Buffer.concat([u16(0, 1), u16(3, 10), u32(12), sub]);
+  return buildSfnt([
+    ['OS/2', os2],
+    ['cmap', cmap],
+    ['maxp', maxp],
+    ['name', nameTable(faceNames('Message Face', 'MessageFace-Regular'))],
+  ]);
+}
+
+function patchProbeNamedInstance(buffer, instanceIndex, coords) {
+  const out = Buffer.from(buffer);
+  const numTables = out.readUInt16BE(4);
+  let fvar = null;
+  for (let i = 0; i < numTables; i += 1) {
+    const rec = 12 + i * 16;
+    if (out.toString('ascii', rec, rec + 4) === 'fvar') {
+      fvar = out.readUInt32BE(rec + 8);
+      break;
+    }
+  }
+  assert.ok(fvar != null);
+  const axesArrayOffset = out.readUInt16BE(fvar + 4);
+  const axisCount = out.readUInt16BE(fvar + 8);
+  const axisSize = out.readUInt16BE(fvar + 10);
+  const instanceSize = out.readUInt16BE(fvar + 14);
+  const axesEnd = fvar + axesArrayOffset + axisCount * axisSize;
+  const at = axesEnd + instanceIndex * instanceSize;
+  coords.forEach((value, index) => out.writeInt32BE(Math.round(value * 65536), at + 4 + index * 4));
+  return out;
+}
+
+test('① 真实 runEBuild 生产循环 + measureOverlayProofs 消费双语 locale：每语取本语文字/字体/轴，漏传或串语失败，基础 meta 不变', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutPngjs()) }, () => {
+  const root = mkdtempSync(join(tmpdir(), 'onepage-run-e-double-'));
+  try {
+    const jpBytes = patchProbeNamedInstance(FIXTURE_PROBE, 1, [400, 60, 300]);
+    const msgBytes = messageCoverFont();
+    const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
+    const baseSha = sha(FIXTURE_PROBE);
+    const jpSha = sha(jpBytes);
+    const fbSha = sha(FIXTURE_FALLBACK);
+    const msgSha = sha(msgBytes);
+    const res = (path, bytes, axesWght = true) => ({
+      path, sha256: sha(bytes), digest: 'sha256:' + sha(bytes), format: 'ttf',
+      license: 'OFL', source: 'test', licenseReview: { status: 'confirmed', evidence: 'fixture' }, weights: [400],
+      ...(axesWght ? { axes: { wght: { min: 100, max: 900 } } } : {}),
+    });
+    const pageFiles = {
+      'page/cn.html': '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><link rel="stylesheet" href="css/locales.css"><style>'
+        + 'html,body{margin:0;width:100%;height:100%;background:#0a0b10}'
+        + '[data-device="pc"]{width:400px;height:300px}.screen{position:relative;width:400px;height:300px}'
+        + '.overlay{position:fixed;inset:0;margin:0;padding:0;border:0;width:100%;height:100%;max-width:none;max-height:none;background:#0a0b10;z-index:50}'
+        + '.overlay[hidden]{display:none!important}.overlay:not([hidden]){display:grid;place-items:stretch}'
+        + '.overlay:popover-open{display:grid;position:fixed;inset:0;width:100%;height:100%;max-width:none;max-height:none;margin:0;padding:0;border:0;background:#0a0b10}'
+        + '.overlay-fullscreen{background:#0a0b10}.overlay-fullscreen>.overlay-content{display:block;width:100%;max-height:100%;overflow:auto}'
+        + '.overlay-layout{display:grid;position:relative;width:400px;height:300px}'
+        + '</style><script src="js/config.js" defer></script><script src="js/main.js" defer></script></head>'
+        + '<body><main data-stage><div data-device="pc"><section class="screen is-current" data-screen="1" id="sec">'
+        + '<div id="modal-box" class="overlay overlay-fullscreen" data-overlay data-dismiss-backdrop hidden inert role="dialog" aria-modal="true" tabindex="-1">'
+        + '<div class="overlay-content" data-overlay-content><div class="overlay-layout">'
+        + '<p id="copy-modal" class="copy" style="margin:0;position:absolute;left:20px;top:20px;width:200px;font-size:100px;line-height:120px;color:#fff">A</p>'
+        + '</div></div></div></section></div></main></body></html>\n',
+      'page/css/locales.css': '/* base locale css */\n',
+      'page/js/config.js': 'window.OnePageConfig = JSON.parse(' + JSON.stringify(JSON.stringify({
+        language: 'zh-CN', links: {}, social: {}, languageUrls: {}, components: {}, bindings: { dataUrl: null },
+      })) + ');\n',
+      'page/js/main.js': '/* placeholder replaced by runEBuild runtime restamp */\n',
+      'page/assets/manifest.json': '{"assets":[]}\n',
+    };
+    const pagePack = join(root, 'page-pack');
+    for (const [path, text] of Object.entries(pageFiles)) {
+      mkdirSync(dirname(join(pagePack, path)), { recursive: true });
+      writeFileSync(join(pagePack, path), text);
+    }
+    const files = Object.fromEntries(Object.entries(pageFiles).map(([path, text]) => {
+      const bytes = Buffer.from(text);
+      return [path, { bytes: bytes.length, sha256: sha(bytes) }];
+    }));
+    const scopeVersion = 'a'.repeat(64);
+    const refWidth = 400, refHeight = 300;
+    const PNG = loadPngClass();
+    const png = new PNG({ width: refWidth, height: refHeight });
+    for (let y = 0; y < refHeight; y += 1) for (let x = 0; x < refWidth; x += 1) {
+      const i = (y * refWidth + x) * 4;
+      png.data[i] = 10; png.data[i + 1] = 11; png.data[i + 2] = 16; png.data[i + 3] = 255;
+    }
+    const reference = PNG.sync.write(png);
+    const referenceSha = sha(reference);
+    const refsDir = join(root, 'refs');
+    mkdirSync(refsDir, { recursive: true });
+    writeFileSync(join(refsDir, 'modal-box.png'), reference);
+    const overlayObligation = {
+      overlayId: 'modal-box', end: 'pc', nodeId: 'modal-node', languages: ['direct'], verifyOn: ['en', 'jp'],
+      figmaReferenceSha256: referenceSha, referenceSha256: referenceSha, viewport: { width: refWidth, height: refHeight },
+    };
+    const b3Digest = 'd'.repeat(64);
+    const refsIndex = JSON.stringify({
+      schema: 'onepage-pixel-reference/v1', baseLanguage: 'cn', scopeVersion, b3Digest,
+      screens: [{ overlayId: 'modal-box', end: 'pc', nodeId: 'modal-node', path: 'modal-box.png',
+        viewport: { width: refWidth, height: refHeight }, sha256: referenceSha }],
+    });
+    const refsPath = join(refsDir, 'index.json');
+    writeFileSync(refsPath, refsIndex);
+    const baseMeta = {
+      baseLanguage: 'cn', scopeVersion, ends: ['pc'], files,
+      b3: { version: 'b'.repeat(64), digest: b3Digest },
+      nodes: [
+        { end: 'pc', nodeId: 'sec-node', domId: 'sec', role: 'sec', text: null, module: null, designBox: { x: 0, y: 0, w: 400, h: 300 } },
+        { end: 'pc', nodeId: 'modal-node', domId: 'modal-box', role: 'modal', text: null, module: 'sec-node', fullscreen: true,
+          ancestors: ['sec-node'], designBox: { x: 0, y: 0, w: 400, h: 300 } },
+        { end: 'pc', nodeId: 'copy-node', domId: 'copy-modal', role: 'copy', module: 'sec-node', text: 'A',
+          ancestors: ['sec-node', 'modal-node'], designBox: { x: 20, y: 20, w: 200, h: 120 },
+          fontInstance: {
+            expectedAxes: { wght: 400, XTRA: 50, YTLC: 500 }, variationSettings: '"wght" 400, "XTRA" 50, "YTLC" 500',
+            firstAlias: 'base-alias', postscript: 'InstanceProbe-Regular', family: 'Instance Probe',
+            resources: [{ alias: 'base-alias', family: 'Instance Probe', postscript: 'InstanceProbe-Regular',
+              postscriptAliases: ['InstanceProbe-Regular', 'Instance-Probe'], primary: true,
+              expectedAxes: { wght: 400, XTRA: 50, YTLC: 500 }, coveredChars: ['A'] }],
+            fontSize: 100, fontWeight: 400, fontItalic: false, letterSpacing: 0, lineHeight: 120, text: 'A',
+            renderBox: { w: 50, h: 70 }, layoutWidth: 200, autoResize: 'WIDTH_AND_HEIGHT',
+            autoWidth: true, singleLine: true, noRotation: true, noEffects: true, source: 'style',
+          } },
+      ],
+    };
+    const inventoryNode = {
+      id: 'copy-node', name: 'copy', type: 'TEXT', role: 'copy', status: 'determined', scope: 'page',
+      parentId: 'modal-node', ancestorIds: ['sec-node', 'modal-node'],
+      box: { x: 20, y: 20, w: 200, h: 120 }, parentBox: { x: 20, y: 20, w: 200, h: 120 }, pageBox: { x: 20, y: 20, w: 200, h: 120 },
+      renderBox: { x: 20, y: 20, w: 50, h: 70 }, rotation: 0,
+      text: { characters: 'A', fontFamily: 'Instance Probe', fontWeight: 400, fontStyle: 'Wide',
+        fontPostScriptName: 'InstanceProbe-Wide', fontSize: 100, lineHeight: 120, autoResize: 'WIDTH_AND_HEIGHT' },
+    };
+    const fontsIndex = {
+      faces: [{
+        key: 'Instance Probe/400', locations: [{ end: 'pc', nodeId: 'copy-node' }],
+        langs: {
+          cn: { resource: 'base', digest: 'sha256:' + baseSha },
+          en: { resource: 'base', digest: 'sha256:' + baseSha },
+          jp: { resource: 'jp', digest: 'sha256:' + jpSha },
+        },
+        substitution: { reason: '合成补字', fallbacks: [{ resource: 'fallback', digest: 'sha256:' + fbSha }] },
+      }, {
+        key: 'Message Face/400', locations: [],
+        langs: { cn: { resource: 'msg', digest: 'sha256:' + msgSha }, en: { resource: 'msg', digest: 'sha256:' + msgSha }, jp: { resource: 'msg', digest: 'sha256:' + msgSha } },
+      }],
+      resources: {
+        base: res('resources/fonts/base.ttf', FIXTURE_PROBE),
+        jp: res('resources/fonts/jp.ttf', jpBytes),
+        fallback: res('resources/fonts/fallback.ttf', FIXTURE_FALLBACK, false),
+        msg: res('resources/fonts/msg.ttf', msgBytes, false),
+      },
+    };
+    const payloads = {
+      [PACK_FILES.fonts]: Buffer.from(JSON.stringify(fontsIndex)).toString('base64'),
+      [PACK_FILES.translations]: Buffer.from(JSON.stringify({
+        tableState: 'formal', targetLanguages: ['en', 'jp'],
+        matched: [{ end: 'pc', nodeId: 'copy-node', characters: 'A', byLang: { en: 'A', jp: '字' } }], pending: [],
+      })).toString('base64'),
+      [PACK_FILES.assets]: Buffer.from('[]').toString('base64'),
+      [PACK_FILES.dataContract]: Buffer.from(JSON.stringify({ fields: [] })).toString('base64'),
+      [PACK_FILES.samples]: Buffer.from(JSON.stringify({ samples: [] })).toString('base64'),
+      [endFile('pc')]: Buffer.from(JSON.stringify({
+        inventory: { fileKey: 'RUNKEY', scope: { snapshotRootId: 'root' }, page: { id: 'page' }, fonts: fontsIndex,
+          nodes: [inventoryNode], relations: [], attachments: {} },
+      })).toString('base64'),
+      'resources/fonts/base.ttf': FIXTURE_PROBE.toString('base64'),
+      'resources/fonts/jp.ttf': jpBytes.toString('base64'),
+      'resources/fonts/fallback.ttf': FIXTURE_FALLBACK.toString('base64'),
+      'resources/fonts/msg.ttf': msgBytes.toString('base64'),
+    };
+    const fixture = {
+      meta: baseMeta, targets: ['en', 'jp'],
+      b3manifest: { scope: { languages: ['cn', 'en', 'jp'], fileKey: 'RUNKEY', baseLanguage: 'cn', nodeId: '0:0', fileVersion: '1', platform: 'pc' } },
+      payloads, overlayObligations: [overlayObligation],
+      inputs: [{ kind: 'd', version: 'c'.repeat(64), digest: 'e'.repeat(64), scopeVersion }],
+    };
+    const fixturePath = join(root, 'fixture.json');
+    writeFileSync(fixturePath, JSON.stringify(fixture));
+    const options = {
+      approval: join(root, 'approval', 'stage-record.json'), approvalVersion: 'c'.repeat(64),
+      pagePack, pageVersion: 'e'.repeat(64), check: join(root, 'check', 'stage-record.json'), checkVersion: 'f'.repeat(64),
+      scopeVersion, handoffPack: join(root, 'handoff'), handoffVersion: '1'.repeat(64),
+      assetsPack: join(root, 'assets'), assetsVersion: '2'.repeat(64), assetsSha256: '3'.repeat(64),
+      runDir: join(root, 'out'), references: refsPath, referencesSha256: sha(Buffer.from(refsIndex)),
+    };
+    for (const dir of [dirname(options.approval), dirname(options.check), options.handoffPack, options.assetsPack]) mkdirSync(dir, { recursive: true });
+    const optionsPath = join(root, 'options.json');
+    writeFileSync(optionsPath, JSON.stringify(options));
+    const baseDir = join(process.cwd(), '');
+    const realEcheck = pathToFileURL(join(baseDir, 'src/e-multilang/e-check.mjs')).href;
+    const realOverlay = pathToFileURL(join(baseDir, 'src/e-multilang/overlay-proof.mjs')).href;
+    const ebuildUrl = pathToFileURL(join(baseDir, 'src/e-multilang/e-build.mjs')).href;
+    const shimDir = join(root, 'shim');
+    mkdirSync(shimDir, { recursive: true });
+    writeFileSync(join(shimDir, 'e-check.mjs'), `
+import * as real from ${JSON.stringify(realEcheck)};
+export const assertOverlayProofCoverage = real.assertOverlayProofCoverage;
+export const E_BROWSER_RULE = real.E_BROWSER_RULE;
+export const E_KIND = real.E_KIND;
+export const E_MANIFEST = real.E_MANIFEST;
+export const E_SCHEMA = real.E_SCHEMA;
+export const E_STAGE = real.E_STAGE;
+export const equal = real.equal;
+export const fileHashes = real.fileHashes;
+export const languageFilterCases = real.languageFilterCases;
+export const measureCnSlots = real.measureCnSlots;
+export const measureFlexPin = real.measureFlexPin;
+export const need = real.need;
+export const obligationTargetLanguages = real.obligationTargetLanguages;
+import { readFileSync } from 'node:fs';
+const load = () => JSON.parse(readFileSync(globalThis.__eFixturePath, 'utf8'));
+export function checkInputs() {
+  const f = load();
+  if (!globalThis.__metaRef) { globalThis.__metaRef = f.meta; globalThis.__originalMetaJson = JSON.stringify(f.meta); }
+  const payloads = new Map(Object.entries(f.payloads).map(([k, v]) => [k, Buffer.from(v, 'base64')]));
+  return { meta: f.meta, targets: f.targets, b3: { payloads, manifest: f.b3manifest }, inputs: f.inputs, overlayObligations: f.overlayObligations };
+}
+export async function measureLocale() { return []; }
+export function checkEEntry() { return { ok: true, record: {}, manifest: {}, version: 'x' }; }
+`);
+    writeFileSync(join(shimDir, 'overlay-proof.mjs'), `
+import * as real from ${JSON.stringify(realOverlay)};
+export const OVERLAY_PROOF_RULE = real.OVERLAY_PROOF_RULE;
+export const projectLocaleMeta = real.projectLocaleMeta;
+export async function measureOverlayProofs(args) {
+  const before = JSON.stringify(args.meta);
+  globalThis.__overlayCalls ??= [];
+  const rec = { lang: args.lang, localeLang: args.locale?.lang ?? null,
+    rows: (args.locale?.rows ?? []).map((row) => ({ id: row.id, end: row.end, lang: row.lang, text: row.text,
+      axes: row.targetFont?.expectedAxes ?? null, alias: row.targetFont?.alias ?? null, mode: row.targetFont?.identityMode ?? null })) };
+  let result = null, error = null;
+  const mode = process.env.E_TEST_LOCALE_MODE ?? '';
+  let callArgs = args;
+  if (mode === 'omit' && args.locale) callArgs = { ...args, locale: undefined };
+  if (mode === 'swap' && args.locale) callArgs = { ...args, locale: { ...args.locale, lang: args.locale.lang === 'en' ? 'jp' : 'en' } };
+  try { result = await real.measureOverlayProofs(callArgs); }
+  catch (err) { error = err.message; throw err; }
+  finally {
+    rec.metaUnchanged = JSON.stringify(args.meta) === before;
+    if (result) rec.statuses = result.map((row) => ({ overlayId: row.overlayId, status: row.status, reason: row.detail?.reason ?? null }));
+    if (error) rec.error = error;
+    globalThis.__overlayCalls.push(rec);
+  }
+  return result;
+}
+`);
+    const runner = join(root, 'runner.mjs');
+    writeFileSync(runner, `
+import { registerHooks } from 'node:module';
+import { pathToFileURL } from 'node:url';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+globalThis.__eFixturePath = ${JSON.stringify(fixturePath)};
+const shimDir = ${JSON.stringify(shimDir)};
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if ((specifier === './e-check.mjs' || specifier === './overlay-proof.mjs') && context.parentURL?.includes('/e-build.mjs')) {
+      return { url: pathToFileURL(resolve(shimDir, specifier.slice(2))).href, shortCircuit: true };
+    }
+    return nextResolve(specifier, context);
+  },
+});
+const { runEBuild } = await import(${JSON.stringify(ebuildUrl + '?run')});
+const options = JSON.parse(readFileSync(process.env.E_TEST_OPTIONS || ${JSON.stringify(optionsPath)}, 'utf8'));
+let result;
+try { result = await runEBuild(options); } catch (error) { result = { thrown: error.message }; }
+console.log(JSON.stringify({
+  result,
+  overlayCalls: globalThis.__overlayCalls ?? [],
+  metaUnchanged: Boolean(globalThis.__originalMetaJson) && JSON.stringify(globalThis.__metaRef) === globalThis.__originalMetaJson,
+  metaJsonLength: globalThis.__originalMetaJson?.length ?? 0,
+}));
+`);
+    const child = spawnSync(process.execPath, [runner], { cwd: baseDir, env: process.env, encoding: 'utf8', timeout: 120000 });
+    assert.equal(child.status, 0, child.stderr || child.stdout);
+    const output = JSON.parse(child.stdout.trim().split('\n').at(-1));
+    assert.equal(output.result.result, 'pass', JSON.stringify(output.result));
+    assert.equal(output.metaUnchanged, true, '基础 meta 运行前后深比较必须不变');
+    assert.equal(output.overlayCalls.length, 2);
+    const byLang = Object.fromEntries(output.overlayCalls.map((call) => [call.lang, call]));
+    assert.equal(byLang.en.localeLang, 'en');
+    assert.equal(byLang.jp.localeLang, 'jp');
+    assert.equal(byLang.en.metaUnchanged && byLang.jp.metaUnchanged, true);
+    assert.equal(byLang.en.rows[0].text, 'A');
+    assert.equal(byLang.jp.rows[0].text, '字');
+    assert.deepEqual(byLang.en.rows[0].axes, { wght: 400, XTRA: 100, YTLC: 500 });
+    assert.deepEqual(byLang.jp.rows[0].axes, { wght: 400, XTRA: 60, YTLC: 300 });
+    assert.notEqual(byLang.en.rows[0].alias, byLang.jp.rows[0].alias);
+    assert.equal(byLang.en.statuses[0].status, 'pass', JSON.stringify(byLang.en.statuses));
+    assert.equal(byLang.jp.statuses[0].status, 'pass', JSON.stringify(byLang.jp.statuses));
+
+    // 漏传 locale / 串用别语：通过同一生产循环 + measureOverlayProofs 入口明确失败。
+    for (const [mode, pattern] of [['omit', /缺目标 locale 投影/], ['swap', /语言串用/]]) {
+      const modeOptions = { ...options, runDir: join(root, 'out-' + mode) };
+      const modeOptionsPath = join(root, 'options-' + mode + '.json');
+      writeFileSync(modeOptionsPath, JSON.stringify(modeOptions));
+      const failed = spawnSync(process.execPath, [runner], { cwd: baseDir,
+        env: { ...process.env, E_TEST_LOCALE_MODE: mode, E_TEST_OPTIONS: modeOptionsPath }, encoding: 'utf8', timeout: 120000 });
+      assert.equal(failed.status, 0, failed.stderr || failed.stdout);
+      const failedOut = JSON.parse(failed.stdout.trim().split('\n').at(-1));
+      assert.equal(failedOut.result.result, 'stopped', mode + ':' + JSON.stringify(failedOut.result));
+      assert.match(failedOut.result.reason, pattern);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('E 真实 prepareLocale + measureLocale/verifyLocaleFontRows：多行正例、毒化残留轴、错 PS/系统回退、仅备用加载均沿检查链成败', { skip: combineSkip(skipWithoutPlaywright(), skipWithoutPngjs()) }, async () => {
+  const { browser } = await launchChromium();
+  const tempRoot = mkdtempSync(join(tmpdir(), 'onepage-e-font-'));
+  const roots = [];
+  const makeRoot = () => { const dir = join(tempRoot, 'case-' + roots.length); mkdirSync(dir, { recursive: true }); roots.push(dir); return dir; };
+  let server = null;
+  try {
+    // 正文多行正例：真实 prepareLocale 目标变量 Wide(100/500)，measureLocale 全流程通过。
+    const multi = prepareLocaleFixture({
+      baseBytes: FIXTURE_PROBE, targetBytes: FIXTURE_PROBE,
+      translation: 'AA AA', baseStyle: 'Wide', basePS: 'InstanceProbe-Wide',
+    });
+    multi.locale.lang = 'en'; multi.locale.tag = 'en'; multi.locale.filterCases = [];
+    const multiRow = multi.locale.rows.find((item) => item.id === 'copy-a');
+    multiRow.box = { x: 0, y: 0, w: 400, h: 500 };
+    assert.deepEqual(multiRow.targetFont.expectedAxes, { wght: 400, XTRA: 100, YTLC: 500 });
+    const multiRoot = makeRoot();
+    materializeLocalePage(multiRoot, multi.locale);
+    const measured = await measureLocale(browser, multiRoot, multi.locale, { ends: ['pc'] });
+    assert.ok(measured.length >= 1);
+    const measuredRows = measured.flatMap((state) => state.rows).filter((row) => row.id === 'copy-a');
+    assert.ok(measuredRows.length >= 1);
+    assert.equal(measuredRows.every((row) => row.fontLoaded), true);
+    assert.equal(measuredRows.some((row) => row.inkLines >= 2), true, '多行文本应保留多行墨迹证据');
+
+    // 毒化遗留轴：真实 prepareLocale 目标静态本应 normal，注入基础语旧轴后 measureLocale 拒绝。
+    const staticCase = prepareLocaleFixture({
+      baseBytes: FIXTURE_PROBE, targetBytes: FIXTURE_FALLBACK, translation: '字',
+    });
+    staticCase.locale.lang = 'en'; staticCase.locale.tag = 'en'; staticCase.locale.filterCases = [];
+    staticCase.locale.rows.find((item) => item.id === 'copy-a').box = { x: 0, y: 0, w: 400, h: 500 };
+    const staticRoot = makeRoot();
+    materializeLocalePage(staticRoot, staticCase.locale, {
+      cssOverride: 'html:lang(en) #copy-a{font-variation-settings:"wght" 400,"XTRA" 100,"YTLC" 500;}',
+      text: '字',
+    });
+    await assert.rejects(() => measureLocale(browser, staticRoot, staticCase.locale, { ends: ['pc'] }),
+      /未清除基础语多轴残留/);
+
+    // 以下通过真实浏览器 CDP 进入 verifyLocaleFontRows（measureLocale 使用的同一字体检查入口）。
+    const openCase = async (root, text = null) => {
+      const served = await serveStaticRoot(root);
+      const context = await browser.newContext({ viewport: { width: 800, height: 400 }, deviceScaleFactor: 1 });
+      const page = await context.newPage();
+      await page.goto(served.url + '/en.html');
+      await page.evaluate(() => document.fonts.ready);
+      const row = await page.locator('#copy-a').evaluate((node) => {
+        const st = getComputedStyle(node);
+        return { computedFontFamily: st.fontFamily, computedVariation: st.fontVariationSettings };
+      });
+      return { served, context, page, computed: row };
+    };
+
+    // 错 PS（同族/异族错误自定义字体覆盖主文件）：CDP 身份不匹配拒绝。
+    const wrongCase = prepareLocaleFixture({
+      baseBytes: FIXTURE_PROBE, targetBytes: FIXTURE_PROBE, translation: 'A',
+      baseStyle: 'Wide', basePS: 'InstanceProbe-Wide',
+    });
+    wrongCase.locale.lang = 'en'; wrongCase.locale.tag = 'en'; wrongCase.locale.filterCases = [];
+    const wrongRow = wrongCase.locale.rows.find((item) => item.id === 'copy-a');
+    wrongRow.box = { x: 0, y: 0, w: 400, h: 500 };
+    const wrongRoot = makeRoot();
+    materializeLocalePage(wrongRoot, wrongCase.locale);
+    const wrongFontPath = join(wrongRoot, 'css', 'font', PROBE_SHA + '.ttf');
+    writeFileSync(wrongFontPath, FIXTURE_WRONG);
+    {
+      const opened = await openCase(wrongRoot);
+      try {
+        judgeLocaleFontRow(wrongRow, opened.computed);
+        await assert.rejects(() => verifyLocaleFontRows(opened.page, opened.context, [wrongRow]),
+          /身份不匹配|主资源缺失|首字体未加载/);
+      } finally { await opened.context.close(); await opened.served.close(); }
+    }
+
+    // 系统回退：CSS 强改 sans-serif，首族/computed 检查即拒绝。
+    const systemCase = prepareLocaleFixture({
+      baseBytes: FIXTURE_PROBE, targetBytes: FIXTURE_PROBE, translation: 'A',
+      baseStyle: 'Wide', basePS: 'InstanceProbe-Wide',
+    });
+    systemCase.locale.lang = 'en'; systemCase.locale.tag = 'en'; systemCase.locale.filterCases = [];
+    const systemRow = systemCase.locale.rows.find((item) => item.id === 'copy-a');
+    systemRow.box = { x: 0, y: 0, w: 400, h: 500 };
+    const systemRoot = makeRoot();
+    materializeLocalePage(systemRoot, systemCase.locale, {
+      cssOverride: 'html:lang(en) #copy-a{font-family:sans-serif !important;}',
+    });
+    {
+      const opened = await openCase(systemRoot);
+      try {
+        assert.throws(() => judgeLocaleFontRow(systemRow, opened.computed), /外语目标字族|未清除/);
+        await assert.rejects(() => verifyLocaleFontRows(opened.page, opened.context, [systemRow]),
+          /系统字体|字族|首资源字体未加载/);
+      } finally { await opened.context.close(); await opened.served.close(); }
+    }
+
+    // 仅备用加载：目标声明主+补位两资源，主文件被替换成补位字节，CDP 仅命中第二资源 => 拒绝。
+    const fallbackCase = prepareLocaleFixture({
+      baseBytes: FIXTURE_PROBE, targetBytes: FIXTURE_PROBE, fallbackBytes: FIXTURE_FALLBACK,
+      translation: 'A', baseStyle: 'Wide', basePS: 'InstanceProbe-Wide',
+    });
+    fallbackCase.locale.lang = 'en'; fallbackCase.locale.tag = 'en'; fallbackCase.locale.filterCases = [];
+    const fallbackRow = fallbackCase.locale.rows.find((item) => item.id === 'copy-a');
+    fallbackRow.box = { x: 0, y: 0, w: 400, h: 500 };
+    const fallbackRoot = makeRoot();
+    materializeLocalePage(fallbackRoot, fallbackCase.locale);
+    writeFileSync(join(fallbackRoot, 'css', 'font', PROBE_SHA + '.ttf'), FIXTURE_FALLBACK);
+    {
+      const opened = await openCase(fallbackRoot);
+      try {
+        assert.equal(fallbackRow.targetFont.resources.length, 2);
+        judgeLocaleFontRow(fallbackRow, opened.computed);
+        await assert.rejects(() => verifyLocaleFontRows(opened.page, opened.context, [fallbackRow]),
+          /首字体未加载被整段替换|主资源可覆盖/);
+      } finally { await opened.context.close(); await opened.served.close(); }
+    }
+
+    // 主动注入测量错误：相关目标节点缺失时 verifyLocaleFontRows 抛错，沿检查入口失败不静默跳过。
+    {
+      const root = makeRoot();
+      materializeLocalePage(root, multi.locale);
+      const opened = await openCase(root);
+      try {
+        const missingRow = { ...multiRow, id: 'copy-missing', targetFont: multiRow.targetFont };
+        await assert.rejects(() => verifyLocaleFontRows(opened.page, opened.context, [missingRow]),
+          /字体节点缺失/);
+      } finally { await opened.context.close(); await opened.served.close(); }
+    }
+  } finally {
+    if (server) await server.close().catch(() => {});
+    await browser.close();
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+// ---------- 4. 浏览器合成回归：真实字形墨迹测量 ----------
+
+const skipBrowser = combineSkip(skipWithoutPlaywright(), skipWithoutPngjs());
+const ALIAS = 'ProbeAlias';
+
+function browserHtml({ css = '', fontUrl = '/probe.ttf', text = 'A', families = ALIAS, width = null, extraFontFace = '' } = {}) {
+  const widthCss = width == null ? '' : 'width:' + width + 'px;';
+  return '<!doctype html><html><head><meta charset="utf-8"><style>'
+    + '@font-face{font-family:' + ALIAS + ';src:url("' + fontUrl + '") format("truetype");font-weight:100 900;font-display:block}'
+    + extraFontFace
+    + 'html,body{margin:0;background:#101820}#sec{position:relative;width:800px;height:400px}'
+    + '#copy-a{margin:20px;color:#fff;font-family:' + families + ';font-size:100px;font-weight:400;line-height:1.2;letter-spacing:0;'
+    + widthCss + css + '}'
+    + '</style></head><body><div id="sec" data-screen="1"><p id="copy-a">' + text + '</p></div></body></html>';
+}
+
+function browserMeta({
+  text = 'A',
+  expectedAxes = { wght: 400, XTRA: 50, YTLC: 500 },
+  renderBox = { w: 50, h: 70 },
+  layoutWidth = 60,
+  autoResize = 'WIDTH_AND_HEIGHT',
+  postscript = 'InstanceProbe-Regular',
+  family = 'Instance Probe',
+  firstAlias = ALIAS,
+  singleLine = true,
+  noEffects = true,
+  noRotation = true,
+} = {}) {
+  return {
+    nodes: [
+      { end: 'pc', nodeId: 'sec', scope: 'page', domId: 'sec', role: 'sec', module: null, text: null },
+      {
+        end: 'pc', nodeId: 'copy-node', scope: 'page', domId: 'copy-a', role: 'copy', module: 'sec',
+        text, asset: null, ancestors: ['sec'], designBox: { x: 20, y: 20, w: 400, h: 120 },
+        fontInstance: {
+          expectedAxes, variationSettings: '', firstAlias, postscript, family,
+          resources: [{
+            alias: firstAlias, digest: null, postscript, family,
+            postscriptAliases: [postscript, family.replace(/\s+/g, '-')],
+            primary: true, expectedAxes,
+            coveredChars: [...new Set([...String(text)].filter((ch) => ![10, 13, 32].includes(ch.codePointAt(0))))],
+            missingChars: [], coverageError: null,
+          }],
+          fontSize: 100, fontWeight: 400, fontItalic: false, letterSpacing: 0, lineHeight: 120, text,
+          renderBox, layoutWidth, autoResize,
+          autoWidth: autoResize === 'WIDTH_AND_HEIGHT', singleLine, noRotation, noEffects,
+          source: 'style', instance: null,
+        },
+      },
+    ],
+  };
+}
+
+async function runBrowserTextProof(browser, baseUrl, { html, meta, screen = null, textMasks = [] }) {
+  const context = await browser.newContext({ viewport: { width: 800, height: 400 }, deviceScaleFactor: 1 });
+  try {
+    const page = await context.newPage();
+    await page.goto(baseUrl + '/case?t=' + Math.random(), { waitUntil: 'load' });
+    await page.evaluate(() => document.fonts.ready);
+    const result = await liveTextProof(page, context, screen ?? { end: 'pc', nodeId: 'sec', domId: 'sec', textMasks }, meta);
+    return result;
+  } finally {
+    await context.close();
+  }
+}
+
+test('浏览器合成回归：正例真实测量 + 去轴 / 同宽变矮 / 窄字 / 错误自定义 / 系统回退 / 宽固定框 / 遮罩下失败', { skip: skipBrowser }, async () => {
+  const { browser } = await launchChromium();
+  assert.equal(createHash('sha256').update(FIXTURE_WRONG).digest('hex'), WRONG_PROBE_SHA);
+  assert.equal(createHash('sha256').update(FIXTURE_FALLBACK).digest('hex'), FALLBACK_SHA);
+  const wrongFont = FIXTURE_WRONG;
+  let currentHtml = browserHtml({
+    css: 'font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 500;',
+  });
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://x');
+    if (url.pathname === '/probe.ttf') {
+      res.writeHead(200, { 'Content-Type': 'font/ttf' });
+      return res.end(FIXTURE_PROBE);
+    }
+    if (url.pathname === '/wrong.ttf') {
+      res.writeHead(200, { 'Content-Type': 'font/ttf' });
+      return res.end(wrongFont);
+    }
+    if (url.pathname === '/fallback.ttf') {
+      res.writeHead(200, { 'Content-Type': 'font/ttf' });
+      return res.end(FIXTURE_FALLBACK);
+    }
+    if (url.pathname === '/case') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(currentHtml);
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+  try {
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const baseUrl = 'http://127.0.0.1:' + server.address().port;
+
+    // 正例：实际字形墨迹应约为 50x70 CSS px，且证据写进 measurement。
+    const positive = await runBrowserTextProof(browser, baseUrl, {
+      html: currentHtml,
+      meta: browserMeta(),
+    });
+    assert.equal(positive.length, 1);
+    const evidence = positive[0].measured.fontInstance;
+    assert.ok(evidence, '应写入 fontInstance 测量证据');
+    assert.deepEqual(evidence.expectedAxes, { wght: 400, XTRA: 50, YTLC: 500 });
+    assert.ok(evidence.ink.w >= 48 && evidence.ink.w <= 53, JSON.stringify(evidence.ink));
+    assert.ok(evidence.ink.h >= 68 && evidence.ink.h <= 73, JSON.stringify(evidence.ink));
+    assert.ok(Math.abs(evidence.normalizedInk.w - 50) <= 2.5);
+    assert.ok(Math.abs(evidence.normalizedInk.h - 70) <= 3.5);
+    assert.ok(evidence.platformFonts.every((font) => font.isCustomFont && font.glyphCount > 0));
+
+    // 去轴：computed font-variation-settings 变成 normal，必须抛轴错误。
+    currentHtml = browserHtml({ css: '' });
+    await assert.rejects(() => runBrowserTextProof(browser, baseUrl, { html: currentHtml, meta: browserMeta() }),
+      /computed 轴|字体轴/);
+
+    // 同宽变矮：轴声明与实际一致，但墨迹高度 30px 与源 renderBox 70px 偏差超限。
+    currentHtml = browserHtml({ css: 'font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 100;' });
+    await assert.rejects(() => runBrowserTextProof(browser, baseUrl, {
+      html: currentHtml,
+      meta: browserMeta({ expectedAxes: { wght: 400, XTRA: 50, YTLC: 100 }, renderBox: { w: 50, h: 70 } }),
+    }), /墨迹宽高|renderBox/);
+
+    // 窄字：轴声明与 computed 一致，但墨迹宽 30px 与源 renderBox 50px 偏差超限。
+    currentHtml = browserHtml({ css: 'font-variation-settings:"wght" 400,"XTRA" 0,"YTLC" 500;' });
+    await assert.rejects(() => runBrowserTextProof(browser, baseUrl, {
+      html: currentHtml,
+      meta: browserMeta({ expectedAxes: { wght: 400, XTRA: 0, YTLC: 500 }, renderBox: { w: 50, h: 70 } }),
+    }), /墨迹宽高|renderBox/);
+
+    // 错误自定义回退：同一别名加载了另一颗自定义字体，CDP 身份不匹配。
+    currentHtml = browserHtml({ fontUrl: '/wrong.ttf', css: 'font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 500;' });
+    await assert.rejects(() => runBrowserTextProof(browser, baseUrl, { html: currentHtml, meta: browserMeta() }),
+      /身份不匹配|错误自定义|回退/);
+
+    // 系统回退：自定义字体缺字，文本落到系统字体（或 CDP 报非 custom）必须拒绝。
+    currentHtml = browserHtml({ text: '字', css: 'font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 500;' });
+    await assert.rejects(() => runBrowserTextProof(browser, baseUrl, {
+      html: currentHtml,
+      meta: browserMeta({ text: '字' }),
+    }), /系统字体|未加载|实际字体|身份|回退/);
+
+    // 宽固定框：元素盒 400px 宽，但源 renderBox 是 50px 字形墨迹；不把框当字宽，也不做 Range 宽比对。
+    currentHtml = browserHtml({ width: 400, css: 'font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 500;' });
+    const fixedBox = await runBrowserTextProof(browser, baseUrl, {
+      html: currentHtml,
+      meta: browserMeta({ autoResize: 'NONE', layoutWidth: 400 }),
+    });
+    assert.equal(fixedBox.length, 1);
+    assert.ok(fixedBox[0].measured.fontInstance.ink.w <= 53);
+    assert.equal(fixedBox[0].measured.fontInstance.autoWidth, false);
+
+    // 遮罩下失败（一）：目标声明了遮罩，但轴错误仍必须先抛错，不得被遮罩/延迟放过。
+    currentHtml = browserHtml({ css: 'font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 100;' });
+    await assert.rejects(() => runBrowserTextProof(browser, baseUrl, {
+      html: currentHtml,
+      meta: browserMeta(),
+      screen: { end: 'pc', nodeId: 'sec', domId: 'sec', textMasks: [{ domId: 'copy-a', rect: [19, 29, 62, 102] }] },
+    }), (error) => /computed 轴|字体轴/.test(error.message));
+
+    // 遮罩下失败（二）：字形/轴都正确，但声明遮罩与实测元素盒不符仍拒绝。
+    currentHtml = browserHtml({ css: 'font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 500;' });
+    await assert.rejects(() => runBrowserTextProof(browser, baseUrl, {
+      html: currentHtml,
+      meta: browserMeta(),
+      screen: { end: 'pc', nodeId: 'sec', domId: 'sec', textMasks: [{ domId: 'copy-a', rect: [10, 10, 100, 100] }] },
+    }), /声明遮罩与实测元素盒不符/);
+
+    // 多行固定框：不按框宽当字宽，按预期样本校验真实墨迹、行数与逐行宽度。
+    currentHtml = browserHtml({ text: 'AA AA', width: 120, css: 'font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 500;' });
+    const multi = await runBrowserTextProof(browser, baseUrl, {
+      html: currentHtml,
+      meta: browserMeta({ text: 'AA AA', autoResize: 'NONE', layoutWidth: 120, renderBox: null, singleLine: false }),
+    });
+    assert.equal(multi.length, 1);
+    assert.ok(multi[0].measured.fontInstance.expectedLineCount >= 2, JSON.stringify(multi[0].measured.fontInstance));
+    assert.equal(multi[0].measured.fontInstance.domLineCount, multi[0].measured.fontInstance.expectedLineCount);
+
+    // 旋转/特效场景不能跳过校验；错轴仍必须抛错（且不依赖源 renderBox）。
+    currentHtml = browserHtml({
+      css: 'transform:rotate(3deg);text-shadow:0 0 8px #f00;font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 100;',
+    });
+    await assert.rejects(() => runBrowserTextProof(browser, baseUrl, {
+      html: currentHtml,
+      meta: browserMeta({ noRotation: false, noEffects: true }),
+    }), /computed 轴|字体轴/);
+
+    // 缺必要依据 fail closed：缺 renderBox / 缺资源覆盖依据均不得豁免。
+    currentHtml = browserHtml({ css: 'font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 500;' });
+    const missingRenderMeta = browserMeta();
+    delete missingRenderMeta.nodes[1].fontInstance.renderBox;
+    await assert.rejects(() => runBrowserTextProof(browser, baseUrl, { html: currentHtml, meta: missingRenderMeta }),
+      /缺可直接比较的源 renderBox/);
+    const missingCoverageMeta = browserMeta();
+    delete missingCoverageMeta.nodes[1].fontInstance.resources[0].coveredChars;
+    await assert.rejects(() => runBrowserTextProof(browser, baseUrl, { html: currentHtml, meta: missingCoverageMeta }),
+      /资源缺别名或补字覆盖依据/);
+
+    // 声明补字回退：主资源覆盖 A，声明回退资源承担 字，CDP 两颗 custom 均命中声明栈 => 可认。
+    const fallbackFace = '@font-face{font-family:FallbackAlias;src:url("/fallback.ttf") format("truetype");font-weight:100 900;font-display:block}';
+    currentHtml = browserHtml({
+      text: 'A字', width: 300, families: 'ProbeAlias,FallbackAlias', extraFontFace: fallbackFace,
+      css: 'font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 500;',
+    });
+    const fallbackMeta = browserMeta({ text: 'A字', autoResize: 'NONE', layoutWidth: 300, renderBox: null, noRotation: false });
+    fallbackMeta.nodes[1].fontInstance.resources = [
+      {
+        alias: ALIAS, digest: null, postscript: 'InstanceProbe-Regular', family: 'Instance Probe',
+        postscriptAliases: ['InstanceProbe-Regular', 'Instance-Probe'], primary: true,
+        expectedAxes: { wght: 400, XTRA: 50, YTLC: 500 }, coveredChars: ['A'], missingChars: ['字'], coverageError: null,
+      },
+      {
+        alias: 'FallbackAlias', digest: null, postscript: 'FallbackProbe-Regular', family: 'Fallback Probe',
+        postscriptAliases: ['FallbackProbe-Regular', 'Fallback-Probe'], primary: false,
+        expectedAxes: null, coveredChars: ['A', '字'], missingChars: [], coverageError: null,
+      },
+    ];
+    const fallbackResult = await runBrowserTextProof(browser, baseUrl, { html: currentHtml, meta: fallbackMeta });
+    assert.equal(fallbackResult.length, 1);
+    assert.equal(fallbackResult[0].measured.fontInstance.matchedResources.length, 2);
+
+    // 未声明自定义回退：主资源声明覆盖全部字符，但实际第二颗 custom 不在声明栈 => 拦。
+    const undeclaredMeta = browserMeta({ text: 'A字', autoResize: 'NONE', layoutWidth: 300, renderBox: null, noRotation: false });
+    undeclaredMeta.nodes[1].fontInstance.resources[0].coveredChars = ['A', '字'];
+    await assert.rejects(() => runBrowserTextProof(browser, baseUrl, { html: currentHtml, meta: undeclaredMeta }),
+      /身份不匹配|非声明自定义|主资源缺失/);
+
+    // 主资源缺失/整段被替换：别名首项指向了回退字体，平台字体只命中声明栈第二资源 => 拦。
+    currentHtml = browserHtml({
+      fontUrl: '/fallback.ttf', text: 'A', width: 300, families: 'ProbeAlias,FallbackAlias', extraFontFace: fallbackFace,
+      css: 'font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 500;',
+    });
+    const primaryMissingMeta = browserMeta({ text: 'A', autoResize: 'NONE', layoutWidth: 300, renderBox: null, noRotation: false });
+    primaryMissingMeta.nodes[1].fontInstance.resources = [
+      {
+        alias: ALIAS, digest: null, postscript: 'InstanceProbe-Regular', family: 'Instance Probe',
+        postscriptAliases: ['InstanceProbe-Regular', 'Instance-Probe'], primary: true,
+        expectedAxes: { wght: 400, XTRA: 50, YTLC: 500 }, coveredChars: ['A'], missingChars: [], coverageError: null,
+      },
+      {
+        alias: 'FallbackAlias', digest: null, postscript: 'FallbackProbe-Regular', family: 'Fallback Probe',
+        postscriptAliases: ['FallbackProbe-Regular', 'Fallback-Probe'], primary: false,
+        expectedAxes: null, coveredChars: ['A', '字'], missingChars: [], coverageError: null,
+      },
+    ];
+    await assert.rejects(() => runBrowserTextProof(browser, baseUrl, { html: currentHtml, meta: primaryMissingMeta }),
+      /主资源缺失|整段被补字资源替换/);
+
+    // 异常注入：相关目标 DOM 缺失也必须带 fatal 传出，不被 deferred 当成普通回落吞掉。
+    const missingTargetMeta = browserMeta();
+    missingTargetMeta.nodes[1].domId = 'copy-missing';
+    await assert.rejects(() => runBrowserTextProof(browser, baseUrl, { html: browserHtml({
+      css: 'font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 500;',
+    }), meta: missingTargetMeta }), (error) => error.fontInstanceFatal === true && /目标缺失/.test(error.message));
+
+    // E 译文多轴投影到弹层：投影 trace 带目标轴/身份/文字，但实际 CSS 仍是错轴必须拦。
+    const localeFixture = prepareLocaleFixture({
+      baseBytes: FIXTURE_PROBE, targetBytes: FIXTURE_PROBE, translation: 'A',
+    });
+    const projectedMeta = projectLocaleMeta(localeFixture.meta, localeFixture.locale);
+    const targetAlias = localeFixture.locale.rows.find((item) => item.id === 'copy-a').targetFont.alias;
+    currentHtml = browserHtml({
+      families: targetAlias,
+      css: 'font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 500;',
+      extraFontFace: '@font-face{font-family:' + targetAlias + ';src:url("/probe.ttf") format("truetype");font-weight:100 900;font-display:block}',
+    });
+    await assert.rejects(() => runBrowserTextProof(browser, baseUrl, {
+      html: currentHtml,
+      meta: projectedMeta,
+      screen: { end: 'pc', nodeId: null, overlayNodeId: 'sec', textMasks: [] },
+    }), /computed 轴|字体轴/);
+
+    // E 弹层多行投影正例：按目标预期轴/字体独立对照，真实多行墨迹与行数证据均通过。
+    const multiLocale = prepareLocaleFixture({
+      baseBytes: FIXTURE_PROBE, targetBytes: FIXTURE_PROBE,
+      translation: 'AA\nAA', baseStyle: 'Wide', basePS: 'InstanceProbe-Wide',
+    });
+    const multiProjected = projectLocaleMeta(multiLocale.meta, multiLocale.locale);
+    const multiAlias = multiLocale.locale.rows.find((item) => item.id === 'copy-a').targetFont.alias;
+    currentHtml = browserHtml({
+      width: 200, text: 'AA\nAA', families: multiAlias,
+      css: 'white-space:pre;font-variation-settings:"wght" 400,"XTRA" 100,"YTLC" 500;',
+      extraFontFace: '@font-face{font-family:' + multiAlias + ';src:url("/probe.ttf") format("truetype");font-weight:100 900;font-display:block}',
+    });
+    const multiOverlay = await runBrowserTextProof(browser, baseUrl, {
+      html: currentHtml,
+      meta: multiProjected,
+      screen: { end: 'pc', nodeId: null, overlayNodeId: 'sec', textMasks: [] },
+    });
+    assert.equal(multiOverlay.length, 1);
+    assert.ok(multiOverlay[0].measured.fontInstance.expectedLineCount >= 2);
+    assert.equal(multiOverlay[0].measured.fontInstance.projectedTranslation, undefined);
+    assert.equal(multiOverlay[0].measured.fontInstance.expectedAxes.XTRA, 100);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await browser.close();
+  }
+});

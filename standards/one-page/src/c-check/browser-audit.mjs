@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import { foregroundPieceBoxes, hasHiddenPaginationEvidence, pixelScope } from './pixel-scope.mjs';
 import { activateCarouselPanel, auditPaging, observeIndicatorCount } from './pagination-audit.mjs';
 import { fullscreenModal, soleCornerClose, visibleBackdrop } from '../c-page-render.mjs';
+import { parseVariationSettings, sameVariationAxes } from '../font-instance.mjs';
 import { collectModalAcceptancePlan, compositeOverlayReference, judgeModalAcceptance, judgeVectorCoverage, overlayPlacement, sameColor, MODAL_ACCEPTANCE_RULE } from './overlay-reference.mjs';
 
 export const ASSET_MEDIA_TYPES = Object.freeze({ svg: 'image/svg+xml', webp: 'image/webp', png: 'image/png' });
@@ -163,6 +164,461 @@ export function isTextInkOutside(ink, box, { fontSize = 0, lineHeight = 0 } = {}
   return ink[1] < box[1] - vSideTol || ink[3] > box[3] + vSideTol || inkH > boxH + vHeightTol;
 }
 
+function fontInstanceFatal(message, detail = null) {
+  const error = new Error(message);
+  error.fontInstanceFatal = true;
+  error.fontInstanceDetail = detail;
+  return error;
+}
+
+function inkBoundsFromPng(bytes) {
+  const { PNG } = require(resolveModule('pngjs'));
+  const image = PNG.sync.read(bytes);
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let y = 0; y < image.height; y += 1) {
+    for (let x = 0; x < image.width; x += 1) {
+      const index = (y * image.width + x) * 4;
+      const alpha = image.data[index + 3];
+      const brightness = Math.max(image.data[index], image.data[index + 1], image.data[index + 2]);
+      if (alpha >= 64 && brightness >= 64) {
+        if (x < minX) minX = x;
+        if (y < minY) minY = y;
+        if (x > maxX) maxX = x;
+        if (y > maxY) maxY = y;
+      }
+    }
+  }
+  if (!Number.isFinite(minX)) return null;
+  return { x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1 };
+}
+
+// 对实际 DOM 文本样式克隆到隔离黑底白字容器，局部截图解码取亮度 >=64 的 ink bounds。
+// 只用于可变字体活文字的字形宽高核验，finally 清理克隆节点。
+async function measureGlyphInk(page, selector, trace) {
+  const wrapperId = '__c3-font-ink-' + createHash('sha256').update(selector + Math.random()).digest('hex').slice(0, 12);
+  try {
+    const setup = await page.locator(selector).evaluate((node, { wrapperId, trace }) => {
+      const style = getComputedStyle(node);
+      const wrap = document.createElement('div');
+      wrap.id = wrapperId;
+      wrap.style.cssText = 'position:fixed;left:0;top:0;z-index:2147483647;background:#000;color:#fff;margin:0;padding:8px;border:0;border-radius:0;box-shadow:none;overflow:visible;opacity:1;visibility:visible;pointer-events:none;transform:none;filter:none;contain:none;isolation:isolate;';
+      const clone = document.createElement('div');
+      const props = ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'fontStretch', 'fontVariant',
+        'fontFeatureSettings', 'fontVariationSettings', 'fontKerning', 'fontOpticalSizing', 'fontSynthesis',
+        'letterSpacing', 'lineHeight', 'wordSpacing', 'textTransform', 'textAlign', 'whiteSpace',
+        'overflowWrap', 'wordBreak', 'direction', 'textIndent', 'textRendering', 'tabSize'];
+      for (const prop of props) clone.style[prop] = style[prop];
+      clone.style.color = '#fff';
+      clone.style.background = 'transparent';
+      clone.style.textShadow = 'none';
+      clone.style.filter = 'none';
+      clone.style.webkitTextStroke = '0';
+      clone.style.webkitTextFillColor = '#fff';
+      clone.style.paintOrder = 'normal';
+      clone.style.opacity = '1';
+      clone.style.margin = '0';
+      clone.style.padding = '0';
+      clone.style.border = '0';
+      clone.style.boxShadow = 'none';
+      clone.style.transform = 'none';
+      clone.style.display = 'block';
+      clone.style.position = 'static';
+      clone.style.minWidth = '0';
+      clone.style.maxWidth = 'none';
+      clone.style.maxHeight = 'none';
+      clone.style.overflow = 'visible';
+      const shown = node.matches?.('input,textarea') ? (node.getAttribute('placeholder') ?? '') : node.textContent;
+      clone.textContent = shown;
+      const autoWidthSingle = trace.fontInstance?.autoWidth && trace.fontInstance?.singleLine
+        && !String(shown).includes('\n');
+      if (autoWidthSingle) {
+        clone.style.width = 'max-content';
+        clone.style.whiteSpace = 'pre';
+      } else {
+        const box = node.getBoundingClientRect();
+        clone.style.whiteSpace = style.whiteSpace;
+        clone.style.width = (box.width > 0 ? box.width : node.clientWidth) + 'px';
+      }
+      wrap.appendChild(clone);
+      document.body.appendChild(wrap);
+      return { ok: true };
+    }, { wrapperId, trace });
+    if (!setup?.ok) throw fontInstanceFatal('可变字体墨迹克隆失败：' + trace.domId);
+    const png = await page.locator('#' + wrapperId).screenshot({ scale: 'css', animations: 'allow' });
+    const ink = inkBoundsFromPng(png);
+    if (!ink) throw fontInstanceFatal('可变字体活文字没有可测墨迹：' + trace.domId);
+    return ink;
+  } finally {
+    await page.evaluate((id) => document.getElementById(id)?.remove(), wrapperId).catch(() => {});
+  }
+}
+
+function lineRectsOf(range) {
+  const rects = [...range.getClientRects()].filter((rect) => rect.width > 0 && rect.height > 0)
+    .map((rect) => ({ left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom }))
+    .sort((a, b) => a.top - b.top || a.left - b.left);
+  const lines = [];
+  for (const rect of rects) {
+    const line = lines.find((row) => Math.abs(row.top - rect.top) <= Math.max(2, (rect.bottom - rect.top) * 0.35));
+    if (line) {
+      line.left = Math.min(line.left, rect.left);
+      line.right = Math.max(line.right, rect.right);
+      line.top = Math.min(line.top, rect.top);
+      line.bottom = Math.max(line.bottom, rect.bottom);
+    } else lines.push({ ...rect });
+  }
+  return lines.map((line) => ({ width: line.right - line.left, left: line.left, top: line.top }));
+}
+
+// 对实际 DOM 文本样式克隆到隔离黑底白字容器（expected=true 时按 trace 预期字体/
+// 字号/轴单独排版），局部截图解码取亮度 >=64 的墨迹，并读 Range 逐行宽度/行数。
+// finally 清理克隆节点。预期轴绝不从当前 computed 复制。
+async function measureTextSample(page, selector, trace, { expected = false } = {}) {
+  const wrapperId = '__c3-font-ink-' + createHash('sha256').update(selector + (expected ? ':expected' : ':actual') + Math.random()).digest('hex').slice(0, 12);
+  try {
+    const setup = await page.locator(selector).evaluate((node, { wrapperId, trace, expected }) => {
+      const style = getComputedStyle(node);
+      const info = trace.fontInstance;
+      const wrap = document.createElement('div');
+      wrap.id = wrapperId;
+      wrap.style.cssText = 'position:fixed;left:0;top:0;z-index:2147483647;background:#000;color:#fff;margin:0;padding:8px;border:0;border-radius:0;box-shadow:none;overflow:visible;opacity:1;visibility:visible;pointer-events:none;transform:none;filter:none;contain:none;isolation:isolate;';
+      const clone = document.createElement('div');
+      const props = ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'fontStretch', 'fontVariant',
+        'fontFeatureSettings', 'fontVariationSettings', 'fontKerning', 'fontOpticalSizing', 'fontSynthesis',
+        'letterSpacing', 'lineHeight', 'wordSpacing', 'textTransform', 'textAlign', 'whiteSpace',
+        'overflowWrap', 'wordBreak', 'direction', 'textIndent', 'textRendering', 'tabSize'];
+      for (const prop of props) clone.style[prop] = style[prop];
+      const resources = Array.isArray(info?.resources) && info.resources.length
+        ? info.resources
+        : [{ alias: info?.firstAlias }];
+      const shown = expected ? trace.text : (node.matches?.('input,textarea') ? (node.getAttribute('placeholder') ?? '') : node.textContent);
+      if (expected) {
+        const axes = info?.expectedAxes ?? {};
+        const entries = Object.entries(axes);
+        if (!entries.length) throw new Error('缺少预期轴，无法排版对照样本');
+        clone.style.fontFamily = resources.map((row) => row.alias).filter(Boolean).join(',') + ',sans-serif';
+        if (Number.isFinite(Number(info.fontSize)) && Number(info.fontSize) > 0) clone.style.fontSize = Number(info.fontSize) + 'px';
+        if (Number.isFinite(Number(info.fontWeight))) clone.style.fontWeight = String(info.fontWeight);
+        clone.style.fontStyle = info.fontItalic ? 'italic' : 'normal';
+        clone.style.fontVariationSettings = entries.map(([tag, value]) => JSON.stringify(tag) + ' ' + Number(value)).join(', ');
+        if (Number.isFinite(Number(info.letterSpacing))) clone.style.letterSpacing = Number(info.letterSpacing) + 'px';
+        if (Number.isFinite(Number(info.lineHeight)) && Number(info.lineHeight) > 0) clone.style.lineHeight = Number(info.lineHeight) + 'px';
+        const autoSingle = info.autoWidth && info.singleLine && !String(shown).includes('\n');
+        if (autoSingle) {
+          clone.style.width = 'max-content';
+          clone.style.whiteSpace = 'pre';
+        } else if (info.projectedTranslation) {
+          const scale = Number(info.fontSize) > 0 && Number.parseFloat(style.fontSize) > 0
+            ? Number.parseFloat(style.fontSize) / Number(info.fontSize) : 1;
+          const width = node.getBoundingClientRect().width / scale;
+          if (!(width > 0)) throw new Error('缺少译文固定框宽度，无法排版对照样本');
+          clone.style.width = width + 'px';
+          clone.style.whiteSpace = style.whiteSpace;
+        } else if (Number.isFinite(Number(info.layoutWidth)) && Number(info.layoutWidth) > 0) {
+          clone.style.width = Number(info.layoutWidth) + 'px';
+          clone.style.whiteSpace = style.whiteSpace;
+        } else {
+          throw new Error('缺少固定框宽度，无法排版对照样本');
+        }
+      } else {
+        const autoWidthSingle = info?.autoWidth && info?.singleLine && !String(shown).includes('\n');
+        if (autoWidthSingle) {
+          clone.style.width = 'max-content';
+          clone.style.whiteSpace = 'pre';
+        } else {
+          const box = node.getBoundingClientRect();
+          clone.style.whiteSpace = style.whiteSpace;
+          clone.style.width = (box.width > 0 ? box.width : node.clientWidth) + 'px';
+        }
+      }
+      clone.style.color = '#fff';
+      clone.style.background = 'transparent';
+      clone.style.textShadow = 'none';
+      clone.style.filter = 'none';
+      clone.style.webkitTextStroke = '0';
+      clone.style.webkitTextFillColor = '#fff';
+      clone.style.paintOrder = 'normal';
+      clone.style.opacity = '1';
+      clone.style.margin = '0';
+      clone.style.padding = '0';
+      clone.style.border = '0';
+      clone.style.boxShadow = 'none';
+      clone.style.transform = 'none';
+      clone.style.display = 'block';
+      clone.style.position = 'static';
+      clone.style.minWidth = '0';
+      clone.style.maxWidth = 'none';
+      clone.style.maxHeight = 'none';
+      clone.style.overflow = 'visible';
+      clone.textContent = shown;
+      wrap.appendChild(clone);
+      document.body.appendChild(wrap);
+      const range = document.createRange();
+      range.selectNodeContents(clone);
+      const linesFrom = (target) => {
+        const rects = [...target.getClientRects()].filter((rect) => rect.width > 0 && rect.height > 0)
+          .map((rect) => ({ left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom }))
+          .sort((a, b) => a.top - b.top || a.left - b.left);
+        const grouped = [];
+        for (const rect of rects) {
+          const line = grouped.find((row) => Math.abs(row.top - rect.top) <= Math.max(2, (rect.bottom - rect.top) * 0.35));
+          if (line) {
+            line.left = Math.min(line.left, rect.left);
+            line.right = Math.max(line.right, rect.right);
+            line.top = Math.min(line.top, rect.top);
+            line.bottom = Math.max(line.bottom, rect.bottom);
+          } else grouped.push({ ...rect });
+        }
+        return grouped.map((line) => ({ width: line.right - line.left, left: line.left, top: line.top }));
+      };
+      const lines = linesFrom(range);
+      const computedFontSize = Number.parseFloat(getComputedStyle(clone).fontSize) || 0;
+      return { ok: true, lines, computedFontSize };
+    }, { wrapperId, trace, expected });
+    if (!setup?.ok) throw new Error('可变字体墨迹克隆失败：' + trace.domId);
+    const png = await page.locator('#' + wrapperId).screenshot({ scale: 'css', animations: 'allow' });
+    const ink = inkBoundsFromPng(png);
+    if (!ink) throw new Error('可变字体活文字没有可测墨迹：' + trace.domId);
+    return { ink, lines: setup.lines, lineWidths: setup.lines.map((line) => line.width), lineCount: setup.lines.length, computedFontSize: setup.computedFontSize };
+  } finally {
+    await page.evaluate((id) => document.getElementById(id)?.remove(), wrapperId).catch(() => {});
+  }
+}
+
+function resourceMatchesPlatformFont(resource, font) {
+  if (!resource || !font) return false;
+  if (!resource.family || font.familyName !== resource.family) return false;
+  const aliases = Array.isArray(resource.postscriptAliases) && resource.postscriptAliases.length
+    ? resource.postscriptAliases
+    : [resource.postscript].filter(Boolean);
+  return aliases.includes(font.postScriptName);
+}
+
+async function verifyVariableLiveTextInner(page, session, root, screen, meta, inScope) {
+  const traces = meta.nodes.filter((row) => row.end === screen.end && inScope(row)
+    && row.fontInstance && row.text?.trim() && !row.asset && !['bg', 'kv'].includes(row.role));
+  const evidence = new Map();
+  if (!traces.length) return evidence;
+  const normNl = (value) => String(value ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  await page.evaluate(() => document.fonts.ready);
+  for (const trace of traces) {
+    const info = trace.fontInstance;
+    const selector = idSelector(trace.domId);
+    const { nodeId } = await session.send('DOM.querySelector', { nodeId: root.nodeId, selector });
+    if (!nodeId) throw fontInstanceFatal('多轴活文字目标缺失：' + trace.domId);
+    const facts = await page.locator(selector).evaluate((node) => {
+      const style = getComputedStyle(node);
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const rangeBox = range.getBoundingClientRect();
+      const rects = [...range.getClientRects()].filter((rect) => rect.width > 0 && rect.height > 0)
+        .map((rect) => ({ left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom }))
+        .sort((a, b) => a.top - b.top || a.left - b.left);
+      const grouped = [];
+      for (const rect of rects) {
+        const line = grouped.find((row) => Math.abs(row.top - rect.top) <= Math.max(2, (rect.bottom - rect.top) * 0.35));
+        if (line) {
+          line.left = Math.min(line.left, rect.left);
+          line.right = Math.max(line.right, rect.right);
+          line.top = Math.min(line.top, rect.top);
+          line.bottom = Math.max(line.bottom, rect.bottom);
+        } else grouped.push({ ...rect });
+      }
+      const shown = node.matches?.('input,textarea') ? (node.getAttribute('placeholder') ?? '') : node.textContent;
+      return {
+        text: shown,
+        visible: node.checkVisibility({ visibilityProperty: true }),
+        fontFamily: style.fontFamily,
+        fontWeight: style.fontWeight,
+        variation: style.fontVariationSettings,
+        fontSize: Number.parseFloat(style.fontSize) || 0,
+        letterSpacing: style.letterSpacing,
+        lineHeight: style.lineHeight,
+        whiteSpace: style.whiteSpace,
+        rangeWidth: rangeBox.width,
+        lines: grouped.map((line) => ({ width: line.right - line.left, left: line.left, top: line.top })),
+      };
+    });
+    if (!facts.visible) continue;
+    const expectedText = trace.text.trim();
+    if (normNl(facts.text.trim()) !== normNl(expectedText)) {
+      throw fontInstanceFatal('多轴活文字内容与本语 trace 不一致：' + trace.domId, { expected: expectedText, actual: facts.text });
+    }
+    const actualAxes = parseVariationSettings(facts.variation);
+    if (!sameVariationAxes(info.expectedAxes, actualAxes)) {
+      throw fontInstanceFatal('多轴活文字 computed 轴与预期不一致：' + trace.domId,
+        { expected: info.expectedAxes, actualAxes, computed: facts.variation });
+    }
+    const firstFamily = facts.fontFamily.split(',')[0].replace(/["']/g, '').trim();
+    if (firstFamily !== info.firstAlias) {
+      throw fontInstanceFatal('多轴活文字未使用第一资源别名：' + trace.domId,
+        { expected: info.firstAlias, actual: firstFamily });
+    }
+    const loadedAlias = await page.locator(selector).evaluate((node, alias) => {
+      const style = getComputedStyle(node);
+      return [...document.fonts].some((face) => {
+        const [min, max = min] = face.weight.split(' ').map(Number);
+        const family = face.family.replace(/["']/g, '').trim();
+        return family === alias && face.status === 'loaded' && Number(style.fontWeight) >= min && Number(style.fontWeight) <= max;
+      });
+    }, info.firstAlias);
+    if (!loadedAlias) throw fontInstanceFatal('多轴活文字第一资源未加载：' + trace.domId + ' / ' + info.firstAlias);
+    // 声明资源栈与覆盖依据必须完整，缺依据 fail closed。
+    const resources = Array.isArray(info.resources) ? info.resources : [];
+    if (!resources.length) throw fontInstanceFatal('多轴活文字缺已声明资源栈依据：' + trace.domId);
+    for (const resource of resources) {
+      if (typeof resource.alias !== 'string' || !Array.isArray(resource.coveredChars) || !Array.isArray(resource.postscriptAliases)) {
+        throw fontInstanceFatal('多轴活文字资源缺别名或补字覆盖依据：' + trace.domId, resource);
+      }
+    }
+    const textChars = [...new Set([...String(trace.text)].filter((ch) => ![10, 13, 32].includes(ch.codePointAt(0))))];
+    const declaredCoverage = new Set(resources.flatMap((resource) => resource.coveredChars));
+    if (!textChars.every((ch) => declaredCoverage.has(ch))) {
+      throw fontInstanceFatal('已声明资源栈不覆盖活文字全部字符：' + trace.domId, { textChars, declared: [...declaredCoverage] });
+    }
+    const { fonts } = await session.send('CSS.getPlatformFontsForNode', { nodeId });
+    if (!Array.isArray(fonts) || !fonts.length) {
+      throw fontInstanceFatal('多轴活文字 CDP 未报告实际字体：' + trace.domId);
+    }
+    const matched = [];
+    for (const font of fonts) {
+      if (!font.isCustomFont) {
+        throw fontInstanceFatal('多轴活文字发生系统字体回退：' + trace.domId, font);
+      }
+      if (!(Number(font.glyphCount) > 0)) {
+        throw fontInstanceFatal('多轴活文字实际字体没有字形：' + trace.domId, font);
+      }
+      const index = resources.findIndex((resource) => resourceMatchesPlatformFont(resource, font));
+      if (index < 0) {
+        throw fontInstanceFatal('多轴活文字字体身份不匹配（同族不同 PS 或非声明自定义回退）：' + trace.domId,
+          { declared: resources.map((row) => ({ alias: row.alias, family: row.family, postscriptAliases: row.postscriptAliases })), actual: font });
+      }
+      matched.push({ index, resource: resources[index], font });
+    }
+    const primary = resources[0];
+    const primaryChars = new Set(primary.coveredChars);
+    const primaryUsed = matched.some((row) => row.index === 0);
+    const fallbackUsed = matched.filter((row) => row.index > 0);
+    if (primaryChars.size > 0 && !primaryUsed) {
+      throw fontInstanceFatal('多轴活文字主资源缺失（角色被错误替换）：' + trace.domId,
+        { primary: primary.alias, matched: matched.map((row) => row.resource.alias) });
+    }
+    if (textChars.every((ch) => primaryChars.has(ch)) && fallbackUsed.length) {
+      throw fontInstanceFatal('多轴活文字在主资源可覆盖时整段被补字资源替换：' + trace.domId,
+        { primary: primary.alias, fallback: fallbackUsed.map((row) => row.resource.alias) });
+    }
+    for (const row of fallbackUsed) {
+      const beyondPrimary = row.resource.coveredChars.some((ch) => !primaryChars.has(ch));
+      if (!beyondPrimary) {
+        throw fontInstanceFatal('多轴活文字使用了未承担补字的声明回退资源：' + trace.domId,
+          { fallback: row.resource.alias, primary: primary.alias });
+      }
+    }
+    const actualSample = await measureTextSample(page, selector, trace, { expected: false });
+    const expectedSample = await measureTextSample(page, selector, trace, { expected: true });
+    const sourceFontSize = Number(info.fontSize);
+    const computedFontSize = Number(facts.fontSize);
+    if (!(sourceFontSize > 0) || !(computedFontSize > 0)) {
+      throw fontInstanceFatal('多轴活文字缺源字号或计算字号依据：' + trace.domId, { sourceFontSize, computedFontSize });
+    }
+    const scale = computedFontSize / sourceFontSize;
+    const normalized = { w: actualSample.ink.w / scale, h: actualSample.ink.h / scale };
+    const normalizeWidths = (widths) => widths.map((width) => width / scale);
+    const actualDomLines = facts.lines.map((line) => line.width / scale);
+    const actualCloneLines = normalizeWidths(actualSample.lineWidths);
+    const expectedLines = expectedSample.lineWidths;
+    const measure = {
+      expectedAxes: info.expectedAxes,
+      computedVariation: facts.variation,
+      actualAxes,
+      firstAlias: info.firstAlias,
+      loadedAlias,
+      resources: resources.map((row) => ({ alias: row.alias, family: row.family, postscript: row.postscript, coveredChars: row.coveredChars })),
+      platformFonts: fonts,
+      matchedResources: matched.map((row) => ({ alias: row.resource.alias, glyphCount: row.font.glyphCount, postscriptName: row.font.postScriptName })),
+      postscript: info.postscript,
+      family: info.family,
+      sourceFontSize,
+      computedFontSize,
+      rangeWidth: facts.rangeWidth,
+      normalizedRangeWidth: facts.rangeWidth / scale,
+      domLineCount: facts.lines.length,
+      domLineWidths: actualDomLines,
+      cloneLineCount: actualSample.lineCount,
+      cloneLineWidths: actualCloneLines,
+      expectedLineCount: expectedSample.lineCount,
+      expectedLineWidths: expectedLines,
+      ink: actualSample.ink,
+      normalizedInk: normalized,
+      expectedInk: expectedSample.ink,
+      renderBox: info.renderBox ?? null,
+      layoutWidth: info.layoutWidth ?? null,
+      autoResize: info.autoResize ?? null,
+      autoWidth: info.autoWidth === true,
+      singleLine: info.singleLine === true,
+      noRotation: info.noRotation === true,
+      noEffects: info.noEffects === true,
+      source: info.source ?? null,
+    };
+    const directComparable = !info.expectedSampleOnly && !info.projectedTranslation
+      && info.noRotation && info.noEffects && info.singleLine;
+    if (directComparable) {
+      if (!Number.isFinite(info.renderBox?.w) || !Number.isFinite(info.renderBox?.h)
+        || !(info.renderBox.w > 0) || !(info.renderBox.h > 0)) {
+        throw fontInstanceFatal('多轴活文字缺可直接比较的源 renderBox 依据：' + trace.domId, measure);
+      }
+      const tolW = Math.max(2, info.renderBox.w * 0.05);
+      const tolH = Math.max(2, info.renderBox.h * 0.05);
+      if (Math.abs(normalized.w - info.renderBox.w) > tolW || Math.abs(normalized.h - info.renderBox.h) > tolH) {
+        throw fontInstanceFatal('多轴活文字墨迹宽高与源 renderBox 偏差超限：' + trace.domId, measure);
+      }
+    }
+    if (info.autoWidth && info.singleLine && !info.expectedSampleOnly && !info.projectedTranslation) {
+      if (!Number.isFinite(info.layoutWidth) || !(info.layoutWidth > 0)) {
+        throw fontInstanceFatal('多轴活文字缺源排版宽度依据：' + trace.domId, measure);
+      }
+      const normalizedRange = facts.rangeWidth / scale;
+      const tol = Math.max(2, info.layoutWidth * 0.03);
+      if (Math.abs(normalizedRange - info.layoutWidth) > tol) {
+        throw fontInstanceFatal('多轴活文字 Range 排版宽度与源宽度偏差超限：' + trace.domId, measure);
+      }
+    }
+    // 期望样本（按 trace 预期字体/字号/轴独立排版）对比实际克隆墨迹、行数、逐行宽度：
+    // 覆盖多行/固定框/旋转/效果等不能直接信源 renderBox 的场景，也统一校验真实墨迹。
+    const inkTolW = Math.max(2, expectedSample.ink.w * 0.05);
+    const inkTolH = Math.max(2, expectedSample.ink.h * 0.05);
+    if (Math.abs(normalized.w - expectedSample.ink.w) > inkTolW || Math.abs(normalized.h - expectedSample.ink.h) > inkTolH) {
+      throw fontInstanceFatal('多轴活文字相对预期样本墨迹宽高偏差超限：' + trace.domId, measure);
+    }
+    if (actualSample.lineCount !== expectedSample.lineCount) {
+      throw fontInstanceFatal('多轴活文字行数与预期样本不一致：' + trace.domId, measure);
+    }
+    for (let i = 0; i < expectedLines.length; i += 1) {
+      const expectedWidth = expectedLines[i];
+      const actualWidth = actualCloneLines[i];
+      const tol = Math.max(2, expectedWidth * 0.03);
+      if (!Number.isFinite(actualWidth) || Math.abs(actualWidth - expectedWidth) > tol) {
+        throw fontInstanceFatal('多轴活文字逐行宽度与预期样本偏差超限：' + trace.domId, measure);
+      }
+    }
+    evidence.set(trace.domId, measure);
+  }
+  return evidence;
+}
+
+async function verifyVariableLiveText(page, session, root, screen, meta, inScope) {
+  try {
+    return await verifyVariableLiveTextInner(page, session, root, screen, meta, inScope);
+  } catch (error) {
+    if (error?.fontInstanceFatal) throw error;
+    const fatal = fontInstanceFatal('可变实例验证异常：' + String(error?.message ?? error), { cause: String(error?.stack ?? error) });
+    throw fatal;
+  }
+}
+
 export async function liveTextProof(page, context, screen, meta) {
   // 参考图由 Figma 渲染，文字全部栅格化为轮廓；浏览器里文字是 live 排版。
   // 两者字形光栅不可逐像素一致，所以凡屏内 live 文本节点（不落关键局部区域的除外）
@@ -176,15 +632,18 @@ export async function liveTextProof(page, context, screen, meta) {
     : (row) => row.module === screen.nodeId;
   const traces = meta.nodes.filter((row) => row.end === screen.end && inScope(row)
     && row.domId?.startsWith('copy-') && !String(row.domId).includes('-dropmenu-') && row.text?.trim() && !row.asset && !['bg', 'kv'].includes(row.role));
-  if (!traces.length && !screen.textMasks?.length) return [];
+  const variableTraces = meta.nodes.filter((row) => row.end === screen.end && inScope(row)
+    && row.fontInstance && row.text?.trim() && !row.asset && !['bg', 'kv'].includes(row.role));
+  if (!traces.length && !screen.textMasks?.length && !variableTraces.length) return [];
   const declared = new Map((screen.textMasks ?? []).map((row) => [row.domId, row]));
   const targets = [...new Set([...traces.map((row) => row.domId), ...declared.keys()])];
-  if (!targets.length) return [];
+  if (!targets.length && !variableTraces.length) return [];
   const session = await context.newCDPSession(page);
   try {
     await session.send('DOM.enable');
     await session.send('CSS.enable');
     const { root } = await session.send('DOM.getDocument');
+    const variableEvidence = await verifyVariableLiveText(page, session, root, screen, meta, inScope);
     // 第一遍：测量全部目标。字体回落按「同一段文字用了非自定义平台字体」判定。
     const normNl = (value) => String(value ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
     const entries = [];
@@ -222,7 +681,8 @@ export async function liveTextProof(page, context, screen, meta) {
       // 未翻译占位（data-untranslated，E 明示的翻译缺口）按元素盒遮罩即可：字形比对
       // 对占位符没有设计意义，缺口本身由 E 的 missingTranslations 清单收口，不得在此炸核验。
       const fontOk = measured.loaded && fonts.length > 0 && fonts.every((font) => font.isCustomFont);
-      entries.push({ mask, trace, measured, fonts, textOk, fontOk });
+      const fontInstance = variableEvidence.get(mask.domId);
+      entries.push({ mask, trace, measured: fontInstance ? { ...measured, fontInstance } : measured, fonts, textOk, fontOk });
     }
     // issue #251：外语分流弹窗的文字在基础语言页必然回落系统字体（基础页按设计
     // 只打包基础语言字体）。此时整层文字的墨迹测量都没有设计意义——一部分回落
@@ -2583,6 +3043,7 @@ export async function auditOverlayReference({ page, context, overlayRef, hostScr
     try {
       liveText = await liveTextProof(page, context, { ...overlayRef, overlayNodeId: overlayRef.nodeId, nodeId: null }, meta);
     } catch (error) {
+      if (error?.fontInstanceFatal) throw error;
       liveTextError = error.message;
     }
   }

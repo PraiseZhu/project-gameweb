@@ -10,11 +10,37 @@ import { collectModalFlexFrames } from './locale-flex-frames.mjs';
 import { scanDividers } from '../webp-encoder.mjs';
 import { variantNodePresence } from './locale-variant-fit.mjs';
 import { need } from './e-check.mjs';
-import { fontWeightDescriptor } from '../c-page-render.mjs';
+import { effectiveTextFont, fontWeightDescriptor } from '../c-page-render.mjs';
+import { inspectFontBytes } from '../font-identity.mjs';
+import { resolveFontInstance } from '../font-instance.mjs';
 
 export const payloadJson = (b3, name) => JSON.parse(b3.payloads.get(name));
 const keyOf = (end, id) => JSON.stringify([end, id]);
 const formatName = (format) => ({ otf:'opentype', ttf:'truetype' })[format] ?? format;
+
+// 与 locale-copy-audit.auditCopy 同口径，但按 B3 face 字体栈逐级合并缺字（合法补位可放行）。
+const COPY_TOKEN = /\{\{\s*[\w.]+\s*\}\}|\{[\w.]+\}|%\d+\$[sdif]|%[sdif]/gu;
+const copyTokens = (text) => [...text.matchAll(COPY_TOKEN)].map(([match]) => match.replace(/\s/g, '')).sort();
+function auditLocaleCopy({ source, translation, fonts, target }) {
+  if (translation == null || typeof translation === 'string' && !translation.trim()) {
+    return { text:'—', untranslated:true, warnings:[] };
+  }
+  if (typeof translation !== 'string' || JSON.stringify(copyTokens(source)) !== JSON.stringify(copyTokens(translation))) {
+    throw new Error('动态占位符不一致：' + target);
+  }
+  const warnings = [];
+  if (translation !== translation.trim() || /[\p{Cc}\p{Cf}\uFFFD]/u.test(translation.replace(/[\n\t]/g, ''))) {
+    warnings.push('译文包含边界空白、控制字符或替换字符');
+  }
+  if (!fonts?.length) throw new Error('缺目标语言核验字体：' + target);
+  let residual = missingGlyphs(fonts[0], translation);
+  for (const bytes of fonts.slice(1)) {
+    if (!residual.length) break;
+    residual = missingGlyphs(bytes, residual.join(''));
+  }
+  if (residual.length) throw new Error('目标语言字体缺字：' + target + ' / ' + residual.join(' '));
+  return { text:translation, untranslated:false, warnings };
+}
 
 // 语言可见性标注（issue #253，B2 人确认通道）：inventory 节点 hiddenInLocales 命中
 // 当前语言即该语言不出现。归并规则：
@@ -116,6 +142,14 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
   const tag = checkedLocale(lang);
   const translations = translationIndex(payloadJson(b3, PACK_FILES.translations), lang);
   const fonts = payloadJson(b3, PACK_FILES.fonts);
+  const fontIdentityCache = new Map();
+  const identityOfResource = (resource) => {
+    const cacheKey = resource.sha256 ?? resource.path;
+    if (!fontIdentityCache.has(cacheKey)) {
+      fontIdentityCache.set(cacheKey, inspectFontBytes(b3.payloads.get(resource.path)));
+    }
+    return fontIdentityCache.get(cacheKey);
+  };
   const faceByLocation = new Map();
   for (const face of fonts.faces) for (const loc of face.locations) {
     const key = keyOf(loc.end, loc.nodeId);
@@ -305,7 +339,7 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     }
     if (presence === false || isHiddenKey(trace.end, trace.nodeId)) {
       // 该语言不出现的节点：不做外语制作（保留原文）、不计缺译文、不分配外语字体。
-      rows.push({ ...anchor, source:trace.text, text:trace.text, untranslated:false, hidden:true, parent:node.parentId,
+      rows.push({ ...anchor, lang, source:trace.text, text:trace.text, untranslated:false, hidden:true, parent:node.parentId,
         role:trace.role, box:node.parentBox, fontSize:node.text.fontSize });
       continue;
     }
@@ -361,7 +395,16 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     const face = faceByLocation.get(key);
     const resource = fonts.resources[face?.langs?.[lang]?.resource];
     const font = resource && b3.payloads.get(resource.path);
-    const audited = auditCopy({ source:trace.text, translation:source?.translation, font, target:key });
+    const faceStackRefs = face ? [
+      face.langs?.[lang]?.resource,
+      ...(face.substitution?.fallbacks ?? []).map((item) => typeof item === 'string' ? item : item?.resource),
+    ].filter((ref, index, all) => typeof ref === 'string' && ref && all.indexOf(ref) === index) : [];
+    const faceStackFonts = faceStackRefs.map((ref) => fonts.resources[ref]).filter(Boolean)
+      .map((resource) => b3.payloads.get(resource.path)).filter(Boolean);
+    const audited = auditLocaleCopy({
+      source:trace.text, translation:source?.translation,
+      fonts: faceStackFonts.length ? faceStackFonts : (font ? [font] : []), target:key,
+    });
     // 母语弹窗内的行：稿面原文即该语言定稿（裁定第 1 条），不计缺译文。
     const nativeCopy = audited.untranslated && inNativeModal(trace.end, node);
     const text = nativeCopy ? trace.text : audited.text;
@@ -375,14 +418,87 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     need(face || untranslated || nativeCopy, '译文行缺字体分配：' + key);
     const effectiveFace = face ?? fonts.faces.find((candidate) => candidate.langs?.[lang]?.resource);
     if (!effectiveFace && untranslated) rules.add(selector + '[data-untranslated]{font-family:system-ui,sans-serif}');
+    const effectiveStyle = effectiveTextFont(node.text);
+    let targetFontBase = null;
+    let targetStack = [];
     if (effectiveFace) {
-      const effectiveResource = fonts.resources[effectiveFace.langs?.[lang]?.resource];
-      const effectiveFontBytes = effectiveResource && b3.payloads.get(effectiveResource.path);
-      if (effectiveFontBytes) {
-        const weight = Number(effectiveFace.key.split('/').at(-1));
-        need(Number.isInteger(weight) && weight > 0 && weight <= 1000, '字体字重无效：' + key);
+      const weight = Number(effectiveFace.key.split('/').at(-1));
+      need(Number.isInteger(weight) && weight > 0 && weight <= 1000, '字体字重无效：' + key);
+      const resourceRefs = [
+        effectiveFace.langs?.[lang]?.resource,
+        ...(effectiveFace.substitution?.fallbacks ?? []).map((item) => typeof item === 'string' ? item : item?.resource),
+      ].filter((ref, index, all) => typeof ref === 'string' && ref && all.indexOf(ref) === index);
+      for (const [stackIndex, ref] of resourceRefs.entries()) {
+        const effectiveResource = fonts.resources[ref];
+        if (!effectiveResource) {
+          if (stackIndex === 0) throw new Error('外语目标字体资源不存在：' + key);
+          continue;
+        }
+        const effectiveFontBytes = b3.payloads.get(effectiveResource.path);
+        if (!effectiveFontBytes) {
+          if (stackIndex === 0) continue;
+          continue;
+        }
         const family = addFont(effectiveResource, weight);
-        rules.add(selector + '{font-family:' + family + ',sans-serif}');
+        const identity = identityOfResource(effectiveResource);
+        if (effectiveResource.sha256 && identity.sha256 !== effectiveResource.sha256) {
+          throw new Error('外语目标字体摘要与身份不一致：' + key);
+        }
+        const sameFamily = !identity.family || !effectiveStyle.family || identity.family === effectiveStyle.family;
+        const targetFamily = identity.family ?? effectiveStyle.family;
+        const resolution = resolveFontInstance({
+          identity,
+          resource: { sha256: effectiveResource.sha256 ?? identity.sha256 },
+          // 目标族不同时不能把源族 PS 带过去；目标按自身命名实例/合法字重与 fvar 推导。
+          text: {
+            ...node.text,
+            fontFamily: targetFamily,
+            fontWeight: effectiveStyle.weight,
+            fontStyle: effectiveStyle.style,
+            fontPostScriptName: sameFamily ? effectiveStyle.postScriptName : null,
+          },
+          faceFamily: targetFamily,
+        });
+        const axisKeys = Object.keys(identity.axes ?? {});
+        const hasMultiAxis = axisKeys.some((axis) => axis !== 'wght');
+        const identityMode = hasMultiAxis ? 'multi-axis' : (axisKeys.includes('wght') ? 'wght-only' : 'static');
+        if (hasMultiAxis !== resolution.applied || (hasMultiAxis && !resolution.axes)) {
+          throw new Error('外语目标字体身份与轴解析不一致：' + key);
+        }
+        targetStack.push({
+          alias: family,
+          family: identity.family ?? null,
+          postscript: identity.postscript ?? null,
+          postscriptAliases: [...new Set([
+            identity.postscript,
+            identity.variable && typeof identity.family === 'string' ? identity.family.replace(/\s+/g, '-') : null,
+          ].filter(Boolean))],
+          identityMode,
+          multiAxis: hasMultiAxis,
+          styleApplied: resolution.applied,
+          expectedAxes: resolution.applied ? { ...resolution.axes } : null,
+          variationSettings: resolution.applied ? resolution.variationSettings : null,
+          bytes: effectiveFontBytes,
+        });
+      }
+      if (targetStack.length) {
+        const primary = targetStack[0];
+        // 静态/仅 wght 目标也必须显式 normal 清掉基础语多轴残留，绝不沿用基础语轴/PS。
+        const variation = primary.styleApplied
+          ? 'font-variation-settings:' + primary.variationSettings + ';'
+          : 'font-variation-settings:normal;';
+        rules.add(selector + '{font-family:' + targetStack.map((item) => item.alias).join(',') + ',sans-serif;' + variation + '}');
+        targetFontBase = {
+          alias: primary.alias,
+          family: primary.family,
+          postscript: primary.postscript,
+          postscriptAliases: primary.postscriptAliases,
+          identityMode: primary.identityMode,
+          multiAxis: primary.multiAxis,
+          styleApplied: primary.styleApplied,
+          expectedAxes: primary.expectedAxes,
+          variationSettings: primary.variationSettings,
+        };
       }
     }
     // 用户原则 C（2026-12-15）：稿上有该语言 lang 变体的实例，文字以变体稿为准；
@@ -410,8 +526,58 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     //（韩文隐私说明等）在对应语言页不该被 system-ui 替换字体——系统字体未必有
     // 该字形会渲染成「—」方框，导致后续核验拿不到真实字体与墨迹。未翻译的
     // 中文底字落到外语字形会缺字，那是翻译缺口本身要拦的表现，不该靠换字体掩盖。
-    rows.push({ ...anchor, source:trace.text, text: finalText, untranslated, parent:node.parentId,
+    let targetFont = null;
+    if (targetFontBase) {
+      const textChars = [...new Set([...String(finalText)].filter((ch) => ![10, 13, 32].includes(ch.codePointAt(0))))];
+      const resources = targetStack.map((item, index) => {
+        let coveredChars = null;
+        let missingChars = null;
+        let coverageError = null;
+        try {
+          const missing = missingGlyphs(item.bytes, finalText);
+          missingChars = textChars.filter((ch) => missing.includes(ch));
+          coveredChars = textChars.filter((ch) => !missing.includes(ch));
+        } catch (error) {
+          coverageError = String(error?.message ?? error);
+        }
+        return {
+          alias: item.alias,
+          postscript: item.postscript,
+          family: item.family,
+          postscriptAliases: item.postscriptAliases,
+          primary: index === 0,
+          identityMode: item.identityMode,
+          multiAxis: item.multiAxis,
+          expectedAxes: item.expectedAxes,
+          coveredChars,
+          missingChars,
+          coverageError,
+        };
+      });
+      targetFont = { ...targetFontBase, resources };
+    }
+    const sourceFontSize = Number(node.text.fontSize);
+    const lineHeight = Number(node.text.lineHeightPercent) > 0
+      ? sourceFontSize * Number(node.text.lineHeightPercent) / 100
+      : Number(node.text.lineHeight) > 0 ? Number(node.text.lineHeight) : sourceFontSize * 1.2;
+    const effects = (node.text.effects ?? []).filter((effect) => ['DROP_SHADOW', 'INNER_SHADOW', 'LAYER_BLUR'].includes(effect?.type));
+    const fontGeometry = {
+      fontSize: node.text.fontSize ?? null,
+      fontWeight: effectiveStyle.weight ?? node.text.fontWeight ?? null,
+      fontItalic: /italic/i.test(String(effectiveStyle.style ?? effectiveStyle.postScriptName ?? node.text.fontStyle ?? node.text.fontPostScriptName ?? '')),
+      letterSpacing: Number.isFinite(Number(node.text.letterSpacing)) ? Number(node.text.letterSpacing) : 0,
+      lineHeight: Number.isFinite(lineHeight) ? lineHeight : null,
+      autoResize: node.text.autoResize ?? null,
+      autoWidth: node.text.autoResize === 'WIDTH_AND_HEIGHT',
+      singleLine: typeof finalText === 'string' && !finalText.includes('\n'),
+      noRotation: !(Number(node.rotation ?? 0) % 360),
+      noEffects: effects.length === 0 && !(Number(node.text.strokeWeight) > 0),
+      renderBox: node.renderBox ? { w: node.renderBox.w, h: node.renderBox.h } : null,
+      layoutWidth: node.parentBox?.w ?? node.pageBox?.w ?? null,
+    };
+    rows.push({ ...anchor, lang, source:trace.text, text: finalText, untranslated, parent:node.parentId,
       role:trace.role, box:node.parentBox, fontSize:node.text.fontSize, fontSource:node.text.fontSize,
+      ...(targetFont ? { targetFont } : {}), fontGeometry,
       ...(mergedCeiling ? { ceiling:mergedCeiling } : {}), ...(hugCeil ? { hug:hugCeil } : {}) });
   }
   const messageList = new RegExp("(?:^|[,{]\\s*)" + (tag === 'en' || tag === 'ja' || tag === 'ko' ? tag : "'" + tag + "'") + ":\\s*\\['([^']*)','([^']*)'\\]").exec(runtimeSource);

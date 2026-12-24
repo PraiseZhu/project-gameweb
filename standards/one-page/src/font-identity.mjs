@@ -74,20 +74,31 @@ export function nameTableRecords(buf, table, { strict = false } = {}) {
   return records;
 }
 
-function parseNameTable(buf, table) {
-  const records = nameTableRecords(buf, table);
-  const pick = (id) => {
-    const windows = records.find((row) => row.nameID === id && row.platformID === 3 && (row.languageID === 0x0409 || row.languageID === 0x0804 || row.languageID === 0));
-    const anyWin = records.find((row) => row.nameID === id && row.platformID === 3);
-    const uni = records.find((row) => row.nameID === id && row.platformID === 0);
-    const mac = records.find((row) => row.nameID === id && row.platformID === 1);
-    return windows?.value || anyWin?.value || uni?.value || mac?.value || null;
-  };
+function pickName(records, id) {
+  const windows = records.find((row) => row.nameID === id && row.platformID === 3 && (row.languageID === 0x0409 || row.languageID === 0x0804 || row.languageID === 0));
+  const anyWin = records.find((row) => row.nameID === id && row.platformID === 3);
+  const uni = records.find((row) => row.nameID === id && row.platformID === 0);
+  const mac = records.find((row) => row.nameID === id && row.platformID === 1);
+  return windows?.value || anyWin?.value || uni?.value || mac?.value || null;
+}
+
+function namesOfId(records, id) {
+  const values = [];
+  const localized = [];
+  for (const row of records) {
+    if (row.nameID !== id) continue;
+    localized.push({ platformID: row.platformID, encodingID: row.encodingID, languageID: row.languageID, value: row.value });
+    if (!values.includes(row.value)) values.push(row.value);
+  }
+  return { values, localized };
+}
+
+function parseNameTable(records) {
   return {
-    family: pick(16) || pick(1),
-    subfamily: pick(17) || pick(2),
-    fullName: pick(4),
-    postscript: pick(6),
+    family: pickName(records, 16) || pickName(records, 1),
+    subfamily: pickName(records, 17) || pickName(records, 2),
+    fullName: pickName(records, 4),
+    postscript: pickName(records, 6),
   };
 }
 
@@ -105,10 +116,18 @@ function os2State(buf, tables) {
 }
 
 // 所有读取严格限制在 table.offset..table.offset+table.length 内；
-// 任何越界/不一致都视为 fvar 损坏（corrupt:true），axes/instances 清空。
-function parseFvar(buf, table) {
-  const empty = { axes: {}, instances: [], corrupt: true };
-  const none = { axes: {}, instances: [], corrupt: false };
+// 任何越界/不一致都视为 fvar 损坏（corrupt:true），axes/instances/namedInstances 清空。
+function validAxisTag(buf, off) {
+  for (let i = 0; i < 4; i += 1) {
+    const code = buf[off + i];
+    if (code < 0x20 || code > 0x7e) return null;
+  }
+  return buf.toString('ascii', off, off + 4);
+}
+
+export function parseFvar(buf, table, nameRecords = []) {
+  const empty = { axes: {}, instances: [], namedInstances: [], corrupt: true };
+  const none = { axes: {}, instances: [], namedInstances: [], corrupt: false };
   if (!table) return none;
   if (!Number.isFinite(table.offset) || !Number.isFinite(table.length)
     || table.offset < 0 || table.offset + table.length > buf.length) return empty;
@@ -132,14 +151,19 @@ function parseFvar(buf, table) {
   const axesEnd = axisStart + axisCount * axisSize;
   if (axesEnd > end) return empty;
   const minInstanceSize = 4 + axisCount * 4;
-  if (instanceCount > 0 && instanceSize < minInstanceSize) return empty;
+  // OpenType fvar 只允许两种标准 InstanceRecord 大小：无 postScriptNameID 的 min，
+  // 或带可选 postScriptNameID 的 min+2；填充/其他尺寸一律按损坏处理，不能猜字段位置。
+  if (instanceCount > 0 && instanceSize !== minInstanceSize && instanceSize !== minInstanceSize + 2) return empty;
   if (instanceCount > 0 && axesEnd + instanceCount * instanceSize > end) return empty;
   const axes = {};
   const axisBounds = [];
+  const axisTags = [];
   let weightAxis = -1;
   for (let i = 0; i < axisCount; i += 1) {
     const off = axisStart + i * axisSize;
-    const tag = buf.toString('ascii', off, off + 4);
+    const tag = validAxisTag(buf, off);
+    // 非法 tag 或重复 tag 都是损坏的 fvar，不能挑一轴假装其余轴可信。
+    if (!tag || Object.hasOwn(axes, tag)) return empty;
     const axis = {
       min: buf.readInt32BE(off + 4) / 65536,
       default: buf.readInt32BE(off + 8) / 65536,
@@ -147,26 +171,61 @@ function parseFvar(buf, table) {
     };
     // 轴范围 min <= default <= max 不满足时整个 fvar 判 invalid，
     // 不得跳过该轴后假装表里其他轴仍可信，也不回退 OS/2 静态兜底。
+    if (![axis.min, axis.default, axis.max].every(Number.isFinite)) return empty;
     if (!(axis.min <= axis.default && axis.default <= axis.max)) return empty;
     axes[tag] = axis;
     axisBounds.push(axis);
+    axisTags.push(tag);
     if (tag === 'wght') weightAxis = i;
   }
   const instances = [];
+  const namedInstances = [];
   for (let i = 0; i < instanceCount; i += 1) {
     const off = axesEnd + i * instanceSize;
+    const subfamilyNameID = u16(buf, off);
+    if (subfamilyNameID < 1 || subfamilyNameID > 32767) return empty;
     const coords = [];
+    const fixed = {};
     for (const [axisIndex, axis] of axisBounds.entries()) {
-      const coordinate = buf.readInt32BE(off + 4 + axisIndex * 4) / 65536;
+      const raw = buf.readInt32BE(off + 4 + axisIndex * 4);
+      const coordinate = raw / 65536;
+      if (!Number.isFinite(coordinate)) return empty;
       if (coordinate < axis.min || coordinate > axis.max) return empty;
       coords.push(coordinate);
+      fixed[axisTags[axisIndex]] = raw;
     }
+    let postScriptNameID = null;
+    if (instanceSize === minInstanceSize + 2) {
+      const raw = u16(buf, off + minInstanceSize);
+      if (raw !== 0xffff) {
+        if (raw < 1 || raw > 32767) return empty;
+        postScriptNameID = raw;
+      }
+    }
+    const sub = namesOfId(nameRecords, subfamilyNameID);
+    const ps = postScriptNameID == null ? { values: [], localized: [] } : namesOfId(nameRecords, postScriptNameID);
+    const coordsByTag = Object.fromEntries(axisTags.map((tag, index) => [tag, coords[index]]));
     instances.push({
       weight: weightAxis >= 0 ? Math.round(coords[weightAxis]) : null,
       coords,
     });
+    namedInstances.push({
+      subfamilyNameID,
+      subfamilyName: pickName(nameRecords, subfamilyNameID) ?? sub.values[0] ?? null,
+      aliases: sub.values,
+      localizedNames: sub.localized,
+      postScriptNameID,
+      postScriptName: postScriptNameID == null ? null : (pickName(nameRecords, postScriptNameID) ?? ps.values[0] ?? null),
+      postScriptAliases: ps.values,
+      localizedPostScriptNames: ps.localized,
+      // 按轴记录顺序映射 tag → 16.16 固定坐标（原始 int32），同时保留浮点便利视图与数组视图。
+      coordinates: fixed,
+      coordsByTag,
+      coords,
+      weight: weightAxis >= 0 ? Math.round(coords[weightAxis]) : null,
+    });
   }
-  return { axes, instances, corrupt: false };
+  return { axes, instances, namedInstances, corrupt: false };
 }
 
 // 真实容器格式：按文件魔数报 woff/woff2；未打包按 sfnt flavor 报 ttf/otf。
@@ -205,12 +264,13 @@ export function inspectFontBytes(buf) {
   }
   const sfnt = structure.sfnt;
   const tables = structure.tables;
-  const name = tables.name ? parseNameTable(sfnt, tables.name) : {};
+  const nameRecords = tables.name ? nameTableRecords(sfnt, tables.name) : [];
+  const name = tables.name ? parseNameTable(nameRecords) : {};
   const os2 = os2State(sfnt, tables);
   const weight = os2 === 'valid' ? parseOs2Weight(sfnt, tables['OS/2']) : null;
   const os2WeightInvalid = os2 === 'valid' && weight == null;
   const os2FinalState = os2 === 'invalid' || os2WeightInvalid ? 'invalid' : os2;
-  const fvar = parseFvar(sfnt, tables.fvar);
+  const fvar = parseFvar(sfnt, tables.fvar, nameRecords);
   const cmapState = tableState(sfnt, tables, 'cmap', 4);
   return {
     ok: Boolean(name.family) && os2FinalState !== 'invalid',
@@ -226,6 +286,7 @@ export function inspectFontBytes(buf) {
     variable: Boolean(tables.fvar && !fvar.corrupt),
     axes: fvar.axes,
     instances: fvar.instances.filter((row) => Number.isFinite(row.weight)),
+    namedInstances: fvar.corrupt ? [] : fvar.namedInstances,
     fvarCorrupt: fvar.corrupt,
     os2State: os2FinalState,
     cmapState,

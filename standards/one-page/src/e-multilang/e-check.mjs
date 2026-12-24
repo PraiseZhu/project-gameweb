@@ -9,6 +9,7 @@ import { checkDesignApproved } from '../d-proof.mjs';
 import { byteDigest, checkHandoff, isDigest, safeRelative, PACK_FILES } from '../handoff-check.mjs';
 import { checkedLocale, localeTags } from './locale-copy-audit.mjs';
 import { verifyLocaleForeignNodes } from './locale-foreign-nodes.mjs';
+import { parseVariationSettings, sameVariationAxes } from '../font-instance.mjs';
 
 export const E_KIND = 'e-multilang';
 export const E_SCHEMA = 'onepage-e-multilang/v1';
@@ -330,11 +331,100 @@ export async function measureFlexPin(browser, root, page, targets, width = 1280,
   } finally { await server.close(); }
 }
 
+// 外语目标实际字体 CDP 与声明栈核验（与 C3 同口径局部复用）：首资源必须 loaded，
+// 实际平台字体必须 custom+glyph>0 且按族+PS 命中声明资源；补字只能来自已声明顺序栈
+// 且必须承担主资源缺的字；拒绝系统/未声明/同族错 PS/首资源缺失被整段替换。
+export async function verifyLocaleFontRows(page, context, rows) {
+  const targetRows = rows.filter((row) => row.targetFont?.alias);
+  if (!targetRows.length) return [];
+  const session = await context.newCDPSession(page);
+  try {
+    await session.send('DOM.enable');
+    await session.send('CSS.enable');
+    const { root } = await session.send('DOM.getDocument');
+    const proofs = [];
+    for (const row of targetRows) {
+      const target = row.targetFont;
+      const resources = Array.isArray(target.resources) ? target.resources : [];
+      need(resources.length > 0, '外语目标字体缺已声明资源栈：' + row.id);
+      for (const resource of resources) {
+        need(typeof resource.alias === 'string' && typeof resource.family === 'string'
+          && Array.isArray(resource.postscriptAliases) && Array.isArray(resource.coveredChars),
+        '外语目标字体资源缺别名/覆盖依据：' + row.id);
+      }
+      const textChars = [...new Set([...String(row.text ?? '')].filter((ch) => ![10, 13, 32].includes(ch.codePointAt(0))))];
+      const declaredCoverage = new Set(resources.flatMap((resource) => resource.coveredChars));
+      need(textChars.every((ch) => declaredCoverage.has(ch)),
+        '外语目标已声明资源栈不覆盖显示文字：' + row.id + ' / ' + textChars.join(''));
+      const selector = '#' + row.id;
+      const { nodeId } = await session.send('DOM.querySelector', { nodeId: root.nodeId, selector });
+      need(Boolean(nodeId), '外语目标字体节点缺失：' + row.id);
+      const loaded = await page.locator(selector).evaluate((node, alias) => {
+        const style = getComputedStyle(node);
+        return [...document.fonts].some((face) => {
+          const [min, max = min] = face.weight.split(' ').map(Number);
+          const family = face.family.replace(/["']/g, '').trim();
+          return family === alias && face.status === 'loaded'
+            && Number(style.fontWeight) >= min && Number(style.fontWeight) <= max;
+        });
+      }, target.alias);
+      need(loaded, '外语目标首资源字体未加载：' + row.id + ' / ' + target.alias);
+      const { fonts } = await session.send('CSS.getPlatformFontsForNode', { nodeId });
+      need(Array.isArray(fonts) && fonts.length, '外语目标 CDP 未报告实际字体：' + row.id);
+      const matched = [];
+      for (const font of fonts) {
+        need(font.isCustomFont, '外语目标发生系统字体回退：' + row.id);
+        need(Number(font.glyphCount) > 0, '外语目标实际字体没有字形：' + row.id);
+        const index = resources.findIndex((resource) =>
+          font.familyName === resource.family
+          && (resource.postscriptAliases.length ? resource.postscriptAliases : [resource.postscript]).includes(font.postScriptName));
+        need(index >= 0, '外语目标字体身份不匹配（未声明或同族错 PS）：' + row.id + ' / ' + JSON.stringify(font));
+        matched.push(index);
+      }
+      const primary = resources[0];
+      const primaryChars = new Set(primary.coveredChars);
+      const primaryUsed = matched.includes(0);
+      const fallbackUsed = matched.filter((index) => index > 0);
+      if (primaryChars.size > 0) need(primaryUsed, '外语目标首字体未加载被整段替换：' + row.id);
+      if (textChars.every((ch) => primaryChars.has(ch))) {
+        need(!fallbackUsed.length, '外语目标主资源可覆盖却使用补字资源：' + row.id);
+      }
+      for (const index of fallbackUsed) {
+        need(resources[index].coveredChars.some((ch) => !primaryChars.has(ch)),
+          '外语目标使用未承担补字的声明回退：' + row.id + ' / ' + resources[index].alias);
+      }
+      proofs.push({ id: row.id, alias: target.alias, matched: matched.map((index) => resources[index].alias), platformFonts: fonts });
+    }
+    return proofs;
+  } finally {
+    await session.detach();
+  }
+}
+
+// 外语目标字体局部核验：目标多轴必须 computed 轴与目标资源预期一致；静态/仅 wght
+// 必须清掉基础语多轴残留；首字族必须是已选目标 locale 别名。供 measureLocale 与单测复用。
+export function judgeLocaleFontRow(row, fact) {
+  const target = row?.targetFont;
+  if (!target?.alias) return { ok: true, skipped: true };
+  const firstFamily = String(fact?.computedFontFamily ?? '').split(',')[0].replace(/["']/g, '').trim();
+  need(firstFamily === target.alias, '外语目标字族与已选目标资源不符：' + row.id + ' / ' + firstFamily + ' != ' + target.alias);
+  const actualAxes = parseVariationSettings(fact?.computedVariation);
+  if (target.styleApplied) {
+    need(sameVariationAxes(target.expectedAxes, actualAxes),
+      '外语目标多轴 computed 轴与预期不符：' + row.id + ' / ' + JSON.stringify({ expected: target.expectedAxes, actual: actualAxes }));
+  } else {
+    need(Object.keys(actualAxes).length === 0,
+      '外语目标静态/仅 wght 未清除基础语多轴残留：' + row.id + ' / ' + JSON.stringify(actualAxes));
+  }
+  return { ok: true, actualAxes, firstFamily };
+}
+
 export async function measureLocale(browser, root, locale, meta, capture) {
   const server = createSafeStaticServer(root);
   const origin = await server.listen();
   const results = [];
   const problems = [];
+  const fontProofCache = new Map();
   try {
     for (const end of meta.ends) for (const [width, height] of viewports[end]) {
       const context = await browser.newContext({ viewport:{ width, height }, reducedMotion:'reduce', serviceWorkers:'block' });
@@ -375,6 +465,8 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               const whollyOutside = rect0.bottom < -1 || rect0.top > innerHeight + 1;
               if (whollyOutside) return [];
               const style = getComputedStyle(item);
+              const computedVariation = style.fontVariationSettings;
+              const computedFontFamily = style.fontFamily;
               const range = document.createRange();
               range.selectNodeContents(item.querySelector('[data-slogan-ink]') ?? item);
               const box = item.getBoundingClientRect();
@@ -455,7 +547,7 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               // flexAuto 行（弹窗 flex frame 内，2026-12-17 Lead (c) 裁定）：flex 自然换行
               // + HUG 高度合法增长，宽高溢出判定豁免；遮挡判定照常保留。
               const overflowH = !row.flexAuto && ink.height > limitH * unit + 1;
-              return [{ ...row, fontPx, unit, designFontPx, fontLoaded, occluded,
+              return [{ ...row, fontPx, unit, designFontPx, fontLoaded, occluded, computedVariation, computedFontFamily,
                 occludedRects: occlusionFacts.occludedRects, occludedOutsideRects: occlusionFacts.occludedOutsideRects,
                 visibleRects: occlusionFacts.visibleRects,
                 // 墨迹绝对位置（css px，当前视口）：对称分栏居中 pass 用墨迹中心与
@@ -464,6 +556,17 @@ export async function measureLocale(browser, root, locale, meta, capture) {
                 overflowW, overflowH, overflow:overflowW || overflowH }];
             });
           }, locale.rows.filter((row) => row.end === end));
+          for (const fact of facts) judgeLocaleFontRow(fact, fact);
+          const pendingFontRows = [];
+          for (const fact of facts) {
+            if (!fact.targetFont?.alias) continue;
+            const key = [fact.id, fact.targetFont.alias, fact.text ?? '', fact.computedFontFamily, fact.computedVariation].join('\u0000');
+            if (!fontProofCache.has(key)) pendingFontRows.push({ row: fact, key });
+          }
+          if (pendingFontRows.length) {
+            const proofs = await verifyLocaleFontRows(page, context, pendingFontRows.map((item) => item.row));
+            for (const [index, item] of pendingFontRows.entries()) fontProofCache.set(item.key, proofs[index]);
+          }
           results.push({ end, width, height, state, rows:facts });
         };
         const ids = await device.locator('[data-screen]').evaluateAll((nodes) => nodes.map((node) => node.id));
