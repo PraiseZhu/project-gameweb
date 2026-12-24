@@ -227,6 +227,13 @@ async function measureTextSample(page, selector, trace, { expected = false } = {
       const resources = Array.isArray(info?.resources) && info.resources.length
         ? info.resources
         : [{ alias: info?.firstAlias }];
+      const px = (value) => Number.parseFloat(value) || 0;
+      const padX = px(style.paddingLeft) + px(style.paddingRight);
+      const borderX = px(style.borderLeftWidth) + px(style.borderRightWidth);
+      const rawWidth = Number.parseFloat(style.width);
+      const layoutContentWidth = Number.isFinite(rawWidth) && rawWidth > 0
+        ? (style.boxSizing === 'border-box' ? Math.max(0, rawWidth - padX - borderX) : rawWidth)
+        : (node.clientWidth > 0 ? Math.max(0, node.clientWidth - padX) : node.getBoundingClientRect().width);
       const shown = expected ? trace.text : (node.matches?.('input,textarea') ? (node.getAttribute('placeholder') ?? '') : node.textContent);
       if (expected) {
         const axes = info?.expectedAxes ?? {};
@@ -244,9 +251,11 @@ async function measureTextSample(page, selector, trace, { expected = false } = {
           clone.style.width = 'max-content';
           clone.style.whiteSpace = 'pre';
         } else if (info.projectedTranslation) {
+          // 字号缩放只换算一次；布局宽先按原元素 box-sizing 扣一次 padding/border，
+          // 不使用 transform 后的包围盒宽，也不重复除缩放。
           const scale = Number(info.fontSize) > 0 && Number.parseFloat(style.fontSize) > 0
             ? Number.parseFloat(style.fontSize) / Number(info.fontSize) : 1;
-          const width = node.getBoundingClientRect().width / scale;
+          const width = layoutContentWidth / scale;
           if (!(width > 0)) throw new Error('缺少译文固定框宽度，无法排版对照样本');
           clone.style.width = width + 'px';
           clone.style.whiteSpace = style.whiteSpace;
@@ -262,17 +271,22 @@ async function measureTextSample(page, selector, trace, { expected = false } = {
           clone.style.width = 'max-content';
           clone.style.whiteSpace = 'pre';
         } else {
-          const box = node.getBoundingClientRect();
           clone.style.whiteSpace = style.whiteSpace;
-          clone.style.width = (box.width > 0 ? box.width : node.clientWidth) + 'px';
+          clone.style.width = (layoutContentWidth > 0 ? layoutContentWidth : 0) + 'px';
         }
       }
       clone.style.color = '#fff';
       clone.style.background = 'transparent';
+      clone.style.backgroundImage = 'none';
       clone.style.textShadow = 'none';
       clone.style.filter = 'none';
       clone.style.webkitTextStroke = '0';
       clone.style.webkitTextFillColor = '#fff';
+      clone.style.textDecoration = 'none';
+      clone.style.textEmphasis = 'none';
+      clone.style.outline = '0';
+      clone.style.caretColor = 'transparent';
+      clone.style.userSelect = 'none';
       clone.style.paintOrder = 'normal';
       clone.style.opacity = '1';
       clone.style.margin = '0';
@@ -289,9 +303,20 @@ async function measureTextSample(page, selector, trace, { expected = false } = {
       clone.textContent = shown;
       const shadow = wrap.attachShadow({ mode: 'open' });
       shadow.appendChild(clone);
+      // 采样 host 自身也可能被页面 div::before/::after 这类通用伪元素规则命中：
+      // 用唯一 #id 高优先级 !important 规则杀掉 host 的伪元素装饰。
+      const guard = document.createElement('style');
+      guard.id = wrapperId + '-style';
+      guard.textContent = '#' + wrapperId + '::before,#' + wrapperId + '::after'
+        + '{content:none!important;display:none!important;visibility:hidden!important;background:none!important;border:0!important;}';
+      document.documentElement.appendChild(guard);
       document.documentElement.appendChild(wrap);
+      const previousFocus = document.activeElement;
       if (typeof wrap.showPopover === 'function') wrap.showPopover();
       else wrap.removeAttribute('popover');
+      if (previousFocus && previousFocus !== document.activeElement && typeof previousFocus.focus === 'function') {
+        previousFocus.focus({ preventScroll: true });
+      }
       // 先按 clone 原始尺寸测量（不改变 clone 宽/行高），再把 host 的 border-box 外框
       // 向上取整为整数，并确保 content-box 不小于 clone，黑色 padding 覆盖整张截图。
       const beforeWrap = wrap.getBoundingClientRect();
@@ -339,7 +364,10 @@ async function measureTextSample(page, selector, trace, { expected = false } = {
     if (!ink) throw new Error('可变字体活文字没有可测墨迹：' + trace.domId);
     return { ink, lines: setup.lines, lineWidths: setup.lines.map((line) => line.width), lineCount: setup.lines.length, computedFontSize: setup.computedFontSize };
   } finally {
-    await page.evaluate((id) => document.getElementById(id)?.remove(), wrapperId).catch(() => {});
+    await page.evaluate((id) => {
+      document.getElementById(id)?.remove();
+      document.getElementById(id + '-style')?.remove();
+    }, wrapperId).catch(() => {});
   }
 }
 

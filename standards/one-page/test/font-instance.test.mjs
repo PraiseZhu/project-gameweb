@@ -1681,7 +1681,7 @@ const skipBrowser = combineSkip(skipWithoutPlaywright(), skipWithoutPngjs());
 const ALIAS = 'ProbeAlias';
 
 function browserHtml({ css = '', fontUrl = '/probe.ttf', text = 'A', families = ALIAS, width = null, extraFontFace = '',
-  background = '#101820', fontSize = '100px', lineHeight = '1.2', pageCss = '' } = {}) {
+  background = '#101820', fontSize = '100px', lineHeight = '1.2', pageCss = '', bodyPrefix = '' } = {}) {
   const widthCss = width == null ? '' : 'width:' + width + 'px;';
   return '<!doctype html><html><head><meta charset="utf-8"><style>'
     + '@font-face{font-family:' + ALIAS + ';src:url("' + fontUrl + '") format("truetype");font-weight:100 900;font-display:block}'
@@ -1690,7 +1690,7 @@ function browserHtml({ css = '', fontUrl = '/probe.ttf', text = 'A', families = 
     + '#copy-a{margin:20px;color:#fff;font-family:' + families + ';font-size:' + fontSize + ';font-weight:400;line-height:' + lineHeight + ';letter-spacing:0;'
     + widthCss + css + '}'
     + pageCss
-    + '</style></head><body><div id="sec" data-screen="1"><p id="copy-a">' + text + '</p></div></body></html>';
+    + '</style></head><body>' + bodyPrefix + '<div id="sec" data-screen="1"><p id="copy-a">' + text + '</p></div></body></html>';
 }
 
 function browserMeta({
@@ -1708,6 +1708,7 @@ function browserMeta({
   fontSize = 100,
   lineHeight = 120,
   expectedSampleOnly = false,
+  projectedTranslation = false,
 } = {}) {
   return {
     nodes: [
@@ -1727,7 +1728,8 @@ function browserMeta({
           fontSize, fontWeight: 400, fontItalic: false, letterSpacing: 0, lineHeight, text,
           renderBox, layoutWidth, autoResize,
           autoWidth: autoResize === 'WIDTH_AND_HEIGHT', singleLine, noRotation, noEffects,
-          ...(expectedSampleOnly ? { expectedSampleOnly: true, projectedTranslation: false } : {}),
+          ...(expectedSampleOnly ? { expectedSampleOnly: true } : {}),
+          ...(projectedTranslation ? { projectedTranslation: true } : {}),
           source: 'style', instance: null,
         },
       },
@@ -1735,7 +1737,9 @@ function browserMeta({
   };
 }
 
-async function runBrowserTextProof(browser, baseUrl, { html, meta, screen = null, textMasks = [], afterLoad = null, scrollY = 0 }) {
+async function runBrowserTextProof(browser, baseUrl, {
+  html, meta, screen = null, textMasks = [], afterLoad = null, scrollY = 0, preparePage = null, inspectPage = null,
+}) {
   const context = await browser.newContext({ viewport: { width: 800, height: 400 }, deviceScaleFactor: 1 });
   try {
     const page = await context.newPage();
@@ -1743,10 +1747,90 @@ async function runBrowserTextProof(browser, baseUrl, { html, meta, screen = null
     if (afterLoad) await page.evaluate(afterLoad);
     if (scrollY) await page.evaluate((y) => window.scrollTo(0, y), scrollY);
     await page.evaluate(() => document.fonts.ready);
-    const result = await liveTextProof(page, context, screen ?? { end: 'pc', nodeId: 'sec', domId: 'sec', textMasks }, meta);
-    return result;
+    if (preparePage) await preparePage(page);
+    try {
+      const result = await liveTextProof(page, context, screen ?? { end: 'pc', nodeId: 'sec', domId: 'sec', textMasks }, meta);
+      if (inspectPage) await inspectPage(page, { error: null, result });
+      return result;
+    } catch (error) {
+      if (inspectPage) await inspectPage(page, { error, result: null });
+      throw error;
+    }
   } finally {
     await context.close();
+  }
+}
+
+async function startProbeServer() {
+  let currentHtml = '';
+  const server = createServer((req, res) => {
+    const url = new URL(req.url, 'http://x');
+    if (url.pathname === '/probe.ttf') {
+      res.writeHead(200, { 'Content-Type': 'font/ttf' });
+      return res.end(FIXTURE_PROBE);
+    }
+    if (url.pathname === '/wrong.ttf') {
+      res.writeHead(200, { 'Content-Type': 'font/ttf' });
+      return res.end(FIXTURE_WRONG);
+    }
+    if (url.pathname === '/fallback.ttf') {
+      res.writeHead(200, { 'Content-Type': 'font/ttf' });
+      return res.end(FIXTURE_FALLBACK);
+    }
+    if (url.pathname === '/case') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(currentHtml);
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  return {
+    baseUrl: 'http://127.0.0.1:' + server.address().port,
+    setHtml(html) { currentHtml = html; },
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+async function textRegionVisibilityDiff(page, selector) {
+  const PNG = loadPngClass();
+  const locator = page.locator(selector);
+  const box = await locator.boundingBox();
+  if (!box || !(box.width > 0 && box.height > 0)) throw new Error('文本可见性证据缺盒子：' + selector);
+  const clip = {
+    x: Math.max(0, Math.floor(box.x)), y: Math.max(0, Math.floor(box.y)),
+    width: Math.max(1, Math.ceil(box.x + box.width) - Math.max(0, Math.floor(box.x))),
+    height: Math.max(1, Math.ceil(box.y + box.height) - Math.max(0, Math.floor(box.y))),
+  };
+  const before = PNG.sync.read(await page.screenshot({ clip, scale: 'css' }));
+  await locator.evaluate((node) => {
+    node.dataset.__visibilityPrev = node.style.visibility;
+    node.style.visibility = 'hidden';
+  });
+  const after = PNG.sync.read(await page.screenshot({ clip, scale: 'css' }));
+  await locator.evaluate((node) => {
+    node.style.visibility = node.dataset.__visibilityPrev ?? '';
+    delete node.dataset.__visibilityPrev;
+  });
+  if (before.width !== after.width || before.height !== after.height) return Infinity;
+  let diff = 0;
+  for (let i = 0; i < before.data.length; i += 4) {
+    if (Math.abs(before.data[i] - after.data[i]) > 8 || Math.abs(before.data[i + 1] - after.data[i + 1]) > 8
+      || Math.abs(before.data[i + 2] - after.data[i + 2]) > 8) diff += 1;
+  }
+  return diff;
+}
+
+function assertTextVisible(diff, label) {
+  if (!(diff > 0)) throw new Error(label + ' 文本可见性断言失败：显隐差=0');
+}
+
+function assertMeasuredProof(result, label) {
+  assert.ok(Array.isArray(result) && result.length > 0, label + ' 必须返回非空 proof');
+  for (const row of result) {
+    assert.equal(Object.hasOwn(row, 'deferred'), false, label + ' 不得出现 deferred');
+    const info = row.measured?.fontInstance;
+    assert.ok(info && info.ink && info.ink.w > 0 && info.ink.h > 0, label + ' 墨迹宽高必须 >0');
   }
 }
 
@@ -1986,66 +2070,404 @@ test('浏览器合成回归：正例真实测量 + 去轴 / 同宽变矮 / 窄�
   }
 });
 
-test('浏览器测量隔离：亮白底/分数宽高/非整数字号/居中/滚动与顶层弹窗下，黑底与白底墨迹一致且不采亮边', { skip: skipBrowser }, async () => {
+test('浏览器测量隔离：亮白底/纯黑底/分数宽高/非整数字号/滚动与顶层弹窗，墨迹一致且原文本可见', { skip: skipBrowser }, async () => {
   const { browser } = await launchChromium();
-  const htmlFor = (background) => browserHtml({
-    background, width: 156.4375, fontSize: '23.4375px', lineHeight: '30.22px', text: 'A',
-    css: 'text-align:center;font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 500;',
-    pageCss: 'html,body{height:1600px}#sec{height:1200px;padding-top:520px;box-sizing:border-box}',
-  });
-  let currentHtml = htmlFor('#ffffff');
-  const server = createServer((req, res) => {
-    const url = new URL(req.url, 'http://x');
-    if (url.pathname === '/probe.ttf') {
-      res.writeHead(200, { 'Content-Type': 'font/ttf' });
-      return res.end(FIXTURE_PROBE);
-    }
-    if (url.pathname === '/case') {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      return res.end(currentHtml);
-    }
-    res.writeHead(404);
-    res.end('not found');
-  });
+  const server = await startProbeServer();
   try {
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-    const baseUrl = 'http://127.0.0.1:' + server.address().port;
+    const htmlFor = (background) => browserHtml({
+      background, width: 156.4375, fontSize: '23.4375px', lineHeight: '30.22px', text: 'A',
+      css: 'margin:20px auto;color:' + (background === '#ffffff' ? '#111' : '#fff')
+        + ';text-align:center;font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 500;',
+      pageCss: 'html,body{height:1600px}#sec{height:1200px;padding-top:520px;box-sizing:border-box}',
+    });
     const meta = browserMeta({
       text: 'A', autoResize: 'NONE', layoutWidth: 156.4375, renderBox: null, singleLine: true,
       fontSize: 23.4375, lineHeight: 30.22, expectedSampleOnly: true,
     });
-    const white = await runBrowserTextProof(browser, baseUrl, {
-      html: currentHtml, meta, scrollY: 500,
+    server.setHtml(htmlFor('#ffffff'));
+    let whiteVisible = 0;
+    const white = await runBrowserTextProof(browser, server.baseUrl, {
+      meta, scrollY: 500,
       afterLoad: () => {
-        // 顶层亮白弹窗 + 页面全局 CSS 污染：采样 host 仍必须在最顶层黑底隔离。
+        // 顶层亮白弹窗只占左上 300×200（采样 host 区域），不遮挡右侧原文本区域。
         const over = document.createElement('div');
         over.setAttribute('popover', 'manual');
-        over.style.cssText = 'position:fixed;inset:0;margin:0;border:0;background:#ffffff;z-index:2147483647;';
+        over.style.cssText = 'position:fixed;left:0;top:0;width:300px;height:200px;margin:0;border:0;background:#ffffff;z-index:2147483647;';
         document.body.appendChild(over);
         over.showPopover();
       },
+      inspectPage: async (page) => { whiteVisible = await textRegionVisibilityDiff(page, '#copy-a'); },
     });
-    const blackMeta = meta;
-    currentHtml = htmlFor('#000000');
-    const black = await runBrowserTextProof(browser, baseUrl, { html: currentHtml, meta: blackMeta, scrollY: 500 });
+    assertMeasuredProof(white, '亮白底');
+    assertTextVisible(whiteVisible, '亮白底');
     const whiteInk = white[0].measured.fontInstance.ink;
-    const blackInk = black[0].measured.fontInstance.ink;
-    assert.deepEqual(whiteInk, blackInk, '亮白底与纯黑底必须得到相同墨迹（不能采入亮背景边缘）');
     assert.ok(whiteInk.w <= 24 && whiteInk.h <= 28, '墨迹应为字形尺寸，不得覆盖整张采样图：' + JSON.stringify(whiteInk));
     assert.ok(whiteInk.w >= 8 && whiteInk.h >= 10, '仍须测到真实字形墨迹：' + JSON.stringify(whiteInk));
+
+    server.setHtml(htmlFor('#000000'));
+    let blackVisible = 0;
+    const black = await runBrowserTextProof(browser, server.baseUrl, {
+      meta, scrollY: 500,
+      inspectPage: async (page) => { blackVisible = await textRegionVisibilityDiff(page, '#copy-a'); },
+    });
+    assertMeasuredProof(black, '纯黑底');
+    assertTextVisible(blackVisible, '纯黑底');
+    assert.deepEqual(whiteInk, black[0].measured.fontInstance.ink, '亮白底与纯黑底必须得到相同墨迹');
     assert.ok(white[0].measured.fontInstance.domLineWidths[0] > 0);
     assert.equal(white[0].measured.fontInstance.expectedLineCount, white[0].measured.fontInstance.domLineCount);
 
     // 无墨迹仍必须拦截（字号 0 时采样层没有可见字形像素）。
-    currentHtml = browserHtml({
+    server.setHtml(browserHtml({
       background: '#ffffff', width: 156.4375, fontSize: '0px', lineHeight: '30.22px', text: 'A',
-      css: 'text-align:center;font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 500;',
+      css: 'margin:20px auto;color:#111;text-align:center;font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 500;',
       pageCss: 'html,body{height:1600px}#sec{height:1200px;padding-top:520px;box-sizing:border-box}',
-    });
-    await assert.rejects(() => runBrowserTextProof(browser, baseUrl, { html: currentHtml, meta, scrollY: 500 }),
+    }));
+    await assert.rejects(() => runBrowserTextProof(browser, server.baseUrl, { meta, scrollY: 500 }),
       (error) => error.fontInstanceFatal === true && /没有可测墨迹/.test(error.message));
   } finally {
-    await new Promise((resolve) => server.close(resolve));
+    await server.close();
+    await browser.close();
+  }
+});
+
+test('浏览器测量隔离：仅采样 host 被伪元素/装饰污染时 proof 非空无 deferred、干净与干扰一致且原文字可见', { skip: skipBrowser }, async () => {
+  const { browser } = await launchChromium();
+  const server = await startProbeServer();
+  try {
+    const base = {
+      background: '#101820', width: 156.4375, fontSize: '23.4375px', lineHeight: '30.22px', text: 'A',
+      css: 'margin:20px auto;color:#fff;text-align:center;font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 500;',
+      pageCss: 'html,body{height:1600px}#sec{height:1200px;padding-top:520px;box-sizing:border-box}',
+    };
+    const meta = browserMeta({
+      text: 'A', autoResize: 'NONE', layoutWidth: 156.4375, renderBox: null, singleLine: true,
+      fontSize: 23.4375, lineHeight: 30.22, expectedSampleOnly: true,
+    });
+    server.setHtml(browserHtml(base));
+    let cleanVisible = 0;
+    const clean = await runBrowserTextProof(browser, server.baseUrl, {
+      meta, scrollY: 500,
+      inspectPage: async (page) => { cleanVisible = await textRegionVisibilityDiff(page, '#copy-a'); },
+    });
+    assertMeasuredProof(clean, '干净采样');
+    assertTextVisible(cleanVisible, '干净采样');
+
+    // 只污染采样 host（div[id^=__c3-font-ink-] 及其 ::before/::after），原文字/页面不做遮挡。
+    server.setHtml(browserHtml({
+      ...base,
+      pageCss: base.pageCss
+        + 'div[id^="__c3-font-ink-"]{background:#ffffff !important;color:#000000 !important;padding:120px !important;border:20px solid #ffffff !important;}'
+        + 'div[id^="__c3-font-ink-"]::before{content:"";position:fixed;inset:0;background:#00ff00 !important;z-index:2147483647 !important;}'
+        + 'div[id^="__c3-font-ink-"]::after{content:"";position:fixed;inset:0;background:#ffffff !important;z-index:2147483647 !important;}',
+    }));
+    let dirtyVisible = 0;
+    const dirty = await runBrowserTextProof(browser, server.baseUrl, {
+      meta, scrollY: 500,
+      inspectPage: async (page) => { dirtyVisible = await textRegionVisibilityDiff(page, '#copy-a'); },
+    });
+    assertMeasuredProof(dirty, 'host 干扰采样');
+    assertTextVisible(dirtyVisible, 'host 干扰采样');
+    assert.deepEqual(dirty[0].measured.fontInstance.ink, clean[0].measured.fontInstance.ink,
+      '采样 host 伪元素/装饰污染不得改变隔离采样墨迹');
+  } finally {
+    await server.close();
+    await browser.close();
+  }
+});
+
+test('浏览器测量隔离：整页纯白伪元素遮挡时显隐差为零，页面文本可见性断言必须失败（与隔离测量分开）', { skip: skipBrowser }, async () => {
+  const { browser } = await launchChromium();
+  const server = await startProbeServer();
+  try {
+    server.setHtml(browserHtml({
+      background: '#101820', width: 156.4375, fontSize: '23.4375px', lineHeight: '30.22px', text: 'A',
+      css: 'margin:20px auto;color:#fff;text-align:center;font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 500;',
+      pageCss: '#sec{height:1200px;padding-top:120px;box-sizing:border-box}'
+        + '#sec::after{content:"";position:fixed;inset:0;background:#ffffff;z-index:2147483647;pointer-events:none;}',
+    }));
+    const context = await browser.newContext({ viewport: { width: 800, height: 400 }, deviceScaleFactor: 1 });
+    try {
+      const page = await context.newPage();
+      await page.goto(server.baseUrl + '/case?t=' + Math.random(), { waitUntil: 'load' });
+      await page.evaluate(() => document.fonts.ready);
+      const diff = await textRegionVisibilityDiff(page, '#copy-a');
+      assert.equal(diff, 0, '整页纯白伪元素遮挡时文本显隐差必须为零');
+      assert.throws(() => assertTextVisible(diff, '整页遮挡页'), /文本可见性断言失败/);
+    } finally {
+      await context.close();
+    }
+  } finally {
+    await server.close();
+    await browser.close();
+  }
+});
+
+test('浏览器测量隔离：固定多行 content-box/border-box + padding/border + 非整数 scale/transform，采样换行与 DOM 行数一致且仅扣一次布局宽', { skip: skipBrowser }, async (t) => {
+  const { browser } = await launchChromium();
+  const server = await startProbeServer();
+  try {
+    const meta = browserMeta({
+      text: 'AAAAAAAA', autoResize: 'NONE', layoutWidth: null, renderBox: null, singleLine: false,
+      fontSize: 21.4, lineHeight: 25.68, expectedSampleOnly: true, projectedTranslation: true,
+    });
+    const cases = [
+      { name: 'border-box-115', strictContentWidth: 115, width: 132.5, paddingX: 6.75, border: 2 },
+      { name: 'content-box-115', strictContentWidth: 115, width: 115, paddingX: 7.25, border: 2 },
+      // 旧 2.5px 边框样例：不硬编码取整结果或假定 115px，按实际 computed/几何测量并走同一真实 proof 链路。
+      { name: 'legacy-2.5px-border', strictContentWidth: null, width: 132.7, paddingX: 6.4, border: 2.5 },
+    ];
+    const results = {};
+    for (const testCase of cases) {
+      const boxSizing = testCase.name === 'content-box-115' ? 'content-box' : 'border-box';
+      server.setHtml(browserHtml({
+        background: '#101820', fontSize: '29.3px', lineHeight: '35.16px', text: 'AAAAAAAA',
+        css: 'margin:20px;color:#fff;text-align:center;word-break:break-all;transform:scale(1.137);transform-origin:left top;'
+          + 'text-shadow:0 0 4px #fff;-webkit-text-stroke:1px #fff;text-decoration:underline 3px #fff;outline:2px solid #fff;'
+          + 'box-sizing:' + boxSizing + ';width:' + testCase.width + 'px;padding:' + testCase.paddingX + 'px;'
+          + 'border:' + testCase.border + 'px solid transparent;'
+          + 'font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 500;',
+        pageCss: '#sec{height:600px}',
+      }));
+      let visible = 0;
+      let layout = null;
+      const proof = await runBrowserTextProof(browser, server.baseUrl, {
+        meta,
+        inspectPage: async (page) => {
+          visible = await textRegionVisibilityDiff(page, '#copy-a');
+          layout = await page.evaluate((selector) => {
+            const el = document.querySelector(selector);
+            const st = getComputedStyle(el);
+            const px = (value) => Number.parseFloat(value) || 0;
+            const lineWidths = (range) => {
+              const rects = [...range.getClientRects()].filter((rect) => rect.width > 0 && rect.height > 0)
+                .map((rect) => ({ left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom }))
+                .sort((a, b) => a.top - b.top || a.left - b.left);
+              const lines = [];
+              for (const rect of rects) {
+                const line = lines.find((row) => Math.abs(row.top - rect.top) <= Math.max(2, (rect.bottom - rect.top) * 0.35));
+                if (line) {
+                  line.left = Math.min(line.left, rect.left);
+                  line.right = Math.max(line.right, rect.right);
+                  line.top = Math.min(line.top, rect.top);
+                  line.bottom = Math.max(line.bottom, rect.bottom);
+                } else lines.push({ ...rect });
+              }
+              return lines.map((line) => line.right - line.left);
+            };
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            const rangeLineWidthsRaw = lineWidths(range);
+            const previousTransform = el.style.transform;
+            el.style.transform = 'none';
+            const untransformedBox = el.getBoundingClientRect();
+            const rangeLineWidthsUntransformed = lineWidths(range);
+            el.style.transform = previousTransform;
+            const paddingLeft = px(st.paddingLeft);
+            const paddingRight = px(st.paddingRight);
+            const borderLeft = px(st.borderLeftWidth);
+            const borderRight = px(st.borderRightWidth);
+            return {
+              boxSizing: st.boxSizing,
+              computedWidth: px(st.width),
+              paddingLeft, paddingRight, borderLeft, borderRight,
+              dpr: window.devicePixelRatio,
+              fontSize: px(st.fontSize),
+              transform: st.transform,
+              untransformedBorderBoxWidth: untransformedBox.width,
+              geometricContentWidth: untransformedBox.width - paddingLeft - paddingRight - borderLeft - borderRight,
+              rangeLineWidthsRaw,
+              rangeLineCountRaw: rangeLineWidthsRaw.length,
+              rangeLineWidthsUntransformed,
+              rangeLineCountUntransformed: rangeLineWidthsUntransformed.length,
+            };
+          }, '#copy-a');
+        },
+      });
+      assertMeasuredProof(proof, testCase.name);
+      assertTextVisible(visible, testCase.name);
+      const info = proof[0].measured.fontInstance;
+      assert.ok(info.expectedLineCount >= 2, testCase.name + ' 应为多行：' + JSON.stringify(info));
+      assert.equal(layout.boxSizing, boxSizing);
+      assert.equal(layout.dpr, 1);
+      assert.equal(layout.fontSize, 29.3);
+      assert.notEqual(layout.transform, 'none', testCase.name + ' 必须保留非整数 transform');
+      assert.ok(Number.isFinite(layout.geometricContentWidth) && layout.geometricContentWidth > 0,
+        testCase.name + ' 内容宽必须为正有限值：' + JSON.stringify(layout));
+      if (testCase.strictContentWidth != null) {
+        assert.equal(layout.paddingLeft, testCase.paddingX);
+        assert.equal(layout.paddingRight, testCase.paddingX);
+        assert.equal(layout.borderLeft, testCase.border);
+        assert.equal(layout.borderRight, testCase.border);
+        // 浏览器实际几何：untransformed 内容宽必须精确 115px（border-box/content-box 两种盒模型一致）。
+        assert.equal(layout.geometricContentWidth, testCase.strictContentWidth,
+          testCase.name + ' untransformed 内容宽必须精确 115px：' + JSON.stringify(layout));
+      }
+      assert.equal(info.domLineCount, info.expectedLineCount, testCase.name + ' DOM 行数与预期换行不一致');
+      assert.equal(info.cloneLineCount, info.expectedLineCount, testCase.name + ' 采样克隆行数与预期换行不一致');
+      assert.equal(layout.rangeLineCountRaw, info.expectedLineCount, testCase.name + ' 原 DOM Range 原始行数不一致');
+      assert.equal(layout.rangeLineCountUntransformed, info.expectedLineCount, testCase.name + ' 原 DOM Range 去变换行数不一致');
+      const fontScale = layout.fontSize / meta.nodes[1].fontInstance.fontSize;
+      const domNormalizedUntransformed = layout.rangeLineWidthsUntransformed.map((width) => width / fontScale);
+      assert.deepEqual(domNormalizedUntransformed, info.cloneLineWidths,
+        testCase.name + ' 去变换 DOM Range 行宽必须与采样 clone 行宽一致');
+      for (let index = 0; index < info.expectedLineWidths.length; index += 1) {
+        const expectedWidth = info.expectedLineWidths[index];
+        assert.ok(Math.abs(info.cloneLineWidths[index] - expectedWidth) <= Math.max(2, expectedWidth * 0.03),
+          testCase.name + ' 第' + index + '行 clone/expected 宽超出既有 3% 容差');
+      }
+      t.diagnostic(testCase.name + ' 实际边框/内容宽/逐行宽：' + JSON.stringify({
+        boxSizing: layout.boxSizing,
+        computedWidth: layout.computedWidth,
+        paddingLeft: layout.paddingLeft,
+        paddingRight: layout.paddingRight,
+        borderLeft: layout.borderLeft,
+        borderRight: layout.borderRight,
+        untransformedBorderBoxWidth: layout.untransformedBorderBoxWidth,
+        geometricContentWidth: layout.geometricContentWidth,
+        dpr: layout.dpr,
+        rangeLineWidthsRaw: layout.rangeLineWidthsRaw,
+        rangeLineWidthsUntransformed: layout.rangeLineWidthsUntransformed,
+        cloneLineWidths: info.cloneLineWidths,
+        expectedLineWidths: info.expectedLineWidths,
+        ink: info.ink,
+      }));
+      results[testCase.name] = { info, layout, domNormalizedUntransformed };
+    }
+    const borderBox = results['border-box-115'];
+    const contentBox = results['content-box-115'];
+    assert.deepEqual(borderBox.layout.geometricContentWidth, contentBox.layout.geometricContentWidth,
+      '两盒模型 untransformed 内容宽必须一致');
+    assert.deepEqual(borderBox.layout.rangeLineWidthsRaw, contentBox.layout.rangeLineWidthsRaw,
+      '两盒模型原 DOM Range 原始逐行宽必须一致');
+    assert.deepEqual(borderBox.layout.rangeLineWidthsUntransformed, contentBox.layout.rangeLineWidthsUntransformed,
+      '两盒模型原 DOM Range 去变换逐行宽必须一致');
+    assert.deepEqual(borderBox.domNormalizedUntransformed, contentBox.domNormalizedUntransformed,
+      '两盒模型 DOM 归一逐行宽必须一致');
+    assert.deepEqual(borderBox.info.cloneLineWidths, contentBox.info.cloneLineWidths,
+      '两盒模型采样 clone 逐行宽必须一致');
+    assert.deepEqual(borderBox.info.expectedLineWidths, contentBox.info.expectedLineWidths,
+      '两盒模型 expected 逐行宽必须一致');
+    assert.deepEqual(borderBox.info.ink, contentBox.info.ink,
+      '115px 两盒模型采样墨迹必须 deepEqual');
+    assert.ok(borderBox.info.ink.w > 0 && borderBox.info.ink.h > 0, '115px 两组墨迹必须非空');
+    // 旧 2.5px 边框样例不得与不同内容宽的 115px 样例做墨迹相等比较；仅保留其自身 proof/换行/墨迹非空断言。
+    assert.ok(results['legacy-2.5px-border'].info.ink.w > 0 && results['legacy-2.5px-border'].info.ink.h > 0,
+      '旧 2.5px 样例墨迹必须非空');
+  } finally {
+    await server.close();
+    await browser.close();
+  }
+});
+
+function statefulPageHtml(variationCss = 'font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 500;') {
+  return browserHtml({
+    background: '#101820', width: 156.4375, fontSize: '23.4375px', lineHeight: '30.22px', text: 'A',
+    css: 'margin:20px auto;color:#fff;text-align:center;' + variationCss,
+    pageCss: '#sec{height:1200px}',
+    bodyPrefix: '<div style="height:600px"></div>'
+      + '<div id="state-modal" popover="manual" style="position:fixed;left:620px;top:10px;width:120px;height:80px;margin:0;border:0;background:#223;color:#fff">modal</div>'
+      + '<input id="state-focus" value="x" style="position:fixed;left:620px;top:100px;width:80px">',
+  });
+}
+
+async function prepareStatefulPage() {
+  const modal = document.getElementById('state-modal');
+  modal.showPopover();
+  document.getElementById('state-focus').focus();
+  window.scrollTo(0, 300);
+  await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  window.__stateBaseline = {
+    open: modal.matches(':popover-open'), hidden: modal.hidden, inert: modal.inert,
+    focus: document.activeElement?.id ?? null, scrollY: window.scrollY,
+  };
+}
+
+async function assertCleanStatefulPage(page) {
+  const fact = await page.evaluate(() => {
+    const modal = document.getElementById('state-modal');
+    return {
+      open: modal.matches(':popover-open'), hidden: modal.hidden, inert: modal.inert,
+      focus: document.activeElement?.id ?? null, scrollY: window.scrollY,
+      residue: [...document.querySelectorAll('[id^="__c3-font-ink-"]')].map((node) => node.id),
+      baseline: window.__stateBaseline,
+    };
+  });
+  const { baseline, ...actual } = fact;
+  assert.ok(baseline && typeof baseline.scrollY === 'number', '状态基线缺失');
+  assert.deepEqual(actual, { ...baseline, residue: [] }, '采样后弹层/焦点/滚动状态必须保持且无 host/guard 残留');
+}
+
+function statefulMeta() {
+  return browserMeta({
+    text: 'A', autoResize: 'NONE', layoutWidth: 156.4375, renderBox: null, singleLine: true,
+    fontSize: 23.4375, lineHeight: 30.22, expectedSampleOnly: true,
+  });
+}
+
+test('浏览器测量隔离：成功测量后无采样残留且原弹层 open/hidden/inert/焦点/滚动状态保持', { skip: skipBrowser }, async () => {
+  const { browser } = await launchChromium();
+  const server = await startProbeServer();
+  try {
+    server.setHtml(statefulPageHtml());
+    let inspected = false;
+    const proof = await runBrowserTextProof(browser, server.baseUrl, {
+      meta: statefulMeta(), afterLoad: prepareStatefulPage,
+      inspectPage: async (page) => { await assertCleanStatefulPage(page); inspected = true; },
+    });
+    assert.equal(inspected, true);
+    assertMeasuredProof(proof, '状态保持正例');
+  } finally {
+    await server.close();
+    await browser.close();
+  }
+});
+
+test('浏览器测量隔离：同宽错轴必拒（fatal）且无残留、原弹层/焦点/滚动状态保持', { skip: skipBrowser }, async () => {
+  const { browser } = await launchChromium();
+  const server = await startProbeServer();
+  try {
+    server.setHtml(statefulPageHtml('font-variation-settings:"wght" 400,"XTRA" 50,"YTLC" 100;'));
+    let inspected = false;
+    await assert.rejects(() => runBrowserTextProof(browser, server.baseUrl, {
+      meta: statefulMeta(), afterLoad: prepareStatefulPage,
+      inspectPage: async (page) => { await assertCleanStatefulPage(page); inspected = true; },
+    }), (error) => error.fontInstanceFatal === true && /computed 轴|字体轴/.test(error.message));
+    assert.equal(inspected, true);
+  } finally {
+    await server.close();
+    await browser.close();
+  }
+});
+
+test('浏览器测量隔离：注入截图异常必 fatal 且无残留、原弹层/焦点/滚动状态保持', { skip: skipBrowser }, async () => {
+  const { browser } = await launchChromium();
+  const server = await startProbeServer();
+  try {
+    server.setHtml(statefulPageHtml());
+    let inspected = false;
+    await assert.rejects(() => runBrowserTextProof(browser, server.baseUrl, {
+      meta: statefulMeta(), afterLoad: prepareStatefulPage,
+      preparePage: async (page) => {
+        const original = page.locator.bind(page);
+        page.locator = (selector, options) => {
+          const locator = original(selector, options);
+          if (typeof selector === 'string' && selector.startsWith('#__c3-font-ink-')) {
+            return new Proxy(locator, {
+              get(target, prop) {
+                if (prop === 'screenshot') return async () => { throw new Error('injected screenshot failure'); };
+                const value = Reflect.get(target, prop, target);
+                return typeof value === 'function' ? value.bind(target) : value;
+              },
+            });
+          }
+          return locator;
+        };
+      },
+      inspectPage: async (page) => { await assertCleanStatefulPage(page); inspected = true; },
+    }), (error) => error.fontInstanceFatal === true && /injected screenshot failure|可变实例验证异常/.test(error.message));
+    assert.equal(inspected, true);
+  } finally {
+    await server.close();
     await browser.close();
   }
 });
