@@ -6,7 +6,8 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { applyAnswers } from '../src/apply-answers.mjs';
 import { missingGlyphs } from '../src/cmap.mjs';
-import { readFontAsset } from '../src/font-library.mjs';
+import { fingerprintOf } from '../src/questions.mjs';
+import { readFontAsset, readFontLibrary, registerFonts } from '../src/font-library.mjs';
 import { buildFontQuestions, checkFontFiles, discoverFonts, sha256File } from '../src/fonts-b2.mjs';
 import { inspectFontStructure } from '../src/font-inspect.mjs';
 import { scanFonts, defaultFontDirectories } from '../src/font-scanner.mjs';
@@ -343,4 +344,91 @@ test('Level 1 拒绝重复身份、登记路径逃逸、坏表、轴登记不符
   writeFileSync(path, JSON.stringify(registry));
   writeFileSync(join(libraryDir, entry.file), badBytes);
   assert.equal(replay().fonts, undefined);
+});
+
+test('v1 静态与多轴字体混合读回，只从原件补齐缺失的命名实例，同 SHA 仍复核', (context) => {
+  const { directory, libraryDir } = fixture(context);
+  const approvals = ['instance-probe.ttf', 'one-page-static.otf'].map((name) => {
+    const path = join(directory, name);
+    writeFileSync(path, fixtureBytes(name));
+    return { asset: readFontAsset(path), license, evidence, source: 'fixture' };
+  });
+  registerFonts(libraryDir, approvals, now);
+  const path = join(libraryDir, 'registry.json');
+  const current = JSON.parse(readFileSync(path));
+  const [variable, fixed] = current.entries;
+  assert.deepEqual(fixed.identity.namedInstances, []);
+  assert.deepEqual(variable.identity.namedInstances, approvals[0].asset.identity.namedInstances);
+  assert.deepEqual(Object.keys(variable.identity.namedInstances[1].coordinates).sort(), ['XTRA', 'YTLC', 'wght']);
+  for (const legacy of [[], [0], [1], [0, 1]]) {
+    const registry = structuredClone(current);
+    for (const index of legacy) delete registry.entries[index].identity.namedInstances;
+    writeFileSync(path, JSON.stringify(registry, null, 2) + '\n');
+    const before = readFileSync(path);
+    const { entries } = readFontLibrary(libraryDir);
+    assert.equal(entries.length, 2);
+    entries.forEach(({ entry, asset, error }, index) => {
+      assert.equal(error, undefined);
+      assert.deepEqual(entry, registry.entries[index]);
+      assert.deepEqual(asset.identity, approvals[index].asset.identity);
+    });
+    assert.deepEqual(readFileSync(path), before);
+    registerFonts(libraryDir, approvals, now);
+    assert.deepEqual(readFileSync(path), before);
+  }
+  const reject = (change, legacy = true) => {
+    const registry = structuredClone(current);
+    const [entry] = registry.entries;
+    if (legacy) delete entry.identity.namedInstances;
+    change(entry, registry);
+    const bytes = Buffer.from(JSON.stringify(registry));
+    writeFileSync(path, bytes);
+    const read = readFontLibrary(libraryDir);
+    assert.ok(read.error || read.entries[0].error, String(change));
+    assert.throws(() => registerFonts(libraryDir, approvals, now));
+    assert.deepEqual(readFileSync(path), bytes);
+  };
+  for (const value of [[], null, {}, 'invalid']) reject(e => { e.identity.namedInstances = value; }, false);
+  reject(e => { e.identity.namedInstances[1].coordinates.XTRA++; }, false);
+  reject(e => { e.identity.namedInstances[1].subfamilyName = 'Forged'; }, false);
+  for (const value of [null, [], {}, 'invalid']) reject(e => { e.identity = value; });
+  reject(e => { delete e.identity.instances; });
+  reject(e => { e.identity.axes.YTLC.default++; });
+  reject(e => { e.identity.extra = true; });
+  reject(e => { e.file = '../escape.ttf'; });
+  reject(e => { e.licenseFile = '../escape.txt'; });
+  reject(e => { e.license = 'personal use only'; });
+  reject(e => { e.licenseStatus = 'pending'; });
+  reject(e => { e.source = ' '; });
+  reject((e, registry) => { registry.version = 2; });
+  reject(e => { e.identity.sha256 = '0'.repeat(64); });
+  const badDigest = structuredClone(current);
+  delete badDigest.entries[0].identity.namedInstances;
+  badDigest.entries[0].sha256 = '0'.repeat(64);
+  badDigest.entries[0].licenseFile = 'licenses/' + '0'.repeat(64) + '.txt';
+  writeFileSync(path, JSON.stringify(badDigest));
+  assert.match(readFontLibrary(libraryDir).entries[0].error, /登记与真实字体不一致/);
+  writeFileSync(join(libraryDir, variable.licenseFile), 'changed');
+  reject(() => {});
+  writeFileSync(join(libraryDir, variable.licenseFile), license);
+  writeFileSync(join(libraryDir, variable.file), Buffer.concat([approvals[0].asset.bytes, Buffer.of(0)]));
+  reject(() => {});
+  const broken = Buffer.from(approvals[0].asset.bytes);
+  broken.writeUInt16BE(0, inspectFontStructure(broken).tables.fvar.offset + 10);
+  writeFileSync(join(libraryDir, variable.file), broken);
+  assert.match(readFontLibrary(libraryDir).entries[0].error, /轴或容器无效/);
+});
+
+test('未决候选的指纹仍绑定完整 identity，旧指纹与伪造指纹不能确认', (context) => {
+  const { input, libraryDir } = fixture(context);
+  const [card] = discoverFonts(input).questions;
+  assert.equal(fingerprintOf(card), card.fingerprint);
+  const old = structuredClone(card);
+  delete old.options[0].identity.namedInstances;
+  assert.notEqual(fingerprintOf(old), card.fingerprint);
+  for (const fingerprint of [fingerprintOf(old), '0'.repeat(64)]) {
+    assert.throws(() => applyAnswers({ ...input, config: {}, questions: [{ ...card, id: 'F1' }],
+      answers: [{ id: 'F1', fingerprint, value: { confirmed: [{ id: card.options[0].id, license, evidence }] } }], now }), /指纹已过期/);
+    assert.equal(existsSync(join(libraryDir, 'registry.json')), false);
+  }
 });
