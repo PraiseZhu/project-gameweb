@@ -11,7 +11,8 @@ const pageRef = (id) => ({ id, scope: 'page' });
 const setScope = 'component-set:cs-1';
 const link = (tail) => ({ type: 'open-link', url: 'https://demo.public/' + tail });
 
-function makeFixture({ variants = ['a', 'b'], indicator = true, controls = false, bottomBtn = false, hostBox = box(0, 0, 400, 400), bottomBox = box(80, 80, 140, 80), panelImage = false, overlapPeerBtn = false, wrapInGrp = false, panelSwitch = true, variantScroll = false, lateInteractive = false, tabBound = false, bottomAtSection = false, skippedWrapper = false, panelDataLink = false, lateOverlap = null } = {}) {
+function makeFixture({ variants = ['a', 'b'], indicator = true, controls = false, bottomBtn = false, hostBox = box(0, 0, 400, 400), bottomBox = box(80, 80, 140, 80), panelImage = false, overlapPeerBtn = false, wrapInGrp = false, panelSwitch = true, variantScroll = false, lateInteractive = false, tabBound = false, bottomAtSection = false, skippedWrapper = false, panelDataLink = false, lateOverlap = null,
+  nestedImage = false, indicatorY = null, fullImage = false, childLink = false } = {}) {
   const secBox = box(0, 0, 750, 1600);
   const section = {
     id: 'sec-1', scope: 'page', type: 'FRAME', role: 'sec', label: '1', name: 'sec/1', status: 'determined',
@@ -95,7 +96,7 @@ function makeFixture({ variants = ['a', 'b'], indicator = true, controls = false
       ['1', '2'].forEach((segment, index) => {
         const id = 'ind-' + value + '-' + segment;
         const selected = variants.length === 1 && index === 0;
-        const b = box(index * 100, 0, 80, 40);
+        const b = box((indicatorY == null ? 0 : hostBox.w / 2 - 90) + index * 100, indicatorY ?? 0, 80, 40);
         addChild({
           id, role: 'ind', type: selected ? 'VECTOR' : 'FRAME', name: selected ? 'ind-selected' : 'ind-idle-' + index,
           box: b, parentBox: b, pageBox: b,
@@ -122,11 +123,20 @@ function makeFixture({ variants = ['a', 'b'], indicator = true, controls = false
     }
     let imageBox = null;
     if (panelImage) {
-      imageBox = box(Math.max(0, (hostBox.w - 200) / 2), Math.max(0, (hostBox.h - 200) / 2), 200, 200);
+      imageBox = fullImage ? rootBox : box(Math.max(0, (hostBox.w - 200) / 2), Math.max(0, (hostBox.h - 200) / 2), 200, 200);
       const id = 'panel-image-' + value;
+      const wrapper = 'image-wrapper-' + value;
+      if (nestedImage) {
+        addChild({ id: wrapper, role: 'img', type: 'FRAME', name: 'img/wrapper',
+          box: imageBox, parentBox: imageBox, pageBox: imageBox });
+        assets.push({ end: 'mobile', nodeId: wrapper, path: 'assets/wrapper-' + value + '.webp',
+          box: imageBox, width: imageBox.w, height: imageBox.h });
+      }
       addChild({
         id, role: 'img', type: 'RECTANGLE', name: 'img/demo',
         box: imageBox, parentBox: imageBox, pageBox: imageBox,
+        ...(nestedImage && { parentId: wrapper, ancestorIds: ['cs-1', rootId, wrapper],
+          parentBox: box(0, 0, imageBox.w, imageBox.h) }),
       });
       assets.push({
         end: 'mobile', nodeId: id, path: 'assets/demo-' + value + '.webp', box: imageBox, width: 200, height: 200,
@@ -139,11 +149,13 @@ function makeFixture({ variants = ['a', 'b'], indicator = true, controls = false
         box: imageBox, parentBox: imageBox, pageBox: imageBox,
       });
     }
-    if (panelImage && panelDataLink) {
+    if (panelImage && (panelDataLink || childLink)) {
       const id = 'panel-link-' + value;
       addChild({
         id, role: 'copy', type: 'FRAME', name: 'copy/panel-link',
         box: imageBox, parentBox: imageBox, pageBox: imageBox,
+        ...(childLink && { parentId: 'panel-image-' + value, ancestorIds: ['cs-1', rootId, 'panel-image-' + value],
+          box: box(20, 20, 30, 30), parentBox: box(20 - imageBox.x, 20 - imageBox.y, 30, 30) }),
       });
       indicatorRows.push({
         end: 'mobile', kind: 'panel-data', status: 'determined',
@@ -718,4 +730,52 @@ test('issue #318: late-promoted variant-action and tab-bound buttons win over ov
       } finally { await page.close(); }
     }
   } finally { await browser.close(); }
+});
+
+const dragFixture = { hostBox: box(0, 0, 750, 1600), panelImage: true, indicatorY: 870 };
+
+test('issue #322: bottom indicators leave a draggable center and pass-through whitespace', { skip: skipWithoutPlaywright() }, async () => {
+  const { browser } = await launchChromium();
+  try {
+    for (const nestedImage of [false, true]) {
+      const { built } = buildFixture({ ...dragFixture, nestedImage });
+      const page = await browser.newPage({ viewport: { width: 390, height: 800 }, reducedMotion: 'reduce' });
+      await page.setContent(inlinePage(built));
+      for (const file of ['js/config.js', 'js/main.js']) await page.addScriptTag({ content: built.files[file] });
+      const selector = (key) => '#' + domId(built, key);
+      const panel = selector('var-cs-1-a');
+      const center = await centerOf(page, panel);
+      const image = selector('panel-image-a');
+      assert.equal(await page.locator(image).evaluate((el) => getComputedStyle(el).pointerEvents), 'none');
+      assert.equal(await page.evaluate(({ center, panel }) => {
+        const hit = document.elementFromPoint(center.x, center.y);
+        return document.querySelector(panel).contains(hit) && !document.elementFromPoint(20, 40)?.closest('[data-carousel]');
+      }, { center, panel }), true);
+      await page.mouse.move(center.x, center.y);
+      await page.mouse.down();
+      await page.mouse.move(center.x - 80, center.y, { steps: 4 });
+      await page.mouse.up();
+      await page.locator(selector('var-cs-1-b')).waitFor({ state: 'visible', timeout: 2000 });
+      // The runtime suppresses the click immediately following a drag for 350 ms.
+      await page.waitForTimeout(370);
+      const dot = await centerOf(page, selector('ind-b-1'));
+      await page.mouse.click(dot.x, dot.y);
+      await page.locator(panel).waitFor({ state: 'visible', timeout: 2000 });
+      await page.close();
+    }
+  } finally { await browser.close(); }
+});
+
+test('issue #322: only independent indicators below center permit a restricted drag surface', () => {
+  for (const options of [{ overlapPeerBtn: true }, { panelDataLink: true }, { childLink: true },
+    { bottomBtn: true, wrapInGrp: true, bottomAtSection: true, bottomBox: box(300, 880, 40, 10) },
+    { fullImage: true }, { indicatorY: 790 }, { hostBox: box(0, 0, 400, 400), indicatorY: 270 }]) {
+    const { built } = buildFixture({ ...dragFixture, ...options });
+    const css = layoutCss(built);
+    const id = domId(built, 'panel-image-a');
+    assert.ok(!css.includes('.' + id + '::after'), JSON.stringify(options));
+    assert.match(ruleBody(css, id), /pointer-events:none/);
+  }
+  const { built } = buildFixture({ ...dragFixture, nestedImage: true, indicatorY: null });
+  assert.match(ruleBody(layoutCss(built), domId(built, 'panel-image-a')), /pointer-events:auto/);
 });

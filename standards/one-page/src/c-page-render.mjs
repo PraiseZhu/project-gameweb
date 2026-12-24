@@ -1476,14 +1476,43 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
             { roleHint: peer.role === 'copy' ? 'text' : peer.role === 'img' ? 'image' : null });
           return pb?.field?.target === 'link';
         };
-        const overlapsPanelInteractive = panelPeers.some((peer) => {
-          if (peer === node || ref(peer) === ref(placement.root)) return false;
-          if (!(isInteractiveLike(peer, placement.root) || isPanelDynamicLink(peer))) return false;
-          const peerPageBox = peer.box?.w > 0 && peer.box?.h > 0
-            ? instancePageBox(peer, placement.root, placement.owner, originOf) : peer.pageBox;
-          return boxesOverlap(nodePageBox, peerPageBox);
-        });
-        if (!fullPanelImage && !overlapsLowerBtn && !overlapsPanelInteractive) pointerEvents = 'auto';
+        const hasInstanceAction = (peer) => {
+          const source = placement.sources?.get(peer.id);
+          return (source && (selfInteractive(source) || confirmed('language-action', source)))
+            || declaredStateField(peer, placement)?.target === 'link';
+        };
+        const panelControls = panelPeers.filter((peer) => ref(peer) !== ref(placement.root)
+          && (isInteractiveLike(peer, placement.root) || isPanelDynamicLink(peer) || hasInstanceAction(peer)));
+        const controlBoxes = panelControls.filter((peer) => peer !== node).map((peer) => ({
+          peer, box: peer.box?.w > 0 && peer.box?.h > 0
+            ? instancePageBox(peer, placement.root, placement.owner, originOf) : peer.pageBox,
+        }));
+        const overlaps = controlBoxes.filter(({ box }) => boxesOverlap(nodePageBox, box));
+        if (!fullPanelImage && !overlapsLowerBtn && !overlaps.length) pointerEvents = 'auto';
+        // Keep the whole image passive. Only the space above independent paging controls can start a drag.
+        else if (placement.passThrough && decorativeImg && !fullPanelImage && !overlapsLowerBtn && overlaps.length
+          && !panelControls.some((peer) => ref(peer) === ref(node) || peer.ancestorIds?.includes(node.id))
+          && overlaps.every(({ peer }) => {
+            const indicator = confirmed('indicator', peer);
+            return peer.role === 'ind' && indicator?.mode === 'interactive' && ref(indicator.owner) === ref(placement.owner)
+              && !selfInteractive(peer) && !isPanelDynamicLink(peer) && !hasInstanceAction(peer)
+              && !variantActionInteractive(peer) && !tabBoundInteractive(peer) && !node.ancestorIds?.includes(peer.id);
+          })) {
+          const { x, y, w, h } = nodePageBox;
+          const left = Math.max(x, ownerBox.x);
+          const top = Math.max(y, ownerBox.y);
+          const right = Math.min(x + w, ownerBox.x + ownerBox.w);
+          const bottom = Math.min(y + h, ownerBox.y + ownerBox.h, ...overlaps.map(({ box }) => box.y));
+          const centerX = ownerBox.x + ownerBox.w / 2;
+          const centerY = ownerBox.y + ownerBox.h / 2;
+          const region = { x: left, y: top, w: right - left, h: bottom - top };
+          if (left <= centerX && centerX < right && top <= centerY && centerY < bottom
+            && !controlBoxes.some(({ box }) => boxesOverlap(region, box))) {
+            const inset = [(top - y) / h, (x + w - right) / w, (y + h - bottom) / h, (left - x) / w]
+              .map((fraction) => fraction * 100 + '%').join(' ');
+            layouts[end].push('.' + id + '::after{content:"";position:absolute;inset:' + inset + ';pointer-events:auto}\n');
+          }
+        }
       }
       const ruleIndex = layouts[end].length;
       layouts[end].push(rule(node, parent, id, index, family, asset, cover, children, (section ?? parent)?.box ?? {}, decorativeImg, fixUnit,
@@ -2061,7 +2090,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           const sources = variant ? instanceSources(node,variantRoot,variant.nodes) : new Map();
           const vBody = vChildren.map((child, order) => render(child, variantRoot, order, section, suffix,
             panelCtx ? { bindings: panelCtx, ...(vIndex === 0 ? { embeddedMap: embeddedTabDomByPanel } : {}) } : null,
-            panelTrace.panelState ? { root:variantRoot, owner:node, panel:panelTrace, sources, variantNodes: variant?.nodes ?? [] } : null, null, fixUnit, chain)).join('');
+            panelTrace.panelState ? { root:variantRoot, owner:node, panel:panelTrace, passThrough:layoutSwitchContainer, sources, variantNodes: variant?.nodes ?? [] } : null, null, fixUnit, chain)).join('');
           const isTabPanel = tabBindings.some((item) => item.end === end && ref(item.panel) === ref(variantRoot));
           return '<div' + attr('id', panelId) + attr('class', 'module ' + panelId) + (isTabPanel ? ' role="tabpanel"' + motionAttrs(tabChangeMotion) : '')
             + ' data-carousel-item' + attr('data-item-key', groupKey(variantRoot)) + (variantRoot.role === 'scroll' ? ' data-scrollable' : '')

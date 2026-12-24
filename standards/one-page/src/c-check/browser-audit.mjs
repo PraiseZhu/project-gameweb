@@ -278,14 +278,33 @@ export async function liveTextProof(page, context, screen, meta) {
   } finally { await session.detach(); }
 }
 
-export async function hitTarget(page, selector) {
-  return page.locator(selector).evaluate((node) => {
+export async function hitTarget(page, selector, { d10Link = false } = {}) {
+  return page.locator(selector).evaluate((node, allowLinkProbe) => {
     const box = node.getBoundingClientRect();
-    const x = (Math.max(box.left, 0) + Math.min(box.right, innerWidth)) / 2;
-    const y = (Math.max(box.top, 0) + Math.min(box.bottom, innerHeight)) / 2;
+    const left = Math.max(box.left, 0), right = Math.min(box.right, innerWidth);
+    const top = Math.max(box.top, 0), bottom = Math.min(box.bottom, innerHeight);
+    const x = (left + right) / 2, y = (top + bottom) / 2;
     const hit = document.elementFromPoint(x, y);
-    return { x, y, hit: hit?.id || hit?.tagName || null, ok: node.contains(hit) && !node.closest('[inert],[hidden]') };
-  });
+    const center = { x, y, hit: hit?.id || hit?.tagName || null, ok: node.contains(hit) && !node.closest('[inert],[hidden]') };
+    if (!allowLinkProbe) return center;
+
+    const available = (el) => !el.closest('[inert],[hidden],[aria-hidden="true"],[disabled],:disabled,[aria-disabled="true"]')
+      && el.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+    if (left >= right || top >= bottom || !available(node)) return { ...center, ok: false };
+    if (center.ok) return center;
+    const control = hit?.closest('button,a[href],[role="button"],[data-action]');
+    if (!control || control.contains(node) || !available(control) || !available(hit)
+      || (!control.matches('button,a[href],[role="button"]') && !window.OnePageConfig?.actions?.[control.id]?.type)
+      || ['[data-screen]', '[data-carousel-item]', '[role="tabpanel"]'].some((scope) => control.closest(scope) !== node.closest(scope))) {
+      return center;
+    }
+    for (const [fx, fy] of [[.25,.5], [.75,.5], [.5,.25], [.5,.75], [.25,.25], [.75,.25], [.25,.75], [.75,.75]]) {
+      const px = left + (right - left) * fx, py = top + (bottom - top) * fy;
+      const candidate = document.elementFromPoint(px, py);
+      if (node.contains(candidate)) return { x: px, y: py, hit: candidate.id || candidate.tagName, ok: true };
+    }
+    return center;
+  }, d10Link);
 }
 
 const screenSelector = (end) => '[data-device="' + end + '"] [data-screen]';
@@ -696,8 +715,8 @@ async function auditNavDialog(page,target,allVisible) {
 export async function interactionChecks(page, meta, end, screen, config, add) {
   const active = async (id) => await page.locator(idSelector(id)).count() === 1 && await page.locator(idSelector(id)).evaluate((node) =>
     node.checkVisibility() && !node.closest('[inert],[hidden]'));
-  const click = async (id) => {
-    const hit = await hitTarget(page, idSelector(id));
+  const click = async (id, options) => {
+    const hit = await hitTarget(page, idSelector(id), options);
     if (hit.ok) await page.mouse.click(hit.x, hit.y);
     return hit.ok;
   };
@@ -924,7 +943,7 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
       const faces = node ? [...node.children].filter((child) => child.hasAttribute('data-variant-value')) : [];
       return { state: node?.dataset.state ?? null, faces: faces.map((child) => child.dataset.variantValue) };
     }), action.targets ?? [action.target]) : null;
-    const clicked = await click(id);
+    const clicked = await click(id, action.type === 'open-link' ? { d10Link: true } : undefined);
     if (action.type === 'copy-text') {
       const copied = clicked && await page.waitForFunction(async (value) => await navigator.clipboard.readText() === String(value), action.value,
         { timeout: 1500 }).then(() => true, () => false);
@@ -3709,7 +3728,7 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
               if (screen) await showScreen(linkPage, end, screen.domId);
               const node = linkPage.locator(idSelector(id));
               if (!await node.isVisible() || await node.evaluate((element) => Boolean(element.closest('[inert],[hidden]')))) continue;
-              const hit = await hitTarget(linkPage, idSelector(id));
+              const hit = await hitTarget(linkPage, idSelector(id), { d10Link: true });
               const oldCount = await linkPage.evaluate(() => window.c3Opened.length);
               if (hit.ok) await linkPage.mouse.click(hit.x, hit.y);
               const opens = await linkPage.evaluate((index) => window.c3Opened.slice(index), oldCount);
