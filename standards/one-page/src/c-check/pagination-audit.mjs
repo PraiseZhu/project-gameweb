@@ -122,8 +122,16 @@ export async function activateCarouselPanel(page, ownerId, targetPanelId, config
       const hit = document.elementFromPoint(x, y);
       if (node.contains(hit)) return { ok: true, x, y };
       // 指示条节点被样式标为 pointer-events:none 时，真实指针落在其宿主上；
-      // 经节点自身派发 click 仍走运行时同一点击入口（面板可见性核验不替代命中审计）。
-      if (getComputedStyle(node).pointerEvents === 'none') {
+      // 仅当无弹层遮挡且命中点仍在该 owner 轮播/指示器容器内（非无关覆盖物）时，
+      // 才经节点自身派发 click 走运行时同一点击入口。
+      const carousel = document.getElementById(ownerId);
+      const indicatorHost = node.closest('[data-ind-for]');
+      const related = (element) => Boolean(element && (
+        (carousel && (carousel === element || carousel.contains(element) || element.contains(carousel)))
+        || (indicatorHost && (indicatorHost === element || indicatorHost.contains(element)))
+      ));
+      if (getComputedStyle(node).pointerEvents === 'none'
+        && !document.querySelector('[data-overlay]:not([hidden])') && related(hit)) {
         node.click();
         return { ok: true, dispatched: true };
       }

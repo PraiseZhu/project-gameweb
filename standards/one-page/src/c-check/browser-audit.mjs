@@ -158,8 +158,8 @@ export function isTextInkOutside(ink, box, { fontSize = 0, lineHeight = 0 } = {}
   const boxH = box[3] - box[1];
   const inkH = ink[3] - ink[1];
   const lineDelta = Math.max(0, lineHeight - boxH);
-  const vSideTol = Math.max(4, Math.ceil(Math.max(fontSize * 0.3, lineDelta)));
-  const vHeightTol = Math.max(8, Math.ceil(Math.max(fontSize * 0.5, lineDelta)));
+  const vSideTol = Math.max(4, Math.ceil(Math.max(fontSize * 0.2, lineDelta)));
+  const vHeightTol = Math.max(8, Math.ceil(Math.max(fontSize * 0.32, lineDelta + 2)));
   return ink[1] < box[1] - vSideTol || ink[3] > box[3] + vSideTol || inkH > boxH + vHeightTol;
 }
 
@@ -867,12 +867,14 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
         const images = [...control.querySelectorAll('img')];
         const baseline = images.filter(imageVisible);
         const had = control.getAttribute('aria-current');
-        control.setAttribute('aria-current', had === 'true' ? 'false' : 'true');
-        const toggled = new Set(images.filter(imageVisible));
-        if (had === null) control.removeAttribute('aria-current');
-        else control.setAttribute('aria-current', had);
-        const changed = images.filter((image) => baseline.includes(image) !== toggled.has(image));
-        artPool = changed.length ? changed : images;
+        try {
+          control.setAttribute('aria-current', had === 'true' ? 'false' : 'true');
+          const toggled = new Set(images.filter(imageVisible));
+          artPool = images.filter((image) => baseline.includes(image) !== toggled.has(image));
+        } finally {
+          if (had === null) control.removeAttribute('aria-current');
+          else control.setAttribute('aria-current', had);
+        }
       }
       const art = artPool.find(imageVisible);
       const peers = [...region.querySelectorAll('[data-nav-control][aria-current=true]')]
@@ -896,9 +898,16 @@ export async function interactionChecks(page, meta, end, screen, config, add) {
       const trigger = page.locator('[data-device="' + end + '"] [role=tab][aria-controls="' + panel + '"]').first();
       if (await trigger.count() && await active(await trigger.getAttribute('id'))) await click(await trigger.getAttribute('id'));
     }
+    let carouselActivated = true;
     for (const item of owner.carouselPanels ?? []) {
-      await activateCarouselPanel(page, item.ownerId, item.panelId, config, hitTarget);
+      if (!await activateCarouselPanel(page, item.ownerId, item.panelId, config, hitTarget)) {
+        add('D08', screen.domId + ':' + id + ':carousel-activate', false,
+          { actionId: id, ownerId: item.ownerId, panelId: item.panelId });
+        carouselActivated = false;
+        break;
+      }
     }
+    if (!carouselActivated) continue;
     if (!await active(id)) continue;
     const order = await page.locator(screenSelector(end)).evaluateAll((nodes) => nodes.filter((node) => !node.hidden).map((node) => node.id));
     const overlayAction = ['open-modal', 'open-menu', 'toggle-menu'].includes(action.type);
@@ -2351,6 +2360,71 @@ export async function readShapeStaticFacts(staticPage, domIds) {
       inHiddenOverlay: Boolean(overlay), inHiddenPanel: Boolean(hiddenPanel) };
   }), domIds);
   return raw.map(classifyShapeStatic);
+}
+
+export function shapeRuntimeGroups(domIds) {
+  const out = new Map();
+  for (const domId of domIds) {
+    const host = document.getElementById(domId);
+    if (!host) continue;
+    // 面板即弹层（menu-panel 自带 data-overlay，不再向上找）；菜单面板用
+    // data-menu 识别，开层必须带真实 opener（运行时对菜单用 opener 定位/标态）。
+    const overlay = host.closest('[data-overlay]');
+    const face = host.closest('[data-variant-value]');
+    const stateHost = face?.closest('[data-state]') ?? null;
+    const menu = overlay?.hasAttribute('data-menu') ?? false;
+    const openerId = menu ? (overlay.id.endsWith('-expanded') ? overlay.id.slice(0, -'-expanded'.length) + '-toggle' : null) : null;
+    // 嵌套宿主链（最外→最内，不含目标面板自身）：菜单可嵌在弹窗里（预约弹窗内
+    // 区号菜单），宿主不开面板的可见性永远为零，开层必须沿链逐层进入。
+    const chain = [];
+    for (let parent = overlay?.parentElement; parent; parent = parent.parentElement) {
+      if (parent.hasAttribute('data-overlay')) chain.unshift(parent.id);
+      if (parent.closest('[data-device]') === parent) break;
+    }
+    const overlayId = overlay?.id ?? '';
+    const screenId = host.closest('[data-screen]')?.id ?? null;
+    const panel = host.closest('[data-carousel-item], [role="tabpanel"]');
+    const hiddenPanel = Boolean(panel && (panel.hidden || panel.inert || panel.closest('[hidden],[inert]')));
+    const panelId = hiddenPanel ? panel?.id ?? null : null;
+    const carouselOwnerId = hiddenPanel ? host.closest('[data-carousel-item]')?.closest('[data-carousel]')?.id ?? null : null;
+    const tabPanelId = hiddenPanel ? host.closest('[role="tabpanel"]')?.id ?? null : null;
+    const key = panelId ? [overlayId, screenId ?? '', panelId].join('::') : overlayId;
+    if (!out.has(key)) out.set(key, []);
+    out.get(key).push({ domId, overlayId,
+      faceValue: face?.dataset.variantValue ?? null,
+      stateHostId: stateHost?.id ?? null,
+      initialState: stateHost?.dataset.state ?? null,
+      screenId, panelId, carouselOwnerId, tabPanelId,
+      menu, openerId, chain,
+      end: host.closest('[data-device]')?.dataset.device ?? 'pc',
+      hostPresent: Boolean(stateHost) });
+  }
+  return [...out.entries()].map(([groupKey, rows]) => ({
+    groupKey, overlayId: rows.find((row) => row.overlayId)?.overlayId ?? rows[0]?.overlayId ?? '', rows }));
+}
+
+export function shapePanelRestoreTarget({ targetEnd, targetPanelId, carouselOwnerId, tabPanelId }) {
+  const root = document.querySelector('[data-device="' + targetEnd + '"]') ?? document;
+  if (tabPanelId) {
+    const trigger = [...root.querySelectorAll('[role="tab"]')]
+      .find((node) => node.getAttribute('aria-controls') === tabPanelId);
+    const group = trigger?.dataset.tabGroup ?? null;
+    const allowed = group === null ? null : new Set([...root.querySelectorAll('[role="tab"]')]
+      .filter((node) => node.dataset.tabGroup === group)
+      .flatMap((node) => (node.getAttribute('aria-controls') ?? '').split(/\s+/).filter(Boolean)));
+    const current = [...root.querySelectorAll('[role="tabpanel"]')]
+      .find((node) => node.id !== targetPanelId
+        && (!allowed || allowed.has(node.id))
+        && node.checkVisibility() && !node.closest('[hidden],[inert]'));
+    return current ? { kind: 'tab', panelId: current.id } : null;
+  }
+  if (carouselOwnerId) {
+    const owner = document.getElementById(carouselOwnerId);
+    const current = [...(owner?.querySelectorAll('[data-carousel-item]') ?? [])]
+      .find((node) => node.id !== targetPanelId && node.checkVisibility() && !node.closest('[hidden],[inert]'));
+    return current ? { kind: 'carousel', ownerId: carouselOwnerId, panelId: current.id } : null;
+  }
+  return null;
 }
 
 export function shapeRuntimeVerdict(facts) {
@@ -4179,49 +4253,17 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
       const endRows = shapeRuntimeRows.filter((item) => item.end === end);
       const { page, context } = await setup(end === 'mobile' ? { width: 375, height: 812 } : { width: 1440, height: 900 });
       try {
-        const rowsByOverlay = await page.evaluate((domIds) => {
-          const out = new Map();
-          for (const domId of domIds) {
-            const host = document.getElementById(domId);
-            if (!host) continue;
-            // 面板即弹层（menu-panel 自带 data-overlay，不再向上找）；菜单面板用
-            // data-menu 识别，开层必须带真实 opener（运行时对菜单用 opener 定位/标态）。
-            const overlay = host.closest('[data-overlay]');
-            const face = host.closest('[data-variant-value]');
-            const stateHost = face?.closest('[data-state]') ?? null;
-            const menu = overlay?.hasAttribute('data-menu') ?? false;
-            const openerId = menu ? (overlay.id.endsWith('-expanded') ? overlay.id.slice(0, -'-expanded'.length) + '-toggle' : null) : null;
-            // 嵌套宿主链（最外→最内，不含目标面板自身）：菜单可嵌在弹窗里（预约弹窗内
-            // 区号菜单），宿主不开面板的可见性永远为零，开层必须沿链逐层进入。
-            const chain = [];
-            for (let host = overlay?.parentElement; host; host = host.parentElement) {
-              if (host.hasAttribute('data-overlay')) chain.unshift(host.id);
-              if (host.closest('[data-device]') === host) break;
-            }
-            const overlayId = overlay?.id ?? '';
-            const screenId = host.closest('[data-screen]')?.id ?? null;
-            const panel = host.closest('[data-carousel-item], [role="tabpanel"]');
-            const panelId = panel?.id ?? null;
-            const carouselOwnerId = host.closest('[data-carousel-item]')?.closest('[data-carousel]')?.id ?? null;
-            const tabPanelId = host.closest('[role="tabpanel"]')?.id ?? null;
-            const key = panelId ? [overlayId, screenId ?? '', panelId].join('::') : overlayId;
-            if (!out.has(key)) out.set(key, []);
-            out.get(key).push({ domId, overlayId,
-              faceValue: face?.dataset.variantValue ?? null,
-              stateHostId: stateHost?.id ?? null,
-              initialState: stateHost?.dataset.state ?? null,
-              screenId, panelId, carouselOwnerId, tabPanelId,
-              menu, openerId, chain,
-              end: host.closest('[data-device]')?.dataset.device ?? 'pc',
-              hostPresent: Boolean(stateHost) });
-          }
-          return [...out.entries()].map(([groupKey, rows]) => ({
-            groupKey, overlayId: rows.find((row) => row.overlayId)?.overlayId ?? rows[0]?.overlayId ?? '', rows }));
-        }, endRows.map((item) => item.domId));
+        const rowsByOverlay = await page.evaluate(shapeRuntimeGroups, endRows.map((item) => item.domId));
         const runtimeResults = new Map();
         let currentScreen = await page.evaluate((targetEnd) =>
           document.querySelector('[data-device="' + targetEnd + '"] [data-screen].is-current')?.id ?? null, end).catch(() => null);
+        const initialScreen = currentScreen;
         for (const group of rowsByOverlay) {
+          const groupScreenId = group.rows.find((row) => row.screenId)?.screenId ?? null;
+          if (!groupScreenId && initialScreen && currentScreen !== initialScreen) {
+            await showScreen(page, end, initialScreen);
+            currentScreen = initialScreen;
+          }
           // 无弹层分组：行只需要变体状态/隐藏面板进入（宿主就在常显页面里），直接在当前页量；
           // 既没有弹层也没有状态宿主/面板宿主的行属于静态层漏收集，入账失败并给出诊断。
           let opened = true;
@@ -4252,21 +4294,8 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
               await showScreen(page, end, panelRow.screenId);
               currentScreen = panelRow.screenId;
             }
-            panelRestore = await page.evaluate(({ targetEnd, targetPanelId, carouselOwnerId, tabPanelId }) => {
-              const root = document.querySelector('[data-device="' + targetEnd + '"]') ?? document;
-              if (tabPanelId) {
-                const current = [...root.querySelectorAll('[role="tabpanel"]')]
-                  .find((node) => node.id !== targetPanelId && node.checkVisibility() && !node.closest('[hidden],[inert]'));
-                return current ? { kind: 'tab', panelId: current.id } : null;
-              }
-              if (carouselOwnerId) {
-                const owner = document.getElementById(carouselOwnerId);
-                const current = [...(owner?.querySelectorAll('[data-carousel-item]') ?? [])]
-                  .find((node) => node.id !== targetPanelId && node.checkVisibility() && !node.closest('[hidden],[inert]'));
-                return current ? { kind: 'carousel', ownerId: carouselOwnerId, panelId: current.id } : null;
-              }
-              return null;
-            }, { targetEnd: end, targetPanelId: panelId, carouselOwnerId: panelRow.carouselOwnerId, tabPanelId: panelRow.tabPanelId });
+            panelRestore = await page.evaluate(shapePanelRestoreTarget,
+              { targetEnd: end, targetPanelId: panelId, carouselOwnerId: panelRow.carouselOwnerId, tabPanelId: panelRow.tabPanelId });
             if (panelRow.tabPanelId) {
               const shown = await page.evaluate((id) => {
                 const node = document.getElementById(id);
@@ -4402,6 +4431,10 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
           }
           // 关闭弹层，避免影响其它分组的上下文。
           await page.keyboard.press('Escape').catch(() => {});
+          if (initialScreen && currentScreen !== initialScreen) {
+            await showScreen(page, end, initialScreen);
+            currentScreen = initialScreen;
+          }
         }
         // 合并出账：静态部分（存在/svg/初始态一致）+ 运行时状态实测 共同构成结论。
         for (const item of endRows) {
