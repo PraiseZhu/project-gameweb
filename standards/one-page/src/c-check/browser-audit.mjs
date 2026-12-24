@@ -2800,6 +2800,7 @@ export async function collectRotationClaimDomFacts(page, claims = []) {
   return page.evaluate((items) => {
     const idCounts = new Map();
     for (const node of document.querySelectorAll('[id]')) idCounts.set(node.id, (idCounts.get(node.id) ?? 0) + 1);
+    const visibilityProbeByHost = new Map();
     return items.map((claim) => {
       const node = document.getElementById(claim.domId);
       const container = claim.containerId ? document.getElementById(claim.containerId) : null;
@@ -2832,8 +2833,29 @@ export async function collectRotationClaimDomFacts(page, claims = []) {
           const style = getComputedStyle(element);
           return !element.closest('[hidden]') && style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) > 0;
         };
-        const faceFacts = directFaces.map((child) => {
-          const style = getComputedStyle(child);
+        const hostVisibility = hostEl ? getComputedStyle(hostEl).visibility : null;
+        const directFaceStyles = directFaces.map((child) => getComputedStyle(child));
+        let visibilityProbe = null;
+        if (hostEl && ['hidden', 'collapse'].includes(hostVisibility)
+          && directFaceStyles.some((style) => ['hidden', 'collapse'].includes(style.visibility))) {
+          // 继承 visibility 的歧义情形：仅在直接宿主上临时 visibility:visible!important 一次，
+          // 读取 face 自身规则下的 computed visibility；原各面 facts 保持未改动，finally 恢复宿主原 style 属性。
+          if (!visibilityProbeByHost.has(hostEl)) {
+            const originalHostStyle = hostEl.getAttribute('style');
+            const readings = new Map();
+            try {
+              hostEl.style.setProperty('visibility', 'visible', 'important');
+              for (const child of directFaces) readings.set(child, getComputedStyle(child).visibility);
+            } finally {
+              if (originalHostStyle === null) hostEl.removeAttribute('style');
+              else hostEl.setAttribute('style', originalHostStyle);
+            }
+            visibilityProbeByHost.set(hostEl, readings);
+          }
+          visibilityProbe = visibilityProbeByHost.get(hostEl);
+        }
+        const faceFacts = directFaces.map((child, index) => {
+          const style = directFaceStyles[index];
           return {
             value: child.getAttribute('data-variant-value'),
             hidden: child.hasAttribute('hidden'),
@@ -2842,6 +2864,7 @@ export async function collectRotationClaimDomFacts(page, claims = []) {
             visibility: style.visibility,
             opacity: Number.parseFloat(style.opacity),
             visible: isVisible(child),
+            ...(visibilityProbe?.has(child) ? { ownVisibility: visibilityProbe.get(child) } : {}),
           };
         });
         const faceStyle = face ? getComputedStyle(face) : null;
@@ -2850,6 +2873,7 @@ export async function collectRotationClaimDomFacts(page, claims = []) {
           hostStateHostAttr: hostEl?.getAttribute('data-state-host') ?? null,
           hostStateValue: hostEl?.getAttribute('data-state') ?? null,
           hostVisible: isVisible(hostEl),
+          hostVisibility,
           faces: faceFacts,
           faceExists: Boolean(face), faceValue: face?.getAttribute('data-variant-value') ?? null,
           faceDirect: Boolean(face && faceParent === hostEl), insideFace,
@@ -2941,9 +2965,22 @@ export function judgeRotationInstanceClaims({ model, checks = [], domFacts = [] 
           if (isActive) {
             if (face.hidden || face.inert) { faceSemanticFailure = 'state-active-face-attributes'; break; }
             if (face.display === 'none') { faceSemanticFailure = 'state-active-face-display'; break; }
-            if (state.hostVisible !== false && (face.visibility === 'hidden'
-              || (Number.isFinite(face.opacity) && face.opacity <= 0))) {
+            // opacity 不继承：无论宿主/祖先是否可见，活动面自身有限 opacity<=0 一律拒绝。
+            if (Number.isFinite(face.opacity) && face.opacity <= 0) {
               faceSemanticFailure = 'state-active-face-display'; break;
+            }
+            if (face.visibility === 'hidden' || face.visibility === 'collapse') {
+              const hostVisibility = typeof state.hostVisibility === 'string' ? state.hostVisibility : null;
+              if (state.hostVisible !== false) {
+                faceSemanticFailure = 'state-active-face-display'; break;
+              }
+              if (hostVisibility !== null && !['hidden', 'collapse'].includes(hostVisibility)) {
+                faceSemanticFailure = 'state-active-face-display'; break;
+              }
+              if (hostVisibility !== null && ['hidden', 'collapse'].includes(hostVisibility)
+                && (face.ownVisibility === 'hidden' || face.ownVisibility === 'collapse')) {
+                faceSemanticFailure = 'state-active-face-display'; break;
+              }
             }
             if (state.hostVisible !== false && face.visible !== true) {
               faceSemanticFailure = 'state-active-face-invisible'; break;

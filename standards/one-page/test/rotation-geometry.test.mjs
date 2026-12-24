@@ -3363,3 +3363,371 @@ test('state 嵌套外层旋转子0 Chromium 实测：page/modal 四角、隔离�
     });
   }
 });
+
+function stateSemanticFixtureFacts(model, mutate = null) {
+  const checks = model.claims.map((claim) => {
+    const expected = model.byDom.get(claim.domId);
+    return { id: claim.domId, matches: 1, geometry: {
+      localSize: { w: expected.size.w, h: expected.size.h }, linear: { ...expected.linear },
+      corners: expected.corners.map((point) => ({ ...point })), originKind: expected.originKind,
+      sectionId: expected.screenDomId, modalId: expected.modalDomId ?? null, visible: true,
+    } };
+  });
+  const domFacts = model.claims.map((claim) => ({
+    domId: claim.domId, exists: true, count: 1, state: {
+      hostExists: true, hostCount: 1, hostId: claim.ownerDomId,
+      hostStateHostAttr: claim.stateHostAttr, hostStateValue: 'on', hostVisible: false,
+      hostVisibility: 'visible',
+      faceExists: true, faceValue: claim.stateFaceValue, faceDirect: true, insideFace: true,
+      nearestHostId: claim.ownerDomId, matchingFaceCount: 1,
+      faceHidden: claim.stateFaceValue !== 'on', faceInert: claim.stateFaceValue !== 'on',
+      faces: [
+        { value: 'on', hidden: false, inert: false, display: 'grid', visibility: 'visible', opacity: 1, visible: false },
+        { value: 'off', hidden: true, inert: true, display: 'none', visibility: 'visible', opacity: 1, visible: false },
+      ],
+    },
+  }));
+  if (mutate) mutate(domFacts);
+  return { checks, domFacts };
+}
+
+test('修前反例4b 隐藏宿主活动面 opacity:0 必须具名拒绝', () => {
+  const viewport = { width: 750, height: 1624 };
+  const fixture = makeStateFixture({ withMirror: true });
+  const built = buildPage({ baseLanguage: 'cn', ends: ['mobile'], manifest: { fonts: [font], assets: [] }, pairing: {},
+    inventories: { mobile: fixture.inventory } });
+  const model = buildRotationExpectations({ inventory: fixture.inventory, end: 'mobile',
+    metaNodes: built.trace.nodes, assets: [], viewport, baseLanguage: 'cn' });
+  assert.deepEqual(model.issues, []);
+  assert.equal(model.claims.length, 2);
+  const facts = stateSemanticFixtureFacts(model, (list) => {
+    for (const fact of list) fact.state.faces[0].opacity = 0;
+  });
+  const verdict = judgeRotationInstanceClaims({ model, ...facts });
+  assert.equal(verdict.validPageKeys.size, 0);
+  assert.ok(verdict.failures.some((item) => item.reason === 'state-active-face-display'), JSON.stringify(verdict.failures));
+});
+
+test('修前反例4b 隐藏宿主活动面 visibility:hidden 必须具名拒绝', () => {
+  const viewport = { width: 750, height: 1624 };
+  const fixture = makeStateFixture({ withMirror: true });
+  const built = buildPage({ baseLanguage: 'cn', ends: ['mobile'], manifest: { fonts: [font], assets: [] }, pairing: {},
+    inventories: { mobile: fixture.inventory } });
+  const model = buildRotationExpectations({ inventory: fixture.inventory, end: 'mobile',
+    metaNodes: built.trace.nodes, assets: [], viewport, baseLanguage: 'cn' });
+  assert.deepEqual(model.issues, []);
+  assert.equal(model.claims.length, 2);
+  const facts = stateSemanticFixtureFacts(model, (list) => {
+    for (const fact of list) {
+      fact.state.faces[0].opacity = 1;
+      fact.state.faces[0].visibility = 'hidden';
+    }
+  });
+  const verdict = judgeRotationInstanceClaims({ model, ...facts });
+  assert.equal(verdict.validPageKeys.size, 0);
+  assert.ok(verdict.failures.some((item) => item.reason === 'state-active-face-display'), JSON.stringify(verdict.failures));
+});
+
+test('state 宿主新语义纯 Node 正反例：opacity 不继承/visibility 继承与显式叠加', () => {
+  const viewport = { width: 750, height: 1624 };
+  const fixture = makeStateFixture({ withMirror: true });
+  const built = buildPage({ baseLanguage: 'cn', ends: ['mobile'], manifest: { fonts: [font], assets: [] }, pairing: {},
+    inventories: { mobile: fixture.inventory } });
+  const model = buildRotationExpectations({ inventory: fixture.inventory, end: 'mobile',
+    metaNodes: built.trace.nodes, assets: [], viewport, baseLanguage: 'cn' });
+  assert.deepEqual(model.issues, []);
+  // 隐藏祖先/宿主 opacity:0 但活动面自身 opacity:1 合法
+  const hostOpacity = judgeRotationInstanceClaims({ model, ...stateSemanticFixtureFacts(model, (list) => {
+    for (const fact of list) {
+      fact.state.hostVisible = false;
+      fact.state.hostVisibility = 'visible';
+      fact.state.faces[0] = { ...fact.state.faces[0], opacity: 1, visibility: 'visible', visible: false };
+    }
+  }) });
+  assert.deepEqual(hostOpacity.failures, []);
+  assert.equal(hostOpacity.validPageKeys.size, 2);
+  // 纯继承 visibility:hidden（隐藏宿主+面继承 hidden，宿主可见化后 face 自身为 visible）合法
+  const inherited = judgeRotationInstanceClaims({ model, ...stateSemanticFixtureFacts(model, (list) => {
+    for (const fact of list) {
+      fact.state.hostVisible = false;
+      fact.state.hostVisibility = 'hidden';
+      fact.state.faces[0] = { ...fact.state.faces[0], opacity: 1, visibility: 'hidden', ownVisibility: 'visible', visible: false };
+      fact.state.faces[1] = { ...fact.state.faces[1], visibility: 'hidden', ownVisibility: 'visible' };
+    }
+  }) });
+  assert.deepEqual(inherited.failures, []);
+  assert.equal(inherited.validPageKeys.size, 2);
+  // 旧 facts 无新增可选字段（ownVisibility 缺省）不因继承 hidden 误判
+  const legacyNoOwn = judgeRotationInstanceClaims({ model, ...stateSemanticFixtureFacts(model, (list) => {
+    for (const fact of list) {
+      fact.state.hostVisible = false;
+      fact.state.hostVisibility = 'hidden';
+      fact.state.faces[0] = { ...fact.state.faces[0], opacity: 1, visibility: 'hidden', visible: false };
+    }
+  }) });
+  assert.deepEqual(legacyNoOwn.failures, []);
+  // 显式隐藏叠继承隐藏：活动面自身规则仍 hidden -> 具名拒绝
+  const explicitOverInherited = judgeRotationInstanceClaims({ model, ...stateSemanticFixtureFacts(model, (list) => {
+    for (const fact of list) {
+      fact.state.hostVisible = false;
+      fact.state.hostVisibility = 'hidden';
+      fact.state.faces[0] = { ...fact.state.faces[0], opacity: 1, visibility: 'hidden', ownVisibility: 'hidden', visible: false };
+      fact.state.faces[1] = { ...fact.state.faces[1], visibility: 'hidden', ownVisibility: 'visible' };
+    }
+  }) });
+  assert.equal(explicitOverInherited.validPageKeys.size, 0);
+  assert.ok(explicitOverInherited.failures.some((item) => item.reason === 'state-active-face-display'));
+  // collapse 同样视为显式隐藏
+  const explicitCollapse = judgeRotationInstanceClaims({ model, ...stateSemanticFixtureFacts(model, (list) => {
+    for (const fact of list) {
+      fact.state.hostVisible = false;
+      fact.state.hostVisibility = 'collapse';
+      fact.state.faces[0] = { ...fact.state.faces[0], opacity: 1, visibility: 'collapse', ownVisibility: 'collapse', visible: false };
+    }
+  }) });
+  assert.equal(explicitCollapse.validPageKeys.size, 0);
+  assert.ok(explicitCollapse.failures.some((item) => item.reason === 'state-active-face-display'));
+});
+
+test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用例', { skip: skipWithoutPlaywright() }, async () => {
+  const viewport = { width: 750, height: 1624 };
+  const fixture = makeStateFixture({ withMirror: true });
+  const built = buildPage({ baseLanguage: 'cn', ends: ['mobile'], manifest: { fonts: [font], assets: [] }, pairing: {},
+    inventories: { mobile: fixture.inventory } });
+  const meta = { baseLanguage: 'cn', ends: ['mobile'], nodes: built.trace.nodes, tabBindings: [] };
+  const model = buildRotationExpectations({ inventory: fixture.inventory, end: 'mobile',
+    metaNodes: built.trace.nodes, assets: [], viewport, baseLanguage: 'cn' });
+  assert.deepEqual(model.issues, []);
+  assert.equal(model.claims.length, 2);
+  const hostId = model.claims[0].ownerDomId;
+  await withPage(built, viewport, async (page) => {
+    const inspect = async () => {
+      const checks = await contentChecks(page, meta, 'mobile');
+      const facts = await collectRotationClaimDomFacts(page, model.claims);
+      return { checks, facts, verdict: judgeRotationInstanceClaims({ model, checks, domFacts: facts }) };
+    };
+    const snapshot = () => page.evaluate((id) => {
+      const host = document.getElementById(id);
+      const chain = [];
+      for (let current = host; current; current = current.parentElement) {
+        chain.push({ id: current.id || null, tag: current.tagName, className: current.getAttribute('class'),
+          style: current.getAttribute('style'), hidden: current.getAttribute('hidden'),
+          inert: current.getAttribute('inert'), dataState: current.getAttribute('data-state') });
+      }
+      return {
+        host: { className: host.getAttribute('class'), style: host.getAttribute('style'),
+          hidden: host.getAttribute('hidden'), inert: host.getAttribute('inert'), dataState: host.getAttribute('data-state') },
+        faces: [...host.children].filter((face) => face.classList.contains('variant-face')).map((face) => ({
+          value: face.getAttribute('data-variant-value'), style: face.getAttribute('style'),
+          hidden: face.getAttribute('hidden'), inert: face.getAttribute('inert'),
+        })),
+        chain,
+      };
+    }, hostId);
+    const restoreAttrs = (snap) => page.evaluate(({ id, snap }) => {
+      const setAttr = (el, name, value) => value === null ? el.removeAttribute(name) : el.setAttribute(name, value);
+      for (const item of snap.chain) {
+        const el = item.id ? document.getElementById(item.id) : null;
+        if (!el) continue;
+        setAttr(el, 'class', item.className); setAttr(el, 'style', item.style);
+        setAttr(el, 'hidden', item.hidden); setAttr(el, 'inert', item.inert); setAttr(el, 'data-state', item.dataState);
+      }
+      const host = document.getElementById(id);
+      const faces = [...host.children].filter((face) => face.classList.contains('variant-face'));
+      for (const face of faces) {
+        const saved = snap.faces.find((item) => item.value === face.getAttribute('data-variant-value'));
+        if (!saved) continue;
+        setAttr(face, 'style', saved.style); setAttr(face, 'hidden', saved.hidden); setAttr(face, 'inert', saved.inert);
+      }
+    }, { id: hostId, snap });
+    const injectStyle = (id, text) => page.evaluate(({ id, text }) => {
+      const style = document.createElement('style'); style.id = id; style.textContent = text;
+      document.head.appendChild(style);
+    }, { id, text });
+    const removeStyle = (id) => page.evaluate((id) => document.getElementById(id)?.remove(), id);
+    const setAncestorStyle = async (selector, property, value) => page.evaluate(({ selector, property, value }) => {
+      const el = document.querySelector(selector);
+      const original = el.getAttribute('style');
+      el.style.setProperty(property, value);
+      return original;
+    }, { selector, property, value });
+    const restoreAncestorStyle = (selector, style) => page.evaluate(({ selector, style }) => {
+      const el = document.querySelector(selector);
+      if (style === null) el.removeAttribute('style'); else el.setAttribute('style', style);
+    }, { selector, style });
+    const setAncestorAttr = async (selector, name, value) => page.evaluate(({ selector, name, value }) => {
+      const el = document.querySelector(selector);
+      const original = el.getAttribute(name);
+      if (value === null) el.removeAttribute(name); else el.setAttribute(name, value);
+      return original;
+    }, { selector, name, value });
+    const assertSnapshotStable = async (snap, label) => {
+      const current = await snapshot();
+      assert.deepEqual(current, snap, label + ' 前后属性/style 必须原值一致');
+    };
+
+    // 基线可见宿主
+    let out = await inspect();
+    assert.deepEqual(out.verdict.failures, []);
+    assert.equal(out.verdict.validPageKeys.size, 2);
+    const baseline = await snapshot();
+    assert.equal(out.facts.every((fact) => fact.state.hostVisible === true && fact.state.hostVisibility === 'visible'), true);
+
+    // 活动面自身 opacity:0（CSS 类规则）必须红
+    await injectStyle('probe-opacity-style', '.probe-opacity-zero > .variant-face[data-variant-value="on"]{opacity:0 !important}');
+    await page.evaluate((id) => document.getElementById(id).classList.add('probe-opacity-zero'), hostId);
+    const beforeOpacity = await snapshot();
+    out = await inspect();
+    assert.ok(out.verdict.failures.some((item) => item.reason === 'state-active-face-display'), '活动面 opacity:0 必须红');
+    assert.equal(out.verdict.validPageKeys.size, 0);
+    assert.equal(out.facts.some((fact) => fact.state.hostVisible), true);
+    await assertSnapshotStable(beforeOpacity, 'opacity probe');
+    await restoreAttrs(beforeOpacity);
+    await removeStyle('probe-opacity-style');
+    assert.deepEqual(await snapshot(), baseline);
+
+    // 活动面自身 visibility:hidden（CSS 类规则）必须红
+    await injectStyle('probe-vis-style', '.probe-vis-hidden > .variant-face[data-variant-value="on"]{visibility:hidden !important}');
+    await page.evaluate((id) => document.getElementById(id).classList.add('probe-vis-hidden'), hostId);
+    const beforeVis = await snapshot();
+    out = await inspect();
+    assert.ok(out.verdict.failures.some((item) => item.reason === 'state-active-face-display'), '活动面自身 visibility:hidden 必须红');
+    assert.equal(out.verdict.validPageKeys.size, 0);
+    await assertSnapshotStable(beforeVis, 'visibility class probe');
+    await restoreAttrs(beforeVis);
+    await removeStyle('probe-vis-style');
+    assert.deepEqual(await snapshot(), baseline);
+
+    // 宿主自身 visibility:hidden：纯继承合法，且探测后宿主 style 原值逐项恢复
+    await page.evaluate((id) => document.getElementById(id).style.setProperty('visibility', 'hidden'), hostId);
+    const hostHiddenSnap = await snapshot();
+    out = await inspect();
+    assert.deepEqual(out.verdict.failures, []);
+    assert.equal(out.verdict.validPageKeys.size, 2);
+    assert.equal(out.facts.every((fact) => fact.state.hostVisible === false), true);
+    await assertSnapshotStable(hostHiddenSnap, 'host visibility hidden');
+    await restoreAttrs(baseline);
+
+    // 显式面隐藏叠父宿主 visibility:hidden 仍必须红
+    await page.evaluate((id) => document.getElementById(id).style.setProperty('visibility', 'hidden'), hostId);
+    await injectStyle('probe-both-style', '.probe-both > .variant-face[data-variant-value="on"]{visibility:hidden !important}');
+    await page.evaluate((id) => document.getElementById(id).classList.add('probe-both'), hostId);
+    const bothSnap = await snapshot();
+    out = await inspect();
+    assert.ok(out.verdict.failures.some((item) => item.reason === 'state-active-face-display'), '父与面同为 hidden 时必须红');
+    assert.equal(out.verdict.validPageKeys.size, 0);
+    await assertSnapshotStable(bothSnap, 'both hidden probe');
+    await restoreAttrs(baseline);
+    await removeStyle('probe-both-style');
+
+    // 祖先 visibility:hidden 继承合法；叠加面自身 hidden 规则必须红
+    const screenContentSelector = '[data-screen] .screen-content';
+    const visOrig = await setAncestorStyle(screenContentSelector, 'visibility', 'hidden');
+    const ancestorVisSnap = await snapshot();
+    out = await inspect();
+    assert.deepEqual(out.verdict.failures, []);
+    assert.equal(out.verdict.validPageKeys.size, 2);
+    assert.equal(out.facts.every((fact) => fact.state.hostVisible === false), true);
+    await assertSnapshotStable(ancestorVisSnap, 'ancestor visibility hidden');
+    await injectStyle('probe-inherit-style', '.probe-inherit > .variant-face[data-variant-value="on"]{visibility:hidden !important}');
+    await page.evaluate((id) => document.getElementById(id).classList.add('probe-inherit'), hostId);
+    const inheritConflictSnap = await snapshot();
+    out = await inspect();
+    assert.ok(out.verdict.failures.some((item) => item.reason === 'state-active-face-display'), '继承隐藏上叠显式隐藏必须红');
+    assert.equal(out.verdict.validPageKeys.size, 0);
+    await assertSnapshotStable(inheritConflictSnap, 'inherit + explicit hidden');
+    await restoreAttrs(ancestorVisSnap);
+    await removeStyle('probe-inherit-style');
+    await restoreAncestorStyle(screenContentSelector, visOrig);
+    assert.deepEqual(await snapshot(), baseline);
+
+    // 祖先 opacity:0：opacity 不继承，活动面自身 opacity:1 合法
+    const opOrig = await setAncestorStyle(screenContentSelector, 'opacity', '0');
+    const ancestorOpacitySnap = await snapshot();
+    out = await inspect();
+    assert.deepEqual(out.verdict.failures, []);
+    assert.equal(out.verdict.validPageKeys.size, 2);
+    assert.equal(out.facts.every((fact) => fact.state.hostVisible === false), true);
+    await assertSnapshotStable(ancestorOpacitySnap, 'ancestor opacity 0');
+    await restoreAncestorStyle(screenContentSelector, opOrig);
+    assert.deepEqual(await snapshot(), baseline);
+
+    // display:none / 设备 hidden：隐藏祖先只放宽屏幕可见性，自身语义仍合法
+    const displayOrig = await setAncestorStyle(screenContentSelector, 'display', 'none');
+    const displaySnap = await snapshot();
+    out = await inspect();
+    assert.deepEqual(out.verdict.failures, []);
+    assert.equal(out.verdict.validPageKeys.size, 2);
+    await assertSnapshotStable(displaySnap, 'ancestor display none');
+    await restoreAncestorStyle(screenContentSelector, displayOrig);
+    const deviceSelector = '[data-device="mobile"]';
+    const deviceHiddenOrig = await setAncestorAttr(deviceSelector, 'hidden', '');
+    const deviceSnap = await snapshot();
+    out = await inspect();
+    assert.deepEqual(out.verdict.failures, []);
+    assert.equal(out.verdict.validPageKeys.size, 2);
+    await assertSnapshotStable(deviceSnap, 'device hidden');
+    await restoreAncestorAttr(deviceSelector, 'hidden', deviceHiddenOrig);
+    assert.deepEqual(await snapshot(), baseline);
+
+    // 激活切换 off 后恢复 on，属性逐项一致
+    await page.evaluate((id) => {
+      const host = document.getElementById(id);
+      host.setAttribute('data-state', 'off');
+      for (const face of host.querySelectorAll(':scope > .variant-face')) {
+        const show = face.getAttribute('data-variant-value') === 'off';
+        face.toggleAttribute('hidden', !show); face.toggleAttribute('inert', !show);
+      }
+    }, hostId);
+    const offSnap = await snapshot();
+    out = await inspect();
+    assert.deepEqual(out.verdict.failures, []);
+    assert.equal(out.verdict.validPageKeys.size, 2);
+    await assertSnapshotStable(offSnap, 'activation off');
+    await restoreAttrs(baseline);
+    out = await inspect();
+    assert.deepEqual(out.verdict.failures, []);
+    assert.deepEqual(await snapshot(), baseline);
+  });
+
+  // 真实 hidden 弹窗内状态宿主：未打开时放宽屏幕可见性，打开后可见仍通过且属性恢复
+  const modalFixture = makeNestedStateFixture({ modal: true, declaration: 'nested', mirrorText: false });
+  const modalBuilt = buildPage({ baseLanguage: 'cn', ends: ['mobile'], manifest: { fonts: [font], assets: [] }, pairing: {},
+    inventories: { mobile: modalFixture.inventory }, dataContract: modalFixture.dataContract });
+  const modalMeta = { baseLanguage: 'cn', ends: ['mobile'], nodes: modalBuilt.trace.nodes, tabBindings: [] };
+  const modalModel = buildRotationExpectations({ inventory: modalFixture.inventory, end: 'mobile',
+    metaNodes: modalBuilt.trace.nodes, assets: [], viewport, baseLanguage: 'cn', dataContract: modalFixture.dataContract });
+  assert.deepEqual(modalModel.issues, []);
+  assert.equal(modalModel.claims.length, 2);
+  await withPage(modalBuilt, viewport, async (page) => {
+    const inspectModal = async () => {
+      const checks = await contentChecks(page, modalMeta, 'mobile');
+      const facts = await collectRotationClaimDomFacts(page, modalModel.claims);
+      return { checks, facts, verdict: judgeRotationInstanceClaims({ model: modalModel, checks, domFacts: facts }) };
+    };
+    const snap = () => page.evaluate(() => {
+      const overlay = document.querySelector('[data-overlay]');
+      return { hidden: overlay?.getAttribute('hidden') ?? null, inert: overlay?.getAttribute('inert') ?? null,
+        style: overlay?.getAttribute('style') ?? null };
+    });
+    const before = await snap();
+    let out = await inspectModal();
+    assert.deepEqual(out.verdict.failures, []);
+    assert.equal(out.verdict.validPageKeys.size, 2);
+    assert.deepEqual(await snap(), before);
+    await page.evaluate(() => {
+      const overlay = document.querySelector('[data-overlay]');
+      if (overlay) { overlay.removeAttribute('hidden'); overlay.removeAttribute('inert'); }
+    });
+    const openSnap = await snap();
+    out = await inspectModal();
+    assert.deepEqual(out.verdict.failures, []);
+    assert.deepEqual(await snap(), openSnap);
+    await page.evaluate(({ hidden, inert, style }) => {
+      const overlay = document.querySelector('[data-overlay]');
+      if (!overlay) return;
+      const setAttr = (name, value) => value === null ? overlay.removeAttribute(name) : overlay.setAttribute(name, value);
+      setAttr('hidden', hidden); setAttr('inert', inert); setAttr('style', style);
+    }, before);
+  });
+});
