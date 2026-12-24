@@ -591,6 +591,58 @@ test('移动端 modal 旋转文本：以 modal 根为坐标系，隐藏隔离/�
   } finally { await browser.close(); }
 });
 
+function makeStateFixture({ withMirror = true, ownerRotation = 0, childRotation = PI / 6, relationStatus = 'determined' } = {}) {
+  const angle = childRotation, L = rot(angle);
+  const sec = { id: 'sec', scope: 'page', role: 'sec', type: 'FRAME', name: 'sec/1', label: '1', status: 'determined',
+    parentId: null, ancestorIds: [], box: rect(0, 0, 750, 1624), pageBox: rect(0, 0, 750, 1624), parentBox: rect(0, 0, 750, 1624) };
+  const ownerBox = rect(200, 300, 120, 80);
+  const owner = { id: 'stateBtn', scope: 'page', role: 'btn', type: 'INSTANCE', name: 'btn/state', status: 'determined',
+    parentId: 'sec', ancestorIds: ['sec'], box: ownerBox, pageBox: ownerBox, parentBox: ownerBox, componentId: 'von',
+    rotation: ownerRotation,
+    bindings: { state: { mapping: { property: 'State', values: { on: 'on', off: 'off' } } } },
+    action: { type: 'toggle-state', target: { id: 'stateBtn', scope: 'page' }, property: 'State' } };
+  const variantBoxes = { von: rect(20, 20, 120, 80), voff: rect(160, 20, 120, 80) };
+  const centers = { von: { x: 80, y: 60 }, voff: { x: 220, y: 60 } };
+  const masterNodes = [];
+  const mirrorNodes = [];
+  const variants = [];
+  for (const [vid, face, textId] of [['von', 'on', 'ton'], ['voff', 'off', 'toff']]) {
+    const variantBox = variantBoxes[vid];
+    const placed = placeBox(centers[vid], 80, 24, L);
+    const wrapper = { id: vid, scope: 'component-set:cs', type: 'COMPONENT', name: 'State=' + face, status: 'unknown',
+      box: variantBox, pageBox: variantBox, parentBox: variantBox, parentId: 'cs', ancestorIds: ['cs'], componentProperties: {} };
+    const text = { id: textId, scope: 'component-set:cs', role: 'copy', type: 'TEXT', name: 'copy/' + textId, status: 'determined',
+      parentId: vid, ancestorIds: ['cs', vid], localSize: { w: 80, h: 24 }, rotation: angle,
+      text: { characters: 'Hi ' + face, fontSize: 20, lineHeight: 24, fontFamily: 'Face', fontWeight: 400, color: { r: 1, g: 1, b: 1 } },
+      box: placed.box, pageBox: placed.box,
+      parentBox: { x: placed.box.x - variantBox.x, y: placed.box.y - variantBox.y, w: placed.box.w, h: placed.box.h } };
+    masterNodes.push(wrapper, text);
+    variants.push({ id: vid, name: 'State=' + face, nodes: [wrapper, text] });
+    const mirrorBox = {
+      x: ownerBox.x + (placed.box.x - variantBox.x),
+      y: ownerBox.y + (placed.box.y - variantBox.y),
+      w: placed.box.w, h: placed.box.h,
+    };
+    if (withMirror) {
+      mirrorNodes.push({ id: 'IstateBtn;' + textId, scope: 'page', role: 'copy', type: 'TEXT', name: 'copy/' + textId, status: 'determined',
+        parentId: 'stateBtn', ancestorIds: ['sec', 'stateBtn'], localSize: { w: 80, h: 24 }, rotation: angle,
+        text: { characters: 'Hi ' + face, fontSize: 20, lineHeight: 24, fontFamily: 'Face', fontWeight: 400, color: { r: 1, g: 1, b: 1 } },
+        box: mirrorBox, pageBox: mirrorBox, parentBox: relativeBox(mirrorBox, ownerBox) });
+    }
+  }
+  const setRoot = { id: 'cs', scope: 'component-set:cs', role: 'btn', type: 'COMPONENT_SET', name: 'btn/state', status: 'determined',
+    parentId: null, ancestorIds: [], box: rect(0, 0, 300, 120), pageBox: rect(0, 0, 300, 120) };
+  const inventory = {
+    nodes: [sec, owner, ...mirrorNodes],
+    attachments: { componentSets: [{ id: 'cs', type: 'COMPONENT_SET', name: 'btn/state', nodes: [setRoot, ...masterNodes], variants,
+      componentPropertyDefinitions: { State: { type: 'VARIANT', variantOptions: ['on', 'off'] } } }] },
+    fonts,
+    relations: [{ status: relationStatus, kind: 'instance-uses-variant', from: { id: 'stateBtn', scope: 'page' },
+      to: { id: 'von', scope: 'component-set:cs', componentSetId: 'cs' } }],
+  };
+  return { inventory, withMirror };
+}
+
 function buildPanelPageFixture(ownerRotation, childRotation) {
   const fixture = makePanelFixture();
   const owner = fixture.inventory.nodes.find((node) => node.id === 'switchOwner');
@@ -770,6 +822,92 @@ test('auditBrowser D02 成功行带 rotationVerified 证据', { skip: skipWithou
     assert.equal(row?.status, 'pass');
     assert.equal(row?.detail?.rotationVerified, true);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('状态面 Chromium D02 集成：默认隐藏/激活正例与错 face/错主/歧义/缺 DOM 反例', { skip: skipWithoutPlaywright() }, async () => {
+  const fixture = makeStateFixture({ withMirror: true });
+  const built = buildPage({ baseLanguage: 'cn', ends: ['mobile'], manifest: { fonts: [font], assets: [] }, pairing: {},
+    inventories: { mobile: fixture.inventory } });
+  const meta = { baseLanguage: 'cn', ends: ['mobile'], nodes: built.trace.nodes, tabBindings: [] };
+  const viewport = { width: 375, height: 812 };
+  const model = buildRotationExpectations({ inventory: fixture.inventory, end: 'mobile',
+    metaNodes: built.trace.nodes, assets: [], viewport, baseLanguage: 'cn' });
+  assert.deepEqual(model.issues, []);
+  assert.equal(model.claims.length, 2);
+  const claimFor = (value) => model.claims.find((claim) => claim.stateFaceValue === value);
+  const domOf = (nodeId) => built.trace.nodes.find((row) => row.scope === 'component-set:cs' && row.nodeId === nodeId).domId;
+  const onDom = domOf('ton');
+  const offDom = domOf('toff');
+  const hostDomId = model.claims[0].ownerDomId;
+  await withPage(built, viewport, async (page) => {
+    const inspect = async () => {
+      const checks = await contentChecks(page, meta, 'mobile');
+      const facts = await collectRotationClaimDomFacts(page, model.claims);
+      const verdict = judgeRotationInstanceClaims({ model, checks, domFacts: facts });
+      return { checks, facts, verdict };
+    };
+    // 默认初始 on 面可见、off 面隐藏；隔离量测仍通过两面
+    let state = await inspect();
+    assert.deepEqual(state.verdict.failures, []);
+    assert.equal(state.verdict.validPageKeys.size, 2);
+    const initialOn = state.facts.find((fact) => fact.domId === onDom).state;
+    const initialOff = state.facts.find((fact) => fact.domId === offDom).state;
+    assert.equal(initialOn.faceHidden, false);
+    assert.equal(initialOff.faceHidden, true);
+    for (const claim of model.claims) {
+      const row = state.checks.find((item) => item.id === claim.domId);
+      assert.equal(judgeRotationGeometry(model.byDom.get(claim.domId), row.geometry).verdict, true);
+    }
+    // 激活 off 面后核对仍通过
+    await page.evaluate((id) => {
+      const host = document.getElementById(id);
+      host.setAttribute('data-state', 'off');
+      for (const face of host.querySelectorAll(':scope > .variant-face')) {
+        const show = face.getAttribute('data-variant-value') === 'off';
+        face.toggleAttribute('hidden', !show);
+        face.toggleAttribute('inert', !show);
+      }
+    }, hostDomId);
+    state = await inspect();
+    assert.deepEqual(state.verdict.failures, []);
+    assert.equal(state.verdict.validPageKeys.size, 2);
+    assert.equal(state.facts.find((fact) => fact.domId === offDom).state.faceHidden, false);
+    assert.equal(state.facts.find((fact) => fact.domId === onDom).state.faceHidden, true);
+
+    // 错 face 值
+    await page.evaluate((id) => { document.getElementById(id).closest('.variant-face').setAttribute('data-variant-value', 'bogus'); }, onDom);
+    state = await inspect();
+    assert.ok(state.verdict.failures.some((item) => item.reason === 'state-face-wrong-value'));
+    await page.evaluate((id) => { document.getElementById(id).closest('.variant-face').setAttribute('data-variant-value', 'on'); }, onDom);
+    // 错 host 属性 / 错 host id
+    await page.evaluate((id) => { document.getElementById(id).setAttribute('data-state-host', 'other'); }, hostDomId);
+    state = await inspect();
+    assert.ok(state.verdict.failures.some((item) => item.reason === 'state-host-attr-mismatch'));
+    await page.evaluate(({ id, value }) => { document.getElementById(id).setAttribute('data-state-host', value); }, { id: hostDomId, value: 'stateBtn' });
+    await page.evaluate((id) => { document.getElementById(id).id = 'renamed-host'; }, hostDomId);
+    state = await inspect();
+    assert.ok(state.verdict.failures.some((item) => item.reason === 'state-host-missing-or-ambiguous'));
+    await page.evaluate(({ id, old }) => { document.getElementById(id).id = old; }, { id: 'renamed-host', old: hostDomId });
+    // face 歧义（同一 host 出现两个同值直接面）
+    await page.evaluate((id) => {
+      const host = document.getElementById(id);
+      const dup = document.createElement('div');
+      dup.className = 'variant-face';
+      dup.setAttribute('data-variant-value', 'on');
+      dup.setAttribute('hidden', '');
+      dup.id = 'duplicate-on-face';
+      host.appendChild(dup);
+    }, hostDomId);
+    state = await inspect();
+    assert.ok(state.verdict.failures.some((item) => item.reason === 'state-face-ambiguous'));
+    await page.evaluate(() => document.getElementById('duplicate-on-face')?.remove());
+    // 缺 DOM
+    await page.evaluate((id) => document.getElementById(id).remove(), onDom);
+    state = await inspect();
+    assert.equal(state.checks.find((item) => item.id === onDom).matches, 0);
+    assert.ok(state.verdict.failures.some((item) => item.domId === onDom));
+    assert.equal(judgeRotationGeometry(model.byDom.get(onDom), state.checks.find((item) => item.id === onDom).geometry).verdict, false);
+  });
 });
 
 function makePanelFixture() {
@@ -1047,6 +1185,240 @@ test('buildPage 面板文本：owner 0/±0.2 与子自身0 的 CSS/trace 与独�
     assert.doesNotMatch(plainRule, /transform:matrix\(/);
     assert.equal(plainTrace.pageDesignBox, undefined);
   }
+});
+
+test('状态面纯 Node：toggle-state + bindings.state 两面独立认领，错 face/错主/歧义/伪造/缺 trace 均红', () => {
+  const viewport = { width: 750, height: 1624 };
+  for (const withMirror of [true, false]) {
+    const fixture = makeStateFixture({ withMirror });
+    const built = buildPage({ baseLanguage: 'cn', ends: ['mobile'], manifest: { fonts: [font], assets: [] }, pairing: {},
+      inventories: { mobile: fixture.inventory } });
+    const meta = { baseLanguage: 'cn', ends: ['mobile'], nodes: built.trace.nodes, tabBindings: [] };
+    const model = buildRotationExpectations({ inventory: fixture.inventory, end: 'mobile',
+      metaNodes: built.trace.nodes, assets: [], viewport, baseLanguage: 'cn' });
+    assert.deepEqual(model.issues, []);
+    assert.equal(model.claims.length, 2);
+    assert.equal(model.byDom.size, 2);
+    const faces = new Set(model.claims.map((claim) => claim.stateFaceValue));
+    assert.deepEqual([...faces].sort(), ['off', 'on']);
+    for (const claim of model.claims) {
+      assert.equal(claim.mode, 'state');
+      assert.equal(claim.stateHostAttr, 'stateBtn');
+      assert.deepEqual(claim.stateHostValues.sort(), ['off', 'on']);
+      assert.equal(claim.requiresContainer, false);
+      assert.equal(claim.ownerRotated, false);
+      if (withMirror) assert.ok(claim.pageNodeId && claim.pageNodeId.startsWith('IstateBtn;'));
+      else assert.equal(claim.pageNodeId, null);
+    }
+    const expectedTargets = model.expectedTargets.filter((target) => target.mode === 'state');
+    assert.equal(expectedTargets.length, 2);
+    assert.ok(expectedTargets.every((target) => model.claims.some((claim) => claim.pageKey === target.key)));
+
+    const makeChecksFacts = () => {
+      const checks = [], domFacts = [];
+      for (const claim of model.claims) {
+        const expected = model.byDom.get(claim.domId);
+        checks.push({ id: claim.domId, matches: 1, geometry: {
+          localSize: { w: expected.size.w, h: expected.size.h }, linear: { ...expected.linear },
+          corners: expected.corners.map((point) => ({ ...point })), originKind: 'screen',
+          sectionId: expected.screenDomId, visible: true,
+        } });
+        domFacts.push({ domId: claim.domId, exists: true, count: 1, state: {
+          hostExists: true, hostCount: 1, hostId: claim.ownerDomId,
+          hostStateHostAttr: claim.stateHostAttr, hostStateValue: claim.stateInitialFace,
+          faceExists: true, faceValue: claim.stateFaceValue, faceDirect: true, insideFace: true,
+          nearestHostId: claim.ownerDomId, matchingFaceCount: 1, faceHidden: false,
+        } });
+      }
+      return { checks, domFacts };
+    };
+    const good = makeChecksFacts();
+    const goodVerdict = judgeRotationInstanceClaims({ model, ...good });
+    assert.deepEqual(goodVerdict.failures, []);
+    assert.equal(goodVerdict.validPageKeys.size, 2);
+
+    const faceClaimIndex = model.claims.findIndex((claim) => claim.stateFaceValue === 'on');
+    const mutations = [
+      ['wrong-face', (facts) => { facts[faceClaimIndex].state.faceValue = 'off'; }, /state-face-wrong-value/],
+      ['wrong-host', (facts) => { facts[faceClaimIndex].state.hostId = 'other-host'; }, /state-host-missing-or-ambiguous/],
+      ['host-duplicate', (facts) => { facts[faceClaimIndex].state.hostCount = 2; }, /state-host-missing-or-ambiguous/],
+      ['host-attr', (facts) => { facts[faceClaimIndex].state.hostStateHostAttr = 'other'; }, /state-host-attr-mismatch/],
+      ['face-host', (facts) => { facts[faceClaimIndex].state.faceDirect = false; }, /state-face-wrong-host/],
+      ['face-ambiguous', (facts) => { facts[faceClaimIndex].state.matchingFaceCount = 2; }, /state-face-ambiguous/],
+      ['host-state', (facts) => { facts[faceClaimIndex].state.hostStateValue = 'bogus'; }, /state-host-state-mismatch/],
+    ];
+    for (const [name, mutate, pattern] of mutations) {
+      const { checks, domFacts } = makeChecksFacts();
+      mutate(domFacts);
+      const verdict = judgeRotationInstanceClaims({ model, checks, domFacts });
+      const failedClaim = model.claims[faceClaimIndex];
+      assert.equal(verdict.validPageKeys.has(failedClaim.pageKey), false, name);
+      assert.equal(verdict.validPageKeys.size, 1, name);
+      assert.ok(verdict.failures.some((item) => pattern.test(item.reason)), name + ' ' + JSON.stringify(verdict.failures));
+    }
+    // 几何错位/缺 DOM 同样失败
+    const badGeometry = makeChecksFacts();
+    badGeometry.checks[faceClaimIndex].geometry.corners[0].x += 7;
+    assert.ok(judgeRotationInstanceClaims({ model, ...badGeometry }).failures.some((item) => item.reason === 'instance-geometry-evidence'));
+    const missingDom = makeChecksFacts();
+    missingDom.checks[faceClaimIndex] = { id: missingDom.checks[faceClaimIndex].id, matches: 0, geometry: null };
+    assert.ok(judgeRotationInstanceClaims({ model, ...missingDom }).failures.some((item) => item.reason === 'instance-dom-not-unique'));
+
+    // 模型负例：缺 owner trace / 歧义 / 伪造 overlay|panelState|panelOwner / 缺子 trace
+    const ownerTraceRow = (metaNodes) => metaNodes.find((row) => (row.scope ?? 'page') === 'page' && row.nodeId === 'stateBtn');
+    assert.ok(ownerTraceRow(built.trace.nodes));
+    const noHost = JSON.parse(JSON.stringify(built.trace.nodes)).filter((row) => row !== null)
+      .filter((row) => !((row.scope ?? 'page') === 'page' && row.nodeId === 'stateBtn'));
+    const noHostModel = buildRotationExpectations({ inventory: fixture.inventory, end: 'mobile',
+      metaNodes: noHost, assets: [], viewport });
+    assert.equal(noHostModel.claims.length, 0);
+    assert.ok(noHostModel.issues.some((item) => item.reason === 'state-host-trace-missing'));
+    const dupHost = JSON.parse(JSON.stringify(built.trace.nodes));
+    dupHost.push({ ...ownerTraceRow(dupHost), domId: ownerTraceRow(dupHost).domId + '-dup' });
+    const dupHostModel = buildRotationExpectations({ inventory: fixture.inventory, end: 'mobile',
+      metaNodes: dupHost, assets: [], viewport });
+    assert.equal(dupHostModel.claims.length, 0);
+    assert.ok(dupHostModel.issues.some((item) => item.reason === 'state-host-trace-ambiguous'));
+    for (const [name, mutate] of [
+      ['hiddenOverlay', (row) => { row.hiddenOverlay = { ownerNodeId: 'stateBtn', variantNodeId: 'von', container: 'x', opener: 'y' }; }],
+      ['panelState', (row) => { row.panelState = { owner: 'x', logicalKey: 'x' }; }],
+      ['panelOwnerDomId', (row) => { row.panelOwnerDomId = 'forged-owner'; }],
+    ]) {
+      const metaCopy = JSON.parse(JSON.stringify(built.trace.nodes));
+      const targetRows = metaCopy.filter((row) => row.scope === 'component-set:cs' && row.nodeId === 'ton');
+      assert.equal(targetRows.length, 1, name + ' 前置：唯一目标 trace');
+      mutate(targetRows[0]);
+      const mutationDomId = targetRows[0].domId;
+      const badModel = buildRotationExpectations({ inventory: fixture.inventory, end: 'mobile',
+        metaNodes: metaCopy, assets: [], viewport });
+      assert.equal(badModel.claims.some((claim) => claim.domId === mutationDomId), false, name);
+      assert.ok(badModel.issues.some((item) => item.reason === 'instance-mode-mismatch' && item.domId === mutationDomId), name);
+    }
+    // 遗漏一个子面 trace：expectedTargets 仍须包含两面目标，缺 trace 判缺目标
+    const missingFaceMeta = JSON.parse(JSON.stringify(built.trace.nodes)).filter((row) => !(row.scope === 'component-set:cs' && row.nodeId === 'toff'));
+    const missingFaceModel = buildRotationExpectations({ inventory: fixture.inventory, end: 'mobile',
+      metaNodes: missingFaceMeta, assets: [], viewport });
+    assert.equal(missingFaceModel.claims.length, 1);
+    const missingTargets = missingFaceModel.expectedTargets.filter((target) => target.mode === 'state'
+      && !target.hasMeta && !missingFaceModel.claims.some((claim) => claim.pageKey === target.key));
+    assert.equal(missingTargets.length, 1);
+  }
+
+  // 状态面 + owner 旋转 0.2/子自身 0°/无镜像：删/置 unknown 关系后不得提前消失
+  for (const mode of ['deleted', 'unknown']) {
+    const fixture = makeStateFixture({ withMirror: false, ownerRotation: 0.2, childRotation: 0 });
+    const built = buildPage({ baseLanguage: 'cn', ends: ['mobile'], manifest: { fonts: [font], assets: [] }, pairing: {},
+      inventories: { mobile: fixture.inventory } });
+    const positiveMeta = built.trace.nodes;
+    const positiveModel = buildRotationExpectations({ inventory: fixture.inventory, end: 'mobile',
+      metaNodes: positiveMeta, assets: [], viewport });
+    assert.deepEqual(positiveModel.issues, []);
+    assert.equal(positiveModel.claims.length, 2);
+    assert.ok(positiveModel.claims.every((claim) => claim.mode === 'state' && claim.ownerRotated));
+    const looseInventory = JSON.parse(JSON.stringify(fixture.inventory));
+    if (mode === 'deleted') looseInventory.relations = [];
+    else for (const relation of looseInventory.relations) relation.status = 'unknown';
+    const strippedMeta = JSON.parse(JSON.stringify(positiveMeta));
+    for (const row of strippedMeta) if (row.scope === 'component-set:cs') { delete row.sourceNodeId; delete row.sourceScope; }
+    const badModel = buildRotationExpectations({ inventory: looseInventory, end: 'mobile',
+      metaNodes: strippedMeta, assets: [], viewport });
+    assert.equal(badModel.claims.length, 0);
+    assert.equal(badModel.byDom.size, 0);
+    assert.ok(badModel.issues.some((item) => item.reason === 'instance-owner-relation-missing'), mode);
+    assert.equal(badModel.expectedTargets.length, 2, mode + ' expectedTargets 不得漏');
+  }
+
+  // 合法未展开状态定义：无绑定/动作请求时不登记目标、不误报
+  const unexpanded = makeStateFixture({ withMirror: false });
+  const unexpandedOwner = unexpanded.inventory.nodes.find((node) => node.id === 'stateBtn');
+  delete unexpandedOwner.bindings;
+  delete unexpandedOwner.action;
+  const unexpandedModel = buildRotationExpectations({ inventory: unexpanded.inventory, end: 'mobile',
+    metaNodes: [{ end: 'mobile', scope: 'page', role: 'sec', nodeId: 'sec', domId: 'screen', module: null }],
+    assets: [], viewport });
+  assert.deepEqual(unexpandedModel.issues, []);
+  assert.equal(unexpandedModel.claims.length, 0);
+  assert.equal(unexpandedModel.expectedTargets.length, 0);
+});
+
+test('owner 旋转 0.2 + 子自身 0° + 无镜像：删/unknown 关系 × 有无 hiddenOverlay 仍具名红且目标不漏', () => {
+  const viewport = { width: 750, height: 1624 };
+  const buildFixture = ({ ownerRotation = 0.2, childRotation = 0, relationStatus = 'determined' } = {}) => {
+    const fixture = makeExpandedFixture({ owners: ['ownerA'], metaOwners: ['ownerA'], pageCopies: false });
+    const owner = fixture.inventory.nodes.find((node) => node.id === 'ownerA');
+    owner.rotation = ownerRotation;
+    const master = fixture.inventory.attachments.componentSets[0].nodes.find((node) => node.id === 'masterText');
+    master.rotation = childRotation;
+    master.localSize = { w: 80, h: 24 };
+    master.box = rect(30, 48, 80, 24); master.pageBox = rect(30, 48, 80, 24);
+    master.parentBox = { x: 10, y: 28, w: 80, h: 24 };
+    const ownerBox = owner.pageBox;
+    const ownerL = rot(ownerRotation);
+    const masterLocal = master.pageBox;
+    const variantBox = rect(20, 20, 160, 120);
+    const ownerCenter = { x: ownerBox.x + ownerBox.w / 2, y: ownerBox.y + ownerBox.h / 2 };
+    const variantCenter = { x: variantBox.x + variantBox.w / 2, y: variantBox.y + variantBox.h / 2 };
+    const offset = { x: masterLocal.x + masterLocal.w / 2 - variantCenter.x, y: masterLocal.y + masterLocal.h / 2 - variantCenter.y };
+    const rotated = { x: ownerL.a * offset.x + ownerL.c * offset.y, y: ownerL.b * offset.x + ownerL.d * offset.y };
+    const pageCenter = { x: ownerCenter.x + rotated.x, y: ownerCenter.y + rotated.y };
+    const corners = [[-40, -12], [40, -12], [40, 12], [-40, 12]]
+      .map(([x, y]) => ({ x: pageCenter.x + ownerL.a * x + ownerL.c * y, y: pageCenter.y + ownerL.b * x + ownerL.d * y }));
+    const xs = corners.map((p) => p.x), ys = corners.map((p) => p.y);
+    const box = { x: Math.min(...xs), y: Math.min(...ys), w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys) };
+    const row = fixture.meta.nodes.find((item) => item.scope === 'component-set:cs');
+    row.pageDesignBox = box;
+    for (const relation of fixture.inventory.relations) relation.status = relationStatus;
+    return { fixture, row, box };
+  };
+  // 正常关系正例
+  const positive = buildFixture();
+  const positiveModel = buildRotationExpectations({ inventory: positive.fixture.inventory, end: 'mobile',
+    metaNodes: positive.fixture.meta.nodes, assets: [], viewport });
+  assert.deepEqual(positiveModel.issues, []);
+  assert.equal(positiveModel.claims.length, 1);
+  assert.equal(positiveModel.claims[0].ownerRotated, true);
+  assert.ok(Math.abs(positiveModel.claims[0].sourceBox.w - positive.box.w) < 1e-4);
+  assert.equal(positiveModel.byDom.size, 1);
+  assert.ok(positiveModel.expectedTargets.some((target) => target.nodeId === 'masterText'
+    && positiveModel.claims.some((claim) => claim.pageKey === target.key)));
+
+  // 删/unknown 关系 × 保留/删除 hiddenOverlay 与 source 字段
+  for (const relationMode of ['deleted', 'unknown']) {
+    for (const keepHidden of [true, false]) {
+      const built = buildFixture();
+      if (relationMode === 'deleted') built.fixture.inventory.relations = [];
+      else for (const relation of built.fixture.inventory.relations) relation.status = 'unknown';
+      if (!keepHidden) delete built.row.hiddenOverlay;
+      delete built.row.sourceNodeId;
+      delete built.row.sourceScope;
+      const model = buildRotationExpectations({ inventory: built.fixture.inventory, end: 'mobile',
+        metaNodes: built.fixture.meta.nodes, assets: [], viewport });
+      assert.equal(model.claims.length, 0, relationMode + '/' + keepHidden);
+      assert.equal(model.byDom.size, 0, relationMode + '/' + keepHidden + ' 不得有 byDom/rotationVerified');
+      assert.ok(model.issues.some((item) => item.reason === 'instance-owner-relation-missing'), relationMode + '/' + keepHidden);
+      assert.ok(model.expectedTargets.some((target) => target.nodeId === 'masterText'), relationMode + '/' + keepHidden + ' expectedTargets 不得漏');
+      const uncovered = model.expectedTargets.filter((target) => !target.hasMeta
+        && !model.claims.some((claim) => claim.pageKey === target.key));
+      assert.ok(uncovered.some((target) => target.nodeId === 'masterText'), relationMode + '/' + keepHidden + ' 缺目标必须留下');
+    }
+  }
+  // 遗漏子行反例：正常关系但删除子 trace，expectedTargets 仍登记且缺 trace
+  const missingRow = buildFixture();
+  missingRow.fixture.meta.nodes = missingRow.fixture.meta.nodes.filter((row) => row.scope !== 'component-set:cs');
+  const missingModel = buildRotationExpectations({ inventory: missingRow.fixture.inventory, end: 'mobile',
+    metaNodes: missingRow.fixture.meta.nodes, assets: [], viewport });
+  assert.equal(missingModel.claims.length, 0);
+  assert.equal(missingModel.byDom.size, 0);
+  assert.ok(missingModel.expectedTargets.some((target) => target.nodeId === 'masterText' && target.hasMeta === false));
+
+  // 正常 0° owner + 0° child 非目标、不误报
+  const zero = buildFixture({ ownerRotation: 0, childRotation: 0 });
+  delete zero.row.hiddenOverlay;
+  const zeroModel = buildRotationExpectations({ inventory: zero.fixture.inventory, end: 'mobile',
+    metaNodes: zero.fixture.meta.nodes, assets: [], viewport });
+  assert.deepEqual(zeroModel.issues, []);
+  assert.equal(zeroModel.byDom.size, 0);
+  assert.equal(zeroModel.expectedTargets.length, 0);
 });
 
 test('D02 关系证据纯 Node 正反例：无关系/未确定/错集/去 hidden 均失败，未展开定义与正常正例不误报', () => {
