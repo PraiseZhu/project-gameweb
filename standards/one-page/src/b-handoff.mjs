@@ -184,6 +184,163 @@ function finishFonts(config, fontAudit, fontBytes, configRoot, files) {
   return { faces: fontFaces, ...(exportFaces.length ? { exports: exportFaces } : {}), resources: entries };
 }
 
+const SNAPSHOT_TAU = Math.PI * 2;
+const sameSize = (left, right) => Math.abs(left - right) <= 1e-9;
+
+function snapshotRotated(theta) {
+  if (!Number.isFinite(theta)) return null;
+  const normalized = ((theta % SNAPSHOT_TAU) + SNAPSHOT_TAU) % SNAPSHOT_TAU;
+  return normalized > 1e-9 && SNAPSHOT_TAU - normalized > 1e-9;
+}
+
+// issue #328：B3 仅按已验证同版 B1 snapshot 给「ind 祖先下的旋转 RECTANGLE」
+// 透传本地尺寸 localSize.w/h。端设计根与 componentSets 分作用域按完整 ID /
+// 类型 / 实际祖先链精确匹配；缺证据、冲突、歧义显式失败，非目标不动。
+export function attachRotatedIndicatorSizes({ snapshot, inventories, expectedFileVersion = null }) {
+  const document = snapshot?.document ?? snapshot;
+  if (!document || typeof document !== 'object' || !Array.isArray(document.children)) {
+    failAt('B3', 'snapshot', false, '缺同版 B1 snapshot 文档，无法核对指示器旋转矩形局部尺寸');
+  }
+  if (expectedFileVersion != null && snapshot && typeof snapshot === 'object' && snapshot.fileVersion != null
+    && String(snapshot.fileVersion) !== String(expectedFileVersion)) {
+    failAt('B3', 'snapshot', false, 'B1 snapshot 文件版本与本轮不一致，拒绝透传指示器局部尺寸');
+  }
+  const findById = (id) => {
+    const hits = [];
+    const walk = (node) => {
+      if (!node || typeof node !== 'object') return;
+      if (node.id === id) hits.push(node);
+      for (const child of node.children ?? []) walk(child);
+    };
+    walk(document);
+    return hits;
+  };
+  const scopeCache = new Map();
+  const loadScope = (rootId, label, expectedType) => {
+    const key = expectedType + ':' + rootId;
+    if (scopeCache.has(key)) return scopeCache.get(key);
+    const hits = findById(rootId);
+    failAt('B3', label, hits.length === 1, hits.length > 1
+      ? 'B1 snapshot 中作用域根 ' + rootId + ' 重复，无法唯一匹配指示器局部尺寸'
+      : 'B1 snapshot 中找不到作用域根 ' + rootId + '，作用域不匹配');
+    const root = hits[0];
+    failAt('B3', label, root.type === expectedType, '作用域根 ' + rootId + ' 类型为 ' + root.type + '，期望 ' + expectedType);
+    const index = new Map();
+    const ambiguous = new Set();
+    const walk = (node, ancestors) => {
+      if (!node || typeof node !== 'object') return;
+      if (index.has(node.id)) ambiguous.add(node.id);
+      else index.set(node.id, { node, ancestors });
+      for (const child of node.children ?? []) walk(child, [...ancestors, node.id]);
+    };
+    walk(root, []);
+    const scope = { label, index, ambiguous };
+    scopeCache.set(key, scope);
+    return scope;
+  };
+  const roleMapOf = (rows) => {
+    const roles = new Map();
+    const ambiguous = new Set();
+    for (const row of rows) {
+      if (!row || typeof row !== 'object' || typeof row.id !== 'string' || !row.id) continue;
+      if (roles.has(row.id) && roles.get(row.id) !== row.role) ambiguous.add(row.id);
+      else roles.set(row.id, row.role);
+    }
+    for (const id of ambiguous) roles.delete(id);
+    return { roles, ambiguous };
+  };
+  const allIndIds = new Set();
+  const groups = new Map();
+  const addGroup = (end, scopeName, scope, roleInfo, rows, id) => {
+    const key = [end, scopeName, id].join('|');
+    if (!groups.has(key)) groups.set(key, { end, scopeName, scope, roleInfo, id, occurrences: [] });
+    return groups.get(key);
+  };
+  const inventoryRows = [];
+  for (const [end, inventory] of Object.entries(inventories ?? {})) {
+    if (!inventory || typeof inventory !== 'object') continue;
+    const pageId = inventory?.page?.id;
+    if (!pageId) failAt('B3', end, false, '清单缺端设计根，无法核对指示器局部尺寸');
+    const pageScope = loadScope(String(pageId), end + '/page', 'FRAME');
+    const pageRows = (inventory.nodes ?? []).filter((row) => row && typeof row === 'object');
+    const pageRoles = roleMapOf(pageRows);
+    inventoryRows.push({ end, scopeName: 'page', scope: pageScope, roleInfo: pageRoles, rows: pageRows });
+    for (const set of inventory.attachments?.componentSets ?? []) {
+      if (!set || typeof set !== 'object' || !set.id) failAt('B3', end + '/componentSets', false, '组件集缺 ID，无法核对指示器局部尺寸');
+      const scopeName = 'component-set:' + set.id;
+      const setScope = loadScope(String(set.id), end + '/' + scopeName, 'COMPONENT_SET');
+      const rows = [
+        ...(Array.isArray(set.nodes) ? set.nodes : []),
+        ...(Array.isArray(set.variants) ? set.variants.flatMap((variant) => Array.isArray(variant?.nodes) ? variant.nodes : []) : []),
+      ].filter((row) => row && typeof row === 'object');
+      inventoryRows.push({ end, scopeName, scope: setScope, roleInfo: roleMapOf(rows), rows });
+    }
+  }
+  for (const { end, scopeName, scope, roleInfo, rows } of inventoryRows) {
+    for (const [id, role] of roleInfo.roles) if (role === 'ind') allIndIds.add(id);
+  }
+  for (const { end, scopeName, scope, roleInfo, rows } of inventoryRows) {
+    for (const node of rows) {
+      if (typeof node.id !== 'string' || !node.id) continue;
+      const group = addGroup(end, scopeName, scope, roleInfo, rows, node.id);
+      group.occurrences.push(node);
+    }
+  }
+  const plan = [];
+  for (const group of groups.values()) {
+    const { end, scopeName, scope, roleInfo, id, occurrences } = group;
+    const label = end + '/' + scopeName + '/' + id;
+    const rawAmbiguous = scope.ambiguous.has(id);
+    const rawEntry = rawAmbiguous ? null : scope.index.get(id);
+    const raw = rawEntry?.node ?? null;
+    const rawTheta = raw ? Number(raw.rotation ?? 0) : null;
+    const rawRotated = raw ? snapshotRotated(rawTheta) : false;
+    const inventoryRotated = occurrences.some((node) => snapshotRotated(Number(node.rotation ?? 0)));
+    const inventoryInd = occurrences.some((node) => Array.isArray(node.ancestorIds)
+      && node.ancestorIds.some((ancestorId) => roleInfo.roles.get(ancestorId) === 'ind' || allIndIds.has(ancestorId)));
+    const actualInd = rawEntry ? rawEntry.ancestors.some((ancestorId) => roleInfo.roles.get(ancestorId) === 'ind') : false;
+    const mentionsRect = occurrences.some((node) => node.type === 'RECTANGLE' || raw?.type === 'RECTANGLE');
+    if (!(mentionsRect && (rawRotated || inventoryRotated) && (inventoryInd || actualInd))) continue;
+    failAt('B3', label, !rawAmbiguous, 'B1 snapshot 中节点 ID 重复，无法唯一匹配指示器旋转矩形：' + label);
+    failAt('B3', label, Boolean(raw), 'B1 snapshot 同作用域找不到节点（错 ID/错作用域）：' + label);
+    failAt('B3', label, raw.type === 'RECTANGLE', '节点类型与 snapshot 不符，仅旋转 RECTANGLE 可透传局部尺寸：' + label);
+    failAt('B3', label, snapshotRotated(rawTheta) === true, '节点旋转状态与 snapshot 不符或非有限，拒绝透传局部尺寸：' + label);
+    for (const node of occurrences) {
+      if (node.type !== 'RECTANGLE') failAt('B3', label, false, '清单节点类型不是 RECTANGLE，拒绝透传局部尺寸：' + label);
+      const nodeTheta = Number(node.rotation ?? 0);
+      if (!Number.isFinite(nodeTheta) || !sameSize(nodeTheta, rawTheta)) {
+        failAt('B3', label, false, '清单旋转角度与 snapshot 不符（冲突）：' + label);
+      }
+      const ancestors = Array.isArray(node.ancestorIds) ? node.ancestorIds : [];
+      if (JSON.stringify(ancestors) !== JSON.stringify(rawEntry.ancestors)) {
+        failAt('B3', label, false, '清单祖先链与 snapshot 实际祖先链不符（错作用域）：' + label);
+      }
+      if (ancestors.some((ancestorId) => roleInfo.ambiguous.has(ancestorId))) {
+        failAt('B3', label, false, '祖先角色冲突歧义，无法确认 ind 祖先：' + label);
+      }
+    }
+    failAt('B3', label, actualInd, '节点实际祖先链中没有 ind 祖先，拒绝透传局部尺寸：' + label);
+    const size = raw.size;
+    failAt('B3', label, Boolean(size && Number.isFinite(size.x) && size.x > 0 && Number.isFinite(size.y) && size.y > 0),
+      'B1 snapshot 旋转矩形缺正有限 size（缺证），拒绝猜测局部尺寸：' + label);
+    for (const node of occurrences) {
+      if (node.localSize == null) {
+        plan.push({ node, size: { w: size.x, h: size.y } });
+        continue;
+      }
+      const existing = node.localSize;
+      if (typeof existing !== 'object' || !Number.isFinite(existing.w) || !Number.isFinite(existing.h)
+        || existing.w <= 0 || existing.h <= 0 || !sameSize(existing.w, size.x) || !sameSize(existing.h, size.y)) {
+        failAt('B3', label, false, '已有 localSize 与 snapshot size 冲突（冲突），拒绝覆盖：' + label);
+      }
+    }
+  }
+  for (const { node, size } of plan) {
+    if (node.localSize == null) node.localSize = { w: size.w, h: size.h };
+  }
+  return { updated: plan.length };
+}
+
 function createContents({ scope, snapshot, artifacts, collected, upstream, fontBytes, configRoot }) {
   const files = new Map();
   const config = Object.fromEntries(CONFIG_KEYS.filter((key) => key !== 'meta' && Object.hasOwn(artifacts.config, key))
@@ -192,6 +349,7 @@ function createContents({ scope, snapshot, artifacts, collected, upstream, fontB
   const inventories = collected.inventories;
   const ends = Object.keys(inventories);
   const fingerprints = indexVisualFingerprints(snapshot.document);
+  attachRotatedIndicatorSizes({ snapshot, inventories, expectedFileVersion: upstream.fileVersion });
   for (const [end, inventory] of Object.entries(inventories)) {
     for (const node of allNodesOf(inventory)) node.visualFingerprint = fingerprints.get(node.id);
     if (config.fonts) inventory.fonts = config.fonts;

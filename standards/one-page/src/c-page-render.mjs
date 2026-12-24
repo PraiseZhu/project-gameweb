@@ -253,7 +253,7 @@ function vectorArt(node, suffix = '') {
 // issue #243 附则：未旋转的 FRAME/GROUP/INSTANCE 容器自身画了简单实心/渐变填充
 // 或描边时同样内联——hot/ 视频播放框在稿上可能是容器而非 RECTANGLE，规范不按
 // 类型限死。旋转容器不支持（rect 画法不处理旋转），仍走显式失败。
-function rectArt(node, suffix = '') {
+function rectArt(node, suffix = '', local = null) {
   const isContainer = ['FRAME','GROUP','INSTANCE'].includes(node?.type);
   if (node?.type !== 'RECTANGLE' && !isContainer) return '';
   if (isContainer && (node.rotation ?? 0) % 360) return '';
@@ -286,8 +286,29 @@ function rectArt(node, suffix = '') {
   // 全透明 hot/ 保持不可见）；避免输出一颗只写 fill="none" 的空壳 SVG。
   if (!paint && !strokeW) return '';
   // 内描边：描边向内收缩一半宽度，clipPath 裁掉外半，效果等同 INSIDE 对齐
-  const inset = strokeW / 2;
-  const w = box.w, h = box.h;
+  const outerW = box.w, outerH = box.h;
+  let w = outerW, h = outerH;
+  let theta = 0;
+  let rotated = false;
+  if (local?.indicatorPanel && node.type === 'RECTANGLE') {
+    theta = Number(node.rotation ?? 0);
+    if (!Number.isFinite(theta)) throw new Error('C2 指示器旋转矩形角度非有限，无法恢复：' + node.id);
+    const normalized = ((theta % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+    rotated = normalized > 1e-9 && 2 * Math.PI - normalized > 1e-9;
+    if (rotated) {
+      const lw = Number(node.localSize?.w), lh = Number(node.localSize?.h);
+      if (!(Number.isFinite(lw) && lw > 0 && Number.isFinite(lh) && lh > 0)) {
+        throw new Error('C2 指示器旋转矩形缺可靠局部尺寸（旧包未透传或尺寸非法），拒绝从 AABB 反解：' + node.id);
+      }
+      const c = Math.abs(Math.cos(theta)), s = Math.abs(Math.sin(theta));
+      const expectW = c * lw + s * lh, expectH = s * lw + c * lh;
+      if (Math.abs(expectW - outerW) > 0.01 || Math.abs(expectH - outerH) > 0.01) {
+        throw new Error('C2 指示器旋转矩形局部尺寸与原外框不符，拒绝从 AABB 反解：' + node.id
+          + '（局部 ' + lw + '×' + lh + '，外框 ' + outerW + '×' + outerH + '）');
+      }
+      w = lw; h = lh;
+    }
+  }
   let clip = '';
   let clipAttr = '';
   if (strokeW) {
@@ -295,17 +316,21 @@ function rectArt(node, suffix = '') {
     clip = '<clipPath id="' + clipId + '"><rect width="' + w + '" height="' + h + '"' + (rx ? ' rx="' + rx + '"' : '') + '/></clipPath>';
     clipAttr = ' clip-path="url(#' + clipId + ')"';
   }
-  return '<svg class="art rect-art" aria-hidden="true" viewBox="0 0 ' + w + ' ' + h + '">' + defs + clip
-    + '<rect width="' + w + '" height="' + h + '"' + (rx ? attr('rx', rx) : '')
+  const rect = '<rect width="' + w + '" height="' + h + '"' + (rx ? attr('rx', rx) : '')
     + (paint ? attr('fill', paint) : ' fill="none"')
     + (strokeW ? attr('stroke', rgb(style.strokeColor)) + attr('stroke-width', strokeW * 2) + clipAttr : '')
-    + '/></svg>';
+    + '/>';
+  const body = rotated
+    ? '<g transform="translate(' + outerW / 2 + ' ' + outerH / 2 + ') rotate(' + theta * 180 / Math.PI
+      + ') translate(' + (-w / 2) + ' ' + (-h / 2) + ')">' + rect + '</g>'
+    : rect;
+  return '<svg class="art rect-art" aria-hidden="true" viewBox="0 0 ' + outerW + ' ' + outerH + '">' + defs + clip + body + '</svg>';
 }
 
 // 未命名形状原语的内联画法：矢量/布尔运算走 SVG 路径，矩形走 CSS 盒子。
 // rectArt 依赖 linearGradient，但它在下方定义——函数声明提升，运行时可用。
-function shapeArt(node, suffix = '') {
-  return vectorArt(node, suffix) || rectArt(node, suffix);
+function shapeArt(node, suffix = '', local = null) {
+  return vectorArt(node, suffix) || rectArt(node, suffix, local);
 }
 
 // 未命名矢量是否可以安全跳过：只有它根本没有可见填充内容时才允许（透明占位路径之类）。
@@ -640,7 +665,7 @@ const common = [
   '@media (min-width:1025px) and (min-aspect-ratio:16/9){:root{--fix-unit:var(--nav-unit)}}@media (min-width:1025px) and (min-aspect-ratio:8/3){[data-viewport-side="right"] :is(.menu-panel,[data-side-popover],[data-overlay-inline]){left:auto;right:100%}[data-viewport-side="left"] :is(.menu-panel,[data-side-popover],[data-overlay-inline]){right:auto;left:100%}}',
   '@media (max-width:1024px) and (min-aspect-ratio:750/1600){html[data-page-platform="mobile"] .screen-content,html[data-page-platform="dual"] [data-device="mobile"] .screen-content{height:min(var(--stage-height),100vh);height:min(var(--stage-height),100dvh)}}',
   '*,*::before,*::after{box-sizing:border-box}[data-action],[data-tab-group],[data-carousel-page],[data-dynamic-link],input[data-input-kind]{pointer-events:auto}[data-scrollable],a[href]{pointer-events:auto}body{margin:0;font-size:.16rem;user-select:none;background:#0a0b10;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}input,textarea,[contenteditable],[data-copy]{user-select:text}button{margin:0;padding:0;border:0;background:none;color:inherit;font:inherit;cursor:pointer;-webkit-font-smoothing:auto;-moz-osx-font-smoothing:auto}img{display:block;max-width:100%;-webkit-user-drag:none}button:focus-visible,a:focus-visible{outline:.03rem solid var(--focus-color);outline-offset:.05rem}[hidden]{display:none!important}',
-  ':root{font-synthesis:none}.vector-art{overflow:visible}.overlay.overlay-fullscreen:popover-open,.overlay.overlay-fullscreen{background:#0a0b10;isolation:isolate;display:grid;grid-template-rows:minmax(0,1fr);place-items:stretch;overflow:hidden}.overlay-fullscreen>.overlay-backdrop{pointer-events:none}.overlay-fullscreen>.overlay-content{display:block;min-height:0;width:100%;max-height:100%;overflow:auto;overscroll-behavior:contain;touch-action:pan-y}.overlay-fullscreen .overlay-layout{display:grid;position:relative;isolation:isolate;margin-inline:auto;width:var(--overlay-width);height:var(--overlay-height);max-width:100%}.overlay-fullscreen .overlay-layout>.module{grid-area:1/1}.overlay-fullscreen .overlay-layout button{flex-shrink:0}.carousel-design{display:contents}[data-carousel-page]{flex:1 1 0;min-width:0;height:100%;background:#dce5f5;box-shadow:0 0 0 1px #25233b;border-radius:1em;opacity:.65}[data-carousel-page][aria-pressed=true]{opacity:1;background:#fff}[data-carousel-page][data-ind-artwork]{background:none;box-shadow:none;opacity:1}',
+  ':root{font-synthesis:none}.vector-art{overflow:visible}.overlay.overlay-fullscreen:popover-open,.overlay.overlay-fullscreen{background:#0a0b10;isolation:isolate;display:grid;grid-template-rows:minmax(0,1fr);place-items:stretch;overflow:hidden}.overlay-fullscreen>.overlay-backdrop{pointer-events:none}.overlay-fullscreen>.overlay-content{display:block;min-height:0;width:100%;max-height:100%;overflow:auto;overscroll-behavior:contain;touch-action:pan-y}.overlay-fullscreen .overlay-layout{display:grid;position:relative;isolation:isolate;margin-inline:auto;width:var(--overlay-width);height:var(--overlay-height);max-width:100%}.overlay-fullscreen .overlay-layout>.module{grid-area:1/1}.overlay-fullscreen .overlay-layout button{flex-shrink:0}.carousel-design{display:contents}[data-carousel-page]:not([data-carousel-segment]){flex:1 1 0;min-width:0;height:100%;background:#dce5f5;box-shadow:0 0 0 1px #25233b;border-radius:1em;opacity:.65}[data-carousel-page][aria-pressed=true]:not([data-carousel-segment]){opacity:1;background:#fff}[data-carousel-page][data-ind-artwork]:not([data-carousel-segment]){background:none;box-shadow:none;opacity:1}button[data-carousel-segment]{appearance:none;-webkit-appearance:none;background:transparent;border:0;padding:0;box-shadow:none;border-radius:0}',
   'button[data-page-arrow]:disabled{cursor:not-allowed}button[data-page-arrow]:disabled:not([data-authored-disabled]){filter:grayscale(1) brightness(.7);opacity:.55}'
     + 'button[data-authored-disabled]>.disabled-arrow-art,button[data-authored-disabled]:disabled>:not(.disabled-arrow-art){visibility:hidden}'
     + 'button[data-authored-disabled]:disabled>.disabled-arrow-art{visibility:visible;inset:0;width:100%;height:100%}',
@@ -1327,7 +1352,9 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           return '<span id="' + visualId + '" class="module ' + visualId + '" aria-hidden="true"><img class="raster-art" alt="" draggable="false"'
             + attr('width', raster.width) + attr('height', raster.height) + ' data-src="' + escape(raster.path) + '"><noscript><img class="raster-art" alt="" src="' + escape(raster.path) + '"></noscript></span>';
         }
-        const painting = shapeArt(node, end + artIndex(node));
+        const indicatorPanelRect = Boolean(placement?.panel && node.type === 'RECTANGLE'
+          && (node.ancestorIds ?? []).some((ancestorId) => byRef.get(ref({ scope: node.scope, id: ancestorId }))?.role === 'ind'));
+        const painting = shapeArt(node, end + artIndex(node), indicatorPanelRect ? { indicatorPanel: true } : null);
         if (!painting) return '';
         const visualId = slug(end, node) + projection + '-art';
         layouts[end].push(rule(node, parent, visualId, index, null, null, false, [], {}, false, false, undefined, true));

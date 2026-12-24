@@ -37,6 +37,7 @@ export function runtime() {
   let wheelSum = 0;
   let wheelUsed = false;
   let start;
+  let gestureEpoch = 0;
   let suppressClick = 0;
   let footerOpen = false;
   let footerUntil = 0;
@@ -71,7 +72,8 @@ export function runtime() {
   function images(within) {
     for (const image of query('img[data-src]', within)) {
       if (!visible(image)) continue;
-      image.loading = image.hasAttribute('data-hero-background') ? 'eager' : 'lazy';
+      const eager = image.hasAttribute('data-hero-background') || Boolean(image.closest('[data-carousel-segment]'));
+      image.loading = eager ? 'eager' : 'lazy';
       if (image.hasAttribute('data-hero-background')) image.fetchPriority = 'high';
       const fallback = image.dataset.src;
       const dynamic = http(image.dataset.remoteSrc);
@@ -350,6 +352,7 @@ export function runtime() {
     // 单弹层语义只对「弹层→另一个独立弹层」成立——后者不在当前弹层内才先关宿主（issue #231）。
     const nestedMenu = node.hasAttribute('data-menu') && overlay && overlay.contains(node);
     const nestedModal = Boolean(overlay && overlay.contains(node) && !node.hasAttribute('data-menu') && !overlay.hasAttribute('data-menu'));
+    gestureEpoch += 1;
     if (nestedMenu) {
       // 记住宿主，但不关宿主、不解其 inert 链；菜单关闭时在 closeOverlay 恢复。
       if (!menuHost) { menuHost = overlay; menuHostOutside = overlayOutside; overlayOutside = []; }
@@ -408,6 +411,7 @@ export function runtime() {
   }
   function present(screen, animate = false, fromSwipe = false) {
     if (screen !== current) {
+      gestureEpoch += 1;
       if (!fromSwipe) suppressClick = 0;
       intro = undefined;
       finishTracks();
@@ -586,6 +590,7 @@ export function runtime() {
       for (const { item, slot, inactive } of slots) {
         hide(item, inactive);
         slot.replaceWith(item);
+        if (!inactive && visible(item)) images(item);
       }
       layer.remove();
     }
@@ -687,7 +692,10 @@ export function runtime() {
         else control.removeAttribute('aria-disabled');
       }
     }
-    if (visible(container)) images(container);
+    if (visible(container)) {
+      for (const panel of panels.slice(index * size, (index + 1) * size)) if (visible(panel)) images(panel);
+      images(container);
+    }
     if (index !== old && (move || page != null)) {
       cancelEntrances();
       const host = list ?? (panels.every((panel) => panel.parentElement === first.parentElement) ? first.parentElement : container);
@@ -711,6 +719,7 @@ export function runtime() {
     const next = chooseDevice();
     const screenKey = current?.dataset.screen;
     const changed = device !== next;
+    if (changed) gestureEpoch += 1;
     const recoverFocus = changed && device.contains(document.activeElement);
     const focusedTab = recoverFocus && document.activeElement.closest('[data-tab-group]');
     const preservePair = changed && overlay && !overlay.hasAttribute('data-menu') ? (overlay.dataset.modalPair || '') : '';
@@ -998,21 +1007,131 @@ export function runtime() {
     wheelSum += event.deltaY * ([1, 16, innerHeight][event.deltaMode] ?? 1);
     if (!wheelUsed && Math.abs(wheelSum) >= 28) { wheelUsed = true; step(Math.sign(wheelSum)); }
   }, { passive: false });
+  const fallbackCarouselBlocked = ignore + ',a,button,[role="button"],[role="tab"],[data-action],[data-tab-group],[data-carousel-page],'
+    + '[data-dynamic-link],input,textarea,select,form,[contenteditable]:not([contenteditable="false"]),[data-input-kind],'
+    + '[data-overlay],[data-menu],[data-scrollable],[data-onepage-ignore],[data-copy],.copy,.copy-text,[data-text-slot],'
+    + '[data-field-key],p,h1,h2,h3,h4,h5,h6,svg,video,audio,canvas,[role]';
+  function coversScreen(node, screen) {
+    if (!node || !screen) return false;
+    const rect = node.getBoundingClientRect(), host = screen.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0
+      && rect.left <= host.left + 2 && rect.top <= host.top + 2
+      && rect.right >= host.right - 2 && rect.bottom >= host.bottom - 2;
+  }
+  function screenBackgroundTarget(target, screen) {
+    if (!(target instanceof Element) || !screen || !(screen === target || screen.contains(target))) return false;
+    if (target.closest(fallbackCarouselBlocked)) return false;
+    if (target === screen || target.matches('.screen-content')) return true;
+    const marked = target.closest('[data-screen-bg],[data-hero-background]');
+    if (marked && screen.contains(marked) && coversScreen(marked, screen)) return true;
+    if (!target.matches('img.raster-art')) return false;
+    const span = target.parentElement, content = span?.parentElement;
+    return Boolean(span && span.matches('span.module[aria-hidden="true"]')
+      && content && content.matches('.screen-content') && screen.contains(content)
+      && coversScreen(target, screen));
+  }
+  function passiveCarouselAtPoint(x, y, screen) {
+    if (!screen || !visible(screen) || !screen.checkVisibility?.({ visibilityProperty: true })) return null;
+    const hits = query('[data-carousel]', screen).filter((node) => {
+      if (!visible(node) || !node.checkVisibility?.({ visibilityProperty: true })) return false;
+      const style = getComputedStyle(node);
+      if (style.display === 'none' || style.visibility === 'hidden') return false;
+      const rect = node.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0
+        && x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
+    });
+    if (hits.length !== 1) return null;
+    const node = hits[0];
+    if (getComputedStyle(node).pointerEvents !== 'none') return null;
+    const paging = own(config.bindings, node.id)?.pagination;
+    if (!paging) return null;
+    const list = paging.list && get(paging.list);
+    const panels = list ? [...list.children].filter((child) => child.tagName !== 'TEMPLATE' && child.hasAttribute('data-carousel-item'))
+      : (paging.panels ?? []).map(get).filter(Boolean);
+    const size = list ? paging.perPage : 1;
+    if (!(size >= 1) || !(Math.ceil(panels.length / size) > 1)) return null;
+    const hasSegment = query('[data-carousel-segment]:not([data-carousel-segment-static])', screen).some((segment) => {
+      if (segment.dataset.carouselTarget !== node.id && segment.dataset.indFor !== node.id) return false;
+      if (!visible(segment) || !segment.checkVisibility?.({ visibilityProperty: true })) return false;
+      const rect = segment.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    });
+    return hasSegment ? node : null;
+  }
+  function backgroundUnder(bg, owner) {
+    const zOf = (node) => {
+      for (let cur = node; cur && cur !== document.documentElement; cur = cur.parentElement) {
+        const style = getComputedStyle(cur);
+        if (style.position !== 'static' && style.zIndex !== 'auto') return Number(style.zIndex) || 0;
+      }
+      return 0;
+    };
+    const bgZ = zOf(bg), ownerZ = zOf(owner);
+    if (bgZ !== ownerZ) return ownerZ > bgZ;
+    return !(owner.compareDocumentPosition(bg) & Node.DOCUMENT_POSITION_FOLLOWING);
+  }
+  function fallbackCarouselAt(event) {
+    const target = event.target;
+    if (!screenBackgroundTarget(target, current)) return null;
+    const x = event.clientX, y = event.clientY;
+    const node = passiveCarouselAtPoint(x, y, current);
+    if (!node) return null;
+    const blank = target === current || target.matches('.screen-content');
+    const bg = target.closest('[data-screen-bg],[data-hero-background]') ?? target;
+    if (!blank && !backgroundUnder(bg, node)) return null;
+    return node;
+  }
+  function clearStart() {
+    if (start?.guardObserver) start.guardObserver.disconnect();
+    start = undefined;
+  }
   document.addEventListener('pointerdown', (event) => {
     if (!event.isPrimary || event.button !== 0 || event.target.closest(ignore) || overlay) return;
+    if (start?.guardObserver) start.guardObserver.disconnect();
+    const directCarousel = event.target.closest('[data-carousel]');
+    const fallback = directCarousel ? null : fallbackCarouselAt(event);
     start = { id: event.pointerId, x: event.clientX, y: event.clientY, touch: event.pointerType === 'touch',
-      carousel: event.target.closest('[data-carousel]'), interactive: event.target.closest('a,button,[role="button"]') };
+      carousel: directCarousel, fallbackCarousel: fallback, cancelled: false,
+      screen: current, device, epoch: gestureEpoch,
+      interactive: event.target.closest('a,button,[role="button"]') };
+    if (fallback) {
+      const origin = start;
+      const observer = new MutationObserver(() => {
+        origin.cancelled = true;
+        observer.disconnect();
+        if (origin.guardObserver === observer) origin.guardObserver = null;
+      });
+      observer.observe(document.documentElement, { subtree: true, childList: true, attributes: true,
+        attributeFilter: ['hidden', 'inert', 'style', 'class', 'data-carousel', 'data-carousel-segment',
+          'data-carousel-segment-static', 'data-ind-for', 'data-carousel-target', 'data-carousel-page', 'data-item-key'] });
+      start.guardObserver = observer;
+    }
   });
-  document.addEventListener('pointercancel', () => { start = undefined; });
+  document.addEventListener('pointercancel', () => { clearStart(); });
   document.addEventListener('pointerup', (event) => {
     if (!start || start.id !== event.pointerId) return;
     const origin = start;
+    origin.guardObserver?.disconnect();
     start = undefined;
     const dx = event.clientX - origin.x;
     const dy = event.clientY - origin.y;
     if (Math.max(Math.abs(dx), Math.abs(dy)) < 12) return;
     suppressClick = performance.now() + 350;
-    if (Math.abs(dx) >= 40 && Math.abs(dx) > 1.25 * Math.abs(dy) && origin.carousel) carousel(origin.carousel, -Math.sign(dx));
+    if (Math.abs(dx) >= 40 && Math.abs(dx) > 1.25 * Math.abs(dy)) {
+      if (origin.carousel) carousel(origin.carousel, -Math.sign(dx));
+      else if (origin.fallbackCarousel) {
+        const owner = origin.fallbackCarousel;
+        const valid = !origin.cancelled && event.isPrimary && origin.epoch === gestureEpoch
+          && current === origin.screen && device === origin.device
+          && owner.isConnected && current?.contains(owner) && visible(owner)
+          && owner.checkVisibility?.({ visibilityProperty: true })
+          && passiveCarouselAtPoint(origin.x, origin.y, current) === owner;
+        if (valid) {
+          const landed = document.elementFromPoint(event.clientX, event.clientY);
+          if (landed && owner.contains(landed)) carousel(owner, -Math.sign(dx));
+        }
+      }
+    }
     else if (Math.abs(dy) >= (footerOpen && origin.touch ? 30 : 64) && Math.abs(dy) > 1.25 * Math.abs(dx) && (origin.touch || !origin.interactive)) step(-Math.sign(dy), false, undefined, true);
   });
   for (const type of ['contextmenu','copy','cut','selectstart','dragstart']) document.addEventListener(type, (event) => {
