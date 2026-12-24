@@ -90,7 +90,31 @@ export function obligationMemberRefs(row) {
   return row?.evidence?.instances?.length ? row.evidence.instances : [row?.subject].filter(Boolean);
 }
 
-export function deriveObligations({ inventories, scope, config = {}, upstream = {}, frozenPackSha256 = null }) {
+export const indicatorKey = (ref) => JSON.stringify([ref?.scope,ref?.id]);
+
+// 每端独立取证。组件集内的实例和更深层组件仍需检查。
+export function indicatorDefinitionKeys(inventory) {
+  const keys = new Set();
+  for (const set of inventory?.attachments?.componentSets ?? []) {
+    if (typeof set.id !== 'string' || !set.id || !Array.isArray(set.nodes)) continue;
+    const scope = 'component-set:' + set.id;
+    const root = set.nodes.find(node => node.scope === scope && node.id === set.id);
+    if (root?.type !== 'COMPONENT_SET' || root.role !== 'ind') continue;
+    keys.add(indicatorKey(root));
+    const members = set.variants == null ? [] : set.variants;
+    if (!Array.isArray(members)) continue;
+    const ids = new Set(members.map(member => member?.id));
+    for (const node of set.nodes) {
+      if (node.scope === scope && node.role === 'ind' && node.type === 'COMPONENT'
+        && typeof node.id === 'string' && node.id && node.parentId === set.id
+        && (!members.length || ids.has(node.id))) keys.add(indicatorKey(node));
+    }
+  }
+  return keys;
+}
+
+export function deriveObligations({ inventories, scope, config = {}, upstream = {}, frozenPackSha256 = null },
+  { legacyIndicatorDefinitions = false } = {}) {
   const obligations = [];
   const baseLanguage = scope.baseLanguage ?? 'cn';
   const storeEffectiveLangs = (langs) => (Array.isArray(langs) && langs.length > 0 && !langs.includes(baseLanguage) ? langs : undefined);
@@ -504,7 +528,9 @@ export function deriveObligations({ inventories, scope, config = {}, upstream = 
       }
     }
 
+    const definitions = legacyIndicatorDefinitions ? null : indicatorDefinitionKeys(inventory);
     for (const indicator of nodes.filter((node) => visible(node) && node.role === 'ind')) {
+      if (definitions?.has(indicatorKey(indicator))) continue;
       const ownerRef = relations.find((row) => row.kind === 'ind' && row.from.id === indicator.id)?.to;
       const owner = byId.get(ownerRef?.id);
       const action = indicator.action;

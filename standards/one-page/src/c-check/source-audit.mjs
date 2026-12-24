@@ -1,5 +1,5 @@
 import { parseDataPath } from '../../../figma-naming/tool/src/onepage/paths.mjs';
-import { deriveObligations, isTestUrl, OBLIGATIONS_RULE, obligationMemberRefs } from '../obligations.mjs';
+import { deriveObligations, indicatorDefinitionKeys, indicatorKey, isTestUrl, OBLIGATIONS_RULE, obligationMemberRefs } from '../obligations.mjs';
 import { c2NodeView } from '../c2-contract.mjs';
 import { byteDigest, c1AssetPlan, endFile, PACK_FILES } from '../handoff-check.mjs';
 import { canonicalJson, sha256Hex } from '../canonical.mjs';
@@ -168,13 +168,25 @@ export function handoffObligations(handoff) {
     config:payload(PACK_FILES.config), upstream:handoff.manifest.upstream, frozenPackSha256:handoff.manifestSha256})) + '\n');
 }
 
-export function auditObligations(bytes, meta, config, browser) {
+const definitionReason = '指示条组件集或直属变体仅为定义，实际实例另行核验';
+
+export function definitionEvidencePaths(bytes, proof) {
+  const rows = JSON.parse(bytes).obligations;
+  const ends = new Set(rows.filter((row,index) => proof[index].reason === definitionReason).map(row => row.end));
+  if (!ends.size) return undefined;
+  if ([...ends].some(end => !['pc','mobile'].includes(end))) throw new Error('指示条定义证据端不符');
+  return {manifest:'definitions/b3-manifest.json', inventories:Object.fromEntries([...ends].map(end =>
+    [end,'definitions/inventory-'+end+'.json']))};
+}
+
+export function auditObligations(bytes, meta, config, browser, inventories = {}) {
   const source = JSON.parse(bytes);
   const { digest, ...body } = source;
   if (source.ruleVersion !== OBLIGATIONS_RULE || digest !== sha256Hex(body)
     || meta.obligations?.digest !== digest || meta.obligations?.version !== source.ruleVersion
     || meta.obligations?.sha256 !== byteDigest(bytes)
     || new Set(source.obligations.map((row) => row.id)).size !== source.obligations.length) throw new Error('B3 义务规则或摘要不符');
+  const definitions = new Map(Object.entries(inventories).map(([end,inventory]) => [end,indicatorDefinitionKeys(inventory)]));
   const ownerMatcher = (row) => {
     const owner = row.evidence?.owner;
     if (!owner) return null;
@@ -253,6 +265,9 @@ export function auditObligations(bytes, meta, config, browser) {
     return modalDomId(row, node.scope);
   };
   return source.obligations.map((row) => {
+    if (row.kind === 'indicator' && definitions.get(row.end)?.has(indicatorKey(row.subject))) {
+      return {id:row.id, basis:row.basis, status:'n_a', reason:definitionReason, domIds:[], findings:[]};
+    }
     const subject = matches(row,row.subject,{ ownerScoped: ['variant-action','logical-state'].includes(row.kind) });
     const contract = row.contract ?? {};
     const host = matches(row,row.evidence.owner);
@@ -394,7 +409,8 @@ export function auditObligations(bytes, meta, config, browser) {
         break;
       }
       case 'indicator':
-        candidates = subject.filter(node => !node.indicator || node.indicator.mode === contract.mode
+        candidates = subject.filter(node => node.domId && node.indicator && node.indicator.mode === contract.mode
+          && node.indicator.owner
           && matches(row,contract.owner).some(owner => owner.domId === node.indicator.owner)).map(node => node.domId);
         exact = candidates.some(id => browser.some(result => result.status === 'pass' && result.target.startsWith(id+':indicator:')));
         break;
