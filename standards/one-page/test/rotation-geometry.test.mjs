@@ -3524,22 +3524,28 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
         chain,
       };
     }, hostId);
-    const restoreAttrs = (snap) => page.evaluate(({ id, snap }) => {
-      const setAttr = (el, name, value) => value === null ? el.removeAttribute(name) : el.setAttribute(name, value);
-      for (const item of snap.chain) {
-        const el = item.id ? document.getElementById(item.id) : null;
-        if (!el) continue;
-        setAttr(el, 'class', item.className); setAttr(el, 'style', item.style);
-        setAttr(el, 'hidden', item.hidden); setAttr(el, 'inert', item.inert); setAttr(el, 'data-state', item.dataState);
-      }
-      const host = document.getElementById(id);
-      const faces = [...host.children].filter((face) => face.classList.contains('variant-face'));
-      for (const face of faces) {
-        const saved = snap.faces.find((item) => item.value === face.getAttribute('data-variant-value'));
-        if (!saved) continue;
-        setAttr(face, 'style', saved.style); setAttr(face, 'hidden', saved.hidden); setAttr(face, 'inert', saved.inert);
-      }
-    }, { id: hostId, snap });
+    const restoreAttrs = async (snap) => {
+      await page.evaluate(({ id, snap }) => {
+        const setAttr = (el, name, value) => value === null ? el.removeAttribute(name) : el.setAttribute(name, value);
+        const host = document.getElementById(id);
+        // 按快照祖先链逐级还原，覆盖无 id 的 device / screen-content / body / html。
+        let current = host;
+        for (const item of snap.chain) {
+          if (!current) break;
+          if (item.tag && current.tagName !== item.tag) break;
+          setAttr(current, 'class', item.className); setAttr(current, 'style', item.style);
+          setAttr(current, 'hidden', item.hidden); setAttr(current, 'inert', item.inert); setAttr(current, 'data-state', item.dataState);
+          current = current.parentElement;
+        }
+        const faces = [...host.children].filter((face) => face.classList.contains('variant-face'));
+        for (const face of faces) {
+          const saved = snap.faces.find((item) => item.value === face.getAttribute('data-variant-value'));
+          if (!saved) continue;
+          setAttr(face, 'style', saved.style); setAttr(face, 'hidden', saved.hidden); setAttr(face, 'inert', saved.inert);
+        }
+      }, { id: hostId, snap });
+      assert.deepEqual(await snapshot(), snap, 'restoreAttrs 后快照必须立即逐项等于目标快照');
+    };
     const injectStyle = (id, text) => page.evaluate(({ id, text }) => {
       const style = document.createElement('style'); style.id = id; style.textContent = text;
       document.head.appendChild(style);
@@ -3582,8 +3588,8 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
     assert.equal(out.verdict.validPageKeys.size, 0);
     assert.equal(out.facts.some((fact) => fact.state.hostVisible), true);
     await assertSnapshotStable(beforeOpacity, 'opacity probe');
-    await restoreAttrs(beforeOpacity);
     await removeStyle('probe-opacity-style');
+    await restoreAttrs(baseline);
     assert.deepEqual(await snapshot(), baseline);
 
     // 活动面自身 visibility:hidden（CSS 类规则）必须红
@@ -3594,8 +3600,8 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
     assert.ok(out.verdict.failures.some((item) => item.reason === 'state-active-face-display'), '活动面自身 visibility:hidden 必须红');
     assert.equal(out.verdict.validPageKeys.size, 0);
     await assertSnapshotStable(beforeVis, 'visibility class probe');
-    await restoreAttrs(beforeVis);
     await removeStyle('probe-vis-style');
+    await restoreAttrs(baseline);
     assert.deepEqual(await snapshot(), baseline);
 
     // 宿主自身 visibility:hidden：纯继承合法，且探测后宿主 style 原值逐项恢复
@@ -3619,6 +3625,7 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
     await assertSnapshotStable(bothSnap, 'both hidden probe');
     await restoreAttrs(baseline);
     await removeStyle('probe-both-style');
+    assert.deepEqual(await snapshot(), baseline);
 
     // 祖先 visibility:hidden 继承合法；叠加面自身 hidden 规则必须红
     const screenContentSelector = '[data-screen] .screen-content';
@@ -3652,14 +3659,62 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
     await restoreAncestorStyle(screenContentSelector, opOrig);
     assert.deepEqual(await snapshot(), baseline);
 
-    // display:none / 设备 hidden：隐藏祖先只放宽屏幕可见性，自身语义仍合法
+    // 祖先 [hidden]：继承隐藏合法；活动面自身 opacity:0 / visibility:hidden 分别必须红
+    const hiddenOrig = await setAncestorAttr(screenContentSelector, 'hidden', '');
+    const hiddenAncestorSnap = await snapshot();
+    out = await inspect();
+    assert.deepEqual(out.verdict.failures, []);
+    assert.equal(out.verdict.validPageKeys.size, 2);
+    await assertSnapshotStable(hiddenAncestorSnap, 'ancestor hidden');
+    await injectStyle('probe-hidden-opacity-style', '.probe-hidden-opacity > .variant-face[data-variant-value="on"]{opacity:0 !important}');
+    await page.evaluate((id) => document.getElementById(id).classList.add('probe-hidden-opacity'), hostId);
+    const hiddenOwnOpacitySnap = await snapshot();
+    out = await inspect();
+    assert.ok(out.verdict.failures.some((item) => item.reason === 'state-active-face-display'), '祖先 hidden 下活动面自身 opacity:0 必须红');
+    assert.equal(out.verdict.validPageKeys.size, 0);
+    await assertSnapshotStable(hiddenOwnOpacitySnap, 'ancestor hidden + own opacity 0');
+    await removeStyle('probe-hidden-opacity-style');
+    await restoreAttrs(hiddenAncestorSnap);
+    await injectStyle('probe-hidden-vis-style', '.probe-hidden-vis > .variant-face[data-variant-value="on"]{visibility:hidden !important}');
+    await page.evaluate((id) => document.getElementById(id).classList.add('probe-hidden-vis'), hostId);
+    const hiddenOwnVisSnap = await snapshot();
+    out = await inspect();
+    assert.ok(out.verdict.failures.some((item) => item.reason === 'state-active-face-display'), '祖先 hidden 下活动面自身 visibility:hidden 必须红');
+    assert.equal(out.verdict.validPageKeys.size, 0);
+    await assertSnapshotStable(hiddenOwnVisSnap, 'ancestor hidden + own visibility hidden');
+    await removeStyle('probe-hidden-vis-style');
+    await restoreAttrs(hiddenAncestorSnap);
+    await restoreAncestorAttr(screenContentSelector, 'hidden', hiddenOrig);
+    assert.deepEqual(await snapshot(), baseline);
+
+    // display:none：继承隐藏合法；活动面自身 opacity:0 / visibility:hidden 分别必须红
     const displayOrig = await setAncestorStyle(screenContentSelector, 'display', 'none');
     const displaySnap = await snapshot();
     out = await inspect();
     assert.deepEqual(out.verdict.failures, []);
     assert.equal(out.verdict.validPageKeys.size, 2);
     await assertSnapshotStable(displaySnap, 'ancestor display none');
+    await injectStyle('probe-display-opacity-style', '.probe-display-opacity > .variant-face[data-variant-value="on"]{opacity:0 !important}');
+    await page.evaluate((id) => document.getElementById(id).classList.add('probe-display-opacity'), hostId);
+    const displayOwnOpacitySnap = await snapshot();
+    out = await inspect();
+    assert.ok(out.verdict.failures.some((item) => item.reason === 'state-active-face-display'), '祖先 display:none 下活动面自身 opacity:0 必须红');
+    assert.equal(out.verdict.validPageKeys.size, 0);
+    await assertSnapshotStable(displayOwnOpacitySnap, 'ancestor display none + own opacity 0');
+    await removeStyle('probe-display-opacity-style');
+    await restoreAttrs(displaySnap);
+    await injectStyle('probe-display-vis-style', '.probe-display-vis > .variant-face[data-variant-value="on"]{visibility:hidden !important}');
+    await page.evaluate((id) => document.getElementById(id).classList.add('probe-display-vis'), hostId);
+    const displayOwnVisSnap = await snapshot();
+    out = await inspect();
+    assert.ok(out.verdict.failures.some((item) => item.reason === 'state-active-face-display'), '祖先 display:none 下活动面自身 visibility:hidden 必须红');
+    assert.equal(out.verdict.validPageKeys.size, 0);
+    await assertSnapshotStable(displayOwnVisSnap, 'ancestor display none + own visibility hidden');
+    await removeStyle('probe-display-vis-style');
+    await restoreAttrs(displaySnap);
     await restoreAncestorStyle(screenContentSelector, displayOrig);
+    assert.deepEqual(await snapshot(), baseline);
+
     const deviceSelector = '[data-device="mobile"]';
     const deviceHiddenOrig = await setAncestorAttr(deviceSelector, 'hidden', '');
     const deviceSnap = await snapshot();
@@ -3700,21 +3755,52 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
   assert.deepEqual(modalModel.issues, []);
   assert.equal(modalModel.claims.length, 2);
   await withPage(modalBuilt, viewport, async (page) => {
+    const modalHostId = modalModel.claims[0].ownerDomId;
     const inspectModal = async () => {
       const checks = await contentChecks(page, modalMeta, 'mobile');
       const facts = await collectRotationClaimDomFacts(page, modalModel.claims);
       return { checks, facts, verdict: judgeRotationInstanceClaims({ model: modalModel, checks, domFacts: facts }) };
     };
-    const snap = () => page.evaluate(() => {
-      const overlay = document.querySelector('[data-overlay]');
-      return { hidden: overlay?.getAttribute('hidden') ?? null, inert: overlay?.getAttribute('inert') ?? null,
-        style: overlay?.getAttribute('style') ?? null };
-    });
+    const snap = () => page.evaluate((id) => {
+      const host = document.getElementById(id);
+      const chain = [];
+      for (let current = host; current; current = current.parentElement) {
+        chain.push({ tag: current.tagName, className: current.getAttribute('class'),
+          style: current.getAttribute('style'), hidden: current.getAttribute('hidden'),
+          inert: current.getAttribute('inert'), dataState: current.getAttribute('data-state') });
+      }
+      return {
+        faces: [...host.children].filter((face) => face.classList.contains('variant-face')).map((face) => ({
+          value: face.getAttribute('data-variant-value'), className: face.getAttribute('class'),
+          style: face.getAttribute('style'), hidden: face.getAttribute('hidden'), inert: face.getAttribute('inert'),
+        })),
+        chain,
+      };
+    }, modalHostId);
+    const restoreModal = (snapshot) => page.evaluate(({ id, snapshot }) => {
+      const setAttr = (el, name, value) => value === null ? el.removeAttribute(name) : el.setAttribute(name, value);
+      const host = document.getElementById(id);
+      let current = host;
+      for (const item of snapshot.chain) {
+        if (!current) break;
+        if (item.tag && current.tagName !== item.tag) break;
+        setAttr(current, 'class', item.className); setAttr(current, 'style', item.style);
+        setAttr(current, 'hidden', item.hidden); setAttr(current, 'inert', item.inert); setAttr(current, 'data-state', item.dataState);
+        current = current.parentElement;
+      }
+      const faces = [...host.children].filter((face) => face.classList.contains('variant-face'));
+      for (const face of faces) {
+        const saved = snapshot.faces.find((item) => item.value === face.getAttribute('data-variant-value'));
+        if (!saved) continue;
+        setAttr(face, 'class', saved.className); setAttr(face, 'style', saved.style);
+        setAttr(face, 'hidden', saved.hidden); setAttr(face, 'inert', saved.inert);
+      }
+    }, { id: modalHostId, snapshot });
     const before = await snap();
     let out = await inspectModal();
     assert.deepEqual(out.verdict.failures, []);
     assert.equal(out.verdict.validPageKeys.size, 2);
-    assert.deepEqual(await snap(), before);
+    assert.deepEqual(await snap(), before, 'hidden modal 量测前后宿主/面/祖先原值一致');
     await page.evaluate(() => {
       const overlay = document.querySelector('[data-overlay]');
       if (overlay) { overlay.removeAttribute('hidden'); overlay.removeAttribute('inert'); }
@@ -3722,12 +3808,27 @@ test('state 宿主 opacity/visibility 继承与自身隐藏 Chromium 直接用�
     const openSnap = await snap();
     out = await inspectModal();
     assert.deepEqual(out.verdict.failures, []);
+    assert.equal(out.verdict.validPageKeys.size, 2);
+    assert.deepEqual(await snap(), openSnap, '打开弹窗后量测前后宿主/面/祖先原值一致');
+    // 弹窗打开态内切换 off 再恢复，原值逐项还原
+    await page.evaluate((id) => {
+      const host = document.getElementById(id);
+      host.setAttribute('data-state', 'off');
+      for (const face of host.querySelectorAll(':scope > .variant-face')) {
+        const show = face.getAttribute('data-variant-value') === 'off';
+        face.toggleAttribute('hidden', !show); face.toggleAttribute('inert', !show);
+      }
+    }, modalHostId);
+    const offSnap = await snap();
+    out = await inspectModal();
+    assert.deepEqual(out.verdict.failures, []);
+    assert.equal(out.verdict.validPageKeys.size, 2);
+    assert.deepEqual(await snap(), offSnap, '弹窗 off 量测前后宿主/面/祖先原值一致');
+    await restoreModal(openSnap);
+    out = await inspectModal();
+    assert.deepEqual(out.verdict.failures, []);
     assert.deepEqual(await snap(), openSnap);
-    await page.evaluate(({ hidden, inert, style }) => {
-      const overlay = document.querySelector('[data-overlay]');
-      if (!overlay) return;
-      const setAttr = (name, value) => value === null ? overlay.removeAttribute(name) : overlay.setAttribute(name, value);
-      setAttr('hidden', hidden); setAttr('inert', inert); setAttr('style', style);
-    }, before);
+    await restoreModal(before);
+    assert.deepEqual(await snap(), before);
   });
 });
