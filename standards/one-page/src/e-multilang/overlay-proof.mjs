@@ -14,8 +14,135 @@ import { byteDigest } from '../handoff-check.mjs';
 import { collectModalAcceptancePlan, compositeOverlayReference, isBlackScrimColor, judgeModalAcceptance, MODAL_ACCEPTANCE_RULE, overlayPlacement, reachableModalIds, sameColor } from '../c-check/overlay-reference.mjs';
 import { liveTextProof, probeModalEntry } from '../c-check/browser-audit.mjs';
 import { need } from './e-check.mjs';
+import { sameVariationAxes } from '../font-instance.mjs';
 
 export const OVERLAY_PROOF_RULE = 'onepage-e-overlay-proof/v1';
+
+// E 外语页 trace 投影：翻译后文字/目标字体身份/目标轴必须替换基础语预期；基础语多轴到
+// 静态/仅 wght 目标时去掉基础语 fontInstance（不拿基础语 PS/轴/字形宽度当译文预期），
+// 目标多轴则写回目标身份与预期轴（含已声明资源覆盖），且标记 projectedTranslation 让
+// liveTextProof 走按预期轴独立排版的对照样本而非基础语源 renderBox。
+export function projectLocaleMeta(meta, locale, lang = null) {
+  const nodes = meta?.nodes ?? [];
+  const hasText = nodes.some((trace) => trace.text?.trim() || trace.fontInstance);
+  if (!locale || !Array.isArray(locale.rows)) {
+    if (hasText) throw new Error('外语弹层缺目标 locale 投影，禁止退回基础语：' + (meta?.baseLanguage ?? '?'));
+    return meta;
+  }
+  if (typeof locale.lang !== 'string' || !locale.lang) throw new Error('外语目标 locale 缺语言归属');
+  if (lang && locale.lang !== lang) throw new Error('外语目标 locale 语言串用：' + locale.lang + ' != ' + lang);
+  const rows = new Map();
+  for (const row of locale.rows) {
+    if (typeof row?.id !== 'string' || !row.id) throw new Error('外语制作行缺锚点 id');
+    if (rows.has(row.id)) throw new Error('重复制作锚点：' + row.id);
+    if (row.lang !== locale.lang) throw new Error('外语制作行语言归属不符：' + row.id + ' / ' + row.lang + ' != ' + locale.lang);
+    if (typeof row.end !== 'string' || !row.end) throw new Error('外语制作行缺 end 归属：' + row.id);
+    rows.set(row.id, row);
+  }
+  const validateResourceEvidence = (resource, domId, multiAxis) => {
+    const prefix = multiAxis ? '外语目标多轴缺预期轴或资源覆盖证据：' : '外语目标资源证据不完整：';
+    if (!resource || typeof resource.alias !== 'string' || !resource.alias
+      || typeof resource.family !== 'string' || !resource.family
+      || typeof resource.postscript !== 'string' || !resource.postscript
+      || !Array.isArray(resource.postscriptAliases) || !resource.postscriptAliases.length
+      || !resource.postscriptAliases.every((item) => typeof item === 'string' && item.trim())
+      || !Array.isArray(resource.coveredChars)
+      || !['static', 'wght-only', 'multi-axis'].includes(resource.identityMode)) {
+      throw new Error(prefix + domId);
+    }
+    if (resource.identityMode === 'multi-axis') {
+      if (!resource.expectedAxes || !Object.keys(resource.expectedAxes).length) {
+        throw new Error('外语目标多轴资源缺预期轴证据：' + domId);
+      }
+    } else if (resource.expectedAxes) {
+      throw new Error('静态/仅 wght 资源不得携带多轴预期：' + domId);
+    }
+  };
+  return {
+    ...meta,
+    localeProjection: true,
+    nodes: nodes.map((trace) => {
+      const row = rows.get(trace.domId);
+      if (!row) {
+        if (trace.text?.trim() || trace.fontInstance) throw new Error('外语投影缺对应可见翻译行：' + String(trace.domId));
+        return trace;
+      }
+      if (row.lang !== locale.lang) throw new Error('外语制作行语言归属不符：' + row.id);
+      if (typeof row.end !== 'string' || !row.end || (trace.end && row.end !== trace.end)) {
+        throw new Error('外语制作行 end 归属不符：' + trace.domId + ' / ' + row.end + ' != ' + trace.end);
+      }
+      if (row.hidden) return trace;
+      const next = { ...trace, text: row.text, untranslated: row.untranslated === true };
+      // 缺译占位行：清除基础语 fontInstance、投影占位文本，不要求 targetFont；沿用
+      // 真实 data-untranslated + trace.untranslated 双条件走 deferredUntranslated 元素盒。
+      if (row.untranslated === true) {
+        delete next.fontInstance;
+        return next;
+      }
+      const target = row.targetFont;
+      if (!target?.alias || !target.identityMode) {
+        throw new Error('外语目标缺已读字体身份证据：' + trace.domId);
+      }
+      // 从已读身份独立判别：只有身份明确为静态/仅 wght 才允许清基础轴；应含多轴时
+      // 缺 targetFont 预期轴/资源覆盖等任何证据都不得退成静态放过。
+      const multiAxis = target.multiAxis === true || target.identityMode === 'multi-axis';
+      const resources = target.resources;
+      if (!Array.isArray(resources) || !resources.length) {
+        throw new Error((multiAxis ? '外语目标多轴缺预期轴或资源覆盖证据：' : '外语目标静态/仅 wght 缺资源覆盖证据：') + trace.domId);
+      }
+      const expectedMulti = multiAxis;
+      resources.forEach((resource) => validateResourceEvidence(resource, trace.domId, expectedMulti));
+      const primary = resources[0];
+      if (multiAxis) {
+        if (!target.styleApplied || !target.expectedAxes || !Object.keys(target.expectedAxes).length) {
+          throw new Error('外语目标多轴缺预期轴或资源覆盖证据：' + trace.domId);
+        }
+        if (primary.alias !== target.alias) {
+          throw new Error('外语目标首资源 alias 与目标不一致：' + trace.domId);
+        }
+        if (primary.identityMode !== target.identityMode) {
+          throw new Error('外语目标首资源 identityMode 与目标不一致：' + trace.domId);
+        }
+        if (!sameVariationAxes(target.expectedAxes, primary.expectedAxes)) {
+          throw new Error('外语目标首资源预期轴与目标不一致：' + trace.domId);
+        }
+        const base = trace.fontInstance ?? {};
+        next.fontInstance = {
+          ...base,
+          ...(row.fontGeometry ?? {}),
+          expectedAxes: { ...target.expectedAxes },
+          variationSettings: target.variationSettings,
+          firstAlias: target.alias,
+          postscript: target.postscript,
+          family: target.family,
+          resources,
+          text: row.text,
+          projectedTranslation: true,
+          expectedSampleOnly: true,
+          renderBox: null,
+          layoutWidth: null,
+          source: 'locale-target',
+        };
+      } else {
+        if (target.identityMode !== 'static' && target.identityMode !== 'wght-only') {
+          throw new Error('外语目标字体身份模式非法：' + target.identityMode);
+        }
+        if (target.expectedAxes) throw new Error('静态/仅 wght 目标不得携带多轴预期：' + trace.domId);
+        if (resources.some((resource) => resource.identityMode === 'multi-axis')) {
+          throw new Error('静态/仅 wght 目标资源栈含多轴资源证据：' + trace.domId);
+        }
+        if (primary.alias !== target.alias) {
+          throw new Error('外语目标首资源 alias 与目标不一致：' + trace.domId);
+        }
+        if (primary.identityMode !== target.identityMode) {
+          throw new Error('外语目标首资源 identityMode 与目标不一致：' + trace.domId);
+        }
+        delete next.fontInstance;
+      }
+      return next;
+    }),
+  };
+}
 
 // 与 C3 auditOverlayReference 同一 in-page 逻辑（懒加载等齐）：弹层内所有可见 img
 // 必须 complete 且解码成功，绝不在未就绪的截屏上量几何/做比对。
@@ -69,13 +196,33 @@ export function judgeOverlayEntryProof({ enforced = [], skipped = [] } = {}) {
   return { ok: true, reason: null };
 }
 
+// E 外语弹层不得接受 font-deferred；仅允许既有 input-placeholder 合同与和缺译行匹配的
+// untranslated-placeholder。调用方不得只取 rect 忽略 deferred 类型。
+export function judgeOverlayLiveTextDeferred(liveText, proofMeta, entry) {
+  for (const proof of liveText ?? []) {
+    if (proof?.deferred == null) continue;
+    if (proof.deferred === 'input-placeholder') continue;
+    if (proof.deferred === 'untranslated-placeholder') {
+      const trace = (proofMeta?.nodes ?? []).find((row) => row.end === entry.end && row.domId === proof.domId
+        && (row.ancestors ?? []).includes(entry.nodeId));
+      if (!trace || trace.untranslated !== true) {
+        throw new Error('外语弹层不合法 deferred：untranslated-placeholder 与缺译行不匹配：' + proof.domId);
+      }
+      continue;
+    }
+    throw new Error('外语弹层禁止 deferred：' + proof.deferred + ' / ' + proof.domId);
+  }
+  return true;
+}
+
 /**
  * 单个外语弹窗义务的像素核验。entry 是 C3 报告 deferredOverlayProofs 行附加参考图 bytes：
  * { overlayId, end, nodeId, languages, viewport, figmaReferenceSha256, reference(bytes) }。
  * 返回 { overlayId, status, detail, artifacts }：artifacts 为 reference/actual/diff 三张 PNG
  * bytes（compareOnePage 产物），status 只有 pass/fail——任何核验断点都折成 fail，由上层收口。
  */
-async function proveOneOverlay({ browser, origin, lang, entry, meta, write }) {
+async function proveOneOverlay({ browser, origin, lang, entry, meta, locale, write }) {
+  const proofMeta = projectLocaleMeta(meta, locale, lang);
   const detail = { overlayId: entry.overlayId, end: entry.end, nodeId: entry.nodeId, languages: entry.languages,
     viewport: entry.viewport, figmaReferenceSha256: entry.figmaReferenceSha256 };
   const fail = (reason, extra = {}) => ({ overlayId: entry.overlayId, status: 'fail', detail: { ...detail, reason, ...extra }, artifacts: null });
@@ -204,7 +351,8 @@ async function proveOneOverlay({ browser, origin, lang, entry, meta, write }) {
     const composite = compositeOverlayReference({ baseScreenshot: expectedFullscreen ? null : baseScreenshot,
       overlayPng: entry.reference, placement, viewport: entry.viewport, fullscreen: expectedFullscreen });
     // 外语页字体已加载，liveTextProof 走正常墨迹遮罩路径——回落即炸，绝不放宽。
-    const liveText = await liveTextProof(page, context, { end: entry.end, nodeId: null, overlayNodeId: entry.nodeId, textMasks: [] }, meta);
+    const liveText = await liveTextProof(page, context, { end: entry.end, nodeId: null, overlayNodeId: entry.nodeId, textMasks: [] }, proofMeta);
+    judgeOverlayLiveTextDeferred(liveText, proofMeta, entry);
     detail.liveText = liveText.length;
     const compositeSha = createHash('sha256').update(composite).digest('hex');
     detail.compositeSha256 = compositeSha;
@@ -292,14 +440,14 @@ async function proveOneOverlay({ browser, origin, lang, entry, meta, write }) {
  * 消费某语言的全部 deferred 弹窗义务。deferredEntries 中的每条必须已附加 reference
  * （参考 PNG bytes，由 runEBuild 从 references.json 校验载入）。返回按 overlayId 排序的结论行。
  */
-export async function measureOverlayProofs({ browser, pageRoot, lang, deferredEntries, meta, write }) {
+export async function measureOverlayProofs({ browser, pageRoot, lang, deferredEntries, meta, locale = null, write }) {
   if (!deferredEntries?.length) return [];
   const server = createSafeStaticServer(pageRoot);
   const origin = await server.listen();
   try {
     const rows = [];
     for (const entry of deferredEntries) {
-      rows.push(await proveOneOverlay({ browser, origin, lang, entry, meta, write }));
+      rows.push(await proveOneOverlay({ browser, origin, lang, entry, meta, locale, write }));
     }
     rows.sort((left, right) => left.overlayId.localeCompare(right.overlayId));
     need(!server.requestedPaths().some(({ status }) => status >= 400), '外语弹窗核验缺本地资源');

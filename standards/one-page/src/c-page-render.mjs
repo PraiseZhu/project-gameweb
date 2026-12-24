@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tightHorizontalGroup } from './rail-groups.mjs';
 import { selectedIndicator, viewportRail } from './viewport-layout.mjs';
@@ -19,6 +19,9 @@ import { runtime } from './c-page-runtime.mjs';
 import { authoredDisabledArrow, c2NodeView } from './c2-contract.mjs';
 import { variantPropertyName, variantPropertyPairs, variantPropertyRaw } from '../../figma-naming/tool/src/lang-axis.mjs';
 import { isTabExpandedInstance, rejectStructuralOverride, tabInstanceVariantValues } from './variant-overrides.mjs';
+import { inspectFontBytes } from './font-identity.mjs';
+import { resolveFontInstance, variationSettingsOf } from './font-instance.mjs';
+import { missingGlyphs } from './cmap.mjs';
 import { buildGeometryIndex, geometryKey, instanceTextWorld, invertAffine, isIdentityLinear, multiplyAffine, resolveLocalSize } from './rotation-geometry.mjs';
 
 export { rejectStructuralOverride } from './variant-overrides.mjs';
@@ -712,11 +715,96 @@ const common = [
   ':root{--intro-nav-delay:320ms;--intro-crystal-delay:440ms;--intro-social-delay:480ms;--intro-slogan-delay:600ms;--intro-flash-delay:700ms;--return-slogan-delay:80ms;--return-flash-delay:180ms;--intro-chrome-duration:500ms;--intro-slogan-duration:650ms;--intro-flash-duration:200ms;--intro-crystal-duration:600ms;--intro-shift:.18rem;--intro-flash-floor:.5}',
 ].join('\n');
 
-function textAppearance(text, box, reset = false) {
+// 富文本 characterStyleOverrides：逐字符求实际生效字体身份。全部字符同一身份时才把该
+// 身份作为整段渲染/排版样式；混合/部分覆盖回退节点父样式，绝不拿首字符风格误套整段。
+// identities 保留每个真实生效身份供调用方逐个核验（混合覆盖不得跳过 override 冲突）。
+// 换族或换字重时不继承旧 fontStyle/fontPostScriptName，避免旧 PS 把新字体/新字重钉死。
+export function effectiveTextFont(text) {
+  const base = {
+    family: text?.fontFamily ?? null,
+    weight: text?.fontWeight ?? null,
+    style: text?.fontStyle ?? null,
+    postScriptName: text?.fontPostScriptName ?? null,
+  };
+  const characters = typeof text?.characters === 'string' ? text.characters : '';
+  const chars = [...characters];
+  const overrides = text?.characterStyleOverrides;
+  const table = text?.styleOverrideTable || {};
+  if (!Array.isArray(overrides) || !overrides.length || !chars.length) {
+    return { ...base, uniform: true, mixed: false, source: 'base', identities: [base] };
+  }
+  const identityOf = (style) => {
+    const entry = style && typeof style === 'object' ? style : {};
+    const family = entry.fontFamily ?? base.family;
+    const weight = entry.fontWeight ?? base.weight;
+    const changed = (entry.fontFamily != null && entry.fontFamily !== base.family)
+      || (entry.fontWeight != null && entry.fontWeight !== base.weight)
+      || (entry.fontStyle != null && entry.fontStyle !== base.style)
+      // 仅改 PostScript 名也是换字形身份，不得沿用可能冲突的旧 style。
+      || (entry.fontPostScriptName != null && entry.fontPostScriptName !== base.postScriptName);
+    const styleValue = entry.fontStyle !== undefined
+      ? entry.fontStyle
+      : changed ? null : base.style;
+    const psValue = entry.fontPostScriptName !== undefined
+      ? entry.fontPostScriptName
+      : changed ? null : base.postScriptName;
+    return {
+      family,
+      weight,
+      style: styleValue ?? null,
+      postScriptName: psValue ?? null,
+    };
+  };
+  const identityKey = (id) => JSON.stringify([id.family, id.weight, id.style, id.postScriptName]);
+  const identities = [];
+  const seen = new Set();
+  let common = null;
+  let mixed = false;
+  // Figma overrides 数组可能按 UTF-16 code unit 长度（含代理对拆成两项）传递，也可能
+  // 按完整码点长度传递。以 overrides.length 与两种长度对比区分，绝不盲目把一种当另一种。
+  const unitsIndexed = overrides.length === characters.length && characters.length !== chars.length;
+  if (unitsIndexed) {
+    let unitIndex = 0;
+    for (const ch of chars) {
+      const styleId = overrides[unitIndex] || 0;
+      const style = styleId ? (table[styleId] || table[String(styleId)] || {}) : {};
+      const identity = identityOf(style);
+      const key = identityKey(identity);
+      if (!seen.has(key)) { seen.add(key); identities.push(identity); }
+      if (!common) common = identity;
+      else if (common.family !== identity.family || common.weight !== identity.weight
+        || common.style !== identity.style || common.postScriptName !== identity.postScriptName) {
+        mixed = true;
+      }
+      unitIndex += ch.length;
+    }
+  } else {
+    for (let i = 0; i < chars.length; i += 1) {
+      const styleId = overrides[i] || 0;
+      const style = styleId ? (table[styleId] || table[String(styleId)] || {}) : {};
+      const identity = identityOf(style);
+      const key = identityKey(identity);
+      if (!seen.has(key)) { seen.add(key); identities.push(identity); }
+      if (!common) common = identity;
+      else if (common.family !== identity.family || common.weight !== identity.weight
+        || common.style !== identity.style || common.postScriptName !== identity.postScriptName) {
+        mixed = true;
+      }
+    }
+  }
+  if (!common || mixed) return { ...base, uniform: false, mixed: true, source: 'mixed', identities };
+  return { ...common, uniform: true, mixed: false, source: 'override', identities };
+}
+
+function textAppearance(text, box, reset = false, variationSettings = '', textFont = null) {
   let css = reset ? 'background-image:none;-webkit-background-clip:border-box;background-clip:border-box;'
-    + '-webkit-text-fill-color:currentColor;color:inherit;text-shadow:none;filter:none;-webkit-text-stroke:0;paint-order:normal;' : '';
-  if (Number.isFinite(text.fontWeight)) css += 'font-weight:' + text.fontWeight + ';';
-  css += /italic/i.test(String(text.fontStyle ?? text.fontPostScriptName ?? '')) ? 'font-style:italic;' : reset ? 'font-style:normal;' : '';
+    + '-webkit-text-fill-color:currentColor;color:inherit;text-shadow:none;filter:none;-webkit-text-stroke:0;paint-order:normal;'
+    + 'font-variation-settings:normal;' : '';
+  const weight = textFont ? textFont.weight : text.fontWeight;
+  if (Number.isFinite(weight)) css += 'font-weight:' + weight + ';';
+  if (variationSettings) css += 'font-variation-settings:' + variationSettings + ';';
+  const styleSource = textFont ? (textFont.style ?? textFont.postScriptName) : (text.fontStyle ?? text.fontPostScriptName);
+  css += /italic/i.test(String(styleSource ?? '')) ? 'font-style:italic;' : reset ? 'font-style:normal;' : '';
   const color = text.color;
   const stops = color?.gradientStops ?? [];
   const uniformInk = reset && stops.length > 0 && stops.every((stop) => rgb(stop.color) === rgb(stops[0].color))
@@ -743,7 +831,7 @@ function textAppearance(text, box, reset = false) {
   return css;
 }
 
-function rule(node, parent, key, index, family, asset, cover = false, gridChildren = [], design = {}, decorativeImg = false, fixUnit = false, pointerEvents = undefined, shapePrimitive = false, rotation = null) {
+function rule(node, parent, key, index, family, asset, cover = false, gridChildren = [], design = {}, decorativeImg = false, fixUnit = false, pointerEvents = undefined, shapePrimitive = false, rotation = null, textVariation = '', textFont = null) {
   const box = node.role === 'sec' ? null
     : (parent && node.parentId !== parent.id && node.pageBox && parent.pageBox
       ? { x: node.pageBox.x - parent.pageBox.x, y: node.pageBox.y - parent.pageBox.y, w: node.pageBox.w, h: node.pageBox.h }
@@ -836,7 +924,7 @@ function rule(node, parent, key, index, family, asset, cover = false, gridChildr
     if (vAlign && Number.isFinite(box?.h) && Number.isFinite(node.text.fontSize) && box.h > node.text.fontSize * 1.2) css += 'display:flex;flex-direction:column;justify-content:' + vAlign + ';';
     const align = { LEFT:'left', RIGHT:'right', CENTER:'center', JUSTIFIED:'justify' }[node.text.align];
     if (align) css += 'text-align:' + align + ';';
-    css += textAppearance(node.text,box);
+    css += textAppearance(node.text,box,false,textVariation,textFont);
     if (String(node.text.color?.type ?? '').startsWith('GRADIENT') && linearGradient(node.text.color,box)
       && node.text.lineHeight === node.text.fontSize) css += 'top:' + node.text.fontSize * (3 / 130) / 200 + 'rem;';
     if (node.text.truncation === 'ENDING') css += 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
@@ -1185,16 +1273,35 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
   const fontCss = new Set();
   const aliasesByFace = new Map();
   const fontVariableValues = new Map();
+  const fontIdentityCache = new Map();
+  const fontBytesCache = new Map();
+  const aliasFont = new Map();
+  const faceFonts = new Map();
+  const identityForFont = (font) => {
+    if (!assetsRoot) return null;
+    if (fontIdentityCache.has(font.sha256)) return fontIdentityCache.get(font.sha256);
+    const file = join(assetsRoot, font.path);
+    requireAssets(existsSync(file), 'C1 字体文件缺失：' + font.sha256.slice(0, 12));
+    const bytes = readFileSync(file);
+    const identity = inspectFontBytes(bytes);
+    requireAssets(identity.sha256 === font.sha256, 'C1 字体摘要与文件不符：' + font.sha256.slice(0, 12));
+    fontIdentityCache.set(font.sha256, identity);
+    fontBytesCache.set(font.sha256, bytes);
+    return identity;
+  };
   for (const font of manifest.fonts) {
     const alias = 'type-' + font.sha256.slice(0, 16);
     const extension = font.path.split('.').at(-1);
     const axis = ends.flatMap((end) => Object.values(inventories[end].fonts?.resources ?? {}))
       .find((resource) => resource.digest === 'sha256:' + font.sha256)?.axes?.wght;
+    const identity = identityForFont(font);
+    aliasFont.set(alias, { font, identity, bytes: fontBytesCache.get(font.sha256) ?? null });
     for (const face of font.faces) {
       const weight = Number(face.split('/').at(-1));
       requireAssets(Number.isInteger(weight) && weight >= 1 && weight <= 1000 && /^css\/font\/[a-f0-9]{64}\.(otf|ttf|woff2?)$/.test(font.path), '字体字重或路径无效');
       if (axis && Number.isFinite(axis.min) && Number.isFinite(axis.max)) {
-        varFaces.push({ family: face.slice(0, face.lastIndexOf('/')), min: axis.min, max: axis.max, alias });
+        varFaces.push({ family: face.slice(0, face.lastIndexOf('/')), face, min: axis.min, max: axis.max, alias, digest: font.sha256, identity,
+          bytes: fontBytesCache.get(font.sha256) ?? null });
       }
       fontCss.add('@font-face{font-family:' + alias + ';src:url("' + font.path.slice(4) + '") format("'
         + ({ otf:'opentype', ttf:'truetype' }[extension] ?? extension) + '");font-weight:' + fontWeightDescriptor(weight, axis) + ';font-display:swap}');
@@ -1206,12 +1313,81 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     }
   }
   for (const [face, ordered] of aliasesByFace) {
-    const stack = [...ordered].sort(([left], [right]) => left - right).map(([, alias]) => alias)
+    const orderedAliases = [...ordered].sort(([left], [right]) => left - right).map(([, alias]) => alias)
       .filter((alias, index, all) => all.indexOf(alias) === index);
-    const variable = stack.length > 1 ? 'font-stack-' + sha256Hex(face).slice(0, 16) : stack[0];
+    const stack = orderedAliases.map((alias) => {
+      const entry = aliasFont.get(alias);
+      return { alias, digest: entry?.font?.sha256 ?? null, identity: entry?.identity ?? null, bytes: entry?.bytes ?? null };
+    });
+    const variable = stack.length > 1 ? 'font-stack-' + sha256Hex(face).slice(0, 16) : stack[0]?.alias;
     faces.set(face, variable);
-    fontVariableValues.set(variable, stack.join(',') + ',sans-serif');
+    fontVariableValues.set(variable, orderedAliases.join(',') + ',sans-serif');
+    const first = stack[0];
+    faceFonts.set(face, { alias: first?.alias ?? null, digest: first?.digest ?? null, identity: first?.identity ?? null, resources: stack });
   }
+  // varFaces 的跨字重覆盖同样绑定 B3/C1 已选顺序的完整资源栈。
+  for (const vf of varFaces) {
+    const bound = faceFonts.get(vf.face);
+    vf.resources = bound?.resources?.length ? bound.resources : [{ alias: vf.alias, digest: vf.digest, identity: vf.identity, bytes: vf.bytes ?? null }];
+  }
+  const variationCache = new Map();
+  const effectiveFontCache = new WeakMap();
+  const effectiveFontOf = (node) => {
+    const text = node?.text;
+    if (!text) return null;
+    if (effectiveFontCache.has(text)) return effectiveFontCache.get(text);
+    const font = effectiveTextFont(text);
+    effectiveFontCache.set(text, font);
+    return font;
+  };
+  const fontVariationOf = (node) => {
+    const text = node?.text;
+    if (!text) return { applied: false, variationSettings: '', resolution: null, binding: null, effectiveFont: null };
+    const effectiveFont = effectiveFontOf(node);
+    const weight = effectiveFont.weight ?? 400;
+    const faceKey = effectiveFont.family + '/' + weight;
+    const exact = faceFonts.get(faceKey);
+    const varFace = exact ? null : varFaces.find((vf) => vf.family === effectiveFont.family && weight >= vf.min && weight <= vf.max);
+    const binding = exact ?? (varFace ? { alias: varFace.alias, digest: varFace.digest, identity: varFace.identity, resources: varFace.resources } : null);
+    if (!binding?.identity) return { applied: false, variationSettings: '', resolution: null, binding, effectiveFont };
+    const cacheKey = [binding.digest, binding.alias, effectiveFont.family, text.fontSize, weight,
+      effectiveFont.style ?? '', effectiveFont.postScriptName ?? '', effectiveFont.source, text.characters ?? ''].join('\u0000');
+    if (variationCache.has(cacheKey)) return variationCache.get(cacheKey);
+    const resolvedText = {
+      ...text,
+      fontFamily: effectiveFont.family,
+      fontWeight: effectiveFont.weight,
+      fontStyle: effectiveFont.style,
+      fontPostScriptName: effectiveFont.postScriptName,
+    };
+    const resolution = resolveFontInstance({ identity: binding.identity, resource: { sha256: binding.digest }, text: resolvedText, faceFamily: effectiveFont.family });
+    const result = { applied: resolution.applied, variationSettings: resolution.variationSettings, resolution, binding, effectiveFont };
+    variationCache.set(cacheKey, result);
+    return result;
+  };
+  const bindingForIdentity = (identity) => {
+    const weight = identity.weight ?? 400;
+    const faceKey = identity.family + '/' + weight;
+    const exact = faceFonts.get(faceKey);
+    if (exact) return exact;
+    const vf = varFaces.find((item) => item.family === identity.family && weight >= item.min && weight <= item.max);
+    return vf ? { alias: vf.alias, digest: vf.digest, identity: vf.identity, resources: vf.resources } : null;
+  };
+  const resolveIdentity = (identity, text) => {
+    const binding = bindingForIdentity(identity);
+    if (!binding?.identity) return { binding: null, resolution: null };
+    const resolvedText = {
+      ...text,
+      fontFamily: identity.family,
+      fontWeight: identity.weight,
+      fontStyle: identity.style,
+      fontPostScriptName: identity.postScriptName,
+    };
+    return {
+      binding,
+      resolution: resolveFontInstance({ identity: binding.identity, resource: { sha256: binding.digest }, text: resolvedText, faceFamily: identity.family }),
+    };
+  };
   const config = { language: langTag(baseLanguage), links: Object.create(null), dataUrl: null, languageUrls: {}, social: {},
     components: { footer: {}, backgroundVideo: { src: null, options: {} }, tracking: {} }, bindings: {}, actions: {} };
   const videoDeclarations = new Map();
@@ -1604,7 +1780,10 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       }
       const selectedCopy = labelOf(initial);
       if (!selectedCopy) continue;
-      const paint = (node) => textAppearance(node.text,node.parentBox,true);
+      const paint = (node) => {
+        const variation = fontVariationOf(node);
+        return textAppearance(node.text,node.parentBox,true,variation.variationSettings,variation.effectiveFont);
+      };
       const normal = group.filter((node) => node !== initial).map((control) => ({control,copy:labelOf(control)})).filter((row) => row.copy);
       const styles = Map.groupBy(normal,(row) => paint(row.copy));
       const common = [...styles.entries()].find(([,peers]) => peers.length > (group.length-1)/2);
@@ -1685,10 +1864,22 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const id = slug(end, node) + projection;
       const targeted = (target) => renderRef(target) + (projection && target.scope === node.scope ? projection : '');
       const sectionIndex = sections.indexOf(section);
-      const w = node.text?.fontWeight ?? 400;
-      const family = node.text && (faces.get(node.text.fontFamily + '/' + w)
-        ?? varFaces.find((vf) => vf.family === node.text.fontFamily && w >= vf.min && w <= vf.max)?.alias);
-      if (node.text?.characters?.trim() && !asset?.fontExportText) requireAssets(family, 'C1 缺本语正文核验字体：' + node.text.fontFamily);
+      const fontVariation = node.text ? fontVariationOf(node) : { applied: false, variationSettings: '', resolution: null, binding: null, effectiveFont: null };
+      const effectiveFont = fontVariation.effectiveFont ?? (node.text ? effectiveTextFont(node.text) : null);
+      const w = effectiveFont?.weight ?? 400;
+      const family = node.text && (faces.get(effectiveFont.family + '/' + w)
+        ?? varFaces.find((vf) => vf.family === effectiveFont.family && w >= vf.min && w <= vf.max)?.alias);
+      if (node.text?.characters?.trim() && !asset?.fontExportText) requireAssets(family, 'C1 缺本语正文核验字体：' + effectiveFont.family);
+      // 混合/部分覆盖：渲染仍用父样式，但所有真实生效 override 身份也必须逐个解析核验，
+      // 不得忽略已生效 override 的字体冲突或缺脸（换族/权重继承规则已在 effectiveTextFont）。
+      if (node.text?.characters?.trim() && !asset?.fontExportText && (effectiveFont.identities?.length ?? 0) > 1) {
+        for (const identity of effectiveFont.identities) {
+          const bound = bindingForIdentity(identity);
+          requireAssets(bound?.alias, 'C1 缺本语正文核验字体：' + identity.family);
+          resolveIdentity(identity, node.text);
+        }
+      }
+      const textVariation = fontVariation.variationSettings || '';
       const children = collectChildren(node);
       // issue #243/#314：hot/ 热区上画了可见实心/渐变填充或描边时，外观按设计画出来
       // （点击语义不变——它是 svg.art 背景，播放器/内容照常盖在上面）；完全透明的
@@ -1867,7 +2058,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       }
       const ruleIndex = layouts[end].length;
       layouts[end].push(rule(node, parent, id, index, family, asset, cover, children, (section ?? parent)?.box ?? {}, decorativeImg, fixUnit,
-        pointerEvents, false, rotationPlan));
+        pointerEvents, false, rotationPlan, textVariation, effectiveFont));
       if (!rotationPlan && !projection && end === 'mobile' && parent?.role === 'sec' && node.parentBox && node.part !== 'foreground' && !['bg','kv','fix'].includes(node.role)) {
         const railH = collectChildren(parent).find((item) => viewportRail(item, parent) === 'bottom')?.parentBox?.h ?? 0;
         const decision = bottomAnchorCandidate(node.parentBox, parent.box, railH);
@@ -1912,6 +2103,104 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         asset: asset?.path ?? null, text: node.text?.characters ?? null, designBox: node.pageBox ?? null, ancestors: node.ancestorIds ?? [],
         // issue #243：hot/ 设计外观事实——有可见填充/描边记 painted，供 C3 核验 DOM 里真有这颗 art
         ...(node.role === 'hot' ? { hotPaint: asset ? 'image' : (hotArt ? 'painted' : 'transparent') } : {}) };
+      if (fontVariation.applied && node.text?.characters?.trim() && !asset?.fontExportText) {
+        const identity = fontVariation.binding?.identity;
+        const effects = (node.text.effects ?? []).filter((effect) => ['DROP_SHADOW', 'INNER_SHADOW', 'LAYER_BLUR'].includes(effect?.type));
+        const allChars = [...new Set([...String(node.text.characters)].filter((ch) => ![10, 13, 32].includes(ch.codePointAt(0))))];
+        const resourceList = (fontVariation.binding?.resources?.length
+          ? fontVariation.binding.resources
+          : [{ alias: fontVariation.binding.alias, digest: fontVariation.binding.digest, identity, bytes: null }]);
+        const resources = resourceList.map((resource, index) => {
+          const resIdentity = resource.identity;
+          let coveredChars = null;
+          let missingChars = null;
+          let coverageError = null;
+          if (resource.bytes) {
+            try {
+              const missing = missingGlyphs(resource.bytes, node.text.characters);
+              missingChars = allChars.filter((ch) => missing.includes(ch));
+              coveredChars = allChars.filter((ch) => !missing.includes(ch));
+            } catch (error) {
+              coverageError = String(error?.message ?? error);
+            }
+          } else {
+            coverageError = '缺少字体字节，无法核验补字覆盖';
+          }
+          let expectedAxes = null;
+          let variationSettings = null;
+          if (resIdentity) {
+            // 主资源使用已核验 resolution；其他已选栈资源按同一实际生效身份各自 fvar 解析预期轴。
+            const own = fontVariation.binding?.resources?.[0] === resource
+              ? fontVariation.resolution
+              : resolveFontInstance({
+                identity: resIdentity,
+                resource: { sha256: resource.digest },
+                text: {
+                  ...node.text, fontFamily: effectiveFont.family, fontWeight: effectiveFont.weight,
+                  fontStyle: effectiveFont.style, fontPostScriptName: effectiveFont.postScriptName,
+                },
+                faceFamily: effectiveFont.family,
+              });
+            if (own.applied) {
+              expectedAxes = { ...own.axes };
+              variationSettings = own.variationSettings;
+            }
+          }
+          return {
+            alias: resource.alias,
+            digest: resource.digest ?? null,
+            postscript: resIdentity?.postscript ?? null,
+            family: resIdentity?.family ?? null,
+            postscriptAliases: resIdentity ? [...new Set([
+              resIdentity.postscript,
+              resIdentity.variable && typeof resIdentity.family === 'string' ? resIdentity.family.replace(/\s+/g, '-') : null,
+            ].filter(Boolean))] : [],
+            primary: index === 0,
+            expectedAxes,
+            variationSettings,
+            coveredChars,
+            missingChars,
+            coverageError,
+          };
+        });
+        const weightCss = effectiveFont?.weight ?? node.text.fontWeight ?? null;
+        const sourceFontSize = Number(node.text.fontSize);
+        const sourceLineHeight = Number(node.text.lineHeightPercent) > 0
+          ? sourceFontSize * Number(node.text.lineHeightPercent) / 100
+          : Number(node.text.lineHeight) > 0 ? Number(node.text.lineHeight) : sourceFontSize * 1.2;
+        trace.fontInstance = {
+          expectedAxes: { ...fontVariation.resolution.axes },
+          variationSettings: fontVariation.variationSettings,
+          firstAlias: fontVariation.binding.alias,
+          postscript: identity?.postscript ?? null,
+          family: identity?.family ?? null,
+          resources,
+          fontSize: node.text.fontSize ?? null,
+          fontWeight: weightCss,
+          fontItalic: /italic/i.test(String(effectiveFont?.style ?? effectiveFont?.postScriptName ?? node.text.fontStyle ?? node.text.fontPostScriptName ?? '')),
+          letterSpacing: Number.isFinite(Number(node.text.letterSpacing)) ? Number(node.text.letterSpacing) : 0,
+          lineHeight: Number.isFinite(sourceLineHeight) ? sourceLineHeight : null,
+          text: node.text.characters,
+          renderBox: node.renderBox ? { w: node.renderBox.w, h: node.renderBox.h } : null,
+          layoutWidth: node.parentBox?.w ?? node.pageBox?.w ?? null,
+          autoResize: node.text.autoResize ?? null,
+          autoWidth: node.text.autoResize === 'WIDTH_AND_HEIGHT',
+          singleLine: typeof node.text.characters === 'string' && !node.text.characters.includes('\n'),
+          noRotation: !(Number(node.rotation ?? 0) % 360),
+          noEffects: effects.length === 0 && !(Number(node.text.strokeWeight) > 0),
+          effects: effects.length > 0 || Number(node.text.strokeWeight) > 0,
+          rotation: Number(node.rotation ?? 0) || 0,
+          source: fontVariation.resolution.source,
+          instance: fontVariation.resolution.instance,
+          effectiveFont: effectiveFont ? {
+            family: effectiveFont.family,
+            weight: effectiveFont.weight,
+            style: effectiveFont.style,
+            postScriptName: effectiveFont.postScriptName,
+            source: effectiveFont.source,
+          } : null,
+        };
+      }
       if (railEdge) trace.viewportRail = railEdge;
       // fix 缩放上下文：像素核验按节点所在 rail/fix 的真实 CSS 缩放（nav-unit 顶条 /
       // social-unit 侧栏 / rem 正文）推导期望几何，不能用单一 min 缩放套全部（issue #231-3）。
@@ -2277,7 +2566,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const becameInteractive = tag === 'button' || (tabBound && !nestedButton) || fields.field?.target === 'link';
       if ((passive || decorativeImg) && becameInteractive) {
         layouts[end][ruleIndex] = rule(node, parent, id, index, family, asset, cover, children, (section ?? parent)?.box ?? {},
-          false, fixUnit, null, false, rotationPlan);
+          false, fixUnit, null, false, rotationPlan, textVariation, effectiveFont);
       }
       const provedList = listFor(node);
       const data = confirmedData ?? instanceSource?.dataBinding ?? node.dataBinding ?? (provedList ? { kind: 'list', path: provedList.listPathTokens, template: provedList.hostRef } : null);
