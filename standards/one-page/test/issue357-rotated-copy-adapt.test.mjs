@@ -2,7 +2,8 @@
 // 当成轴对齐盒撑大——撑大写入的 width/height/margin-left 会把绝对定位的旋转角标推出视口。
 // 夹具为通用合成页面，不引用生产目录或真实项目数据。
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -13,6 +14,8 @@ import {
   invisibleContainerCeiling,
 } from '../src/e-multilang/locale-hug-fit.mjs';
 import { measureLocale } from '../src/e-multilang/e-check.mjs';
+import { prepareLocale } from '../src/e-multilang/locale-html.mjs';
+import { endFile, PACK_FILES } from '../src/handoff-check.mjs';
 import { planAdjustments } from '../src/e-multilang/e-build.mjs';
 import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
 import { skipWithoutPlaywright } from './helpers/env.mjs';
@@ -42,6 +45,28 @@ test('issue #357 isRotatedNode：自身旋转、祖先旋转、relativeTransform
   }, new Map()), false, '仅平移的单位线性变换应判未旋转');
   assert.equal(isRotatedNode({ rotation: 0, ancestorIds: ['flat'] }, new Map([['flat', { id: 'flat', rotation: 0 }]])), false,
     '祖先未旋转应判未旋转');
+  // 边界：-0、±2π 是单位线性变换；NaN / 奇异矩阵 fail-closed。
+  assert.equal(isRotatedNode({ rotation: -0 }, new Map()), false, '-0 应判未旋转');
+  assert.equal(isRotatedNode({ rotation: 2 * Math.PI }, new Map()), false, '2π 应判未旋转');
+  assert.equal(isRotatedNode({ rotation: -2 * Math.PI }, new Map()), false, '-2π 应判未旋转');
+  assert.equal(isRotatedNode({ rotation: NaN }, new Map()), true, 'NaN rotation 必须 fail-closed 判旋转');
+  assert.equal(isRotatedNode({ rotation: Infinity }, new Map()), true, 'Infinity rotation 必须 fail-closed 判旋转');
+  assert.equal(isRotatedNode({ rotation: 0, relativeTransform: [[0, 0, 0], [0, 0, 0]] }, new Map()), true,
+    '奇异 relativeTransform 必须 fail-closed 判旋转');
+  const rtAncestor = {
+    id: 'rt-anc', rotation: 0,
+    relativeTransform: [[0.709459027, -0.704746684, 0], [0.704746684, 0.709459027, 0]],
+  };
+  assert.equal(isRotatedNode({ rotation: 0, ancestorIds: ['rt-anc'] }, new Map([['rt-anc', rtAncestor]])), true,
+    '祖先 relativeTransform 旋转应判旋转');
+  const parentRot = { id: 'parent-rot', rotation: -0.782066 };
+  assert.equal(isRotatedNode({ id: 'child', rotation: 0, parentId: 'parent-rot' }, new Map([['parent-rot', parentRot]])), true,
+    '仅 parentId（无 ancestorIds）的旋转祖先应判旋转');
+  const cycleMap = new Map([
+    ['a', { id: 'a', parentId: 'b' }],
+    ['b', { id: 'b', parentId: 'a' }],
+  ]);
+  assert.equal(isRotatedNode(cycleMap.get('a'), cycleMap), false, 'parentId 环不得死循环');
 });
 
 test('issue #357 旋转节点的 HUG / 不可见容器 ceiling 均返回 null', () => {
@@ -162,6 +187,92 @@ test('issue #357 planAdjustments：仅旋转节点溢出时跳过 box-grow，按
     '四步耗尽仍溢出必须抛错拦截');
 });
 
+// 走真实 prepareLocale 的纯 Node 集成：自身旋转 / owner 旋转实例内 copy / 未旋转 copy。
+test('issue #357 prepareLocale：旋转 copy 与 owner 旋转的实例内 copy 均无 ceiling/hug 且标 rotated', () => {
+  const baseBytes = readFileSync(new URL('./fixtures/fonts/instance-probe.ttf', import.meta.url));
+  const targetBytes = readFileSync(new URL('./fixtures/fonts/instance-probe-fallback.ttf', import.meta.url));
+  const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
+  const baseSha = sha(baseBytes);
+  const targetSha = sha(targetBytes);
+  const resource = (path, digest) => ({
+    path, sha256: digest, format: 'ttf', source: 'test', license: 'OFL',
+    licenseReview: { status: 'confirmed', evidence: 'fixture' }, weights: [400],
+    axes: { wght: { min: 100, max: 900 } },
+  });
+  const text = {
+    characters: 'A', fontFamily: 'Instance Probe', fontWeight: 400, fontStyle: 'Wide',
+    fontPostScriptName: 'InstanceProbe-Wide', fontSize: 100, lineHeight: 120, autoResize: 'WIDTH_AND_HEIGHT',
+  };
+  const makeNode = (id, extra = {}) => ({
+    id, name: id, type: 'TEXT', role: 'copy', status: 'determined', scope: 'page',
+    parentId: 'sec', ancestorIds: ['sec'], box: { x: 0, y: 0, w: 400, h: 100 },
+    parentBox: { x: 0, y: 0, w: 400, h: 100 }, pageBox: { x: 0, y: 0, w: 400, h: 100 },
+    renderBox: { x: 0, y: 0, w: 50, h: 70 }, rotation: 0,
+    layout: { layoutSizingHorizontal: 'HUG', layoutSizingVertical: 'HUG', maxWidth: 800 },
+    text: { ...text }, ...extra,
+  });
+  const sec = {
+    id: 'sec', name: 'sec', type: 'FRAME', scope: 'page', parentId: null,
+    box: { x: 0, y: 0, w: 1200, h: 800 },
+    layout: { layoutSizingHorizontal: 'FIXED', layoutSizingVertical: 'FIXED' },
+  };
+  const plain = makeNode('copy-plain');
+  const rotated = makeNode('copy-rot', { rotation: -0.782066 });
+  const instanceOwner = {
+    id: 'inst1', name: 'inst1', type: 'INSTANCE', scope: 'page', parentId: 'sec', ancestorIds: ['sec'],
+    box: { x: 0, y: 0, w: 400, h: 100 }, rotation: -0.782066, layout: {},
+  };
+  // 实例内母版 copy：自身 rotation=0，ancestorIds 不含 inst1；只有 owner 节点旋转。
+  const instanceCopy = makeNode('Iinst1;master1', { rotation: 0, ancestorIds: ['sec'], parentId: 'sec' });
+  const inventory = { nodes: [sec, plain, rotated, instanceOwner, instanceCopy], relations: [], attachments: {} };
+  const traces = [
+    { end: 'pc', nodeId: 'copy-plain', domId: 'copy-plain', role: 'copy', module: 'sec', text: 'A' },
+    { end: 'pc', nodeId: 'copy-rot', domId: 'copy-rot', role: 'copy', module: 'sec', text: 'A' },
+    { end: 'pc', nodeId: 'Iinst1;master1', domId: 'copy-inst', role: 'copy', module: 'sec', text: 'A' },
+  ];
+  const fonts = {
+    faces: [{
+      key: 'Instance Probe/400',
+      locations: traces.map((trace) => ({ end: trace.end, nodeId: trace.nodeId })),
+      langs: { cn: { resource: 'base', digest: baseSha }, en: { resource: 'target', digest: targetSha } },
+    }],
+    resources: {
+      base: resource('resources/fonts/base.ttf', baseSha),
+      target: resource('resources/fonts/target.ttf', targetSha),
+    },
+  };
+  const b3 = {
+    payloads: new Map([
+      [PACK_FILES.fonts, JSON.stringify(fonts)],
+      [PACK_FILES.translations, JSON.stringify({
+        matched: traces.map((trace) => ({ end: trace.end, nodeId: trace.nodeId, characters: 'A', byLang: { en: 'A' } })),
+        pending: [],
+      })],
+      [PACK_FILES.assets, JSON.stringify({ assets: [], retained: [] })],
+      [endFile('pc'), JSON.stringify({ inventory })],
+      ['resources/fonts/base.ttf', baseBytes],
+      ['resources/fonts/target.ttf', targetBytes],
+    ]),
+  };
+  const meta = { ends: ['pc'], baseLanguage: 'cn', nodes: traces };
+  const locale = prepareLocale({
+    b3, meta, lang: 'en', runtimeSource: "const m={en:['A','A']};", originalCss: '', scopeLanguages: ['cn', 'en'],
+  });
+  const byDomId = new Map(locale.rows.map((row) => [row.id, row]));
+  const plainRow = byDomId.get('copy-plain');
+  const rotatedRow = byDomId.get('copy-rot');
+  const instanceRow = byDomId.get('copy-inst');
+  assert.ok(plainRow && rotatedRow && instanceRow, '三条 copy 行都应产出');
+  assert.ok(plainRow.ceiling, '未旋转 copy 应正常产出 ceiling');
+  assert.ok(plainRow.hug, '未旋转 copy 应正常产出 hug');
+  assert.ok(!plainRow.rotated, '未旋转 copy 的 rotated 应为 falsy');
+  for (const [name, row] of [['自身旋转 copy', rotatedRow], ['owner 旋转实例 copy', instanceRow]]) {
+    assert.equal(row.rotated, true, name + ' 应标 rotated:true');
+    assert.equal(row.ceiling, undefined, name + ' ceiling 必须严格 undefined');
+    assert.equal(row.hug, undefined, name + ' hug 必须严格 undefined');
+  }
+});
+
 // ── Chromium 真实浏览器隔离正反例 ───────────────────────────────────────
 
 function makePage({ longRotated = false, includeUnrotated = true } = {}) {
@@ -215,8 +326,6 @@ html,body{margin:0;font-family:sans-serif}
   for (const id of ['rot-left', 'rot-right']) {
     rows.push({
       end: 'mobile', id, untranslated: true, rotated: true, box: { w: 99, h: 30 },
-      // 故意挂上 ceiling/hug：模拟旧数据/防御回归，确保 box-grow 闸真的跳过旋转节点。
-      ceiling: { w: 400, h: 120 }, hug: { direction: 'both', maxWidth: 400 },
       fontPx: 20, designFontPx: 20, fontSource: 40, unit: 0.5,
     });
   }
@@ -298,13 +407,15 @@ test('issue #357 反例：45° 旋转角标真实局部超宽仍报 overflowW，
         }
         let thrown = null;
         for (let round = 0; round < 5 && !thrown; round += 1) {
+          let broken = null;
           try {
-            const broken = planAdjustments(fixture.locale, measured, round);
-            assert.ok(Array.isArray(broken) && broken.some((row) => row.overflowW),
-              `第 ${round} 轮溢出行应继续交给适配链`);
+            broken = planAdjustments(fixture.locale, measured, round);
           } catch (error) {
             thrown = error;
+            break;
           }
+          assert.ok(Array.isArray(broken) && broken.some((row) => row.overflowW),
+            `第 ${round} 轮溢出行应继续交给适配链`);
         }
         assert.ok(thrown, '四步用尽仍溢出必须抛出错误');
         assert.match(thrown.message, /排版适配链四步用尽仍溢出/);

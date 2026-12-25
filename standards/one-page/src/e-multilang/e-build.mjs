@@ -17,6 +17,7 @@ import { measureOverlayProofs } from './overlay-proof.mjs';
 import { previousLocaleLocks } from '../f-locale-locks.mjs';
 import { fitGroup, fitGroups, localeSelector, FIT_POLICY } from './locale-css-fit.mjs';
 import { masterPartOf, variantInstanceLayout, variantClusterLayout } from './locale-variant-fit.mjs';
+import { isRotatedNode } from './locale-hug-fit.mjs';
 import { localeConfig, localeHtml, localeRuntime, parseConfig, payloadJson, prepareLocale, regionalActions } from './locale-html.mjs';
 import { attachLocaleVariantDom, planLocaleVariantDom, toAssetExportPlans } from './locale-variant-dom.mjs';
 import { flexFrameRules } from './locale-flex-frames.mjs';
@@ -269,6 +270,7 @@ function applyVariantClusterLayouts(locale, b3, meta) {
     for (const rule of layout.rules) {
       const domId = domIdOf.get(end + ':' + rule.nodeId);
       if (!domId) continue; // 未被 trace 的中间设计节点：无 DOM 元素，后代规则仍按各自上下文生效
+      if (isRotatedNode(byId.get(rule.nodeId), byId)) continue; // 旋转节点不得被轴对齐 left/top/width/height 覆盖
       const parts = [];
       const dx = rule.dxRem, dy = rule.dyRem;
       const deltaClause = (value) => (value < 0 ? ' - ' + Math.abs(value).toFixed(6) + 'rem' : ' + ' + value.toFixed(6) + 'rem');
@@ -320,6 +322,7 @@ function applyVariantInstanceLayouts(locale, measured, b3, meta, { eager = false
   }
   const applied = [];
   for (const row of locale.rows) {
+    if (row.rotated) continue;
     if (eager && row.__variantLayoutApplied) continue;
     if (!eager && !brokenIds.has(row.end + ':' + row.id)) continue;
     if (locale.__clusterCovered?.has(row.end + ':' + row.nodeId)) continue;

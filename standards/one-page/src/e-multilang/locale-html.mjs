@@ -282,12 +282,20 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
         role:trace.role, box:node.parentBox, fontSize:node.text.fontSize });
       continue;
     }
-    const rotated = isRotatedNode(node, byEnd[trace.end]);
+    const rotated = (() => {
+      if (isRotatedNode(node, byEnd[trace.end])) return true;
+      if (node?.id?.includes(';')) {
+        const instanceId = node.id.split(';')[0].replace(/^I/, '');
+        const instNode = byEnd[trace.end].get(instanceId) ?? byEnd[trace.end].get('I' + instanceId);
+        if (isRotatedNode(instNode, byEnd[trace.end])) return true;
+      }
+      return false;
+    })();
     const ceiling = rotated ? null : boxCeiling(node, byEnd[trace.end]);
     // 外语变体框（2026-12-14 Lead 裁定）：稿上组件集有 lang 轴且含该语言时，
     // box-grow 上限取该语言变体内同位置 copy 的框（设计师给的外语框），不按简中锁死。
     // 与 maxWidth/maxHeight ceiling 并存取较宽者；变体框更小不构成上限（由 maxWidth 链与溢出核验兜底）。
-    const variantCeiling = variantCopyCeiling({ masterId: masterPartOf(trace.nodeId), inventory: inventories[trace.end], byId: byEnd[trace.end],
+    const variantCeiling = rotated ? null : variantCopyCeiling({ masterId: masterPartOf(trace.nodeId), inventory: inventories[trace.end], byId: byEnd[trace.end],
       lang, translation: source?.translation, baseLanguage: meta.baseLanguage });
     // HUG 语义适配（2026-12-15 Lead 裁定批准 A）：稿上 HUG 文本节点的简中快照尺寸
     // 不是设计上限。hug 上限与 boxCeiling/variantCeiling 并存取交集（都是硬边界——

@@ -9,21 +9,17 @@
 // 排在本节点后面的兄弟整体是右向占位，排前面的是左向占位——静态导出没有 Figma
 // 的 reflow，兄弟不挪位，按原位计入是最保守且不猜的口径。
 
-import { ROTATION_ZERO_EPS, isIdentityLinear, linearOf } from '../rotation-geometry.mjs';
+import { isIdentityLinear, linearOf } from '../rotation-geometry.mjs';
 
 const FINITE = (v) => Number.isFinite(v);
 
 function hasNodeRotation(n) {
   if (!n) return false;
-  if (Math.abs(Number(n.rotation ?? 0)) > ROTATION_ZERO_EPS) return true;
-  if (Array.isArray(n.relativeTransform) && n.relativeTransform.length >= 2) {
-    try {
-      return !isIdentityLinear(linearOf(n));
-    } catch {
-      return true;
-    }
+  try {
+    return !isIdentityLinear(linearOf(n));
+  } catch {
+    return true; // 非有限 rotation 或奇异 relativeTransform：fail-closed
   }
-  return false;
 }
 
 /** 判断节点自身或其祖先链是否带旋转（含 relativeTransform 非单位线性变换）。 */
@@ -31,6 +27,15 @@ export function isRotatedNode(node, byId) {
   if (hasNodeRotation(node)) return true;
   for (const aid of node?.ancestorIds ?? []) {
     if (hasNodeRotation(byId?.get(aid))) return true;
+  }
+  const seen = new Set();
+  let cursor = node;
+  while (cursor?.parentId && !seen.has(cursor.parentId)) {
+    seen.add(cursor.parentId);
+    const parent = byId?.get(cursor.parentId);
+    if (!parent) break;
+    if (hasNodeRotation(parent)) return true;
+    cursor = parent;
   }
   return false;
 }
