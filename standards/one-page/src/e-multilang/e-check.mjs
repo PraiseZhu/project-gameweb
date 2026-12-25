@@ -531,6 +531,23 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               const fontPx = Number.parseFloat(style.fontSize);
               const rootPx = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
               const unit = rootPx / 200;
+              // 弹窗宽度面板的 .overlay-layout 会设置 CSS zoom；getBoundingClientRect() 与
+              // range.getBoundingClientRect() 返回的是已乘 zoom 的视觉视口坐标，而 unit 是
+              // 未缩放的设计单位换算（返回给上层用于 fontPx/unit 还原设计 px，必须保持未缩放）。
+              // 比较视觉像素上限时必须同口径乘上元素当前生效的 CSS zoom，否则放大后的墨迹
+              // 会被未缩放的设计上限误判溢出。
+              const cssZoom = (() => {
+                if (typeof item.currentCSSZoom === 'number' && Number.isFinite(item.currentCSSZoom) && item.currentCSSZoom > 0) {
+                  return item.currentCSSZoom;
+                }
+                let zoom = 1;
+                for (let current = item; current && current.nodeType === 1; current = current.parentElement) {
+                  const value = Number.parseFloat(getComputedStyle(current).zoom);
+                  if (Number.isFinite(value) && value > 0) zoom *= value;
+                }
+                return zoom;
+              })();
+              const visualUnit = unit * cssZoom;
               // 设计字号（设计 px）：CSS 变量 --font-size 用 rem 表示设计单位字号，
               // 乘当前视口 rootPx 即设计单位字面大小——与 vw 缩放解耦。fallback 用实测换算。
               const remFont = Number.parseFloat((style.getPropertyValue('--font-size') || '').replace('rem','')) || null;
@@ -559,15 +576,15 @@ export async function measureLocale(browser, root, locale, meta, capture) {
                 if (row.hug?.direction !== 'both' || row.hug?.maxWidth == null) return false;
                 const inkCx = (ink.left + ink.right) / 2;
                 const boxCx = box.x + box.width / 2;
-                const half = row.hug.maxWidth * unit / 2;
+                const half = row.hug.maxWidth * visualUnit / 2;
                 return inkCx - boxCx !== 0 && Math.abs(inkCx - boxCx) > 1 && (ink.width / 2 + Math.abs(inkCx - boxCx)) > half + 1;
               })();
-              const overflowW = !row.flexAuto && (ink.width > limitW * unit + 1 || item.scrollWidth > item.clientWidth + 1
+              const overflowW = !row.flexAuto && (ink.width > limitW * visualUnit + 1 || item.scrollWidth > item.clientWidth + 1
                 || centerBreach
                 || ink.left < -1 || ink.right > innerWidth + 1 || box.x < -1 || box.right > innerWidth + 1);
               // flexAuto 行（弹窗 flex frame 内，2026-12-17 Lead (c) 裁定）：flex 自然换行
               // + HUG 高度合法增长，宽高溢出判定豁免；遮挡判定照常保留。
-              const overflowH = !row.flexAuto && ink.height > limitH * unit + 1;
+              const overflowH = !row.flexAuto && ink.height > limitH * visualUnit + 1;
               return [{ ...row, fontPx, unit, designFontPx, fontLoaded, occluded, computedVariation, computedFontFamily, computedFontWeight,
                 occludedRects: occlusionFacts.occludedRects, occludedOutsideRects: occlusionFacts.occludedOutsideRects,
                 visibleRects: occlusionFacts.visibleRects,
