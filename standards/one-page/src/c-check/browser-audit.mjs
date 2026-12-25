@@ -597,12 +597,14 @@ function floatingVideoOutputMismatch(row, config) {
 }
 
 /**
- * issue #329 生产 D04 悬浮视频清单执行 + 覆盖闭环（auditBrowser 原位置调用）。
- * 源清单独立建表，核对实际输出动作，逐条专用 context 实测；缺映射/动作不符/无执行记录都写 D04 fail。
+ * issue #329 生产 D04 悬浮视频清单执行 + 覆盖闭环。
+ * 源清单独立建表，核对实际输出动作；缺映射/动作不符/无检查结果都显式 D04 fail。
+ * setup 注入保留给既有测试；withPage 注入用于隔离进程执行（回调只能调用一次）。
  */
-export async function auditFloatingVideoOverlays({ sourceInventories, meta, config = null, manifest = null, setup, add, results, deferredOverlays = [], sizes: sizeTable = sizes }) {
-  const plans = planFloatingVideoOverlays(sourceInventories, meta, { manifest });
+export async function auditFloatingVideoOverlays({ sourceInventories, meta, config = null, manifest = null, setup = null, withPage = null, add, results, deferredOverlays = [], sizes: sizeTable = sizes, plans: precomputedPlans = null }) {
+  const plans = precomputedPlans ?? planFloatingVideoOverlays(sourceInventories, meta, { manifest });
   if (!plans.length) return { plans, coverage: { total: 0, missingResults: [], missingMappings: [], ok: true } };
+  let fatalError = null;
   for (const row of plans) {
     const target = floatingVideoTarget(row);
     if (row.missing?.length) {
@@ -620,9 +622,25 @@ export async function auditFloatingVideoOverlays({ sourceInventories, meta, conf
     let page = null;
     let context = null;
     try {
-      ({ page, context } = await setup(viewport, { reducedMotion: 'reduce' }));
-      await auditFloatingVideoOverlay(page, row, add);
+      if (withPage) {
+        let callbackCount = 0;
+        await withPage(viewport, async (providedPage) => {
+          callbackCount += 1;
+          if (callbackCount > 1) throw new Error('withPage 回调只能调用一次');
+          await auditFloatingVideoOverlay(providedPage, row, add);
+        });
+        if (callbackCount !== 1) throw new Error('withPage 必须调用回调一次（实际 ' + callbackCount + ' 次）');
+      } else {
+        ({ page, context } = await setup(viewport, { reducedMotion: 'reduce' }));
+        await auditFloatingVideoOverlay(page, row, add);
+      }
     } catch (error) {
+      if (withPage) {
+        const alreadyReported = Array.isArray(results) && results.some((item) => item?.check === 'D04' && item?.target === target);
+        add('D04', alreadyReported ? target + ':isolated-instance' : target, false, { reason: error.message, end: row.end, modalNodeId: row.modalNodeId });
+        fatalError = error;
+        break;
+      }
       add('D04', target, false, { reason: error.message, end: row.end, modalNodeId: row.modalNodeId });
     } finally {
       if (context) await context.close().catch(() => {});
@@ -632,7 +650,89 @@ export async function auditFloatingVideoOverlays({ sourceInventories, meta, conf
   void deferredOverlays;
   const coverage = judgeFloatingVideoCoverage(plans, results);
   add('D04', 'floating-video-coverage', coverage.ok, coverage);
+  if (fatalError) throw fatalError;
   return { plans, coverage };
+}
+
+export async function auditIsolatedFloatingVideoOverlays({
+  root, meta, config = null, manifest = null, sourceInventories = null,
+  add, results = [], deferredOverlays = [], errors = [], missing = [],
+  plans: precomputedPlans = null, sizes: sizeTable = sizes,
+}) {
+  const plans = precomputedPlans ?? planFloatingVideoOverlays(sourceInventories, meta, { manifest });
+  if (!plans.length) {
+    return { plans, coverage: { total: 0, missingResults: [], missingMappings: [], ok: true }, errors, missing };
+  }
+  const withPage = async (viewport, run) => {
+    const phaseIssues = [];
+    const addIssue = (phase, error) => {
+      const message = error?.message ?? String(error);
+      phaseIssues.push(phase + '：' + message);
+      errors.push({ kind: 'floating-instance', end: null, phase, message });
+    };
+    let server = null;
+    let browser = null;
+    let context = null;
+    let page = null;
+    let primaryError = null;
+    let failurePhase = 'startup';
+    try {
+      server = createSafeStaticServer(root);
+      failurePhase = 'listen';
+      const origin = await server.listen();
+      failurePhase = 'launch';
+      ({ browser } = await launchChromium(null, { headless: true }));
+      if (typeof browser.on === 'function') browser.on('disconnected', () => auditLog('BROWSER-DISCONNECTED'));
+      failurePhase = 'setup';
+      const setup = createAuditSetup(browser, origin, meta, errors);
+      const opened = await setup(viewport, { reducedMotion: 'reduce' });
+      page = opened.page;
+      context = opened.context;
+      failurePhase = 'run';
+      await run(page);
+    } catch (error) {
+      primaryError = error;
+      addIssue(failurePhase, error);
+    } finally {
+      const contextsToClose = [];
+      if (context) contextsToClose.push(context);
+      else if (browser && typeof browser.contexts === 'function') {
+        try { contextsToClose.push(...browser.contexts()); } catch (error) { addIssue('context-enumerate', error); }
+      }
+      for (const ctx of [...new Set(contextsToClose)]) {
+        try { await ctx.close(); } catch (error) { addIssue('context-close', error); }
+      }
+      const browserClose = await closeBrowserFully(browser, '隔离浮层');
+      for (const issue of browserClose.issues) addIssue('cleanup-browser', new Error(issue));
+      const serverIssues = await closeServerFully(server, '隔离浮层');
+      for (const issue of serverIssues) addIssue('cleanup-server', new Error(issue));
+      if (server) {
+        try {
+          for (const entry of server.requestedPaths().filter(({ status }) => status >= 400)) missing.push(entry);
+        } catch (error) { addIssue('cleanup-server', error); }
+      }
+    }
+    if (primaryError || phaseIssues.length) {
+      const messages = [];
+      if (primaryError) messages.push(primaryError.message ?? String(primaryError));
+      for (const issue of phaseIssues) if (!messages.includes(issue)) messages.push(issue);
+      const error = new Error(messages.join('；'));
+      error.auditErrorRecorded = true;
+      throw error;
+    }
+  };
+  try {
+    const result = await auditFloatingVideoOverlays({
+      sourceInventories, meta, config, manifest, add, results, deferredOverlays,
+      sizes: sizeTable, plans, withPage,
+    });
+    return { plans, coverage: result.coverage, errors, missing };
+  } catch (error) {
+    if (!error?.auditErrorRecorded) {
+      errors.push({ kind: 'floating-instance', end: null, phase: 'isolated', message: error?.message ?? String(error) });
+    }
+    throw error;
+  }
 }
 
 export function screenDialogGroups(designDialogs, end, screenId) {
@@ -6105,25 +6205,96 @@ function metaNodesForDom(meta, end, domId) {
   return (meta.nodes ?? []).find((node) => node.end === end && node.domId === domId) ?? null;
 }
 
-export async function auditBrowser({ root, meta, config, manifest, samples, referenceCases, sourceRails, designDialogs, capture, sourceInventories = null, dataContract = null, obligations = null }) {
-  const server = createSafeStaticServer(root);
-  const watchdog = setInterval(() => {}, 60000);
-  const results = [];
-  const screenshots = [];
-  // shape-coverage 需要进入弹层/变体状态才能量的行（静态层收集），运行时核验后合并出账。
-  const shapeRuntimeRows = [];
-  let browser;
-  let provedStateHosts = null;
-  const add = (check, target, ok, detail) => results.push(observed(check, target, ok, detail));
+async function readAuditBrowserPid(browser) {
+  const session = await browser.newBrowserCDPSession();
+  let result;
+  let error = null;
   try {
-    if (sourceInventories && dataContract) {
-      provedStateHosts = proveStateHosts({ inventories: sourceInventories, dataContract });
+    result = await session.send('SystemInfo.getProcessInfo');
+  } catch (sendError) {
+    error = sendError;
+  } finally {
+    try {
+      await session.detach();
+    } catch (detachError) {
+      error = error
+        ? new Error((error.message ?? String(error)) + '；CDP detach 失败：' + (detachError?.message ?? String(detachError)))
+        : new Error('CDP detach 失败：' + (detachError?.message ?? String(detachError)));
     }
-    const origin = await server.listen();
-    ({ browser } = await launchChromium(null, { headless: true }));
-    browser.on('disconnected', () => auditLog('BROWSER-DISCONNECTED'));
-    const errors = [];
-    const setup = async (viewport, options = {}, sample, probe) => {
+  }
+  if (error) throw error;
+  const rows = Array.isArray(result?.processInfo) ? result.processInfo : [];
+  const browserProcess = rows.find((row) => row?.type === 'browser');
+  const pid = Number(browserProcess?.id);
+  if (!Number.isInteger(pid) || pid <= 0) throw new Error('未能从 SystemInfo.getProcessInfo 取得 browser PID');
+  return pid;
+}
+
+function auditPidExists(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if (error?.code === 'ESRCH') return false;
+    if (error?.code === 'EPERM') return true;
+    throw error;
+  }
+}
+
+async function waitForAuditPidExit(pid, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    if (!auditPidExists(pid)) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+async function closeBrowserFully(browser, label) {
+  const issues = [];
+  let pid = null;
+  if (!browser) return { issues, pid };
+  try {
+    pid = await readAuditBrowserPid(browser);
+  } catch (error) {
+    issues.push(label + ' 读取 browser PID 失败：' + (error?.message ?? String(error)));
+  }
+  try {
+    await browser.close();
+  } catch (error) {
+    issues.push(label + ' browser.close 失败：' + (error?.message ?? String(error)));
+  }
+  try {
+    if (typeof browser.isConnected === 'function' && browser.isConnected()) {
+      issues.push(label + ' browser.close 后仍 connected');
+    }
+  } catch (error) {
+    issues.push(label + ' 检查 browser connected 失败：' + (error?.message ?? String(error)));
+  }
+  if (pid !== null) {
+    try {
+      if (!(await waitForAuditPidExit(pid))) issues.push(label + ' browser PID 未在限时内退出：' + pid);
+    } catch (error) {
+      issues.push(label + ' 等待 browser PID 退出失败：' + (error?.message ?? String(error)));
+    }
+  } else {
+    issues.push(label + ' 无法确认 browser PID 已退出');
+  }
+  return { issues, pid };
+}
+
+async function closeServerFully(server, label) {
+  if (!server) return [];
+  try {
+    await server.close();
+    return [];
+  } catch (error) {
+    return [label + ' server.close 失败：' + (error?.message ?? String(error))];
+  }
+}
+
+function createAuditSetup(browser, origin, meta, errors) {
+  return async (viewport, options = {}, sample, probe) => {
       const context = await browser.newContext({ viewport, deviceScaleFactor: 1, serviceWorkers: 'block', ...options });
       const requests = [];
       const failedImages = new Map();
@@ -6181,7 +6352,29 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
       const response = await page.goto(origin + '/' + meta.baseLanguage + '.html?qa=1', { waitUntil: 'load' });
       if (!response?.ok()) throw new Error('基础语言 HTML 未正常返回');
       return { page, context, requests, failedImages, pagePaths, releaseResponse: responseGate.resolve };
-    };
+  };
+}
+
+export async function auditBrowser({ root, meta, config, manifest, samples, referenceCases, sourceRails, designDialogs, capture, sourceInventories = null, dataContract = null, obligations = null }) {
+  const server = createSafeStaticServer(root);
+  const watchdog = setInterval(() => {}, 60000);
+  const results = [];
+  const screenshots = [];
+  // shape-coverage 需要进入弹层/变体状态才能量的行（静态层收集），运行时核验后合并出账。
+  const shapeRuntimeRows = [];
+  let browser;
+  let provedStateHosts = null;
+  let outerClosed = false;
+  const add = (check, target, ok, detail) => results.push(observed(check, target, ok, detail));
+  try {
+    if (sourceInventories && dataContract) {
+      provedStateHosts = proveStateHosts({ inventories: sourceInventories, dataContract });
+    }
+    const origin = await server.listen();
+    ({ browser } = await launchChromium(null, { headless: true }));
+    browser.on('disconnected', () => auditLog('BROWSER-DISCONNECTED'));
+    const errors = [];
+    const setup = createAuditSetup(browser, origin, meta, errors);
     for (const end of meta.ends) {
       auditLog('end-start:' + end);
       for (const [width, height] of sizes[end]) {
@@ -7176,11 +7369,6 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
     // 两边都没有意味着核验静默漏掉（例如开层失败中断后续），必须显式 fail。
     const uncovered = judgeOverlayCoverage(referenceCases.overlayRefs ?? [], screenshots, deferredOverlays);
     add('D04', 'overlay-coverage', uncovered.length === 0, { total: (referenceCases.overlayRefs ?? []).length, uncovered });
-    // issue #329：悬浮视频浮层必验清单。从源清单独立识别，不随 deferred 分流跳过；
-    // 专用新 context 独立实测，避免影响上面的参考截图。缺映射/动作不符/无检查结果都显式 D04 fail。
-    if (sourceInventories) {
-      await auditFloatingVideoOverlays({ sourceInventories, meta, config, manifest, setup, add, results, deferredOverlays });
-    }
     if (sourceInventories && dataContract) {
       const hosts = provedStateHosts ?? proveStateHosts({ inventories: sourceInventories, dataContract });
       for (const round of stateAuditRounds({ dataContract, hosts, manifest })) {
@@ -7574,16 +7762,72 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
     } catch (error) {
       add('D08', 'modal-entry', false, { error: error.message });
     }
-    const missing = server.requestedPaths().filter(({ status }) => status >= 400);
+    const floatingPlans = sourceInventories ? planFloatingVideoOverlays(sourceInventories, meta, { manifest }) : [];
+    let missing;
+    let chromiumVersion = null;
+    if (floatingPlans.length) {
+      chromiumVersion = browser.version();
+      const floatingMissing = [];
+      const outerIssues = [];
+      const browserClose = await closeBrowserFully(browser, '外层');
+      outerIssues.push(...browserClose.issues);
+      const serverIssues = await closeServerFully(server, '外层');
+      outerIssues.push(...serverIssues);
+      outerClosed = true;
+      const outerMissing = server.requestedPaths().filter(({ status }) => status >= 400);
+      if (outerIssues.length) {
+        const message = outerIssues.join('；');
+        errors.push({ kind: 'floating-outer-cleanup', end: null, phase: 'handoff', message });
+        for (const row of floatingPlans) {
+          add('D04', floatingVideoTarget(row), false, {
+            reason: '浮层隔离前外层清理失败：' + message, end: row.end, modalNodeId: row.modalNodeId,
+          });
+        }
+        add('D04', 'floating-video-coverage', false, {
+          total: floatingPlans.length, reason: 'outer-cleanup-failed', issues: outerIssues,
+        });
+      } else {
+        try {
+          await auditIsolatedFloatingVideoOverlays({
+            root, meta, config, manifest, sourceInventories, add, results,
+            deferredOverlays: deferredOverlays ?? [], errors, missing: floatingMissing,
+            plans: floatingPlans, sizes,
+          });
+        } catch (error) {
+          if (!error?.auditErrorRecorded) {
+            errors.push({ kind: 'floating-isolated', end: error?.end ?? null, phase: 'isolated', message: error?.message ?? String(error) });
+          }
+          const missingTargets = floatingPlans.filter((row) => !(results ?? []).some((item) => item?.check === 'D04' && item?.target === floatingVideoTarget(row)));
+          for (const row of missingTargets) {
+            add('D04', floatingVideoTarget(row), false, {
+              reason: '隔离浮层执行失败：' + (error?.message ?? String(error)), end: row.end, modalNodeId: row.modalNodeId,
+            });
+          }
+          if (!(results ?? []).some((item) => item?.check === 'D04' && item?.target === 'floating-video-coverage')) {
+            add('D04', 'floating-video-coverage', false, {
+              total: floatingPlans.length, reason: 'isolated-failed', message: error?.message ?? String(error),
+            });
+          }
+        }
+      }
+      missing = [...outerMissing, ...floatingMissing];
+    } else {
+      missing = server.requestedPaths().filter(({ status }) => status >= 400);
+    }
     add('D01', 'runtime', errors.length === 0 && missing.length === 0, { errors, missing });
-    return { results, screenshots, deferredOverlays, environment: { chromium: browser.version() } };
+    return { results, screenshots, deferredOverlays, environment: { chromium: chromiumVersion ?? browser.version() } };
   } finally {
     clearInterval(watchdog);
-    if (browser?.isConnected()) {
-      // The disconnected event confirms Chromium has ended the audit session.
-      // Playwright can still be waiting for its browser profile cleanup.
-      await Promise.race([once(browser,'disconnected'),browser.close()]);
+    if (!outerClosed) {
+      try {
+        if (browser?.isConnected()) {
+          // The disconnected event confirms Chromium has ended the audit session.
+          // Playwright can still be waiting for its browser profile cleanup.
+          await Promise.race([once(browser,'disconnected'),browser.close()]);
+        }
+      } finally {
+        await server.close();
+      }
     }
-    await server.close();
   }
 }
