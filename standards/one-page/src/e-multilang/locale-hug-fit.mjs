@@ -9,7 +9,31 @@
 // 排在本节点后面的兄弟整体是右向占位，排前面的是左向占位——静态导出没有 Figma
 // 的 reflow，兄弟不挪位，按原位计入是最保守且不猜的口径。
 
+import { ROTATION_ZERO_EPS, isIdentityLinear, linearOf } from '../rotation-geometry.mjs';
+
 const FINITE = (v) => Number.isFinite(v);
+
+function hasNodeRotation(n) {
+  if (!n) return false;
+  if (Math.abs(Number(n.rotation ?? 0)) > ROTATION_ZERO_EPS) return true;
+  if (Array.isArray(n.relativeTransform) && n.relativeTransform.length >= 2) {
+    try {
+      return !isIdentityLinear(linearOf(n));
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 判断节点自身或其祖先链是否带旋转（含 relativeTransform 非单位线性变换）。 */
+export function isRotatedNode(node, byId) {
+  if (hasNodeRotation(node)) return true;
+  for (const aid of node?.ancestorIds ?? []) {
+    if (hasNodeRotation(byId?.get(aid))) return true;
+  }
+  return false;
+}
 
 function layoutOf(node) {
   return node?.layout ?? {};
@@ -53,6 +77,7 @@ export function isHugNode(node, axis) {
  *  maxWidth：节点内容盒最多可长到的设计宽度（不是盒子最终宽，是上限）
  */
 export function hugHorizontalCeiling(node, byId, { dividerScan = null } = {}) {
+  if (isRotatedNode(node, byId)) return null;
   if (!node?.box || !FINITE(node.box.w) || !FINITE(node.box.x)) return null;
   if (!isHugNode(node, 'w')) return null;
   // 向上走祖先链：收集 auto-layout 父内的兄弟占位；在最近的宽度 FIXED（或自由容器
@@ -246,6 +271,7 @@ function growthDirection(node, chain) {
  * 简化：只算 right-bottom 方向（TOP 锚定向下长）；非 TOP 锚定返回 null 保守。
  */
 export function hugVerticalCeiling(node, byId) {
+  if (isRotatedNode(node, byId)) return null;
   if (!node?.box || !FINITE(node.box.h) || !FINITE(node.box.y)) return null;
   if (!isHugNode(node, 'h')) return null;
   let current = node;
@@ -318,6 +344,7 @@ export function hasVisibleAppearance(node) {
  * 与 HUG 模型同几何、边界来源不同：HUG 用 FIXED 祖先+全部兄弟，这里只用可见元素。
  */
 export function invisibleContainerCeiling(node, byId, { dividerScan = null } = {}) {
+  if (isRotatedNode(node, byId)) return null;
   if (!node?.box || !Number.isFinite(node.box.w)) return null;
   if (isHugNode(node, 'w')) return null; // HUG 行走 hugHorizontalCeiling
   // 条件：节点自身不可见（copy 文本一般无 fill 容器外观——文本颜色不算容器外观），

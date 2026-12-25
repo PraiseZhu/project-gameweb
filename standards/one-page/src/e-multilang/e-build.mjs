@@ -110,7 +110,7 @@ export function planAdjustments(locale, observations, round) {
     const steps = group.map((row) => locale.fitStep.get(row.id) ?? -1);
     let step = Math.max(...steps) + 1;
     const applicable = (which) => {
-      if (which === 0) return group.some((row) => row.ceiling);
+      if (which === 0) return group.some((row) => row.ceiling && !row.flexAuto && !row.rotated);
       // semantic-wrap 适用性（2026-12-16 Lead 复查发现的 starvation bug）：组内行全是
       // 纯高度溢出（宽度装得下）时换行步无可应用对象——行跳过但步号被标记已消耗，
       // 字距/字号永远走不到，链条死循环耗尽（移动端弹窗外语长句实证）。此时整步不适用，
@@ -123,7 +123,7 @@ export function planAdjustments(locale, observations, round) {
     for (const row of group) locale.fitStep.set(row.id, step);
     if (step === 0) {
       for (const row of group) {
-        if (!row.ceiling || row.flexAuto) continue;
+        if (!row.ceiling || row.flexAuto || row.rotated) continue;
         const parts = [];
         if (row.ceiling.w != null && row.box?.w) parts.push('width:calc(var(--width) * ' + Math.min(row.ceiling.w / row.box.w, 4).toFixed(4) + ')');
         if (row.ceiling.h != null && row.box?.h) parts.push('height:calc(var(--height) * ' + Math.min(row.ceiling.h / row.box.h, 4).toFixed(4) + ')');
