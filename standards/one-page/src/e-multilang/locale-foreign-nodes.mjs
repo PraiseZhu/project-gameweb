@@ -1098,10 +1098,14 @@ export async function verifyLocaleForeignNodes(browser, root, locale) {
                   throw new Error('dropmenu 选项点击后未收起回 off：' + entry.domId + ' ' + JSON.stringify(after));
                 }
                 if (chosen.actionType === 'open-link') {
-                  if (!after.opened.length) throw new Error('dropmenu 选项点击未触发跳转/动作：' + chosen.domId);
                   const expected = chosen.expectedTarget;
-                  if (expected && !after.opened.some((url) => url === expected || url.endsWith('/' + expected) || url.includes(expected))) {
-                    throw new Error('dropmenu 选项跳转目标不符：期望 ' + expected + ' 实际 ' + after.opened.join(','));
+                  if (expected) {
+                    if (!after.opened.length) throw new Error('dropmenu 选项点击未触发跳转/动作：' + chosen.domId);
+                    if (!after.opened.some((url) => url === expected || url.endsWith('/' + expected) || url.includes(expected))) {
+                      throw new Error('dropmenu 选项跳转目标不符：期望 ' + expected + ' 实际 ' + after.opened.join(','));
+                    }
+                  } else if (after.opened.length) {
+                    throw new Error('dropmenu 无目标选项点击不应触发跳转：' + chosen.domId + ' 实际 ' + after.opened.join(','));
                   }
                 } else if (chosen.actionType === 'menu-select' && chosen.label != null) {
                   if (!after.dyn.length || after.dyn.some((text) => text !== chosen.label)) {
@@ -1135,10 +1139,14 @@ export async function verifyLocaleForeignNodes(browser, root, locale) {
                 await page.waitForTimeout(60);
                 if (option.actionType === 'open-link') {
                   const opened = await page.evaluate(() => window.__foreignOpened ?? []);
-                  if (!opened.length) throw new Error('外语按钮 open-link 未触发跳转/动作：' + option.domId);
                   const expected = option.expectedTarget;
-                  if (expected && !opened.some((url) => url === expected || url.endsWith('/' + expected) || url.includes(expected))) {
-                    throw new Error('外语按钮跳转目标不符：期望 ' + expected + ' 实际 ' + opened.join(','));
+                  if (expected) {
+                    if (!opened.length) throw new Error('外语按钮 open-link 未触发跳转/动作：' + option.domId);
+                    if (!opened.some((url) => url === expected || url.endsWith('/' + expected) || url.includes(expected))) {
+                      throw new Error('外语按钮跳转目标不符：期望 ' + expected + ' 实际 ' + opened.join(','));
+                    }
+                  } else if (opened.length) {
+                    throw new Error('外语按钮无目标 open-link 不应触发跳转：' + option.domId + ' 实际 ' + opened.join(','));
                   }
                 } else if (option.actionType === 'open-modal' && option.expectedTarget) {
                   await page.locator('#' + option.expectedTarget).waitFor({ state: 'visible', timeout: 3000 });
