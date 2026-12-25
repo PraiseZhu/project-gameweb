@@ -709,18 +709,24 @@ export function planForeignNodes({
       nodeRules.push(`html[lang="${tag}"] #${domId}>.menu-toggle>.foreign-art-fill{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}`);
       const panelCss = [];
       if (Math.abs(panelLeft) > 1e-6) panelCss.push(`left:${cssLen(panelLeft, host.fixUnit)}`);
-      if (Math.abs(panelTop) > 1e-6) panelCss.push(`top:calc(var(--menu-offset,0px) + ${cssLen(panelTop, host.fixUnit)})`);
-      if (onPaint.css) panelCss.push(onPaint.css);
+      if (Math.abs(panelTop) > 1e-6) {
+        panelCss.push(`--menu-top-shift:${cssLen(panelTop, host.fixUnit)}`);
+        panelCss.push(`top:var(--menu-offset,${cssLen(panelTop, host.fixUnit)})`);
+      }
+      if (!panelExpanded && onRootPaint.css) panelCss.push(onRootPaint.css);
       if (panelCss.length) nodeRules.push(`html[lang="${tag}"] #${panelId}{${panelCss.join(';')}}`);
+      const panelRootArt = panelExpanded && onRootPaint.css
+        ? '<div class="foreign-art-fill" aria-hidden="true"></div>' : '';
       if (panelExpanded) {
-        nodeRules.push(`html[lang="${tag}"] #${panelId}>.foreign-art-fill{position:absolute;left:${cssLen(onBox.x - panelBox.x, host.fixUnit)};top:${cssLen(onBox.y - panelBox.y, host.fixUnit)};width:${cssLen(onBox.w, host.fixUnit)};height:${cssLen(onBox.h, host.fixUnit)};pointer-events:none}`);
+        const fillCss = `position:absolute;left:${cssLen(onBox.x - panelBox.x, host.fixUnit)};top:${cssLen(onBox.y - panelBox.y, host.fixUnit)};width:${cssLen(onBox.w, host.fixUnit)};height:${cssLen(onBox.h, host.fixUnit)};pointer-events:none${onRootPaint.css ? ';' + onRootPaint.css : ''}`;
+        nodeRules.push(`html[lang="${tag}"] #${panelId}>.foreign-art-fill{${fillCss}}`);
       } else {
         nodeRules.push(`html[lang="${tag}"] #${panelId}>.foreign-art-fill{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}`);
       }
       rules.push(...offRender.rules, ...onRender.rules);
       html = `<div class="module ${domId}" id="${domId}" data-role="dropmenu" data-foreign-lang-node="${esc(node.id)}" data-foreign-langs="${esc(node.langs.join(','))}">`
         + `<button class="menu-toggle" type="button" data-action id="${toggleId}" aria-expanded="false" aria-controls="${panelId}" aria-label="${esc(node.label || node.name || 'menu')}">${offRender.html}</button>`
-        + `<div class="menu-panel" data-overlay data-menu data-dismiss-outside hidden inert tabindex="-1" id="${panelId}">${onRender.html}</div>`
+        + `<div class="menu-panel" data-overlay data-menu data-dismiss-outside hidden inert tabindex="-1" id="${panelId}">${panelRootArt}${onRender.html}</div>`
         + `</div>`;
       rules.push(...nodeRules);
     } else {
