@@ -578,7 +578,11 @@ function flatDetected(header) {
   return { detected, unknown };
 }
 
-export function identifyLanguageColumns(values, confirmed = null) {
+export function identifyLanguageColumns(values, confirmed = null, options = null) {
+  const targetLanguages = [...new Set(
+    (Array.isArray(options?.targetLanguages) ? options.targetLanguages : [])
+      .filter((lang) => typeof lang === 'string' && lang && lang !== 'cn'),
+  )];
   const header = values?.[0] || [];
   const { detected, unknown } = flatDetected(header);
   const byLang = new Map();
@@ -590,22 +594,71 @@ export function identifyLanguageColumns(values, confirmed = null) {
     .filter(([, cols]) => cols.length > 1)
     .map(([lang, cols]) => ({ lang, columns: cols }));
 
-  const needsSegments = detectHeaderRows(values).length > 1
-    || (detectHeaderRows(values).length === 1 && detectHeaderRows(values)[0] !== 0);
+  const headerRows = detectHeaderRows(values);
+  const needsSegments = headerRows.length > 1
+    || (headerRows.length === 1 && headerRows[0] !== 0);
+
+  const buildAutoScan = () => {
+    if (!needsSegments) {
+      return {
+        columns: detected,
+        unknown,
+        duplicates,
+        segmented: false,
+        scannedLangs: new Set(detected.map((col) => col.lang)),
+      };
+    }
+    const auto = autoSegments(values);
+    return {
+      columns: detected,
+      unknown: [...unknown, ...auto.unknown],
+      duplicates,
+      segmented: true,
+      autoSegments: auto.segments.map((seg) => ({
+        row: seg.row,
+        columns: seg.columns.map((col) => ({ lang: col.lang, indices: col.indices, header: col.header })),
+      })),
+      scannedLangs: new Set(auto.segments.flatMap((seg) => seg.columns.map((col) => col.lang))),
+    };
+  };
 
   if (confirmed?.columns) {
     const segments = segmentsFromConfirmed(values, confirmed.columns);
     const validated = validateSegments(values, segments);
     if (!validated.ok) {
+      const scan = buildAutoScan();
       return {
         ok: false,
         need: 'l10n-columns',
         reason: validated.reason,
         columns: detected,
-        unknown,
+        unknown: scan.unknown,
         duplicates,
         segmented: needsSegments,
+        ...(scan.autoSegments ? { autoSegments: scan.autoSegments } : {}),
       };
+    }
+    if (targetLanguages.length > 0) {
+      const coveredLangs = new Set(segments.flatMap((seg) => seg.columns.map((col) => col.lang)));
+      const missingTargetLanguages = targetLanguages.filter((lang) => !coveredLangs.has(lang));
+      if (missingTargetLanguages.length > 0) {
+        const scan = buildAutoScan();
+        const absentInSnapshot = missingTargetLanguages.filter((lang) => !scan.scannedLangs.has(lang));
+        return {
+          ok: false,
+          need: 'l10n-columns',
+          ...(absentInSnapshot.length ? {
+            reason: `已确认的翻译表列布局缺少目标语种（${missingTargetLanguages.join('、')}），且最新快照表头未识别到对应语言列（${absentInSnapshot.join('、')}），请更新含新语种列的翻译表快照或人工指定对应列`,
+          } : {}),
+          columns: scan.columns,
+          unknown: scan.unknown,
+          duplicates: scan.duplicates,
+          segmented: scan.segmented,
+          ...(scan.autoSegments ? { autoSegments: scan.autoSegments } : {}),
+          missingTargetLanguages,
+          absentInSnapshot,
+        };
+      }
     }
     const flat = [];
     for (const seg of segments) {
@@ -627,28 +680,50 @@ export function identifyLanguageColumns(values, confirmed = null) {
 
   if (needsSegments) {
     // 多段/首行非表头：自动发现只做提示，必须出卡由人确认，不静默猜。
-    const auto = autoSegments(values);
+    const scan = buildAutoScan();
+    const absentInSnapshot = targetLanguages.filter((lang) => !scan.scannedLangs.has(lang));
     return {
       ok: false,
       need: 'l10n-columns',
-      columns: detected,
-      unknown: [...unknown, ...auto.unknown],
-      duplicates,
-      segmented: true,
-      autoSegments: auto.segments.map((seg) => ({
-        row: seg.row,
-        columns: seg.columns.map((col) => ({ lang: col.lang, indices: col.indices, header: col.header })),
-      })),
+      ...(absentInSnapshot.length ? {
+        reason: `最新快照表头未识别到目标语种列（${absentInSnapshot.join('、')}），请更新含对应语言列的翻译表快照或人工指定对应列`,
+      } : {}),
+      columns: scan.columns,
+      unknown: scan.unknown,
+      duplicates: scan.duplicates,
+      segmented: scan.segmented,
+      ...(scan.autoSegments ? { autoSegments: scan.autoSegments } : {}),
+      ...(absentInSnapshot.length ? { missingTargetLanguages: absentInSnapshot, absentInSnapshot } : {}),
     };
   }
 
   if (unknown.length || duplicates.length) {
+    const detectedLangs = new Set(detected.map((col) => col.lang));
+    const absentInSnapshot = targetLanguages.filter((lang) => !detectedLangs.has(lang));
     return {
       ok: false,
       need: 'l10n-columns',
+      ...(absentInSnapshot.length ? {
+        reason: `最新快照表头未识别到目标语种列（${absentInSnapshot.join('、')}），请更新含对应语言列的翻译表快照或人工指定对应列`,
+      } : {}),
       columns: detected,
       unknown,
       duplicates,
+      ...(absentInSnapshot.length ? { missingTargetLanguages: absentInSnapshot, absentInSnapshot } : {}),
+    };
+  }
+  const detectedLangs = new Set(detected.map((col) => col.lang));
+  const missingTargetLanguages = targetLanguages.filter((lang) => !detectedLangs.has(lang));
+  if (missingTargetLanguages.length > 0) {
+    return {
+      ok: false,
+      need: 'l10n-columns',
+      reason: `翻译表表头未识别到目标语种列（${missingTargetLanguages.join('、')}），请更新含对应语言列的翻译表快照或人工指定对应列`,
+      columns: detected,
+      unknown,
+      duplicates,
+      missingTargetLanguages,
+      absentInSnapshot: missingTargetLanguages,
     };
   }
   return { ok: true, columns: detected, unknown: [], duplicates: [] };

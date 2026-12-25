@@ -694,6 +694,18 @@ function rememberedBatchSelection(meta, fingerprint) {
   return null;
 }
 
+function resolveSavedL10nChoice(saved, options, targetLanguages) {
+  if (!saved || !saved.byLang || typeof saved.byLang !== 'object') return null;
+  const savedEntries = Object.entries(saved.byLang);
+  if (savedEntries.length === 0) {
+    const emptyMatches = (options || []).filter((opt) => opt?.byLang && Object.keys(opt.byLang).length === 0);
+    return emptyMatches.length === 1 ? emptyMatches[0] : null;
+  }
+  const matches = (options || []).filter((opt) => opt?.byLang
+    && savedEntries.every(([lang, text]) => opt.byLang[lang] === text));
+  return matches.length === 1 ? matches[0] : null;
+}
+
 function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = 'cn', reselectL10nBatches }) {
   const questions = [];
   const problems = [];
@@ -770,7 +782,7 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
   }
   const rowMetaCheck = validateRowMeta(unwrapped.rowMeta, unwrapped.values);
   translations.source = unwrapped.source || null;
-  const identified = identifyLanguageColumns(unwrapped.values, meta.l10n);
+  const identified = identifyLanguageColumns(unwrapped.values, meta.l10n, { targetLanguages });
   if (!identified.ok) {
     if (identified.reason) {
       problems.push(problem({
@@ -783,13 +795,35 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
     const headerRows = identified.autoSegments?.length
       ? identified.autoSegments.map((seg) => seg.row)
       : [0];
+    const prompt = identified.absentInSnapshot?.length
+      ? `当前范围包含最新快照表头未识别到的目标语种（${identified.absentInSnapshot.join('、')}）。请先更新含对应语言列的翻译表快照，或在下方人工指定对应列。`
+      : identified.missingTargetLanguages?.length
+        ? (identified.segmented
+          ? `当前范围新增已确认列布局未覆盖的目标语种（${identified.missingTargetLanguages.join('、')}），已重新扫描最新快照表头。请对每段表头标注各列语言（认不出的列标记 skip）；同一语言占两列的保留两列。`
+          : `当前范围新增已确认列布局未覆盖的目标语种（${identified.missingTargetLanguages.join('、')}），已重新扫描最新快照表头。请确认本次使用的语言列。`)
+        : (identified.segmented
+          ? '表头按段识别，无法唯一确认。请对每段表头标注各列语言（认不出的列标记 skip）；同一语言占两列的保留两列。'
+          : '表头语言列无法唯一识别，请确认每列对应哪种语言（同一语言多列请勾选本次使用的列）。');
+    const priorColumnMeta = new Map();
+    for (const col of meta.l10n?.columns || []) {
+      if (!col || col.skip || !Number.isInteger(col.index) || !col.lang) continue;
+      const row = Number.isInteger(col.row) ? col.row : 0;
+      const extras = {};
+      if (col.allowEmpty === true) extras.allowEmpty = true;
+      if (Array.isArray(col.fallback) && col.fallback.length) extras.fallback = [...col.fallback];
+      if (Object.keys(extras).length) priorColumnMeta.set(`${row}:${col.index}:${col.lang}`, extras);
+    }
+    const withPriorColumnMeta = (opt) => {
+      const extras = priorColumnMeta.get(`${opt.row ?? 0}:${opt.index}:${opt.lang}`);
+      return extras ? { ...opt, ...extras } : opt;
+    };
     questions.push({
       type: 'l10n-columns',
       object: '翻译表语言列',
       componentKey: 'l10n-columns',
       locations: [],
       options: [
-        ...(identified.autoSegments ?? []).flatMap((seg) => seg.columns.flatMap((col) => col.indices.map((index) => ({
+        ...(identified.autoSegments ?? []).flatMap((seg) => seg.columns.flatMap((col) => col.indices.map((index) => withPriorColumnMeta({
           id: `col-${seg.row}-${index}`,
           lang: col.lang,
           header: col.header,
@@ -798,7 +832,7 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
           // sheetRow 是 1-based 飞书行号（row 是 0-based values 索引），卡片展示用。
           sheetRow: seg.row + 1,
         })))),
-        ...identified.columns.map((col) => ({ id: `col-0-${col.index}`, lang: col.lang, header: col.header, index: col.index, row: 0 })),
+        ...identified.columns.map((col) => withPriorColumnMeta({ id: `col-0-${col.index}`, lang: col.lang, header: col.header, index: col.index, row: 0 })),
         ...identified.unknown.map((col) => ({ id: `col-${col.row ?? 0}-${col.index}`, lang: null, header: col.header, index: col.index, row: col.row ?? 0 })),
         ...identified.duplicates.flatMap((row) => row.columns.map((col) => ({
           id: `col-0-${col.index}`,
@@ -810,11 +844,15 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
         }))),
       ],
       suggested: null,
-      prompt: identified.segmented
-        ? '表头按段识别，无法唯一确认。请对每段表头标注各列语言（认不出的列标记 skip）；同一语言占两列的保留两列。'
-        : '表头语言列无法唯一识别，请确认每列对应哪种语言（同一语言多列请勾选本次使用的列）。',
+      prompt,
       splitAllowed: false,
-      fingerprint: sha256Hex({ type: 'l10n-columns', headers: headerRows.map((row) => unwrapped.values[row] ?? []) }),
+      fingerprint: sha256Hex({
+        type: 'l10n-columns',
+        headers: headerRows.map((row) => unwrapped.values[row] ?? []),
+        ...(targetLanguages.length ? { targetLanguages: [...targetLanguages].sort() } : {}),
+      }),
+      ...(identified.missingTargetLanguages?.length ? { missingTargetLanguages: identified.missingTargetLanguages } : {}),
+      ...(identified.absentInSnapshot?.length ? { absentInSnapshot: identified.absentInSnapshot } : {}),
     });
     return { questions, translations, problems };
   }
@@ -875,7 +913,7 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
   for (const item of matched.choices || []) {
     const key = `l10n-choice:${item.end}:${item.nodeId}`;
     const saved = chosen[key];
-    const still = saved && (item.options || []).find((opt) => canonicalJson(opt.byLang) === canonicalJson(saved.byLang));
+    const still = resolveSavedL10nChoice(saved, item.options || [], targetLanguages);
     if (still) {
       // 豁免语言空槽不计缺译：choice 落定与自动匹配同口径（issue #270）。
       // 行级豁免（rowMeta.allowEmpty）与列级豁免并集，与 matchTranslations 的
