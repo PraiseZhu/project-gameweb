@@ -97,6 +97,17 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
   }
   const byEnd = Object.fromEntries(meta.ends.map((end) => [end, new Map(allNodesOf(payloadJson(b3, endFile(end)).inventory).map((node) => [node.id, node]))]));
   const inventories = Object.fromEntries(meta.ends.map((end) => [end, payloadJson(b3, endFile(end)).inventory]));
+  const nodeIdByDomKey = new Map((meta.nodes ?? []).filter((item) => item?.end && item?.domId && item?.nodeId).map((item) => [item.end + ':' + item.domId, item.nodeId]));
+  const checkInstanceRotated = (endMap, id) => {
+    if (!id) return false;
+    if (isRotatedNode(endMap.get(id), endMap)) return true;
+    if (id.includes(';')) {
+      const instId = id.split(';')[0].replace(/^I/, '');
+      const instNode = endMap.get(instId) ?? endMap.get('I' + instId);
+      if (isRotatedNode(instNode, endMap)) return true;
+    }
+    return false;
+  };
   const hidden = localeHiddenNodes({ byEnd, meta, lang, scopeLanguages });
   const hiddenNodeKeys = hidden.hiddenNodes;
   const isHiddenKey = (end, nodeId) => hiddenNodeKeys.has(end + ':' + nodeId)
@@ -282,15 +293,10 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
         role:trace.role, box:node.parentBox, fontSize:node.text.fontSize });
       continue;
     }
-    const rotated = (() => {
-      if (isRotatedNode(node, byEnd[trace.end])) return true;
-      if (node?.id?.includes(';')) {
-        const instanceId = node.id.split(';')[0].replace(/^I/, '');
-        const instNode = byEnd[trace.end].get(instanceId) ?? byEnd[trace.end].get('I' + instanceId);
-        if (isRotatedNode(instNode, byEnd[trace.end])) return true;
-      }
-      return false;
-    })();
+    const rotated = isRotatedNode(node, byEnd[trace.end])
+      || checkInstanceRotated(byEnd[trace.end], node?.id)
+      || checkInstanceRotated(byEnd[trace.end], trace.sourceNodeId)
+      || Boolean(trace.panelOwnerDomId && checkInstanceRotated(byEnd[trace.end], nodeIdByDomKey.get(trace.end + ':' + trace.panelOwnerDomId)));
     const ceiling = rotated ? null : boxCeiling(node, byEnd[trace.end]);
     // 外语变体框（2026-12-14 Lead 裁定）：稿上组件集有 lang 轴且含该语言时，
     // box-grow 上限取该语言变体内同位置 copy 的框（设计师给的外语框），不按简中锁死。

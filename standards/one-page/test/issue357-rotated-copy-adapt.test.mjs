@@ -224,11 +224,21 @@ test('issue #357 prepareLocale：旋转 copy 与 owner 旋转的实例内 copy �
   };
   // 实例内母版 copy：自身 rotation=0，ancestorIds 不含 inst1；只有 owner 节点旋转。
   const instanceCopy = makeNode('Iinst1;master1', { rotation: 0, ancestorIds: ['sec'], parentId: 'sec' });
-  const inventory = { nodes: [sec, plain, rotated, instanceOwner, instanceCopy], relations: [], attachments: {} };
+  // variant 面板 trace：component-set 母版 copy 自身 rotation=0，页面 owner 通过
+  // panelOwnerDomId 关联到旋转的页面节点 owner-inst。
+  const panelOwner = {
+    id: 'owner-inst', name: 'owner-inst', type: 'INSTANCE', scope: 'page', parentId: 'sec', ancestorIds: ['sec'],
+    box: { x: 0, y: 0, w: 400, h: 100 }, rotation: -0.782066, layout: {},
+  };
+  const masterCopy = makeNode('masterText', { rotation: 0, ancestorIds: ['sec'], parentId: 'sec' });
+  const inventory = { nodes: [sec, plain, rotated, instanceOwner, instanceCopy, panelOwner, masterCopy], relations: [], attachments: {} };
   const traces = [
     { end: 'pc', nodeId: 'copy-plain', domId: 'copy-plain', role: 'copy', module: 'sec', text: 'A' },
     { end: 'pc', nodeId: 'copy-rot', domId: 'copy-rot', role: 'copy', module: 'sec', text: 'A' },
     { end: 'pc', nodeId: 'Iinst1;master1', domId: 'copy-inst', role: 'copy', module: 'sec', text: 'A' },
+    { end: 'pc', nodeId: 'owner-inst', domId: 'owner-dom', role: 'btn', module: 'sec' },
+    { end: 'pc', nodeId: 'masterText', domId: 'copy-master', role: 'copy', module: 'sec', text: 'A',
+      panelOwnerDomId: 'owner-dom' },
   ];
   const fonts = {
     faces: [{
@@ -262,11 +272,16 @@ test('issue #357 prepareLocale：旋转 copy 与 owner 旋转的实例内 copy �
   const plainRow = byDomId.get('copy-plain');
   const rotatedRow = byDomId.get('copy-rot');
   const instanceRow = byDomId.get('copy-inst');
-  assert.ok(plainRow && rotatedRow && instanceRow, '三条 copy 行都应产出');
+  const masterRow = byDomId.get('copy-master');
+  assert.ok(plainRow && rotatedRow && instanceRow && masterRow, '四条 copy 行都应产出');
   assert.ok(plainRow.ceiling, '未旋转 copy 应正常产出 ceiling');
   assert.ok(plainRow.hug, '未旋转 copy 应正常产出 hug');
   assert.ok(!plainRow.rotated, '未旋转 copy 的 rotated 应为 falsy');
-  for (const [name, row] of [['自身旋转 copy', rotatedRow], ['owner 旋转实例 copy', instanceRow]]) {
+  for (const [name, row] of [
+    ['自身旋转 copy', rotatedRow],
+    ['owner 旋转实例 copy', instanceRow],
+    ['panelOwnerDomId 指向旋转 owner 的组件集母版 copy', masterRow],
+  ]) {
     assert.equal(row.rotated, true, name + ' 应标 rotated:true');
     assert.equal(row.ceiling, undefined, name + ' ceiling 必须严格 undefined');
     assert.equal(row.hug, undefined, name + ' hug 必须严格 undefined');
@@ -325,7 +340,9 @@ html,body{margin:0;font-family:sans-serif}
   }
   for (const id of ['rot-left', 'rot-right']) {
     rows.push({
-      end: 'mobile', id, untranslated: true, rotated: true, box: { w: 99, h: 30 },
+      end: 'mobile', id, untranslated: true, rotated: true,
+      // 旋转 45° 后 AABB：99×30 经 45° 旋转得到约 91.38×91.05，与生产 node.parentBox 同口径。
+      box: { w: 91.38, h: 91.05 },
       fontPx: 20, designFontPx: 20, fontSource: 40, unit: 0.5,
     });
   }
