@@ -14,6 +14,7 @@ import {
   resolveFontInstance,
   parseVariationSettings,
   sameVariationAxes,
+  postscriptAliasesForResource,
 } from '../src/font-instance.mjs';
 import { liveTextProof } from '../src/c-check/browser-audit.mjs';
 import { prepareLocale } from '../src/e-multilang/locale-html.mjs';
@@ -74,22 +75,44 @@ function fvarTable(axes, instances, { omitPostScript = false } = {}) {
   return Buffer.concat([header, ...axisData, ...instanceData]);
 }
 
+function tableChecksum(buf) {
+  const padded = Buffer.alloc((buf.length + 3) & ~3);
+  buf.copy(padded);
+  let sum = 0;
+  for (let i = 0; i < padded.length; i += 4) sum = (sum + padded.readUInt32BE(i)) >>> 0;
+  return sum;
+}
+
 function buildSfnt(tables) {
-  const header = Buffer.concat([u32(0x00010000), u16(tables.length), u16(16 * tables.length), u16(1), u16(0)]);
-  let offset = 12 + tables.length * 16;
-  const directory = Buffer.alloc(tables.length * 16);
+  const numTables = tables.length;
+  let entrySelector = 0;
+  while ((1 << (entrySelector + 1)) <= numTables) entrySelector += 1;
+  const searchRange = 16 * (1 << entrySelector);
+  const rangeShift = numTables * 16 - searchRange;
+  const header = Buffer.concat([u32(0x00010000), u16(numTables, searchRange, entrySelector, rangeShift)]);
+  let offset = 12 + numTables * 16;
+  const directory = Buffer.alloc(numTables * 16);
   const data = [];
+  let headOffset = null;
   tables.forEach(([tag, table], index) => {
     const pad = (4 - (offset % 4)) % 4;
     offset += pad;
     if (pad) data.push(Buffer.alloc(pad));
+    const copy = tag === 'head' && table.length >= 12 ? Buffer.from(table) : table;
+    if (tag === 'head' && copy.length >= 12) {
+      headOffset = offset;
+      copy.writeUInt32BE(0, 8);
+    }
     directory.write(tag, index * 16, 'ascii');
+    directory.writeUInt32BE(tableChecksum(copy), index * 16 + 4);
     directory.writeUInt32BE(offset, index * 16 + 8);
     directory.writeUInt32BE(table.length, index * 16 + 12);
-    data.push(table);
+    data.push(copy);
     offset += table.length;
   });
-  return Buffer.concat([header, directory, ...data]);
+  const out = Buffer.concat([header, directory, ...data]);
+  if (headOffset != null) out.writeUInt32BE(((0xB1B0AFBA - tableChecksum(out)) >>> 0), headOffset + 8);
+  return out;
 }
 
 function cmapTable(chars = 'A') {
@@ -184,6 +207,54 @@ function probeFont(overrides = {}) {
     instances: PROBE_INSTANCES,
     nameRecords: PROBE_NAMES,
     ...overrides,
+  });
+}
+
+function patchSfntTables(source, replacements) {
+  const view = new DataView(source.buffer, source.byteOffset, source.byteLength);
+  const count = view.getUint16(4);
+  const tables = [];
+  for (let index = 0; index < count; index += 1) {
+    const offset = 12 + index * 16;
+    const tag = source.toString('ascii', offset, offset + 4);
+    if (Object.hasOwn(replacements, tag)) continue;
+    const tableOffset = view.getUint32(offset + 8);
+    const tableLength = view.getUint32(offset + 12);
+    tables.push([tag, source.subarray(tableOffset, tableOffset + tableLength)]);
+  }
+  for (const [tag, table] of Object.entries(replacements)) tables.push([tag, table]);
+  tables.sort(([left], [right]) => left.localeCompare(right));
+  return buildSfnt(tables);
+}
+
+// 复用真实轮廓 TTF 夹具的表，仅替换 name/fvar 成 wght-only + 四个命名实例，
+// 这样既是合法可被 Chromium 加载的字体，又覆盖 Noto Serif SC 命名实例形态。
+function notoSerifWghtFont() {
+  return patchSfntTables(FIXTURE_PROBE, {
+    name: nameTable([
+      { nameID: 1, value: 'Noto Serif SC' },
+      { nameID: 2, value: 'Regular' },
+      { nameID: 4, value: 'Noto Serif SC Regular' },
+      { nameID: 6, value: 'NotoSerifSC-Regular' },
+      { nameID: 200, value: 'ExtraLight' },
+      { nameID: 201, value: 'NotoSerifSC-ExtraLight' },
+      { nameID: 202, value: 'Regular' },
+      { nameID: 203, value: 'NotoSerifSC-Regular' },
+      { nameID: 204, value: 'Bold' },
+      { nameID: 205, value: 'NotoSerifSC-Bold' },
+      { nameID: 205, languageID: 0x0804, value: 'NotoSerifSC-Bold-Alias' },
+      { nameID: 206, value: 'Black' },
+      { nameID: 207, value: 'NotoSerifSC-Black' },
+    ]),
+    fvar: fvarTable(
+      [{ tag: 'wght', min: 200, default: 400, max: 900 }],
+      [
+        { subfamilyNameID: 200, postScriptNameID: 201, coords: [200] },
+        { subfamilyNameID: 202, postScriptNameID: 203, coords: [400] },
+        { subfamilyNameID: 204, postScriptNameID: 205, coords: [700] },
+        { subfamilyNameID: 206, postScriptNameID: 207, coords: [900] },
+      ],
+    ),
   });
 }
 
@@ -383,6 +454,57 @@ test('资源摘要不一致 / 损坏 fvar / 非法轴坐标拒绝；轴顺序按
   assert.equal(parseVariationSettings(out.variationSettings).YTLC, 500);
   assert.equal(sameVariationAxes({ wght: 650, XTRA: 80 }, { XTRA: 80, wght: 650 }), true);
   assert.equal(sameVariationAxes({ wght: 650, XTRA: 80 }, { wght: 650, XTRA: 81 }), false);
+});
+
+
+test('postscriptAliasesForResource：wght-only 可变字体只返回当前字重精确命中的实例别名', () => {
+  const identity = inspectFontBytes(notoSerifWghtFont());
+  const bold = postscriptAliasesForResource({ identity, weight: 700 });
+  assert.ok(bold.includes('NotoSerifSC-Bold'));
+  assert.ok(bold.includes('Noto-Serif-SC-Bold'));
+  assert.ok(bold.includes(identity.postscript));
+  assert.ok(bold.includes('Noto-Serif-SC'));
+  assert.equal(bold.includes('Noto-Serif-SC-Regular'), false, '700 不得混入 400 命名实例 slug');
+  assert.equal(bold.includes('NotoSerifSC-Black'), false, '700 不得混入 900 PS');
+  assert.equal(bold.includes('Noto-Serif-SC-Black'), false, '700 不得混入 900 slug');
+  assert.equal(bold.includes('NotoSerifSC-ExtraLight'), false, '700 不得混入 200 PS');
+  assert.equal(bold.includes('Noto-Serif-SC-ExtraLight'), false, '700 不得混入 200 slug');
+
+  const black = postscriptAliasesForResource({ identity, weight: 900 });
+  assert.ok(black.includes('NotoSerifSC-Black'));
+  assert.ok(black.includes('Noto-Serif-SC-Black'));
+  assert.equal(black.includes('NotoSerifSC-Bold'), false);
+  assert.equal(black.includes('Noto-Serif-SC-Bold'), false);
+  assert.equal(black.includes('Noto-Serif-SC-Regular'), false);
+
+  const nonNamed = postscriptAliasesForResource({ identity, weight: 550 });
+  assert.deepEqual(nonNamed, [identity.postscript, 'Noto-Serif-SC']);
+});
+
+test('postscriptAliasesForResource：多轴只命中全轴匹配实例，排除同 wght 异轴实例', () => {
+  const identity = inspectFontBytes(probeFont());
+  const aliases = postscriptAliasesForResource({
+    identity, weight: 650, axes: { wght: 650, XTRA: 80, YTLC: 500 },
+  });
+  assert.ok(aliases.includes('ProbeFace-WideTall'));
+  assert.equal(aliases.includes('ProbeFace-WideShort'), false, '同 wght 异 YTLC 实例必须排除');
+  assert.equal(aliases.includes('ProbeFace-Narrow'), false, '同 wght 异 XTRA 实例必须排除');
+  assert.equal(aliases.includes('ProbeFace-TwinA'), false);
+  const short = postscriptAliasesForResource({
+    identity, weight: 650, axes: { wght: 650, XTRA: 80, YTLC: 320 },
+  });
+  assert.ok(short.includes('ProbeFace-WideShort'));
+  assert.equal(short.includes('ProbeFace-WideTall'), false);
+  assert.equal(short.includes('Probe-Face-Wide-Tall'), false);
+});
+
+test('postscriptAliasesForResource：静态字体只返回自身 PostScript，空身份返回空数组', () => {
+  const staticIdentity = inspectFontBytes(syntheticFont({
+    family: 'Static Face', axes: null, nameRecords: faceNames('Static Face', 'StaticFace-Regular'),
+  }));
+  assert.deepEqual(postscriptAliasesForResource({ identity: staticIdentity, weight: 700 }), ['StaticFace-Regular']);
+  assert.deepEqual(postscriptAliasesForResource({ identity: null }), []);
+  assert.deepEqual(postscriptAliasesForResource({}), []);
 });
 
 // ---------- 3. buildPage 接入：C1 字节读取、局部样式、trace ----------
@@ -915,13 +1037,14 @@ test('富文本非 BMP A😀B：按 overrides.length 区分 UTF-16 与码点数�
 function prepareLocaleFixture({
   baseBytes, targetBytes, baseFamily = 'Instance Probe', basePS = 'InstanceProbe-Wide', baseStyle = 'Wide',
   translation = 'A', missingTranslation = false, fallbackBytes = null, omitTargetPayload = false,
+  weight = 400, targetFormat = 'ttf',
 }) {
   const baseSha = createHash('sha256').update(baseBytes).digest('hex');
   const targetSha = createHash('sha256').update(targetBytes).digest('hex');
   const fallbackSha = fallbackBytes ? createHash('sha256').update(fallbackBytes).digest('hex') : null;
-  const resource = (path, sha, axes) => ({
-    path, sha256: sha, format: 'ttf', source: 'test', license: 'OFL',
-    licenseReview: { status: 'confirmed', evidence: 'fixture' }, weights: [400],
+  const resource = (path, sha, axes, format = 'ttf') => ({
+    path, sha256: sha, format, source: 'test', license: 'OFL',
+    licenseReview: { status: 'confirmed', evidence: 'fixture' }, weights: [weight],
     ...(axes ? { axes: { wght: axes } } : {}),
   });
   const node = {
@@ -929,20 +1052,24 @@ function prepareLocaleFixture({
     box: { x: 0, y: 0, w: 400, h: 100 }, parentBox: { x: 0, y: 0, w: 400, h: 100 }, pageBox: { x: 0, y: 0, w: 400, h: 100 },
     renderBox: { x: 0, y: 0, w: 50, h: 70 }, rotation: 0,
     text: {
-      characters: 'A', fontFamily: baseFamily, fontWeight: 400, fontStyle: baseStyle, fontPostScriptName: basePS,
+      characters: 'A', fontFamily: baseFamily, fontWeight: weight, fontStyle: baseStyle, fontPostScriptName: basePS,
       fontSize: 100, lineHeight: 120, autoResize: 'WIDTH_AND_HEIGHT',
     },
   };
   const fonts = {
     faces: [{
-      key: baseFamily + '/400',
+      key: baseFamily + '/' + weight,
       locations: [{ end: 'pc', nodeId: 't1' }],
       langs: { cn: { resource: 'base', digest: baseSha }, en: { resource: 'target', digest: targetSha } },
       ...(fallbackBytes ? { substitution: { reason: '合成补字测试', fallbacks: ['fallback'] } } : {}),
-    }],
+    },
+    ...(weight !== 400 ? [{
+      key: baseFamily + '/400', locations: [],
+      langs: { en: { resource: 'target', digest: targetSha } },
+    }] : [])],
     resources: {
       base: resource('resources/fonts/base.ttf', baseSha, { min: 100, max: 900 }),
-      target: resource('resources/fonts/target.ttf', targetSha, { min: 100, max: 900 }),
+      target: resource('resources/fonts/target.ttf', targetSha, { min: 100, max: 900 }, targetFormat),
       ...(fallbackBytes ? { fallback: resource('resources/fonts/fallback.ttf', fallbackSha) } : {}),
     },
   };
@@ -998,6 +1125,31 @@ test('E 基础多轴 → 译文静态：目标 CSS 清基础语残留；投影�
   assert.equal(judgeLocaleFontRow(row, {
     computedFontFamily: row.targetFont.alias + ',sans-serif', computedVariation: 'normal',
   }).ok, true);
+});
+
+test('E wght-only 目标（Noto Serif SC 700）：expectedWeight 与按字重精确 aliases 输出，judge 放行正确字重拦截错误字重', () => {
+  const targetBytes = notoSerifWghtFont();
+  const { locale } = prepareLocaleFixture({
+    baseBytes: FIXTURE_PROBE, targetBytes, translation: 'A', weight: 700,
+  });
+  const row = locale.rows.find((item) => item.id === 'copy-a');
+  assert.equal(row.targetFont.expectedWeight, 700);
+  assert.equal(row.targetFont.styleApplied, false);
+  assert.ok(row.targetFont.postscriptAliases.includes('NotoSerifSC-Bold'));
+  assert.ok(row.targetFont.postscriptAliases.includes('Noto-Serif-SC-Bold'));
+  assert.equal(row.targetFont.postscriptAliases.includes('Noto-Serif-SC-Regular'), false);
+  assert.equal(row.targetFont.postscriptAliases.includes('NotoSerifSC-Black'), false);
+
+  assert.equal(judgeLocaleFontRow(row, {
+    computedFontFamily: row.targetFont.alias + ',sans-serif',
+    computedVariation: 'normal',
+    computedFontWeight: 700,
+  }).ok, true);
+  assert.throws(() => judgeLocaleFontRow(row, {
+    computedFontFamily: row.targetFont.alias + ',sans-serif',
+    computedVariation: 'normal',
+    computedFontWeight: 400,
+  }), /外语目标字体字重与预期不符/);
 });
 
 test('E 译文不同多轴：按目标资源重新解析输出目标轴并投影目标身份/轴 trace；错轴回归拦截', () => {
@@ -1610,7 +1762,7 @@ test('E 真实 prepareLocale + measureLocale/verifyLocaleFontRows：多行正例
       await page.evaluate(() => document.fonts.ready);
       const row = await page.locator('#copy-a').evaluate((node) => {
         const st = getComputedStyle(node);
-        return { computedFontFamily: st.fontFamily, computedVariation: st.fontVariationSettings };
+        return { computedFontFamily: st.fontFamily, computedVariation: st.fontVariationSettings, computedFontWeight: Number(st.fontWeight) };
       });
       return { served, context, page, computed: row };
     };
@@ -1687,6 +1839,78 @@ test('E 真实 prepareLocale + measureLocale/verifyLocaleFontRows：多行正例
         const missingRow = { ...multiRow, id: 'copy-missing', targetFont: multiRow.targetFont };
         await assert.rejects(() => verifyLocaleFontRows(opened.page, opened.context, [missingRow]),
           /字体节点缺失/);
+      } finally { await opened.context.close(); await opened.served.close(); }
+    }
+    // 单实例 wght-only 回归：目标 700、CSS font-weight:700 必须通过并按字重校验。
+    const wghtTarget = readFileSync(new URL('./fixtures/fonts/one-page-variable.otf', import.meta.url));
+    const wghtSha = createHash('sha256').update(wghtTarget).digest('hex');
+    const wghtCase = prepareLocaleFixture({
+      baseBytes: FIXTURE_PROBE, targetBytes: wghtTarget, translation: 'A', weight: 700, targetFormat: 'otf',
+    });
+    wghtCase.locale.lang = 'en'; wghtCase.locale.tag = 'en'; wghtCase.locale.filterCases = [];
+    const wghtRow = wghtCase.locale.rows.find((item) => item.id === 'copy-a');
+    wghtRow.box = { x: 0, y: 0, w: 400, h: 500 };
+    assert.equal(wghtRow.targetFont.expectedWeight, 700);
+    // 正例：目标 700 且 CSS font-weight:700，CDP 字体身份命中按字重生成的 aliases。
+    {
+      const root = makeRoot();
+      materializeLocalePage(root, wghtCase.locale, {
+        cssOverride: 'html:lang(en) #copy-a{font-weight:700;}',
+      });
+      const opened = await openCase(root);
+      try {
+        assert.equal(opened.computed.computedFontWeight, 700);
+        const proofs = await verifyLocaleFontRows(opened.page, opened.context, [wghtRow]);
+        assert.equal(proofs.length, 1);
+        assert.ok(proofs[0].platformFonts.length >= 1);
+      } finally { await opened.context.close(); await opened.served.close(); }
+    }
+    // 反例 1：错字重 CSS（页面 400，目标 700）必须拒绝。
+    {
+      const root = makeRoot();
+      materializeLocalePage(root, wghtCase.locale, {
+        cssOverride: 'html:lang(en) #copy-a{font-weight:400;}',
+      });
+      const opened = await openCase(root);
+      try {
+        assert.equal(opened.computed.computedFontWeight, 400);
+        assert.throws(() => judgeLocaleFontRow(wghtRow, opened.computed), /外语目标字体字重与预期不符/);
+        await assert.rejects(() => verifyLocaleFontRows(opened.page, opened.context, [wghtRow]),
+          /外语目标字体字重与预期不符/);
+      } finally { await opened.context.close(); await opened.served.close(); }
+    }
+    // 反例 2a：页面加载另一字体（字节被换成错字体）必须拒绝。
+    {
+      const root = makeRoot();
+      materializeLocalePage(root, wghtCase.locale, {
+        cssOverride: 'html:lang(en) #copy-a{font-weight:700;}',
+      });
+      writeFileSync(join(root, 'css', 'font', wghtSha + '.otf'), FIXTURE_WRONG);
+      const opened = await openCase(root);
+      try {
+        await assert.rejects(() => verifyLocaleFontRows(opened.page, opened.context, [wghtRow]),
+          /身份不匹配|主资源缺失|首字体未加载/);
+      } finally { await opened.context.close(); await opened.served.close(); }
+    }
+    // 反例 2b：目标 700 但 postscriptAliases 不含当前字重实例 PS（只剩 900 Black）必须拒绝。
+    {
+      const root = makeRoot();
+      materializeLocalePage(root, wghtCase.locale, {
+        cssOverride: 'html:lang(en) #copy-a{font-weight:700;}',
+      });
+      const opened = await openCase(root);
+      try {
+        const wrongAliasRow = {
+          ...wghtRow,
+          targetFont: {
+            ...wghtRow.targetFont,
+            resources: wghtRow.targetFont.resources.map((resource, index) => index === 0
+              ? { ...resource, postscriptAliases: ['OnePageFixture-Black', 'One-Page-Fixture-Black'] }
+              : resource),
+          },
+        };
+        await assert.rejects(() => verifyLocaleFontRows(opened.page, opened.context, [wrongAliasRow]),
+          /外语目标字体身份不匹配/);
       } finally { await opened.context.close(); await opened.served.close(); }
     }
   } finally {

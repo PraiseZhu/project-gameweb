@@ -368,14 +368,19 @@ export async function verifyLocaleFontRows(page, context, rows) {
       need(Boolean(nodeId), '外语目标字体节点缺失：' + row.id);
       const loaded = await page.locator(selector).evaluate((node, alias) => {
         const style = getComputedStyle(node);
-        return [...document.fonts].some((face) => {
+        const loadedFont = [...document.fonts].some((face) => {
           const [min, max = min] = face.weight.split(' ').map(Number);
           const family = face.family.replace(/["']/g, '').trim();
           return family === alias && face.status === 'loaded'
             && Number(style.fontWeight) >= min && Number(style.fontWeight) <= max;
         });
+        return { loaded: loadedFont, fontWeight: Number(style.fontWeight) };
       }, target.alias);
-      need(loaded, '外语目标首资源字体未加载：' + row.id + ' / ' + target.alias);
+      need(loaded.loaded, '外语目标首资源字体未加载：' + row.id + ' / ' + target.alias);
+      if (Number.isFinite(target.expectedWeight)) {
+        need(Number.isFinite(loaded.fontWeight) && Math.abs(loaded.fontWeight - target.expectedWeight) <= 0.01,
+          '外语目标字体字重与预期不符：' + row.id + ' / ' + loaded.fontWeight + ' != ' + target.expectedWeight);
+      }
       const { fonts } = await session.send('CSS.getPlatformFontsForNode', { nodeId });
       need(Array.isArray(fonts) && fonts.length, '外语目标 CDP 未报告实际字体：' + row.id);
       const matched = [];
@@ -416,6 +421,11 @@ export function judgeLocaleFontRow(row, fact) {
   if (!target?.alias) throw new Error('外语已译行缺目标字体证据：' + (row?.id ?? '?'));
   const firstFamily = String(fact?.computedFontFamily ?? '').split(',')[0].replace(/["']/g, '').trim();
   need(firstFamily === target.alias, '外语目标字族与已选目标资源不符：' + row.id + ' / ' + firstFamily + ' != ' + target.alias);
+  if (Number.isFinite(target.expectedWeight) && fact?.computedFontWeight != null) {
+    const actualWeight = Number(fact.computedFontWeight);
+    need(Number.isFinite(actualWeight) && Math.abs(actualWeight - target.expectedWeight) <= 0.01,
+      '外语目标字体字重与预期不符：' + row.id + ' / ' + actualWeight + ' != ' + target.expectedWeight);
+  }
   const actualAxes = parseVariationSettings(fact?.computedVariation);
   if (target.styleApplied) {
     need(sameVariationAxes(target.expectedAxes, actualAxes),
@@ -475,6 +485,7 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               const style = getComputedStyle(item);
               const computedVariation = style.fontVariationSettings;
               const computedFontFamily = style.fontFamily;
+              const computedFontWeight = Number(style.fontWeight);
               const range = document.createRange();
               range.selectNodeContents(item.querySelector('[data-slogan-ink]') ?? item);
               const box = item.getBoundingClientRect();
@@ -555,7 +566,7 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               // flexAuto 行（弹窗 flex frame 内，2026-12-17 Lead (c) 裁定）：flex 自然换行
               // + HUG 高度合法增长，宽高溢出判定豁免；遮挡判定照常保留。
               const overflowH = !row.flexAuto && ink.height > limitH * unit + 1;
-              return [{ ...row, fontPx, unit, designFontPx, fontLoaded, occluded, computedVariation, computedFontFamily,
+              return [{ ...row, fontPx, unit, designFontPx, fontLoaded, occluded, computedVariation, computedFontFamily, computedFontWeight,
                 occludedRects: occlusionFacts.occludedRects, occludedOutsideRects: occlusionFacts.occludedOutsideRects,
                 visibleRects: occlusionFacts.visibleRects,
                 // 墨迹绝对位置（css px，当前视口）：对称分栏居中 pass 用墨迹中心与
@@ -569,7 +580,7 @@ export async function measureLocale(browser, root, locale, meta, capture) {
           for (const fact of facts) {
             if (fact.untranslated === true) continue;
             if (!fact.targetFont?.alias) throw new Error('外语已译行缺目标字体证据：' + fact.id);
-            const key = [fact.id, fact.targetFont.alias, fact.text ?? '', fact.computedFontFamily, fact.computedVariation].join('\u0000');
+            const key = [fact.id, fact.targetFont.alias, fact.text ?? '', fact.computedFontFamily, fact.computedVariation, fact.computedFontWeight].join('\u0000');
             if (!fontProofCache.has(key)) pendingFontRows.push({ row: fact, key });
           }
           if (pendingFontRows.length) {

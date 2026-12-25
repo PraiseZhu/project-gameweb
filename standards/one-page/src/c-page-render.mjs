@@ -20,7 +20,7 @@ import { authoredDisabledArrow, c2NodeView } from './c2-contract.mjs';
 import { variantPropertyName, variantPropertyPairs, variantPropertyRaw } from '../../figma-naming/tool/src/lang-axis.mjs';
 import { isTabExpandedInstance, rejectStructuralOverride, tabInstanceVariantValues } from './variant-overrides.mjs';
 import { inspectFontBytes } from './font-identity.mjs';
-import { resolveFontInstance, variationSettingsOf } from './font-instance.mjs';
+import { resolveFontInstance, variationSettingsOf, postscriptAliasesForResource } from './font-instance.mjs';
 import { missingGlyphs } from './cmap.mjs';
 import { buildGeometryIndex, geometryKey, instanceTextWorld, invertAffine, isIdentityLinear, multiplyAffine, resolveLocalSize } from './rotation-geometry.mjs';
 
@@ -2128,6 +2128,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           }
           let expectedAxes = null;
           let variationSettings = null;
+          let ownInstance = null;
           if (resIdentity) {
             // 主资源使用已核验 resolution；其他已选栈资源按同一实际生效身份各自 fvar 解析预期轴。
             const own = fontVariation.binding?.resources?.[0] === resource
@@ -2141,6 +2142,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
                 },
                 faceFamily: effectiveFont.family,
               });
+            ownInstance = own?.instance ?? null;
             if (own.applied) {
               expectedAxes = { ...own.axes };
               variationSettings = own.variationSettings;
@@ -2151,10 +2153,12 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
             digest: resource.digest ?? null,
             postscript: resIdentity?.postscript ?? null,
             family: resIdentity?.family ?? null,
-            postscriptAliases: resIdentity ? [...new Set([
-              resIdentity.postscript,
-              resIdentity.variable && typeof resIdentity.family === 'string' ? resIdentity.family.replace(/\s+/g, '-') : null,
-            ].filter(Boolean))] : [],
+            postscriptAliases: postscriptAliasesForResource({
+              identity: resIdentity,
+              weight: effectiveFont?.weight ?? node.text?.fontWeight ?? null,
+              axes: expectedAxes,
+              instance: ownInstance,
+            }),
             primary: index === 0,
             expectedAxes,
             variationSettings,
