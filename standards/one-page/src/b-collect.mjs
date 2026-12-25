@@ -698,10 +698,8 @@ function resolveSavedL10nChoice(saved, options, targetLanguages) {
   if (!saved || !saved.byLang || typeof saved.byLang !== 'object') return null;
   const savedEntries = Object.entries(saved.byLang);
   if (savedEntries.length === 0) {
-    if (targetLanguages.length > 0) return null;
-    return (options || []).find((opt) => opt?.byLang
-      && Object.keys(opt.byLang).length === 0
-      && canonicalJson(opt.byLang) === canonicalJson(saved.byLang)) || null;
+    const emptyMatches = (options || []).filter((opt) => opt?.byLang && Object.keys(opt.byLang).length === 0);
+    return emptyMatches.length === 1 ? emptyMatches[0] : null;
   }
   const matches = (options || []).filter((opt) => opt?.byLang
     && savedEntries.every(([lang, text]) => opt.byLang[lang] === text));
@@ -806,13 +804,26 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
         : (identified.segmented
           ? '表头按段识别，无法唯一确认。请对每段表头标注各列语言（认不出的列标记 skip）；同一语言占两列的保留两列。'
           : '表头语言列无法唯一识别，请确认每列对应哪种语言（同一语言多列请勾选本次使用的列）。');
+    const priorColumnMeta = new Map();
+    for (const col of meta.l10n?.columns || []) {
+      if (!col || col.skip || !Number.isInteger(col.index) || !col.lang) continue;
+      const row = Number.isInteger(col.row) ? col.row : 0;
+      const extras = {};
+      if (col.allowEmpty === true) extras.allowEmpty = true;
+      if (Array.isArray(col.fallback) && col.fallback.length) extras.fallback = [...col.fallback];
+      if (Object.keys(extras).length) priorColumnMeta.set(`${row}:${col.index}:${col.lang}`, extras);
+    }
+    const withPriorColumnMeta = (opt) => {
+      const extras = priorColumnMeta.get(`${opt.row ?? 0}:${opt.index}:${opt.lang}`);
+      return extras ? { ...opt, ...extras } : opt;
+    };
     questions.push({
       type: 'l10n-columns',
       object: '翻译表语言列',
       componentKey: 'l10n-columns',
       locations: [],
       options: [
-        ...(identified.autoSegments ?? []).flatMap((seg) => seg.columns.flatMap((col) => col.indices.map((index) => ({
+        ...(identified.autoSegments ?? []).flatMap((seg) => seg.columns.flatMap((col) => col.indices.map((index) => withPriorColumnMeta({
           id: `col-${seg.row}-${index}`,
           lang: col.lang,
           header: col.header,
@@ -821,7 +832,7 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
           // sheetRow 是 1-based 飞书行号（row 是 0-based values 索引），卡片展示用。
           sheetRow: seg.row + 1,
         })))),
-        ...identified.columns.map((col) => ({ id: `col-0-${col.index}`, lang: col.lang, header: col.header, index: col.index, row: 0 })),
+        ...identified.columns.map((col) => withPriorColumnMeta({ id: `col-0-${col.index}`, lang: col.lang, header: col.header, index: col.index, row: 0 })),
         ...identified.unknown.map((col) => ({ id: `col-${col.row ?? 0}-${col.index}`, lang: null, header: col.header, index: col.index, row: col.row ?? 0 })),
         ...identified.duplicates.flatMap((row) => row.columns.map((col) => ({
           id: `col-0-${col.index}`,

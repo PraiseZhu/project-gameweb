@@ -12,6 +12,7 @@ function text(id, characters) {
   return { id, name: characters, type: 'TEXT', characters, absoluteBoundingBox: box };
 }
 function snapshotFor(copy = '欢迎') {
+  const copies = Array.isArray(copy) ? copy : [copy];
   return {
     fileKey: 'TESTFILEKEY',
     fileVersion: '1',
@@ -20,7 +21,7 @@ function snapshotFor(copy = '欢迎') {
       name: '规范页',
       type: 'CANVAS',
       children: [frame('10:1', 'cn_pc', [frame('10:2', 'sec/1-首页', [
-        text('10:9', copy),
+        ...copies.map((item, index) => text(`10:${9 + index}`, item)),
       ])])],
     },
   };
@@ -310,6 +311,168 @@ test('#355 快照缺 kr 列：无 confirmed.columns 的单段表必须拦截并�
   assert.deepEqual(card.missingTargetLanguages, ['kr']);
   assert.ok((result.problems || []).some((p) => p.code === 'L10N_CONFIG'));
   assert.equal(result.translations.matched.some((row) => row.nodeId === '10:9'), false);
+});
+
+test('#355 历史 choices 选空 byLang：二次运行不重出卡且 fail-visible，补 kr 后重出消歧卡', () => {
+  const languages = ['cn', 'tw', 'en', 'kr'];
+  const sheet = {
+    values: [
+      ['简中', '繁中', '英语', '韩语', '备注'],
+      ['欢迎', '', '', '', '空译'],
+      ['欢迎', '歡迎', 'Welcome', '환영', ''],
+    ],
+  };
+  const probe = run(languages, sheet, { meta: { l10n: { columns: FOUR_LANG_SINGLE_COLUMNS } } });
+  const choiceItem = probe.translations.choices[0];
+  assert.ok(choiceItem, '同句多译应含全空选项');
+  const key = `l10n-choice:${choiceItem.end}:${choiceItem.nodeId}`;
+  const config = {
+    meta: {
+      l10n: {
+        columns: FOUR_LANG_SINGLE_COLUMNS,
+        choices: { [key]: { byLang: {} } },
+      },
+    },
+  };
+  const second = run(languages, sheet, config);
+  assert.equal(second.questions.some((row) => row.type === 'l10n-choice'), false, '选中唯一全空选项后不应重出 choice 卡');
+  const pending = second.translations.pending.find((row) => row.nodeId === '10:9');
+  assert.ok(pending, '空选项仍须 fail-visible 进 pending');
+  assert.deepEqual(pending.missingLanguages, ['tw', 'en', 'kr']);
+  assert.equal(second.translations.matched.some((row) => row.nodeId === '10:9'), false);
+
+  // 该行补上 kr 后选项不再为空，空 byLang 不再命中，应重出消歧卡
+  const filled = {
+    values: [
+      ['简中', '繁中', '英语', '韩语', '备注'],
+      ['欢迎', '', '', '새 환영', '空译'],
+      ['欢迎', '歡迎', 'Welcome', '환영', ''],
+    ],
+  };
+  const third = run(languages, filled, config);
+  assert.ok(third.questions.some((row) => row.type === 'l10n-choice'), '补 kr 后空 byLang 不再唯一命中，必须重出 choice 卡');
+});
+
+test('#355 扩容重出 l10n-columns 保留 allowEmpty 与 fallback，卡选项回填后仍生效', () => {
+  const languages = ['cn', 'tw', 'en', 'kr'];
+  const oldColumns = [
+    { index: 0, lang: 'cn' },
+    { index: 1, lang: 'tw', allowEmpty: true },
+    { index: 2, lang: 'en', fallback: [4] },
+  ];
+  const sheet = {
+    values: [
+      ['简中', '繁中', '英语', '韩语', '补充'],
+      ['欢迎', '', '', '환영', 'HelloFallback'],
+    ],
+  };
+  const first = run(languages, sheet, { meta: { l10n: { columns: oldColumns } } });
+  const card = first.questions.find((row) => row.type === 'l10n-columns');
+  assert.ok(card, '扩容应重出列卡');
+  const twOption = card.options.find((opt) => opt.lang === 'tw' && opt.index === 1);
+  const enOption = card.options.find((opt) => opt.lang === 'en' && opt.index === 2);
+  assert.equal(twOption?.allowEmpty, true, '卡选项应保留 tw allowEmpty');
+  assert.deepEqual(enOption?.fallback, [4], '卡选项应保留 en fallback');
+
+  // 直接用卡选项回填确认（保留 allowEmpty/fallback）
+  const columns = card.options
+    .filter((opt) => opt.lang && !opt.duplicate)
+    .map((opt) => ({
+      index: opt.index,
+      lang: opt.lang,
+      row: opt.row ?? 0,
+      ...(opt.allowEmpty === true ? { allowEmpty: true } : {}),
+      ...(Array.isArray(opt.fallback) && opt.fallback.length ? { fallback: opt.fallback } : {}),
+    }));
+  // 去重：autoSegments 与 columns 会同时出现同一列
+  const seen = new Set();
+  const deduped = columns.filter((col) => {
+    const key = `${col.row}:${col.index}:${col.lang}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  const config = answerCard(first, card, { columns: deduped });
+  const second = run(languages, sheet, config);
+  assert.equal(second.questions.some((row) => row.type === 'l10n-columns'), false);
+  const hit = second.translations.matched.find((row) => row.nodeId === '10:9');
+  assert.ok(hit, '确认后应命中');
+  assert.equal(hit.byLang.en, 'HelloFallback', 'fallback 仍生效');
+  assert.equal(hit.byLang.kr, '환영');
+  assert.deepEqual(hit.missingLanguages, [], 'tw allowEmpty 豁免空槽不计缺译');
+  assert.deepEqual(hit.allowEmpty, ['tw']);
+});
+
+test('#355 多段仅部分段含新语种：缺失段 fail-visible；choice 补齐 kr 时传播 rowMeta 未确认标记', () => {
+  const languages = ['cn', 'tw', 'en', 'kr'];
+  const sheet = {
+    values: [
+      ['简中', '繁中', '英语', '韩语'],
+      ['欢迎', '歡迎', 'Welcome', '환영'],
+      ['部分二', '部分二', 'Part 2', '파트 2'],
+      ['简中', '繁中', '英语'],
+      ['再见', '再見', 'Bye'],
+    ],
+  };
+  const first = collectB2({
+    snapshot: snapshotFor(['再见']),
+    scope: { platform: 'pc', languages, baseLanguage: 'cn' },
+    config: { meta: { l10n: { columns: OLD_3LANG_SEGMENTED_COLUMNS } } },
+    l10nSnapshot: sheet,
+  });
+  const card = first.questions.find((row) => row.type === 'l10n-columns');
+  assert.ok(card, '部分段含 kr 也应重扫出列卡');
+  assert.equal(card.absentInSnapshot, undefined, '快照中至少一段已识别到 kr，absentInSnapshot 不触发');
+  const expandedColumns = [
+    { row: 0, index: 0, lang: 'cn' },
+    { row: 0, index: 1, lang: 'tw' },
+    { row: 0, index: 2, lang: 'en' },
+    { row: 0, index: 3, lang: 'kr' },
+    { row: 3, index: 0, lang: 'cn' },
+    { row: 3, index: 1, lang: 'tw' },
+    { row: 3, index: 2, lang: 'en' },
+  ];
+  const config = answerCard(first, card, { columns: expandedColumns });
+  const second = collectB2({
+    snapshot: snapshotFor(['再见']),
+    scope: { platform: 'pc', languages, baseLanguage: 'cn' },
+    config,
+    l10nSnapshot: sheet,
+  });
+  assert.equal(second.questions.some((row) => row.type === 'l10n-columns'), false);
+  const pending = second.translations.pending.find((row) => row.nodeId === '10:9');
+  assert.ok(pending, '缺失段的行必须 fail-visible 进 pending');
+  assert.deepEqual(pending.missingLanguages, ['kr']);
+
+  // choice 补齐 kr 路径传播 rowMeta 未确认标记
+  const choiceSheet = {
+    values: [
+      ['简中', '繁中', '英语', '韩语'],
+      ['欢迎', '歡迎', 'Welcome', '환영'],
+      ['欢迎', '歡迎二', 'Welcome', '어서 오세요'],
+    ],
+    rowMeta: { 1: { confirmed: false, sourceVersion: 'v3' } },
+  };
+  const choiceConfig = {
+    meta: {
+      l10n: {
+        columns: FOUR_LANG_SINGLE_COLUMNS,
+        choices: { 'l10n-choice:pc:10:9': { byLang: { tw: '歡迎', en: 'Welcome' } } },
+      },
+    },
+  };
+  const choiceResult = collectB2({
+    snapshot: snapshotFor('欢迎'),
+    scope: { platform: 'pc', languages, baseLanguage: 'cn' },
+    config: choiceConfig,
+    l10nSnapshot: choiceSheet,
+  });
+  assert.equal(choiceResult.questions.some((row) => row.type === 'l10n-choice'), false);
+  const hit = choiceResult.translations.matched.find((row) => row.nodeId === '10:9');
+  assert.ok(hit);
+  assert.equal(hit.byLang.kr, '환영', '唯一匹配自动补齐 kr');
+  assert.equal(hit.confirmed, false, 'rowMeta 未确认标记必须传播');
+  assert.equal(hit.sourceVersion, 'v3');
 });
 
 function rowNodeId(item) {
