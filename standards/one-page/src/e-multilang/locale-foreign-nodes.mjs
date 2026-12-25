@@ -170,6 +170,22 @@ function boxOf(node) {
   return node?.pageBox ?? node?.box ?? null;
 }
 
+function unionBox(base, nodes) {
+  let minX = base.x;
+  let minY = base.y;
+  let maxX = base.x + base.w;
+  let maxY = base.y + base.h;
+  for (const item of nodes ?? []) {
+    const b = boxOf(item);
+    if (!b || ![b.x, b.y, b.w, b.h].every(Number.isFinite) || !(b.w > 0 && b.h > 0)) continue;
+    minX = Math.min(minX, b.x);
+    minY = Math.min(minY, b.y);
+    maxX = Math.max(maxX, b.x + b.w);
+    maxY = Math.max(maxY, b.y + b.h);
+  }
+  return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+}
+
 function rectRule(tag, domId, box, origin, fixUnit, extra = '') {
   const left = box.x - origin.x;
   const top = box.y - origin.y;
@@ -643,6 +659,11 @@ export function planForeignNodes({
       const offIndex = indexPool(off.root, off.nodes, lang);
       const onIndex = indexPool(on.root, on.nodes, lang);
       const onVisible = onIndex.allVisible();
+      const panelBox = unionBox(onBox, onVisible);
+      const panelLeft = panelBox.x - onBox.x;
+      const panelTop = panelBox.y - onBox.y;
+      const panelExpanded = Math.abs(panelLeft) > 1e-6 || Math.abs(panelTop) > 1e-6
+        || Math.abs(panelBox.w - onBox.w) > 1e-6 || Math.abs(panelBox.h - onBox.h) > 1e-6;
       for (const dyn of onVisible.filter((item) => item.role === 'dyn')) {
         const dynId = subDomId(panelId, dyn);
         ctx.dynDomIds.push(dynId);
@@ -673,24 +694,39 @@ export function planForeignNodes({
               const tbox = boxOf(item);
               if (!tbox) return '';
               const tid = subDomId(panelId, item);
-              rules.push(rectRule(tag, tid, tbox, onBox, host.fixUnit, textStyle(item, host.fixUnit, fontFamily)));
+              rules.push(rectRule(tag, tid, tbox, panelBox, host.fixUnit, textStyle(item, host.fixUnit, fontFamily)));
               return `<span class="copy foreign-injected" id="${tid}" data-foreign-text-node="${esc(item.id)}">${esc(translate(item))}</span>`;
             }).join(''), rules: [], optionActions: [] }
-        : renderSubtree({ root: on.root, nodes: on.nodes, containerId: panelId, originBox: onBox,
+        : renderSubtree({ root: on.root, nodes: on.nodes, containerId: panelId, originBox: panelBox,
             ctx, ownerNode: node, variantRootId: on.variant.id, interactiveControls: true });
       optionActions = onRender.optionActions;
       actions[toggleId] = { type: 'toggle-menu', targets: [panelId] };
-      const menuWidth = cssLen(onBox.w, host.fixUnit);
-      const menuHeight = cssLen(onBox.h, host.fixUnit);
+      const menuWidth = cssLen(panelBox.w, host.fixUnit);
+      const menuHeight = cssLen(panelBox.h, host.fixUnit);
       nodeRules.push(`html[lang="${tag}"] #${domId}{position:absolute;left:${cssLen(box.x - host.hostBox.x, host.fixUnit)};top:${cssLen(box.y - host.hostBox.y, host.fixUnit)};width:${cssLen(box.w, host.fixUnit)};height:${cssLen(box.h, host.fixUnit)};margin:0;box-sizing:border-box;--menu-width:${menuWidth};--menu-height:${menuHeight};z-index:20;pointer-events:auto}`);
+      nodeRules.push(`html[lang="${tag}"] #${domId}:is(:has(.menu-panel:not([hidden])),:has([data-menu]:not([hidden])),.has-open-menu){z-index:45}`);
       nodeRules.push(`html[lang="${tag}"] #${domId}>.menu-toggle{position:relative;width:100%;height:${cssLen(offBox.h, host.fixUnit)};min-height:0;padding:0;border:0;background:none;overflow:visible;${offPaint.css}}`);
       nodeRules.push(`html[lang="${tag}"] #${domId}>.menu-toggle>.foreign-art-fill{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}`);
-      if (onPaint.css) nodeRules.push(`html[lang="${tag}"] #${panelId}{${onPaint.css}}`);
-      nodeRules.push(`html[lang="${tag}"] #${panelId}>.foreign-art-fill{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}`);
+      const panelCss = [];
+      if (Math.abs(panelLeft) > 1e-6) panelCss.push(`left:${cssLen(panelLeft, host.fixUnit)}`);
+      if (Math.abs(panelTop) > 1e-6) {
+        panelCss.push(`--menu-top-shift:${cssLen(panelTop, host.fixUnit)}`);
+        panelCss.push(`top:var(--menu-offset,${cssLen(panelTop, host.fixUnit)})`);
+      }
+      if (!panelExpanded && onRootPaint.css) panelCss.push(onRootPaint.css);
+      if (panelCss.length) nodeRules.push(`html[lang="${tag}"] #${panelId}{${panelCss.join(';')}}`);
+      const panelRootArt = panelExpanded && onRootPaint.css
+        ? '<div class="foreign-art-fill" aria-hidden="true"></div>' : '';
+      if (panelExpanded) {
+        const fillCss = `position:absolute;left:${cssLen(onBox.x - panelBox.x, host.fixUnit)};top:${cssLen(onBox.y - panelBox.y, host.fixUnit)};width:${cssLen(onBox.w, host.fixUnit)};height:${cssLen(onBox.h, host.fixUnit)};pointer-events:none${onRootPaint.css ? ';' + onRootPaint.css : ''}`;
+        nodeRules.push(`html[lang="${tag}"] #${panelId}>.foreign-art-fill{${fillCss}}`);
+      } else {
+        nodeRules.push(`html[lang="${tag}"] #${panelId}>.foreign-art-fill{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}`);
+      }
       rules.push(...offRender.rules, ...onRender.rules);
       html = `<div class="module ${domId}" id="${domId}" data-role="dropmenu" data-foreign-lang-node="${esc(node.id)}" data-foreign-langs="${esc(node.langs.join(','))}">`
         + `<button class="menu-toggle" type="button" data-action id="${toggleId}" aria-expanded="false" aria-controls="${panelId}" aria-label="${esc(node.label || node.name || 'menu')}">${offRender.html}</button>`
-        + `<div class="menu-panel" data-overlay data-menu data-dismiss-outside hidden inert tabindex="-1" id="${panelId}">${onRender.html}</div>`
+        + `<div class="menu-panel" data-overlay data-menu data-dismiss-outside hidden inert tabindex="-1" id="${panelId}">${panelRootArt}${onRender.html}</div>`
         + `</div>`;
       rules.push(...nodeRules);
     } else {

@@ -309,23 +309,29 @@ export function runtime() {
     const bottom = top + Math.min(innerHeight, viewport?.height ?? innerHeight);
     const containingTop = menu.offsetParent?.getBoundingClientRect().top ?? triggerBox.top;
     const current = getComputedStyle(menu);
-    const specified = current.getPropertyValue('--menu-height').trim();
-    let design = NaN;
-    if (specified.endsWith('rem')) design = parseFloat(specified) * parseFloat(getComputedStyle(root).fontSize);
-    else if (specified.endsWith('px')) design = parseFloat(specified);
-    else if (specified) {
+    const resolveCssLength = (raw, prop) => {
+      const value = String(raw ?? '').trim();
+      if (!value) return NaN;
+      if (value.endsWith('rem')) return parseFloat(value) * parseFloat(getComputedStyle(root).fontSize);
+      if (value.endsWith('px')) return parseFloat(value);
       const probe = document.createElement('div');
-      probe.style.cssText = 'position:absolute;visibility:hidden;pointer-events:none;height:' + specified;
+      probe.style.cssText = 'position:absolute;visibility:hidden;pointer-events:none;' + prop + ':' + value;
       menu.appendChild(probe);
-      design = probe.getBoundingClientRect().height;
+      const parsed = parseFloat(getComputedStyle(probe)[prop]);
       probe.remove();
-    }
-    const below = Math.max(0, bottom - triggerBox.top);
+      return parsed;
+    };
+    const design = resolveCssLength(current.getPropertyValue('--menu-height'), 'height');
+    const topShiftRaw = current.getPropertyValue('--menu-top-shift').trim();
+    const parsedShift = topShiftRaw ? resolveCssLength(topShiftRaw, 'top') : 0;
+    const topShift = Number.isFinite(parsedShift) ? parsedShift : 0;
+    const downStart = Math.max(top, triggerBox.top + topShift);
+    const below = Math.max(0, bottom - downStart);
     const above = Math.max(0, triggerBox.bottom - top);
     const natural = Number.isFinite(design) && design > 0 ? design : menu.scrollHeight;
     const upward = natural > below && above > below;
     const space = upward ? above : below;
-    const start = upward ? triggerBox.bottom - Math.min(natural, space) : triggerBox.top;
+    const start = upward ? triggerBox.bottom - Math.min(natural, space) : downStart;
     menu.style.setProperty('--menu-space', space + 'px');
     menu.style.setProperty('--menu-offset', start - containingTop + 'px');
     const sideHost = opener.closest('[data-viewport-side]');
