@@ -468,12 +468,14 @@ export async function measureLocale(browser, root, locale, meta, capture) {
         for (const fact of absentFacts) {
           need(!fact.found || (fact.hidden && fact.inert), '外语隐藏失效（应按「不该出现」验）：' + fact.id);
         }
-        const measure = async (state) => {
+        const measure = async (state, scopeId = null) => {
           await page.evaluate(() => document.fonts.ready.then(() => undefined));
-          const facts = await page.evaluate((rows) => {
+          const facts = await page.evaluate(({ rows, scopeId }) => {
+            const scope = scopeId ? document.getElementById(scopeId) : null;
+            if (scopeId && !scope) return [];
             return rows.flatMap((row) => {
               const item = document.getElementById(row.id);
-              if (!item || !item.getClientRects().length || item.closest('[hidden],[inert]')) return [];
+              if (!item || (scope && !scope.contains(item)) || !item.getClientRects().length || item.closest('[hidden],[inert]')) return [];
               // cover 裁切模型（2026-12-13 用户决定）：PC 恒宽缩放，扁视口下首屏底部按比例
               // 出视口是版式刻意的裁切，不是文案排版问题。整盒出视口的行不参与量测
               // （与 hidden/inert 同义：当前视口不可见不可交互）；部分出视口的行视口条款豁免，
@@ -574,7 +576,7 @@ export async function measureLocale(browser, root, locale, meta, capture) {
                 inkLeft: ink.left, inkRight: ink.right, inkWidth: ink.width, inkTop: ink.top, inkHeight: ink.height, inkLines: range.getClientRects().length,
                 overflowW, overflowH, overflow:overflowW || overflowH }];
             });
-          }, locale.rows.filter((row) => row.end === end));
+          }, { rows: locale.rows.filter((row) => row.end === end), scopeId });
           for (const fact of facts) judgeLocaleFontRow(fact, fact);
           const pendingFontRows = [];
           for (const fact of facts) {
@@ -620,7 +622,7 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               await page.locator('#' + action.id).click();
               const target = page.locator('#' + action.target);
               await target.waitFor({ state:'visible' });
-              await measure(state + ':' + action.id);
+              await measure(state + ':' + action.id, action.target);
               await page.keyboard.press('Escape');
               await target.waitFor({ state:'hidden' });
             }
