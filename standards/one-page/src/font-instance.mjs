@@ -332,3 +332,66 @@ export function resolveFontInstance({ identity, resource = null, text = {}, face
     } : null,
   };
 }
+
+/**
+ * 按当前目标状态返回可接受的 PostScript 名别名（纯函数）。
+ * 静态字体严格只返回自身 PS；可变字体保留基础 PS 与族名 slug，并只追加
+ * 精确匹配当前轴/字重的命名实例别名，严禁把全部 namedInstances 全量塞入。
+ */
+export function postscriptAliasesForResource({ identity, weight = null, axes = null, instance = null } = {}) {
+  const aliases = [];
+  const add = (value) => {
+    if (typeof value !== 'string') return;
+    const trimmed = value.trim();
+    if (trimmed && !aliases.includes(trimmed)) aliases.push(trimmed);
+  };
+  if (!identity || typeof identity !== 'object') return aliases;
+  if (!identity.variable) {
+    return typeof identity.postscript === 'string' && identity.postscript.trim() ? [identity.postscript] : [];
+  }
+  add(identity.postscript);
+  const familySlug = typeof identity.family === 'string' && identity.family.trim()
+    ? identity.family.trim().replace(/\s+/g, '-') : null;
+  if (familySlug) add(familySlug);
+  const named = Array.isArray(identity.namedInstances) ? identity.namedInstances : [];
+  const identityAxes = identity.axes && typeof identity.axes === 'object' ? identity.axes : {};
+  const coordOf = (item, tag) => {
+    const direct = item?.coordsByTag?.[tag];
+    if (typeof direct === 'number' && Number.isFinite(direct)) return direct;
+    const raw = item?.coordinates?.[tag];
+    const numeric = Number(raw);
+    return Number.isFinite(numeric) ? numeric / 65536 : Number.NaN;
+  };
+  const axisList = Object.keys(identityAxes);
+  let matched = [];
+  if (axisList.length > 0 && axes && typeof axes === 'object' && Object.keys(axes).length > 0) {
+    matched = named.filter((item) => axisList.every((tag) => {
+      const target = Number(axes[tag]);
+      const coord = coordOf(item, tag);
+      return Number.isFinite(target) && Number.isFinite(coord) && Math.abs(coord - target) <= 0.01;
+    }));
+  } else if (identityAxes.wght && Number.isFinite(Number(weight))) {
+    const wantedWeight = Number(weight);
+    matched = named.filter((item) => {
+      const wght = coordOf(item, 'wght');
+      if (!Number.isFinite(wght) || Math.abs(wght - wantedWeight) > 0.01) return false;
+      return axisList.every((tag) => {
+        if (tag === 'wght') return true;
+        const fallback = Number(identityAxes[tag]?.default);
+        const coord = coordOf(item, tag);
+        return Number.isFinite(fallback) && Number.isFinite(coord) && Math.abs(coord - fallback) <= 0.01;
+      });
+    });
+  }
+  for (const item of matched) {
+    add(item?.postScriptName);
+    for (const alias of item?.postScriptAliases ?? []) add(alias);
+    const subTrim = typeof item?.subfamilyName === 'string' ? item.subfamilyName.trim() : '';
+    if (familySlug && subTrim) {
+      add(familySlug + '-' + subTrim.replace(/\s+/g, '-'));
+      if (/\s/.test(subTrim)) add(familySlug + '-' + subTrim.replace(/\s+/g, ''));
+    }
+  }
+  void instance;
+  return aliases;
+}

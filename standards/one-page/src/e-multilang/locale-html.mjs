@@ -12,7 +12,7 @@ import { variantNodePresence } from './locale-variant-fit.mjs';
 import { need } from './e-check.mjs';
 import { effectiveTextFont, fontWeightDescriptor } from '../c-page-render.mjs';
 import { inspectFontBytes } from '../font-identity.mjs';
-import { resolveFontInstance } from '../font-instance.mjs';
+import { resolveFontInstance, postscriptAliasesForResource } from '../font-instance.mjs';
 import { localeHiddenNodes } from '../locale-visibility.mjs';
 export { localeHiddenNodes };
 
@@ -363,6 +363,7 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     if (effectiveFace) {
       const weight = Number(effectiveFace.key.split('/').at(-1));
       need(Number.isInteger(weight) && weight > 0 && weight <= 1000, '字体字重无效：' + key);
+      const targetWeight = Number.isFinite(effectiveStyle.weight) ? effectiveStyle.weight : weight;
       const resourceRefs = [
         effectiveFace.langs?.[lang]?.resource,
         ...(effectiveFace.substitution?.fallbacks ?? []).map((item) => typeof item === 'string' ? item : item?.resource),
@@ -409,10 +410,13 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
           alias: family,
           family: identity.family ?? null,
           postscript: identity.postscript ?? null,
-          postscriptAliases: [...new Set([
-            identity.postscript,
-            identity.variable && typeof identity.family === 'string' ? identity.family.replace(/\s+/g, '-') : null,
-          ].filter(Boolean))],
+          postscriptAliases: postscriptAliasesForResource({
+            identity,
+            weight: targetWeight,
+            axes: resolution.applied ? resolution.axes : null,
+            instance: resolution.instance,
+          }),
+          expectedWeight: targetWeight,
           identityMode,
           multiAxis: hasMultiAxis,
           styleApplied: resolution.applied,
@@ -436,6 +440,7 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
           identityMode: primary.identityMode,
           multiAxis: primary.multiAxis,
           styleApplied: primary.styleApplied,
+          expectedWeight: primary.expectedWeight,
           expectedAxes: primary.expectedAxes,
           variationSettings: primary.variationSettings,
         };
