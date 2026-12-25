@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createRequire } from 'node:module';
+import { createRequire, registerHooks } from 'node:module';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -219,6 +219,302 @@ async function writeBuiltDir(built, extraCss = '', extraScript = '') {
     writeFileSync(full, output);
   }
   return dir;
+}
+
+
+const ISOLATED_AUDIT_BASE_URL = new URL('../src/c-check/browser-audit.mjs', import.meta.url).href;
+const ISOLATED_SERVER_SPECIFIER = '../../../stop1-figma-pixel/tool/src/safe-server.mjs';
+const ISOLATED_PLAYWRIGHT_SPECIFIER = '../../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
+const ISOLATED_SERVER_REAL_URL = new URL('../../stop1-figma-pixel/tool/src/safe-server.mjs', import.meta.url).href;
+const ISOLATED_PLAYWRIGHT_REAL_URL = new URL('../../stop1-figma-pixel/tool/src/resolve-playwright.mjs', import.meta.url).href;
+
+function isolatedDualFixture() {
+  const inventory = buildVideoInventory();
+  const built = buildPage({
+    baseLanguage: 'cn', ends: ['pc', 'mobile'],
+    inventories: { pc: inventory, mobile: inventory },
+    manifest: { assets: [], fonts: [] }, pairing: {},
+    videos: { pv: { url: SYNTHETIC_VIDEO_URL } },
+  });
+  const meta = { baseLanguage: 'cn', ends: ['pc', 'mobile'], nodes: built.trace.nodes };
+  const config = parseBuiltConfig(built);
+  const manifest = { assets: [], fonts: [] };
+  const plans = planFloatingVideoOverlays({ pc: inventory, mobile: inventory }, meta);
+  return { inventory, built, meta, config, manifest, plans };
+}
+
+function dataModuleUrl(source) {
+  return 'data:text/javascript;base64,' + Buffer.from(source, 'utf8').toString('base64');
+}
+
+async function importIsolatedAudit(id, serverSource, playwrightSource) {
+  const auditUrl = ISOLATED_AUDIT_BASE_URL + '?isolated=' + encodeURIComponent(id);
+  const scopedServerSource = serverSource + '\n// isolated-case:' + id + '\n';
+  const scopedPlaywrightSource = playwrightSource + '\n// isolated-case:' + id + '\n';
+  const serverUrl = dataModuleUrl(scopedServerSource);
+  const playwrightUrl = dataModuleUrl(scopedPlaywrightSource);
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (context.parentURL === auditUrl) {
+        if (specifier === ISOLATED_SERVER_SPECIFIER) return { url: serverUrl, shortCircuit: true };
+        if (specifier === ISOLATED_PLAYWRIGHT_SPECIFIER) return { url: playwrightUrl, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url === serverUrl) return { format: 'module', source: scopedServerSource, shortCircuit: true };
+      if (url === playwrightUrl) return { format: 'module', source: scopedPlaywrightSource, shortCircuit: true };
+      return nextLoad(url, context);
+    },
+  });
+  try {
+    const [mod, serverMock, playwrightMock] = await Promise.all([
+      import(auditUrl), import(serverUrl), import(playwrightUrl),
+    ]);
+    return { mod, serverMock, playwrightMock, serverUrl, playwrightUrl };
+  } finally {
+    hooks.deregister();
+  }
+}
+
+async function importIsolatedAuditWithRealRecorder(id) {
+  const sharedSource = `export const records = {
+  order: [],
+  serverCreate: [],
+  serverListen: [],
+  serverClose: [],
+  serverRequested: [],
+  browserCreate: [],
+  browserClose: [],
+  browserDisconnect: [],
+  contextCreate: [],
+  contextClose: [],
+};
+// recorder-case:${id}
+`;
+  const sharedUrl = dataModuleUrl(sharedSource);
+  const serverSource = `import { records } from ${JSON.stringify(sharedUrl)};
+import { createSafeStaticServer as realCreateServer } from ${JSON.stringify(ISOLATED_SERVER_REAL_URL)};
+export function createSafeStaticServer(root) {
+  const id = records.serverCreate.length + 1;
+  records.serverCreate.push({ id });
+  records.order.push('server-create-' + id);
+  const server = realCreateServer(root);
+  const originalListen = server.listen.bind(server);
+  const originalClose = server.close.bind(server);
+  const originalRequested = server.requestedPaths.bind(server);
+  return {
+    server: server.server,
+    rootReal: server.rootReal,
+    async listen(...args) {
+      records.serverListen.push({ id });
+      records.order.push('server-listen-' + id);
+      return originalListen(...args);
+    },
+    requestedPaths() {
+      records.serverRequested.push({ id });
+      records.order.push('server-requested-' + id);
+      return originalRequested();
+    },
+    async close() {
+      records.serverClose.push({ id });
+      records.order.push('server-close-start-' + id);
+      const result = await originalClose();
+      records.order.push('server-close-done-' + id);
+      return result;
+    },
+  };
+}
+`;
+  const playwrightSource = `import { records } from ${JSON.stringify(sharedUrl)};
+import { launchChromium as realLaunchChromium, resolveModule } from ${JSON.stringify(ISOLATED_PLAYWRIGHT_REAL_URL)};
+export { resolveModule };
+export async function launchChromium(...args) {
+  const id = records.browserCreate.length + 1;
+  records.browserCreate.push({ id });
+  records.order.push('browser-create-' + id);
+  const launched = await realLaunchChromium(...args);
+  const browser = launched.browser;
+  browser.on('disconnected', () => {
+    records.browserDisconnect.push({ id });
+    records.order.push('browser-disconnect-' + id);
+  });
+  const originalClose = browser.close.bind(browser);
+  browser.close = async (...closeArgs) => {
+    records.browserClose.push({ id });
+    records.order.push('browser-close-start-' + id);
+    try {
+      return await originalClose(...closeArgs);
+    } finally {
+      records.order.push('browser-close-done-' + id);
+    }
+  };
+  const originalNewContext = browser.newContext.bind(browser);
+  browser.newContext = async (...contextArgs) => {
+    const contextId = records.contextCreate.length + 1;
+    records.contextCreate.push({ id: contextId, browserId: id, options: contextArgs[0] ?? {} });
+    records.order.push('context-create-' + contextId);
+    const context = await originalNewContext(...contextArgs);
+    const originalContextClose = context.close.bind(context);
+    context.close = async (...closeArgs) => {
+      records.contextClose.push({ id: contextId, browserId: id });
+      records.order.push('context-close-' + contextId);
+      return originalContextClose(...closeArgs);
+    };
+    return context;
+  };
+  return launched;
+}
+`;
+  const { mod } = await importIsolatedAudit(id, serverSource, playwrightSource);
+  const shared = await import(sharedUrl);
+  return { mod, records: shared.records };
+}
+
+function mockServerModuleSource() {
+  return `
+export const state = {
+  created: [],
+  listenCalls: [],
+  closeCalls: [],
+  requestedPathsCalls: [],
+  listenFailAt: 0,
+  closeFailAt: 0,
+  requestedEntries: [],
+};
+export function createSafeStaticServer(root) {
+  const id = state.created.length + 1;
+  state.created.push({ id, root });
+  let active = false;
+  return {
+    async listen() {
+      state.listenCalls.push({ id, root });
+      if (state.listenFailAt === id) throw new Error('mock-server-listen-failed');
+      active = true;
+      return 'http://synthetic.invalid/' + id;
+    },
+    requestedPaths() {
+      state.requestedPathsCalls.push({ id, afterClose: !active });
+      return state.requestedEntries.map((entry) => ({ ...entry }));
+    },
+    async close() {
+      state.closeCalls.push({ id, active });
+      if (state.closeFailAt === id) throw new Error('mock-server-close-failed');
+      active = false;
+    },
+  };
+}
+`;
+}
+
+function mockPlaywrightModuleSource() {
+  return `
+export const state = {
+  launchCalls: [],
+  launches: [],
+  contexts: [],
+  gotos: [],
+  contextCloseCalls: [],
+  browserCloseCalls: [],
+  browserDisconnectCalls: [],
+  cdpSessions: [],
+  launchFailAt: 0,
+  contextFailAt: 0,
+  contextCloseFailAt: 0,
+  browserCloseFailAt: 0,
+  emulateMediaFailAt: 0,
+  detachFailAt: 0,
+};
+export function resolveModule(name) {
+  throw new Error('unexpected-resolve-module:' + name);
+}
+export async function launchChromium(...args) {
+  const id = state.launchCalls.length + 1;
+  state.launchCalls.push({ id, args });
+  if (state.launchFailAt === id) throw new Error('mock-browser-launch-failed');
+  const record = { id, closed: false, contextCount: 0, pid: 2147483647 };
+  state.launches.push(record);
+  const disconnected = [];
+  const browser = {
+    version() { return 'mock-browser'; },
+    on(event, listener) {
+      if (event === 'disconnected') disconnected.push(listener);
+      return browser;
+    },
+    once(event, listener) {
+      if (event === 'disconnected') disconnected.push(listener);
+      return browser;
+    },
+    isConnected() { return !record.closed; },
+    async newBrowserCDPSession() {
+      const sessionRecord = { browserId: id, detached: false };
+      state.cdpSessions.push(sessionRecord);
+      return {
+        async send(method) {
+          if (method !== 'SystemInfo.getProcessInfo') throw new Error('unexpected-cdp-method');
+          return { processInfo: [{ type: 'browser', id: record.pid }] };
+        },
+        async detach() {
+          sessionRecord.detached = true;
+          if (state.detachFailAt === id) throw new Error('mock-cdp-detach-failed');
+        },
+      };
+    },
+    async newContext(options = {}) {
+      record.contextCount += 1;
+      if (state.contextFailAt === id) throw new Error('mock-context-create-failed');
+      const contextRecord = { id: state.contexts.length + 1, browserId: id, options, closed: false, pageCount: 0 };
+      state.contexts.push(contextRecord);
+      const page = {
+        on() {},
+        once() {},
+        async waitForFunction() { return true; },
+        locator() {
+          return {
+            async count() { return 1; },
+            async evaluate() { return {}; },
+            async evaluateAll() { return []; },
+          };
+        },
+        keyboard: { async press() {} },
+        mouse: { async move() {}, async click() {} },
+        async emulateMedia() {
+          if (state.emulateMediaFailAt === id) throw new Error('mock-emulate-media-failed');
+        },
+        async evaluate() { return {}; },
+        async goto(url) {
+          state.gotos.push({ browserId: id, url });
+          return { ok: () => true, status: () => 200, url: () => url };
+        },
+        async screenshot() { throw new Error('mock-screenshot-not-expected'); },
+      };
+      return {
+        async route() {},
+        async addInitScript() {},
+        async newPage() {
+          contextRecord.pageCount += 1;
+          return page;
+        },
+        on() {},
+        async close() {
+          state.contextCloseCalls.push({ contextId: contextRecord.id, browserId: id });
+          contextRecord.closed = true;
+          if (state.contextCloseFailAt === id) throw new Error('mock-context-close-failed');
+        },
+      };
+    },
+    async close() {
+      state.browserCloseCalls.push({ id });
+      const fail = state.browserCloseFailAt === id;
+      record.closed = true;
+      for (const listener of disconnected) listener();
+      state.browserDisconnectCalls.push({ id });
+      if (fail) throw new Error('mock-browser-close-failed');
+    },
+  };
+  return { browser };
+}
+`;
 }
 
 // ── #329 单测：悬浮视频播放器识别与全屏实底边界 ───────────────────────────
@@ -590,6 +886,198 @@ test('#329 无浏览器资源管理：逆序清理、拒绝包装对象、单失
   assert.equal(closeCalls, 2, 'closeContext 失败必须保留到最终清理重试');
   assert.ok(retryError instanceof AggregateError);
   assert.ok(retryError.errors.some((error) => /early-close-fail/.test(error.message)), '早关错误必须显式累计');
+});
+
+test('#339 隔离无浏览器：启动失败显式 D04/coverage 失败且不进入下一计划', async () => {
+  const { inventory, meta, config, manifest, plans } = isolatedDualFixture();
+  assert.equal(plans.length, 2);
+  const { mod, serverMock, playwrightMock } = await importIsolatedAudit('startup-failure', mockServerModuleSource(), mockPlaywrightModuleSource());
+  playwrightMock.state.launchFailAt = 1;
+  serverMock.state.requestedEntries = [{ path: 'missing-item', status: 404, source: 'mock', detail: { keep: true } }];
+  const results = [];
+  const errors = [];
+  const missing = [];
+  const add = (check, target, ok, detail) => results.push({ check, target, ok, status: ok ? 'pass' : 'fail', detail });
+  await assert.rejects(() => mod.auditIsolatedFloatingVideoOverlays({
+    root: 'isolated-root', meta, config, manifest,
+    sourceInventories: { pc: inventory, mobile: inventory },
+    add, results, deferredOverlays: [], errors, missing,
+  }), /mock-browser-launch-failed/);
+  assert.equal(playwrightMock.state.launchCalls.length, 1, '首计划启动失败后不得进入第二计划');
+  assert.equal(serverMock.state.created.length, 1, '不得为第二计划创建新 server');
+  assert.deepEqual(serverMock.state.listenCalls.map((row) => row.id), [1]);
+  assert.deepEqual(serverMock.state.closeCalls.map((row) => row.id), [1]);
+  assert.equal(serverMock.state.requestedPathsCalls.length, 1);
+  assert.equal(serverMock.state.requestedPathsCalls[0].afterClose, true, 'requestedPaths 必须在 close 完成后读取');
+  assert.deepEqual(missing, [{ path: 'missing-item', status: 404, source: 'mock', detail: { keep: true } }], 'missing 必须保留完整条目而非投影');
+  const target1 = plans[0].modalDomId + ':floating-video';
+  const target2 = plans[1].modalDomId + ':floating-video';
+  const row1 = results.find((row) => row.check === 'D04' && row.target === target1);
+  assert.ok(row1 && row1.ok === false && /mock-browser-launch-failed/.test(String(row1.detail?.reason)));
+  assert.equal(results.some((row) => row.check === 'D04' && row.target === target2), false, '后续计划不得执行或产出行');
+  const coverage = results.find((row) => row.check === 'D04' && row.target === 'floating-video-coverage');
+  assert.ok(coverage && coverage.ok === false, '启动失败后 coverage 必须失败');
+  assert.ok(errors.some((entry) => entry.kind === 'floating-instance' && /mock-browser-launch-failed/.test(String(entry.message))));
+});
+
+test('#339 隔离无浏览器：清理异常逐项关闭 context/browser/server 并停止下一计划', async () => {
+  const { inventory, meta, config, manifest, plans } = isolatedDualFixture();
+  const { mod, serverMock, playwrightMock } = await importIsolatedAudit('cleanup-failure', mockServerModuleSource(), mockPlaywrightModuleSource());
+  playwrightMock.state.emulateMediaFailAt = 1;
+  playwrightMock.state.contextCloseFailAt = 1;
+  playwrightMock.state.browserCloseFailAt = 1;
+  serverMock.state.requestedEntries = [{ path: 'missing-item', status: 404, source: 'mock', detail: { keep: true } }];
+  const results = [];
+  const errors = [];
+  const missing = [];
+  const add = (check, target, ok, detail) => results.push({ check, target, ok, status: ok ? 'pass' : 'fail', detail });
+  let rejection = null;
+  try {
+    await mod.auditIsolatedFloatingVideoOverlays({
+      root: 'isolated-root', meta, config, manifest,
+      sourceInventories: { pc: inventory, mobile: inventory },
+      add, results, deferredOverlays: [], errors, missing,
+    });
+  } catch (error) {
+    rejection = error;
+  }
+  assert.ok(rejection, '隔离清理异常必须显式抛出而不是吞掉');
+  assert.match(rejection.message, /mock-context-close-failed/);
+  assert.match(rejection.message, /mock-browser-close-failed/);
+  assert.equal(playwrightMock.state.launchCalls.length, 1, '清理失败后不得进入第二计划');
+  assert.equal(serverMock.state.created.length, 1);
+  assert.equal(playwrightMock.state.contexts.length, 1);
+  assert.deepEqual(playwrightMock.state.contextCloseCalls.map((row) => row.contextId), [1]);
+  assert.deepEqual(playwrightMock.state.browserCloseCalls.map((row) => row.id), [1]);
+  assert.deepEqual(serverMock.state.closeCalls.map((row) => row.id), [1], 'browser.close 报错后仍须关闭 server');
+  assert.equal(playwrightMock.state.cdpSessions.length, 1);
+  assert.equal(playwrightMock.state.cdpSessions[0].detached, true);
+  assert.equal(serverMock.state.requestedPathsCalls.length, 1);
+  assert.equal(serverMock.state.requestedPathsCalls[0].afterClose, true);
+  assert.deepEqual(missing, [{ path: 'missing-item', status: 404, source: 'mock', detail: { keep: true } }]);
+  const target1 = plans[0].modalDomId + ':floating-video';
+  const target2 = plans[1].modalDomId + ':floating-video';
+  const row1 = results.find((row) => row.check === 'D04' && row.target === target1);
+  const isolatedRow = results.find((row) => row.check === 'D04' && row.target === target1 + ':isolated-instance');
+  assert.ok(row1 && row1.ok === false);
+  assert.ok(isolatedRow && isolatedRow.ok === false
+    && /mock-context-close-failed/.test(String(isolatedRow.detail?.reason))
+    && /mock-browser-close-failed/.test(String(isolatedRow.detail?.reason)));
+  assert.equal(results.some((row) => row.check === 'D04' && row.target === target2), false);
+  const coverage = results.find((row) => row.check === 'D04' && row.target === 'floating-video-coverage');
+  assert.ok(coverage && coverage.ok === false);
+  assert.ok(errors.some((entry) => entry.kind === 'floating-instance' && entry.phase === 'context-close'
+    && /mock-context-close-failed/.test(String(entry.message))));
+  assert.ok(errors.some((entry) => entry.kind === 'floating-instance' && entry.phase === 'cleanup-browser'
+    && /mock-browser-close-failed/.test(String(entry.message))));
+});
+
+test('#339 隔离无浏览器：无浮层计划不创建 server/browser', async () => {
+  const { meta } = isolatedDualFixture();
+  const { mod, serverMock, playwrightMock } = await importIsolatedAudit('no-plan', mockServerModuleSource(), mockPlaywrightModuleSource());
+  const emptyInventory = {
+    nodes: [
+      { id: 'sec-1', scope: 'page', role: 'sec', type: 'FRAME', status: 'determined', visible: true, designVisible: true,
+        parentId: null, box: { x: 0, y: 0, w: 400, h: 800 }, parentBox: { x: 0, y: 0, w: 400, h: 800 }, pageBox: { x: 0, y: 0, w: 400, h: 800 } },
+    ],
+    relations: [],
+    attachments: { modals: [] },
+  };
+  const results = [];
+  const errors = [];
+  const missing = [];
+  const add = (check, target, ok, detail) => results.push({ check, target, ok, status: ok ? 'pass' : 'fail', detail });
+  const out = await mod.auditIsolatedFloatingVideoOverlays({
+    root: 'isolated-root', meta, config: null, manifest: { assets: [], fonts: [] },
+    sourceInventories: { pc: emptyInventory },
+    add, results, deferredOverlays: [], errors, missing,
+  });
+  assert.deepEqual(out.plans, []);
+  assert.equal(out.coverage.ok, true);
+  assert.equal(serverMock.state.created.length, 0);
+  assert.equal(playwrightMock.state.launchCalls.length, 0);
+  assert.equal(results.length, 0);
+});
+
+test('#339 隔离入口：合成双计划串行且各用首个 context，正例通过与不透明/双层黑原因拦截', { skip: skipWithoutPlaywright() }, async (t) => {
+  const cleanup = createTestCleanup();
+  t.after(() => cleanup.close());
+  const { inventory, built, meta, config, manifest, plans } = isolatedDualFixture();
+  assert.equal(plans.length, 2);
+  assert.deepEqual(plans.map((row) => row.end), ['pc', 'mobile']);
+  const { mod, records } = await importIsolatedAuditWithRealRecorder('dual-plan');
+  const resetRecords = () => {
+    for (const value of Object.values(records)) if (Array.isArray(value)) value.length = 0;
+  };
+  const run = async (dir) => {
+    resetRecords();
+    const results = [];
+    const errors = [];
+    const missing = [];
+    const add = (check, target, ok, detail) => results.push({ check, target, ok, status: ok ? 'pass' : 'fail', detail });
+    const out = await mod.auditIsolatedFloatingVideoOverlays({
+      root: dir, meta, config, manifest,
+      sourceInventories: { pc: inventory, mobile: inventory },
+      add, results, deferredOverlays: [], errors, missing,
+      sizes: { pc: [[1280, 2560]], mobile: [[400, 800]] },
+    });
+    return { out, results, errors, missing, records: JSON.parse(JSON.stringify(records)) };
+  };
+  const assertSerialRecords = (snapshot) => {
+    const rec = snapshot.records;
+    assert.equal(rec.serverCreate.length, 2);
+    assert.equal(rec.browserCreate.length, 2);
+    assert.equal(rec.contextCreate.length, 2);
+    assert.equal(rec.contextClose.length, 2);
+    assert.equal(rec.browserClose.length, 2);
+    assert.equal(rec.browserDisconnect.length, 2);
+    assert.equal(rec.serverClose.length, 2);
+    assert.equal(rec.contextCreate[0].browserId, 1);
+    assert.equal(rec.contextCreate[1].browserId, 2);
+    assert.equal(rec.contextCreate.filter((row) => row.browserId === 1).length, 1, '首实例只能使用第一个 context');
+    assert.equal(rec.contextCreate.filter((row) => row.browserId === 2).length, 1, '第二实例只能使用第一个 context');
+    const at = (label) => rec.order.indexOf(label);
+    for (const label of ['server-close-done-1', 'browser-close-done-1', 'browser-disconnect-1', 'context-close-1', 'server-requested-1']) {
+      assert.ok(at(label) >= 0, '缺少清理记录：' + label);
+    }
+    assert.ok(at('server-close-done-1') < at('server-create-2'), '首实例 server 关闭完成后才能启动下一 server');
+    assert.ok(at('browser-close-done-1') < at('browser-create-2'), '首实例 browser 关闭完成后才能启动下一 browser');
+    assert.ok(at('browser-disconnect-1') < at('browser-create-2'), '首实例 disconnected 后才能启动下一 browser');
+    assert.ok(at('server-close-done-1') < at('server-requested-1'), 'requestedPaths 必须在 close 完成后读取');
+    assert.ok(at('server-requested-1') < at('server-create-2'), '首实例请求记录读取完成后再启动下一 server');
+    assert.equal(snapshot.errors.length, 0);
+  };
+  const d04Rows = (results) => results.filter((row) => row.check === 'D04' && row.target !== 'floating-video-coverage');
+  const target1 = plans[0].modalDomId + ':floating-video';
+  const target2 = plans[1].modalDomId + ':floating-video';
+
+  const positive = await run(cleanup.dir(await writeBuiltDir(built)));
+  assertSerialRecords(positive);
+  assert.deepEqual(d04Rows(positive.results).map((row) => row.target), [target1, target2], '必须按计划顺序串行产出两端结果');
+  for (const row of d04Rows(positive.results)) {
+    assert.equal(row.ok, true, JSON.stringify(row));
+    assert.equal(row.status, 'pass');
+    assert.ok(row.detail?.maxScrimDiff <= 2, '遮罩误差应<=2：' + row.detail?.maxScrimDiff);
+    assert.ok(row.detail?.maxRestoreDiff <= 2, '恢复误差应<=2：' + row.detail?.maxRestoreDiff);
+    assert.deepEqual(row.detail?.styleIssues, []);
+  }
+  const positiveCoverage = positive.results.find((row) => row.check === 'D04' && row.target === 'floating-video-coverage');
+  assert.ok(positiveCoverage && positiveCoverage.ok === true, JSON.stringify(positiveCoverage));
+
+  for (const [label, css, reason] of [
+    ['不透明', '.overlay:popover-open,.overlay{background:#ffffff !important}', /遮罩像素不符/],
+    ['双层黑', '.overlay:popover-open,.overlay{background:rgba(0,0,0,.6) !important;box-shadow:inset 0 0 0 100vmax rgba(0,0,0,.6)}', /遮罩像素不符/],
+  ]) {
+    const snapshot = await run(cleanup.dir(await writeBuiltDir(built, css)));
+    assertSerialRecords(snapshot);
+    const rows = d04Rows(snapshot.results);
+    assert.deepEqual(rows.map((row) => row.target), [target1, target2]);
+    for (const row of rows) {
+      assert.equal(row.ok, false, label + '必须 D04 fail');
+      assert.equal(row.status, 'fail');
+      assert.ok(reason.test(String(row.detail?.reason)), label + '失败原因应为遮罩像素不符，实际：' + row.detail?.reason);
+    }
+  }
 });
 
 // ── #329 正式配置：play-video key/videos 落盘与安全边界 ────────────────────
