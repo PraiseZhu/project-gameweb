@@ -50,6 +50,8 @@ import {
   linkKeyStyle,
 } from './inventory-walk.mjs';
 import { canonicalJson, sha256Hex } from './canonical.mjs';
+import { localeHiddenNodes } from './locale-visibility.mjs';
+import { c2NodeView } from './c2-contract.mjs';
 
 const TYPE_ORDER = [
   'l10n-columns',
@@ -217,16 +219,102 @@ function pendingTranslationTodos(pending, targetLanguages) {
   }));
 }
 
-function collectCopyTexts(inventories) {
+function allTargetsHiddenCopyKeys(inventories, languages, baseLanguage) {
+  const targetLanguages = targetLanguagesOf(languages, baseLanguage);
+  if (!targetLanguages.length) return new Set();
+  const ends = ['pc', 'mobile'].filter((end) => inventories?.[end]);
+  if (!ends.length) return new Set();
+  const byEnd = {};
+  const visibilityLanguages = new Set(languages || []);
+  for (const end of ends) {
+    const nodes = allNodesOf(inventories[end]);
+    byEnd[end] = new Map(nodes.map((node) => [node.id, node]));
+    for (const node of nodes) {
+      for (const lang of Array.isArray(node.hiddenInLocales) ? node.hiddenInLocales : []) visibilityLanguages.add(lang);
+    }
+  }
+  const meta = { ends, baseLanguage };
+  const hiddenPerLang = targetLanguages.map((lang) => localeHiddenNodes({
+    byEnd, meta, lang, scopeLanguages: [...visibilityLanguages],
+  }));
+  const hiddenAllTargets = new Set();
+  for (const end of ends) {
+    for (const node of byEnd[end].values()) {
+      if (hiddenPerLang.every((hidden) => hidden.isHidden(end, node))) hiddenAllTargets.add(`${end}:${node.id}`);
+    }
+  }
+  return hiddenAllTargets;
+}
+
+function switchPanelCopyTexts(end, inv, byId, hiddenAllTargets, seen, baseLanguage) {
+  const { visible, resolve } = c2NodeView(inv, baseLanguage);
+  const sets = new Map((inv.attachments?.componentSets ?? [])
+    .filter((set) => set?.id && Array.isArray(set.variants))
+    .map((set) => ['component-set:' + set.id, set]));
+  if (!sets.size) return [];
+  const extras = [];
+  for (const host of clickNodes(inv)) {
+    if (!visible(host) || host.pagination?.kind !== 'panels') continue;
+    const hostKey = `${end}:${host.id}`;
+    if (hiddenAllTargets.has(hostKey)) continue;
+    const hostSection = sectionNumberOf(host, byId);
+    for (const panelRef of host.pagination.panels ?? []) {
+      const panelRoot = resolve(panelRef);
+      if (!panelRoot || !String(panelRoot.scope ?? '').startsWith('component-set:')) continue;
+      const set = sets.get(panelRoot.scope);
+      const variant = set?.variants?.find((item) => item.id === panelRoot.id);
+      if (!variant || !Array.isArray(variant.nodes)) continue;
+      const pool = variant.nodes;
+      const poolById = new Map(pool.filter((item) => item?.id).map((item) => [item.id, item]));
+      for (const node of pool) {
+        if (!node?.id || node.id === panelRoot.id) continue;
+        if (!(node.ancestorIds ?? []).includes(panelRoot.id)) {
+          let current = poolById.get(node.parentId);
+          let linked = false;
+          const visited = new Set();
+          while (current && !visited.has(current.id)) {
+            if (current.id === panelRoot.id) { linked = true; break; }
+            visited.add(current.id);
+            current = poolById.get(current.parentId);
+          }
+          if (!linked) continue;
+        }
+        if (!visible(node)) continue;
+        const key = `${end}:${node.id}`;
+        if (hiddenAllTargets.has(key) || seen.has(key)) continue;
+        if (!node.role || node.role === 'ref') continue;
+        const characters = textCharacters(node);
+        if (!characters) continue;
+        if (insideRole(node, poolById, ['img', 'bg', 'kv'])) continue;
+        seen.add(key);
+        extras.push({
+          end,
+          nodeId: node.id,
+          section: hostSection,
+          name: node.name || characters.slice(0, 20),
+          characters,
+        });
+      }
+    }
+  }
+  return extras;
+}
+
+function collectCopyTexts(inventories, { languages = [], baseLanguage = 'cn' } = {}) {
   const texts = [];
+  const seen = new Set();
+  const hiddenAllTargets = allTargetsHiddenCopyKeys(inventories, languages, baseLanguage);
   for (const end of ['pc', 'mobile']) {
     const inv = inventories[end];
     if (!inv) continue;
     const byId = nodeById(inv);
     for (const node of clickNodes(inv)) {
+      const key = `${end}:${node.id}`;
+      if (hiddenAllTargets.has(key)) continue;
       const characters = textCharacters(node);
       if (!characters) continue;
       if (insideRole(node, byId, ['img', 'bg', 'kv'])) continue;
+      seen.add(key);
       texts.push({
         end,
         nodeId: node.id,
@@ -235,6 +323,12 @@ function collectCopyTexts(inventories) {
         characters,
       });
     }
+  }
+  for (const end of ['pc', 'mobile']) {
+    const inv = inventories[end];
+    if (!inv) continue;
+    const byId = nodeById(inv);
+    texts.push(...switchPanelCopyTexts(end, inv, byId, hiddenAllTargets, seen, baseLanguage));
   }
   return texts;
 }
@@ -1044,7 +1138,10 @@ export function collectB2({
       ...Object.keys(liveMeta.dynamicNeeded || {}),
     ]),
   });
-  const texts = collectCopyTexts(compiled.inventories);
+  const texts = collectCopyTexts(compiled.inventories, {
+    languages: scope.languages,
+    baseLanguage: scope.baseLanguage,
+  });
   const l10n = l10nCardsAndResult({
     snapshot: l10nSnapshot,
     reselectL10nBatches,
