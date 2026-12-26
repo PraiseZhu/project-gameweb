@@ -310,8 +310,27 @@ async function proveOneOverlay({ browser, origin, lang, entry, meta, locale, wri
     // 沉降（上）只覆盖弹层内部，底页可见图片也必须 decode 完成。未完成的视为破坏。
     const pageSettle = await page.evaluate(async (overlayId) => {
       const host = document.getElementById(overlayId);
-      const images = [...document.querySelectorAll('img')].filter((image) =>
-        (!host || !host.contains(image)) && image.checkVisibility({ visibilityProperty: true }));
+      const isVisibleBackgroundImage = (image) => {
+        if (host && host.contains(image)) return false;
+        if (image.closest('[hidden]')) return false;
+        const screen = image.closest('[data-screen]');
+        if (screen && !screen.classList.contains('is-current')
+          && (screen.inert || screen.getAttribute('aria-hidden') === 'true'
+            || Boolean((screen.closest('[data-device]') ?? document).querySelector('[data-screen].is-current')))) {
+          return false;
+        }
+        if (image.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return true;
+        // .is-enhanced img:not([src]) { visibility: hidden } 会把当前可见底页上漏水合的 img[data-src]
+        // 自身藏成 visibility:hidden；若图片本身非 display:none/opacity:0 且宿主容器可见，仍必须拦下。
+        if (image.hasAttribute('data-src') && !image.hasAttribute('src')
+          && image.dataset.src?.trim()
+          && image.checkVisibility({ opacityProperty: true })
+          && image.parentElement?.checkVisibility({ visibilityProperty: true, opacityProperty: true })) {
+          return true;
+        }
+        return false;
+      };
+      const images = [...document.querySelectorAll('img')].filter(isVisibleBackgroundImage);
       const pendingSrc = images.filter((image) => image.hasAttribute('data-src')).map((image) => image.dataset.src);
       const unfinished = [];
       await Promise.race([
@@ -326,7 +345,7 @@ async function proveOneOverlay({ browser, origin, lang, entry, meta, locale, wri
       ]);
       return { total: images.length, pendingSrc, unfinished };
     }, entry.overlayId);
-    detail.pageSettle = { total: pageSettle.total, unfinished: pageSettle.unfinished.length };
+    detail.pageSettle = { total: pageSettle.total, pendingSrc: pageSettle.pendingSrc.length, unfinished: pageSettle.unfinished.length, ...(pageSettle.pendingSrc.length ? { pendingSrcSample: pageSettle.pendingSrc.slice(0, 5) } : {}) };
     if (pageSettle.pendingSrc.length) return fail('底页图片未水合（data-src 仍在）');
     if (pageSettle.unfinished.length) return fail('底页图片懒加载未完成');
     await page.waitForTimeout(150);

@@ -358,6 +358,93 @@ test('overlay-deferred E：弹层打不开必须 fail（结构问题在外语页
   assert.match(rows[0].detail.reason, /不可见|DOM/);
 });
 
+// —— 浏览器：底页沉降回归（issue #371） ——
+
+async function serveEArrange(t, { css = '', screenInner = '', extraMain = '', afterRuntimeScript = '' } = {}) {
+  const { runtime } = await import('../src/c-page-runtime.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'onepage-overlay-e-arrange-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const runtimeScript = '<script>(' + runtime.toString() + ')();<' + '/script>';
+  const html = '<!doctype html><html><head><meta charset="utf-8"><style>'
+    + overlayPageCss() + css + '</style></head><body>'
+    + '<main data-device="pc"><section data-screen="1" id="sec-one" class="screen" style="width:400px;height:300px;position:relative">'
+    + '<p style="margin:0">base page</p>' + screenInner
+    + '<button id="btn-open" type="button" data-action="btn-open" style="position:absolute;right:0;bottom:0">Open</button>'
+    + '</section>' + extraMain + overlayDom('modal-en') + '</main>'
+    + '<script>window.OnePageConfig={language:"en",actions:{"btn-open":{type:"open-modal",targets:["modal-en"],langTargets:{en:"modal-en"}}},components:{},bindings:{}};</script>'
+    + runtimeScript + afterRuntimeScript
+    + '</body></html>';
+  writeFileSync(join(dir, 'en.html'), html);
+  writeFileSync(join(dir, 'half-red.png'), makePng(4, 4, () => [...RED, 255]));
+  return dir;
+}
+
+async function withEProof(t, dir) {
+  const { browser } = await launchChromium();
+  t.after(async () => { await browser.close(); });
+  const reference = referencePng();
+  const entry = { overlayId: 'modal-en', end: 'pc', nodeId: '2:2', languages: ['en'],
+    viewport: { width: WIDTH, height: HEIGHT }, figmaReferenceSha256: byteDigest(reference), reference };
+  return measureOverlayProofs({ browser, pageRoot: dir, lang: 'en', deferredEntries: [entry], meta: metaFixture,
+    write: (item, name) => item.overlayId + '/' + name });
+}
+
+const ENHANCED_CSS = '.is-enhanced .screen{opacity:0;pointer-events:none}'
+  + '.is-enhanced .screen.is-current{opacity:1;pointer-events:auto}'
+  + '.is-enhanced img:not([src]){visibility:hidden}'
+  + '[data-nav-control][aria-current="true"]>.nav-selection{visibility:visible}';
+
+const LEAK_ON_LOAD_SCRIPT = '<script>window.addEventListener("load", () => {'
+  + 'const img = document.createElement("img"); img.className = "art"; img.dataset.src = "half-red.png";'
+  + 'img.style.cssText = "position:absolute;left:0;top:0;width:200px;height:300px";'
+  + 'document.getElementById("sec-one").appendChild(img); });<' + '/script>';
+
+test('overlay-deferred E #371：非当前屏 inert/aria-hidden/opacity:0 内导航选中图未水合不得误算待水合', { skip: skipBrowser }, async (t) => {
+  const dir = await serveEArrange(t, {
+    css: ENHANCED_CSS,
+    screenInner: '<img class="art" src="half-red.png" alt="" style="position:absolute;left:0;top:0;width:200px;height:300px">',
+    extraMain: '<section data-screen="2" class="screen" style="width:400px;height:300px;position:relative">'
+      + '<div data-nav-control aria-current="true"><img class="art nav-selection" data-src="half-red.png" alt="" style="display:block;width:32px;height:32px"></div>'
+      + '</section><div hidden><img class="art" data-src="half-red.png" alt="" style="width:32px;height:32px"></div>',
+  });
+  const rows = await withEProof(t, dir);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].status, 'pass', JSON.stringify(rows[0].detail.reason ?? rows[0].detail.pageSettle));
+  assert.equal(rows[0].detail.pageSettle.pendingSrc, 0);
+  assert.equal(rows[0].detail.pageSettle.unfinished, 0);
+});
+
+test('overlay-deferred E #371：.is-enhanced 下当前可见底页 img[data-src] 漏水合必须 fail', { skip: skipBrowser }, async (t) => {
+  const dir = await serveEArrange(t, {
+    css: ENHANCED_CSS + '.screen{width:400px;height:300px;position:relative}',
+    afterRuntimeScript: LEAK_ON_LOAD_SCRIPT,
+  });
+  const rows = await withEProof(t, dir);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].status, 'fail');
+  assert.match(rows[0].detail.reason, /底页图片未水合（data-src 仍在）/);
+  assert.ok(rows[0].detail.pageSettle.pendingSrc >= 1);
+});
+
+test('overlay-deferred E #371：无 .is-enhanced 样式普通可见底页 img[data-src] 漏水合必须 fail', { skip: skipBrowser }, async (t) => {
+  const dir = await serveEArrange(t, { afterRuntimeScript: LEAK_ON_LOAD_SCRIPT });
+  const rows = await withEProof(t, dir);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].status, 'fail');
+  assert.match(rows[0].detail.reason, /底页图片未水合（data-src 仍在）/);
+});
+
+test('overlay-deferred E #371：当前可见底页 img 损坏未加载完成必须 fail', { skip: skipBrowser }, async (t) => {
+  const dir = await serveEArrange(t, {
+    screenInner: '<img class="art" src="broken-missing.png" alt="" style="position:absolute;left:0;top:0;width:200px;height:300px">',
+  });
+  writeFileSync(join(dir, 'broken-missing.png'), 'not-a-valid-png');
+  const rows = await withEProof(t, dir);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].status, 'fail');
+  assert.match(rows[0].detail.reason, /底页图片懒加载未完成/);
+});
+
 // —— verifyOn 展开：direct-only 回落义务必须在指定语言页被排期/闭环 ——
 
 test('overlay-deferred obligationTargetLanguages：verifyOn 优先、缺失兑底全 targets、超范围数据矛盾', { skip: skipWithoutPngjs() }, () => {
