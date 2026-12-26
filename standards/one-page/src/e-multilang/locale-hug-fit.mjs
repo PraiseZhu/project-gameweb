@@ -9,7 +9,7 @@
 // 排在本节点后面的兄弟整体是右向占位，排前面的是左向占位——静态导出没有 Figma
 // 的 reflow，兄弟不挪位，按原位计入是最保守且不猜的口径。
 
-import { isIdentityLinear, linearOf } from '../rotation-geometry.mjs';
+import { isIdentityLinear, linearOf, LINEAR_IDENTITY_EPS } from '../rotation-geometry.mjs';
 
 const FINITE = (v) => Number.isFinite(v);
 
@@ -38,6 +38,20 @@ export function isRotatedNode(node, byId) {
     cursor = parent;
   }
   return false;
+}
+
+/** 非文本装饰兄弟是否仅为恒等、180° 旋转或轴对齐翻转（[±1,0;0,±1]），保持 AABB 宽高不变且无斜向溢出。 */
+function isAxisAlignedFlipOrIdentity(node) {
+  if (!node) return false;
+  try {
+    const { a, b, c, d } = linearOf(node);
+    return Math.abs(Math.abs(a) - 1) <= LINEAR_IDENTITY_EPS
+      && Math.abs(b) <= LINEAR_IDENTITY_EPS
+      && Math.abs(c) <= LINEAR_IDENTITY_EPS
+      && Math.abs(Math.abs(d) - 1) <= LINEAR_IDENTITY_EPS;
+  } catch {
+    return false; // 非有限 rotation 或奇异 relativeTransform：fail-closed
+  }
 }
 
 export function overlapsYBand(cand, target) {
@@ -75,6 +89,18 @@ export function isHugNode(node, axis) {
   return sizing(node, axis) === 'HUG';
 }
 
+/** 后代中是否存在文本（TEXT 或 role=copy）；带 seen 防环。 */
+function hasTextDescendant(node, byId, seen = new Set()) {
+  if (!node || seen.has(node.id)) return false;
+  if (node.id != null) seen.add(node.id);
+  for (const child of childrenOf(node, byId)) {
+    if (!child || seen.has(child.id)) continue;
+    if (child.type === 'TEXT' || child.role === 'copy') return true;
+    if (hasTextDescendant(child, byId, seen)) return true;
+  }
+  return false;
+}
+
 /**
  * 计算 HUG 节点沿水平方向的可长上限与增长方向。
  * @param node 文本节点（含 box、parentId）
@@ -106,7 +132,9 @@ export function isPushableHorizontalHugFrame(frame, byId) {
     if (child.id === copy.id) continue;
     if (child.type === 'TEXT' || child.role === 'copy') return false;
     if (!FINITE(child.box?.w) || !FINITE(child.box?.h)) return false;
-    if (isRotatedNode(child, byId)) return false;
+    if (!isAxisAlignedFlipOrIdentity(child)) return false;
+    if ((child.ancestorIds ?? []).some((aid) => hasNodeRotation(byId?.get(aid)))) return false;
+    if (hasTextDescendant(child, byId)) return false;
   }
   return true;
 }
@@ -244,7 +272,9 @@ export function hugHorizontalCeiling(node, byId, { dividerScan = null } = {}) {
   // 烘焙分隔线（2026-12-16 Lead 审查补刀）：与 invisibleContainerCeiling 同型——
   // HUG 行此前完全绕开分隔线扫描，pc 时间组居中标题跨线压邻居（实测 en 两标题
   // ink 重叠 37px）。背景条带里的薄竖线是真实可见边界，增长上限必须止于分隔线。
-  if (dividerScan) {
+  // 按钮（role === 'btn'）内的图标/礼盒装饰图（如 btn/赛季福利 内 222×187
+  // img/奖品）不是多列背景条带，不参与列分隔线扫描。
+  if (dividerScan && fixedAncestor.role !== 'btn') {
     const imageNodes = [fixedAncestor, ...[...byId.values()].filter((n) => n.parentId === fixedAncestor.id || (n.ancestorIds ?? []).includes(fixedAncestor.id))]
       .filter((n) => ((n.style?.fills ?? []).some((fill) => fill?.type === 'IMAGE') || n.sliceExport != null || n.role === 'img'))
       .filter((n) => Number.isFinite(n.box?.w) && Number.isFinite(fixedBox.w) && n.box.w >= fixedBox.w * 0.5)
@@ -489,7 +519,9 @@ export function invisibleContainerCeiling(node, byId, { dividerScan = null } = {
   // 烘焙分隔线（2026-12-16 Lead 裁定）：可见边界是背景图时，图内薄亮色/暗色竖条
   // 是真实可见元素——横向上限止于分隔线再减稿上原间距。原间距取稿面最近兄弟帧
   // 与分隔线的间隙（间隙<1 时视为紧贴、不再预留）。分隔线两侧各自成界。
-  if (dividerScan && fixedAncestor) {
+  // 按钮（role === 'btn'）内的图标/礼盒装饰图（如 btn/赛季福利 内 222×187
+  // img/奖品）不是多列背景条带，不参与列分隔线扫描。
+  if (dividerScan && fixedAncestor && fixedAncestor.role !== 'btn') {
     // 分隔线寄宿在边界容器内的 IMAGE 填充节点上（如 img/时间背景 是 grp/时间 的子节点），
     // 不只在边界节点自身。逐个扫描含 IMAGE 填充的后代，合并所有分隔线。
     const imageNodes = [fixedAncestor, ...[...byId.values()].filter((n) => n.parentId === fixedAncestor.id || (n.ancestorIds ?? []).includes(fixedAncestor.id))]
