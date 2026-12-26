@@ -81,20 +81,40 @@ function hasConstrainedWidthRule(rules, selector) {
 // semantic-wrap 排在撑大之后：撑大是设计稿明示的上限空间（设计师已预留），
 // 换行改的是行数与视觉节奏，破坏性更强；排在字距/字号前是因为保住原字号原字距
 // 的换行比缩字形更接近设计意图（行长上限本来就是排版规则，不是破坏）。
+// E 发布前逐视口最终自检（对齐 f-proof.mjs 逐视口核验）：任一记录行未通过即禁止发布。
+export function assertBrowserObservationsClean(observations, targets) {
+  for (const lang of targets) {
+    const records = observations?.[lang];
+    need(Array.isArray(records), 'E 浏览器实测报告缺语言记录：' + lang);
+    for (const record of records) {
+      need(Array.isArray(record?.rows), 'E 浏览器实测报告缺视口行列表：' + lang);
+      for (const row of record.rows) {
+        need(row?.fontLoaded === true && row?.overflow === false && row?.occluded === false,
+          'E 浏览器实测存在未通过行，禁止发布：' + lang + ' ' + (record.end ?? '?') + ' ' + (record.width ?? '?') + 'x' + (record.height ?? '?') + ' ' + (record.state ?? '?') + ' ' + (row?.id ?? 'unknown'));
+      }
+    }
+  }
+}
+
 export function planAdjustments(locale, observations, round) {
   const byId = new Map();
   for (const row of observations.flatMap((state) => state.rows)) {
-    need(row.fontLoaded, 'Chromium 未加载目标语字体：' + row.id);
+    need(row.fontLoaded === true, 'Chromium 未加载目标语字体：' + row.id);
     // 遮挡不再是链前置硬闸（2026-12-16 实证决策）：遮挡常常是溢出驱动的——文案行数超出
     // cn 行数下压到下方按钮（modal 日历说明 en 5 行 vs cn 3 行压到下载按钮），缩字号/换行
     // 收敛后遮挡自愈。硬闸在链运行前 throw，链从未获得修复机会。改为：遮挡计入 broken
     // 参与链输入；链收敛后仍遮挡（溢出已消除、纯 z 序/美术压字）才在出口拦下报人。
     const old = byId.get(row.id);
-    byId.set(row.id, { ...row, overflow:row.overflow || !!old?.overflow,
-      // 遮挡不粘滞（与 overflow 不同）：它是当前排版状态的快照症状，缩字号收敛后重测即消失；
-      // 粘滞会让已经修复的行永远卡在 broken。overflow 粘滞是防闪烁（跨视口任一轮溢出都算），
-      // 遮挡在同一次测量内逐状态判定，无需跨轮记忆。
-      occluded:row.occluded, occludedOutsideRects:row.occludedOutsideRects ?? 0,
+    const rowOutside = row.occludedOutsideRects ?? 0;
+    const rowZOrderOccluded = Boolean(row.occluded) && !(rowOutside > 0) && !row.overflow;
+    byId.set(row.id, { ...row, overflow:Boolean(row.overflow) || !!old?.overflow,
+      // byId 是单轮内跨视口/跨状态合并（非跨轮记忆）：任一视口的遮挡不得被后续正常视口覆盖，
+      // 故 occluded / occludedOutsideRects / zOrderOccluded 均为粘滞聚合，与 f-proof.mjs 逐视口核验对齐。
+      // 跨轮自愈靠每轮重新测量的 observations 传入，不依赖此处记忆。
+      occluded:Boolean(row.occluded) || !!old?.occluded,
+      occludedRects:Math.max(row.occludedRects ?? 0, old?.occludedRects ?? 0),
+      occludedOutsideRects:Math.max(rowOutside, old?.occludedOutsideRects ?? 0),
+      zOrderOccluded:rowZOrderOccluded || !!old?.zOrderOccluded,
       currentOverflowW:row.overflowW ?? row.overflow, currentOverflowH:row.overflowH ?? row.overflow,
       overflowW:(row.overflowW ?? row.overflow) || !!old?.overflowW, overflowH:(row.overflowH ?? false) || !!old?.overflowH,
       fontPx:Math.min(row.fontPx, old?.fontPx ?? Infinity), designFontPx:Math.min(row.designFontPx ?? Infinity, old?.designFontPx ?? Infinity), unit:Math.max(row.unit ?? 0, old?.unit ?? 0) || undefined });
@@ -111,7 +131,7 @@ export function planAdjustments(locale, observations, round) {
   //   v7 实证 E 通过）。
   // - 盒内遮挡（z 序/美术压字/定位错）排版修不了，维持原硬闸立即拦下。
   {
-    const zOrderOccluded = broken.filter((row) => row.occluded && !(row.occludedOutsideRects > 0) && !row.overflow);
+    const zOrderOccluded = broken.filter((row) => row.zOrderOccluded);
     need(!zOrderOccluded.length, '外语文案被遮挡：' + zOrderOccluded.map((row) => row.id).join(', '));
   }
   need(round < 4, '排版适配链四步用尽仍溢出（轮次耗尽）：' + broken.map((row) => row.id).join(', '));
@@ -980,6 +1000,7 @@ export async function runEBuild(options = {}) {
     }
     const current = checkInputs(options);
     need(equal(current.inputs, inputs) && equal(current.meta.files, meta.files), '上游在制作中发生变化');
+    assertBrowserObservationsClean(observations, targets);
     write(scratch, 'locale-guide.json', json(guide));
     write(scratch, 'locale-adjustments.json', json(Object.fromEntries(locales.map(({ lang, lists, locked }) => [lang, { locks:locked, adjustments:lists.adjustments }]))));
     write(scratch, 'browser-checks.json', json(observations));
