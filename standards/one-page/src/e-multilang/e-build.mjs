@@ -58,6 +58,23 @@ export function isolatedOutputRoot(output, inputs) {
   return target;
 }
 
+function hasConstrainedWidthRule(rules, selector) {
+  const prefix = selector + '{';
+  for (const rule of rules) {
+    if (!rule.startsWith(prefix) || !rule.endsWith('}')) continue;
+    const body = rule.slice(prefix.length, -1);
+    for (const decl of body.split(';')) {
+      const colon = decl.indexOf(':');
+      if (colon < 0) continue;
+      const prop = decl.slice(0, colon).trim().toLowerCase();
+      const val = decl.slice(colon + 1).replace(/!important\s*$/i, '').trim().toLowerCase();
+      if (prop === 'max-width' && val && val !== 'none') return true;
+      if (prop === 'width' && val && !['max-content', 'auto', 'initial', 'unset', 'inherit'].includes(val)) return true;
+    }
+  }
+  return false;
+}
+
 // 外语排版适配链（2026-12-13 用户决定，FIT_POLICY 数值与理由见 locale-css-fit.mjs）：
 // 每组按序推进 box-grow → semantic-wrap → letter-spacing → font-scale，
 // 每一步只在上一步用尽后启用；步间不回头。四步耗尽仍溢出才停下来报人。
@@ -158,7 +175,11 @@ export function planAdjustments(locale, observations, round) {
       // flexAuto 行（弹窗 flex frame 内）按 Lead (c) 裁定整链豁免。
       if (row.flexAuto) continue;
       if (row.overflowH && !row.currentOverflowW) continue; // 宽溢出行照写 pre-wrap（下行不变）
-      locale.rules.add(localeSelector(locale.tag, row.id) + '{white-space:pre-wrap;overflow-wrap:normal;word-break:normal;line-break:strict}');
+      const selector = localeSelector(locale.tag, row.id);
+      // 旋转节点维持既有不写 width/height/margin-left 的约束（issue #357）；
+      // 其余行仅在尚无有效宽度约束时覆盖 C2 遗留的 width:max-content。
+      const widthDecl = row.rotated || hasConstrainedWidthRule(locale.rules, selector) ? '' : ';width:var(--width)';
+      locale.rules.add(selector + '{white-space:pre-wrap;overflow-wrap:normal;word-break:normal;line-break:strict' + widthDecl + '}');
       locale.lists.adjustments.push({ id:row.id, kind:'semantic-wrap' });
     } else if (step === 2) for (const row of group) {
       if (row.flexAuto) continue;
