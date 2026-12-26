@@ -6,7 +6,7 @@ import { missingGlyphs } from '../cmap.mjs';
 import { localeSelector, readLocaleLocks, boxCeiling } from './locale-css-fit.mjs';
 import { masterPartOf, variantCopyCeiling } from './locale-variant-fit.mjs';
 import { hugHorizontalCeiling, hugVerticalCeiling, hugInstanceCeiling, invisibleContainerCeiling, isRotatedNode } from './locale-hug-fit.mjs';
-import { collectModalFlexFrames } from './locale-flex-frames.mjs';
+import { collectModalFlexFrames, collectHorizontalHugFlexFrames } from './locale-flex-frames.mjs';
 import { scanDividers } from '../webp-encoder.mjs';
 import { variantNodePresence } from './locale-variant-fit.mjs';
 import { need } from './e-check.mjs';
@@ -320,6 +320,7 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
       if (hc) {
         const vc = hugVerticalCeiling(node, byEnd[trace.end]);
         return { maxWidth: hc.maxWidth, direction: hc.direction, envelope: hc.envelope, evidence: hc.evidence,
+          ...(hc.pushableFrameId ? { pushableFrameId: hc.pushableFrameId } : {}),
           ...(vc ? { maxHeight: vc.maxHeight } : {}) };
       }
       // 不可见 FIXED 容器放宽（2026-12-15 Lead 裁定）：FILL/FIXED 文本在纯定位容器链
@@ -341,8 +342,16 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
         // 无变体框来源时 hug 与 boxCeiling 取交集（两者都是硬边界）。
         const variantW = variantCeiling?.w != null;
         const variantH = variantCeiling?.h != null;
-        if (hugCeil.maxWidth != null && !variantW && (out.w == null || hugCeil.maxWidth < out.w)) out.w = hugCeil.maxWidth;
-        if (hugCeil.maxHeight != null && !variantH && (out.h == null || hugCeil.maxHeight < out.h)) out.h = hugCeil.maxHeight;
+        if (hugCeil.maxWidth != null && !variantW) {
+          const effectiveW = out.w == null ? hugCeil.maxWidth : Math.min(out.w, hugCeil.maxWidth);
+          if (Number.isFinite(node.box?.w) && effectiveW <= node.box.w) delete out.w;
+          else out.w = effectiveW;
+        }
+        if (hugCeil.maxHeight != null && !variantH) {
+          const effectiveH = out.h == null ? hugCeil.maxHeight : Math.min(out.h, hugCeil.maxHeight);
+          if (Number.isFinite(node.box?.h) && effectiveH <= node.box.h) delete out.h;
+          else out.h = effectiveH;
+        }
       }
       return Object.keys(out).length ? out : null;
     })();
@@ -657,13 +666,29 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
   // 遮挡判定保留。
   const flexFrames = [];
   for (const end of meta.ends ?? []) {
-    try { flexFrames.push(...collectModalFlexFrames({ end, inventory: inventories[end], byId: byEnd[end] })); } catch { /* 单端失败不拖垮整体——无 frame 即空 */ }
+    let modalFrames = [];
+    try { modalFrames = collectModalFlexFrames({ end, inventory: inventories[end], byId: byEnd[end] }); } catch { /* 单端失败不拖垮整体——无 frame 即空 */ }
+    flexFrames.push(...modalFrames);
+    try {
+      const excludeFrameIds = new Set(modalFrames.map((frame) => frame.frameId));
+      const hugFrames = collectHorizontalHugFlexFrames({ end, byId: byEnd[end], metaNodes: meta.nodes, excludeFrameIds, hiddenNodeKeys });
+      flexFrames.push(...hugFrames);
+    } catch { /* 单端失败不拖垮整体——无 frame 即空 */ }
   }
   if (flexFrames.length) {
+    for (const frame of flexFrames) {
+      if (frame.kind !== 'horizontal-hug-row') continue;
+      const copyChild = (frame.children ?? []).find((child) => child.text);
+      if (!copyChild) continue;
+      const copyRow = rows.find((row) => row.end === frame.end && row.nodeId === copyChild.id);
+      const maxCopyWidth = copyRow?.ceiling?.w ?? copyRow?.box?.w;
+      if (Number.isFinite(maxCopyWidth) && maxCopyWidth > 0) frame.maxCopyWidth = maxCopyWidth;
+    }
     for (const row of rows) {
       const node = byEnd[row.end]?.get(row.nodeId);
       const chain = [row.parent, ...(node?.ancestorIds ?? [])].filter(Boolean);
-      if (flexFrames.some((frame) => frame.end === row.end && chain.includes(frame.frameId))) row.flexAuto = true;
+      if (flexFrames.some((frame) => frame.end === row.end && frame.kind !== 'horizontal-hug-row' && chain.includes(frame.frameId))) row.flexAuto = true;
+      if (flexFrames.some((frame) => frame.end === row.end && frame.kind === 'horizontal-hug-row' && chain.includes(frame.frameId))) row.flexPushRow = true;
     }
   }
   const hiddenDomIds = [];
@@ -812,13 +837,29 @@ export async function localeHtml(page, source, { tag, lang, rows, images, exclud
       const ids = frame.childDomIds ?? [];
       if (!ids.length) continue;
       const els = ids.map((id) => anchors(id)[0] ?? null);
+      const hugRow = frame.kind === 'horizontal-hug-row';
+      const cleanClass = hugRow
+        ? (frame.className ?? 'flex-frame-' + String(frame.end ?? '').replace(/[^a-zA-Z0-9_-]/g, '_') + '-' + String(frame.frameId).replace(/[^a-zA-Z0-9_-]/g, '_'))
+        : 'flex-frame-' + String(frame.frameId).replace(/[^a-zA-Z0-9_-]/g, '_');
+      const frameData = hugRow ? String(frame.end ?? '') + '-' + String(frame.frameId) : String(frame.frameId);
+      if (hugRow) {
+        if (els.some((el) => !el)) continue;
+        const parent = els[0].parentElement;
+        if (!parent || els.some((el) => el.parentElement !== parent)) continue;
+        const wrapper = doc.createElement('div');
+        wrapper.setAttribute('data-flex-frame', frameData);
+        wrapper.setAttribute('class', 'flex-frame ' + cleanClass);
+        parent.insertBefore(wrapper, els[0]);
+        for (const el of els) wrapper.appendChild(el);
+        continue;
+      }
       const first = els.find(Boolean);
       if (!first) continue;
       const parent = first.parentElement;
       if (!parent) continue;
       const wrapper = doc.createElement('div');
-      wrapper.setAttribute('data-flex-frame', String(frame.frameId));
-      wrapper.setAttribute('class', 'flex-frame flex-frame-' + String(frame.frameId).replace(/:/g, '_'));
+      wrapper.setAttribute('data-flex-frame', frameData);
+      wrapper.setAttribute('class', 'flex-frame ' + cleanClass);
       parent.insertBefore(wrapper, first);
       for (const el of els) {
         if (el && el.parentElement === parent) wrapper.appendChild(el);
