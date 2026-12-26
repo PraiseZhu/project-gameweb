@@ -72,7 +72,7 @@ export function minimumScale(row) {
 }
 
 export function fitGroup(group) {
-  const broken = group.filter((row) => row.overflow);
+  const broken = group.filter((row) => row.overflow || (row.occluded && row.occludedOutsideRects > 0));
   if (!broken.length) return [];
   if (group.some((row) => row.locked)) throw new Error('排版组包含手调锁定对象：' + group.map((row) => row.id).join(', '));
   const scale = Math.max(...group.map(minimumScale));
