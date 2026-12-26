@@ -494,41 +494,6 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               const ink = range.getBoundingClientRect();
               // pointer-events:none 的 copy 永远不进 elementsFromPoint 命中栈（真数据 copy-982664fd9a9ce026
               // 被误判遮挡）——与 C3 同型：探测前临时开命中，栈里命中元素自身即未被遮挡。
-              const occlusionFacts = (() => {
-                const pe = item.style.getPropertyValue('pointer-events');
-                const priority = item.style.getPropertyPriority('pointer-events');
-                item.style.setProperty('pointer-events', 'auto', 'important');
-                try {
-                  let total = 0, covered = 0, coveredOutside = 0;
-                  const ownBox = item.getBoundingClientRect();
-                  for (const rect of range.getClientRects()) {
-                    const x = (rect.left + rect.right) / 2;
-                    const y = (rect.top + rect.bottom) / 2;
-                    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) continue;
-                    total += 1;
-                    let hitCovered = false;
-                    for (const hit of document.elementsFromPoint(x,y)) {
-                      if (item.contains(hit) || hit.contains(item)) { hitCovered = false; break; }
-                      const paint = getComputedStyle(hit);
-                      if (Number(paint.opacity) > 0 && (hit.matches('img,svg,video,canvas,button,input') || paint.backgroundImage !== 'none'
-                        || !['transparent','rgba(0, 0, 0, 0)'].includes(paint.backgroundColor))) { hitCovered = true; break; }
-                    }
-                    if (hitCovered) {
-                      covered += 1;
-                      // 墨迹超出自身盒外的被遮（2026-12-16 组级闸细化）：溢出驱动遮挡——
-                      // 行数超出 cn 行数后溢出盒外的墨行压到邻居。盒内被遮才是 z 序问题。
-                      if (rect.bottom > ownBox.bottom + 1 || rect.top < ownBox.top - 1
-                        || rect.right > ownBox.right + 1 || rect.left < ownBox.left - 1) coveredOutside += 1;
-                    }
-                  }
-                  return { occluded: covered > 0, occludedRects: covered, occludedOutsideRects: coveredOutside, visibleRects: total };
-                } finally {
-                  if (!pe && !priority) item.style.removeProperty('pointer-events');
-                  else item.style.setProperty('pointer-events', pe, priority);
-                }
-              })();
-              const occluded = occlusionFacts.occluded;
-              const fontPx = Number.parseFloat(style.fontSize);
               const rootPx = Number.parseFloat(getComputedStyle(document.documentElement).fontSize);
               const unit = rootPx / 200;
               // 弹窗宽度面板的 .overlay-layout 会设置 CSS zoom；getBoundingClientRect() 与
@@ -548,6 +513,67 @@ export async function measureLocale(browser, root, locale, meta, capture) {
                 return zoom;
               })();
               const visualUnit = unit * cssZoom;
+              const occlusionFacts = (() => {
+                const pe = item.style.getPropertyValue('pointer-events');
+                const priority = item.style.getPropertyPriority('pointer-events');
+                item.style.setProperty('pointer-events', 'auto', 'important');
+                try {
+                  let total = 0, covered = 0, coveredOutside = 0;
+                  const ownBox = item.getBoundingClientRect();
+                  // issue #359：box-grow 撑大 CSS 盒后，超出原设计盒压到下方兄弟的墨迹仍属溢出驱动遮挡；
+                  // 参考盒必须内收回原始设计盒边界（与 ownBox 取交集，绝不放大），否则撑大后的
+                  // ownBox 会把原设计盒外被遮的墨行误判为盒内遮挡（occludedOutsideRects 归零）。
+                  // 原设计盒内被遮仍为 coveredOutside === 0 的真 z-order 压字，门禁不放宽。
+                  let refLeft = ownBox.left, refRight = ownBox.right, refTop = ownBox.top, refBottom = ownBox.bottom;
+                  if (row.grown) {
+                    const designH = Number.isFinite(row.box?.h) && row.box.h > 0 ? row.box.h * visualUnit : null;
+                    refTop = ownBox.top;
+                    refBottom = designH != null ? Math.min(ownBox.bottom, ownBox.top + designH) : ownBox.bottom;
+                    const designW = Number.isFinite(row.box?.w) && row.box.w > 0 ? row.box.w * visualUnit : null;
+                    let designLeft = null, designRight = null;
+                    if (designW != null) {
+                      if (row.hug?.direction === 'both') {
+                        designLeft = (ownBox.left + ownBox.right) / 2 - designW / 2;
+                        designRight = designLeft + designW;
+                      } else if (row.hug?.direction === 'left') {
+                        designRight = ownBox.right;
+                        designLeft = designRight - designW;
+                      } else {
+                        designLeft = ownBox.left;
+                        designRight = designLeft + designW;
+                      }
+                    }
+                    if (designLeft != null) refLeft = Math.max(ownBox.left, designLeft);
+                    if (designRight != null) refRight = Math.min(ownBox.right, designRight);
+                  }
+                  for (const rect of range.getClientRects()) {
+                    const x = (rect.left + rect.right) / 2;
+                    const y = (rect.top + rect.bottom) / 2;
+                    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) continue;
+                    total += 1;
+                    let hitCovered = false;
+                    for (const hit of document.elementsFromPoint(x,y)) {
+                      if (item.contains(hit) || hit.contains(item)) { hitCovered = false; break; }
+                      const paint = getComputedStyle(hit);
+                      if (Number(paint.opacity) > 0 && (hit.matches('img,svg,video,canvas,button,input') || paint.backgroundImage !== 'none'
+                        || !['transparent','rgba(0, 0, 0, 0)'].includes(paint.backgroundColor))) { hitCovered = true; break; }
+                    }
+                    if (hitCovered) {
+                      covered += 1;
+                      // 墨迹超出参考盒（未撑大时为自身盒，已撑大时为原设计盒）的被遮（2026-12-16 组级闸细化）：
+                      // 溢出驱动遮挡——行数超出 cn 行数后溢出盒外的墨行压到邻居。盒内被遮才是 z 序问题。
+                      if (rect.bottom > refBottom + 1 || rect.top < refTop - 1
+                        || rect.right > refRight + 1 || rect.left < refLeft - 1) coveredOutside += 1;
+                    }
+                  }
+                  return { occluded: covered > 0, occludedRects: covered, occludedOutsideRects: coveredOutside, visibleRects: total };
+                } finally {
+                  if (!pe && !priority) item.style.removeProperty('pointer-events');
+                  else item.style.setProperty('pointer-events', pe, priority);
+                }
+              })();
+              const occluded = occlusionFacts.occluded;
+              const fontPx = Number.parseFloat(style.fontSize);
               // 设计字号（设计 px）：CSS 变量 --font-size 用 rem 表示设计单位字号，
               // 乘当前视口 rootPx 即设计单位字面大小——与 vw 缩放解耦。fallback 用实测换算。
               const remFont = Number.parseFloat((style.getPropertyValue('--font-size') || '').replace('rem','')) || null;
