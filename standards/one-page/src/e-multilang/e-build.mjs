@@ -104,6 +104,9 @@ export function planAdjustments(locale, observations, round) {
   // 放宽，5 行墨迹实际压到上方按钮——静态导出没有 reflow，行数增长无处安放，唯一出路是
   // box-grow 变宽减行数或缩字号）。v7 实证：遮挡行进链后 box-grow 收敛、遮挡自愈、E 通过；
   // 纯溢出过滤的 v8 反致同一行永卡硬闸。纯遮挡组（组内无任何溢出行）仍由上方硬闸拦下。
+  const canGrowBox = (row) => Boolean(row.ceiling && !row.flexAuto && !row.flexPushRow && !row.rotated
+    && ((row.ceiling.w != null && row.box?.w && row.ceiling.w > row.box.w)
+      || (row.ceiling.h != null && row.box?.h && row.ceiling.h > row.box.h)));
   for (const group of fitGroups([...byId.values()]).filter((rows) => rows.some((row) => row.overflow || row.occluded)).map((rows) => rows.filter((row) => !row.flexAuto))) {
     if (!group.length) continue;
     need(!group.some((row) => row.locked), '排版组包含手调锁定对象：' + group.map((row) => row.id).join(', '));
@@ -111,7 +114,7 @@ export function planAdjustments(locale, observations, round) {
     const steps = group.map((row) => locale.fitStep.get(row.id) ?? -1);
     let step = Math.max(...steps) + 1;
     const applicable = (which) => {
-      if (which === 0) return group.some((row) => row.ceiling && !row.flexAuto && !row.rotated);
+      if (which === 0) return group.some(canGrowBox);
       // semantic-wrap 适用性（2026-12-16 Lead 复查发现的 starvation bug）：组内行全是
       // 纯高度溢出（宽度装得下）时换行步无可应用对象——行跳过但步号被标记已消耗，
       // 字距/字号永远走不到，链条死循环耗尽（移动端弹窗外语长句实证）。此时整步不适用，
@@ -124,17 +127,19 @@ export function planAdjustments(locale, observations, round) {
     for (const row of group) locale.fitStep.set(row.id, step);
     if (step === 0) {
       for (const row of group) {
-        if (!row.ceiling || row.flexAuto || row.rotated) continue;
+        if (!canGrowBox(row)) continue;
         const parts = [];
-        if (row.ceiling.w != null && row.box?.w) parts.push('width:calc(var(--width) * ' + Math.min(row.ceiling.w / row.box.w, 4).toFixed(4) + ')');
-        if (row.ceiling.h != null && row.box?.h) parts.push('height:calc(var(--height) * ' + Math.min(row.ceiling.h / row.box.h, 4).toFixed(4) + ')');
+        const growW = row.ceiling.w != null && row.box?.w && row.ceiling.w > row.box.w;
+        const growH = row.ceiling.h != null && row.box?.h && row.ceiling.h > row.box.h;
+        if (growW) parts.push('width:calc(var(--width) * ' + Math.min(row.ceiling.w / row.box.w, 4).toFixed(4) + ')');
+        if (growH) parts.push('height:calc(var(--height) * ' + Math.min(row.ceiling.h / row.box.h, 4).toFixed(4) + ')');
         if (!parts.length) continue;
         // 居中/左锚增长（2026-12-15 Lead 裁定 A）：width 是右向增量，margin-left 必须
         // 左移补偿才符合稿上对齐语义——both 各长一半（视觉居中保持），left 全量左移
         //（右缘不动向左长）。盒内 max-width:100% 对 copy 是 max-content/min-width 模型，
         // margin 左移只改定位不裁切，无文字剪辑风险。right 锚定照旧不写。
         const direction = row.hug?.direction;
-        if ((direction === 'both' || direction === 'left') && row.ceiling.w != null && row.box?.w) {
+        if ((direction === 'both' || direction === 'left') && growW) {
           const ratio = Math.min(row.ceiling.w / row.box.w, 4);
           if (ratio > 1) {
             const factor = direction === 'both' ? 0.5 : 1;

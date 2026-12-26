@@ -40,6 +40,11 @@ export function isRotatedNode(node, byId) {
   return false;
 }
 
+export function overlapsYBand(cand, target) {
+  return FINITE(cand?.box?.y) && FINITE(cand?.box?.h) && FINITE(target?.box?.y) && FINITE(target?.box?.h)
+    && cand.box.y < target.box.y + target.box.h - 1 && cand.box.y + cand.box.h > target.box.y + 1;
+}
+
 function layoutOf(node) {
   return node?.layout ?? {};
 }
@@ -81,6 +86,26 @@ export function isHugNode(node, axis) {
  * }}
  *  maxWidth：节点内容盒最多可长到的设计宽度（不是盒子最终宽，是上限）
  */
+export function isPushableHorizontalHugFrame(frame, byId) {
+  if (frame?.type !== 'FRAME' || frame.role) return false;
+  const layout = frame.layout ?? {};
+  if (layout.layoutMode !== 'HORIZONTAL' || layout.layoutSizingHorizontal !== 'HUG') return false;
+  if (isRotatedNode(frame, byId) || hasVisibleAppearance(frame)) return false;
+  const siblings = childrenOf(frame, byId);
+  if (siblings.length < 2) return false;
+  const textSiblings = siblings.filter((c) => c.type === 'TEXT' || c.role === 'copy');
+  if (textSiblings.length !== 1) return false;
+  const copy = textSiblings[0];
+  if (!isHugNode(copy, 'w')) return false;
+  for (const child of siblings) {
+    if (child.id === copy.id) continue;
+    if (child.type === 'TEXT' || child.role === 'copy') return false;
+    if (!FINITE(child.box?.w) || !FINITE(child.box?.h)) return false;
+    if (isRotatedNode(child, byId)) return false;
+  }
+  return true;
+}
+
 export function hugHorizontalCeiling(node, byId, { dividerScan = null } = {}) {
   if (isRotatedNode(node, byId)) return null;
   if (!node?.box || !FINITE(node.box.w) || !FINITE(node.box.x)) return null;
@@ -94,13 +119,21 @@ export function hugHorizontalCeiling(node, byId, { dividerScan = null } = {}) {
   let leftBound = -Infinity;   // x 下限（内容左缘不得越过）
   let fixedAncestor = null;
   let fixedBox = null;
+  let pushableFrame = null;
+  let pushableReserve = 0;
   const chain = [];
   for (;;) {
     const parent = byId.get(current.parentId);
     if (!parent?.box) break;
     chain.push(parent);
     const mode = modeOf(parent);
-    if (mode === 'HORIZONTAL') {
+    if (mode === 'HORIZONTAL' && current === node && isPushableHorizontalHugFrame(parent, byId)) {
+      const siblings = childrenOf(parent, byId);
+      const spacing = layoutOf(parent).itemSpacing ?? 0;
+      const otherSiblings = siblings.filter((s) => s.id !== node.id);
+      pushableFrame = parent;
+      pushableReserve = otherSiblings.reduce((sum, item) => sum + item.box.w, 0) + spacing * (siblings.length - 1);
+    } else if (mode === 'HORIZONTAL') {
       const siblings = childrenOf(parent, byId);
       const idx = siblings.findIndex((s) => s.id === current.id);
       if (idx >= 0) {
@@ -148,12 +181,20 @@ export function hugHorizontalCeiling(node, byId, { dividerScan = null } = {}) {
         for (let i = idx + 1; i < siblings.length; i++) {
           if (!FINITE(siblings[i].box?.x)) break;
           const edge = contentEdge(siblings[i], band, 'right');
-          if (edge != null) { rightBound = Math.min(rightBound, edge - MARGIN); break; }
+          if (edge != null) {
+            const rightGap = Math.max(0, edge - (node.box.x + node.box.w));
+            rightBound = Math.min(rightBound, edge - Math.min(MARGIN, rightGap));
+            break;
+          }
         }
         for (let i = idx - 1; i >= 0; i--) {
           if (!(FINITE(siblings[i].box?.x) && FINITE(siblings[i].box?.w))) break;
           const edge = contentEdge(siblings[i], band, 'left');
-          if (edge != null) { leftBound = Math.max(leftBound, edge + MARGIN); break; }
+          if (edge != null) {
+            const leftGap = Math.max(0, node.box.x - edge);
+            leftBound = Math.max(leftBound, edge + Math.min(MARGIN, leftGap));
+            break;
+          }
         }
       }
     }
@@ -172,10 +213,22 @@ export function hugHorizontalCeiling(node, byId, { dividerScan = null } = {}) {
   const fixedAbsX = fixedBox.x;
   if (nodeAbsX == null) return null;
   const offsetInFixed = nodeAbsX - fixedAbsX;
-  // 增长方向：自由容器内用节点自身 constraints.horizontal；auto-layout 父内
-  // 用父链最近一层的对齐（counterAxis 是垂直向，水平向看 HORIZONTAL 父的
-  // primaryAxis 或 VERTICAL 父的 counterAxis）。
-  const direction = growthDirection(node, chain);
+  // 增长方向：pushableFrame 存在时按整帧的约束/对齐判定，否则沿用节点父链方向。
+  const direction = (() => {
+    if (pushableFrame) {
+      const c = layoutOf(pushableFrame).constraints?.horizontal;
+      if (c === 'CENTER' || c === 'SCALE') return 'both';
+      if (c === 'RIGHT') return 'left';
+      if (c === 'LEFT') return 'right';
+      const a = layoutOf(pushableFrame).primaryAxisAlignItems;
+      if (a === 'CENTER') return 'both';
+      if (a === 'MAX') return 'left';
+      const t = node.text?.align;
+      if (t === 'CENTER') return 'both';
+      if (t === 'RIGHT') return 'left';
+    }
+    return growthDirection(node, chain);
+  })();
   // 可长上限（内容盒设计宽度）：
   // right：右边剩余 = fixedW - offsetInFixed - rightReserve
   // both（居中）：左右对称余地 = 2 × min(offsetInFixed - leftReserve, fixedW - offsetInFixed - nodeW - rightReserve) + nodeW
@@ -189,10 +242,13 @@ export function hugHorizontalCeiling(node, byId, { dividerScan = null } = {}) {
   if (dividerScan) {
     const imageNodes = [fixedAncestor, ...[...byId.values()].filter((n) => n.parentId === fixedAncestor.id || (n.ancestorIds ?? []).includes(fixedAncestor.id))]
       .filter((n) => ((n.style?.fills ?? []).some((fill) => fill?.type === 'IMAGE') || n.sliceExport != null || n.role === 'img'))
-      .filter((n) => Number.isFinite(n.box?.w) && Number.isFinite(fixedBox.w) && n.box.w >= fixedBox.w * 0.5);
+      .filter((n) => Number.isFinite(n.box?.w) && Number.isFinite(fixedBox.w) && n.box.w >= fixedBox.w * 0.5)
+      .filter((n) => overlapsYBand(n, node));
     const scan = imageNodes.flatMap((n) => dividerScan(n) ?? []);
     if (scan.length) {
-      const nodeCx = nodeAbsX + nodeW / 2;
+      const nodeCx = pushableFrame
+        ? pushableFrame.box.x + pushableFrame.box.w / 2
+        : nodeAbsX + nodeW / 2;
       for (const divider of scan) {
         if (!Number.isFinite(divider?.x)) continue;
         const dx = divider.x;
@@ -211,7 +267,18 @@ export function hugHorizontalCeiling(node, byId, { dividerScan = null } = {}) {
   // 增长方向语义：居中表示「可以向两边长」而非强制对称——静态导出没有 reflow，
   // 视觉居中由 box-grow 写 margin-left 时按中心钳制进包络来保持，允许非对称占用。
   let maxWidth;
-  if (direction === 'right') {
+  if (pushableFrame) {
+    let availFrameW;
+    if (direction === 'right') {
+      availFrameW = Math.max(0, rightEdge - pushableFrame.box.x);
+    } else if (direction === 'left') {
+      availFrameW = Math.max(0, (pushableFrame.box.x + pushableFrame.box.w) - leftEdge);
+    } else {
+      const frameCenter = pushableFrame.box.x + pushableFrame.box.w / 2;
+      availFrameW = 2 * Math.max(0, Math.min(frameCenter - leftEdge, rightEdge - frameCenter));
+    }
+    maxWidth = Math.max(0, availFrameW - pushableReserve);
+  } else if (direction === 'right') {
     maxWidth = rightEdge - nodeAbsX;
   } else if (direction === 'left') {
     maxWidth = nodeAbsRight - leftEdge;
@@ -232,6 +299,7 @@ export function hugHorizontalCeiling(node, byId, { dividerScan = null } = {}) {
     reservations: { left: Math.max(0, nodeAbsX - leftEdge), right: Math.max(0, rightEdge - nodeAbsRight) },
     envelope: { left: leftEdge, right: rightEdge, center: nodeAbsX + nodeW / 2, nodeX: nodeAbsX, nodeW },
     evidence: `HUG ceiling: fixed=${fixedAncestor.id}(${fixedBox.w}w) offset=${offsetInFixed.toFixed(1)} dir=${direction} maxW=${Math.max(0, maxWidth).toFixed(1)}`,
+    ...(pushableFrame ? { pushableFrameId: pushableFrame.id } : {}),
   };
 }
 
@@ -420,7 +488,8 @@ export function invisibleContainerCeiling(node, byId, { dividerScan = null } = {
     // 分隔线寄宿在边界容器内的 IMAGE 填充节点上（如 img/时间背景 是 grp/时间 的子节点），
     // 不只在边界节点自身。逐个扫描含 IMAGE 填充的后代，合并所有分隔线。
     const imageNodes = [fixedAncestor, ...[...byId.values()].filter((n) => n.parentId === fixedAncestor.id || (n.ancestorIds ?? []).includes(fixedAncestor.id))]
-      .filter((n) => ((n.style?.fills ?? []).some((fill) => fill?.type === 'IMAGE') || n.sliceExport != null || n.role === 'img'));
+      .filter((n) => ((n.style?.fills ?? []).some((fill) => fill?.type === 'IMAGE') || n.sliceExport != null || n.role === 'img'))
+      .filter((n) => overlapsYBand(n, node));
     // 只有覆盖边界条带大幅面的背景图才构成分隔边界：小装饰图（按钮纹理、角标）
     // 的固有纹理不是文本的横向边界（实证误报：移动端日历弹窗内 274×75 按钮纹理）。
     const scan = imageNodes
