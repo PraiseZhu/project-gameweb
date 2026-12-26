@@ -213,6 +213,29 @@ function sansVariableFont({ omitPostScript = false } = {}) {
   });
 }
 
+function customVariableFont({ family, axes, namedInstances, prefix = null, basePostScript = null, extraNames = [] }) {
+  const familyCompact = family.replace(/\s+/g, '');
+  const nameRecords = [
+    { nameID: 1, value: family },
+    { nameID: 16, value: family },
+    { nameID: 2, value: 'Regular' },
+    { nameID: 4, value: family + ' Regular' },
+    { nameID: 6, value: basePostScript ?? familyCompact + '-Regular' },
+    ...(prefix ? [{ nameID: 25, value: prefix }] : []),
+    ...extraNames,
+  ];
+  const instances = [];
+  namedInstances.forEach((entry, index) => {
+    const subfamilyNameID = 600 + index * 2;
+    const postScriptNameID = 601 + index * 2;
+    const subfamilyName = entry.subfamilyName;
+    const postScriptName = (prefix ?? familyCompact) + '-' + subfamilyName.replace(/\s+/g, '');
+    nameRecords.push(...instanceNames({ subfamilyNameID, postScriptNameID, subfamilyName, postScriptName }));
+    instances.push({ subfamilyNameID, postScriptNameID, coords: entry.coords });
+  });
+  return syntheticFont({ nameRecords, axes, instances });
+}
+
 function resourceFor(identity, weight) {
   return {
     alias: 'test-target-alias',
@@ -456,4 +479,147 @@ test('issue367: 非百位字重 550 与轴外越界字重 100 不触发最近邻
   const sans1000 = postscriptAliasesForResource({ identity: sans, weight: 1000 });
   assert.deepEqual(sans1000, ['Noto-Sans-KR']);
   assert.equal(sans1000.includes('Noto-Sans-KR-Black'), false);
+});
+
+// ---------- 4. 稀疏命名实例距离上限（<= 100）----------
+
+test('issue367: 稀疏 namedInstances 超过 100 距离不入最近邻候选', () => {
+  const axes = [{ tag: 'wght', min: 100, default: 400, max: 900 }];
+
+  // 仅 400 Regular + 900 Black，目标 600 距离分别 200 / 300，均不得放行。
+  const regularBlack = inspectFontBytes(customVariableFont({
+    family: 'Sparse Face',
+    prefix: 'SparseFace',
+    basePostScript: 'SparseFace-VF',
+    axes,
+    namedInstances: [
+      { coords: [400], subfamilyName: 'Regular' },
+      { coords: [900], subfamilyName: 'Black' },
+    ],
+  }));
+  const aliases600 = postscriptAliasesForResource({ identity: regularBlack, weight: 600 });
+  assert.deepEqual(aliases600, ['SparseFace-VF', 'Sparse-Face']);
+  for (const bad of ['SparseFace-Regular', 'SparseFace-Black', 'SparseFace',
+    'Sparse-Face-Regular', 'Sparse-Face-Black']) {
+    assert.equal(aliases600.includes(bad), false, '稀疏 400/900 字体目标 600 不得包含 ' + bad);
+  }
+
+  // 仅 100 Thin + 900 Black，目标 600 距离 500 / 300，不得放行 Black。
+  const thinBlack = inspectFontBytes(customVariableFont({
+    family: 'Sparse Thin Face',
+    prefix: 'SparseThinFace',
+    basePostScript: 'SparseThinFace-VF',
+    axes,
+    namedInstances: [
+      { coords: [100], subfamilyName: 'Thin' },
+      { coords: [900], subfamilyName: 'Black' },
+    ],
+  }));
+  const thinAliases600 = postscriptAliasesForResource({ identity: thinBlack, weight: 600 });
+  assert.deepEqual(thinAliases600, ['SparseThinFace-VF', 'Sparse-Thin-Face']);
+  assert.equal(thinAliases600.includes('SparseThinFace-Black'), false);
+  assert.equal(thinAliases600.includes('Sparse-Thin-Face-Black'), false);
+
+  // 仅 900 Black，目标 400 距离 500，不得放行 Black。
+  const onlyBlack = inspectFontBytes(customVariableFont({
+    family: 'Sparse Black Face',
+    prefix: 'SparseBlackFace',
+    basePostScript: 'SparseBlackFace-VF',
+    axes,
+    namedInstances: [{ coords: [900], subfamilyName: 'Black' }],
+  }));
+  const blackAliases400 = postscriptAliasesForResource({ identity: onlyBlack, weight: 400 });
+  assert.deepEqual(blackAliases400, ['SparseBlackFace-VF', 'Sparse-Black-Face']);
+  assert.equal(blackAliases400.includes('SparseBlackFace-Black'), false);
+});
+
+// ---------- 5. 多轴字体不传 axes 不得回退最近邻 ----------
+
+test('issue367: 多轴字体未传 axes 时不进入 wght-only 最近邻', () => {
+  const identity = inspectFontBytes(customVariableFont({
+    family: 'Multi Face',
+    prefix: 'MultiFace',
+    basePostScript: 'MultiFace-VF',
+    axes: [
+      { tag: 'wght', min: 100, default: 400, max: 900 },
+      { tag: 'wdth', min: 75, default: 100, max: 125 },
+    ],
+    namedInstances: [{ coords: [700, 100], subfamilyName: 'Bold' }],
+  }));
+  const aliases = postscriptAliasesForResource({ identity, weight: 600 });
+  assert.deepEqual(aliases, ['MultiFace-VF', 'Multi-Face']);
+  for (const bad of ['MultiFace-Bold', 'Multi-Face-Bold', 'MultiFace']) {
+    assert.equal(aliases.includes(bad), false, '多轴字体未传 axes 不得放行 ' + bad);
+  }
+});
+
+// ---------- 6. 畸形坐标与轴外越界坐标拒绝 ----------
+
+test('issue367: 畸形坐标 null/空串/负值越界均被拒绝，不生成实例别名', () => {
+  const baseIdentity = (namedInstances, axes = { wght: { min: 100, default: 400, max: 900 } }) => ({
+    variable: true,
+    family: 'Malformed Face',
+    postscript: 'MalformedFace-VF',
+    variationsPostscriptPrefix: 'MalformedFace',
+    axes,
+    namedInstances,
+  });
+  const expectNoInstanceAlias = (aliases) => {
+    assert.deepEqual(aliases, ['MalformedFace-VF', 'Malformed-Face']);
+  };
+
+  // coordinates.wght = null：旧实现 Number(null) === 0 会误命中 weight=0。
+  const zeroAxis = { wght: { min: 0, default: 0, max: 900 } };
+  expectNoInstanceAlias(postscriptAliasesForResource({
+    identity: baseIdentity([{ coordinates: { wght: null }, subfamilyName: 'Regular' }], zeroAxis),
+    weight: 0,
+  }));
+
+  // coordinates.wght = ''：旧实现 Number('') === 0 会误命中 weight=0。
+  expectNoInstanceAlias(postscriptAliasesForResource({
+    identity: baseIdentity([{ coordinates: { wght: '' }, subfamilyName: 'Regular' }], zeroAxis),
+    weight: 0,
+  }));
+
+  // coordsByTag.wght = -300：落在合法轴范围 [100,900] 外，即使 weight=-300 也不得命中。
+  expectNoInstanceAlias(postscriptAliasesForResource({
+    identity: baseIdentity([{ coordsByTag: { wght: -300 }, subfamilyName: 'Regular' }]),
+    weight: -300,
+  }));
+
+  // 轴外越界坐标：实例 wght=950 在 [100,900] 外，目标 900 距离 50 也不得触发最近邻。
+  const forged = baseIdentity([{
+    coordinates: { wght: 950 * 65536 },
+    coordsByTag: { wght: 950 },
+    subfamilyName: 'Black',
+  }]);
+  expectNoInstanceAlias(postscriptAliasesForResource({ identity: forged, weight: 900 }));
+});
+
+// ---------- 7. NotoSerifKR 800/900 严格断言 + Regular@700 畸形实例 ----------
+
+test('issue367: NotoSerifKR 800/900 放行自身字重且不含裸前缀/Regular', () => {
+  const identity = inspectFontBytes(serifVariableFont());
+  const aliases800 = postscriptAliasesForResource({ identity, weight: 800 });
+  assert.ok(aliases800.includes('NotoSerifKR-ExtraBold'));
+  assert.equal(aliases800.includes('NotoSerifKR'), false);
+  assert.equal(aliases800.includes('NotoSerifKR-Regular'), false);
+
+  const aliases900 = postscriptAliasesForResource({ identity, weight: 900 });
+  assert.ok(aliases900.includes('NotoSerifKR-Black'));
+  assert.equal(aliases900.includes('NotoSerifKR'), false);
+  assert.equal(aliases900.includes('NotoSerifKR-Regular'), false);
+});
+
+test('issue367: Regular@700 畸形命名实例不得追加裸前缀', () => {
+  const identity = inspectFontBytes(customVariableFont({
+    family: 'Broken Face',
+    prefix: 'BrokenFace',
+    basePostScript: 'BrokenFace-VF',
+    axes: [{ tag: 'wght', min: 200, default: 400, max: 900 }],
+    namedInstances: [{ coords: [700], subfamilyName: 'Regular' }],
+  }));
+  const aliases = postscriptAliasesForResource({ identity, weight: 700 });
+  assert.ok(aliases.includes('BrokenFace-Regular'), '精确命中的 700 实例仍返回带后缀别名');
+  assert.equal(aliases.includes('BrokenFace'), false, 'Regular@700 不得追加裸前缀');
 });
