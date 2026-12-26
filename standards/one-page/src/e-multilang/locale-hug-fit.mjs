@@ -90,13 +90,18 @@ export function isPushableHorizontalHugFrame(frame, byId) {
   if (frame?.type !== 'FRAME' || frame.role) return false;
   const layout = frame.layout ?? {};
   if (layout.layoutMode !== 'HORIZONTAL' || layout.layoutSizingHorizontal !== 'HUG') return false;
+  if (layout.layoutWrap === 'WRAP') return false;
+  const validBox = (box) => box && [box.x, box.y, box.w, box.h].every(FINITE) && box.w > 0 && box.h > 0;
+  if (!validBox(frame.box)) return false;
   if (isRotatedNode(frame, byId) || hasVisibleAppearance(frame)) return false;
   const siblings = childrenOf(frame, byId);
   if (siblings.length < 2) return false;
+  if (siblings.some((child) => child.layout?.layoutPositioning === 'ABSOLUTE')) return false;
   const textSiblings = siblings.filter((c) => c.type === 'TEXT' || c.role === 'copy');
   if (textSiblings.length !== 1) return false;
   const copy = textSiblings[0];
-  if (!isHugNode(copy, 'w')) return false;
+  if (!isHugNode(copy, 'w') || isRotatedNode(copy, byId)) return false;
+  if (!validBox(copy.box)) return false;
   for (const child of siblings) {
     if (child.id === copy.id) continue;
     if (child.type === 'TEXT' || child.role === 'copy') return false;

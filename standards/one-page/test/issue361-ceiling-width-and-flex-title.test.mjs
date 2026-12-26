@@ -210,6 +210,34 @@ test('issue #361 反例（严守门禁）：pushable 帧仍受外层可见兄弟
   assert.equal(cn.maxWidth, 1500 - (115 + 115 + 29 * 2), 'fixedAncestor 边界严格约束整帧');
 });
 
+test('issue #361 反例（P1-1）：旋转 copy / ABSOLUTE 子节点 / WRAP 帧 / 非法 box 均被 isPushableHorizontalHugFrame 拒绝', () => {
+  {
+    const { frame, byId } = makePushableTree();
+    byId.get('copy').rotation = 0.5;
+    assert.equal(isPushableHorizontalHugFrame(frame, byId), false, '旋转 copy 必须拒绝');
+  }
+  {
+    const { frame, byId } = makePushableTree();
+    byId.get('deco-l').layout = { layoutPositioning: 'ABSOLUTE' };
+    assert.equal(isPushableHorizontalHugFrame(frame, byId), false, 'ABSOLUTE 直接子节点必须拒绝');
+  }
+  {
+    const { frame, byId } = makePushableTree();
+    frame.layout.layoutWrap = 'WRAP';
+    assert.equal(isPushableHorizontalHugFrame(frame, byId), false, 'layoutWrap=WRAP 必须拒绝');
+  }
+  {
+    const { frame, byId } = makePushableTree();
+    byId.get('copy').box = { x: 1640, y: 115, w: 0, h: 70 };
+    assert.equal(isPushableHorizontalHugFrame(frame, byId), false, 'copy.box.w=0 必须拒绝');
+  }
+  {
+    const { frame, byId } = makePushableTree();
+    delete frame.box;
+    assert.equal(isPushableHorizontalHugFrame(frame, byId), false, 'frame.box 缺失必须拒绝');
+  }
+});
+
 // ── 4) mergedCeiling / planAdjustments 不缩盒 ─────────────────────────
 
 test('issue #361 正例：planAdjustments 无扩大空间跳过 step 0，不输出 <=1 的 box-grow 缩放比', () => {
@@ -309,12 +337,31 @@ function makePrepareFixture() {
     parentId: 'tight-parent', ancestorIds: ['tight-parent', 'sec'],
     box: { x: 308, y: 710, w: 100, h: 30 }, layout: {}, text: { characters: 'x' },
   };
-  const nodes = [sec, grp, decoL, decoR, frame, titleCopy, tightParent, tightCopy, tightSib];
+  // 紧贴容器的 pushable 行：maxWidth == box.w，mergedCeiling 删 out.w 后 maxCopyWidth 回退 box.w
+  const tightGrp = { id: 'tight-grp', name: 'tight-grp', type: 'FRAME', role: 'grp', scope: 'page',
+    parentId: 'sec', ancestorIds: ['sec'], box: { x: 0, y: 800, w: 460, h: 120 }, layout: {} };
+  const tightDecoL = { id: 'tight-push-deco-l', name: 'tight-push-deco-l', type: 'RECTANGLE', scope: 'page',
+    parentId: 'tight-frame', ancestorIds: ['tight-frame', 'tight-grp'], box: { x: 0, y: 820, w: 20, h: 20 }, layout: {} };
+  const tightDecoR = { id: 'tight-push-deco-r', name: 'tight-push-deco-r', type: 'RECTANGLE', scope: 'page',
+    parentId: 'tight-frame', ancestorIds: ['tight-frame', 'tight-grp'], box: { x: 440, y: 820, w: 20, h: 20 }, layout: {} };
+  const tightFrame = { id: 'tight-frame', name: 'tight-frame', type: 'FRAME', scope: 'page',
+    parentId: 'tight-grp', ancestorIds: ['tight-grp'], box: { x: 0, y: 820, w: 460, h: 80 },
+    layout: { layoutMode: 'HORIZONTAL', layoutSizingHorizontal: 'HUG', layoutSizingVertical: 'HUG',
+      itemSpacing: 8, primaryAxisAlignItems: 'CENTER' } };
+  const tightPushCopy = makeText('tight-push-copy', {
+    parentId: 'tight-frame', ancestorIds: ['tight-frame', 'tight-grp'], box: { x: 28, y: 835, w: 404, h: 40 },
+    parentBox: { x: 28, y: 835, w: 404, h: 40 }, pageBox: { x: 28, y: 835, w: 404, h: 40 },
+  });
+  const nodes = [sec, grp, decoL, decoR, frame, titleCopy, tightParent, tightCopy, tightSib,
+    tightGrp, tightDecoL, tightDecoR, tightFrame, tightPushCopy];
   const traces = [
     { end: 'pc', nodeId: 'title-copy', domId: 'copy-title', role: 'copy', module: 'sec', text: 'A' },
     { end: 'pc', nodeId: 'tight-copy', domId: 'copy-tight', role: 'copy', module: 'sec', text: 'A' },
     { end: 'pc', nodeId: 'deco-l', domId: 'img-deco-l', role: 'img', module: 'sec' },
     { end: 'pc', nodeId: 'deco-r', domId: 'img-deco-r', role: 'img', module: 'sec' },
+    { end: 'pc', nodeId: 'tight-push-copy', domId: 'copy-tight-push', role: 'copy', module: 'sec', text: 'A' },
+    { end: 'pc', nodeId: 'tight-push-deco-l', domId: 'img-tight-l', role: 'img', module: 'sec' },
+    { end: 'pc', nodeId: 'tight-push-deco-r', domId: 'img-tight-r', role: 'img', module: 'sec' },
   ];
   const inventory = { nodes, relations: [], attachments: {} };
   const fonts = {
@@ -358,10 +405,18 @@ test('issue #361 正例：mergedCeiling 无扩大余量删 out.w，horizontal-hu
   assert.equal(titleRow.flexPushRow, true, 'horizontal-hug-row 内文案必须标 flexPushRow');
   assert.equal(titleRow.flexAuto, undefined, '绝不能给 horizontal-hug-row 打 flexAuto');
   assert.equal(tightRow.ceiling?.w, undefined, '无扩大余量时 mergedCeiling 必须删除 out.w 回退原设计盒宽');
+  const tightPushRow = byDom.get('copy-tight-push');
+  assert.ok(tightPushRow);
+  assert.equal(tightPushRow.ceiling?.w, undefined, 'pushable 紧贴行无扩大余量也删 out.w');
   const frame = locale.flexFrames?.find((item) => item.kind === 'horizontal-hug-row' && item.frameId === 'frame-pc');
   assert.ok(frame, '应收集到 horizontal-hug-row 帧');
   assert.equal(frame.maxCopyWidth, 3552, 'maxCopyWidth 来自 copy row.ceiling.w');
   assert.deepEqual(frame.childDomIds, ['img-deco-l', 'copy-title', 'img-deco-r'], '子节点按 box.x 升序');
+  const tightPushFrame = locale.flexFrames?.find((item) => item.kind === 'horizontal-hug-row' && item.frameId === 'tight-frame');
+  assert.ok(tightPushFrame, '应收集到紧贴 pushable 帧');
+  assert.equal(tightPushFrame.maxCopyWidth, 404, 'ceiling.w 缺失时 maxCopyWidth 回退 row.box.w');
+  assert.equal(tightPushRow.flexPushRow, true);
+  assert.equal(tightPushRow.flexAuto, undefined);
 });
 
 test('issue #361 正例：collectHorizontalHugFlexFrames 解析 switch 面板 -panel-<hash> domId，缺 domId/hidden 跳过', () => {
@@ -398,13 +453,15 @@ test('issue #361 正例：collectHorizontalHugFlexFrames 解析 switch 面板 -p
   assert.equal(flexFrameClassName('I123:1;frame'), 'flex-frame-I123_1_frame');
   const [record] = frames;
   const rules = flexFrameRules('en', { ...record, maxCopyWidth: 3552 });
-  const wrapper = rules.find((rule) => rule.includes('.flex-frame.' + flexFrameClassName('frame')));
+  const cls = flexFrameClassName('frame', 'pc');
+  assert.equal(record.className, cls);
+  const wrapper = rules.find((rule) => rule.includes('.flex-frame.' + cls));
   assert.ok(wrapper, 'wrapper 规则存在');
   assert.ok(wrapper.includes('display:flex'));
   assert.ok(wrapper.includes('flex-direction:row'));
   assert.ok(wrapper.includes('align-items:flex-start'), '未指定 counterAxis 时默认 flex-start');
   const centeredRules = flexFrameRules('en', { ...record, counterAxisAlignItems: 'CENTER', maxCopyWidth: 3552 });
-  assert.ok(centeredRules.some((rule) => rule.includes('.flex-frame.' + flexFrameClassName('frame'))
+  assert.ok(centeredRules.some((rule) => rule.includes('.flex-frame.' + cls)
     && rule.includes('align-items:center')), 'counterAxisAlignItems=CENTER → align-items:center');
   assert.ok(wrapper.includes('gap:0.145rem'), 'spacing 29/200');
   assert.ok(wrapper.includes('width:max-content'));
@@ -415,10 +472,101 @@ test('issue #361 正例：collectHorizontalHugFlexFrames 解析 switch 面板 -p
   assert.ok(textRule.includes('flex:0 1 auto'));
   assert.ok(textRule.includes('min-width:var(--width)'));
   assert.ok(textRule.includes('width:max-content'));
+  assert.ok(textRule.includes('min-height:var(--height)'), '文本子节点保留设计最小高');
+  assert.ok(textRule.includes('height:auto'), 'semantic-wrap 折行时高度自然增长');
   assert.ok(textRule.includes('max-width:17.76rem'), 'maxCopyWidth 3552/200');
   assert.equal(textRule.includes('white-space:pre-wrap'), false, '严禁在行规则预写 pre-wrap');
   const decoRule = rules.find((rule) => rule.includes('#img-deco-l-panel-' + panelHash));
   assert.ok(decoRule.includes('flex:0 0 auto'));
+});
+
+test('issue #361 正例（P1-2）：switch 面板无 role COMPONENT 变体根优先于外层 COMPONENT_SET 成为 grpBox', () => {
+  const { text, frame, byId } = makePushableTree();
+  const compSet = { id: 'comp-set', type: 'COMPONENT_SET', role: 'switch', parentId: null,
+    box: { x: 0, y: 0, w: 3840, h: 1000 }, layout: {} };
+  const variantRoot = { id: 'variant-root', type: 'COMPONENT', parentId: 'comp-set', ancestorIds: ['comp-set'],
+    box: { x: 10, y: 20, w: 500, h: 100 }, layout: {} };
+  byId.set('comp-set', compSet);
+  byId.set('variant-root', variantRoot);
+  frame.parentId = 'variant-root';
+  frame.ancestorIds = ['comp-set', 'variant-root'];
+  const metaNodes = [
+    { end: 'pc', nodeId: 'deco-l', domId: 'img-deco-l' },
+    { end: 'pc', nodeId: 'copy', domId: 'copy-title' },
+    { end: 'pc', nodeId: 'deco-r', domId: 'img-deco-r' },
+  ];
+  const frames = collectHorizontalHugFlexFrames({ end: 'pc', byId, metaNodes });
+  assert.equal(frames.length, 1);
+  assert.deepEqual(frames[0].grpBox, variantRoot.box, 'grpBox 必须取无 role 的 COMPONENT 变体根');
+  const missingVariantBox = collectHorizontalHugFlexFrames({ end: 'pc', byId, metaNodes });
+  assert.deepEqual(missingVariantBox[0].grpBox, variantRoot.box);
+});
+
+test('issue #361 正例（P2-3）：plain+suffixed trace 优先 suffixed，pc/mobile 同 frameId class 隔离，I...;... 帧保留', () => {
+  const { text, frame, byId } = makePushableTree();
+  const hash = '0123456789abcdef';
+  const metaNodes = [
+    { end: 'pc', nodeId: 'deco-l', domId: 'img-deco-l' },
+    { end: 'pc', nodeId: 'deco-l', domId: 'img-deco-l-copy-' + hash },
+    { end: 'pc', nodeId: 'copy', domId: 'copy-title' },
+    { end: 'pc', nodeId: 'copy', domId: 'copy-title-copy-' + hash },
+    { end: 'pc', nodeId: 'deco-r', domId: 'img-deco-r' },
+    { end: 'pc', nodeId: 'deco-r', domId: 'img-deco-r-copy-' + hash },
+  ];
+  const pcFrames = collectHorizontalHugFlexFrames({ end: 'pc', byId, metaNodes });
+  assert.equal(pcFrames.length, 1);
+  assert.deepEqual(pcFrames[0].childDomIds, [
+    'img-deco-l-copy-' + hash,
+    'copy-title-copy-' + hash,
+    'img-deco-r-copy-' + hash,
+  ], '同 nodeId 的 plain 与 suffixed trace 并存时优先 suffixed');
+  const mobileFrames = collectHorizontalHugFlexFrames({ end: 'mobile', byId, metaNodes: metaNodes.map((t) => ({ ...t, end: 'mobile' })) });
+  assert.equal(mobileFrames.length, 1);
+  assert.notEqual(pcFrames[0].className, mobileFrames[0].className, 'pc/mobile 同 frameId 必须生成独立 class');
+  assert.equal(flexFrameClassName('frame', 'pc'), 'flex-frame-pc-frame');
+  assert.equal(flexFrameClassName('frame', 'mobile'), 'flex-frame-mobile-frame');
+  const pcRule = flexFrameRules('en', { ...pcFrames[0], maxCopyWidth: 3552 })
+    .find((rule) => rule.includes('.flex-frame-pc-frame{'));
+  const mobileRule = flexFrameRules('en', { ...mobileFrames[0], maxCopyWidth: 404 })
+    .find((rule) => rule.includes('.flex-frame-mobile-frame{'));
+  assert.ok(pcRule && mobileRule, '两端 wrapper 规则 class 不同，互不覆盖');
+
+  // 实例内 I...;... 帧必须保留支持
+  const inst = makePushableTree();
+  const oldId = 'frame';
+  const newId = 'I123:1;frame';
+  for (const [key, value] of [...inst.byId]) {
+    if (value.id === oldId) {
+      inst.byId.delete(key);
+      value.id = newId;
+      inst.byId.set(newId, value);
+    }
+    if (value.parentId === oldId) value.parentId = newId;
+    if (Array.isArray(value.ancestorIds)) value.ancestorIds = value.ancestorIds.map((id) => (id === oldId ? newId : id));
+  }
+  const instFrames = collectHorizontalHugFlexFrames({
+    end: 'pc', byId: inst.byId,
+    metaNodes: metaNodes.filter((t) => t.end === 'pc').map((t) => ({ ...t,
+      nodeId: t.nodeId === 'copy' ? 'copy' : t.nodeId })),
+  });
+  assert.equal(instFrames.length, 1, '实例内 I...;... 帧不得被排除');
+  assert.equal(instFrames[0].frameId, newId);
+  assert.equal(instFrames[0].className, 'flex-frame-pc-I123_1_frame');
+});
+
+test('issue #361 正例（P1-2）：frame 自身或祖先在 hiddenNodeKeys 中时整帧跳过', () => {
+  const { text, frame, byId } = makePushableTree();
+  const metaNodes = [
+    { end: 'pc', nodeId: 'deco-l', domId: 'img-deco-l' },
+    { end: 'pc', nodeId: 'copy', domId: 'copy-title' },
+    { end: 'pc', nodeId: 'deco-r', domId: 'img-deco-r' },
+  ];
+  assert.equal(collectHorizontalHugFlexFrames({
+    end: 'pc', byId, metaNodes, hiddenNodeKeys: new Set(['pc:frame']),
+  }).length, 0, 'frame 自身隐藏必须跳过');
+  assert.equal(collectHorizontalHugFlexFrames({
+    end: 'pc', byId, metaNodes, hiddenNodeKeys: new Set(['pc:grp']),
+  }).length, 0, '祖先隐藏必须跳过');
 });
 
 // ── 6) 隔离 Chromium 正反例 ───────────────────────────────────────────
@@ -478,7 +626,7 @@ function buildHugRowFixture({
       + `line-height:1.1;color:#000;white-space:pre-wrap;overflow-wrap:normal;text-align:center}`,
     ...rules,
   ].join('\n');
-  const wrapperClass = 'flex-frame ' + flexFrameClassName('frame');
+  const wrapperClass = 'flex-frame ' + frameRecord.className;
   const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -490,7 +638,7 @@ function buildHugRowFixture({
 <div data-device="${end}">
 <section class="screen is-current" data-screen="s1" id="s1">
   <div class="grp">
-    <div class="${wrapperClass}" data-flex-frame="frame">
+    <div class="${wrapperClass}" data-flex-frame="${end}-frame">
       <div id="img-deco-l" class="module img-deco-l"></div>
       <p id="copy-title" class="module copy">${text}</p>
       <div id="img-deco-r" class="module img-deco-r"></div>

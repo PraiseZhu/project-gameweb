@@ -10,8 +10,9 @@ import { scopeNodes } from '../inventory-walk.mjs';
 
 const FINITE = (v) => Number.isFinite(v);
 
-export function flexFrameClassName(frameId) {
-  return 'flex-frame-' + String(frameId).replace(/[^a-zA-Z0-9_-]/g, '_');
+export function flexFrameClassName(frameId, end = null) {
+  const clean = 'flex-frame-' + String(frameId).replace(/[^a-zA-Z0-9_-]/g, '_');
+  return end ? 'flex-frame-' + String(end).replace(/[^a-zA-Z0-9_-]/g, '_') + '-' + String(frameId).replace(/[^a-zA-Z0-9_-]/g, '_') : clean;
 }
 
 const LAYOUT_MODES = new Set(['VERTICAL', 'HORIZONTAL']);
@@ -79,12 +80,13 @@ export function collectHorizontalHugFlexFrames({ end, byId, metaNodes, excludeFr
   const nodes = byId instanceof Map ? [...byId.values()] : scopeNodes(byId);
   const lookup = byId instanceof Map ? byId : new Map(nodes.map((node) => [node.id, node]));
   const domIdByKey = new Map();
+  const SUFFIX_RE = /-[a-z]+-[0-9a-f]{16}$/;
   for (const trace of metaNodes ?? []) {
     if (!trace?.end || !trace?.nodeId || !trace?.domId) continue;
     const key = trace.end + ':' + trace.nodeId;
     const prev = domIdByKey.get(key);
-    // switch 面板渲染的 DOM id 末尾带 -panel-<16hex> 后缀；重复 trace 时优先取带后缀的。
-    if (!prev || (!/-panel-[0-9a-f]{16}$/.test(prev) && /-panel-[0-9a-f]{16}$/.test(trace.domId))) {
+    // 面板/嵌套变体渲染的 DOM id 末尾带 -<role>-<16hex> 后缀；同 nodeId 的 plain 与 suffixed trace 并存时优先 suffixed。
+    if (!prev || (!SUFFIX_RE.test(prev) && SUFFIX_RE.test(trace.domId))) {
       domIdByKey.set(key, trace.domId);
     }
   }
@@ -102,8 +104,11 @@ export function collectHorizontalHugFlexFrames({ end, byId, metaNodes, excludeFr
     return 'right';
   };
   const out = [];
+  const validBox = (box) => box && [box.x, box.y, box.w, box.h].every(FINITE);
   for (const node of nodes) {
     if (!node || excludeFrameIds.has(node.id)) continue;
+    if (hiddenNodeKeys.has(end + ':' + node.id)) continue;
+    if ((node.ancestorIds ?? []).some((id) => hiddenNodeKeys.has(end + ':' + id))) continue;
     if (!isPushableHorizontalHugFrame(node, lookup)) continue;
     const directChildren = nodes.filter((item) => item.parentId === node.id)
       .sort((a, b) => (FINITE(a.box?.x) ? a.box.x : 0) - (FINITE(b.box?.x) ? b.box.x : 0));
@@ -117,16 +122,17 @@ export function collectHorizontalHugFlexFrames({ end, byId, metaNodes, excludeFr
     }
     if (missing) continue;
     const reversed = [...(node.ancestorIds ?? [])].reverse().map((id) => lookup.get(id));
-    let grpAncestor = reversed.find((ancestor) => ancestor && ancestor.role && ancestor.box
-      && [ancestor.box.x, ancestor.box.y, ancestor.box.w, ancestor.box.h].every(FINITE)) ?? null;
-    if (!grpAncestor?.box) {
+    let grpAncestor = reversed.find((ancestor) => ancestor && validBox(ancestor.box)
+      && (ancestor.type === 'COMPONENT' || (ancestor.role && ancestor.type !== 'COMPONENT_SET'))) ?? null;
+    if (!grpAncestor) {
       const parent = lookup.get(node.parentId);
-      if (parent?.box) grpAncestor = parent;
+      if (parent && validBox(parent.box)) grpAncestor = parent;
     }
     if (!grpAncestor?.box) continue;
     const copyChild = directChildren.find((c) => c.type === 'TEXT' || c.role === 'copy');
     out.push({
       kind: 'horizontal-hug-row',
+      className: flexFrameClassName(node.id, end),
       frameId: node.id,
       end,
       layoutMode: node.layout.layoutMode,
@@ -163,9 +169,9 @@ const rem = (designPx) => (designPx / 200).toFixed(6).replace(/0+$/, '').replace
  */
 export function flexFrameRules(tag, frame) {
   const rules = [];
-  const cls = flexFrameClassName(frame.frameId);
   const { box, grpBox } = frame;
   if (frame.kind === 'horizontal-hug-row') {
+    const cls = frame.className ?? flexFrameClassName(frame.frameId, frame.end);
     const alignItems = frame.counterAxisAlignItems === 'CENTER' ? 'center'
       : frame.counterAxisAlignItems === 'MAX' ? 'flex-end' : 'flex-start';
     const wrapper = [
@@ -197,7 +203,7 @@ export function flexFrameRules(tag, frame) {
     for (const child of frame.children ?? []) {
       const parts = ['margin-left:0', 'margin-top:0', 'margin-bottom:0', 'grid-area:auto'];
       if (child.text) {
-        parts.push('flex:0 1 auto', 'min-width:var(--width)', 'width:max-content');
+        parts.push('flex:0 1 auto', 'min-width:var(--width)', 'width:max-content', 'min-height:var(--height)', 'height:auto');
         if (Number.isFinite(frame.maxCopyWidth) && frame.maxCopyWidth > 0) {
           parts.push('max-width:' + rem(frame.maxCopyWidth));
         }
@@ -208,6 +214,7 @@ export function flexFrameRules(tag, frame) {
     }
     return rules;
   }
+  const cls = flexFrameClassName(frame.frameId);
   // HUG frame 不冻结稿宽（2026-12-18 kr 手机端预约弹窗实证）：稿上 HUG 宽度是
   // Figma 字体下的内容宽快照，浏览器字体度量天然偏差几个像素——冻结稿宽 +
   // FILL 子文本 flex 收缩 = 原文也强制换行折行重叠（稿上明明是单行）。

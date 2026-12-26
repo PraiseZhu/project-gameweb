@@ -681,7 +681,8 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
       const copyChild = (frame.children ?? []).find((child) => child.text);
       if (!copyChild) continue;
       const copyRow = rows.find((row) => row.end === frame.end && row.nodeId === copyChild.id);
-      if (Number.isFinite(copyRow?.ceiling?.w)) frame.maxCopyWidth = copyRow.ceiling.w;
+      const maxCopyWidth = copyRow?.ceiling?.w ?? copyRow?.box?.w;
+      if (Number.isFinite(maxCopyWidth) && maxCopyWidth > 0) frame.maxCopyWidth = maxCopyWidth;
     }
     for (const row of rows) {
       const node = byEnd[row.end]?.get(row.nodeId);
@@ -837,13 +838,17 @@ export async function localeHtml(page, source, { tag, lang, rows, images, exclud
       if (!ids.length) continue;
       const els = ids.map((id) => anchors(id)[0] ?? null);
       const hugRow = frame.kind === 'horizontal-hug-row';
+      const cleanClass = hugRow
+        ? (frame.className ?? 'flex-frame-' + String(frame.end ?? '').replace(/[^a-zA-Z0-9_-]/g, '_') + '-' + String(frame.frameId).replace(/[^a-zA-Z0-9_-]/g, '_'))
+        : 'flex-frame-' + String(frame.frameId).replace(/[^a-zA-Z0-9_-]/g, '_');
+      const frameData = hugRow ? String(frame.end ?? '') + '-' + String(frame.frameId) : String(frame.frameId);
       if (hugRow) {
         if (els.some((el) => !el)) continue;
         const parent = els[0].parentElement;
         if (!parent || els.some((el) => el.parentElement !== parent)) continue;
         const wrapper = doc.createElement('div');
-        wrapper.setAttribute('data-flex-frame', String(frame.frameId));
-        wrapper.setAttribute('class', 'flex-frame ' + 'flex-frame-' + String(frame.frameId).replace(/[^a-zA-Z0-9_-]/g, '_'));
+        wrapper.setAttribute('data-flex-frame', frameData);
+        wrapper.setAttribute('class', 'flex-frame ' + cleanClass);
         parent.insertBefore(wrapper, els[0]);
         for (const el of els) wrapper.appendChild(el);
         continue;
@@ -853,8 +858,8 @@ export async function localeHtml(page, source, { tag, lang, rows, images, exclud
       const parent = first.parentElement;
       if (!parent) continue;
       const wrapper = doc.createElement('div');
-      wrapper.setAttribute('data-flex-frame', String(frame.frameId));
-      wrapper.setAttribute('class', 'flex-frame ' + 'flex-frame-' + String(frame.frameId).replace(/[^a-zA-Z0-9_-]/g, '_'));
+      wrapper.setAttribute('data-flex-frame', frameData);
+      wrapper.setAttribute('class', 'flex-frame ' + cleanClass);
       parent.insertBefore(wrapper, first);
       for (const el of els) {
         if (el && el.parentElement === parent) wrapper.appendChild(el);
