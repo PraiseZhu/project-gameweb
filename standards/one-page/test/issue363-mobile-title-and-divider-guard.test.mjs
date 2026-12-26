@@ -1,11 +1,15 @@
 // issue #363 回归：
-// 1) 手机端居中装饰标题（180° 镜像装饰兄弟）不再被 isRotatedNode 误拒，
-//    HUG 外扩逻辑可收集 page 级与 switch 面板 -panel-<16hex> 帧；
-// 2) 旋转门禁仍严格：非文本兄弟 45/30/90°、缩放、错切、NaN、奇异矩阵，
-//    以及 copy/frame/祖先带 180° 旋转均拒绝；
-// 3) dividerScan 边界边距不侵入节点自身盒区（近缘按实际 gap 钳制），
-//    严格落在盒区内部的纹理线忽略；
-// 4) gap >= 16 的真实外部列分隔线仍严格扣满 16px（含 pushableFrame 两种情形）。
+// A 组：
+// 1) 手机端居中装饰标题（180° 镜像装饰兄弟）放行 pushable，maxWidth=610，
+//    collectHorizontalHugFlexFrames 收集 page 级与 switch 面板 -panel-<16hex> 帧，
+//    flexFrameRules 生成 row/居中规则与 3 个子元素规则；
+// 2) 旋转与畸形兄弟门禁仍严格：45/30/90/270°、缩放、错切、NaN/Infinity、奇异矩阵、
+//    copy/frame/祖先 180°、非文本容器内嵌文本后代、祖先链旋转均拒绝；
+// B 组：
+// 3) role=btn 容器（btn/赛季福利 内 img/奖品 礼盒装饰图）不参与列分隔线扫描，
+//    invisibleContainerCeiling / hugHorizontalCeiling 均不调用 dividerScan；
+// 4) 非按钮（role=grp）真实列分隔线仍严格按 dx ± 16 收紧边界，
+//    含偏心盒内分隔线（x:230 对 box.x=100,w=200 收紧到 214），pushableFrame 同理。
 // 夹具均为通用合成数据，不引用生产目录或真实项目数据。
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -14,7 +18,10 @@ import {
   invisibleContainerCeiling,
   isPushableHorizontalHugFrame,
 } from '../src/e-multilang/locale-hug-fit.mjs';
-import { collectHorizontalHugFlexFrames } from '../src/e-multilang/locale-flex-frames.mjs';
+import {
+  collectHorizontalHugFlexFrames,
+  flexFrameRules,
+} from '../src/e-multilang/locale-flex-frames.mjs';
 
 // ── 公共夹具：手机端居中装饰标题（750 宽） ─────────────────────────────
 
@@ -41,7 +48,7 @@ function makeMobileTitleTree() {
   return { sec, grpTitle, frame, decoL, copy, decoR, byId: new Map(nodes.map((n) => [n.id, n])) };
 }
 
-// ── 1) 正例：180° 镜像装饰兄弟 ─────────────────────────────────────────
+// ── A 组：正例 ──────────────────────────────────────────────────────────
 
 test('issue #363 正例：180° 镜像装饰兄弟允许 pushable，手机端标题 maxWidth=610', () => {
   const { frame, copy, byId } = makeMobileTitleTree();
@@ -67,7 +74,7 @@ test('issue #363 正例：relativeTransform 水平/垂直/180° 翻转均判 tru
   }
 });
 
-test('issue #363 正例：collectHorizontalHugFlexFrames 收集 page 级与 switch 面板手机端装饰标题帧', () => {
+test('issue #363 正例：collectHorizontalHugFlexFrames 收集 page 级与 switch 面板手机端装饰标题帧并生成规则', () => {
   const { byId } = makeMobileTitleTree();
   const plainMeta = [
     { end: 'mobile', nodeId: 'deco-l', domId: 'img-deco-l' },
@@ -94,32 +101,62 @@ test('issue #363 正例：collectHorizontalHugFlexFrames 收集 page 级与 swit
     'copy-title-panel-' + panelHash,
     'img-deco-r-panel-' + panelHash,
   ]);
+
+  // flexFrameRules 生成 row flex 居中规则与三个子元素规则
+  const rules = flexFrameRules('en', pageFrames[0]);
+  const wrapper = rules.find((rule) => rule.includes('.flex-frame.mobile-frame-mobile-title{')
+    || rule.includes('.flex-frame-mobile-frame-mobile-title{'));
+  assert.ok(wrapper, 'wrapper 规则存在');
+  assert.ok(wrapper.includes('display:flex'));
+  assert.ok(wrapper.includes('flex-direction:row'));
+  assert.ok(wrapper.includes('justify-self:center'));
+  for (const domId of ['img-deco-l', 'copy-title', 'img-deco-r']) {
+    assert.ok(rules.some((rule) => rule.includes('#' + domId)), '缺少子元素规则：' + domId);
+  }
 });
 
-// ── 2) 反例：严守旋转门禁 ──────────────────────────────────────────────
+// ── A 组：反例（严守门禁） ──────────────────────────────────────────────
 
-test('issue #363 反例：非文本兄弟 45°/30°/90°、缩放、错切、NaN、奇异矩阵均拒绝', () => {
-  for (const rotation of [Math.PI / 4, Math.PI / 6, Math.PI / 2]) {
+test('issue #363 反例：非文本兄弟旋转/缩放/错切/非有限/奇异矩阵均拒绝', () => {
+  for (const rotation of [Math.PI / 4, Math.PI / 6, Math.PI / 2, -Math.PI / 2]) {
     const { frame, decoR, byId } = makeMobileTitleTree();
     decoR.rotation = rotation;
     assert.equal(isPushableHorizontalHugFrame(frame, byId), false,
       '非文本兄弟旋转 ' + rotation + ' 必须拒绝');
   }
-  const cases = [
-    { label: '缩放', relativeTransform: [[2, 0, 0], [0, 1, 0]] },
-    { label: '错切', relativeTransform: [[1, 0.5, 0], [0, 1, 0]] },
-    { label: '奇异', relativeTransform: [[0, 0, 0], [0, 0, 0]] },
-  ];
-  for (const { label, relativeTransform } of cases) {
+  {
     const { frame, decoR, byId } = makeMobileTitleTree();
     delete decoR.rotation;
-    decoR.relativeTransform = relativeTransform;
-    assert.equal(isPushableHorizontalHugFrame(frame, byId), false, label + '矩阵必须拒绝（fail-closed）');
+    decoR.relativeTransform = [[2, 0, 0], [0, 1, 0]];
+    assert.equal(isPushableHorizontalHugFrame(frame, byId), false, '缩放矩阵必须拒绝');
+  }
+  {
+    const { frame, decoR, byId } = makeMobileTitleTree();
+    delete decoR.rotation;
+    decoR.relativeTransform = [[1, 0.5, 0], [0, 1, 0]];
+    assert.equal(isPushableHorizontalHugFrame(frame, byId), false, '错切矩阵必须拒绝');
+  }
+  {
+    const { frame, decoR, byId } = makeMobileTitleTree();
+    delete decoR.rotation;
+    decoR.relativeTransform = [[0, 0, 0], [0, 0, 0]];
+    assert.equal(isPushableHorizontalHugFrame(frame, byId), false, '奇异矩阵必须拒绝（fail-closed）');
   }
   {
     const { frame, decoR, byId } = makeMobileTitleTree();
     decoR.rotation = NaN;
     assert.equal(isPushableHorizontalHugFrame(frame, byId), false, 'NaN rotation 必须拒绝（fail-closed）');
+  }
+  {
+    const { frame, decoR, byId } = makeMobileTitleTree();
+    decoR.rotation = Infinity;
+    assert.equal(isPushableHorizontalHugFrame(frame, byId), false, 'Infinity rotation 必须拒绝（fail-closed）');
+  }
+  {
+    const { frame, decoR, byId } = makeMobileTitleTree();
+    delete decoR.rotation;
+    decoR.relativeTransform = [[1, NaN, 0], [0, 1, 0]];
+    assert.equal(isPushableHorizontalHugFrame(frame, byId), false, 'relativeTransform 含 NaN 必须拒绝（fail-closed）');
   }
 });
 
@@ -141,92 +178,118 @@ test('issue #363 反例：copy 自身 180° 旋转、frame 自身或祖先 180°
   }
 });
 
-// ── 3) 正例：dividerScan 近缘钳制与盒内忽略 ────────────────────────────
+test('issue #363 P3 反例：非文本容器内嵌文本后代或畸形 ancestorIds 旋转均拒绝', () => {
+  for (const rotation of [0, Math.PI]) {
+    const { frame, decoR, byId } = makeMobileTitleTree();
+    decoR.type = 'FRAME';
+    decoR.rotation = rotation;
+    const textChild = { id: 'deco-text', type: 'TEXT', parentId: 'deco-r',
+      box: { x: 483, y: 60, w: 54, h: 11 }, layout: {}, text: { characters: 'x' } };
+    byId.set('deco-text', textChild);
+    assert.equal(isPushableHorizontalHugFrame(frame, byId), false,
+      '含 TEXT 后代的非文本兄弟必须拒绝（rotation=' + rotation + '）');
+  }
+  {
+    const { frame, decoR, byId } = makeMobileTitleTree();
+    const rotAnc = { id: 'rot-anc', type: 'FRAME', rotation: Math.PI, box: { x: 0, y: 0, w: 10, h: 10 }, layout: {} };
+    byId.set('rot-anc', rotAnc);
+    decoR.ancestorIds = ['rot-anc'];
+    assert.equal(isPushableHorizontalHugFrame(frame, byId), false,
+      '非文本兄弟 ancestorIds 指向旋转祖先必须拒绝');
+  }
+});
 
-function makeBtnDividerTree() {
-  const copy = { id: 'copy-8cb0eca6ec19e91b', type: 'TEXT', role: 'copy', parentId: 'btn-season',
+// ── B 组：btn 容器排除纹理扫描（真实生产几何 copy-8cb0eca6ec19e91b） ──
+
+function makeBtnDividerTree({ containerRole = 'btn', textAlign = 'CENTER' } = {}) {
+  const container = {
+    id: 'btn-season', name: 'btn/赛季福利', type: 'FRAME', role: containerRole, parentId: 'grp',
+    box: { x: 35551, y: 2263, w: 170, h: 166.0648 }, layout: {},
+    style: { fills: [{ type: 'SOLID', visible: true, color: { r: 1, g: 0, b: 0 } }] },
+  };
+  const prize = {
+    id: 'img-prize', name: 'img/奖品', type: 'RECTANGLE', role: 'img', parentId: 'btn-season',
+    box: { x: 35525.03, y: 2252.77, w: 222.32, h: 186.59 }, layout: {},
+  };
+  const copy = {
+    id: 'copy-8cb0eca6ec19e91b', type: 'TEXT', role: 'copy', parentId: 'btn-season',
+    ancestorIds: ['btn-season'],
     box: { x: 35560.45, y: 2384.99, w: 149.54, h: 23.61 },
-    layout: { layoutSizingHorizontal: 'FIXED', layoutSizingVertical: 'HUG' }, text: { align: 'LEFT' } };
-  const btn = { id: 'btn-season', type: 'FRAME', role: 'btn', parentId: 'grp',
-    box: { x: 35551, y: 2384.99, w: 170, h: 23.61 },
-    layout: {}, style: { fills: [{ type: 'SOLID', visible: true, color: { r: 1, g: 0, b: 0 } }] } };
-  const prize = { id: 'img-prize', type: 'RECTANGLE', role: 'img', parentId: 'btn-season',
-    box: { x: 35560.03, y: 2384.99, w: 100, h: 23.61 }, layout: {} };
-  const grp = { id: 'grp', type: 'FRAME', role: 'grp', parentId: null,
+    layout: { layoutSizingHorizontal: 'FIXED', layoutSizingVertical: 'HUG' },
+    text: { align: textAlign },
+  };
+  const grp = { id: 'grp', type: 'FRAME', role: 'grp', parentId: 'sec',
     box: { x: 0, y: 0, w: 750, h: 5000 }, layout: {} };
-  const byId = new Map([copy, btn, prize, grp].map((n) => [n.id, n]));
-  return { copy, btn, prize, grp, byId };
+  const sec = { id: 'sec', type: 'FRAME', parentId: null, box: { x: 0, y: 0, w: 750, h: 5000 },
+    layout: { layoutSizingHorizontal: 'FIXED', layoutSizingVertical: 'FIXED' } };
+  return { container, prize, copy, grp, sec, byId: new Map([container, prize, copy, grp, sec].map((n) => [n.id, n])) };
 }
 
-test('issue #363 正例：divider 距左缘 0.42px 时按实际 gap 钳制，不侵入节点盒区', () => {
-  const { copy, byId } = makeBtnDividerTree();
-  const scan = (n) => (n.id === 'img-prize' ? [{ x: 35560.03, width: 2, deviation: 150 }] : null);
+test('issue #363 B 正例：role=btn 不扫描礼盒图纹理，不压缩标题宽度与高度', () => {
+  const { copy, byId } = makeBtnDividerTree({ containerRole: 'btn', textAlign: 'CENTER' });
+  let scanned = false;
+  const scan = () => {
+    scanned = true;
+    return [{ x: 35560.03, width: 1, deviation: 70.5 }];
+  };
   const c = invisibleContainerCeiling(copy, byId, { dividerScan: scan });
   assert.ok(c);
-  assert.equal(c.envelope.left, 35560.45, '左界只钳到节点自身左缘，不得侵入盒内');
-  assert.ok(Math.abs(c.maxWidth - 160.55) < 1e-6, 'maxWidth 约 160.55，实际 ' + c.maxWidth);
-  assert.ok(c.maxWidth > copy.box.w, 'maxWidth 必须大于原盒宽 149.54');
+  assert.equal(scanned, false, 'btn 容器内装饰图不得触发 dividerScan');
+  assert.equal(c.direction, 'both');
+  assert.equal(c.maxWidth, 170, '居中双向取容器全宽 35551..35721 = 170');
+  assert.equal(c.envelope.left, 35551);
+  assert.equal(c.envelope.right, 35721);
+  assert.ok(Math.abs(c.maxHeight - 44.0743) < 0.05, 'maxHeight 约 44.0743，实际 ' + c.maxHeight);
 });
 
-test('issue #363 正例：divider 严格落在盒区内部时，invisibleContainerCeiling 与 hugHorizontalCeiling 均忽略', () => {
-  {
-    const { copy, byId } = makeBtnDividerTree();
-    const base = invisibleContainerCeiling(copy, byId);
-    const scan = (n) => (n.id === 'img-prize' ? [{ x: 35630, width: 2, deviation: 150 }] : null);
+test('issue #363 B 正例：hugHorizontalCeiling 在 fixedAncestor.role=btn 时不调用 dividerScan', () => {
+  const { container, prize, byId } = makeBtnDividerTree({ containerRole: 'btn', textAlign: 'CENTER' });
+  const hugCopy = {
+    id: 'copy-hug-btn', type: 'TEXT', role: 'copy', parentId: container.id, ancestorIds: [container.id],
+    box: { x: 35560.45, y: 2384.99, w: 149.54, h: 23.61 },
+    layout: { layoutSizingHorizontal: 'HUG', layoutSizingVertical: 'HUG', constraints: { horizontal: 'CENTER' } },
+    text: { align: 'CENTER' },
+  };
+  byId.set(hugCopy.id, hugCopy);
+  let scanned = false;
+  const scan = (n) => {
+    if (n.id === prize.id) {
+      scanned = true;
+      return [{ x: 35560.03, width: 1, deviation: 70.5 }];
+    }
+    return null;
+  };
+  const c = hugHorizontalCeiling(hugCopy, byId, { dividerScan: scan });
+  assert.ok(c);
+  assert.equal(scanned, false, 'fixedAncestor.role=btn 时 hugHorizontalCeiling 不调用 dividerScan');
+  assert.ok(Math.abs(c.maxWidth - 168.44) < 0.01, '未收紧时应为 168.44，实际 ' + c.maxWidth);
+  assert.equal(c.envelope.left, 35551);
+});
+
+// ── B 组：反例（非按钮真实列分隔线仍严格收紧） ─────────────────────────
+
+test('issue #363 B 反例：role=grp 时 invisibleContainerCeiling 严格调用 dividerScan 并按 dx-16 收紧（CENTER/LEFT）', () => {
+  for (const align of ['CENTER', 'LEFT']) {
+    const { copy, byId } = makeBtnDividerTree({ containerRole: 'grp', textAlign: align });
+    let scanned = false;
+    const scan = () => {
+      scanned = true;
+      return [{ x: 35560.03, width: 1, deviation: 70.5 }];
+    };
     const c = invisibleContainerCeiling(copy, byId, { dividerScan: scan });
-    assert.ok(c && base);
-    assert.equal(c.maxWidth, base.maxWidth, '盒内纹理线不得压缩 maxWidth');
-    assert.equal(c.envelope.left, base.envelope.left);
-    assert.ok(Math.abs(c.maxWidth - 160.55) < 1e-6, 'maxWidth 约 160.55，实际 ' + c.maxWidth);
-  }
-  {
-    const node = { id: 'copy-hug', type: 'TEXT', parentId: 'grp',
-      box: { x: 100, y: 100, w: 200, h: 40 },
-      layout: { layoutSizingHorizontal: 'HUG', layoutSizingVertical: 'HUG' }, text: {} };
-    const grp = { id: 'grp', type: 'FRAME', role: 'grp', parentId: 'sec',
-      box: { x: 0, y: 0, w: 750, h: 500 }, layout: {} };
-    const bg = { id: 'bg', type: 'RECTANGLE', parentId: 'grp',
-      box: { x: 0, y: 100, w: 750, h: 40 }, style: { fills: [{ type: 'IMAGE' }] }, layout: {} };
-    const byId = new Map([node, grp, bg].map((n) => [n.id, n]));
-    const base = hugHorizontalCeiling(node, byId);
-    const scan = (n) => (n.id === 'bg' ? [{ x: 200, width: 2, deviation: 150 }] : null);
-    const c = hugHorizontalCeiling(node, byId, { dividerScan: scan });
-    assert.ok(c && base);
-    assert.equal(c.maxWidth, base.maxWidth, '盒内纹理线不得压缩 HUG maxWidth');
-    assert.equal(c.maxWidth, 650, 'right 方向：750 - 100 = 650');
-    assert.equal(c.envelope.right, 750);
+    assert.ok(c);
+    assert.equal(scanned, true, '非按钮多列背景条带必须调用 dividerScan（align=' + align + '）');
+    assert.equal(c.envelope.left, 35560.03 + 16, '左界严格止于分隔线 + 16（align=' + align + '）');
+    if (align === 'CENTER') {
+      assert.equal(c.direction, 'both');
+      assert.ok(Math.abs(c.maxWidth - (35721 - (35560.03 + 16))) < 1e-6,
+        '居中 maxWidth 被收紧为 144.97，实际 ' + c.maxWidth);
+      assert.ok(c.maxWidth < copy.box.w, '必须严格小于原盒宽 149.54');
+    }
   }
 });
 
-// ── 4) 反例：真实外部列分隔线仍严格扣满 16px ──────────────────────────
-
-test('issue #363 反例：invisibleContainerCeiling 对 gap>=16 的真实外部列分隔线严格扣 16px', () => {
-  const copy = { id: 'copy', type: 'TEXT', parentId: 'grp',
-    box: { x: 100, y: 100, w: 200, h: 40 },
-    layout: { layoutSizingHorizontal: 'FIXED', layoutSizingVertical: 'HUG' }, text: { align: 'LEFT' } };
-  const grp = { id: 'grp', type: 'FRAME', role: 'grp', parentId: null,
-    box: { x: 0, y: 0, w: 750, h: 500 }, layout: {} };
-  const bg = { id: 'bg', type: 'RECTANGLE', parentId: 'grp',
-    box: { x: 0, y: 100, w: 750, h: 40 }, style: { fills: [{ type: 'IMAGE' }] }, layout: {} };
-  const byId = new Map([copy, grp, bg].map((n) => [n.id, n]));
-  const scan = (n) => (n.id === 'bg' ? [{ x: 500, width: 2, deviation: 150 }] : null);
-  const c = invisibleContainerCeiling(copy, byId, { dividerScan: scan });
-  assert.ok(c);
-  assert.equal(c.envelope.right, 484, '右界 = 500 - 16');
-  assert.equal(c.maxWidth, 384, 'maxWidth = 484 - 100');
-
-  // 左侧真实分隔线同样严格扣 16px
-  const copyL = { type: 'TEXT', id: 'copy-l', parentId: 'grp', box: { x: 200, y: 100, w: 200, h: 40 },
-    layout: { layoutSizingHorizontal: 'FIXED', layoutSizingVertical: 'HUG' }, text: { align: 'RIGHT' } };
-  const byIdL = new Map([copyL, grp, bg].map((n) => [n.id, n]));
-  const scanL = (n) => (n.id === 'bg' ? [{ x: 100, width: 2, deviation: 150 }] : null);
-  const cL = invisibleContainerCeiling(copyL, byIdL, { dividerScan: scanL });
-  assert.ok(cL);
-  assert.equal(cL.envelope.left, 116, '左界 = 100 + 16');
-  assert.equal(cL.maxWidth, 284, 'left 方向：400 - 116 = 284');
-});
-
-test('issue #363 反例：hugHorizontalCeiling 普通节点对真实外部列分隔线严格扣 16px', () => {
+test('issue #363 B 反例：hugHorizontalCeiling 普通节点不忽略偏心盒内分隔线（dx=230 → 214）', () => {
   const node = { id: 'copy-hug', type: 'TEXT', parentId: 'grp',
     box: { x: 100, y: 100, w: 200, h: 40 },
     layout: { layoutSizingHorizontal: 'HUG', layoutSizingVertical: 'HUG' }, text: {} };
@@ -235,23 +298,35 @@ test('issue #363 反例：hugHorizontalCeiling 普通节点对真实外部列分
   const bg = { id: 'bg', type: 'RECTANGLE', parentId: 'grp',
     box: { x: 0, y: 100, w: 750, h: 40 }, style: { fills: [{ type: 'IMAGE' }] }, layout: {} };
   const byId = new Map([node, grp, bg].map((n) => [n.id, n]));
-  const scan = (n) => (n.id === 'bg' ? [{ x: 500, width: 2, deviation: 150 }] : null);
+  let scanned = false;
+  const scan = (n) => {
+    if (n.id !== 'bg') return null;
+    scanned = true;
+    return [{ x: 230, width: 2, deviation: 150 }];
+  };
   const c = hugHorizontalCeiling(node, byId, { dividerScan: scan });
   assert.ok(c);
-  assert.equal(c.envelope.right, 484, '右界 = 500 - 16');
-  assert.equal(c.maxWidth, 384, 'right 方向：484 - 100 = 384');
+  assert.equal(scanned, true);
+  assert.equal(c.envelope.right, 230 - 16, '偏心盒内分隔线必须严格收紧到 214，不再忽略');
+  assert.equal(c.maxWidth, 214 - 100, 'right 方向：214 - 100 = 114');
 });
 
-test('issue #363 反例：hugHorizontalCeiling pushableFrame 对真实外部列分隔线严格扣 16px', () => {
+test('issue #363 B 反例：hugHorizontalCeiling pushableFrame（role=grp）严格调用 dividerScan 并收紧整帧', () => {
   const { grpTitle, copy, byId } = makeMobileTitleTree();
   const bg = { id: 'bg', type: 'RECTANGLE', parentId: 'grp-title',
     box: { x: 0, y: 40, w: 750, h: 80 }, style: { fills: [{ type: 'IMAGE' }] }, layout: {} };
   byId.set('bg', bg);
   assert.equal(isPushableHorizontalHugFrame(byId.get('frame-mobile-title'), byId), true);
-  const scan = (n) => (n.id === 'bg' ? [{ x: 600, width: 2, deviation: 150 }] : null);
+  let scanned = false;
+  const scan = (n) => {
+    if (n.id !== 'bg') return null;
+    scanned = true;
+    return [{ x: 600, width: 2, deviation: 150 }];
+  };
   const c = hugHorizontalCeiling(copy, byId, { dividerScan: scan });
   assert.ok(c);
-  assert.equal(c.envelope.right, 584, '右界 = 600 - 16');
+  assert.equal(scanned, true);
+  assert.equal(c.envelope.right, 600 - 16, 'pushableFrame 外部列分隔线仍严格扣 16px');
   assert.equal(c.envelope.left, grpTitle.box.x, '左界仍取 fixed 祖先左缘');
   assert.equal(c.maxWidth, 278, '整帧可用 418 - 装饰/间距占位 140 = 278');
 });

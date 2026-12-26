@@ -89,6 +89,18 @@ export function isHugNode(node, axis) {
   return sizing(node, axis) === 'HUG';
 }
 
+/** 后代中是否存在文本（TEXT 或 role=copy）；带 seen 防环。 */
+function hasTextDescendant(node, byId, seen = new Set()) {
+  if (!node || seen.has(node.id)) return false;
+  if (node.id != null) seen.add(node.id);
+  for (const child of childrenOf(node, byId)) {
+    if (!child || seen.has(child.id)) continue;
+    if (child.type === 'TEXT' || child.role === 'copy') return true;
+    if (hasTextDescendant(child, byId, seen)) return true;
+  }
+  return false;
+}
+
 /**
  * 计算 HUG 节点沿水平方向的可长上限与增长方向。
  * @param node 文本节点（含 box、parentId）
@@ -121,6 +133,8 @@ export function isPushableHorizontalHugFrame(frame, byId) {
     if (child.type === 'TEXT' || child.role === 'copy') return false;
     if (!FINITE(child.box?.w) || !FINITE(child.box?.h)) return false;
     if (!isAxisAlignedFlipOrIdentity(child)) return false;
+    if ((child.ancestorIds ?? []).some((aid) => hasNodeRotation(byId?.get(aid)))) return false;
+    if (hasTextDescendant(child, byId)) return false;
   }
   return true;
 }
@@ -258,15 +272,18 @@ export function hugHorizontalCeiling(node, byId, { dividerScan = null } = {}) {
   // 烘焙分隔线（2026-12-16 Lead 审查补刀）：与 invisibleContainerCeiling 同型——
   // HUG 行此前完全绕开分隔线扫描，pc 时间组居中标题跨线压邻居（实测 en 两标题
   // ink 重叠 37px）。背景条带里的薄竖线是真实可见边界，增长上限必须止于分隔线。
-  if (dividerScan) {
+  // 按钮（role === 'btn'）内的图标/礼盒装饰图（如 btn/赛季福利 内 222×187
+  // img/奖品）不是多列背景条带，不参与列分隔线扫描。
+  if (dividerScan && fixedAncestor.role !== 'btn') {
     const imageNodes = [fixedAncestor, ...[...byId.values()].filter((n) => n.parentId === fixedAncestor.id || (n.ancestorIds ?? []).includes(fixedAncestor.id))]
       .filter((n) => ((n.style?.fills ?? []).some((fill) => fill?.type === 'IMAGE') || n.sliceExport != null || n.role === 'img'))
       .filter((n) => Number.isFinite(n.box?.w) && Number.isFinite(fixedBox.w) && n.box.w >= fixedBox.w * 0.5)
       .filter((n) => overlapsYBand(n, node));
     const scan = imageNodes.flatMap((n) => dividerScan(n) ?? []);
     if (scan.length) {
-      const spanLeft = pushableFrame ? pushableFrame.box.x : nodeAbsX;
-      const spanRight = pushableFrame ? pushableFrame.box.x + pushableFrame.box.w : nodeAbsRight;
+      const nodeCx = pushableFrame
+        ? pushableFrame.box.x + pushableFrame.box.w / 2
+        : nodeAbsX + nodeW / 2;
       for (const divider of scan) {
         if (!Number.isFinite(divider?.x)) continue;
         const dx = divider.x;
@@ -274,13 +291,8 @@ export function hugHorizontalCeiling(node, byId, { dividerScan = null } = {}) {
         // 短文本预留的视觉冗余，不是必须保留的内边距——否则外语在任何口径下都零增长，
         // 与「宽度按卡片中心和卡片边界算」的裁定矛盾。取固定的最小视觉间隙 16 设计 px：
         // 小于稿面任何文本-分隔线间距的量级，肉眼不可辨，同时保证不压线。
-        if (dx >= spanRight) {
-          const rightGap = dx - spanRight;
-          rightBound = Math.min(rightBound, dx - Math.min(16, rightGap));
-        } else if (dx <= spanLeft) {
-          const leftGap = spanLeft - dx;
-          leftBound = Math.max(leftBound, dx + Math.min(16, leftGap));
-        }
+        if (dx > nodeCx) rightBound = Math.min(rightBound, dx - 16);
+        else if (dx < nodeCx) leftBound = Math.max(leftBound, dx + 16);
       }
     }
   }
@@ -507,7 +519,9 @@ export function invisibleContainerCeiling(node, byId, { dividerScan = null } = {
   // 烘焙分隔线（2026-12-16 Lead 裁定）：可见边界是背景图时，图内薄亮色/暗色竖条
   // 是真实可见元素——横向上限止于分隔线再减稿上原间距。原间距取稿面最近兄弟帧
   // 与分隔线的间隙（间隙<1 时视为紧贴、不再预留）。分隔线两侧各自成界。
-  if (dividerScan && fixedAncestor) {
+  // 按钮（role === 'btn'）内的图标/礼盒装饰图（如 btn/赛季福利 内 222×187
+  // img/奖品）不是多列背景条带，不参与列分隔线扫描。
+  if (dividerScan && fixedAncestor && fixedAncestor.role !== 'btn') {
     // 分隔线寄宿在边界容器内的 IMAGE 填充节点上（如 img/时间背景 是 grp/时间 的子节点），
     // 不只在边界节点自身。逐个扫描含 IMAGE 填充的后代，合并所有分隔线。
     const imageNodes = [fixedAncestor, ...[...byId.values()].filter((n) => n.parentId === fixedAncestor.id || (n.ancestorIds ?? []).includes(fixedAncestor.id))]
@@ -519,8 +533,7 @@ export function invisibleContainerCeiling(node, byId, { dividerScan = null } = {
       .filter((n) => Number.isFinite(n.box?.w) && Number.isFinite(fixedBox.w) && n.box.w >= fixedBox.w * 0.5)
       .flatMap((n) => dividerScan(n) ?? []);
     if (scan?.length) {
-      const spanLeft = nodeAbsX;
-      const spanRight = nodeAbsX + nodeW;
+      const nodeCx = nodeAbsX + nodeW / 2;
       for (const divider of scan) {
         if (!Number.isFinite(divider?.x)) continue;
         const dx = divider.x;
@@ -529,13 +542,8 @@ export function invisibleContainerCeiling(node, byId, { dividerScan = null } = {
         // 短文本预留的视觉冗余，不是必须保留的内边距——否则外语在任何口径下都零增长，
         // 与「宽度按卡片中心和卡片边界算」的裁定矛盾。取固定的最小视觉间隙 16 设计 px：
         // 小于稿面任何文本-分隔线间距的量级，肉眼不可辨，同时保证不压线。
-        if (dx >= spanRight) {
-          const rightGap = dx - spanRight;
-          rightBound = Math.min(rightBound, dx - Math.min(16, rightGap));
-        } else if (dx <= spanLeft) {
-          const leftGap = spanLeft - dx;
-          leftBound = Math.max(leftBound, dx + Math.min(16, leftGap));
-        }
+        if (dx > nodeCx) rightBound = Math.min(rightBound, dx - 16);
+        else if (dx < nodeCx) leftBound = Math.max(leftBound, dx + 16);
       }
     }
   }
