@@ -334,6 +334,22 @@ export function resolveFontInstance({ identity, resource = null, text = {}, face
 }
 
 /**
+ * 按当前目标状态返回可接受的族名别名（纯函数）。
+ */
+export function familyAliasesForResource({ identity } = {}) {
+  const aliases = [];
+  const add = (value) => {
+    if (typeof value !== 'string') return;
+    const trimmed = value.trim();
+    if (trimmed && !aliases.includes(trimmed)) aliases.push(trimmed);
+  };
+  if (!identity || typeof identity !== 'object') return aliases;
+  add(identity.family);
+  for (const alias of Array.isArray(identity.familyAliases) ? identity.familyAliases : []) add(alias);
+  return aliases;
+}
+
+/**
  * 按当前目标状态返回可接受的 PostScript 名别名（纯函数）。
  * 静态字体严格只返回自身 PS；可变字体保留基础 PS 与族名 slug，并只追加
  * 精确匹配当前轴/字重的命名实例别名，严禁把全部 namedInstances 全量塞入。
@@ -352,6 +368,10 @@ export function postscriptAliasesForResource({ identity, weight = null, axes = n
   add(identity.postscript);
   const familySlug = typeof identity.family === 'string' && identity.family.trim()
     ? identity.family.trim().replace(/\s+/g, '-') : null;
+  const psPrefix = typeof identity.variationsPostscriptPrefix === 'string' && identity.variationsPostscriptPrefix.trim()
+    ? identity.variationsPostscriptPrefix.trim() : null;
+  const familyCompact = typeof identity.family === 'string' && identity.family.trim()
+    ? identity.family.trim().replace(/\s+/g, '') : null;
   if (familySlug) add(familySlug);
   const named = Array.isArray(identity.namedInstances) ? identity.namedInstances : [];
   const identityAxes = identity.axes && typeof identity.axes === 'object' ? identity.axes : {};
@@ -391,7 +411,29 @@ export function postscriptAliasesForResource({ identity, weight = null, axes = n
       add(familySlug + '-' + subTrim.replace(/\s+/g, '-'));
       if (/\s/.test(subTrim)) add(familySlug + '-' + subTrim.replace(/\s+/g, ''));
     }
+    if (subTrim) {
+      const subCompact = subTrim.replace(/\s+/g, '');
+      for (const prefix of [psPrefix, familyCompact]) {
+        if (!prefix || prefix === familySlug) continue;
+        add(prefix + '-' + subCompact);
+        if (/\s/.test(subTrim)) add(prefix + '-' + subTrim.replace(/\s+/g, '-'));
+      }
+    }
   }
   void instance;
   return aliases;
+}
+
+export function matchesPlatformFontResource(resource, font) {
+  if (!resource || !font) return false;
+  if (typeof font.familyName !== 'string' || !font.familyName) return false;
+  if (typeof font.postScriptName !== 'string' || !font.postScriptName) return false;
+  const familyAliases = Array.isArray(resource.familyAliases) && resource.familyAliases.length
+    ? resource.familyAliases
+    : [resource.family].filter((v) => typeof v === 'string' && v.trim());
+  if (!familyAliases.includes(font.familyName)) return false;
+  const psAliases = Array.isArray(resource.postscriptAliases) && resource.postscriptAliases.length
+    ? resource.postscriptAliases
+    : [resource.postscript].filter((v) => typeof v === 'string' && v.trim());
+  return psAliases.includes(font.postScriptName);
 }

@@ -93,12 +93,30 @@ function namesOfId(records, id) {
   return { values, localized };
 }
 
+function familyAliasesFromRecords(records) {
+  const aliases = [];
+  const add = (value) => {
+    if (typeof value !== 'string') return;
+    const trimmed = value.trim();
+    if (trimmed && !aliases.includes(trimmed)) aliases.push(trimmed);
+  };
+  add(pickName(records, 16));
+  add(pickName(records, 1));
+  for (const row of records) {
+    if (row.nameID !== 16 && row.nameID !== 1) continue;
+    if (row.platformID === 3 || row.platformID === 0 || /^[\x20-\x7E]+$/.test(row.value)) add(row.value);
+  }
+  return aliases;
+}
+
 function parseNameTable(records) {
   return {
     family: pickName(records, 16) || pickName(records, 1),
+    familyAliases: familyAliasesFromRecords(records),
     subfamily: pickName(records, 17) || pickName(records, 2),
     fullName: pickName(records, 4),
     postscript: pickName(records, 6),
+    variationsPostscriptPrefix: pickName(records, 25),
   };
 }
 
@@ -239,12 +257,14 @@ export function inspectFontBytes(buf) {
     packed: false,
     sha256: digest,
     family: null,
+    familyAliases: [],
     subfamily: null,
     weight: null,
     variable: false,
     axes: {},
     instances: [],
     fvarCorrupt: false,
+    variationsPostscriptPrefix: null,
     os2State: 'absent',
     cmapState: 'absent',
   };
@@ -279,6 +299,8 @@ export function inspectFontBytes(buf) {
     container,
     ...base,
     family: name.family || null,
+    familyAliases: name.familyAliases ?? [],
+    variationsPostscriptPrefix: name.variationsPostscriptPrefix || null,
     subfamily: name.subfamily || null,
     fullName: name.fullName || null,
     postscript: name.postscript || null,

@@ -9,7 +9,7 @@ import { checkDesignApproved } from '../d-proof.mjs';
 import { byteDigest, checkHandoff, isDigest, safeRelative, PACK_FILES } from '../handoff-check.mjs';
 import { checkedLocale, localeTags } from './locale-copy-audit.mjs';
 import { verifyLocaleForeignNodes } from './locale-foreign-nodes.mjs';
-import { parseVariationSettings, sameVariationAxes } from '../font-instance.mjs';
+import { parseVariationSettings, sameVariationAxes, matchesPlatformFontResource } from '../font-instance.mjs';
 
 export const E_KIND = 'e-multilang';
 export const E_SCHEMA = 'onepage-e-multilang/v1';
@@ -358,6 +358,11 @@ export async function verifyLocaleFontRows(page, context, rows) {
         need(typeof resource.alias === 'string' && typeof resource.family === 'string'
           && Array.isArray(resource.postscriptAliases) && Array.isArray(resource.coveredChars),
         '外语目标字体资源缺别名/覆盖依据：' + row.id);
+        if (resource.familyAliases !== undefined) {
+          need(Array.isArray(resource.familyAliases) && resource.familyAliases.length > 0
+            && resource.familyAliases.every((item) => typeof item === 'string' && item.trim()),
+          '外语目标字体资源缺别名/覆盖依据：' + row.id);
+        }
       }
       const textChars = [...new Set([...String(row.text ?? '')].filter((ch) => ![10, 13, 32].includes(ch.codePointAt(0))))];
       const declaredCoverage = new Set(resources.flatMap((resource) => resource.coveredChars));
@@ -387,9 +392,7 @@ export async function verifyLocaleFontRows(page, context, rows) {
       for (const font of fonts) {
         need(font.isCustomFont, '外语目标发生系统字体回退：' + row.id);
         need(Number(font.glyphCount) > 0, '外语目标实际字体没有字形：' + row.id);
-        const index = resources.findIndex((resource) =>
-          font.familyName === resource.family
-          && (resource.postscriptAliases.length ? resource.postscriptAliases : [resource.postscript]).includes(font.postScriptName));
+        const index = resources.findIndex((resource) => matchesPlatformFontResource(resource, font));
         need(index >= 0, '外语目标字体身份不匹配（未声明或同族错 PS）：' + row.id + ' / ' + JSON.stringify(font));
         matched.push(index);
       }
