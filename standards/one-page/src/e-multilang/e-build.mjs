@@ -17,6 +17,7 @@ import { measureOverlayProofs } from './overlay-proof.mjs';
 import { previousLocaleLocks } from '../f-locale-locks.mjs';
 import { fitGroup, fitGroups, localeSelector, FIT_POLICY } from './locale-css-fit.mjs';
 import { masterPartOf, variantInstanceLayout, variantClusterLayout } from './locale-variant-fit.mjs';
+import { isRotatedNode } from './locale-hug-fit.mjs';
 import { localeConfig, localeHtml, localeRuntime, parseConfig, payloadJson, prepareLocale, regionalActions } from './locale-html.mjs';
 import { attachLocaleVariantDom, planLocaleVariantDom, toAssetExportPlans } from './locale-variant-dom.mjs';
 import { flexFrameRules } from './locale-flex-frames.mjs';
@@ -110,7 +111,7 @@ export function planAdjustments(locale, observations, round) {
     const steps = group.map((row) => locale.fitStep.get(row.id) ?? -1);
     let step = Math.max(...steps) + 1;
     const applicable = (which) => {
-      if (which === 0) return group.some((row) => row.ceiling);
+      if (which === 0) return group.some((row) => row.ceiling && !row.flexAuto && !row.rotated);
       // semantic-wrap 适用性（2026-12-16 Lead 复查发现的 starvation bug）：组内行全是
       // 纯高度溢出（宽度装得下）时换行步无可应用对象——行跳过但步号被标记已消耗，
       // 字距/字号永远走不到，链条死循环耗尽（移动端弹窗外语长句实证）。此时整步不适用，
@@ -123,7 +124,7 @@ export function planAdjustments(locale, observations, round) {
     for (const row of group) locale.fitStep.set(row.id, step);
     if (step === 0) {
       for (const row of group) {
-        if (!row.ceiling || row.flexAuto) continue;
+        if (!row.ceiling || row.flexAuto || row.rotated) continue;
         const parts = [];
         if (row.ceiling.w != null && row.box?.w) parts.push('width:calc(var(--width) * ' + Math.min(row.ceiling.w / row.box.w, 4).toFixed(4) + ')');
         if (row.ceiling.h != null && row.box?.h) parts.push('height:calc(var(--height) * ' + Math.min(row.ceiling.h / row.box.h, 4).toFixed(4) + ')');
@@ -269,6 +270,7 @@ function applyVariantClusterLayouts(locale, b3, meta) {
     for (const rule of layout.rules) {
       const domId = domIdOf.get(end + ':' + rule.nodeId);
       if (!domId) continue; // 未被 trace 的中间设计节点：无 DOM 元素，后代规则仍按各自上下文生效
+      if (isRotatedNode(byId.get(rule.nodeId), byId)) continue; // 旋转节点不得被轴对齐 left/top/width/height 覆盖
       const parts = [];
       const dx = rule.dxRem, dy = rule.dyRem;
       const deltaClause = (value) => (value < 0 ? ' - ' + Math.abs(value).toFixed(6) + 'rem' : ' + ' + value.toFixed(6) + 'rem');
@@ -320,6 +322,7 @@ function applyVariantInstanceLayouts(locale, measured, b3, meta, { eager = false
   }
   const applied = [];
   for (const row of locale.rows) {
+    if (row.rotated) continue;
     if (eager && row.__variantLayoutApplied) continue;
     if (!eager && !brokenIds.has(row.end + ':' + row.id)) continue;
     if (locale.__clusterCovered?.has(row.end + ':' + row.nodeId)) continue;

@@ -5,7 +5,7 @@ import { auditCopy, checkedLocale, translationIndex } from './locale-copy-audit.
 import { missingGlyphs } from '../cmap.mjs';
 import { localeSelector, readLocaleLocks, boxCeiling } from './locale-css-fit.mjs';
 import { masterPartOf, variantCopyCeiling } from './locale-variant-fit.mjs';
-import { hugHorizontalCeiling, hugVerticalCeiling, hugInstanceCeiling, invisibleContainerCeiling } from './locale-hug-fit.mjs';
+import { hugHorizontalCeiling, hugVerticalCeiling, hugInstanceCeiling, invisibleContainerCeiling, isRotatedNode } from './locale-hug-fit.mjs';
 import { collectModalFlexFrames } from './locale-flex-frames.mjs';
 import { scanDividers } from '../webp-encoder.mjs';
 import { variantNodePresence } from './locale-variant-fit.mjs';
@@ -97,6 +97,17 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
   }
   const byEnd = Object.fromEntries(meta.ends.map((end) => [end, new Map(allNodesOf(payloadJson(b3, endFile(end)).inventory).map((node) => [node.id, node]))]));
   const inventories = Object.fromEntries(meta.ends.map((end) => [end, payloadJson(b3, endFile(end)).inventory]));
+  const nodeIdByDomKey = new Map((meta.nodes ?? []).filter((item) => item?.end && item?.domId && item?.nodeId).map((item) => [item.end + ':' + item.domId, item.nodeId]));
+  const checkInstanceRotated = (endMap, id) => {
+    if (!id) return false;
+    if (isRotatedNode(endMap.get(id), endMap)) return true;
+    if (id.includes(';')) {
+      const instId = id.split(';')[0].replace(/^I/, '');
+      const instNode = endMap.get(instId) ?? endMap.get('I' + instId);
+      if (isRotatedNode(instNode, endMap)) return true;
+    }
+    return false;
+  };
   const hidden = localeHiddenNodes({ byEnd, meta, lang, scopeLanguages });
   const hiddenNodeKeys = hidden.hiddenNodes;
   const isHiddenKey = (end, nodeId) => hiddenNodeKeys.has(end + ':' + nodeId)
@@ -282,18 +293,22 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
         role:trace.role, box:node.parentBox, fontSize:node.text.fontSize });
       continue;
     }
-    const ceiling = boxCeiling(node, byEnd[trace.end]);
+    const rotated = isRotatedNode(node, byEnd[trace.end])
+      || checkInstanceRotated(byEnd[trace.end], node?.id)
+      || checkInstanceRotated(byEnd[trace.end], trace.sourceNodeId)
+      || Boolean(trace.panelOwnerDomId && checkInstanceRotated(byEnd[trace.end], nodeIdByDomKey.get(trace.end + ':' + trace.panelOwnerDomId)));
+    const ceiling = rotated ? null : boxCeiling(node, byEnd[trace.end]);
     // 外语变体框（2026-12-14 Lead 裁定）：稿上组件集有 lang 轴且含该语言时，
     // box-grow 上限取该语言变体内同位置 copy 的框（设计师给的外语框），不按简中锁死。
     // 与 maxWidth/maxHeight ceiling 并存取较宽者；变体框更小不构成上限（由 maxWidth 链与溢出核验兜底）。
-    const variantCeiling = variantCopyCeiling({ masterId: masterPartOf(trace.nodeId), inventory: inventories[trace.end], byId: byEnd[trace.end],
+    const variantCeiling = rotated ? null : variantCopyCeiling({ masterId: masterPartOf(trace.nodeId), inventory: inventories[trace.end], byId: byEnd[trace.end],
       lang, translation: source?.translation, baseLanguage: meta.baseLanguage });
     // HUG 语义适配（2026-12-15 Lead 裁定批准 A）：稿上 HUG 文本节点的简中快照尺寸
     // 不是设计上限。hug 上限与 boxCeiling/variantCeiling 并存取交集（都是硬边界——
     // HUG 包络与 maxWidth 链各自独立成立，可长空间是两边的共同部分）；无交集时
     // hug 上限单独生效。FIXED 行 hug 为 null，行为完全不变。
     const hugCeil = (() => {
-      if (trace.role !== 'copy') return null;
+      if (rotated || trace.role !== 'copy') return null;
       // 实例内 copy（nodeId 复合「I<实例>;<母版copy>」）：母版属变体组件集时，HUG
       // 上限取「实例框宽 - cn 变体内该 copy 的左右边距×缩放」（居中排版向两边长）。
       // 变体几何是稿面事实；实例尺寸不变。找不到 cn 变体/几何证据时回退自由节点模型。
@@ -523,7 +538,8 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     rows.push({ ...anchor, lang, source:trace.text, text: finalText, untranslated, parent:node.parentId,
       role:trace.role, box:node.parentBox, fontSize:node.text.fontSize, fontSource:node.text.fontSize,
       ...(targetFont ? { targetFont } : {}), fontGeometry,
-      ...(mergedCeiling ? { ceiling:mergedCeiling } : {}), ...(hugCeil ? { hug:hugCeil } : {}) });
+      ...(mergedCeiling ? { ceiling:mergedCeiling } : {}), ...(hugCeil ? { hug:hugCeil } : {}),
+      ...(rotated ? { rotated: true } : {}) });
   }
   const messageList = new RegExp("(?:^|[,{]\\s*)" + (tag === 'en' || tag === 'ja' || tag === 'ko' ? tag : "'" + tag + "'") + ":\\s*\\['([^']*)','([^']*)'\\]").exec(runtimeSource);
   need(messageList && messageList[1] && messageList[2], '无法定位当前运行时的提示文案：' + tag);
