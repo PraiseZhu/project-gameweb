@@ -349,10 +349,28 @@ export function familyAliasesForResource({ identity } = {}) {
   return aliases;
 }
 
+const REGULAR_SUBFAMILY_RE = /^(regular|normal|book|roman)$/i;
+const MAX_NEAREST_STANDARD_WEIGHT_DIST = 100;
+
 /**
  * 按当前目标状态返回可接受的 PostScript 名别名（纯函数）。
  * 静态字体严格只返回自身 PS；可变字体保留基础 PS 与族名 slug，并只追加
  * 精确匹配当前轴/字重的命名实例别名，严禁把全部 namedInstances 全量塞入。
+ *
+ * 两条通用规则：
+ * 1) Regular 裸前缀：仅当当前目标字重/轴精确命中命名实例，该实例
+ *    subfamilyName 为 Regular/Normal/Book/Roman，且若字体含 wght 轴则该实例
+ *    wght 坐标必须为 400（无 wght 轴则不限）时，追加 nameID 25 变体 PS 前缀
+ *    与去空格族名（如 NotoSerifKR）。非 Regular 实例（Medium/Bold 等）、
+ *    Regular@700 之类畸形实例与最近邻回退一律不追加裸前缀，避免 400 的裸 PS
+ *    泄漏到其他目标字重。
+ * 2) 标准百位字重最近邻：仅严格 wght-only 字体（axisList 只有 wght 一个轴）
+ *    且未提供多轴 axes 时，目标 weight 为 [100, 900] 内 100 的整数倍且落在
+ *    fvar wght 范围内，若没有精确匹配的命名实例，则在 wght 落在轴范围
+ *    [wghtMin - 0.01, wghtMax + 0.01] 内、且与目标的标准百位网格距离不超过
+ *    MAX_NEAREST_STANDARD_WEIGHT_DIST（100，允许 0.01 浮点误差）的命名实例里，
+ *    回退到距离最近的命名实例集合。非百位字重（如 550）、轴外越界字重与
+ *    稀疏实例（距离 > 100）不触发最近邻。
  */
 export function postscriptAliasesForResource({ identity, weight = null, axes = null, instance = null } = {}) {
   const aliases = [];
@@ -375,12 +393,25 @@ export function postscriptAliasesForResource({ identity, weight = null, axes = n
   if (familySlug) add(familySlug);
   const named = Array.isArray(identity.namedInstances) ? identity.namedInstances : [];
   const identityAxes = identity.axes && typeof identity.axes === 'object' ? identity.axes : {};
+  const inAxisRange = (tag, value) => {
+    const axis = identityAxes[tag];
+    if (!axis || typeof axis !== 'object') return true;
+    const min = Number(axis.min);
+    const max = Number(axis.max);
+    if (!Number.isFinite(min) || !Number.isFinite(max)) return false;
+    return value >= min - 0.01 && value <= max + 0.01;
+  };
   const coordOf = (item, tag) => {
     const direct = item?.coordsByTag?.[tag];
-    if (typeof direct === 'number' && Number.isFinite(direct)) return direct;
+    if (typeof direct === 'number' && Number.isFinite(direct)) {
+      return inAxisRange(tag, direct) ? direct : Number.NaN;
+    }
     const raw = item?.coordinates?.[tag];
+    if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return Number.NaN;
     const numeric = Number(raw);
-    return Number.isFinite(numeric) ? numeric / 65536 : Number.NaN;
+    if (!Number.isFinite(numeric)) return Number.NaN;
+    const value = numeric / 65536;
+    return inAxisRange(tag, value) ? value : Number.NaN;
   };
   const axisList = Object.keys(identityAxes);
   let matched = [];
@@ -403,6 +434,34 @@ export function postscriptAliasesForResource({ identity, weight = null, axes = n
       });
     });
   }
+  const exactMatched = matched.length > 0;
+  const usingAxes = axisList.length > 0 && axes && typeof axes === 'object' && Object.keys(axes).length > 0;
+  if (!exactMatched && !usingAxes && axisList.length === 1 && axisList[0] === 'wght'
+    && Number.isFinite(Number(weight))) {
+    const wantedWeight = Number(weight);
+    const wghtMin = Number(identityAxes.wght.min);
+    const wghtMax = Number(identityAxes.wght.max);
+    const standardWeight = Number.isInteger(wantedWeight) && wantedWeight >= 100 && wantedWeight <= 900
+      && wantedWeight % 100 === 0;
+    if (standardWeight && Number.isFinite(wghtMin) && Number.isFinite(wghtMax)
+      && wantedWeight >= wghtMin && wantedWeight <= wghtMax) {
+      const candidates = [];
+      for (const item of named) {
+        const wght = coordOf(item, 'wght');
+        if (!Number.isFinite(wght)) continue;
+        if (wght < wghtMin - 0.01 || wght > wghtMax + 0.01) continue;
+        const distance = Math.abs(wght - wantedWeight);
+        if (distance > MAX_NEAREST_STANDARD_WEIGHT_DIST + 0.01) continue;
+        candidates.push({ item, distance });
+      }
+      if (candidates.length) {
+        const minDist = Math.min(...candidates.map(({ distance }) => distance));
+        matched = candidates
+          .filter(({ distance }) => Math.abs(distance - minDist) <= 0.01)
+          .map(({ item }) => item);
+      }
+    }
+  }
   for (const item of matched) {
     add(item?.postScriptName);
     for (const alias of item?.postScriptAliases ?? []) add(alias);
@@ -417,6 +476,14 @@ export function postscriptAliasesForResource({ identity, weight = null, axes = n
         if (!prefix || prefix === familySlug) continue;
         add(prefix + '-' + subCompact);
         if (/\s/.test(subTrim)) add(prefix + '-' + subTrim.replace(/\s+/g, '-'));
+      }
+    }
+    if (exactMatched && REGULAR_SUBFAMILY_RE.test(subTrim)) {
+      const hasWghtAxis = Boolean(identityAxes.wght);
+      const wght = coordOf(item, 'wght');
+      const regularAt400 = !hasWghtAxis || (Number.isFinite(wght) && Math.abs(wght - 400) <= 0.01);
+      if (regularAt400) {
+        for (const prefix of [psPrefix, familyCompact]) add(prefix);
       }
     }
   }
