@@ -9,7 +9,7 @@
 // 排在本节点后面的兄弟整体是右向占位，排前面的是左向占位——静态导出没有 Figma
 // 的 reflow，兄弟不挪位，按原位计入是最保守且不猜的口径。
 
-import { isIdentityLinear, linearOf } from '../rotation-geometry.mjs';
+import { isIdentityLinear, linearOf, LINEAR_IDENTITY_EPS } from '../rotation-geometry.mjs';
 
 const FINITE = (v) => Number.isFinite(v);
 
@@ -38,6 +38,20 @@ export function isRotatedNode(node, byId) {
     cursor = parent;
   }
   return false;
+}
+
+/** 非文本装饰兄弟是否仅为恒等、180° 旋转或轴对齐翻转（[±1,0;0,±1]），保持 AABB 宽高不变且无斜向溢出。 */
+function isAxisAlignedFlipOrIdentity(node) {
+  if (!node) return false;
+  try {
+    const { a, b, c, d } = linearOf(node);
+    return Math.abs(Math.abs(a) - 1) <= LINEAR_IDENTITY_EPS
+      && Math.abs(b) <= LINEAR_IDENTITY_EPS
+      && Math.abs(c) <= LINEAR_IDENTITY_EPS
+      && Math.abs(Math.abs(d) - 1) <= LINEAR_IDENTITY_EPS;
+  } catch {
+    return false; // 非有限 rotation 或奇异 relativeTransform：fail-closed
+  }
 }
 
 export function overlapsYBand(cand, target) {
@@ -106,7 +120,7 @@ export function isPushableHorizontalHugFrame(frame, byId) {
     if (child.id === copy.id) continue;
     if (child.type === 'TEXT' || child.role === 'copy') return false;
     if (!FINITE(child.box?.w) || !FINITE(child.box?.h)) return false;
-    if (isRotatedNode(child, byId)) return false;
+    if (!isAxisAlignedFlipOrIdentity(child)) return false;
   }
   return true;
 }
@@ -251,9 +265,8 @@ export function hugHorizontalCeiling(node, byId, { dividerScan = null } = {}) {
       .filter((n) => overlapsYBand(n, node));
     const scan = imageNodes.flatMap((n) => dividerScan(n) ?? []);
     if (scan.length) {
-      const nodeCx = pushableFrame
-        ? pushableFrame.box.x + pushableFrame.box.w / 2
-        : nodeAbsX + nodeW / 2;
+      const spanLeft = pushableFrame ? pushableFrame.box.x : nodeAbsX;
+      const spanRight = pushableFrame ? pushableFrame.box.x + pushableFrame.box.w : nodeAbsRight;
       for (const divider of scan) {
         if (!Number.isFinite(divider?.x)) continue;
         const dx = divider.x;
@@ -261,8 +274,13 @@ export function hugHorizontalCeiling(node, byId, { dividerScan = null } = {}) {
         // 短文本预留的视觉冗余，不是必须保留的内边距——否则外语在任何口径下都零增长，
         // 与「宽度按卡片中心和卡片边界算」的裁定矛盾。取固定的最小视觉间隙 16 设计 px：
         // 小于稿面任何文本-分隔线间距的量级，肉眼不可辨，同时保证不压线。
-        if (dx > nodeCx) rightBound = Math.min(rightBound, dx - 16);
-        else if (dx < nodeCx) leftBound = Math.max(leftBound, dx + 16);
+        if (dx >= spanRight) {
+          const rightGap = dx - spanRight;
+          rightBound = Math.min(rightBound, dx - Math.min(16, rightGap));
+        } else if (dx <= spanLeft) {
+          const leftGap = spanLeft - dx;
+          leftBound = Math.max(leftBound, dx + Math.min(16, leftGap));
+        }
       }
     }
   }
@@ -501,7 +519,8 @@ export function invisibleContainerCeiling(node, byId, { dividerScan = null } = {
       .filter((n) => Number.isFinite(n.box?.w) && Number.isFinite(fixedBox.w) && n.box.w >= fixedBox.w * 0.5)
       .flatMap((n) => dividerScan(n) ?? []);
     if (scan?.length) {
-      const nodeCx = nodeAbsX + nodeW / 2;
+      const spanLeft = nodeAbsX;
+      const spanRight = nodeAbsX + nodeW;
       for (const divider of scan) {
         if (!Number.isFinite(divider?.x)) continue;
         const dx = divider.x;
@@ -510,8 +529,13 @@ export function invisibleContainerCeiling(node, byId, { dividerScan = null } = {
         // 短文本预留的视觉冗余，不是必须保留的内边距——否则外语在任何口径下都零增长，
         // 与「宽度按卡片中心和卡片边界算」的裁定矛盾。取固定的最小视觉间隙 16 设计 px：
         // 小于稿面任何文本-分隔线间距的量级，肉眼不可辨，同时保证不压线。
-        if (dx > nodeCx) rightBound = Math.min(rightBound, dx - 16);
-        else if (dx < nodeCx) leftBound = Math.max(leftBound, dx + 16);
+        if (dx >= spanRight) {
+          const rightGap = dx - spanRight;
+          rightBound = Math.min(rightBound, dx - Math.min(16, rightGap));
+        } else if (dx <= spanLeft) {
+          const leftGap = spanLeft - dx;
+          leftBound = Math.max(leftBound, dx + Math.min(16, leftGap));
+        }
       }
     }
   }
