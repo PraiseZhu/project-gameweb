@@ -12,7 +12,7 @@ import { variantNodePresence } from './locale-variant-fit.mjs';
 import { need } from './e-check.mjs';
 import { effectiveTextFont, fontWeightDescriptor } from '../c-page-render.mjs';
 import { inspectFontBytes } from '../font-identity.mjs';
-import { resolveFontInstance, postscriptAliasesForResource } from '../font-instance.mjs';
+import { resolveFontInstance, postscriptAliasesForResource, familyAliasesForResource } from '../font-instance.mjs';
 import { localeHiddenNodes } from '../locale-visibility.mjs';
 export { localeHiddenNodes };
 
@@ -145,12 +145,12 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
   } : null;
   const files = new Map();
   const rules = new Set();
-  const addFont = (resource, weight) => {
+  const addFont = (resource, weight, wghtAxis = null) => {
     const file = 'font/' + resource.sha256 + '.' + resource.format;
     const family = 'locale-' + lang + '-' + resource.sha256;
     files.set('css/' + file, b3.payloads.get(resource.path));
     files.set('css/' + file + '.license.txt', resource.license);
-    rules.add('@font-face{font-family:' + family + ';src:url("' + file + '") format("' + formatName(resource.format) + '");font-weight:' + fontWeightDescriptor(weight, resource.axes?.wght) + ';font-display:swap}');
+    rules.add('@font-face{font-family:' + family + ';src:url("' + file + '") format("' + formatName(resource.format) + '");font-weight:' + fontWeightDescriptor(weight, resource.axes?.wght ?? wghtAxis) + ';font-display:swap}');
     return family;
   };
   const lists = { missingTranslations:[], missingImages:[], translationWarnings:[], adjustments:[], variantHidden:[] };
@@ -404,11 +404,11 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
           if (stackIndex === 0) throw new Error('外语目标主字体缺字节：' + key + ' / ' + ref);
           continue;
         }
-        const family = addFont(effectiveResource, weight);
         const identity = identityOfResource(effectiveResource);
         if (effectiveResource.sha256 && identity.sha256 !== effectiveResource.sha256) {
           throw new Error('外语目标字体摘要与身份不一致：' + key);
         }
+        const family = addFont(effectiveResource, targetWeight, identity.axes?.wght);
         const sameFamily = !identity.family || !effectiveStyle.family || identity.family === effectiveStyle.family;
         const targetFamily = identity.family ?? effectiveStyle.family;
         const resolution = resolveFontInstance({
@@ -433,6 +433,7 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
         targetStack.push({
           alias: family,
           family: identity.family ?? null,
+          familyAliases: familyAliasesForResource({ identity }),
           postscript: identity.postscript ?? null,
           postscriptAliases: postscriptAliasesForResource({
             identity,
@@ -459,6 +460,7 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
         targetFontBase = {
           alias: primary.alias,
           family: primary.family,
+          familyAliases: primary.familyAliases,
           postscript: primary.postscript,
           postscriptAliases: primary.postscriptAliases,
           identityMode: primary.identityMode,
@@ -513,6 +515,7 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
           alias: item.alias,
           postscript: item.postscript,
           family: item.family,
+          familyAliases: item.familyAliases,
           postscriptAliases: item.postscriptAliases,
           primary: index === 0,
           identityMode: item.identityMode,

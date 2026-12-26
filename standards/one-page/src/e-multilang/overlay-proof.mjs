@@ -50,6 +50,11 @@ export function projectLocaleMeta(meta, locale, lang = null) {
       || !['static', 'wght-only', 'multi-axis'].includes(resource.identityMode)) {
       throw new Error(prefix + domId);
     }
+    if (resource.familyAliases !== undefined
+      && (!Array.isArray(resource.familyAliases) || !resource.familyAliases.length
+        || !resource.familyAliases.every((item) => typeof item === 'string' && item.trim()))) {
+      throw new Error(prefix + domId);
+    }
     if (resource.identityMode === 'multi-axis') {
       if (!resource.expectedAxes || !Object.keys(resource.expectedAxes).length) {
         throw new Error('外语目标多轴资源缺预期轴证据：' + domId);

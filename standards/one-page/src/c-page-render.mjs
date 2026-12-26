@@ -20,7 +20,7 @@ import { authoredDisabledArrow, c2NodeView } from './c2-contract.mjs';
 import { variantPropertyName, variantPropertyPairs, variantPropertyRaw } from '../../figma-naming/tool/src/lang-axis.mjs';
 import { isTabExpandedInstance, rejectStructuralOverride, tabInstanceVariantValues } from './variant-overrides.mjs';
 import { inspectFontBytes } from './font-identity.mjs';
-import { resolveFontInstance, variationSettingsOf, postscriptAliasesForResource } from './font-instance.mjs';
+import { resolveFontInstance, variationSettingsOf, postscriptAliasesForResource, familyAliasesForResource } from './font-instance.mjs';
 import { missingGlyphs } from './cmap.mjs';
 import { buildGeometryIndex, geometryKey, instanceTextWorld, invertAffine, isIdentityLinear, multiplyAffine, resolveLocalSize } from './rotation-geometry.mjs';
 
@@ -2153,6 +2153,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
             digest: resource.digest ?? null,
             postscript: resIdentity?.postscript ?? null,
             family: resIdentity?.family ?? null,
+            familyAliases: familyAliasesForResource({ identity: resIdentity }),
             postscriptAliases: postscriptAliasesForResource({
               identity: resIdentity,
               weight: effectiveFont?.weight ?? node.text?.fontWeight ?? null,

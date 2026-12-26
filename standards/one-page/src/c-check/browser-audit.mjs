@@ -19,7 +19,7 @@ import { join } from 'node:path';
 import { foregroundPieceBoxes, hasHiddenPaginationEvidence, pixelScope } from './pixel-scope.mjs';
 import { activateCarouselPanel, auditPaging, observeIndicatorCount } from './pagination-audit.mjs';
 import { floatingVideoPlayer, floatingVideoRelativeBox, fullscreenModal, soleCornerClose, visibleBackdrop } from '../c-page-render.mjs';
-import { parseVariationSettings, sameVariationAxes } from '../font-instance.mjs';
+import { parseVariationSettings, sameVariationAxes, matchesPlatformFontResource } from '../font-instance.mjs';
 import { c2NodeView } from '../c2-contract.mjs';
 import { applyAffine, buildGeometryIndex, computeWorldTransform, geometryKey, invertAffine, isIdentityLinear, localCorners, multiplyAffine, multiplyLinear, resolveLocalSize } from '../rotation-geometry.mjs';
 import { collectModalAcceptancePlan, compositeOverlayReference, judgeModalAcceptance, judgeVectorCoverage, overlayPlacement, sameColor, MODAL_ACCEPTANCE_RULE } from './overlay-reference.mjs';
@@ -1061,15 +1061,6 @@ async function measureTextSample(page, selector, trace, { expected = false } = {
   }
 }
 
-function resourceMatchesPlatformFont(resource, font) {
-  if (!resource || !font) return false;
-  if (!resource.family || font.familyName !== resource.family) return false;
-  const aliases = Array.isArray(resource.postscriptAliases) && resource.postscriptAliases.length
-    ? resource.postscriptAliases
-    : [resource.postscript].filter(Boolean);
-  return aliases.includes(font.postScriptName);
-}
-
 async function verifyVariableLiveTextInner(page, session, root, screen, meta, inScope) {
   const traces = meta.nodes.filter((row) => row.end === screen.end && inScope(row)
     && row.fontInstance && row.untranslated !== true && row.text?.trim() && !row.asset && !['bg', 'kv'].includes(row.role));
@@ -1146,6 +1137,11 @@ async function verifyVariableLiveTextInner(page, session, root, screen, meta, in
       if (typeof resource.alias !== 'string' || !Array.isArray(resource.coveredChars) || !Array.isArray(resource.postscriptAliases)) {
         throw fontInstanceFatal('多轴活文字资源缺别名或补字覆盖依据：' + trace.domId, resource);
       }
+      if (resource.familyAliases !== undefined
+        && (!Array.isArray(resource.familyAliases) || !resource.familyAliases.length
+          || !resource.familyAliases.every((item) => typeof item === 'string' && item.trim()))) {
+        throw fontInstanceFatal('多轴活文字资源缺别名或补字覆盖依据：' + trace.domId, resource);
+      }
     }
     const textChars = [...new Set([...String(trace.text)].filter((ch) => ![10, 13, 32].includes(ch.codePointAt(0))))];
     const declaredCoverage = new Set(resources.flatMap((resource) => resource.coveredChars));
@@ -1164,10 +1160,10 @@ async function verifyVariableLiveTextInner(page, session, root, screen, meta, in
       if (!(Number(font.glyphCount) > 0)) {
         throw fontInstanceFatal('多轴活文字实际字体没有字形：' + trace.domId, font);
       }
-      const index = resources.findIndex((resource) => resourceMatchesPlatformFont(resource, font));
+      const index = resources.findIndex((resource) => matchesPlatformFontResource(resource, font));
       if (index < 0) {
         throw fontInstanceFatal('多轴活文字字体身份不匹配（同族不同 PS 或非声明自定义回退）：' + trace.domId,
-          { declared: resources.map((row) => ({ alias: row.alias, family: row.family, postscriptAliases: row.postscriptAliases })), actual: font });
+          { declared: resources.map((row) => ({ alias: row.alias, family: row.family, familyAliases: row.familyAliases, postscriptAliases: row.postscriptAliases })), actual: font });
       }
       matched.push({ index, resource: resources[index], font });
     }
