@@ -419,6 +419,99 @@ test('v1 静态与多轴字体混合读回，只从原件补齐缺失的命名�
   assert.match(readFontLibrary(libraryDir).entries[0].error, /轴或容器无效/);
 });
 
+test('旧 v1 登记兼容缺失的衍生身份字段，已登记字段与核心身份仍严格比对', (context) => {
+  const { directory, libraryDir } = fixture(context);
+  const names = ['instance-probe.ttf', 'instance-probe-fallback.ttf', 'one-page-static.otf'];
+  const approvals = names.map((name) => {
+    const path = join(directory, name);
+    writeFileSync(path, fixtureBytes(name));
+    return { asset: readFontAsset(path), license, evidence, source: 'fixture' };
+  });
+  registerFonts(libraryDir, approvals, now);
+  const path = join(libraryDir, 'registry.json');
+  const current = JSON.parse(readFileSync(path));
+  assert.equal(current.entries.length, 3);
+  const derivedFields = ['namedInstances', 'familyAliases', 'variationsPostscriptPrefix'];
+  const accept = (label, registry) => {
+    writeFileSync(path, JSON.stringify(registry, null, 2) + '\n');
+    const before = readFileSync(path);
+    const { entries } = readFontLibrary(libraryDir);
+    assert.equal(entries.length, 3, label);
+    entries.forEach(({ entry, asset, error }, index) => {
+      assert.equal(error, undefined, label + ' ' + entry?.file);
+      assert.deepEqual(entry, registry.entries[index], label);
+      assert.deepEqual(asset.identity, approvals[index].asset.identity, label);
+      for (const field of derivedFields) assert.ok(Object.hasOwn(asset.identity, field), label + ' ' + field);
+    });
+    assert.deepEqual(readFileSync(path), before, label);
+    registerFonts(libraryDir, approvals, now);
+    assert.deepEqual(readFileSync(path), before, label);
+  };
+
+  // 旧 v1：三个衍生字段全缺；中间代：仅含 namedInstances；以及逐个只缺一个衍生字段。
+  let registry = structuredClone(current);
+  for (const entry of registry.entries) for (const field of derivedFields) delete entry.identity[field];
+  accept('missing-all-derived', registry);
+
+  registry = structuredClone(current);
+  for (const entry of registry.entries) {
+    delete entry.identity.familyAliases;
+    delete entry.identity.variationsPostscriptPrefix;
+  }
+  accept('missing-aliases-and-prefix', registry);
+
+  registry = structuredClone(current);
+  for (const entry of registry.entries) delete entry.identity.familyAliases;
+  accept('missing-familyAliases', registry);
+
+  registry = structuredClone(current);
+  for (const entry of registry.entries) delete entry.identity.variationsPostscriptPrefix;
+  accept('missing-variationsPostscriptPrefix', registry);
+
+  registry = structuredClone(current);
+  delete registry.entries[0].identity.namedInstances;
+  delete registry.entries[1].identity.familyAliases;
+  delete registry.entries[2].identity.variationsPostscriptPrefix;
+  accept('mixed-missing-derived', registry);
+
+  const reject = (label, change, legacyFields = []) => {
+    const registry = structuredClone(current);
+    const [entry] = registry.entries;
+    for (const field of legacyFields) delete entry.identity[field];
+    change(entry, registry);
+    const bytes = Buffer.from(JSON.stringify(registry));
+    writeFileSync(path, bytes);
+    const read = readFontLibrary(libraryDir);
+    assert.ok(read.error || read.entries[0].error, label);
+    assert.ok(read.entries[0].error, label);
+    assert.throws(() => registerFonts(libraryDir, approvals, now), label);
+    assert.deepEqual(readFileSync(path), bytes, label);
+    return read.entries[0].error;
+  };
+
+  for (const value of [[], null, ['Forged'], {}, 'invalid']) {
+    for (const legacyFields of [[], ['namedInstances'], ['variationsPostscriptPrefix'], derivedFields.filter((field) => field !== 'familyAliases')]) {
+      const error = reject('familyAliases=' + JSON.stringify(value) + ' legacy=' + legacyFields.join(','),
+        (entry) => { entry.identity.familyAliases = value; }, legacyFields);
+      assert.match(error, /登记与真实字体不一致/);
+    }
+  }
+  for (const value of ['Forged', '', 123, []]) {
+    for (const legacyFields of [[], ['namedInstances'], ['familyAliases'], derivedFields.filter((field) => field !== 'variationsPostscriptPrefix')]) {
+      const error = reject('variationsPostscriptPrefix=' + JSON.stringify(value) + ' legacy=' + legacyFields.join(','),
+        (entry) => { entry.identity.variationsPostscriptPrefix = value; }, legacyFields);
+      assert.match(error, /登记与真实字体不一致/);
+    }
+  }
+  for (const field of ['family', 'instances', 'weight', 'os2State', 'cmapState', 'sha256']) {
+    reject('missing-' + field, (entry) => { delete entry.identity[field]; }, derivedFields);
+  }
+  reject('unknown-extra', (entry) => { entry.identity.extra = true; }, derivedFields);
+  for (const value of [{}, null, [], 'invalid']) {
+    reject('identity=' + JSON.stringify(value), (entry) => { entry.identity = value; });
+  }
+});
+
 test('未决候选的指纹仍绑定完整 identity，旧指纹与伪造指纹不能确认', (context) => {
   const { input, libraryDir } = fixture(context);
   const [card] = discoverFonts(input).questions;
@@ -426,7 +519,14 @@ test('未决候选的指纹仍绑定完整 identity，旧指纹与伪造指纹�
   const old = structuredClone(card);
   delete old.options[0].identity.namedInstances;
   assert.notEqual(fingerprintOf(old), card.fingerprint);
-  for (const fingerprint of [fingerprintOf(old), '0'.repeat(64)]) {
+  const staleFingerprints = [fingerprintOf(old), '0'.repeat(64)];
+  for (const field of ['familyAliases', 'variationsPostscriptPrefix']) {
+    const stale = structuredClone(card);
+    delete stale.options[0].identity[field];
+    assert.notEqual(fingerprintOf(stale), card.fingerprint);
+    staleFingerprints.push(fingerprintOf(stale));
+  }
+  for (const fingerprint of staleFingerprints) {
     assert.throws(() => applyAnswers({ ...input, config: {}, questions: [{ ...card, id: 'F1' }],
       answers: [{ id: 'F1', fingerprint, value: { confirmed: [{ id: card.options[0].id, license, evidence }] } }], now }), /指纹已过期/);
     assert.equal(existsSync(join(libraryDir, 'registry.json')), false);
