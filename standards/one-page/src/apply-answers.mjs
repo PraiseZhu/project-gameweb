@@ -241,11 +241,12 @@ function applyButtonAction(config, card, value, style, inventories) {
     } else if (choice === 'open-modal') {
       // 语言分流弹层：value.modal 可传对象 {target, langTargets}
       // （同一按钮按页面语言打开不同弹层；语言未命中即该语言无动作，issue #231 决办）。
-      const modal = typeof value.modal === 'object' && value.modal ? value.modal.target : value.modal;
+      const modalSpec = value.modal ?? card.suggestedModalLangTargets ?? null;
+      const modal = typeof modalSpec === 'object' && modalSpec ? modalSpec.target : modalSpec;
       if (!modal) throw new StoppedError('answer-invalid', `${card.id} 需要 modal`);
       const action = { type: 'open-modal', target: modal };
-      if (typeof value.modal === 'object' && value.modal?.langTargets) {
-        const langTargets = value.modal.langTargets;
+      if (typeof modalSpec === 'object' && modalSpec?.langTargets) {
+        const langTargets = modalSpec.langTargets;
         if (Object.prototype.hasOwnProperty.call(langTargets, modal)) {
           throw new StoppedError('answer-invalid', `${card.id} modal 需要引用键，不是语言码`);
         }

@@ -3,6 +3,7 @@
 // 本模块不修改基础语言成品；所有生成只发生在命中语种的外语页。
 import { createSafeStaticServer } from '../../../stop1-figma-pixel/tool/src/safe-server.mjs';
 import { allNodesOf } from '../../../figma-naming/tool/src/inventory.mjs';
+import { langCodeOf, localeOfSelfName } from '../../../figma-naming/tool/src/onepage/language-selfnames.mjs';
 import { sha256Hex } from '../canonical.mjs';
 import { PACK_FILES } from '../handoff-check.mjs';
 import { assetExportPolicyKey } from '../c-assets.mjs';
@@ -14,6 +15,24 @@ const esc = (value) => String(value ?? '').replace(/[&<>"]/g, (ch) => ({ '&': '&
 const isForeign = (node, baseLanguage) => Array.isArray(node?.langs) && node.langs.length > 0 && !node.langs.includes(baseLanguage);
 const visible = (node) => Boolean(node) && node.visible !== false && node.designVisible !== false
   && node.why !== 'invisible' && node.why !== 'ref';
+const LANG_ORDER = ['cn', 'tw', 'en', 'jp', 'kr'];
+const sortLangs = (set) => [...set].sort((a, b) => {
+  const ia = LANG_ORDER.indexOf(a);
+  const ib = LANG_ORDER.indexOf(b);
+  if (ia >= 0 && ib >= 0) return ia - ib;
+  if (ia >= 0) return -1;
+  if (ib >= 0) return 1;
+  return a.localeCompare(b);
+});
+
+function variantLangOf(variant) {
+  const raw = variant?.componentProperties?.lang;
+  const fromProps = raw && typeof raw === 'object' && 'value' in raw ? raw.value : raw;
+  const value = typeof fromProps === 'string' && fromProps.trim()
+    ? fromProps
+    : /^lang=(\w+)$/.exec(variant?.name ?? '')?.[1] ?? null;
+  return typeof value === 'string' && value.trim() ? value.trim().toLowerCase() : null;
+}
 
 export function foreignNodeDomId(end, node) {
   const prefix = ROLE_SET.has(node?.role) ? node.role : (node?.role || 'node');
@@ -65,6 +84,12 @@ export function foreignCatalog({ meta, inventories, baseLanguage }) {
         langs: [...node.langs], domId: foreignNodeDomId(end, node),
         screenDomId: screenDomIdOf({ node, meta, end, inventory }) });
     }
+    for (const entry of variantForeignDropmenus({ inventory, baseLanguage })) {
+      catalog.push({ end, nodeId: entry.syntheticId, scope: 'page', role: 'dropmenu', name: entry.name,
+        langs: [...entry.langs],
+        domId: foreignNodeDomId(end, { scope: 'page', role: 'dropmenu', id: entry.syntheticId }),
+        screenDomId: screenDomIdOf({ node: entry.pageInstance, meta, end, inventory }) });
+    }
   }
   return catalog;
 }
@@ -102,6 +127,117 @@ function dropmenuVariants({ node, inventory }) {
     variants.set(value, { variant, root, nodes });
   }
   return variants.has('off') && variants.has('on') ? { set, variants } : null;
+}
+
+function visibleInVariant(variant, node) {
+  const nodes = variant?.nodes ?? [];
+  const byId = new Map(nodes.map((item) => [item.id, item]));
+  const rootId = variant?.id;
+  let current = node;
+  const seen = new Set();
+  while (current && current.id && !seen.has(current.id)) {
+    seen.add(current.id);
+    if (!visible(current)) return false;
+    if (current.id === rootId) return true;
+    const parent = current.parentId ? byId.get(current.parentId) : null;
+    if (!parent) return false;
+    current = parent;
+  }
+  return false;
+}
+
+function baseNameOf(node) {
+  return String(node?.name ?? '').split('@')[0];
+}
+
+function secAncestorIdOf(node, byId) {
+  for (const id of [...(node?.ancestorIds ?? [])].reverse()) {
+    if (byId.get(id)?.role === 'sec') return id;
+  }
+  const seen = new Set();
+  let current = node;
+  while (current?.parentId && !seen.has(current.parentId)) {
+    seen.add(current.parentId);
+    const parent = byId.get(current.parentId);
+    if (!parent) break;
+    if (parent.role === 'sec') return parent.id;
+    current = parent;
+  }
+  return '';
+}
+
+export function variantForeignDropmenus({ inventory, baseLanguage }) {
+  const sets = (inventory?.attachments?.componentSets ?? [])
+    .filter((set) => set?.componentPropertyDefinitions?.lang?.type === 'VARIANT');
+  const baseByVariantId = new Map();
+  for (const set of sets) {
+    const baseVariant = (set.variants ?? []).find((variant) => variantLangOf(variant) === baseLanguage);
+    if (!baseVariant?.id) continue;
+    baseByVariantId.set(baseVariant.id, { set, baseVariant });
+  }
+  if (!baseByVariantId.size) return [];
+  const all = allNodesOf(inventory);
+  const byId = new Map(all.map((node) => [node.id, node]));
+  const pageLevelBySec = new Map();
+  for (const node of inventory?.nodes ?? []) {
+    if (node?.scope !== 'page' || node.status !== 'determined' || !visible(node)
+      || node.role !== 'dropmenu') continue;
+    const secId = secAncestorIdOf(node, byId);
+    if (!pageLevelBySec.has(secId)) pageLevelBySec.set(secId, { setIds: new Set(), names: new Set() });
+    const bucket = pageLevelBySec.get(secId);
+    const setId = dropmenuVariants({ node, inventory })?.set?.id ?? null;
+    if (setId) bucket.setIds.add(setId);
+    const baseName = baseNameOf(node);
+    if (baseName) bucket.names.add(baseName);
+  }
+  const entries = [];
+  for (const pageInstance of inventory?.nodes ?? []) {
+    if (pageInstance?.scope !== 'page' || pageInstance.status !== 'determined'
+      || pageInstance.type !== 'INSTANCE' || !visible(pageInstance) || !pageInstance.componentId) continue;
+    const base = baseByVariantId.get(pageInstance.componentId);
+    if (!base) continue;
+    const pageLevel = pageLevelBySec.get(secAncestorIdOf(pageInstance, byId));
+    const baseVisibleSetIds = new Set();
+    const baseVisibleNames = new Set();
+    for (const dm of base.baseVariant.nodes ?? []) {
+      if (!visible(dm) || dm.role !== 'dropmenu') continue;
+      const setId = dropmenuVariants({ node: dm, inventory })?.set?.id ?? null;
+      if (setId) baseVisibleSetIds.add(setId);
+      if (dm.name) baseVisibleNames.add(dm.name);
+    }
+    const groups = new Map();
+    for (const variant of base.set.variants ?? []) {
+      const vLang = variantLangOf(variant);
+      if (!vLang || vLang === baseLanguage) continue;
+      const variantRoot = (variant.nodes ?? []).find((item) => item.id === variant.id) ?? null;
+      if (!variantRoot) continue;
+      for (const dm of (variant.nodes ?? []).filter((item) => item.role === 'dropmenu')) {
+        if (!visible(dm) || !visibleInVariant(variant, dm)) continue;
+        const dmSetId = dropmenuVariants({ node: dm, inventory })?.set?.id ?? null;
+        const key = dmSetId || dm.name || dm.id;
+        const dmBaseName = baseNameOf(dm);
+        if ((dmSetId && baseVisibleSetIds.has(dmSetId)) || (dm.name && baseVisibleNames.has(dm.name))) continue;
+        if ((dmSetId && pageLevel?.setIds.has(dmSetId)) || (dmBaseName && pageLevel?.names.has(dmBaseName))) continue;
+        const groupKey = pageInstance.id + '\0' + key;
+        if (!groups.has(groupKey)) {
+          groups.set(groupKey, {
+            pageInstance, setId: dmSetId, name: dm.name ?? '', langs: new Set(), byLang: new Map(),
+            syntheticId: 'I' + pageInstance.id + ';' + (dmSetId || dm.name || dm.id),
+          });
+        }
+        const group = groups.get(groupKey);
+        group.langs.add(vLang);
+        if (!group.byLang.has(vLang)) {
+          group.byLang.set(vLang, { variantRoot, dropmenuNode: dm, setId: dmSetId });
+        }
+      }
+    }
+    for (const group of groups.values()) {
+      if (!group.langs.size) continue;
+      entries.push({ ...group, langs: sortLangs(group.langs) });
+    }
+  }
+  return entries;
 }
 
 function descendantsOf(nodeId, nodes) {
@@ -320,6 +456,28 @@ function controlAction({ ownerNode, control, variantRoot, index }) {
     return { type: 'menu-select', value: null, targets: flatNode.implicitClick.dyn ?? [] };
   }
   if (control.action) return control.action;
+  if (ownerNode?.role === 'dropmenu' && variantRoot) {
+    const inScope = control.id === variantRoot.id
+      || (control.ancestorIds ?? []).includes(variantRoot.id);
+    if (inScope) {
+      const items = [...(index.nodes?.values?.() ?? [])].filter((item) => item.scope === control.scope
+        && visible(item) && item.type === 'TEXT'
+        && (item.id === control.id || (item.ancestorIds ?? []).includes(control.id)));
+      const texts = items.map((item) => String(item.text?.characters ?? item.characters ?? '').trim())
+        .filter(Boolean);
+      if (texts.length) {
+        const codes = texts.map((text) => {
+          const locale = localeOfSelfName(text);
+          return locale ? langCodeOf(locale) : null;
+        });
+        const unique = new Set(codes);
+        if (codes.every(Boolean) && unique.size === 1) {
+          return { type: 'open-link', key: 'language-' + sha256Hex([ownerNode.id, control.id]).slice(0, 16),
+            url: null, language: [...unique][0] };
+        }
+      }
+    }
+  }
   return null;
 }
 
@@ -596,6 +754,95 @@ function renderRootPaint({ root, ctx, paint, index }) {
   return { css: paint.css, html: '', image: null };
 }
 
+function renderDropmenu({ dropmenuNode, attrNodeId, name, langs, label, box, host, domId, ctx, rules }) {
+  const { tag, lang, fontFamily, translate } = ctx;
+  const variants = dropmenuVariants({ node: dropmenuNode, inventory: ctx.inventory });
+  if (!variants) return { ok: false, reason: 'dropmenu-variants-missing' };
+  const off = variants.variants.get('off');
+  const on = variants.variants.get('on');
+  const offBox = boxOf(off.root);
+  const onBox = boxOf(on.root) ?? offBox;
+  if (!offBox || !onBox) return { ok: false, reason: 'dropmenu-box-missing' };
+  const toggleId = domId + '-toggle';
+  const panelId = domId + '-expanded';
+  // 先登记 on 变体内的 dyn/ 目标（按子节点 domId），供 menu-select 动作接线与点击验证。
+  const offIndex = indexPool(off.root, off.nodes, lang);
+  const onIndex = indexPool(on.root, on.nodes, lang);
+  const onVisible = onIndex.allVisible();
+  const panelBox = unionBox(onBox, onVisible);
+  const panelLeft = panelBox.x - onBox.x;
+  const panelTop = panelBox.y - onBox.y;
+  const panelExpanded = Math.abs(panelLeft) > 1e-6 || Math.abs(panelTop) > 1e-6
+    || Math.abs(panelBox.w - onBox.w) > 1e-6 || Math.abs(panelBox.h - onBox.h) > 1e-6;
+  for (const dyn of onVisible.filter((item) => item.role === 'dyn')) {
+    const dynId = subDomId(panelId, dyn);
+    ctx.dynDomIds.push(dynId);
+    ctx.dynTargetMap.set(dyn.id, dynId);
+    ctx.dynTargetMap.set('I' + dropmenuNode.id + ';' + dyn.id, dynId);
+  }
+  const offPaint = nodePaint(off.root, host.fixUnit);
+  const onPaint = nodePaint(on.root, host.fixUnit);
+  const offRootPaint = renderRootPaint({ root: off.root, ctx, paint: offPaint, index: offIndex });
+  const offRender = offPaint.imageNeeded
+    ? { html: offRootPaint.html, rules: [], optionActions: [] }
+    : renderSubtree({ root: off.root, nodes: off.nodes, containerId: toggleId, originBox: offBox,
+        ctx, ownerNode: dropmenuNode, variantRootId: off.variant.id });
+  if (offPaint.imageNeeded) {
+    offRender.html += offIndex.allVisible()
+      .filter((item) => item.type === 'TEXT' || item.role === 'copy').map((item) => {
+        const tbox = boxOf(item);
+        if (!tbox) return '';
+        const tid = subDomId(toggleId, item);
+        offRender.rules.push(rectRule(tag, tid, tbox, offBox, host.fixUnit, textStyle(item, host.fixUnit, fontFamily)));
+        return `<span class="copy foreign-injected" id="${tid}" data-foreign-text-node="${esc(item.id)}">${esc(translate(item))}</span>`;
+      }).join('');
+  }
+  const onRootPaint = renderRootPaint({ root: on.root, ctx, paint: onPaint, index: onIndex });
+  const onRender = onPaint.imageNeeded
+    ? { html: onRootPaint.html + onIndex.allVisible()
+        .filter((item) => item.type === 'TEXT' || item.role === 'copy').map((item) => {
+          const tbox = boxOf(item);
+          if (!tbox) return '';
+          const tid = subDomId(panelId, item);
+          rules.push(rectRule(tag, tid, tbox, panelBox, host.fixUnit, textStyle(item, host.fixUnit, fontFamily)));
+          return `<span class="copy foreign-injected" id="${tid}" data-foreign-text-node="${esc(item.id)}">${esc(translate(item))}</span>`;
+        }).join(''), rules: [], optionActions: [] }
+    : renderSubtree({ root: on.root, nodes: on.nodes, containerId: panelId, originBox: panelBox,
+        ctx, ownerNode: dropmenuNode, variantRootId: on.variant.id, interactiveControls: true });
+  const optionActions = onRender.optionActions;
+  ctx.actions[toggleId] = { type: 'toggle-menu', targets: [panelId] };
+  const menuWidth = cssLen(panelBox.w, host.fixUnit);
+  const menuHeight = cssLen(panelBox.h, host.fixUnit);
+  const nodeRules = [];
+  nodeRules.push(`html[lang="${tag}"] #${domId}{position:absolute;left:${cssLen(box.x - host.hostBox.x, host.fixUnit)};top:${cssLen(box.y - host.hostBox.y, host.fixUnit)};width:${cssLen(box.w, host.fixUnit)};height:${cssLen(box.h, host.fixUnit)};margin:0;box-sizing:border-box;--menu-width:${menuWidth};--menu-height:${menuHeight};z-index:20;pointer-events:auto}`);
+  nodeRules.push(`html[lang="${tag}"] #${domId}:is(:has(.menu-panel:not([hidden])),:has([data-menu]:not([hidden])),.has-open-menu){z-index:45}`);
+  nodeRules.push(`html[lang="${tag}"] #${domId}>.menu-toggle{position:relative;width:100%;height:${cssLen(offBox.h, host.fixUnit)};min-height:0;padding:0;border:0;background:none;overflow:visible;${offPaint.css}}`);
+  nodeRules.push(`html[lang="${tag}"] #${domId}>.menu-toggle>.foreign-art-fill{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}`);
+  const panelCss = [];
+  if (Math.abs(panelLeft) > 1e-6) panelCss.push(`left:${cssLen(panelLeft, host.fixUnit)}`);
+  if (Math.abs(panelTop) > 1e-6) {
+    panelCss.push(`--menu-top-shift:${cssLen(panelTop, host.fixUnit)}`);
+    panelCss.push(`top:var(--menu-offset,${cssLen(panelTop, host.fixUnit)})`);
+  }
+  if (!panelExpanded && onRootPaint.css) panelCss.push(onRootPaint.css);
+  if (panelCss.length) nodeRules.push(`html[lang="${tag}"] #${panelId}{${panelCss.join(';')}}`);
+  const panelRootArt = panelExpanded && onRootPaint.css
+    ? '<div class="foreign-art-fill" aria-hidden="true"></div>' : '';
+  if (panelExpanded) {
+    const fillCss = `position:absolute;left:${cssLen(onBox.x - panelBox.x, host.fixUnit)};top:${cssLen(onBox.y - panelBox.y, host.fixUnit)};width:${cssLen(onBox.w, host.fixUnit)};height:${cssLen(onBox.h, host.fixUnit)};pointer-events:none${onRootPaint.css ? ';' + onRootPaint.css : ''}`;
+    nodeRules.push(`html[lang="${tag}"] #${panelId}>.foreign-art-fill{${fillCss}}`);
+  } else {
+    nodeRules.push(`html[lang="${tag}"] #${panelId}>.foreign-art-fill{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}`);
+  }
+  rules.push(...offRender.rules, ...onRender.rules);
+  const html = `<div class="module ${domId}" id="${domId}" data-role="dropmenu" data-foreign-lang-node="${esc(attrNodeId)}" data-foreign-langs="${esc(langs.join(','))}">`
+    + `<button class="menu-toggle" type="button" data-action id="${toggleId}" aria-expanded="false" aria-controls="${panelId}" aria-label="${esc(label || name || 'menu')}">${offRender.html}</button>`
+    + `<div class="menu-panel" data-overlay data-menu data-dismiss-outside hidden inert tabindex="-1" id="${panelId}">${panelRootArt}${onRender.html}</div>`
+    + `</div>`;
+  rules.push(...nodeRules);
+  return { ok: true, html, optionActions };
+}
+
 export function planForeignNodes({
   end, lang, baseLanguage, languages, inventory, meta, obligations, translations,
   fileKey, fontFamily, tag,
@@ -603,9 +850,16 @@ export function planForeignNodes({
   const all = allNodesOf(inventory);
   const byId = new Map(all.map((node) => [node.id, node]));
   const top = topLevelForeignNodes({ inventory, baseLanguage });
+  const variantDropmenus = variantForeignDropmenus({ inventory, baseLanguage });
   const catalog = top.map((node) => ({ end, nodeId: node.id, scope: node.scope ?? 'page', role: node.role,
     name: node.name ?? '', langs: [...node.langs], domId: foreignNodeDomId(end, node),
     screenDomId: screenDomIdOf({ node, meta, end, inventory }) }));
+  for (const entry of variantDropmenus) {
+    catalog.push({ end, nodeId: entry.syntheticId, scope: 'page', role: 'dropmenu', name: entry.name,
+      langs: [...entry.langs],
+      domId: foreignNodeDomId(end, { scope: 'page', role: 'dropmenu', id: entry.syntheticId }),
+      screenDomId: screenDomIdOf({ node: entry.pageInstance, meta, end, inventory }) });
+  }
   const targets = top.filter((node) => node.langs.includes(lang));
   const records = [];
   const exportPlans = [];
@@ -635,100 +889,17 @@ export function planForeignNodes({
       exportPlans, images, actions, links, languageUrls, dynDomIds: [], dynTargetMap: new Map(),
     };
     let html = '';
-    let nodeRules = [];
     let optionActions = [];
     if (node.role === 'dropmenu') {
-      const variants = dropmenuVariants({ node, inventory });
-      if (!variants) {
+      const rendered = renderDropmenu({ dropmenuNode: node, attrNodeId: node.id, name: node.name ?? '',
+        langs: node.langs, label: node.label, box, host, domId, ctx, rules });
+      if (!rendered.ok) {
         records.push({ end, nodeId: node.id, role: node.role, name: node.name ?? '', langs: [...node.langs],
-          domId, screenDomId, hostDomId: host.hostDomId, inserted: false, reason: 'dropmenu-variants-missing' });
+          domId, screenDomId, hostDomId: host.hostDomId, inserted: false, reason: rendered.reason });
         continue;
       }
-      const off = variants.variants.get('off');
-      const on = variants.variants.get('on');
-      const offBox = boxOf(off.root);
-      const onBox = boxOf(on.root) ?? offBox;
-      if (!offBox || !onBox) {
-        records.push({ end, nodeId: node.id, role: node.role, name: node.name ?? '', langs: [...node.langs],
-          domId, screenDomId, hostDomId: host.hostDomId, inserted: false, reason: 'dropmenu-box-missing' });
-        continue;
-      }
-      const toggleId = domId + '-toggle';
-      const panelId = domId + '-expanded';
-      // 先登记 on 变体内的 dyn/ 目标（按子节点 domId），供 menu-select 动作接线与点击验证。
-      const offIndex = indexPool(off.root, off.nodes, lang);
-      const onIndex = indexPool(on.root, on.nodes, lang);
-      const onVisible = onIndex.allVisible();
-      const panelBox = unionBox(onBox, onVisible);
-      const panelLeft = panelBox.x - onBox.x;
-      const panelTop = panelBox.y - onBox.y;
-      const panelExpanded = Math.abs(panelLeft) > 1e-6 || Math.abs(panelTop) > 1e-6
-        || Math.abs(panelBox.w - onBox.w) > 1e-6 || Math.abs(panelBox.h - onBox.h) > 1e-6;
-      for (const dyn of onVisible.filter((item) => item.role === 'dyn')) {
-        const dynId = subDomId(panelId, dyn);
-        ctx.dynDomIds.push(dynId);
-        ctx.dynTargetMap.set(dyn.id, dynId);
-        ctx.dynTargetMap.set('I' + node.id + ';' + dyn.id, dynId);
-      }
-      const offPaint = nodePaint(off.root, host.fixUnit);
-      const onPaint = nodePaint(on.root, host.fixUnit);
-      const offRootPaint = renderRootPaint({ root: off.root, ctx, paint: offPaint, index: offIndex });
-      const offRender = offPaint.imageNeeded
-        ? { html: offRootPaint.html, rules: [], optionActions: [] }
-        : renderSubtree({ root: off.root, nodes: off.nodes, containerId: toggleId, originBox: offBox,
-            ctx, ownerNode: node, variantRootId: off.variant.id });
-      if (offPaint.imageNeeded) {
-        offRender.html += offIndex.allVisible()
-          .filter((item) => item.type === 'TEXT' || item.role === 'copy').map((item) => {
-            const tbox = boxOf(item);
-            if (!tbox) return '';
-            const tid = subDomId(toggleId, item);
-            offRender.rules.push(rectRule(tag, tid, tbox, offBox, host.fixUnit, textStyle(item, host.fixUnit, fontFamily)));
-            return `<span class="copy foreign-injected" id="${tid}" data-foreign-text-node="${esc(item.id)}">${esc(translate(item))}</span>`;
-          }).join('');
-      }
-      const onRootPaint = renderRootPaint({ root: on.root, ctx, paint: onPaint, index: onIndex });
-      const onRender = onPaint.imageNeeded
-        ? { html: onRootPaint.html + onIndex.allVisible()
-            .filter((item) => item.type === 'TEXT' || item.role === 'copy').map((item) => {
-              const tbox = boxOf(item);
-              if (!tbox) return '';
-              const tid = subDomId(panelId, item);
-              rules.push(rectRule(tag, tid, tbox, panelBox, host.fixUnit, textStyle(item, host.fixUnit, fontFamily)));
-              return `<span class="copy foreign-injected" id="${tid}" data-foreign-text-node="${esc(item.id)}">${esc(translate(item))}</span>`;
-            }).join(''), rules: [], optionActions: [] }
-        : renderSubtree({ root: on.root, nodes: on.nodes, containerId: panelId, originBox: panelBox,
-            ctx, ownerNode: node, variantRootId: on.variant.id, interactiveControls: true });
-      optionActions = onRender.optionActions;
-      actions[toggleId] = { type: 'toggle-menu', targets: [panelId] };
-      const menuWidth = cssLen(panelBox.w, host.fixUnit);
-      const menuHeight = cssLen(panelBox.h, host.fixUnit);
-      nodeRules.push(`html[lang="${tag}"] #${domId}{position:absolute;left:${cssLen(box.x - host.hostBox.x, host.fixUnit)};top:${cssLen(box.y - host.hostBox.y, host.fixUnit)};width:${cssLen(box.w, host.fixUnit)};height:${cssLen(box.h, host.fixUnit)};margin:0;box-sizing:border-box;--menu-width:${menuWidth};--menu-height:${menuHeight};z-index:20;pointer-events:auto}`);
-      nodeRules.push(`html[lang="${tag}"] #${domId}:is(:has(.menu-panel:not([hidden])),:has([data-menu]:not([hidden])),.has-open-menu){z-index:45}`);
-      nodeRules.push(`html[lang="${tag}"] #${domId}>.menu-toggle{position:relative;width:100%;height:${cssLen(offBox.h, host.fixUnit)};min-height:0;padding:0;border:0;background:none;overflow:visible;${offPaint.css}}`);
-      nodeRules.push(`html[lang="${tag}"] #${domId}>.menu-toggle>.foreign-art-fill{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}`);
-      const panelCss = [];
-      if (Math.abs(panelLeft) > 1e-6) panelCss.push(`left:${cssLen(panelLeft, host.fixUnit)}`);
-      if (Math.abs(panelTop) > 1e-6) {
-        panelCss.push(`--menu-top-shift:${cssLen(panelTop, host.fixUnit)}`);
-        panelCss.push(`top:var(--menu-offset,${cssLen(panelTop, host.fixUnit)})`);
-      }
-      if (!panelExpanded && onRootPaint.css) panelCss.push(onRootPaint.css);
-      if (panelCss.length) nodeRules.push(`html[lang="${tag}"] #${panelId}{${panelCss.join(';')}}`);
-      const panelRootArt = panelExpanded && onRootPaint.css
-        ? '<div class="foreign-art-fill" aria-hidden="true"></div>' : '';
-      if (panelExpanded) {
-        const fillCss = `position:absolute;left:${cssLen(onBox.x - panelBox.x, host.fixUnit)};top:${cssLen(onBox.y - panelBox.y, host.fixUnit)};width:${cssLen(onBox.w, host.fixUnit)};height:${cssLen(onBox.h, host.fixUnit)};pointer-events:none${onRootPaint.css ? ';' + onRootPaint.css : ''}`;
-        nodeRules.push(`html[lang="${tag}"] #${panelId}>.foreign-art-fill{${fillCss}}`);
-      } else {
-        nodeRules.push(`html[lang="${tag}"] #${panelId}>.foreign-art-fill{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}`);
-      }
-      rules.push(...offRender.rules, ...onRender.rules);
-      html = `<div class="module ${domId}" id="${domId}" data-role="dropmenu" data-foreign-lang-node="${esc(node.id)}" data-foreign-langs="${esc(node.langs.join(','))}">`
-        + `<button class="menu-toggle" type="button" data-action id="${toggleId}" aria-expanded="false" aria-controls="${panelId}" aria-label="${esc(node.label || node.name || 'menu')}">${offRender.html}</button>`
-        + `<div class="menu-panel" data-overlay data-menu data-dismiss-outside hidden inert tabindex="-1" id="${panelId}">${panelRootArt}${onRender.html}</div>`
-        + `</div>`;
-      rules.push(...nodeRules);
+      html = rendered.html;
+      optionActions = rendered.optionActions;
     } else {
       const paint = nodePaint(node, host.fixUnit);
       const pool = all.filter((item) => item.id === node.id
@@ -778,6 +949,61 @@ export function planForeignNodes({
       domId, screenDomId, hostDomId: host.hostDomId, inserted: true,
       ...(node.role === 'dropmenu' ? { toggleDomId: domId + '-toggle', panelDomId: domId + '-expanded' } : {}),
       options: optionActions });
+  }
+
+  for (const entry of variantDropmenus) {
+    if (!entry.langs.includes(lang)) continue;
+    const domId = foreignNodeDomId(end, { scope: 'page', role: 'dropmenu', id: entry.syntheticId });
+    const screenDomId = screenDomIdOf({ node: entry.pageInstance, meta, end, inventory });
+    const pair = entry.byLang.get(lang);
+    const traces = (meta.nodes ?? []).filter((row) => row.end === end);
+    const trace = traces.find((row) => row.nodeId === entry.pageInstance.id && row.domId);
+    if (!trace || !pair?.variantRoot || !pair?.dropmenuNode) {
+      records.push({ end, nodeId: entry.syntheticId, role: 'dropmenu', name: entry.name, langs: [...entry.langs],
+        domId, screenDomId, hostDomId: trace?.domId ?? null, inserted: false, reason: 'host-missing' });
+      continue;
+    }
+    const instBox = boxOf(entry.pageInstance);
+    const vRootBox = boxOf(pair.variantRoot);
+    const dmBox = boxOf(pair.dropmenuNode);
+    if (!instBox || !vRootBox || !dmBox) {
+      records.push({ end, nodeId: entry.syntheticId, role: 'dropmenu', name: entry.name, langs: [...entry.langs],
+        domId, screenDomId, hostDomId: trace.domId, inserted: false, reason: 'dropmenu-box-missing' });
+      continue;
+    }
+    const fixUnit = entry.pageInstance.role === 'fix'
+      || (entry.pageInstance.ancestorIds ?? []).some((id) => byId.get(id)?.role === 'fix'
+        || traces.some((row) => row.nodeId === id && row.role === 'fix'));
+    const scaleX = instBox.w > 0 && vRootBox.w > 0 ? instBox.w / vRootBox.w : 1;
+    const scaleY = instBox.h > 0 && vRootBox.h > 0 ? instBox.h / vRootBox.h : 1;
+    const relBox = {
+      x: (dmBox.x - vRootBox.x) * scaleX,
+      y: (dmBox.y - vRootBox.y) * scaleY,
+      w: dmBox.w * scaleX,
+      h: dmBox.h * scaleY,
+    };
+    const host = {
+      hostDomId: trace.domId, hostIsScreen: false,
+      hostBox: { x: 0, y: 0, w: instBox.w, h: instBox.h },
+      fixUnit, hostRole: trace.role,
+    };
+    const ctx = {
+      end, lang, tag, baseLanguage, fixUnit: host.fixUnit, fileKey, fontFamily, translate,
+      obligations: obligationIndex, scopeLanguages, meta, inventory, byId,
+      exportPlans, images, actions, links, languageUrls, dynDomIds: [], dynTargetMap: new Map(),
+    };
+    const rendered = renderDropmenu({ dropmenuNode: pair.dropmenuNode, attrNodeId: entry.syntheticId,
+      name: entry.name, langs: entry.langs, label: pair.dropmenuNode.label ?? pair.dropmenuNode.name,
+      box: relBox, host, domId, ctx, rules });
+    if (!rendered.ok) {
+      records.push({ end, nodeId: entry.syntheticId, role: 'dropmenu', name: entry.name, langs: [...entry.langs],
+        domId, screenDomId, hostDomId: host.hostDomId, inserted: false, reason: rendered.reason });
+      continue;
+    }
+    fragments.push({ html: rendered.html, hostDomId: host.hostDomId, hostIsScreen: false });
+    records.push({ end, nodeId: entry.syntheticId, role: 'dropmenu', name: entry.name, langs: [...entry.langs],
+      domId, screenDomId, hostDomId: host.hostDomId, inserted: true,
+      toggleDomId: domId + '-toggle', panelDomId: domId + '-expanded', options: rendered.optionActions });
   }
 
   return {
