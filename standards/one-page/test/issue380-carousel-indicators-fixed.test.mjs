@@ -354,15 +354,28 @@ test('issue #380 正例：动画中途连点（rapid flip）无残留 DOM/样式
       assertCleanAfter(after, { owner: 'owner', panels: ['panel-a', 'panel-b'], expectedPanels: ['panel-a'], expectedPressed: '0' });
       assertStable(baseline.rects, after.rects, 'rapid flip 结束');
 
-      // 动画进行中直接点击 pinned 指示点（pin 为 pointer-events:none，走 DOM click）。
+      // 动画进行中真实指针命中点击 pinned 指示点（验证 pin pointer-events:none 与按钮命中不退化）。
       await page.locator('#next').click();
       await waitTrack();
       const pinned = await page.evaluate(() => {
         const node = document.querySelector('[data-moving-indicators] #ind-owner-panel-b-0');
-        return node ? { id: node.id, page: node.dataset.carouselPage } : null;
+        if (!node) return null;
+        const rect = node.getBoundingClientRect();
+        const x = rect.left + rect.width / 2;
+        const y = rect.top + rect.height / 2;
+        const hit = document.elementFromPoint(x, y);
+        return {
+          id: node.id,
+          page: node.dataset.carouselPage,
+          x,
+          y,
+          hit: Boolean(hit && node.contains(hit)),
+        };
       });
-      assert.deepEqual(pinned, { id: 'ind-owner-panel-b-0', page: '0' }, '动画中 incoming 指示点位于固定层内');
-      await page.evaluate(() => document.querySelector('[data-moving-indicators] #ind-owner-panel-b-0').click());
+      assert.equal(pinned?.id, 'ind-owner-panel-b-0', '动画中 incoming 指示点位于固定层内');
+      assert.equal(pinned?.page, '0');
+      assert.equal(pinned?.hit, true, '动画中 pinned 指示点应可被真实指针命中');
+      await page.mouse.click(pinned.x, pinned.y);
       await waitSettled();
       const afterPinned = await page.evaluate(() => window.__carouselProbe.state('owner', ['panel-a', 'panel-b']));
       assertCleanAfter(afterPinned, { owner: 'owner', panels: ['panel-a', 'panel-b'], expectedPanels: ['panel-a'], expectedPressed: '0' });
@@ -448,11 +461,11 @@ test('issue #380 正例：auto-layout 面板固定列表时不引起后续兄弟
         state: window.__carouselProbe.state('owner', ['panel-a', 'panel-b']),
         placeholders: document.querySelectorAll('[data-carousel-indicator-placeholder]').length,
         listStyles: [...document.querySelectorAll('#owner .list')].map((node) => node.hasAttribute('style')),
-        afterATop: document.getElementById('after-panel-a').getBoundingClientRect().top,
+        afterBTop: document.getElementById('after-panel-b').getBoundingClientRect().top,
       }));
       assert.equal(after.placeholders, 0, 'finish() 后占位元素消失');
       assert.deepEqual(after.listStyles, [false, false], 'finish() 后列表宿主 style 属性完全清理');
-      assert.ok(Math.abs(after.afterATop - baseline.afterATop) <= 0.5, 'finish() 后后续兄弟归位');
+      assert.ok(Math.abs(after.afterBTop - baseline.afterATop) <= 0.5, 'finish() 后当前可见面板后续兄弟位置与基线一致');
       assertCleanAfter(after.state, {
         owner: 'owner', panels: ['panel-a', 'panel-b'], expectedPanels: ['panel-b'], expectedPressed: '1',
       });
@@ -483,6 +496,7 @@ test('issue #380 正例：原有 inline !important 样式精确还原且无空 s
             const el = document.getElementById(id);
             return {
               hasStyle: el.hasAttribute('style'),
+              cssText: el.style.cssText,
               entries: Array.from(el.style, (prop) => [prop, el.style.getPropertyValue(prop), el.style.getPropertyPriority(prop)]).sort(),
             };
           };
@@ -496,7 +510,9 @@ test('issue #380 正例：原有 inline !important 样式精确还原且无空 s
         assert.equal(initial.listB.hasStyle, false);
         assert.equal(initial.segA0.hasStyle, false);
         assert.deepEqual(initial.listA.entries.find(([prop]) => prop === 'visibility'), ['visibility', 'visible', 'important']);
-        assert.equal(initial.listA.entries.find(([prop]) => prop === 'outline')?.[2], 'important');
+        assert.equal(initial.listA.entries.find(([prop]) => prop === 'outline-style')?.[2], 'important');
+        assert.equal(initial.listA.entries.find(([prop]) => prop === 'outline-color')?.[2], 'important');
+        assert.equal(initial.listA.entries.find(([prop]) => prop === 'outline-width')?.[2], 'important');
 
         // Next：panel-a list 带原 visibility !important 被 outgoing 覆盖为 hidden !important。
         await page.locator('#next').click();
@@ -565,6 +581,7 @@ test('issue #380 正例：原有 inline !important 样式精确还原且无空 s
             const el = document.getElementById(id);
             return {
               hasStyle: el.hasAttribute('style'),
+              cssText: el.style.cssText,
               entries: Array.from(el.style, (prop) => [prop, el.style.getPropertyValue(prop), el.style.getPropertyPriority(prop)]).sort(),
             };
           };

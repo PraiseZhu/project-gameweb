@@ -705,7 +705,7 @@ export function runtime() {
           for (const [prop, value] of [
             ['margin-top', elStyle.marginTop], ['margin-right', elStyle.marginRight],
             ['margin-bottom', elStyle.marginBottom], ['margin-left', elStyle.marginLeft],
-            ['flex', elStyle.flex], ['grid-area', elStyle.gridArea],
+            ['flex', elStyle.flex], ['order', elStyle.order], ['grid-area', elStyle.gridArea],
             ['align-self', elStyle.alignSelf], ['justify-self', elStyle.justifySelf],
           ]) slot.style.setProperty(prop, value);
         } else {
