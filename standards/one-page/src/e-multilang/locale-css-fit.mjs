@@ -82,6 +82,34 @@ export function fitGroup(group) {
   return group.map(({ id, fontPx }) => ({ id, scale, originalPx:fontPx }));
 }
 
+// issue #379：C2 对非旋转单行非 flex 文本输出 width:max-content + margin-left 左锚，
+// 译文比设计盒宽时盒模型纯向右撑大、视觉中心右偏；测量端需按原设计盒中心判定
+// centerBreach，并在 max-content 撑大且 hug 方向为 both/left 时报告 alignDrift 驱动
+// box-grow 补偿居中。纯几何函数，无 DOM 依赖。
+export function evaluateAlignDrift({ row, box, ink, visualUnit }) {
+  const designW = Number.isFinite(row?.box?.w) && row.box.w > 0 && Number.isFinite(visualUnit) && visualUnit > 0
+    ? row.box.w * visualUnit : null;
+  const unpositionedByOverride = !row?.grown && !row?.flexAuto && !row?.flexPushRow
+    && !row?.rotated && !row?.locked && !row?.variantPositioned;
+  const maxContentExpanded = Boolean(unpositionedByOverride && designW != null
+    && Number.isFinite(box?.width) && box.width > designW + 1);
+  const centerBreach = (() => {
+    if (row?.hug?.direction !== 'both' || row?.hug?.maxWidth == null) return false;
+    const inkCx = (ink.left + ink.right) / 2;
+    const boxCx = maxContentExpanded ? box.x + designW / 2 : box.x + box.width / 2;
+    const half = row.hug.maxWidth * visualUnit / 2;
+    return inkCx - boxCx !== 0 && Math.abs(inkCx - boxCx) > 1
+      && (ink.width / 2 + Math.abs(inkCx - boxCx)) > half + 1;
+  })();
+  const alignDrift = (() => {
+    if (!maxContentExpanded) return false;
+    if (row?.hug?.direction !== 'both' && row?.hug?.direction !== 'left') return false;
+    const driftPx = row.hug.direction === 'both' ? (box.width - designW) / 2 : (box.width - designW);
+    return driftPx > 1;
+  })();
+  return { maxContentExpanded, centerBreach, alignDrift };
+}
+
 export function readLocaleLocks(css, tag, rows) {
   const starts = [...css.matchAll(/\/\* localeOverrides:start \*\//g)];
   const ends = [...css.matchAll(/\/\* localeOverrides:end \*\//g)];

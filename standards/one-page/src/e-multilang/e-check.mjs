@@ -601,15 +601,26 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               // 是「离中心±maxWidth/2 以内」，墨迹任一侧超出即排版失败。实证：pc 时间组
               // en 标题单行 534 设计宽 < 未收紧上限 687 放行，但 ink 中心偏包络右侧，
               // 两标题墨迹在中线相碰 25px，宽度闸全程绿灯。
+              const designW = Number.isFinite(row.box?.w) && row.box.w > 0 ? row.box.w * visualUnit : null;
+              const unpositionedByOverride = !row.grown && !row.flexAuto && !row.flexPushRow
+                && !row.rotated && !row.locked && !row.variantPositioned;
+              const maxContentExpanded = Boolean(unpositionedByOverride && designW != null
+                && Number.isFinite(box?.width) && box.width > designW + 1);
               const centerBreach = (() => {
                 if (row.hug?.direction !== 'both' || row.hug?.maxWidth == null) return false;
                 const inkCx = (ink.left + ink.right) / 2;
-                const boxCx = box.x + box.width / 2;
+                const boxCx = maxContentExpanded ? box.x + designW / 2 : box.x + box.width / 2;
                 const half = row.hug.maxWidth * visualUnit / 2;
                 return inkCx - boxCx !== 0 && Math.abs(inkCx - boxCx) > 1 && (ink.width / 2 + Math.abs(inkCx - boxCx)) > half + 1;
               })();
+              const alignDrift = (() => {
+                if (!maxContentExpanded) return false;
+                if (row.hug?.direction !== 'both' && row.hug?.direction !== 'left') return false;
+                const driftPx = row.hug.direction === 'both' ? (box.width - designW) / 2 : (box.width - designW);
+                return driftPx > 1;
+              })();
               const overflowW = !row.flexAuto && (ink.width > limitW * visualUnit + 1 || item.scrollWidth > item.clientWidth + 1
-                || centerBreach
+                || centerBreach || alignDrift
                 || ink.left < -1 || ink.right > innerWidth + 1 || box.x < -1 || box.right > innerWidth + 1);
               // flexAuto 行（弹窗 flex frame 内，2026-12-17 Lead (c) 裁定）：flex 自然换行
               // + HUG 高度合法增长，宽高溢出判定豁免；遮挡判定照常保留。
@@ -620,6 +631,7 @@ export async function measureLocale(browser, root, locale, meta, capture) {
                 // 墨迹绝对位置（css px，当前视口）：对称分栏居中 pass 用墨迹中心与
                 // 分隔线/条带边缘的偏差算 margin 偏移（按墨迹不按文本框居中）。
                 inkLeft: ink.left, inkRight: ink.right, inkWidth: ink.width, inkTop: ink.top, inkHeight: ink.height, inkLines: range.getClientRects().length,
+                centerBreach, alignDrift,
                 overflowW, overflowH, overflow:overflowW || overflowH }];
             });
           }, { rows: locale.rows.filter((row) => row.end === end), scopeId });
