@@ -273,11 +273,15 @@ test('issue #379 Chromium 正例 1：both 但初始 text-align:left（2122:12940
       const { browser } = await launchChromium();
       try {
         const measured0 = await measureLocale(browser, fixture.root, fixture.locale, fixture.meta);
-        assert.ok(rowsOf(measured0).every(({ row }) => row.overflowW && row.alignDrift), '基线应判 alignDrift 并溢出');
+        const rows0 = rowsOf(measured0);
+        assert.ok(rows0.length > 0, '应测到目标文案');
+        assert.ok(rows0.every(({ row }) => row.overflowW && row.alignDrift), '基线应判 alignDrift 并溢出');
         planAdjustments(fixture.locale, measured0, 0);
         fixture.writeHtml([...fixture.locale.rules].join('\n'));
         const measured1 = await measureLocale(browser, fixture.root, fixture.locale, fixture.meta);
-        for (const { record, row } of rowsOf(measured1)) {
+        const rows1 = rowsOf(measured1);
+        assert.ok(rows1.length > 0, '应测到目标文案');
+        for (const { record, row } of rows1) {
           assert.equal(row.alignDrift, false, `${record.width}x${record.height} 撑大后 alignDrift 应消失`);
           assert.equal(row.centerBreach, false, `${record.width}x${record.height} 撑大后 centerBreach 应消失`);
           assert.equal(row.overflowW, false, `${record.width}x${record.height} 撑大后应收敛`);
@@ -301,11 +305,15 @@ test('issue #379 Chromium 正例 2：left 且初始 text-align:left，box-grow �
       const { browser } = await launchChromium();
       try {
         const measured0 = await measureLocale(browser, fixture.root, fixture.locale, fixture.meta);
-        assert.ok(rowsOf(measured0).every(({ row }) => row.overflowW && row.alignDrift), '基线应判 alignDrift 并溢出');
+        const rows0 = rowsOf(measured0);
+        assert.ok(rows0.length > 0, '应测到目标文案');
+        assert.ok(rows0.every(({ row }) => row.overflowW && row.alignDrift), '基线应判 alignDrift 并溢出');
         planAdjustments(fixture.locale, measured0, 0);
         fixture.writeHtml([...fixture.locale.rules].join('\n'));
         const measured1 = await measureLocale(browser, fixture.root, fixture.locale, fixture.meta);
-        for (const { record, row } of rowsOf(measured1)) {
+        const rows1 = rowsOf(measured1);
+        assert.ok(rows1.length > 0, '应测到目标文案');
+        for (const { record, row } of rows1) {
           assert.equal(row.alignDrift, false, `${record.width}x${record.height} 撑大后 alignDrift 应消失`);
           assert.equal(row.overflowW, false, `${record.width}x${record.height} 撑大后应收敛`);
           assert.ok(Math.abs(row.inkRight - expectedRightPx(record, wrapLeftRem)) <= 1.5,
@@ -326,13 +334,17 @@ test('issue #379 Chromium 正例 3：无 --margin-left 的绝对定位节点，v
       const { browser } = await launchChromium();
       try {
         const measured0 = await measureLocale(browser, fixture.root, fixture.locale, fixture.meta);
-        assert.ok(rowsOf(measured0).every(({ row }) => row.overflowW && row.alignDrift), '基线应判 alignDrift 并溢出');
+        const rows0 = rowsOf(measured0);
+        assert.ok(rows0.length > 0, '应测到目标文案');
+        assert.ok(rows0.every(({ row }) => row.overflowW && row.alignDrift), '基线应判 alignDrift 并溢出');
         planAdjustments(fixture.locale, measured0, 0);
         const growRule = [...fixture.locale.rules].find((rule) => rule.includes('width:calc(var(--width) *'));
         assert.ok(growRule.includes('var(--margin-left, 0px)'), '补偿规则必须带 0px fallback');
         fixture.writeHtml([...fixture.locale.rules].join('\n'));
         const measured1 = await measureLocale(browser, fixture.root, fixture.locale, fixture.meta);
-        for (const { record, row } of rowsOf(measured1)) {
+        const rows1 = rowsOf(measured1);
+        assert.ok(rows1.length > 0, '应测到目标文案');
+        for (const { record, row } of rows1) {
           assert.equal(row.alignDrift, false, `${record.width}x${record.height} 撑大后 alignDrift 应消失`);
           assert.equal(row.overflowW, false, `${record.width}x${record.height} 撑大后应收敛`);
           const inkCx = (row.inkLeft + row.inkRight) / 2;
