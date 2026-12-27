@@ -7,7 +7,7 @@ import {
   planForeignNodes,
   variantForeignDropmenus,
 } from '../src/e-multilang/locale-foreign-nodes.mjs';
-import { buildButtonQuestions, detectModalLangTargets } from '../src/questions.mjs';
+import { buildButtonQuestions, detectModalLangTargets, fingerprintOf } from '../src/questions.mjs';
 import { applyAnswers } from '../src/apply-answers.mjs';
 
 const box = (x, y, w, h) => ({ x, y, w, h });
@@ -57,16 +57,20 @@ function dropmenuSet({ optionTexts = ['English', '繁體中文', '한국어'] } 
   })) };
 }
 
-function pcFixture({ optionTexts, baseVisibleDropmenu = false } = {}) {
+function pcFixture({ optionTexts, baseVisibleDropmenu = false, instanceBox = null, pageLevelDropmenu = false } = {}) {
   const dm = dropmenuSet({ optionTexts });
-  const sec = {
-    id: 'sec-1', scope: 'page', type: 'FRAME', role: 'sec', label: '1', name: 'sec/1', status: 'determined',
-    pageBox: box(0, 0, 3840, 4000), parentId: null, ancestorIds: [],
-  };
+  const secs = [1, 2].map((index) => ({
+    id: 'sec-' + index, scope: 'page', type: 'FRAME', role: 'sec', label: String(index), name: 'sec/' + index,
+    status: 'determined', pageBox: box(0, (index - 1) * 2140, 3840, 2140), parentId: null, ancestorIds: [],
+  }));
   const fixes = [1, 2].map((index) => ({
     id: 'fix-' + index, scope: 'page', type: 'INSTANCE', role: 'fix', name: 'fix/顶部导航栏', status: 'determined',
-    componentId: 'nav-cn', pageBox: box(0, (index - 1) * 2140, 3840, 229), parentBox: box(0, 0, 3840, 229),
-    parentId: 'sec-1', ancestorIds: ['sec-1'],
+    componentId: 'nav-cn',
+    pageBox: instanceBox
+      ? box(instanceBox.x ?? 0, (index - 1) * 2140, instanceBox.w, instanceBox.h)
+      : box(0, (index - 1) * 2140, 3840, 229),
+    parentBox: instanceBox ? box(instanceBox.x ?? 0, 0, instanceBox.w, instanceBox.h) : box(0, 0, 3840, 229),
+    parentId: 'sec-' + index, ancestorIds: ['sec-' + index],
   }));
   const relations = [];
   const foreignDescriptions = { en: { y: 73 }, kr: { y: 80 }, tw: { y: 90 } };
@@ -81,7 +85,7 @@ function pcFixture({ optionTexts, baseVisibleDropmenu = false } = {}) {
   if (baseVisibleDropmenu) {
     const baseDm = {
       id: 'dm-cn', scope: 'component-set:nav-set', type: 'INSTANCE', role: 'dropmenu', name: 'dropmenu/多语言',
-      status: 'determined', pageBox: box(3664, 73, 90, 60), parentBox: box(3664, 73, 90, 60),
+      status: 'determined', pageBox: box(3664, 342, 90, 60), parentBox: box(3664, 342, 90, 60),
       parentId: 'nav-cn', ancestorIds: ['nav-set', 'nav-cn'], designVisible: true,
     };
     cnNodes.push(baseDm);
@@ -94,14 +98,15 @@ function pcFixture({ optionTexts, baseVisibleDropmenu = false } = {}) {
   for (const [lang, { y }] of Object.entries(foreignDescriptions)) {
     const rootId = 'nav-' + lang;
     const root = navRoot(rootId, 269);
+    const absY = 269 + y;
     const group = {
       id: 'grp-' + lang, scope: 'component-set:nav-set', type: 'FRAME', role: null, name: 'list/顶部导航按钮',
-      status: 'determined', pageBox: box(3600, y, 200, 80), parentBox: box(3600, y, 200, 80),
+      status: 'determined', pageBox: box(3600, absY, 200, 80), parentBox: box(3600, absY, 200, 80),
       parentId: rootId, ancestorIds: ['nav-set', rootId],
     };
     const dmNode = {
       id: 'dm-' + lang, scope: 'component-set:nav-set', type: 'INSTANCE', role: 'dropmenu', name: 'dropmenu/多语言',
-      status: 'determined', designVisible: true, pageBox: box(3664, y, 90, 60), parentBox: box(3664, y, 90, 60),
+      status: 'determined', designVisible: true, pageBox: box(3664, absY, 90, 60), parentBox: box(3664, absY, 90, 60),
       parentId: group.id, ancestorIds: ['nav-set', rootId, group.id], componentId: 'dm-off',
     };
     variants.push({
@@ -122,8 +127,18 @@ function pcFixture({ optionTexts, baseVisibleDropmenu = false } = {}) {
     componentPropertyDefinitions: { lang: { type: 'VARIANT', defaultValue: 'cn', variantOptions: ['cn', 'en', 'kr', 'tw'] } },
     variants, nodes: setNodes,
   };
+  const pageDropmenu = pageLevelDropmenu ? {
+    id: 'dm-page', scope: 'page', type: 'INSTANCE', role: 'dropmenu', name: 'dropmenu/多语言@lang=en,kr,tw',
+    status: 'determined', langs: ['en', 'kr', 'tw'], designVisible: true, componentId: 'dm-off',
+    pageBox: box(3664, 342, 90, 60), parentId: 'sec-1', ancestorIds: ['sec-1'],
+  } : null;
+  if (pageDropmenu) {
+    relations.push({ kind: 'instance-uses-variant', status: 'determined',
+      from: { id: pageDropmenu.id, scope: 'page' },
+      to: { id: 'dm-off', scope: 'component-set:dm-set', componentSetId: 'dm-set' } });
+  }
   const inventory = {
-    nodes: [sec, ...fixes],
+    nodes: [...secs, ...(pageDropmenu ? [pageDropmenu] : []), ...fixes],
     attachments: { componentSets: [navSet, dm.componentSet] },
     relations: [
       ...relations,
@@ -136,10 +151,12 @@ function pcFixture({ optionTexts, baseVisibleDropmenu = false } = {}) {
     ends: ['pc'], baseLanguage: 'cn',
     nodes: [
       { end: 'pc', role: 'sec', nodeId: 'sec-1', domId: 'sec-dom', scope: 'page',
-        designBox: { x: 0, y: 0, w: 3840, h: 4000 } },
+        designBox: { x: 0, y: 0, w: 3840, h: 2140 } },
+      { end: 'pc', role: 'sec', nodeId: 'sec-2', domId: 'sec-dom-2', scope: 'page',
+        designBox: { x: 0, y: 2140, w: 3840, h: 2140 } },
       ...fixes.map((fix, index) => ({
         end: 'pc', role: 'fix', nodeId: fix.id, domId: 'fix-dom-' + (index + 1), scope: 'page',
-        designBox: { x: 0, y: 0, w: 3840, h: 229 },
+        designBox: { x: 0, y: index * 2140, w: 3840, h: 229 },
       })),
     ],
   };
@@ -193,6 +210,33 @@ test('issue #375 问题1 正例：lang 轴导航变体内的 dropmenu/多语言 
 test('issue #375 问题1 反例：基语 cn 已可见的 dropmenu 不被重复识别', () => {
   const { inventory } = pcFixture({ baseVisibleDropmenu: true });
   assert.deepEqual(variantForeignDropmenus({ inventory, baseLanguage: 'cn' }), []);
+});
+
+test('issue #375 问题1 MEDIUM-1：同屏页级 dropmenu 已存在时跳过变体 dropmenu，不重复注入', () => {
+  const { inventory, meta, plan } = pcFixture({ pageLevelDropmenu: true });
+  const entries = variantForeignDropmenus({ inventory, baseLanguage: 'cn' });
+  assert.equal(entries.length, 1, '仅无页级 dropmenu 的第二屏保留变体 dropmenu');
+  assert.equal(entries[0].pageInstance.id, 'fix-2');
+  const planned = plan('en');
+  const dropmenus = planned.records.filter((record) => record.role === 'dropmenu');
+  assert.equal(dropmenus.length, 2, '页级 dropmenu + 第二屏变体 dropmenu 各一，无重复');
+  assert.equal(new Set(dropmenus.map((record) => record.nodeId)).size, 2);
+  assert.ok(dropmenus.some((record) => record.nodeId === 'dm-page'));
+  assert.ok(dropmenus.some((record) => record.nodeId === 'Ifix-2;dm-set'));
+  assert.ok(!dropmenus.some((record) => record.nodeId === 'Ifix-1;dm-set'));
+  const catalog = foreignCatalog({ meta, inventories: { pc: inventory }, baseLanguage: 'cn' });
+  assert.equal(catalog.filter((entry) => entry.role === 'dropmenu').length, 2);
+});
+
+test('issue #375 问题1 MEDIUM-2：非 1 缩放按 scaleX/scaleY 精确输出坐标尺寸', () => {
+  const { plan } = pcFixture({ instanceBox: { x: 0, y: 0, w: 1920, h: 114.5 } });
+  const planned = plan('en');
+  const record = planned.records.find((row) => row.nodeId === 'Ifix-1;dm-set');
+  assert.ok(record);
+  const rule = planned.rules.find((line) => line.includes('#' + record.domId + '{position:absolute'));
+  assert.ok(rule, '应生成 dropmenu 定位规则');
+  assert.ok(rule.includes('left:calc(9.160000 * var(--fix-unit));top:calc(0.182500 * var(--fix-unit));width:calc(0.225000 * var(--fix-unit));height:calc(0.150000 * var(--fix-unit))'),
+    '1920x114.5 实例相对 3840x229 变体应精确按 0.5 双轴缩放：' + rule);
 });
 
 test('issue #375 问题1 反例：选项文案不在封闭自称表内时不猜测语言、不绑定 languageUrls', () => {
@@ -302,23 +346,49 @@ test('issue #375 问题5 正例：下载预约按钮按端拆卡并建议多语�
   const explicit = applyAnswers({
     config: {}, questions: questionsWithIds,
     answers: { answers: [{ id: pcCardWithId.id, fingerprint: pcCardWithId.fingerprint,
-      value: { choice: 'open-modal', modal: pcCard.suggestedModalLangTargets } }] },
+      value: { choice: 'open-modal', modal: 'modal/pc_播放弹窗' } }] },
     inventories,
   });
   const pcRef = 'node:pc-cta';
-  assert.equal(explicit.bindings[pcRef].action.type, 'open-modal');
-  assert.deepEqual(explicit.bindings[pcRef].action.langTargets, pcCard.suggestedModalLangTargets.langTargets);
+  assert.deepEqual(explicit.bindings[pcRef].action, { type: 'open-modal', target: 'modal/pc_播放弹窗' },
+    '显式 value.modal 必须覆盖卡片建议，且不写建议的 langTargets');
 });
 
-test('issue #375 问题5 反例：弹窗内按钮、单语弹窗、普通下载按钮与缺 modal 答卡', () => {
+test('issue #375 问题5 LOW-2：answeredKeys 排除已答拆卡、普通卡指纹不含 suggestedModalLangTargets', () => {
+  const inventories = ctaInventories();
+  const allCta = buildButtonQuestions(inventories).questions
+    .filter((question) => question.object === 'btn/下载预约按钮');
+  assert.equal(allCta.length, 2);
+  const pcCard = allCta.find((question) => question.locations[0].end === 'pc');
+  const remaining = buildButtonQuestions(inventories, { answeredKeys: new Set([pcCard.componentKey]) }).questions
+    .filter((question) => question.object === 'btn/下载预约按钮');
+  assert.equal(remaining.length, 1, 'PC 拆卡已答后仅剩 Mobile 拆卡');
+  assert.equal(remaining[0].locations[0].end, 'mobile');
+  assert.equal(remaining[0].componentKey, 'component:comp-download-booking#mobile-cta');
+
+  const calendar = buildButtonQuestions(inventories).questions
+    .find((question) => question.object === 'btn/下载日历文件');
+  assert.equal(Object.hasOwn(calendar, 'suggestedModalLangTargets'), false);
+  assert.equal(calendar.fingerprint, fingerprintOf(calendar));
+  assert.notEqual(calendar.fingerprint,
+    fingerprintOf({ ...calendar, suggestedModalLangTargets: { target: 'modal/x', langTargets: { en: 'modal/x' } } }),
+    '无建议不应产生带 suggestedModalLangTargets 的指纹');
+});
+
+test('issue #375 问题5 反例：弹窗内按钮、单语/歧义弹窗、普通下载按钮与缺 modal 答卡', () => {
   const pc = ctaInventory('pc', {
     labels: ['pc_tw预约弹窗', 'pc_en预约弹窗', 'pc_kr预约弹窗'], insideModal: true,
   });
   assert.equal(detectModalLangTargets('btn/预约确认', pc, { nodeId: 'pc-confirm' }), null,
     '弹窗内部按钮绝不误匹配外层预约弹窗组');
 
-  const mono = ctaInventory('pc', { labels: ['pc_cn订阅赛季日程'] });
-  assert.equal(detectModalLangTargets('btn/下载预约按钮', mono), null, '单语弹窗不触发多语言分流');
+  const mono = ctaInventory('pc', { labels: ['pc_tw预约弹窗'] });
+  assert.equal(detectModalLangTargets('btn/下载预约按钮', mono), null,
+    '词干命中预约但仅单语弹窗不触发多语言分流');
+
+  const duplicate = ctaInventory('pc', { labels: ['pc_tw预约弹窗', 'pc_tw_预约弹窗'] });
+  assert.equal(detectModalLangTargets('btn/下载预约按钮', duplicate), null,
+    '同语言重复弹窗必须标记歧义并返回 null');
 
   const inventories = ctaInventories();
   const { questions } = buildButtonQuestions(inventories);

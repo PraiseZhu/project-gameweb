@@ -187,7 +187,7 @@ export function detectModalLangTargets(buttonObject, inv, { nodeId = null } = {}
     const label = String(node.label);
     if (!langRe.test(label)) continue;
     const lang = langRe.exec(label)[1].toLowerCase();
-    let stem = label.replace(/^(?:pc|mobile|m)[_\-\s]?/i, '');
+    let stem = label.replace(/^(?:(?:pc|mobile)[_\-\s]?|m[_\-\s])/i, '');
     const hit = langRe.exec(stem);
     if (!hit) continue;
     const captureStart = hit.index + (hit[0].length - hit[1].length);

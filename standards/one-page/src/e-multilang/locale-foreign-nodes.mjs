@@ -28,8 +28,10 @@ const sortLangs = (set) => [...set].sort((a, b) => {
 function variantLangOf(variant) {
   const raw = variant?.componentProperties?.lang;
   const fromProps = raw && typeof raw === 'object' && 'value' in raw ? raw.value : raw;
-  if (typeof fromProps === 'string' && fromProps.trim()) return fromProps.trim();
-  return /^lang=(\w+)$/.exec(variant?.name ?? '')?.[1] ?? null;
+  const value = typeof fromProps === 'string' && fromProps.trim()
+    ? fromProps
+    : /^lang=(\w+)$/.exec(variant?.name ?? '')?.[1] ?? null;
+  return typeof value === 'string' && value.trim() ? value.trim().toLowerCase() : null;
 }
 
 export function foreignNodeDomId(end, node) {
@@ -144,6 +146,26 @@ function visibleInVariant(variant, node) {
   return false;
 }
 
+function baseNameOf(node) {
+  return String(node?.name ?? '').split('@')[0];
+}
+
+function secAncestorIdOf(node, byId) {
+  for (const id of [...(node?.ancestorIds ?? [])].reverse()) {
+    if (byId.get(id)?.role === 'sec') return id;
+  }
+  const seen = new Set();
+  let current = node;
+  while (current?.parentId && !seen.has(current.parentId)) {
+    seen.add(current.parentId);
+    const parent = byId.get(current.parentId);
+    if (!parent) break;
+    if (parent.role === 'sec') return parent.id;
+    current = parent;
+  }
+  return '';
+}
+
 export function variantForeignDropmenus({ inventory, baseLanguage }) {
   const sets = (inventory?.attachments?.componentSets ?? [])
     .filter((set) => set?.componentPropertyDefinitions?.lang?.type === 'VARIANT');
@@ -154,12 +176,27 @@ export function variantForeignDropmenus({ inventory, baseLanguage }) {
     baseByVariantId.set(baseVariant.id, { set, baseVariant });
   }
   if (!baseByVariantId.size) return [];
+  const all = allNodesOf(inventory);
+  const byId = new Map(all.map((node) => [node.id, node]));
+  const pageLevelBySec = new Map();
+  for (const node of inventory?.nodes ?? []) {
+    if (node?.scope !== 'page' || node.status !== 'determined' || !visible(node)
+      || node.role !== 'dropmenu') continue;
+    const secId = secAncestorIdOf(node, byId);
+    if (!pageLevelBySec.has(secId)) pageLevelBySec.set(secId, { setIds: new Set(), names: new Set() });
+    const bucket = pageLevelBySec.get(secId);
+    const setId = dropmenuVariants({ node, inventory })?.set?.id ?? null;
+    if (setId) bucket.setIds.add(setId);
+    const baseName = baseNameOf(node);
+    if (baseName) bucket.names.add(baseName);
+  }
   const entries = [];
   for (const pageInstance of inventory?.nodes ?? []) {
-    if (pageInstance?.scope !== 'page' || pageInstance.type !== 'INSTANCE'
-      || !visible(pageInstance) || !pageInstance.componentId) continue;
+    if (pageInstance?.scope !== 'page' || pageInstance.status !== 'determined'
+      || pageInstance.type !== 'INSTANCE' || !visible(pageInstance) || !pageInstance.componentId) continue;
     const base = baseByVariantId.get(pageInstance.componentId);
     if (!base) continue;
+    const pageLevel = pageLevelBySec.get(secAncestorIdOf(pageInstance, byId));
     const baseVisibleSetIds = new Set();
     const baseVisibleNames = new Set();
     for (const dm of base.baseVariant.nodes ?? []) {
@@ -178,7 +215,9 @@ export function variantForeignDropmenus({ inventory, baseLanguage }) {
         if (!visible(dm) || !visibleInVariant(variant, dm)) continue;
         const dmSetId = dropmenuVariants({ node: dm, inventory })?.set?.id ?? null;
         const key = dmSetId || dm.name || dm.id;
+        const dmBaseName = baseNameOf(dm);
         if ((dmSetId && baseVisibleSetIds.has(dmSetId)) || (dm.name && baseVisibleNames.has(dm.name))) continue;
+        if ((dmSetId && pageLevel?.setIds.has(dmSetId)) || (dmBaseName && pageLevel?.names.has(dmBaseName))) continue;
         const groupKey = pageInstance.id + '\0' + key;
         if (!groups.has(groupKey)) {
           groups.set(groupKey, {
@@ -419,8 +458,7 @@ function controlAction({ ownerNode, control, variantRoot, index }) {
   if (control.action) return control.action;
   if (ownerNode?.role === 'dropmenu' && variantRoot) {
     const inScope = control.id === variantRoot.id
-      || (control.ancestorIds ?? []).includes(variantRoot.id)
-      || (variantRoot.scope && control.scope === variantRoot.scope);
+      || (control.ancestorIds ?? []).includes(variantRoot.id);
     if (inScope) {
       const items = [...(index.nodes?.values?.() ?? [])].filter((item) => item.scope === control.scope
         && visible(item) && item.type === 'TEXT'
@@ -936,12 +974,13 @@ export function planForeignNodes({
     const fixUnit = entry.pageInstance.role === 'fix'
       || (entry.pageInstance.ancestorIds ?? []).some((id) => byId.get(id)?.role === 'fix'
         || traces.some((row) => row.nodeId === id && row.role === 'fix'));
-    const scale = instBox.w > 0 && vRootBox.w > 0 ? instBox.w / vRootBox.w : 1;
+    const scaleX = instBox.w > 0 && vRootBox.w > 0 ? instBox.w / vRootBox.w : 1;
+    const scaleY = instBox.h > 0 && vRootBox.h > 0 ? instBox.h / vRootBox.h : 1;
     const relBox = {
-      x: (dmBox.x - vRootBox.x) * scale,
-      y: (dmBox.y - vRootBox.y) * scale,
-      w: dmBox.w * scale,
-      h: dmBox.h * scale,
+      x: (dmBox.x - vRootBox.x) * scaleX,
+      y: (dmBox.y - vRootBox.y) * scaleY,
+      w: dmBox.w * scaleX,
+      h: dmBox.h * scaleY,
     };
     const host = {
       hostDomId: trace.domId, hostIsScreen: false,
