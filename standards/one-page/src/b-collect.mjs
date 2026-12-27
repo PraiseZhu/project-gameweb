@@ -50,7 +50,8 @@ import {
   linkKeyStyle,
 } from './inventory-walk.mjs';
 import { canonicalJson, sha256Hex } from './canonical.mjs';
-import { localeHiddenNodes } from './locale-visibility.mjs';
+import { localeHiddenNodes, nativeForeignModalLangs } from './locale-visibility.mjs';
+import { masterPartOf, variantNodePresence, variantCopyCeiling } from './e-multilang/locale-variant-fit.mjs';
 import { c2NodeView } from './c2-contract.mjs';
 
 const TYPE_ORDER = [
@@ -304,13 +305,22 @@ function collectCopyTexts(inventories, { languages = [], baseLanguage = 'cn' } =
   const texts = [];
   const seen = new Set();
   const hiddenAllTargets = allTargetsHiddenCopyKeys(inventories, languages, baseLanguage);
+  const ends = ['pc', 'mobile'].filter((end) => inventories?.[end]);
+  const byEnd = {};
+  for (const end of ends) {
+    byEnd[end] = new Map(allNodesOf(inventories[end]).map((node) => [node.id, node]));
+  }
+  const nativeModals = nativeForeignModalLangs({ byEnd, ends, baseLanguage });
   for (const end of ['pc', 'mobile']) {
     const inv = inventories[end];
     if (!inv) continue;
     const byId = nodeById(inv);
+    const endNativeModals = nativeModals.get(end);
     for (const node of clickNodes(inv)) {
       const key = `${end}:${node.id}`;
       if (hiddenAllTargets.has(key)) continue;
+      if (endNativeModals?.size && (endNativeModals.has(node.id)
+        || (node.ancestorIds ?? []).some((aid) => endNativeModals.has(aid)))) continue;
       const characters = textCharacters(node);
       if (!characters) continue;
       if (insideRole(node, byId, ['img', 'bg', 'kv'])) continue;
@@ -331,6 +341,108 @@ function collectCopyTexts(inventories, { languages = [], baseLanguage = 'cn' } =
     texts.push(...switchPanelCopyTexts(end, inv, byId, hiddenAllTargets, seen, baseLanguage));
   }
   return texts;
+}
+
+export function resolveLangVariantPending({ matched = [], pending = [], inventories = {}, targetLanguages = [], baseLanguage = 'cn' }) {
+  const nextMatched = matched.map((row) => ({ ...row }));
+  const matchedByKey = new Map();
+  nextMatched.forEach((row, index) => {
+    matchedByKey.set(`${row.end ?? ''}:${row.nodeId ?? ''}`, index);
+  });
+  const byIdByEnd = new Map();
+  const byIdFor = (end) => {
+    if (!byIdByEnd.has(end)) {
+      const inv = inventories?.[end];
+      byIdByEnd.set(end, inv ? new Map(allNodesOf(inv).map((node) => [node.id, node])) : null);
+    }
+    return byIdByEnd.get(end);
+  };
+  const mergeAllowEmpty = (existing, absentLangs) => {
+    if (!absentLangs.length) return Array.isArray(existing) ? existing : [];
+    return [...new Set([...(Array.isArray(existing) ? existing : []), ...absentLangs])].sort();
+  };
+  const withAllowEmpty = (target, allowEmpty) => {
+    const next = { ...target };
+    if (allowEmpty.length) next.allowEmpty = allowEmpty;
+    else delete next.allowEmpty;
+    return next;
+  };
+  const nextPending = [];
+  for (const row of pending) {
+    const inv = inventories?.[row.end];
+    if (!row.nodeId?.includes(';') || !inv) {
+      nextPending.push(row);
+      continue;
+    }
+    const missing = Array.isArray(row.missingLanguages) ? row.missingLanguages : targetLanguages;
+    if (missing.length === 0) {
+      nextPending.push(row);
+      continue;
+    }
+    const byId = byIdFor(row.end);
+    if (!byId) {
+      nextPending.push(row);
+      continue;
+    }
+    const masterId = masterPartOf(row.nodeId);
+    const nextByLang = { ...(row.byLang || {}) };
+    const remainingMissing = [];
+    const absentLangs = [];
+    for (const lang of missing) {
+      const presence = variantNodePresence({ masterId, inventory: inv, byId, lang, baseLanguage });
+      if (presence === false) {
+        absentLangs.push(lang);
+        continue;
+      }
+      if (presence === true) {
+        const vc = variantCopyCeiling({ masterId, inventory: inv, byId, lang, baseLanguage });
+        if (typeof vc?.variantText === 'string' && vc.variantText.trim()) {
+          nextByLang[lang] = vc.variantText;
+          continue;
+        }
+      }
+      remainingMissing.push(lang);
+    }
+    const key = `${row.end ?? ''}:${row.nodeId ?? ''}`;
+    const existingIndex = matchedByKey.get(key);
+    const existingRow = existingIndex != null ? nextMatched[existingIndex] : null;
+    const mergedByLang = { ...(existingRow?.byLang || {}), ...nextByLang };
+    const mergedAllowEmpty = mergeAllowEmpty(existingRow?.allowEmpty, mergeAllowEmpty(row.allowEmpty, absentLangs));
+    if (remainingMissing.length === 0) {
+      if (Object.keys(mergedByLang).length > 0) {
+        const updated = withAllowEmpty({
+          ...(existingRow ?? row),
+          status: 'matched',
+          byLang: mergedByLang,
+          missingLanguages: [],
+          basis: existingRow?.basis || row.basis || 'design-lang-variant',
+        }, mergedAllowEmpty);
+        if (existingIndex != null) nextMatched[existingIndex] = updated;
+        else {
+          matchedByKey.set(key, nextMatched.length);
+          nextMatched.push(updated);
+        }
+      } else if (existingRow) {
+        nextMatched[existingIndex] = withAllowEmpty({
+          ...existingRow, missingLanguages: [],
+        }, mergedAllowEmpty);
+      }
+      continue;
+    }
+    if (existingRow) {
+      nextMatched[existingIndex] = withAllowEmpty({
+        ...existingRow,
+        byLang: mergedByLang,
+        missingLanguages: remainingMissing,
+      }, mergedAllowEmpty);
+    }
+    nextPending.push(withAllowEmpty({
+      ...row,
+      byLang: mergedByLang,
+      missingLanguages: remainingMissing,
+    }, mergedAllowEmpty));
+  }
+  return { matched: nextMatched, pending: nextPending };
 }
 
 function sortQuestions(items) {
@@ -706,7 +818,7 @@ function resolveSavedL10nChoice(saved, options, targetLanguages) {
   return matches.length === 1 ? matches[0] : null;
 }
 
-function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = 'cn', reselectL10nBatches }) {
+function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = 'cn', reselectL10nBatches, inventories = {} }) {
   const questions = [];
   const problems = [];
   const translations = { matched: [], pending: [], choices: [], source: null, targetLanguages: [] };
@@ -729,6 +841,15 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
         byLang: {},
         missingLanguages: [...targetLanguages],
       }));
+      const resolved = resolveLangVariantPending({
+        matched: translations.matched,
+        pending: translations.pending,
+        inventories,
+        targetLanguages,
+        baseLanguage,
+      });
+      translations.matched = resolved.matched;
+      translations.pending = resolved.pending;
       if (!state.controlled) {
         questions.push({
           type: 'l10n-no-table',
@@ -977,6 +1098,15 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
       fingerprint: sha256Hex({ type: 'l10n-choice', nodeId: item.nodeId, options: item.options }),
     });
   }
+  const resolvedPending = resolveLangVariantPending({
+    matched: matched.matched,
+    pending: matched.pending,
+    inventories,
+    targetLanguages,
+    baseLanguage,
+  });
+  matched.matched = resolvedPending.matched;
+  matched.pending = resolvedPending.pending;
   translations.matched = matched.matched;
   translations.pending = matched.pending;
   translations.choices = matched.choices;
@@ -1187,6 +1317,7 @@ export function collectB2({
     texts,
     languages: scope.languages,
     baseLanguage: scope.baseLanguage,
+    inventories: compiled.inventories,
   });
   const discovery = discoverFonts({ inventories: compiled.inventories, languages: scope.languages, baseLanguage: scope.baseLanguage, configDir, fontDiscovery,
     fonts: working.fonts, substitutions: working.fontSubstitutions, translations: l10n.translations, rejected: liveMeta.fontRejections, fontMapRevisions: liveMeta.fontMapRevisions });

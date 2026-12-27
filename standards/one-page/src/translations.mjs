@@ -18,6 +18,7 @@ const PUNCT_FOLD = new Map(Object.entries({
   '？': '?', '！': '!', '：': ':', '；': ';', '，': ',', '。': '.',
   '（': '(', '）': ')', '【': '[', '】': ']', '“': '"', '”': '"', '‘': "'", '’': "'",
   '、': ',', '…': '...', '—': '-', '－': '-', '～': '~', '·': '.',
+  '＆': '&',
   '　': ' ',
 }));
 function foldPunctuation(text) {
@@ -26,14 +27,30 @@ function foldPunctuation(text) {
   return out;
 }
 
+const OUTER_BRACKET_PAIRS = [['【', '】'], ['[', ']'], ['（', '）'], ['(', ')'], ['「', '」'], ['『', '』'], ['《', '》']];
+export function unwrapOuterBrackets(text) {
+  let value = String(text ?? '').trim();
+  for (;;) {
+    if (value.length < 3) break;
+    const hit = OUTER_BRACKET_PAIRS.find(([open, close]) => value.startsWith(open) && value.endsWith(close));
+    if (!hit) break;
+    const inner = value.slice(1, -1);
+    if (inner.includes(hit[1])) break;
+    value = inner.trim();
+  }
+  return value;
+}
+
 function normalizeSentence(text) {
   // 顺序：先剥前导标记（含 ·），再折全半角标点——· 在折叠表里映射成 '.'，
   // 先折后剥会让前导 · 变成 '.' 而逃过剥离（测试实证）。
-  return foldPunctuation(String(text ?? '')
-    .replace(/\r\n?/g, '\n')
+  const joined = String(text ?? '')
+    .replace(/\r\n|\r|\u2028|\u2029/g, '\n')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
     .split('\n')
     .map((line) => line.replace(/\s+/g, ' ').trim())
-    .join('\n')
+    .join('\n');
+  return foldPunctuation(unwrapOuterBrackets(joined)
     .replace(LEADING_MARKS, ''))
     .replace(/\s+/g, ' ')
     .trim();
@@ -378,15 +395,23 @@ function rowTranslationHits(row, segments, cnColOf, targetLanguages) {
   // 回退到人工指定的 cn 补充列（如 1.5 列）——与外语同一机制（2026-12-14 用户决办）。
   // 没有 cn fallback 时行为与原来完全一致。
   const cnCells = [];
-  const pushCnCells = (indices, fromFallback) => {
-    for (const index of indices) {
-      const text = String(row.cells?.[index] ?? '');
-      if (text.trim()) cnCells.push({ index, text, fromFallback });
+  const sortedCnSlots = [...(cn.indices || [])].sort((a, b) => a - b);
+  for (const index of cn.indices || []) {
+    const text = String(row.cells?.[index] ?? '');
+    if (!text.trim()) continue;
+    cnCells.push({ index, text, fromFallback: false, slot: sortedCnSlots.indexOf(index) });
+  }
+  const hasPrimaryCn = cnCells.some((cell) => !cell.fromFallback);
+  if (Array.isArray(cn.fallback) && cn.fallback.length) {
+    for (let fbSlot = 0; fbSlot < cn.fallback.length; fbSlot += 1) {
+      const fbColIndex = cn.fallback[fbSlot];
+      const fbText = String(row.cells?.[fbColIndex] ?? '');
+      if (!fbText.trim()) continue;
+      const primaryIdx = sortedCnSlots[fbSlot];
+      const primaryText = primaryIdx != null ? String(row.cells?.[primaryIdx] ?? '') : '';
+      if (primaryText.trim() && sameSentence(primaryText, fbText)) continue;
+      cnCells.push({ index: fbColIndex, text: fbText, fromFallback: true, slot: fbSlot });
     }
-  };
-  pushCnCells(cn.indices, false);
-  if (!cnCells.length && Array.isArray(cn.fallback) && cn.fallback.length) {
-    pushCnCells(cn.fallback, true);
   }
   if (!cnCells.length) return [];
   cnCells.sort((a, b) => a.index - b.index);
@@ -394,36 +419,36 @@ function rowTranslationHits(row, segments, cnColOf, targetLanguages) {
   const hits = [];
   for (let rank = 0; rank < cnCells.length; rank += 1) {
     const cnCell = cnCells[rank];
-    // 槽位配对（2026-12-14 bug 修复，报告 e2o8wmn04wnzjql0kwaflvi6）：cn 第 k 个槽
-    // 严格对应外语第 k 个槽（indices 数组下标），空槽就算缺译。旧实现各侧按「非空
-    // 排名」压缩取格，任何一侧有空格就错位串行（真表 55–122 行 39 处实证）。
     const sortedSlots = (indices) => [...(indices || [])].sort((a, b) => a - b);
-    const slotOf = (indices, colIndex) => {
-      const pos = sortedSlots(indices).indexOf(colIndex);
-      return pos >= 0 ? pos : -1;
-    };
-    const slot = slotOf(cn.indices, cnCell.index);
-    // cn fallback 列（1.5 列）不在 primary indices 里——槽位按 fallback 数组内的位次。
-    const fbSlot = slot < 0 && Array.isArray(cn.fallback) ? cn.fallback.indexOf(cnCell.index) : -1;
+    const slot = cnCell.slot;
     const byLang = {};
     for (const col of seg.columns) {
       if (col.lang === 'cn' || !targets.has(col.lang)) continue;
-      // primary 槽位：cn primary 槽 k → 外语 primary 槽 k；cn fallback 槽 j → 外语 fallback 槽 j。
-      // primary 整行无文案时才回退 fallback（2026-12-13 用户决定：补充列是该阶段专有文案）。
       const slotText = (indices) => {
-        const pos = slot >= 0 ? slot : fbSlot;
-        if (pos < 0) return '';
-        const idx = sortedSlots(indices)[pos];
+        if (slot < 0) return '';
+        const idx = sortedSlots(indices)[slot];
         if (idx == null) return '';
         return String(row.cells?.[idx] ?? '');
       };
-      let picked = slotText(col.indices);
-      const primaryRowEmpty = (col.indices || []).every((idx) => !String(row.cells?.[idx] ?? '').trim());
-      if (!picked.trim() && primaryRowEmpty && Array.isArray(col.fallback) && col.fallback.length) {
+      let picked = '';
+      if (!cnCell.fromFallback) {
+        // primary 槽位：cn primary 槽 k → 外语 primary 槽 k。
+        // primary 整行无文案时才回退 fallback（2026-12-13 用户决定：补充列是该阶段专有文案）。
+        picked = slotText(col.indices);
+        const primaryRowEmpty = (col.indices || []).every((idx) => !String(row.cells?.[idx] ?? '').trim());
+        if (!picked.trim() && primaryRowEmpty && Array.isArray(col.fallback) && col.fallback.length) {
+          picked = slotText(col.fallback);
+        }
+      } else if (Array.isArray(col.fallback) && col.fallback.length && slotText(col.fallback).trim()) {
+        // cn fallback 槽：对外语 fallback 同槽优先（如 row 8 的 1.5 阶段列）。
         picked = slotText(col.fallback);
+      } else {
+        // 无外语 fallback（或该槽为空）时回退外语 primary 同槽（如导航栏 C 列）。
+        picked = slotText(col.indices);
       }
       if (picked.trim()) byLang[col.lang] = picked;
     }
+    if (cnCell.fromFallback && hasPrimaryCn && Object.keys(byLang).length === 0) continue;
     hits.push({ cnText: cnCell.text, byLang, pickIndex: rank });
   }
   // cn 组多格文本相同（镜像列）时去重，避免同文同译变成“多种译法”。
