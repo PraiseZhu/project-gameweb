@@ -180,7 +180,8 @@ export function planAdjustments(locale, observations, round) {
           const ratio = Math.min(row.ceiling.w / row.box.w, 4);
           if (ratio > 1) {
             const factor = direction === 'both' ? 0.5 : 1;
-            parts.push('margin-left:calc(var(--margin-left) - (var(--width) * ' + ((ratio - 1) * factor).toFixed(4) + '))');
+            parts.push('margin-left:calc(var(--margin-left, 0px) - (var(--width) * ' + ((ratio - 1) * factor).toFixed(4) + '))');
+            parts.push(direction === 'both' ? 'text-align:center' : 'text-align:right');
           }
         }
         locale.rules.add(localeSelector(locale.tag, row.id) + '{' + parts.join(';') + '}');
@@ -348,6 +349,9 @@ function applyVariantClusterLayouts(locale, b3, meta) {
       // inkRight 2095 > 1920）。簇是更完整的真源，逐条只在簇不覆盖的实例上兜底。
       locale.__clusterCovered ??= new Set();
       for (const rule of layout.rules) locale.__clusterCovered.add(end + ':' + rule.nodeId);
+      for (const row of locale.rows) {
+        if (row.end === end && locale.__clusterCovered.has(end + ':' + row.nodeId)) row.variantPositioned = true;
+      }
       applied.push({ id: instanceId, kind: 'variant-cluster-layout', lang: locale.lang, end,
         rules: count, scale: layout.scale,
         evidence: '变体簇布局：' + count + ' 条位置/尺寸规则按 ' + locale.lang + ' 变体 × 实例缩放 ' + layout.scale.toFixed(4) });
@@ -397,6 +401,7 @@ function applyVariantInstanceLayouts(locale, measured, b3, meta, { eager = false
     if (layout.fontSizeRem != null) parts.push('font-size:' + layout.fontSizeRem.toFixed(6) + 'rem');
     locale.rules.add(localeSelector(locale.tag, row.id) + '{' + parts.join(';') + '}');
     row.__variantLayoutApplied = true;
+    row.variantPositioned = true;
     applied.push({ id: row.id, kind: 'variant-instance-layout', lang: locale.lang,
       variantBox: layout.copy, scale: layout.scale, evidence: '变体布局：margin/宽高/字号按 ' + locale.lang + ' 变体 × 实例缩放 ' + layout.scale.toFixed(4) });
   }

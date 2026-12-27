@@ -147,7 +147,7 @@ test('issue #357 planAdjustments：同组未旋转溢出 + 旋转正常，step 0
   const unrotatedRule = rules.find((rule) => rule.includes('#copy-unrotated'));
   assert.ok(unrotatedRule, '未旋转节点应获得 box-grow 规则');
   assert.match(unrotatedRule, /width:calc\(var\(--width\)/, '未旋转节点应写 width box-grow');
-  assert.match(unrotatedRule, /margin-left:calc\(var\(--margin-left\)/, '未旋转居中节点应写 margin-left 补偿');
+  assert.match(unrotatedRule, /margin-left:calc\(var\(--margin-left(?:,\s*0px)?\)/, '未旋转居中节点应写 margin-left 补偿');
   for (const id of ['rot-left', 'rot-right']) {
     assert.equal(rules.some((rule) => rule.includes('#' + id)), false, `旋转节点 ${id} 绝不能被写任何 box-grow 规则`);
   }
