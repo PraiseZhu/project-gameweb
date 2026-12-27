@@ -13,7 +13,7 @@ import { need } from './e-check.mjs';
 import { effectiveTextFont, fontWeightDescriptor } from '../c-page-render.mjs';
 import { inspectFontBytes } from '../font-identity.mjs';
 import { resolveFontInstance, postscriptAliasesForResource, familyAliasesForResource } from '../font-instance.mjs';
-import { localeHiddenNodes } from '../locale-visibility.mjs';
+import { localeHiddenNodes, nativeForeignModalLangs } from '../locale-visibility.mjs';
 export { localeHiddenNodes };
 
 export const payloadJson = (b3, name) => JSON.parse(b3.payloads.get(name));
@@ -172,12 +172,17 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
   // 稿面原生英文/繁中/韩文文案被误判为「缺译文」整窗虚线）。只有既非母语弹窗、
   // 又无变体、表里也没有的行才保留虚线并逐条上报。
   const nativeModalIds = new Map(); // end -> Set(nodeId)
+  const nativeForeign = nativeForeignModalLangs({ byEnd, ends: meta.ends, baseLanguage: meta.baseLanguage });
   for (const endName of meta.ends) {
     const ids = new Set();
     for (const node of byEnd[endName].values()) {
       const lt = node.action?.langTargets?.[lang];
       const targetId = typeof lt === 'string' ? lt : lt?.id;
       if (targetId) ids.add(targetId);
+    }
+    for (const [modalId, langs] of nativeForeign.get(endName) ?? []) {
+      if (langs.has(lang)) ids.add(modalId);
+      else hiddenNodeKeys.add(endName + ':' + modalId);
     }
     nativeModalIds.set(endName, ids);
   }
@@ -364,8 +369,19 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     ].filter((ref, index, all) => typeof ref === 'string' && ref && all.indexOf(ref) === index) : [];
     const faceStackFonts = faceStackRefs.map((ref) => fonts.resources[ref]).filter(Boolean)
       .map((resource) => b3.payloads.get(resource.path)).filter(Boolean);
+    const sourceTranslation = source?.translation;
+    const hasTranslation = typeof sourceTranslation === 'string' && Boolean(sourceTranslation.trim());
+    let variantNativeText = null;
+    if (!hasTranslation && trace.nodeId?.includes(';')) {
+      const nativeCeiling = variantCeiling ?? (rotated ? variantCopyCeiling({
+        masterId: masterPartOf(trace.nodeId), inventory: inventories[trace.end], byId: byEnd[trace.end],
+        lang, translation: sourceTranslation, baseLanguage: meta.baseLanguage,
+      }) : null);
+      variantNativeText = nativeCeiling?.variantText ?? null;
+    }
+    const effectiveTranslation = hasTranslation ? sourceTranslation : (variantNativeText ?? sourceTranslation);
     const audited = auditLocaleCopy({
-      source:trace.text, translation:source?.translation,
+      source:trace.text, translation:effectiveTranslation,
       fonts: faceStackFonts.length ? faceStackFonts : (font ? [font] : []), target:key,
     });
     // 母语弹窗内的行：稿面原文即该语言定稿（裁定第 1 条），不计缺译文。
@@ -485,7 +501,7 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
       // 为假，但若按译表落字就带着稿上没有的标点渲染出来（2026-12-17 Lead 实审发现
       // en 下载按钮带感叹号）。只要拿到了变体文字就以变体为准；与译表规范化仍不同的
       // 记入 variantConflicts 上报，不拦。
-      if (typeof vc?.variantText === 'string' && vc.variantText !== (source?.translation ?? trace.text)) {
+      if (typeof vc?.variantText === 'string' && vc.variantText !== finalText) {
         if (vc.conflictsTranslation) {
           lists.variantConflicts = lists.variantConflicts ?? [];
           lists.variantConflicts.push({ ...anchor, translation: source?.translation ?? null, variantText: vc.variantText });

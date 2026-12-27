@@ -1,3 +1,133 @@
+// 原生外语弹窗识别（issue #376）：只按纯结构化规则判定，不同于 hiddenInLocales。
+// 规则：1) 显式 langTargets 分流且无基础语言入口；2) 弹窗命名语言前缀；
+// 3) 触发器传递归属（所有触发器都在已归入原生外语弹窗的子树内，迭代至收敛）。
+// 返回 Map<end, Map<modalId, Set<lang>>>，只包含非 baseLanguage 的原生外语弹窗。
+export function nativeForeignModalLangs({ byEnd, ends, baseLanguage = 'cn' }) {
+  const result = new Map();
+  const targetId = (target) => (typeof target === 'string' ? target : target?.id);
+  const actionTargets = (action) => {
+    const ids = [];
+    for (const target of [...(action?.targets ?? []), ...(action?.target ? [action.target] : [])]) {
+      const id = targetId(target);
+      if (id) ids.push(id);
+    }
+    return ids;
+  };
+  for (const end of ends || []) {
+    const nodes = byEnd?.[end];
+    if (!nodes) continue;
+    const modals = new Map();
+    const baseReferenced = new Set();
+    const langTargetsByModal = new Map(); // modalId -> Set(lang)
+    const triggersByModal = new Map(); // modalId -> [triggerNode]
+    for (const node of nodes.values()) {
+      const action = node.action;
+      if (action?.type !== 'open-modal') continue;
+      const direct = actionTargets(action);
+      for (const id of direct) baseReferenced.add(id);
+      for (const [lang, target] of Object.entries(action.langTargets ?? {})) {
+        const id = targetId(target);
+        if (!id) continue;
+        if (lang === baseLanguage) baseReferenced.add(id);
+        if (!langTargetsByModal.has(id)) langTargetsByModal.set(id, new Set());
+        langTargetsByModal.get(id).add(lang);
+        if (!triggersByModal.has(id)) triggersByModal.set(id, []);
+        triggersByModal.get(id).push(node);
+      }
+      for (const id of direct) {
+        if (!triggersByModal.has(id)) triggersByModal.set(id, []);
+        triggersByModal.get(id).push(node);
+      }
+    }
+    for (const node of nodes.values()) {
+      if (node.role !== 'modal') continue;
+      const key = node.id;
+      // 规则 1：显式 action.langTargets 来源。
+      const langs = langTargetsByModal.get(key);
+      if (langs?.size && !baseReferenced.has(key) && !langs.has(baseLanguage)) {
+        const foreign = new Set([...langs].filter((lang) => lang !== baseLanguage));
+        if (foreign.size) {
+          if (!modals.has(key)) modals.set(key, new Set());
+          for (const lang of foreign) modals.get(key).add(lang);
+        }
+      }
+    }
+    for (const node of nodes.values()) {
+      if (node.role !== 'modal') continue;
+      // 规则 2：弹窗命名语言前缀来源。
+      const baseName = String(node.name || '').split('@')[0].trim();
+      const match = /^modal\/(?:(?:pc|mobile)[_-])?(cn|tw|en|jp|kr)(?![a-zA-Z])/i.exec(baseName);
+      if (!match) continue;
+      const lang = match[1].toLowerCase();
+      if (lang === baseLanguage) continue;
+      if (!modals.has(node.id)) modals.set(node.id, new Set());
+      modals.get(node.id).add(lang);
+    }
+    // 规则 4：保守纯非基语脚本兜底（仅 baseLanguage=cn）：无触发器/无命名前缀时，
+    // 子树文本全不含汉字且含谚文→kr、含假名→jp；纯拉丁/英文绝不归入。
+    if (baseLanguage === 'cn') {
+      const subtreeTexts = new Map(); // modalId -> [text]
+      for (const node of nodes.values()) {
+        if (node.type !== 'TEXT') continue;
+        const text = String(node.text?.characters ?? node.characters ?? '').trim();
+        if (!text) continue;
+        const chain = [node.id, ...(node.ancestorIds ?? [])];
+        let cursor = node.parentId ? nodes.get(node.parentId) : null;
+        const guard = new Set();
+        while (cursor && !guard.has(cursor.id)) {
+          guard.add(cursor.id);
+          chain.push(cursor.id);
+          cursor = cursor.parentId ? nodes.get(cursor.parentId) : null;
+        }
+        for (const id of chain) {
+          if (nodes.get(id)?.role !== 'modal') continue;
+          if (!subtreeTexts.has(id)) subtreeTexts.set(id, []);
+          subtreeTexts.get(id).push(text);
+        }
+      }
+      for (const node of nodes.values()) {
+        if (node.role !== 'modal' || modals.has(node.id)) continue;
+        const texts = subtreeTexts.get(node.id) ?? [];
+        if (!texts.length) continue;
+        const allText = texts.join('\n');
+        if (/\p{Script=Han}/u.test(allText)) continue;
+        const langs = new Set();
+        if (/\p{Script=Hangul}/u.test(allText)) langs.add('kr');
+        if (/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(allText)) langs.add('jp');
+        if (langs.size) modals.set(node.id, langs);
+      }
+    }
+    // 规则 3：触发器传递归属，迭代至收敛。
+    const modalIds = [...nodes.values()].filter((node) => node.role === 'modal').map((node) => node.id);
+    const langsOfTrigger = (trigger) => {
+      const out = new Set();
+      for (const id of [trigger.id, ...(trigger.ancestorIds ?? [])]) {
+        for (const lang of modals.get(id) ?? []) out.add(lang);
+      }
+      return out;
+    };
+    for (;;) {
+      let changed = false;
+      for (const modalId of modalIds) {
+        if (modals.has(modalId)) continue;
+        const triggers = triggersByModal.get(modalId) ?? [];
+        if (!triggers.length) continue;
+        const allInside = triggers.every((trigger) => langsOfTrigger(trigger).size > 0);
+        if (!allInside) continue;
+        const union = new Set();
+        for (const trigger of triggers) for (const lang of langsOfTrigger(trigger)) union.add(lang);
+        if (union.size) {
+          modals.set(modalId, union);
+          changed = true;
+        }
+      }
+      if (!changed) break;
+    }
+    result.set(end, modals);
+  }
+  return result;
+}
+
 // 语言可见性标注（issue #253，B2 人确认通道）：inventory 节点 hiddenInLocales 命中
 // 当前语言即该语言不出现。归并规则：
 // 1) 标注节点隐藏；2) open-modal 触发器全隐藏的弹层连带隐藏（任一仍在的触发器能开它就不藏）；
