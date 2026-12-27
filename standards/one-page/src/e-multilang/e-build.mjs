@@ -181,6 +181,7 @@ export function planAdjustments(locale, observations, round) {
           if (ratio > 1) {
             const factor = direction === 'both' ? 0.5 : 1;
             parts.push('margin-left:calc(var(--margin-left, 0px) - (var(--width) * ' + ((ratio - 1) * factor).toFixed(4) + '))');
+            parts.push(direction === 'both' ? 'text-align:center' : 'text-align:right');
           }
         }
         locale.rules.add(localeSelector(locale.tag, row.id) + '{' + parts.join(';') + '}');

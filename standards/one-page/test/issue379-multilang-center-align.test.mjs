@@ -118,6 +118,7 @@ test('issue #379 正例 4：planAdjustments both 写 box-grow 居中补偿 (fact
   assert.ok(growRule, 'step 0 应写出 box-grow 宽度规则');
   assert.ok(growRule.includes('margin-left:calc(var(--margin-left, 0px) - (var(--width) * 0.6337))'),
     'both 方向按 0.5 因子左移补偿且兼容无 --margin-left 定义节点');
+  assert.ok(growRule.includes('text-align:center'), 'both 方向同步写出居中声明');
   assert.equal(locale.rows[0].grown, true);
 
   const broken1 = planAdjustments(locale, observation(), 1);
@@ -131,6 +132,14 @@ test('issue #379 正例 4：planAdjustments both 写 box-grow 居中补偿 (fact
   const leftRule = [...left.rules].find((rule) => rule.includes('width:calc(var(--width) *'));
   assert.ok(leftRule.includes('margin-left:calc(var(--margin-left, 0px) - (var(--width) * 1.2673))'),
     'left 方向按 1 因子全量左移');
+  assert.ok(leftRule.includes('text-align:right'), 'left 方向同步写出右对齐贴住右锚点');
+
+  const right = makeLocale({ direction: 'right' });
+  planAdjustments(right, observation({ direction: 'right' }), 0);
+  const rightRule = [...right.rules].find((rule) => rule.includes('width:calc(var(--width) *'));
+  assert.ok(rightRule, 'right 方向仍应写出 box-grow 宽度规则');
+  assert.ok(!rightRule.includes('margin-left'), 'right 方向不写 margin-left');
+  assert.ok(!rightRule.includes('text-align'), 'right 方向不改 text-align');
 });
 
 test('issue #379 反例：四步耗尽仍溢出，第 5 次调用严格抛错', () => {
@@ -146,9 +155,12 @@ test('issue #379 反例：四步耗尽仍溢出，第 5 次调用严格抛错', 
 
 // ── Chromium 隔离浏览器正反例 ──────────────────────────────────────────
 
-function makeBrowserFixture({ text }) {
+function makeBrowserFixture({ text, direction = 'both', textAlign = 'center', absolute = false, wrapLeftRem = 0 }) {
   const root = mkdtempSync(join(tmpdir(), 'issue379-'));
   const writeHtml = (extraCss = '') => {
+    const positionCss = absolute
+      ? `position:absolute;left:2.655rem;top:0;`
+      : `display:grid;grid-area:1/1;align-self:start;justify-self:start;\n  --margin-left:2.655rem;margin-left:var(--margin-left);`;
     const html = `<!doctype html>
 <html lang="kr">
 <head>
@@ -159,14 +171,13 @@ function makeBrowserFixture({ text }) {
 html{font-size:calc(100vw / 19.2)}
 html,body{margin:0;font-family:monospace}
 .screen{position:relative;width:100vw;height:100vh;overflow:hidden}
-#title-wrap{position:absolute;left:0;top:calc(100 / 200 * 1rem);
+#title-wrap{position:absolute;left:${wrapLeftRem}rem;top:calc(100 / 200 * 1rem);
   width:calc(1900 / 200 * 1rem);height:calc(100 / 200 * 1rem)}
-#${COPY_ID}{display:grid;grid-area:1/1;align-self:start;justify-self:start;
-  --margin-left:2.655rem;margin-left:var(--margin-left);
+#${COPY_ID}{${positionCss}
   --width:4.19rem;width:var(--width);
   --height:0.43rem;height:var(--height);
   --font-size:0.16rem;font-size:var(--font-size);
-  text-align:center;white-space:pre;
+  text-align:${textAlign};white-space:pre;
   width:max-content;min-width:var(--width);}
 ${extraCss}
 </style>
@@ -187,8 +198,8 @@ ${extraCss}
     lang: 'kr', tag: 'kr',
     rows: [{
       end: 'pc', id: COPY_ID, screen: 's1', parent: 'p1', role: 'copy',
-      box: { w: 838, h: 100 }, ceiling: { w: 1900, h: 100 },
-      hug: { direction: 'both', maxWidth: 1900 }, untranslated: true,
+      box: { w: 838, h: 86 }, ceiling: { w: 1900, h: 86 },
+      hug: { direction, maxWidth: 1900 }, untranslated: true,
     }],
     rules: new Set(), lists: { adjustments: [] },
   };
@@ -203,14 +214,16 @@ const rowsOf = (measured) => measured
   .map((record) => ({ record, row: record.rows.find((row) => row.id === COPY_ID) }))
   .filter(({ row }) => row);
 
-// 原设计中心：margin-left 2.655rem + width 4.19rem / 2 = 4.75rem（root = 100vw/19.2）。
-const expectedCenterPx = (record) => 4.75 * record.width / 19.2;
+// 原设计中心：wrapLeft + margin-left 2.655rem + width 4.19rem / 2 = wrapLeft + 4.75rem
+// 原设计右缘：wrapLeft + 2.655rem + 4.19rem = wrapLeft + 6.845rem（root = 100vw/19.2）。
+const expectedCenterPx = (record, wrapLeftRem = 0) => (wrapLeftRem + 4.75) * record.width / 19.2;
+const expectedRightPx = (record, wrapLeftRem = 0) => (wrapLeftRem + 6.845) * record.width / 19.2;
 
 test('issue #379 Chromium 正例：EN 超包络 / KR 包络内，box-grow 后恢复零漂移居中',
   { skip: skipWithoutPlaywright() }, async () => {
-    for (const text of [
-      'M'.repeat(52), // KR 形态：包络内，仅 alignDrift
-      'M'.repeat(76), // EN 形态：超包络，centerBreach + alignDrift
+    for (const { text, centerBreach } of [
+      { text: 'M'.repeat(58), centerBreach: false }, // KR 形态：包络内，仅 alignDrift
+      { text: 'M'.repeat(90), centerBreach: true }, // EN 形态：超包络，centerBreach + alignDrift
     ]) {
       const fixture = makeBrowserFixture({ text });
       try {
@@ -222,6 +235,7 @@ test('issue #379 Chromium 正例：EN 超包络 / KR 包络内，box-grow 后恢
           assert.ok(rows0.length > 0, '应测到目标文案');
           for (const { record, row } of rows0) {
             assert.equal(row.alignDrift, true, `${record.width}x${record.height} 基线应判 alignDrift`);
+            assert.equal(row.centerBreach, centerBreach, `${record.width}x${record.height} 基线 centerBreach 应符合包络判定`);
             assert.equal(row.overflowW, true, `${record.width}x${record.height} 基线应宽度溢出`);
             const inkCx = (row.inkLeft + row.inkRight) / 2;
             assert.ok(inkCx > expectedCenterPx(record) + 2,
@@ -249,6 +263,87 @@ test('issue #379 Chromium 正例：EN 超包络 / KR 包络内，box-grow 后恢
       } finally {
         fixture.cleanup();
       }
+    }
+  });
+
+test('issue #379 Chromium 正例 1：both 但初始 text-align:left（2122:12940 同型），box-grow 后居中恢复',
+  { skip: skipWithoutPlaywright() }, async () => {
+    const fixture = makeBrowserFixture({ text: 'M'.repeat(58), direction: 'both', textAlign: 'left' });
+    try {
+      const { browser } = await launchChromium();
+      try {
+        const measured0 = await measureLocale(browser, fixture.root, fixture.locale, fixture.meta);
+        assert.ok(rowsOf(measured0).every(({ row }) => row.overflowW && row.alignDrift), '基线应判 alignDrift 并溢出');
+        planAdjustments(fixture.locale, measured0, 0);
+        fixture.writeHtml([...fixture.locale.rules].join('\n'));
+        const measured1 = await measureLocale(browser, fixture.root, fixture.locale, fixture.meta);
+        for (const { record, row } of rowsOf(measured1)) {
+          assert.equal(row.alignDrift, false, `${record.width}x${record.height} 撑大后 alignDrift 应消失`);
+          assert.equal(row.centerBreach, false, `${record.width}x${record.height} 撑大后 centerBreach 应消失`);
+          assert.equal(row.overflowW, false, `${record.width}x${record.height} 撑大后应收敛`);
+          const inkCx = (row.inkLeft + row.inkRight) / 2;
+          assert.ok(Math.abs(inkCx - expectedCenterPx(record)) <= 1.5,
+            `${record.width}x${record.height} 文本应真正居中（${inkCx} vs ${expectedCenterPx(record)}）`);
+        }
+      } finally {
+        await browser.close();
+      }
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+test('issue #379 Chromium 正例 2：left 且初始 text-align:left，box-grow 后墨迹右缘保持原设计右缘',
+  { skip: skipWithoutPlaywright() }, async () => {
+    const wrapLeftRem = 3;
+    const fixture = makeBrowserFixture({ text: 'M'.repeat(58), direction: 'left', textAlign: 'left', wrapLeftRem });
+    try {
+      const { browser } = await launchChromium();
+      try {
+        const measured0 = await measureLocale(browser, fixture.root, fixture.locale, fixture.meta);
+        assert.ok(rowsOf(measured0).every(({ row }) => row.overflowW && row.alignDrift), '基线应判 alignDrift 并溢出');
+        planAdjustments(fixture.locale, measured0, 0);
+        fixture.writeHtml([...fixture.locale.rules].join('\n'));
+        const measured1 = await measureLocale(browser, fixture.root, fixture.locale, fixture.meta);
+        for (const { record, row } of rowsOf(measured1)) {
+          assert.equal(row.alignDrift, false, `${record.width}x${record.height} 撑大后 alignDrift 应消失`);
+          assert.equal(row.overflowW, false, `${record.width}x${record.height} 撑大后应收敛`);
+          assert.ok(Math.abs(row.inkRight - expectedRightPx(record, wrapLeftRem)) <= 1.5,
+            `${record.width}x${record.height} 墨迹右缘应贴住原设计右缘（${row.inkRight} vs ${expectedRightPx(record, wrapLeftRem)}）`);
+        }
+      } finally {
+        await browser.close();
+      }
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+test('issue #379 Chromium 正例 3：无 --margin-left 的绝对定位节点，var fallback 生效并居中恢复',
+  { skip: skipWithoutPlaywright() }, async () => {
+    const fixture = makeBrowserFixture({ text: 'M'.repeat(58), direction: 'both', textAlign: 'center', absolute: true });
+    try {
+      const { browser } = await launchChromium();
+      try {
+        const measured0 = await measureLocale(browser, fixture.root, fixture.locale, fixture.meta);
+        assert.ok(rowsOf(measured0).every(({ row }) => row.overflowW && row.alignDrift), '基线应判 alignDrift 并溢出');
+        planAdjustments(fixture.locale, measured0, 0);
+        const growRule = [...fixture.locale.rules].find((rule) => rule.includes('width:calc(var(--width) *'));
+        assert.ok(growRule.includes('var(--margin-left, 0px)'), '补偿规则必须带 0px fallback');
+        fixture.writeHtml([...fixture.locale.rules].join('\n'));
+        const measured1 = await measureLocale(browser, fixture.root, fixture.locale, fixture.meta);
+        for (const { record, row } of rowsOf(measured1)) {
+          assert.equal(row.alignDrift, false, `${record.width}x${record.height} 撑大后 alignDrift 应消失`);
+          assert.equal(row.overflowW, false, `${record.width}x${record.height} 撑大后应收敛`);
+          const inkCx = (row.inkLeft + row.inkRight) / 2;
+          assert.ok(Math.abs(inkCx - expectedCenterPx(record)) <= 1.5,
+            `${record.width}x${record.height} 绝对定位节点应居中（${inkCx} vs ${expectedCenterPx(record)}）`);
+        }
+      } finally {
+        await browser.close();
+      }
+    } finally {
+      fixture.cleanup();
     }
   });
 
