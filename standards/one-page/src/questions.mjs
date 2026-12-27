@@ -62,12 +62,13 @@ export function fingerprintOf(card) {
     options: card.options ?? [],
     suggested: card.suggested ?? null,
     prompt: card.prompt ?? null,
+    ...(card.suggestedModalLangTargets ? { suggestedModalLangTargets: card.suggestedModalLangTargets } : {}),
     ...(card.fontNeeds ? { fontNeeds: card.fontNeeds } : {}),
     ...(card.type === 'dynamic-naming' ? { candidate: card.candidate, apiPaths: card.apiPaths } : {}),
   });
 }
 
-function card({ type, object, componentKey, locations, options, suggested, prompt, splitAllowed = false, suggestedLinkKey = null }) {
+function card({ type, object, componentKey, locations, options, suggested, prompt, splitAllowed = false, suggestedLinkKey = null, suggestedModalLangTargets = null }) {
   const body = {
     type,
     object,
@@ -77,6 +78,7 @@ function card({ type, object, componentKey, locations, options, suggested, promp
     suggested: suggested ?? null,
     prompt: prompt ?? null,
     splitAllowed,
+    ...(suggestedModalLangTargets ? { suggestedModalLangTargets } : {}),
   };
   return {
     ...body,
@@ -166,16 +168,77 @@ function buttonOptions(inventories, style) {
   ];
 }
 
+const MODAL_LANG_ORDER = ['cn', 'tw', 'en', 'jp', 'kr'];
+
+function sameModalLangTargets(a, b) {
+  if (!a || !b) return a === b;
+  const norm = (value) => JSON.stringify(Object.entries(value.langTargets ?? {}).sort(([x], [y]) => x.localeCompare(y)));
+  return norm(a) === norm(b);
+}
+
+export function detectModalLangTargets(buttonObject, inv, { nodeId = null } = {}) {
+  if (!inv) return null;
+  const byId = nodeById(inv);
+  if (nodeId && ancestorsOf(byId.get(nodeId), byId).some((item) => item.role === 'modal')) return null;
+  const langRe = /(?:^|[_\-\s/])(cn|tw|en|jp|kr)(?=[_\-\s/\u4e00-\u9fff]|$)/i;
+  const groups = new Map();
+  for (const node of clickNodes(inv)) {
+    if (node.role !== 'modal' || !node.label) continue;
+    const label = String(node.label);
+    if (!langRe.test(label)) continue;
+    const lang = langRe.exec(label)[1].toLowerCase();
+    let stem = label.replace(/^(?:pc|mobile|m)[_\-\s]?/i, '');
+    const hit = langRe.exec(stem);
+    if (!hit) continue;
+    const captureStart = hit.index + (hit[0].length - hit[1].length);
+    stem = (stem.slice(0, captureStart) + stem.slice(hit.index + hit[0].length))
+      .replace(/^[_\-\s/]+|[_\-\s/]+$/g, '');
+    const keyword = stem.replace(/弹窗|弹层|弹框|modal|dialog/gi, '').replace(/\s+/g, '');
+    if (keyword.length < 2) continue;
+    const key = stem.toLowerCase();
+    if (!groups.has(key)) groups.set(key, { stem, keyword, languages: new Map(), ambiguous: false });
+    const group = groups.get(key);
+    if (group.languages.has(lang)) {
+      group.ambiguous = true;
+      continue;
+    }
+    group.languages.set(lang, `modal/${label}`);
+  }
+  const btnLabel = String(buttonObject ?? '').replace(/^(btn|hot)\//, '');
+  const matches = [...groups.values()].filter((group) => !group.ambiguous && group.languages.size >= 2
+    && btnLabel.toLowerCase().includes(group.keyword.toLowerCase()));
+  if (matches.length !== 1) return null;
+  const [group] = matches;
+  const langs = [...group.languages.keys()].sort((a, b) => {
+    const ia = MODAL_LANG_ORDER.indexOf(a);
+    const ib = MODAL_LANG_ORDER.indexOf(b);
+    if (ia >= 0 && ib >= 0) return ia - ib;
+    if (ia >= 0) return -1;
+    if (ib >= 0) return 1;
+    return a.localeCompare(b);
+  });
+  const langTargets = {};
+  for (const lang of langs) langTargets[lang] = group.languages.get(lang);
+  return { target: langTargets[langs[0]], langTargets };
+}
+
 function buttonActionCard(fields, style) {
   const suggestedLinkKey = suggestLinkKey(fields.object, style.style, style.keys);
+  const modalSuggestion = fields.suggestedModalLangTargets ?? null;
   return card({
     type: 'button-action',
     ...fields,
     suggestedLinkKey,
-    suggested: suggestedButtonName(fields.object, 'open-link', style.style, { linkKey: suggestedLinkKey }),
-    options: (fields.options || []).map((opt) => (
-      opt.id === 'open-link' ? { ...opt, suggested: `@link=${suggestedLinkKey}` } : opt
-    )),
+    suggested: modalSuggestion
+      ? suggestedButtonName(fields.object, 'open-modal', style.style, { modal: modalSuggestion.target })
+      : suggestedButtonName(fields.object, 'open-link', style.style, { linkKey: suggestedLinkKey }),
+    options: (fields.options || []).map((opt) => {
+      if (opt.id === 'open-link') return { ...opt, suggested: `@link=${suggestedLinkKey}` };
+      if (opt.id === 'open-modal' && modalSuggestion) {
+        return { ...opt, suggestedTarget: modalSuggestion.target, suggestedLangTargets: modalSuggestion.langTargets };
+      }
+      return opt;
+    }),
   });
 }
 
@@ -251,28 +314,45 @@ export function buildButtonQuestions(inventories, {
     for (const item of active) used.add(item.componentKey);
     const actionKey = merged ? crossKey : group.componentKey;
     if (answeredKeys.has(actionKey) && !splitKeys.has(actionKey) && !splitKeys.has(group.componentKey)) continue;
-    if (splitKeys.has(actionKey) || splitKeys.has(group.componentKey)) {
-      for (const loc of activeLocations) {
+    const detections = activeLocations.map((loc) => ({
+      loc,
+      detected: detectModalLangTargets(loc.name.split('@')[0], inventories[loc.end], { nodeId: loc.nodeId }),
+    }));
+    const anyDetected = detections.some((item) => item.detected);
+    const allSameDetected = detections.every((item) => sameModalLangTargets(item.detected, detections[0]?.detected ?? null));
+    const autoSplit = activeLocations.length > 1 && anyDetected && !allSameDetected;
+    if (splitKeys.has(actionKey) || splitKeys.has(group.componentKey) || autoSplit) {
+      for (const { loc, detected } of detections) {
+        const splitKey = `${actionKey}#${loc.nodeId}`;
+        if (answeredKeys.has(splitKey)) continue;
         const object = loc.name.split('@')[0];
         out.push(buttonActionCard({
           object,
-          componentKey: `${actionKey}#${loc.nodeId}`,
+          componentKey: splitKey,
           locations: [loc],
           options,
-          prompt: '这个按钮点了去哪？',
+          prompt: detected
+            ? '这个按钮点了去哪？（已检测到同端多语言弹窗分流目标，请确认）'
+            : '这个按钮点了去哪？',
           splitAllowed: false,
+          ...(detected ? { suggestedModalLangTargets: detected } : {}),
         }, style));
       }
       continue;
     }
+    const uniformDetected = detections.length && detections.every((item) => item.detected
+      && sameModalLangTargets(item.detected, detections[0].detected)) ? detections[0].detected : null;
     const object = [...activeLabels][0];
     out.push(buttonActionCard({
       object,
       componentKey: actionKey,
       locations: activeLocations,
       options,
-      prompt: '这个按钮点了去哪？同组件出现的位置默认共用答案。',
+      prompt: uniformDetected
+        ? '这个按钮点了去哪？（已检测到同端多语言弹窗分流目标，请确认）'
+        : '这个按钮点了去哪？同组件出现的位置默认共用答案。',
       splitAllowed: activeLocations.length > 1,
+      ...(uniformDetected ? { suggestedModalLangTargets: uniformDetected } : {}),
     }, style));
   }
   return { questions: out, warnings, style };
