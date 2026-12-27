@@ -12,6 +12,12 @@ const nonempty = (text) => typeof text === 'string' && Boolean(text.trim());
 export const confirmedLicenseText = (text) => nonempty(text) && !licenseRisk(text)
   && !/^(?:未知|不详|待确认|待核实|无|unknown|pending|n.a)[\s。.!！]*$/iu.test(text.trim());
 const validTime = (value) => nonempty(value) && Number.isFinite(Date.parse(value));
+// v1 之后 inspectFontBytes() 新增的只读衍生身份字段；仅登记缺失这些字段时按旧登记兼容比对。
+const LEGACY_DERIVED_IDENTITY_FIELDS = [
+  'namedInstances',
+  'familyAliases',
+  'variationsPostscriptPrefix',
+];
 
 function stat(path) {
   try { return lstatSync(path); } catch (err) { if (err.code !== 'ENOENT') throw err; }
@@ -107,11 +113,14 @@ function checkedEntry(root, entry) {
   const { identity } = asset;
   const paths = fileNames(identity);
   let expected = identity;
-  // 早期 v1 未登记命名实例，仅在比较时省略这一项，仍返回原件解析出的完整身份。
+  // 早期 v1 未登记后来新增的只读衍生字段，仅对登记中缺失的字段省略比对，仍返回原件解析出的完整身份。
   if (entry.identity && typeof entry.identity === 'object' && Object.getPrototypeOf(entry.identity) === Object.prototype
-    && Object.keys(entry.identity).length && !Object.hasOwn(entry.identity, 'namedInstances')) {
-    const { namedInstances, ...legacy } = identity;
-    expected = legacy;
+    && Object.keys(entry.identity).length) {
+    const missing = LEGACY_DERIVED_IDENTITY_FIELDS.filter((field) => !Object.hasOwn(entry.identity, field));
+    if (missing.length) {
+      expected = { ...identity };
+      for (const field of missing) delete expected[field];
+    }
   }
   if (entry.file !== paths.file || entry.sha256 !== identity.sha256 || canonicalJson(entry.identity) !== canonicalJson(expected)) throw new Error('登记与真实字体不一致');
   if (!readRegularFontFile(join(root, entry.licenseFile), 1024 * 1024).equals(Buffer.from(entry.license))) throw new Error('许可证文件与登记不一致');
