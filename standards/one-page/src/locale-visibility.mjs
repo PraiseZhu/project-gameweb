@@ -24,11 +24,16 @@ export function nativeForeignModalLangs({ byEnd, ends, baseLanguage = 'cn' }) {
       const action = node.action;
       if (action?.type !== 'open-modal') continue;
       const direct = actionTargets(action);
-      for (const id of direct) baseReferenced.add(id);
+      const hasLangTargets = action.langTargets && Object.keys(action.langTargets).length > 0;
+      if (!hasLangTargets) {
+        for (const id of direct) baseReferenced.add(id);
+      } else {
+        const baseTargetId = targetId(action.langTargets?.[baseLanguage]);
+        if (baseTargetId) baseReferenced.add(baseTargetId);
+      }
       for (const [lang, target] of Object.entries(action.langTargets ?? {})) {
         const id = targetId(target);
         if (!id) continue;
-        if (lang === baseLanguage) baseReferenced.add(id);
         if (!langTargetsByModal.has(id)) langTargetsByModal.set(id, new Set());
         langTargetsByModal.get(id).add(lang);
         if (!triggersByModal.has(id)) triggersByModal.set(id, []);
@@ -54,6 +59,7 @@ export function nativeForeignModalLangs({ byEnd, ends, baseLanguage = 'cn' }) {
     }
     for (const node of nodes.values()) {
       if (node.role !== 'modal') continue;
+      if (baseReferenced.has(node.id)) continue;
       // 规则 2：弹窗命名语言前缀来源。
       const baseName = String(node.name || '').split('@')[0].trim();
       const match = /^modal\/(?:(?:pc|mobile)[_-])?(cn|tw|en|jp|kr)(?![a-zA-Z])/i.exec(baseName);

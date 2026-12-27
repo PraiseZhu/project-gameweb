@@ -344,7 +344,29 @@ function collectCopyTexts(inventories, { languages = [], baseLanguage = 'cn' } =
 }
 
 export function resolveLangVariantPending({ matched = [], pending = [], inventories = {}, targetLanguages = [], baseLanguage = 'cn' }) {
-  const additions = [];
+  const nextMatched = matched.map((row) => ({ ...row }));
+  const matchedByKey = new Map();
+  nextMatched.forEach((row, index) => {
+    matchedByKey.set(`${row.end ?? ''}:${row.nodeId ?? ''}`, index);
+  });
+  const byIdByEnd = new Map();
+  const byIdFor = (end) => {
+    if (!byIdByEnd.has(end)) {
+      const inv = inventories?.[end];
+      byIdByEnd.set(end, inv ? new Map(allNodesOf(inv).map((node) => [node.id, node])) : null);
+    }
+    return byIdByEnd.get(end);
+  };
+  const mergeAllowEmpty = (existing, absentLangs) => {
+    if (!absentLangs.length) return Array.isArray(existing) ? existing : [];
+    return [...new Set([...(Array.isArray(existing) ? existing : []), ...absentLangs])].sort();
+  };
+  const withAllowEmpty = (target, allowEmpty) => {
+    const next = { ...target };
+    if (allowEmpty.length) next.allowEmpty = allowEmpty;
+    else delete next.allowEmpty;
+    return next;
+  };
   const nextPending = [];
   for (const row of pending) {
     const inv = inventories?.[row.end];
@@ -352,14 +374,26 @@ export function resolveLangVariantPending({ matched = [], pending = [], inventor
       nextPending.push(row);
       continue;
     }
+    const missing = Array.isArray(row.missingLanguages) ? row.missingLanguages : targetLanguages;
+    if (missing.length === 0) {
+      nextPending.push(row);
+      continue;
+    }
+    const byId = byIdFor(row.end);
+    if (!byId) {
+      nextPending.push(row);
+      continue;
+    }
     const masterId = masterPartOf(row.nodeId);
-    const byId = new Map(allNodesOf(inv).map((node) => [node.id, node]));
     const nextByLang = { ...(row.byLang || {}) };
     const remainingMissing = [];
-    const missing = Array.isArray(row.missingLanguages) ? row.missingLanguages : targetLanguages;
+    const absentLangs = [];
     for (const lang of missing) {
       const presence = variantNodePresence({ masterId, inventory: inv, byId, lang, baseLanguage });
-      if (presence === false) continue;
+      if (presence === false) {
+        absentLangs.push(lang);
+        continue;
+      }
       if (presence === true) {
         const vc = variantCopyCeiling({ masterId, inventory: inv, byId, lang, baseLanguage });
         if (typeof vc?.variantText === 'string' && vc.variantText.trim()) {
@@ -369,21 +403,46 @@ export function resolveLangVariantPending({ matched = [], pending = [], inventor
       }
       remainingMissing.push(lang);
     }
+    const key = `${row.end ?? ''}:${row.nodeId ?? ''}`;
+    const existingIndex = matchedByKey.get(key);
+    const existingRow = existingIndex != null ? nextMatched[existingIndex] : null;
+    const mergedByLang = { ...(existingRow?.byLang || {}), ...nextByLang };
+    const mergedAllowEmpty = mergeAllowEmpty(existingRow?.allowEmpty, mergeAllowEmpty(row.allowEmpty, absentLangs));
     if (remainingMissing.length === 0) {
-      if (Object.keys(nextByLang).length > 0) {
-        additions.push({
-          ...row,
+      if (Object.keys(mergedByLang).length > 0) {
+        const updated = withAllowEmpty({
+          ...(existingRow ?? row),
           status: 'matched',
-          byLang: nextByLang,
+          byLang: mergedByLang,
           missingLanguages: [],
-          basis: row.basis || 'design-lang-variant',
-        });
+          basis: existingRow?.basis || row.basis || 'design-lang-variant',
+        }, mergedAllowEmpty);
+        if (existingIndex != null) nextMatched[existingIndex] = updated;
+        else {
+          matchedByKey.set(key, nextMatched.length);
+          nextMatched.push(updated);
+        }
+      } else if (existingRow) {
+        nextMatched[existingIndex] = withAllowEmpty({
+          ...existingRow, missingLanguages: [],
+        }, mergedAllowEmpty);
       }
       continue;
     }
-    nextPending.push({ ...row, byLang: nextByLang, missingLanguages: remainingMissing });
+    if (existingRow) {
+      nextMatched[existingIndex] = withAllowEmpty({
+        ...existingRow,
+        byLang: mergedByLang,
+        missingLanguages: remainingMissing,
+      }, mergedAllowEmpty);
+    }
+    nextPending.push(withAllowEmpty({
+      ...row,
+      byLang: mergedByLang,
+      missingLanguages: remainingMissing,
+    }, mergedAllowEmpty));
   }
-  return { matched: [...matched, ...additions], pending: nextPending };
+  return { matched: nextMatched, pending: nextPending };
 }
 
 function sortQuestions(items) {

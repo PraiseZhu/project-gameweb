@@ -371,13 +371,17 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
       .map((resource) => b3.payloads.get(resource.path)).filter(Boolean);
     const sourceTranslation = source?.translation;
     const hasTranslation = typeof sourceTranslation === 'string' && Boolean(sourceTranslation.trim());
+    const resolvedVariantCeiling = variantCeiling
+      ?? (rotated && trace.nodeId?.includes(';')
+        ? variantCopyCeiling({
+          masterId: masterPartOf(trace.nodeId), inventory: inventories[trace.end], byId: byEnd[trace.end],
+          lang, translation: sourceTranslation, baseLanguage: meta.baseLanguage,
+        })
+        : null);
     let variantNativeText = null;
     if (!hasTranslation && trace.nodeId?.includes(';')) {
-      const nativeCeiling = variantCeiling ?? (rotated ? variantCopyCeiling({
-        masterId: masterPartOf(trace.nodeId), inventory: inventories[trace.end], byId: byEnd[trace.end],
-        lang, translation: sourceTranslation, baseLanguage: meta.baseLanguage,
-      }) : null);
-      variantNativeText = nativeCeiling?.variantText ?? null;
+      variantNativeText = typeof resolvedVariantCeiling?.variantText === 'string' && resolvedVariantCeiling.variantText.trim()
+        ? resolvedVariantCeiling.variantText : null;
     }
     const effectiveTranslation = hasTranslation ? sourceTranslation : (variantNativeText ?? sourceTranslation);
     const audited = auditLocaleCopy({
@@ -492,16 +496,13 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     // 与译表冲突时记录到 variantConflicts 上报，不拦。无变体才用译表（原则 B 回退）。
     let finalText = text;
     if (!untranslated || true) {
-      const vc = trace.nodeId?.includes(';')
-        ? variantCopyCeiling({ masterId: masterPartOf(trace.nodeId), inventory: inventories[trace.end], byId: byEnd[trace.end],
-            lang, translation: source?.translation, baseLanguage: meta.baseLanguage })
-        : null;
+      const vc = resolvedVariantCeiling;
       // 原则 C 取稿面文字的唯一有效情形就是「与译表不同」——规范化比较在标点级
       // 相同（如译表带尾标点、稿面不带）时 conflictsTranslation
       // 为假，但若按译表落字就带着稿上没有的标点渲染出来（2026-12-17 Lead 实审发现
       // en 下载按钮带感叹号）。只要拿到了变体文字就以变体为准；与译表规范化仍不同的
       // 记入 variantConflicts 上报，不拦。
-      if (typeof vc?.variantText === 'string' && vc.variantText !== finalText) {
+      if (typeof vc?.variantText === 'string' && vc.variantText.trim() && vc.variantText !== finalText) {
         if (vc.conflictsTranslation) {
           lists.variantConflicts = lists.variantConflicts ?? [];
           lists.variantConflicts.push({ ...anchor, translation: source?.translation ?? null, variantText: vc.variantText });

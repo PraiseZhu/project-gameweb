@@ -9,6 +9,7 @@ import { collectB2, resolveLangVariantPending } from '../src/b-collect.mjs';
 import { sameSentence, unwrapOuterBrackets } from '../src/translations.mjs';
 import { nativeForeignModalLangs } from '../src/locale-visibility.mjs';
 import { prepareLocale } from '../src/e-multilang/locale-html.mjs';
+import { translationIndex } from '../src/e-multilang/locale-copy-audit.mjs';
 import { PACK_FILES, endFile } from '../src/handoff-check.mjs';
 
 const box = (x = 0, y = 0, width = 400, height = 40) => ({ x, y, width, height });
@@ -261,6 +262,166 @@ test('issue376#4 B2 带 lang 变体轴：Apple/Outlook.com 晋升 matched，iCal
   assert.deepEqual(partial.pending[0].byLang, { tw: 'Apple', en: 'Apple' }, '已补齐语言保留，其余仍严格缺译');
 });
 
+test('issue376#4 HIGH-2 partial matched 经变体补齐原位更新，不重复 append 且 translationIndex 不冲突', () => {
+  const set = variantSet({
+    variants: ['cn', 'en', 'tw', 'kr'],
+    copies: {
+      cn: [{ id: 'CN-APPLE', index: 0, text: '苹果' }],
+      en: [{ id: 'EN-APPLE', index: 0, text: 'Apple' }],
+      tw: [{ id: 'TW-APPLE', index: 0, text: 'Apple' }],
+      kr: [{ id: 'KR-APPLE', index: 0, text: 'Apple' }],
+    },
+  });
+  const inventories = { pc: { nodes: [], attachments: { componentSets: [set] } } };
+  const partialMatched = [{
+    end: 'pc', nodeId: 'IINST;CN-APPLE', characters: '苹果', status: 'matched',
+    byLang: { tw: '蘋果' }, missingLanguages: ['en', 'kr'], basis: 'exact', rows: [1],
+  }];
+  const pending = [{
+    end: 'pc', nodeId: 'IINST;CN-APPLE', characters: '苹果', status: 'pending',
+    byLang: { tw: '蘋果' }, missingLanguages: ['en', 'kr'], basis: 'exact', rows: [1],
+  }];
+  const resolved = resolveLangVariantPending({
+    matched: partialMatched, pending, inventories, targetLanguages: ['tw', 'en', 'kr'], baseLanguage: 'cn',
+  });
+  assert.equal(resolved.matched.length, 1, 'same node 原位更新，不重复 append');
+  assert.equal(resolved.pending.length, 0);
+  assert.deepEqual(resolved.matched[0].byLang, { tw: '蘋果', en: 'Apple', kr: 'Apple' });
+  assert.deepEqual(resolved.matched[0].missingLanguages, []);
+  assert.equal(resolved.matched[0].status, 'matched');
+  const index = translationIndex({ matched: resolved.matched, pending: resolved.pending }, 'en');
+  assert.equal(index.get(JSON.stringify(['pc', 'IINST;CN-APPLE']))?.translation, 'Apple', 'translationIndex 不抛译文定位冲突');
+});
+
+test('issue376#4 HIGH-3 部分语言变体无此元素时晋升 matched 并记 allowEmpty，满足 handoff 缺译不变量', () => {
+  const set = variantSet({
+    variants: ['cn', 'en', 'tw', 'kr'],
+    copies: {
+      cn: [
+        { id: 'CN-FIRST', index: 0, text: '首' },
+        { id: 'CN-APPLE', index: 1, text: '苹果' },
+      ],
+      en: [
+        { id: 'EN-FIRST', index: 0, text: 'First' },
+        { id: 'EN-APPLE', index: 1, text: 'Apple' },
+      ],
+      tw: [
+        { id: 'TW-FIRST', index: 0, text: 'First' },
+        { id: 'TW-APPLE', index: 1, text: 'Apple' },
+      ],
+      // kr 变体只有一个 TEXT 兄弟（index0），没有 index1 的 Apple 对应节点 → presence === false
+      kr: [
+        { id: 'KR-FIRST', index: 0, text: 'First' },
+      ],
+    },
+  });
+  const inventories = { pc: { nodes: [], attachments: { componentSets: [set] } } };
+  const resolved = resolveLangVariantPending({
+    matched: [],
+    pending: [{
+      end: 'pc', nodeId: 'IINST;CN-APPLE', characters: '苹果', status: 'pending',
+      byLang: {}, missingLanguages: ['tw', 'en', 'kr'],
+    }],
+    inventories,
+    targetLanguages: ['tw', 'en', 'kr'],
+    baseLanguage: 'cn',
+  });
+  assert.equal(resolved.pending.length, 0);
+  assert.equal(resolved.matched.length, 1);
+  const row = resolved.matched[0];
+  assert.deepEqual(row.byLang, { tw: 'Apple', en: 'Apple' });
+  assert.deepEqual(row.missingLanguages, [], 'presence===false 的 kr 计入 allowEmpty，不再计入 missingLanguages');
+  assert.deepEqual(row.allowEmpty, ['kr']);
+  const expectedMissing = ['tw', 'en', 'kr'].filter((lang) => !row.byLang?.[lang] && !row.allowEmpty.includes(lang));
+  assert.deepEqual(row.missingLanguages, expectedMissing, '满足 handoff expectedMissing 不变量');
+});
+
+test('issue376#4 MEDIUM-1 pending 中 missingLanguages:[] 的复合 nodeId 行不被静默丢弃', () => {
+  const pendingRow = {
+    end: 'pc', nodeId: 'IINST;CN-APPLE', characters: '苹果', status: 'pending',
+    byLang: {}, missingLanguages: [], allowEmpty: ['tw', 'en', 'kr'],
+  };
+  const resolved = resolveLangVariantPending({
+    matched: [], pending: [pendingRow], inventories: {}, targetLanguages: ['tw', 'en', 'kr'], baseLanguage: 'cn',
+  });
+  assert.equal(resolved.pending.length, 1);
+  assert.deepEqual(resolved.pending[0], pendingRow);
+  assert.equal(resolved.matched.length, 0);
+});
+
+test('issue376#4 E 侧 locale-html：空串/空白变体文案不清空已有 finalText', () => {
+  const fontBytes = Buffer.from(readFileSync(new URL('./fixtures/fonts/e-copy-fixture.otf.base64', import.meta.url), 'utf8'), 'base64');
+  const sha = createHash('sha256').update(fontBytes).digest('hex');
+  const resource = (path) => ({
+    path, sha256: sha, format: 'otf', source: 'test', license: 'OFL',
+    licenseReview: { status: 'confirmed', evidence: 'fixture' }, weights: [400],
+  });
+  const set = variantSet({
+    variants: ['cn', 'en', 'tw', 'kr'],
+    copies: {
+      cn: [
+        { id: 'CN-EMPTY', index: 0, text: '甲' },
+        { id: 'CN-BLANK', index: 1, text: '乙' },
+      ],
+      en: [
+        { id: 'EN-EMPTY', index: 0, text: '' },
+        { id: 'EN-BLANK', index: 1, text: '   ' },
+      ],
+      tw: [
+        { id: 'TW-EMPTY', index: 0, text: '甲' },
+        { id: 'TW-BLANK', index: 1, text: '乙' },
+      ],
+      kr: [
+        { id: 'KR-EMPTY', index: 0, text: '甲' },
+        { id: 'KR-BLANK', index: 1, text: '乙' },
+      ],
+    },
+  });
+  const mkCopyNode = (id, chars) => ({
+    id, name: chars, type: 'TEXT', role: 'copy', status: 'determined', scope: 'page',
+    parentId: 'sec', ancestorIds: ['sec'], box: { x: 0, y: 0, w: 100, h: 30 },
+    parentBox: { x: 0, y: 0, w: 100, h: 30 }, pageBox: { x: 0, y: 0, w: 100, h: 30 },
+    text: { characters: chars, fontFamily: 'Fixture', fontWeight: 400, fontStyle: 'Regular', fontSize: 20, lineHeight: 24 },
+  });
+  const sec = { id: 'sec', name: 'sec', type: 'FRAME', scope: 'page', parentId: null, box: { x: 0, y: 0, w: 800, h: 600 } };
+  const inventory = {
+    nodes: [sec, mkCopyNode('IINST;CN-EMPTY', '甲'), mkCopyNode('IINST;CN-BLANK', '乙')],
+    relations: [], attachments: { componentSets: [set] },
+  };
+  const traces = [
+    { end: 'pc', nodeId: 'IINST;CN-EMPTY', domId: 'copy-empty', role: 'copy', module: 'sec', text: '甲' },
+    { end: 'pc', nodeId: 'IINST;CN-BLANK', domId: 'copy-blank', role: 'copy', module: 'sec', text: '乙' },
+  ];
+  const fonts = {
+    faces: [{
+      key: 'Fixture/400',
+      locations: traces.map((trace) => ({ end: trace.end, nodeId: trace.nodeId })),
+      langs: { cn: { resource: 'base', digest: sha }, en: { resource: 'target', digest: sha } },
+    }],
+    resources: { base: resource('resources/fonts/base.otf'), target: resource('resources/fonts/target.otf') },
+  };
+  const b3 = {
+    payloads: new Map([
+      [PACK_FILES.fonts, JSON.stringify(fonts)],
+      [PACK_FILES.translations, JSON.stringify({
+        matched: traces.map((trace) => ({ end: trace.end, nodeId: trace.nodeId, characters: trace.text, byLang: { en: 'Good' } })),
+        pending: [],
+      })],
+      [PACK_FILES.assets, JSON.stringify({ assets: [], retained: [] })],
+      [endFile('pc'), JSON.stringify({ inventory })],
+      ['resources/fonts/base.otf', fontBytes],
+      ['resources/fonts/target.otf', fontBytes],
+    ]),
+  };
+  const locale = prepareLocale({
+    b3, meta: { ends: ['pc'], baseLanguage: 'cn', nodes: traces }, lang: 'en',
+    runtimeSource: "const m={en:['A','A']};", originalCss: '', scopeLanguages: ['cn', 'en'],
+  });
+  const rows = new Map(locale.rows.map((row) => [row.id, row]));
+  assert.equal(rows.get('copy-empty')?.text, 'Good', '空串变体文案不清空已有 finalText');
+  assert.equal(rows.get('copy-blank')?.text, 'Good', '空白变体文案不清空已有 finalText');
+});
+
 test('issue376#4 E 侧 locale-html：缺译实例节点取变体原生文案，保留 Apple 不落 —，不进 missingTranslations', () => {
   const fontBytes = Buffer.from(readFileSync(new URL('./fixtures/fonts/e-copy-fixture.otf.base64', import.meta.url), 'utf8'), 'base64');
   const sha = createHash('sha256').update(fontBytes).digest('hex');
@@ -352,7 +513,7 @@ test('issue376#5 nativeForeignModalLangs：显式 langTargets / 命名前缀 / �
       ['trigger-1', node('trigger-1', { action: { type: 'open-modal', targets: ['base-modal'], langTargets: { tw: 'tw-target', kr: 'kr-target' } } })],
       // 被基础 targets 同时指向的弹窗不算原生外语（规则 1 反例）
       ['shared', node('shared', { role: 'modal', name: 'modal/pc弹窗详细规则2' })],
-      ['trigger-base', node('trigger-base', { action: { type: 'open-modal', targets: ['shared'], langTargets: { en: 'shared' } } })],
+      ['trigger-base', node('trigger-base', { action: { type: 'open-modal', targets: ['shared'], langTargets: { cn: 'shared' } } })],
       // 传递归属：sub-rule 的唯一触发器在 tw-target 子树内；mixed 有一个触发器在子树外。
       ['sub-rule', node('sub-rule', { role: 'modal', name: 'modal/pc弹窗详细规则1' })],
       ['done', node('done', { role: 'modal', name: 'modal/pc预约完成' })],
@@ -425,6 +586,33 @@ test('issue376#5 B2 原生外语弹窗不入待译；cn/event/video 反例与缺
     assert.ok(pendingIds.includes(missingId), missingId + ' 反例仍严格 pending 缺译');
   }
   assert.ok(result.translations.matched.some((row) => row.nodeId === '10:60'));
+});
+
+test('issue376#5 nativeForeignModalLangs HIGH-1：有 langTargets 时 targets 里的外语弹窗不被误当基础引用，命名前缀也受基础引用守卫', () => {
+  const node = (id, extra = {}) => ({ id, role: null, ...extra });
+  const byEnd = {
+    pc: new Map([
+      ['base-modal', node('base-modal', { role: 'modal', name: 'modal/base_plain' })],
+      ['custom-foreign', node('custom-foreign', { role: 'modal', name: 'modal/custom_popup' })],
+      ['named-tw-base', node('named-tw-base', { role: 'modal', name: 'modal/pc_tw预约弹窗' })],
+      ['trigger-lang', node('trigger-lang', {
+        action: { type: 'open-modal', targets: ['base-modal', 'custom-foreign'], langTargets: { tw: 'custom-foreign' } },
+      })],
+      ['trigger-base-ref', node('trigger-base-ref', {
+        action: { type: 'open-modal', targets: ['named-tw-base'] },
+      })],
+      ['named-en-base', node('named-en-base', { role: 'modal', name: 'modal/pc_en预约弹窗' })],
+      ['trigger-base-lang', node('trigger-base-lang', {
+        action: { type: 'open-modal', targets: ['named-en-base'], langTargets: { cn: 'named-en-base' } },
+      })],
+    ]),
+  };
+  const pc = nativeForeignModalLangs({ byEnd, ends: ['pc'], baseLanguage: 'cn' }).get('pc');
+  assert.deepEqual([...(pc.get('custom-foreign') ?? [])], ['tw'],
+    '真实编译形状：targets 同时含基础与外语弹窗时，langTargets 外语弹窗仍识别为原生外语');
+  assert.equal(pc.has('base-modal'), false, '有 langTargets 且无 cn 映射时，targets 中基础弹窗不计入原生外语');
+  assert.equal(pc.has('named-tw-base'), false, '无 langTargets 的 targets 引用计入 baseReferenced，规则 2 命名前缀不得覆盖');
+  assert.equal(pc.has('named-en-base'), false, 'langTargets 含 baseLanguage 映射时计入 baseReferenced，规则 2 不误判');
 });
 
 test('issue376#5 nativeForeignModalLangs 规则4：无触发器无前缀纯韩文/纯假名弹窗保守归属，汉字/英文不误判', () => {
