@@ -672,32 +672,60 @@ export function runtime() {
       pin.style.cssText = 'position:absolute;inset:0;pointer-events:none;z-index:1';
       layer.append(pin);
       const layerRect = layer.getBoundingClientRect();
-      const sx = layer.offsetWidth > 0 ? layerRect.width / layer.offsetWidth : 1;
-      const sy = layer.offsetHeight > 0 ? layerRect.height / layer.offsetHeight : 1;
+      const layerStyle = getComputedStyle(layer);
+      const layoutW = Number.parseFloat(layerStyle.width);
+      const layoutH = Number.parseFloat(layerStyle.height);
+      const sx = Number.isFinite(layoutW) && layoutW > 0 ? layerRect.width / layoutW
+        : (layer.offsetWidth > 0 ? layerRect.width / layer.offsetWidth : 1);
+      const sy = Number.isFinite(layoutH) && layoutH > 0 ? layerRect.height / layoutH
+        : (layer.offsetHeight > 0 ? layerRect.height / layer.offsetHeight : 1);
       for (const el of outgoingHosts) {
         hiddenOutgoing.push({
           el,
+          hadStyle: el.hasAttribute('style'),
           value: el.style.getPropertyValue('visibility'),
           priority: el.style.getPropertyPriority('visibility'),
         });
-        el.style.setProperty('visibility', 'hidden');
+        el.style.setProperty('visibility', 'hidden', 'important');
       }
-      const styledProperties = ['position','left','top','right','bottom','width','height','margin','box-sizing'];
+      const styledProperties = ['position','left','top','right','bottom','width','height','margin-top','margin-right','margin-bottom','margin-left','box-sizing'];
       for (const { el, rect } of pinnedSpecs) {
         const focused = el.contains(document.activeElement) ? document.activeElement : null;
-        const slot = document.createComment('carousel-indicator');
+        const elStyle = getComputedStyle(el);
+        let slot;
+        if (elStyle.position !== 'absolute' && elStyle.position !== 'fixed') {
+          slot = document.createElement('div');
+          slot.setAttribute('aria-hidden', 'true');
+          slot.dataset.carouselIndicatorPlaceholder = '';
+          slot.style.setProperty('visibility', 'hidden');
+          slot.style.setProperty('pointer-events', 'none');
+          slot.style.setProperty('box-sizing', 'border-box');
+          slot.style.setProperty('width', (rect.width / sx) + 'px');
+          slot.style.setProperty('height', (rect.height / sy) + 'px');
+          for (const [prop, value] of [
+            ['margin-top', elStyle.marginTop], ['margin-right', elStyle.marginRight],
+            ['margin-bottom', elStyle.marginBottom], ['margin-left', elStyle.marginLeft],
+            ['flex', elStyle.flex], ['grid-area', elStyle.gridArea],
+            ['align-self', elStyle.alignSelf], ['justify-self', elStyle.justifySelf],
+          ]) slot.style.setProperty(prop, value);
+        } else {
+          slot = document.createComment('carousel-indicator');
+        }
         el.before(slot);
         const original = styledProperties.map((prop) => [prop, el.style.getPropertyValue(prop), el.style.getPropertyPriority(prop)]);
-        pinnedIndicators.push({ el, slot, original });
-        el.style.setProperty('position', 'absolute');
-        el.style.setProperty('left', ((rect.left - layerRect.left) / sx) + 'px');
-        el.style.setProperty('top', ((rect.top - layerRect.top) / sy) + 'px');
-        el.style.setProperty('right', 'auto');
-        el.style.setProperty('bottom', 'auto');
-        el.style.setProperty('width', (rect.width / sx) + 'px');
-        el.style.setProperty('height', (rect.height / sy) + 'px');
-        el.style.setProperty('margin', '0');
-        el.style.setProperty('box-sizing', 'border-box');
+        pinnedIndicators.push({ el, slot, hadStyle: el.hasAttribute('style'), original });
+        el.style.setProperty('position', 'absolute', 'important');
+        el.style.setProperty('left', ((rect.left - layerRect.left) / sx) + 'px', 'important');
+        el.style.setProperty('top', ((rect.top - layerRect.top) / sy) + 'px', 'important');
+        el.style.setProperty('right', 'auto', 'important');
+        el.style.setProperty('bottom', 'auto', 'important');
+        el.style.setProperty('width', (rect.width / sx) + 'px', 'important');
+        el.style.setProperty('height', (rect.height / sy) + 'px', 'important');
+        el.style.setProperty('margin-top', '0', 'important');
+        el.style.setProperty('margin-right', '0', 'important');
+        el.style.setProperty('margin-bottom', '0', 'important');
+        el.style.setProperty('margin-left', '0', 'important');
+        el.style.setProperty('box-sizing', 'border-box', 'important');
         pin.append(el);
         if (focused && visible(focused)) focused.focus({ preventScroll: true });
       }
@@ -710,16 +738,18 @@ export function runtime() {
       tracks.delete(container);
       const focused = layer.contains(document.activeElement) ? document.activeElement : null;
       motion.cancel();
-      for (const { el, slot, original } of pinnedIndicators) {
+      for (const { el, slot, hadStyle, original } of pinnedIndicators) {
         for (const [prop, value, priority] of original) {
           if (value === '') el.style.removeProperty(prop);
           else el.style.setProperty(prop, value, priority);
         }
+        if (!hadStyle && !el.style.cssText) el.removeAttribute('style');
         slot.replaceWith(el);
       }
-      for (const { el, value, priority } of hiddenOutgoing) {
+      for (const { el, hadStyle, value, priority } of hiddenOutgoing) {
         if (value === '') el.style.removeProperty('visibility');
         else el.style.setProperty('visibility', value, priority);
+        if (!hadStyle && !el.style.cssText) el.removeAttribute('style');
       }
       for (const { item, slot, inactive } of slots) {
         hide(item, inactive);

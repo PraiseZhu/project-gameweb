@@ -38,12 +38,13 @@ const segment = (owner, panelId, page) => (
   + `<img class="selected-art" src="${PIXEL}" alt=""><span class="idle-wrap">${SVG}</span></button>`
 );
 
-const panel = (id, owner, { hidden = false, body = '', wrap = true, segments = 2 } = {}) => (
+const panel = (id, owner, { hidden = false, body = '', wrap = true, segments = 2, after = '' } = {}) => (
   `<div id="${id}" class="panel" data-carousel-item data-item-key="${id}"${hidden ? ' hidden inert' : ''}>`
   + `<span class="label">${id}</span>${body}`
   + (wrap
     ? `<div id="list-${id}" class="list">${Array.from({ length: segments }, (_, page) => segment(owner, id, page)).join('')}</div>`
     : Array.from({ length: segments }, (_, page) => segment(owner, id, page)).join(''))
+  + after
   + '</div>'
 );
 
@@ -126,10 +127,17 @@ async function installProbe(page) {
             inPin: Boolean(active.closest?.('[data-moving-indicators]')),
             inTrack: Boolean(active.closest?.('[data-moving-track]')),
           } : null,
-          leftoverInlineStyles: this.allSegments(owner).filter((node) => (
-            node.style.position || node.style.left || node.style.top || node.style.right || node.style.bottom
-            || node.style.width || node.style.height || node.style.margin || node.style.boxSizing || node.style.visibility
-          )).map((node) => node.id),
+          leftoverInlineStyles: (() => {
+            const segments = this.allSegments(owner);
+            const hosts = [...new Set(segments.map((node) => {
+              const parent = node.parentElement;
+              return parent && !parent.hasAttribute('data-carousel-item') ? parent : null;
+            }).filter(Boolean))];
+            return [
+              ...segments.filter((node) => node.hasAttribute('style')).map((node) => 'segment:' + node.id),
+              ...hosts.filter((node) => node.hasAttribute('style')).map((node) => 'host:' + (node.id || node.className)),
+            ];
+          })(),
           indicatorPlacement: this.allSegments(owner).map((node) => ({
             id: node.id,
             parentId: node.parentElement?.id ?? null,
@@ -326,22 +334,272 @@ test('issue #380 正例：动画中途连点（rapid flip）无残留 DOM/样式
       await setup(page, buildSwitch(), config);
       await installProbe(page);
       const baseline = await page.evaluate(() => window.__carouselProbe.state('owner', ['panel-a', 'panel-b']));
+      const waitTrack = () => page.waitForFunction(() => Boolean(document.querySelector('[data-moving-track]')), null, { timeout: 2000 });
+      const waitSettled = () => page.waitForFunction(
+        () => !document.querySelector('[data-moving-track]') && !document.querySelector('[data-moving-indicators]'),
+        null, { timeout: 3000 });
 
+      // 连续翻页：第二次触发时第一次仍在动画中。
       await startSampling(page, 'owner', 1100);
       await page.locator('#next').click();
-      await page.waitForSelector('[data-moving-track]', { timeout: 1000 });
-      await page.waitForTimeout(120);
+      await waitTrack();
       const mid = await page.evaluate(() => window.__carouselProbe.state('owner', ['panel-a', 'panel-b']));
       assert.equal(mid.track, true, '第一次翻页仍在动画中');
       await page.locator('#next').click();
       await waitSamplingDone(page);
       const samples = await page.evaluate(() => window.__samples);
       assertAnimationSamples(samples, baseline.rects, 'rapid flip');
-      assert.ok(samples.filter((sample) => sample.pinCount > 1).length === 0, '不会叠加多个 pin 层');
+      assert.equal(samples.filter((sample) => sample.pinCount > 1).length, 0, '不会叠加多个 pin 层');
       const after = await page.evaluate(() => window.__carouselProbe.state('owner', ['panel-a', 'panel-b']));
       assertCleanAfter(after, { owner: 'owner', panels: ['panel-a', 'panel-b'], expectedPanels: ['panel-a'], expectedPressed: '0' });
       assertStable(baseline.rects, after.rects, 'rapid flip 结束');
+
+      // 动画进行中直接点击 pinned 指示点（pin 为 pointer-events:none，走 DOM click）。
+      await page.locator('#next').click();
+      await waitTrack();
+      const pinned = await page.evaluate(() => {
+        const node = document.querySelector('[data-moving-indicators] #ind-owner-panel-b-0');
+        return node ? { id: node.id, page: node.dataset.carouselPage } : null;
+      });
+      assert.deepEqual(pinned, { id: 'ind-owner-panel-b-0', page: '0' }, '动画中 incoming 指示点位于固定层内');
+      await page.evaluate(() => document.querySelector('[data-moving-indicators] #ind-owner-panel-b-0').click());
+      await waitSettled();
+      const afterPinned = await page.evaluate(() => window.__carouselProbe.state('owner', ['panel-a', 'panel-b']));
+      assertCleanAfter(afterPinned, { owner: 'owner', panels: ['panel-a', 'panel-b'], expectedPanels: ['panel-a'], expectedPressed: '0' });
+      assertStable(baseline.rects, afterPinned.rects, 'pinned 指示点点击结束');
+
+      // 动画进行中触发 resize -> align(true) -> finishTracks() 的干净归位。
+      await page.locator('#next').click();
+      await waitTrack();
+      await page.evaluate(() => window.dispatchEvent(new Event('resize')));
+      await waitSettled();
+      const afterResize = await page.evaluate(() => window.__carouselProbe.state('owner', ['panel-a', 'panel-b']));
+      assertCleanAfter(afterResize, { owner: 'owner', panels: ['panel-a', 'panel-b'], expectedPanels: ['panel-b'], expectedPressed: '1' });
+      assertStable(baseline.rects, afterResize.rects, 'resize finishTracks 结束');
     } finally { await page.close(); }
+  } finally { await browser.close(); }
+});
+
+test('issue #380 正例：auto-layout 面板固定列表时不引起后续兄弟重排', { skip: skipWithoutPlaywright() }, async () => {
+  const { browser } = await launchChromium();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1200, height: 700 } });
+    try {
+      const config = switchConfig();
+      const autoPanel = (id, hidden = false) => (
+        `<div id="${id}" class="panel" data-carousel-item data-item-key="${id}"${hidden ? ' hidden inert' : ''}>`
+        + `<span class="label">${id}</span>`
+        + `<div id="list-${id}" class="list">${segment('owner', id, 0)}${segment('owner', id, 1)}</div>`
+        + `<div class="after-sibling" id="after-${id}">after</div>`
+        + '</div>'
+      );
+      const body = '<style>'
+        + '.auto .panel{display:flex;flex-direction:column}'
+        + '.auto .list{position:static;left:auto;top:auto;height:22px;margin-top:6px;flex:0 0 auto}'
+        + '.after-sibling{height:20px;flex:0 0 auto}'
+        + '</style>'
+        + '<div id="owner" class="switch auto" data-carousel="pair-owner" style="left:100px;top:80px">'
+        + autoPanel('panel-a') + autoPanel('panel-b', true) + '</div>'
+        + '<button id="prev" class="control" style="left:20px;top:20px" data-action>Prev</button>'
+        + '<button id="next" class="control" style="left:100px;top:20px" data-action>Next</button>';
+      await setup(page, body, config);
+      await installProbe(page);
+      const baseline = await page.evaluate(() => ({
+        state: window.__carouselProbe.state('owner', ['panel-a', 'panel-b']),
+        afterATop: document.getElementById('after-panel-a').getBoundingClientRect().top,
+        listStyles: [...document.querySelectorAll('#owner .list')].map((node) => node.hasAttribute('style')),
+      }));
+      assert.equal(baseline.state.track, false);
+      assert.deepEqual(baseline.listStyles, [false, false]);
+
+      await startSampling(page, 'owner', 900);
+      await page.evaluate(() => {
+        window.__afterSamples = [];
+        const start = performance.now();
+        const tick = () => {
+          const a = document.getElementById('after-panel-a');
+          const b = document.getElementById('after-panel-b');
+          window.__afterSamples.push({
+            t: performance.now() - start,
+            track: Boolean(document.querySelector('[data-moving-track]')),
+            aTop: a.getBoundingClientRect().top,
+            bTop: b.getBoundingClientRect().top,
+            placeholders: document.querySelectorAll('[data-carousel-indicator-placeholder]').length,
+          });
+          if (performance.now() - start < 900) requestAnimationFrame(tick);
+          else window.__afterDone = true;
+        };
+        requestAnimationFrame(tick);
+      });
+      await page.locator('#next').click();
+      await waitSamplingDone(page);
+      await page.waitForFunction(() => window.__afterDone === true, null, { timeout: 3000 });
+      const samples = await page.evaluate(() => window.__samples);
+      const afterSamples = await page.evaluate(() => window.__afterSamples);
+      assertAnimationSamples(samples, baseline.state.rects, 'auto-layout');
+      const during = afterSamples.filter((sample) => sample.track);
+      assert.ok(during.length >= 2, 'auto-layout 应采样到动画帧');
+      for (const sample of during) {
+        assert.ok(sample.placeholders >= 1, 'in-flow 列表固定期间应有占位元素');
+        assert.ok(Math.abs(sample.bTop - baseline.afterATop) <= 0.5,
+          `auto-layout 后续兄弟 top 不应重排：${sample.bTop} vs ${baseline.afterATop}`);
+      }
+      const after = await page.evaluate(() => ({
+        state: window.__carouselProbe.state('owner', ['panel-a', 'panel-b']),
+        placeholders: document.querySelectorAll('[data-carousel-indicator-placeholder]').length,
+        listStyles: [...document.querySelectorAll('#owner .list')].map((node) => node.hasAttribute('style')),
+        afterATop: document.getElementById('after-panel-a').getBoundingClientRect().top,
+      }));
+      assert.equal(after.placeholders, 0, 'finish() 后占位元素消失');
+      assert.deepEqual(after.listStyles, [false, false], 'finish() 后列表宿主 style 属性完全清理');
+      assert.ok(Math.abs(after.afterATop - baseline.afterATop) <= 0.5, 'finish() 后后续兄弟归位');
+      assertCleanAfter(after.state, {
+        owner: 'owner', panels: ['panel-a', 'panel-b'], expectedPanels: ['panel-b'], expectedPressed: '1',
+      });
+    } finally { await page.close(); }
+  } finally { await browser.close(); }
+});
+
+test('issue #380 正例：原有 inline !important 样式精确还原且无空 style 残留', { skip: skipWithoutPlaywright() }, async () => {
+  const { browser } = await launchChromium();
+  try {
+    // 宿主（.list）带原有 inline !important：既做 outgoing 隐藏，也做 incoming 固定。
+    {
+      const page = await browser.newPage({ viewport: { width: 1200, height: 700 } });
+      try {
+        const config = switchConfig();
+        const styledPanel = '<div id="panel-a" class="panel" data-carousel-item data-item-key="panel-a">'
+          + '<span class="label">panel-a</span>'
+          + '<div id="list-panel-a" class="list" style="outline: 1px solid red !important; visibility: visible !important">'
+          + segment('owner', 'panel-a', 0) + segment('owner', 'panel-a', 1) + '</div></div>';
+        const body = '<div id="owner" class="switch" data-carousel="pair-owner" style="left:100px;top:80px">'
+          + styledPanel + panel('panel-b', 'owner', { hidden: true }) + '</div>'
+          + '<button id="prev" class="control" style="left:20px;top:20px" data-action>Prev</button>'
+          + '<button id="next" class="control" style="left:100px;top:20px" data-action>Next</button>';
+        await setup(page, body, config);
+        await installProbe(page);
+        const snapshot = () => page.evaluate(() => {
+          const snap = (id) => {
+            const el = document.getElementById(id);
+            return {
+              hasStyle: el.hasAttribute('style'),
+              entries: Array.from(el.style, (prop) => [prop, el.style.getPropertyValue(prop), el.style.getPropertyPriority(prop)]).sort(),
+            };
+          };
+          return {
+            listA: snap('list-panel-a'), listB: snap('list-panel-b'),
+            segA0: snap('ind-owner-panel-a-0'), segB0: snap('ind-owner-panel-b-0'),
+          };
+        });
+        const initial = await snapshot();
+        assert.equal(initial.listA.hasStyle, true);
+        assert.equal(initial.listB.hasStyle, false);
+        assert.equal(initial.segA0.hasStyle, false);
+        assert.deepEqual(initial.listA.entries.find(([prop]) => prop === 'visibility'), ['visibility', 'visible', 'important']);
+        assert.equal(initial.listA.entries.find(([prop]) => prop === 'outline')?.[2], 'important');
+
+        // Next：panel-a list 带原 visibility !important 被 outgoing 覆盖为 hidden !important。
+        await page.locator('#next').click();
+        await page.waitForFunction(() => Boolean(document.querySelector('[data-moving-track]')), null, { timeout: 2000 });
+        const duringNext = await page.evaluate(() => {
+          const listA = document.getElementById('list-panel-a');
+          const listB = document.getElementById('list-panel-b');
+          return {
+            aVisibility: [listA.style.getPropertyValue('visibility'), listA.style.getPropertyPriority('visibility'), getComputedStyle(listA).visibility],
+            bPosition: [listB.style.getPropertyValue('position'), listB.style.getPropertyPriority('position')],
+            placeholders: document.querySelectorAll('[data-carousel-indicator-placeholder]').length,
+          };
+        });
+        assert.deepEqual(duringNext.aVisibility, ['hidden', 'important', 'hidden'], 'outgoing 原有 important visibility 应被临时覆盖');
+        assert.deepEqual(duringNext.bPosition, ['absolute', 'important'], 'incoming 固定定位应带 important');
+        await page.waitForFunction(
+          () => !document.querySelector('[data-moving-track]') && !document.querySelector('[data-moving-indicators]'),
+          null, { timeout: 3000 });
+        const afterNext = await snapshot();
+        assert.deepEqual(afterNext.listA, initial.listA, '带原 inline !important 的宿主精确还原值与 priority');
+        assert.deepEqual(afterNext.listB, initial.listB, '原无 style 的宿主结束后不留 style 属性');
+        assert.deepEqual(afterNext.segA0, initial.segA0, '原无 style 的按钮结束后不留 style 属性');
+        assert.deepEqual(afterNext.segB0, initial.segB0, '原无 style 的按钮结束后不留 style 属性');
+
+        // Prev：panel-a list 变为 incoming，被 pin 添加定位后再精确还原。
+        await page.locator('#prev').click();
+        await page.waitForFunction(() => Boolean(document.querySelector('[data-moving-track]')), null, { timeout: 2000 });
+        const duringPrev = await page.evaluate(() => {
+          const listA = document.getElementById('list-panel-a');
+          const listB = document.getElementById('list-panel-b');
+          return {
+            aPosition: [listA.style.getPropertyValue('position'), listA.style.getPropertyPriority('position')],
+            bVisibility: [listB.style.getPropertyValue('visibility'), listB.style.getPropertyPriority('visibility')],
+          };
+        });
+        assert.deepEqual(duringPrev.aPosition, ['absolute', 'important'], 'incoming 固定定位应带 important');
+        assert.deepEqual(duringPrev.bVisibility, ['hidden', 'important'], 'outgoing visibility 覆盖应带 important');
+        await page.waitForFunction(
+          () => !document.querySelector('[data-moving-track]') && !document.querySelector('[data-moving-indicators]'),
+          null, { timeout: 3000 });
+        const afterPrev = await snapshot();
+        assert.deepEqual(afterPrev, initial, '来回翻页后全部原有样式与无 style 状态精确一致');
+      } finally { await page.close(); }
+    }
+    // 直接子按钮（无 list 包裹）带原有 inline !important。
+    {
+      const page = await browser.newPage({ viewport: { width: 1200, height: 700 } });
+      try {
+        const config = switchConfig();
+        const styledButton = segment('owner', 'panel-a', 0)
+          .replace('<button ', '<button style="outline: 1px solid red !important; visibility: visible !important" ');
+        const directPanel = (id, buttons, hidden = false) => (
+          `<div id="${id}" class="panel" data-carousel-item data-item-key="${id}"${hidden ? ' hidden inert' : ''}>`
+          + `<span class="label">${id}</span>${buttons.join('')}</div>`
+        );
+        const body = '<div id="owner" class="switch" data-carousel="pair-owner" style="left:100px;top:80px">'
+          + directPanel('panel-a', [styledButton, segment('owner', 'panel-a', 1)])
+          + directPanel('panel-b', [segment('owner', 'panel-b', 0), segment('owner', 'panel-b', 1)], true)
+          + '</div>'
+          + '<button id="prev" class="control" style="left:20px;top:20px" data-action>Prev</button>'
+          + '<button id="next" class="control" style="left:100px;top:20px" data-action>Next</button>';
+        await setup(page, body, config);
+        await installProbe(page);
+        const snapshot = () => page.evaluate(() => {
+          const snap = (id) => {
+            const el = document.getElementById(id);
+            return {
+              hasStyle: el.hasAttribute('style'),
+              entries: Array.from(el.style, (prop) => [prop, el.style.getPropertyValue(prop), el.style.getPropertyPriority(prop)]).sort(),
+            };
+          };
+          return {
+            a0: snap('ind-owner-panel-a-0'), a1: snap('ind-owner-panel-a-1'),
+            b0: snap('ind-owner-panel-b-0'), b1: snap('ind-owner-panel-b-1'),
+          };
+        });
+        const initial = await snapshot();
+        assert.equal(initial.a0.hasStyle, true);
+        assert.equal(initial.a1.hasStyle, false);
+        await page.locator('#next').click();
+        await page.waitForFunction(() => Boolean(document.querySelector('[data-moving-track]')), null, { timeout: 2000 });
+        const during = await page.evaluate(() => {
+          const a0 = document.getElementById('ind-owner-panel-a-0');
+          const b0 = document.getElementById('ind-owner-panel-b-0');
+          return {
+            a0Visibility: [a0.style.getPropertyValue('visibility'), a0.style.getPropertyPriority('visibility'), getComputedStyle(a0).visibility],
+            b0Position: [b0.style.getPropertyValue('position'), b0.style.getPropertyPriority('position')],
+            placeholders: document.querySelectorAll('[data-carousel-indicator-placeholder]').length,
+          };
+        });
+        assert.deepEqual(during.a0Visibility, ['hidden', 'important', 'hidden']);
+        assert.deepEqual(during.b0Position, ['absolute', 'important']);
+        assert.ok(during.placeholders >= 1, '直接子按钮固定期间应有占位元素');
+        await page.waitForFunction(
+          () => !document.querySelector('[data-moving-track]') && !document.querySelector('[data-moving-indicators]'),
+          null, { timeout: 3000 });
+        const after = await snapshot();
+        assert.deepEqual(after.a0, initial.a0, '按钮原有 inline !important 值与 priority 精确还原');
+        for (const key of ['a1', 'b0', 'b1']) {
+          assert.deepEqual(after[key], initial[key], key + ' 原无 style 节点结束后无 style 属性');
+        }
+      } finally { await page.close(); }
+    }
   } finally { await browser.close(); }
 });
 
