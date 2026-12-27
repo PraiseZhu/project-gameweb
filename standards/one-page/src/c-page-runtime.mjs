@@ -607,6 +607,23 @@ export function runtime() {
   function finishTracks() {
     for (const finish of tracks.values()) finish();
   }
+  function collectEmbeddedIndicatorHosts(panels, ownerId) {
+    const matchesOwner = (node) => node.dataset.indFor === ownerId || node.dataset.carouselTarget === ownerId;
+    const hosts = [];
+    for (const panel of panels) {
+      const nodes = query('button[data-carousel-segment]:not([data-carousel-segment-static])', panel)
+        .filter(matchesOwner);
+      for (const node of nodes) {
+        const parent = node.parentElement;
+        const children = parent ? [...parent.children] : [];
+        const list = parent && parent !== panel && panel.contains(parent) && children.length > 0
+          && children.every((child) => child.matches('[data-carousel-segment]') && matchesOwner(child));
+        const host = list ? parent : node;
+        if (!hosts.includes(host)) hosts.push(host);
+      }
+    }
+    return hosts;
+  }
   function animateTrack(container, host, outgoing, incoming, direction) {
     const duration = cssDuration('--track-duration');
     if (!duration || reduced.matches || !visible(container) || !host?.animate || !outgoing.length || !incoming.length) return;
@@ -621,6 +638,12 @@ export function runtime() {
     track.dataset.movingTrack = String(direction);
     layer.append(track);
     const slots = [];
+    const pinnedIndicators = [];
+    const hiddenOutgoing = [];
+    const incomingHosts = collectEmbeddedIndicatorHosts(incoming, container.id);
+    const pinnedSpecs = incomingHosts.map((el) => ({ el, rect: el.getBoundingClientRect() }))
+      .filter(({ rect }) => rect.width > 0 && rect.height > 0);
+    const outgoingHosts = pinnedSpecs.length ? collectEmbeddedIndicatorHosts(outgoing, container.id) : [];
     function frame(items, inactive) {
       const panel = document.createElement('div');
       panel.className = 'carousel-page';
@@ -643,19 +666,68 @@ export function runtime() {
     const next = frame(incoming, false);
     track.append(...(direction > 0 ? [previous, next] : [next, previous]));
     host.append(layer);
+    if (pinnedSpecs.length) {
+      const pin = document.createElement('div');
+      pin.dataset.movingIndicators = '';
+      pin.style.cssText = 'position:absolute;inset:0;pointer-events:none;z-index:1';
+      layer.append(pin);
+      const layerRect = layer.getBoundingClientRect();
+      const sx = layer.offsetWidth > 0 ? layerRect.width / layer.offsetWidth : 1;
+      const sy = layer.offsetHeight > 0 ? layerRect.height / layer.offsetHeight : 1;
+      for (const el of outgoingHosts) {
+        hiddenOutgoing.push({
+          el,
+          value: el.style.getPropertyValue('visibility'),
+          priority: el.style.getPropertyPriority('visibility'),
+        });
+        el.style.setProperty('visibility', 'hidden');
+      }
+      const styledProperties = ['position','left','top','right','bottom','width','height','margin','box-sizing'];
+      for (const { el, rect } of pinnedSpecs) {
+        const focused = el.contains(document.activeElement) ? document.activeElement : null;
+        const slot = document.createComment('carousel-indicator');
+        el.before(slot);
+        const original = styledProperties.map((prop) => [prop, el.style.getPropertyValue(prop), el.style.getPropertyPriority(prop)]);
+        pinnedIndicators.push({ el, slot, original });
+        el.style.setProperty('position', 'absolute');
+        el.style.setProperty('left', ((rect.left - layerRect.left) / sx) + 'px');
+        el.style.setProperty('top', ((rect.top - layerRect.top) / sy) + 'px');
+        el.style.setProperty('right', 'auto');
+        el.style.setProperty('bottom', 'auto');
+        el.style.setProperty('width', (rect.width / sx) + 'px');
+        el.style.setProperty('height', (rect.height / sy) + 'px');
+        el.style.setProperty('margin', '0');
+        el.style.setProperty('box-sizing', 'border-box');
+        pin.append(el);
+        if (focused && visible(focused)) focused.focus({ preventScroll: true });
+      }
+    }
     const motion = track.animate(direction > 0
       ? [{ transform:'translateX(0)' }, { transform:'translateX(-100%)' }]
       : [{ transform:'translateX(-100%)' }, { transform:'translateX(0)' }], { duration, easing:'ease', fill:'both' });
     function finish() {
       if (tracks.get(container) !== finish) return;
       tracks.delete(container);
+      const focused = layer.contains(document.activeElement) ? document.activeElement : null;
       motion.cancel();
+      for (const { el, slot, original } of pinnedIndicators) {
+        for (const [prop, value, priority] of original) {
+          if (value === '') el.style.removeProperty(prop);
+          else el.style.setProperty(prop, value, priority);
+        }
+        slot.replaceWith(el);
+      }
+      for (const { el, value, priority } of hiddenOutgoing) {
+        if (value === '') el.style.removeProperty('visibility');
+        else el.style.setProperty('visibility', value, priority);
+      }
       for (const { item, slot, inactive } of slots) {
         hide(item, inactive);
         slot.replaceWith(item);
         if (!inactive && visible(item)) images(item);
       }
       layer.remove();
+      if (focused && visible(focused)) focused.focus({ preventScroll: true });
     }
     tracks.set(container, finish);
     motion.onfinish = finish;
