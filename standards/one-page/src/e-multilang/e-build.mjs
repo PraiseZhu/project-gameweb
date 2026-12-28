@@ -505,7 +505,7 @@ export async function runEBuild(options = {}) {
       .filter((row) => obligationTargetLanguages(row, targets).includes(lang))
       .map((row) => overlayRefs.get(row.overlayId))]));
     // overlayJobs 的语言可见性过滤在 locales 归并后执行（见下），先占位声明。
-    const locks = previousLocaleLocks(options, { meta, targets, inputs });
+    const locks = previousLocaleLocks(options, { meta, targets, inputs, b3 });
     need(typeof options.runDir === 'string' && options.runDir, '必须指定独立 E 运行目录');
     const root = isolatedOutputRoot(options.runDir,
       [options.pagePack, options.handoffPack, options.assetsPack, dirname(options.approval), dirname(options.check)]);
@@ -539,16 +539,37 @@ export async function runEBuild(options = {}) {
     const originalCss = locks(readRegular(scratch, 'page/css/locales.css').toString());
     const scopeLanguages = b3.manifest.scope.languages;
     const locales = targets.map((lang) => prepareLocale({ b3, meta: { ...meta, pageRoot: join(scratch, 'page') }, lang, runtimeSource, originalCss, scopeLanguages }));
-    // 语言可见性（issue #253）：弹层在本语言被连带隐藏时，其外语核验义务对应该语言失效
-    // （「不该出现」语义由 measureLocale 的隐藏核验承接）；全语言都藏的义务整条移出闭环闸。
-    const visibilityFilteredObligations = overlayObligations.filter((row) => {
-      const activeLangs = obligationTargetLanguages(row, targets).filter((lang) => {
+    // 语言可见性（issue #385）：被 hiddenInLocales / 原生外语弹窗非目标语言隐藏的弹层，
+    // 对对应语言显式写入 overlayExclusions（reason=locale-hidden），不再改写义务行或从
+    // 原始义务清单上删除；闭环闸与下游验包按同一 hiddenDomIds 真相源交叉核验。
+    const localeHiddenExclusions = [];
+    const localeHiddenSeen = new Set();
+    for (const row of overlayObligations) {
+      for (const lang of obligationTargetLanguages(row, targets)) {
         const locale = locales.find((item) => item.lang === lang);
-        return !locale?.hiddenDomIds.includes(row.overlayId);
-      });
-      row.__verifyLangs = activeLangs;
-      return activeLangs.length > 0;
-    });
+        if (!locale?.hiddenDomIds.includes(row.overlayId)) continue;
+        const key = lang + '|' + row.overlayId;
+        if (localeHiddenSeen.has(key)) continue;
+        localeHiddenSeen.add(key);
+        localeHiddenExclusions.push({
+          lang,
+          overlayId: row.overlayId,
+          end: row.end,
+          nodeId: row.nodeId,
+          status: 'excluded',
+          reason: 'locale-hidden',
+          detail: {
+            overlayId: row.overlayId,
+            end: row.end,
+            nodeId: row.nodeId,
+            excluded: true,
+            exclusionReason: 'locale-hidden',
+            source: 'hiddenDomIds',
+          },
+        });
+      }
+    }
+    const hiddenDomIdsByLang = Object.fromEntries(locales.map((locale) => [locale.lang, new Set(locale.hiddenDomIds)]));
     for (const [lang, jobs] of overlayJobs) {
       const locale = locales.find((item) => item.lang === lang);
       overlayJobs.set(lang, jobs.filter((ref) => !locale?.hiddenDomIds.includes(ref?.overlayId)));
@@ -691,7 +712,7 @@ export async function runEBuild(options = {}) {
     const observations = {};
     const screenshots = [];
     const overlayProofs = [];
-    const overlayExclusions = [];
+    const overlayExclusions = [...localeHiddenExclusions];
     try {
       const context = await browser.newContext({ serviceWorkers:'block' });
       try {
@@ -956,6 +977,7 @@ export async function runEBuild(options = {}) {
           for (const [path, bytes] of artifactFiles) write(scratch, path, bytes);
           for (const proof of proofs) {
             if (proof.status === 'excluded') {
+              if (overlayExclusions.some((item) => item.lang === locale.lang && item.overlayId === proof.overlayId)) continue;
               overlayExclusions.push({ lang: locale.lang, overlayId: proof.overlayId, end: proof.detail.end, nodeId: proof.detail.nodeId,
                 status: 'excluded', reason: proof.detail.exclusionReason, detail: proof.detail });
               continue;
@@ -970,9 +992,9 @@ export async function runEBuild(options = {}) {
         }
       }
       // 闭环闸：属于本批 targets 的每条义务必须已有 pass 结论或显式排除原因，缺一条即 build 失败。
-      if (!options.diagnose) assertOverlayProofCoverage({ obligations: visibilityFilteredObligations, targets, overlayProofs, overlayExclusions });
+      if (!options.diagnose) assertOverlayProofCoverage({ obligations: overlayObligations, targets, overlayProofs, overlayExclusions, hiddenDomIdsByLang });
       else {
-        try { assertOverlayProofCoverage({ obligations: visibilityFilteredObligations, targets, overlayProofs, overlayExclusions }); }
+        try { assertOverlayProofCoverage({ obligations: overlayObligations, targets, overlayProofs, overlayExclusions, hiddenDomIdsByLang }); }
         catch (coverageError) {
           diagnostics.push({ lang: null, phase: 'overlay-coverage', message: String(coverageError?.message ?? coverageError).slice(0, 500) });
         }
@@ -1028,7 +1050,7 @@ export async function runEBuild(options = {}) {
     write(scratch, E_STAGE, json(buildStageRecord({ stage:'E', round, inputs, result:'pass',
       output:{ kind:E_KIND, version, path:E_MANIFEST, digest:byteDigest(manifest) }, tools:[{ name:'e:build', version:E_SCHEMA, result:'pass' }] })));
     const verified = checkEEntry(join(scratch, E_STAGE), { expectedStage:'E', expectedOutputVersion:version, scopeVersion:options.scopeVersion, beforePublish:true,
-      check: options.check, b3, targets });
+      check: options.check, b3, meta, targets });
     need(verified.ok, verified.reason);
     const pack = join(root, 'e.r' + round);
     options.beforePublish?.(join(pack,E_STAGE),readRegular(scratch,E_STAGE));

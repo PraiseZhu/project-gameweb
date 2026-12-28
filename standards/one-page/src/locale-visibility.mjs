@@ -197,3 +197,44 @@ export function localeHiddenNodes({ byEnd, meta, lang, scopeLanguages }) {
   }
   return { hiddenNodes, isHidden };
 }
+
+// 语言隐藏统一真相源（issue #385）：把 hiddenInLocales 归并出的节点键与原生外语弹窗
+// 非目标语种隐藏合并到同一集合。E build、checkEEntry 与 f-proof 必须共用这里，
+// 避免「构建过滤了义务但验包按原始清单重算」的两套口径。
+export function resolveLocaleHiddenNodeKeys({ byEnd, meta, lang, scopeLanguages }) {
+  const { hiddenNodes } = localeHiddenNodes({ byEnd, meta, lang, scopeLanguages });
+  const nativeForeign = nativeForeignModalLangs({ byEnd, ends: meta.ends, baseLanguage: meta.baseLanguage });
+  for (const endName of meta.ends ?? []) {
+    for (const [modalId, langs] of nativeForeign.get(endName) ?? []) {
+      if (!langs.has(lang)) hiddenNodes.add(endName + ':' + modalId);
+    }
+  }
+  return { hiddenNodes, nativeForeign };
+}
+
+// 节点键是 end + ':' + nodeId，figma nodeId 自带冒号——必须按第一个冒号切分，
+// 严禁 split(':') 把 nodeId 截断（否则 trace 永远查不到，隐藏列静默为空）。
+export function hiddenNodeKeysToDomIds(hiddenNodeKeys, meta) {
+  const domIds = [];
+  const seen = new Set();
+  for (const key of hiddenNodeKeys) {
+    const sep = key.indexOf(':');
+    if (sep < 0) continue;
+    const end = key.slice(0, sep);
+    const nodeId = key.slice(sep + 1);
+    const trace = (meta.nodes ?? []).find((item) => item.end === end && item.nodeId === nodeId);
+    if (trace?.domId && !seen.has(trace.domId)) {
+      seen.add(trace.domId);
+      domIds.push(trace.domId);
+    }
+  }
+  return domIds;
+}
+
+export function computeLocaleHiddenDomIds({ byEnd, meta, lang, scopeLanguages }) {
+  const { hiddenNodeKeys, hiddenDomIds } = (() => {
+    const resolved = resolveLocaleHiddenNodeKeys({ byEnd, meta, lang, scopeLanguages });
+    return { hiddenNodeKeys: resolved.hiddenNodes, hiddenDomIds: hiddenNodeKeysToDomIds(resolved.hiddenNodes, meta) };
+  })();
+  return { hiddenNodeKeys, hiddenDomIds };
+}
