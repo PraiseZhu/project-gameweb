@@ -202,7 +202,7 @@ E 的 LOCALE_GATE 消费端复用 #263（4567f7d）的 revisionTargets 语义：
 3. **切端 / 切语言不意外关闭**：同一端 resize 保持当前弹窗；切到另一端时，若该端有相同 `data-modal-pair` 的弹窗就继续打开。切语言不关闭；`langTargets` 命中时换成该语言的弹窗。
 4. **内容与背景分层**：遮罩或 `.overlay-backdrop` 与 `.overlay-content` 分成两层，背景在下、内容在上，不能收成一张图；透明全画布普通弹窗的外围空白区必须可点透至 `.overlay` 关闭。
 
-验收清单只从真实 `open-modal` 与 `@go=` 义务生成，不按弹窗名称过滤。每个弹窗从真实触发按钮打开，并核对目标 `modalId`、嵌套层级、关闭按钮 / Esc / 点遮罩外、关闭无残留、内部滚动、resize 与切端切语言。页面和每个弹窗根下的可见矢量（含填充与 `strokeGeometry` 纯描边）要有非空产出，打开后在记录的位置可见；缺勾、分隔线、加号或透明空画布直接失败。外语弹窗核验（`e-multilang/overlay-proof.mjs`）在强制开层/像素/真入口检查前复用 `reachableModalIds` 按端与目标语种的真实页面配置求页面触发器传递闭包：对无可达入口或仅属他语种的弹窗显式写入 `browser-screenshots.json` 的 `overlayExclusions`（记录 `unreachable-parent` / `not-target-locale` / `unreachable-modal` 原因，不放进 `overlayProofs` 以兼容下游 `f-proof` 与旧版 C3 `deferredOverlayProofs` 直接续跑 E）；不得通过 DOM 缺失推断不可达，确实可达的弹窗若入口缺失、不可点或打开目标错误，即使另一路入口成功也必须 fail。
+验收清单只从真实 `open-modal` 与 `@go=` 义务生成，不按弹窗名称过滤。每个弹窗从真实触发按钮打开，并核对目标 `modalId`、嵌套层级、关闭按钮 / Esc / 点遮罩外、关闭无残留、内部滚动、resize 与切端切语言。页面和每个弹窗根下的可见矢量（含填充与 `strokeGeometry` 纯描边）要有非空产出，打开后在记录的位置可见；缺勾、分隔线、加号或透明空画布直接失败。外语弹窗核验（`e-multilang/overlay-proof.mjs`）在强制开层/像素/真入口检查前复用 `reachableModalIds` 按端与目标语种的真实页面配置求页面触发器传递闭包：对无可达入口或仅属他语种的弹窗显式写入 `browser-screenshots.json` 的 `overlayExclusions`（记录 `unreachable-parent` / `not-target-locale` / `unreachable-modal` / `locale-hidden` 原因，其中 `locale-hidden` 仅用于被 `hiddenDomIds` 真实隐藏的语种弹窗，且 `e-check` / `f-proof` 会与 `hiddenDomIds` 真相源交叉核验，不放进 `overlayProofs` 以兼容下游 `f-proof` 与旧版 C3 `deferredOverlayProofs` 直接续跑 E）；不得通过 DOM 缺失推断不可达，确实可达的弹窗若入口缺失、不可点或打开目标错误，即使另一路入口成功也必须 fail。
 
 ## Record keeping
 

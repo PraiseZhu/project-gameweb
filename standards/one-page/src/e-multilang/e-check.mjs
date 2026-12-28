@@ -6,7 +6,9 @@ import { checkPage } from '../c-page-check.mjs';
 import { readRegular } from '../c-check/evidence.mjs';
 import { canonicalJson, sha256Hex } from '../canonical.mjs';
 import { checkDesignApproved } from '../d-proof.mjs';
-import { byteDigest, checkHandoff, isDigest, safeRelative, PACK_FILES } from '../handoff-check.mjs';
+import { byteDigest, checkHandoff, endFile, isDigest, safeRelative, PACK_FILES } from '../handoff-check.mjs';
+import { allNodesOf } from '../../../figma-naming/tool/src/inventory.mjs';
+import { computeLocaleHiddenDomIds } from '../locale-visibility.mjs';
 import { checkedLocale, localeTags } from './locale-copy-audit.mjs';
 import { verifyLocaleForeignNodes } from './locale-foreign-nodes.mjs';
 import { parseVariationSettings, sameVariationAxes, matchesPlatformFontResource } from '../font-instance.mjs';
@@ -74,18 +76,40 @@ export function deferredOverlayObligations(check) {
   return report.deferredOverlayProofs;
 }
 
-export const OVERLAY_EXCLUSION_REASONS = Object.freeze(['unreachable-parent', 'not-target-locale', 'unreachable-modal']);
+export const OVERLAY_EXCLUSION_REASONS = Object.freeze(['unreachable-parent', 'not-target-locale', 'unreachable-modal', 'locale-hidden']);
+
+// 从 B3 包与 meta 重建各目标语言的真实隐藏 domId 集合（与 E build 同一真相源）。
+// 缺任一必需输入即返回 null，由调用方按「真相源缺失」严格拒绝语言隐藏排除。
+export function resolveHiddenDomIdsByLang({ b3, meta, targets }) {
+  if (!b3?.payloads?.get || !meta?.ends || !Array.isArray(meta?.nodes)) return null;
+  const byEnd = {};
+  for (const end of meta.ends) {
+    const bytes = b3.payloads.get(endFile(end));
+    if (bytes == null) return null;
+    let inventory;
+    try { inventory = JSON.parse(bytes).inventory; } catch { return null; }
+    if (!inventory) return null;
+    byEnd[end] = new Map(allNodesOf(inventory).map((node) => [node.id, node]));
+  }
+  const scopeLanguages = b3.manifest?.scope?.languages ?? null;
+  const result = {};
+  for (const lang of targets ?? []) {
+    result[lang] = new Set(computeLocaleHiddenDomIds({ byEnd, meta, lang, scopeLanguages }).hiddenDomIds);
+  }
+  return result;
+}
 
 /**
  * 闭环闸：属于 targets 语言的每条 deferred 义务必须在 overlayProofs 观测里有 pass 结论，
- * 或在 overlayExclusions 中有显式排除原因（unreachable-parent / not-target-locale / unreachable-modal）。
- * 缺一条或存在 fail 即拒绝——义务绝不允许静默跳过。
+ * 或在 overlayExclusions 中有显式排除原因（unreachable-parent / not-target-locale /
+ * unreachable-modal / locale-hidden）。locale-hidden 必须与真实隐藏清单交叉核验，
+ * 未被语言隐藏的弹层不得冒用该原因绕过像素核验。
  */
-export function assertOverlayProofCoverage({ obligations, targets, overlayProofs, overlayExclusions = [] }) {
+export function assertOverlayProofCoverage({ obligations, targets, overlayProofs, overlayExclusions = [], hiddenDomIdsByLang = null }) {
   const proofs = overlayProofs ?? [];
   const exclusions = overlayExclusions ?? [];
   for (const row of obligations) {
-    for (const lang of (row.__verifyLangs ?? obligationTargetLanguages(row, targets))) {
+    for (const lang of obligationTargetLanguages(row, targets)) {
       const proof = proofs.find((item) => item.overlayId === row.overlayId && item.lang === lang);
       if (proof) {
         need(proof.status === 'pass', '外语弹窗像素核验未通过：' + row.overlayId + ' / ' + lang
@@ -97,6 +121,23 @@ export function assertOverlayProofCoverage({ obligations, targets, overlayProofs
       if (excluded) {
         need(excluded.status === 'excluded' && OVERLAY_EXCLUSION_REASONS.includes(excluded.reason),
           '外语弹窗排除记录不合式：' + row.overlayId + ' / ' + lang);
+        if (row.end && excluded.end !== undefined) {
+          need(excluded.end === row.end, '外语弹窗排除记录端别与义务不符：' + row.overlayId + ' / ' + lang);
+        }
+        if (row.nodeId && excluded.nodeId !== undefined) {
+          need(excluded.nodeId === row.nodeId, '外语弹窗排除记录节点与义务不符：' + row.overlayId + ' / ' + lang);
+        }
+        if (excluded.reason === 'locale-hidden') {
+          need(excluded.end === row.end && excluded.nodeId === row.nodeId,
+            '外语弹窗语言隐藏排除记录缺端别或节点：' + row.overlayId + ' / ' + lang);
+          const hidden = hiddenDomIdsByLang != null && Object.hasOwn(hiddenDomIdsByLang, lang)
+            ? hiddenDomIdsByLang[lang] : null;
+          need(hidden instanceof Set || Array.isArray(hidden),
+            '外语弹窗语言隐藏排除记录缺少可核验的 hiddenDomIds 真相源：' + row.overlayId + ' / ' + lang);
+          const hiddenSet = hidden instanceof Set ? hidden : new Set(hidden);
+          need(hiddenSet.has(row.overlayId),
+            '外语弹窗语言隐藏排除记录与真实隐藏清单不符：' + row.overlayId + ' / ' + lang);
+        }
         continue;
       }
       need(false, '外语弹窗核验义务未覆盖：' + row.overlayId + ' / ' + lang);
@@ -152,7 +193,7 @@ export function fileHashes(root, prefix = '') {
   return Object.fromEntries(entries);
 }
 
-export function checkEEntry(recordPath, { expectedStage, expectedOutputVersion, scopeVersion, beforePublish, check, b3, obligations, targets: obligationTargets } = {}) {
+export function checkEEntry(recordPath, { expectedStage, expectedOutputVersion, scopeVersion, beforePublish, check, b3, meta, obligations, targets: obligationTargets, hiddenDomIdsByLang } = {}) {
   try {
     const root = dirname(recordPath);
     need(basename(recordPath) === E_STAGE && expectedStage === 'E' && isDigest(expectedOutputVersion) && isDigest(scopeVersion)
@@ -204,7 +245,10 @@ export function checkEEntry(recordPath, { expectedStage, expectedOutputVersion, 
       if (obligations.length) {
         need(Array.isArray(obligationTargets) && obligationTargets.length, '校验外语弹窗义务必须提供目标语言清单');
         const shots = readJson(root, 'browser-screenshots.json');
-        assertOverlayProofCoverage({ obligations, targets: obligationTargets, overlayProofs: shots.overlayProofs, overlayExclusions: shots.overlayExclusions });
+        const resolvedHidden = hiddenDomIdsByLang ?? ((shots.overlayExclusions ?? []).some((item) => item?.reason === 'locale-hidden')
+          ? resolveHiddenDomIdsByLang({ b3, meta, targets: obligationTargets }) : null);
+        assertOverlayProofCoverage({ obligations, targets: obligationTargets, overlayProofs: shots.overlayProofs,
+          overlayExclusions: shots.overlayExclusions, hiddenDomIdsByLang: resolvedHidden });
       }
     }
     return { ok:true, manifest:{ version, ...body }, record:{ version:recordVersion, ...record } };

@@ -13,7 +13,7 @@ import { need } from './e-check.mjs';
 import { effectiveTextFont, fontWeightDescriptor } from '../c-page-render.mjs';
 import { inspectFontBytes } from '../font-identity.mjs';
 import { resolveFontInstance, postscriptAliasesForResource, familyAliasesForResource } from '../font-instance.mjs';
-import { localeHiddenNodes, nativeForeignModalLangs } from '../locale-visibility.mjs';
+import { resolveLocaleHiddenNodeKeys, hiddenNodeKeysToDomIds, localeHiddenNodes } from '../locale-visibility.mjs';
 export { localeHiddenNodes };
 
 export const payloadJson = (b3, name) => JSON.parse(b3.payloads.get(name));
@@ -108,8 +108,9 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     }
     return false;
   };
-  const hidden = localeHiddenNodes({ byEnd, meta, lang, scopeLanguages });
+  const hidden = resolveLocaleHiddenNodeKeys({ byEnd, meta, lang, scopeLanguages });
   const hiddenNodeKeys = hidden.hiddenNodes;
+  const nativeForeign = hidden.nativeForeign;
   const isHiddenKey = (end, nodeId) => hiddenNodeKeys.has(end + ':' + nodeId)
     || (byEnd[end].get(nodeId)?.ancestorIds ?? []).some((aid) => hiddenNodeKeys.has(end + ':' + aid));
   // 烘焙分隔线扫描（2026-12-16 Lead 裁定）：img/ 背景条带里烘焙的竖分隔线是可见元素，
@@ -172,7 +173,6 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
   // 稿面原生英文/繁中/韩文文案被误判为「缺译文」整窗虚线）。只有既非母语弹窗、
   // 又无变体、表里也没有的行才保留虚线并逐条上报。
   const nativeModalIds = new Map(); // end -> Set(nodeId)
-  const nativeForeign = nativeForeignModalLangs({ byEnd, ends: meta.ends, baseLanguage: meta.baseLanguage });
   for (const endName of meta.ends) {
     const ids = new Set();
     for (const node of byEnd[endName].values()) {
@@ -182,7 +182,6 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     }
     for (const [modalId, langs] of nativeForeign.get(endName) ?? []) {
       if (langs.has(lang)) ids.add(modalId);
-      else hiddenNodeKeys.add(endName + ':' + modalId);
     }
     nativeModalIds.set(endName, ids);
   }
@@ -711,16 +710,7 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
       if (flexFrames.some((frame) => frame.end === row.end && frame.kind === 'horizontal-hug-row' && chain.includes(frame.frameId))) row.flexPushRow = true;
     }
   }
-  const hiddenDomIds = [];
-  for (const key of hiddenNodeKeys) {
-    // 键是 end + ':' + nodeId，而 figma nodeId 自带冒号（1944:12251）——split(':')
-    // 会把 nodeId 截成 '1944' 永远查不到 trace，整列 hiddenDomIds 静默为空、
-    // 外语页该藏的元素一个都没藏（2026-12-16 Lead 审出：适龄徽章外语页仍显示）。
-    const sep = key.indexOf(':');
-    const end = key.slice(0, sep), nodeId = key.slice(sep + 1);
-    const trace = meta.nodes.find((item) => item.end === end && item.nodeId === nodeId);
-    if (trace?.domId) hiddenDomIds.push(trace.domId);
-  }
+  const hiddenDomIds = hiddenNodeKeysToDomIds(hiddenNodeKeys, meta);
   return { lang, tag, rows, rules, files, lists, images, locked, byEnd, hiddenNodeKeys, hiddenDomIds, flexFrames };
 }
 

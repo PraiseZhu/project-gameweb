@@ -2,7 +2,7 @@ import { basename, dirname } from 'node:path';
 import { assertSeparated, readRegular } from './c-check/evidence.mjs';
 import { sha256Hex } from './canonical.mjs';
 import { byteDigest, isDigest } from './handoff-check.mjs';
-import { checkEEntry, checkInputs, E_BROWSER_RULE, E_KIND, equal, need, readJson } from './e-multilang/e-check.mjs';
+import { checkEEntry, checkInputs, E_BROWSER_RULE, E_KIND, equal, need, OVERLAY_EXCLUSION_REASONS, readJson, resolveHiddenDomIdsByLang } from './e-multilang/e-check.mjs';
 import { applyStripRecord } from './f-strip-lang.mjs';
 
 export const F_KIND = 'f-design-approved';
@@ -16,7 +16,7 @@ export function readBound(path, digest) {
   return { bytes, value:JSON.parse(bytes) };
 }
 
-export function verifyBrowserEvidence(root, targets, meta) {
+export function verifyBrowserEvidence(root, targets, meta, { b3, hiddenDomIdsByLang } = {}) {
   const reportBytes = readRegular(root,'browser-checks.json');
   const report = JSON.parse(reportBytes);
   const index = readJson(root,'browser-screenshots.json');
@@ -41,6 +41,36 @@ export function verifyBrowserEvidence(root, targets, meta) {
         && png.readUInt32BE(16) === viewport.width && png.readUInt32BE(20) === viewport.height, 'E 外语弹窗核验工件尺寸或格式不符');
     }
   }
+  // 外语弹窗显式排除记录（issue #385）：逐条严格合式，且 locale-hidden 必须与
+  // 真实 hiddenDomIds 真相源交叉核验；未被语言隐藏的弹层不得冒用绕过核验。
+  const exclusions = index.overlayExclusions ?? [];
+  need(Array.isArray(exclusions), 'E 外语弹窗排除记录不合式');
+  const seenExclusion = new Set();
+  let usesLocaleHidden = false;
+  for (const excluded of exclusions) {
+    need(excluded && targets.includes(excluded.lang) && typeof excluded.overlayId === 'string'
+      && excluded.status === 'excluded' && OVERLAY_EXCLUSION_REASONS.includes(excluded.reason)
+      && meta.nodes.some((node) => node.end === excluded.end && node.nodeId === excluded.nodeId && node.domId === excluded.overlayId),
+      'E 外语弹窗排除记录不合式：' + (excluded?.overlayId ?? 'unknown'));
+    const key = excluded.lang + '|' + excluded.overlayId;
+    need(!seenExclusion.has(key), 'E 外语弹窗排除记录重复：' + key);
+    seenExclusion.add(key);
+    need(!(index.overlayProofs ?? []).some((proof) => proof?.lang === excluded.lang && proof?.overlayId === excluded.overlayId),
+      'E 外语弹窗同语言同时存在核验与排除记录：' + key);
+    if (excluded.reason === 'locale-hidden') usesLocaleHidden = true;
+  }
+  if (usesLocaleHidden) {
+    const resolved = hiddenDomIdsByLang ?? resolveHiddenDomIdsByLang({ b3, meta, targets });
+    need(resolved != null, 'E 外语弹窗语言隐藏排除记录缺少可核验的 hiddenDomIds 真相源');
+    for (const excluded of exclusions.filter((item) => item.reason === 'locale-hidden')) {
+      const hidden = Object.hasOwn(resolved, excluded.lang) ? resolved[excluded.lang] : null;
+      need(hidden instanceof Set || Array.isArray(hidden),
+        'E 外语弹窗语言隐藏排除记录缺少可核验的 hiddenDomIds 真相源：' + excluded.overlayId + ' / ' + excluded.lang);
+      const hiddenSet = hidden instanceof Set ? hidden : new Set(hidden);
+      need(hiddenSet.has(excluded.overlayId),
+        'E 外语弹窗语言隐藏排除记录与真实隐藏清单不符：' + excluded.overlayId + ' / ' + excluded.lang);
+    }
+  }
   for (const lang of targets) for (const end of meta.ends) {
     const [width,height] = end === 'pc' ? [1280,720] : [320,568];
     const shot = index.screenshots.find((row) => row.lang === lang && row.end === end);
@@ -58,10 +88,10 @@ export function verifyBrowserEvidence(root, targets, meta) {
 
 export function inspectF(options) {
   const upstream = checkInputs(options);
-  const { meta, targets, inputs } = upstream;
+  const { meta, targets, inputs, b3 } = upstream;
   if (!targets.length) return { status:'skipped', reason:'D 已确认的范围没有目标外语' };
   need(options.eRecord, '缺 E 阶段记录');
-  const checked = checkEEntry(options.eRecord,{ expectedStage:'E',expectedOutputVersion:options.eVersion,scopeVersion:options.scopeVersion, check:options.check, targets });
+  const checked = checkEEntry(options.eRecord,{ expectedStage:'E',expectedOutputVersion:options.eVersion,scopeVersion:options.scopeVersion, check:options.check, b3, meta, targets });
   need(checked.ok,checked.reason);
   const { manifest, record } = checked;
   const root = dirname(options.eRecord);
@@ -72,7 +102,7 @@ export function inspectF(options) {
   }
   const languages = [meta.baseLanguage,...targets];
   need(equal(Object.keys(manifest.files).filter((path) => /^page\/[^/]+\.html$/.test(path)).sort(),languages.map((lang) => 'page/' + lang + '.html').sort()), '独立语言页缺损或超范围');
-  const browser = verifyBrowserEvidence(root,targets,meta);
+  const browser = verifyBrowserEvidence(root,targets,meta,{ b3 });
   const guide = readJson(root,'locale-guide.json');
   const adjustments = readJson(root,'locale-adjustments.json');
   need(equal(Object.keys(guide).sort(),[...targets].sort()) && equal(Object.keys(adjustments).sort(),[...targets].sort()),'E 导览范围不匹配');
