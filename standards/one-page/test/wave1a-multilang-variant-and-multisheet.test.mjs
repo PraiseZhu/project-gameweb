@@ -356,9 +356,17 @@ test('SC-A3 默认白名单模板为空，覆盖合并与源语残留扫描正�
     lang: 'jp', baseLanguage: 'cn',
   }).count, 2, 'jp 含假名仍须检出简体专属字（含见/问/题）');
   assert.equal(scanSourceLanguageResiduals({
-    entries: [{ text: '料金は据え置きです' }],
+    entries: [
+      { text: '料金は据え置きです' },
+      { text: '学生です' },
+      { text: '写真です' },
+      { text: '地区です' },
+      { text: '医療です' },
+      { text: '一万円' },
+      { text: '夢が叶う' },
+    ],
     lang: 'jp', baseLanguage: 'cn',
-  }).ok, true, 'jp 合法日文「据え置き」不得误报');
+  }).ok, true, 'jp 合法日文新字体（据/学/写/区/医/万/叶）不得误报');
   const attrScan = scanHtmlSourceResiduals({
     html: '<html><body><input placeholder="请输入邮箱"></body></html>',
     lang: 'en', baseLanguage: 'cn',
