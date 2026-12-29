@@ -971,17 +971,24 @@ function hanScriptSets() {
   const twSimplified = new Set([...String(raw.simplifiedForTw ?? '')]);
   const jpAllowed = new Set([...String(raw.jpAllowedFromSimplified ?? '')]);
   const jpSimplified = new Set([...twSimplified].filter((ch) => !jpAllowed.has(ch)));
+  const twSimplifiedWords = Array.isArray(raw.twSimplifiedWords)
+    ? raw.twSimplifiedWords.filter((word) => typeof word === 'string' && word.length > 0)
+    : [];
   const jpSimplifiedWords = Array.isArray(raw.jpSimplifiedWords)
     ? raw.jpSimplifiedWords.filter((word) => typeof word === 'string' && word.length > 0)
     : [];
-  cachedHanScriptSets = { twSimplified, jpSimplified, jpSimplifiedWords };
+  cachedHanScriptSets = { twSimplified, jpSimplified, twSimplifiedWords, jpSimplifiedWords };
   return cachedHanScriptSets;
 }
 
 function hasSimplifiedResidualForTw(text) {
-  const { twSimplified } = hanScriptSets();
-  for (const ch of String(text ?? '')) {
+  const { twSimplified, twSimplifiedWords } = hanScriptSets();
+  const str = String(text ?? '');
+  for (const ch of str) {
     if (twSimplified.has(ch)) return true;
+  }
+  for (const word of twSimplifiedWords) {
+    if (str.includes(word)) return true;
   }
   return false;
 }
