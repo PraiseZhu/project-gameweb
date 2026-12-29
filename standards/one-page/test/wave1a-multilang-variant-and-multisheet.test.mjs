@@ -487,20 +487,28 @@ test('review1 回归（HIGH-3/HIGH-4/MEDIUM-2/LOW-1/2）：ref 与 open-link 解
   assert.equal(unwrapSnapshot({ sheets: [{ name: 'bad-meta', values: [['简中', '英语'], ['一', 'One']], rowMeta: { '99': { confirmed: false, sourceVersion: 'v1' } } }] }), null, '越界 rowMeta key 必须显式失败');
 });
 
-test('review2 回归（P2-1）：完整 Big5/Shift_JIS 字符集覆盖常用 UI 简体字且不误报繁中与 JIS 合法新字体', () => {
+test('review2 回归（P2-1）：权威 OpenCC + JIS Level 1 字表覆盖全部常用 UI 简体字且不误报繁中与 JIS 合法新字体', () => {
   const scUiWords = [
     '谢谢', '用户', '还过', '样式', '汉字', '会员', '发现', '间隔', '免费', '价格',
     '记录', '识别', '订阅', '阅读', '解决', '软件', '咨询', '红包', '礼包', '余额',
     '官网', '优惠', '优秀', '复制', '恢复', '什么', '怎么', '听歌', '厂商', '好坏',
+    '天气', '推荐', '极速', '结构', '惊喜', '清洁', '适合', '胜利', '差异', '怀念',
+    '接触', '儿子', '愿望', '打扰', '赶快', '扑克', '呼吁', '可怜', '淀粉',
+    '触', '踊', '党', '蚕', '淀', '痒',
   ];
   for (const word of scUiWords) {
     assert.equal(
       scanSourceLanguageResiduals({ entries: [{ text: word, sourceText: word }], lang: 'tw', baseLanguage: 'cn' }).ok,
       false,
-      `tw 必须检出常用 UI 简体词：${word}`,
+      `tw 必须检出常用 UI 简体词/字：${word}`,
     );
   }
-  const jpScWords = scUiWords.filter((w) => w !== '礼包'); // 「礼」「包」均为日文 JIS 合法常用字（如 お礼/包装）
+  const jpScWords = [
+    '天气', '推荐', '儿子', '赶快', '可怜', '愿望', '淀粉',
+    '谢谢', '用户', '还过', '样式', '汉字', '会员', '发现', '间隔', '免费', '价格',
+    '记录', '识别', '订阅', '阅读', '解决', '软件', '咨询', '红包', '余额',
+    '官网', '优惠', '优秀', '复制', '恢复', '什么', '怎么', '听歌', '厂商', '好坏',
+  ];
   for (const word of jpScWords) {
     assert.equal(
       scanSourceLanguageResiduals({ entries: [{ text: `これは${word}です` }], lang: 'jp', baseLanguage: 'cn' }).ok,
@@ -518,7 +526,8 @@ test('review2 回归（P2-1）：完整 Big5/Shift_JIS 字符集覆盖常用 UI 
   const twValidWords = [
     '謝謝', '用戶', '樣式', '漢字', '會員', '發現', '間隔', '免費', '價格',
     '記錄', '識別', '訂閱', '閱讀', '解決', '軟體', '諮詢', '紅包', '禮包', '餘額', '常見問題',
-    '游泳', '游標', '拮据',
+    '游泳', '游標', '拮据', '天氣', '推薦', '極速', '結構', '驚喜', '清潔', '適合',
+    '勝利', '差異', '懷念', '接觸', '兒子', '願望', '打擾', '趕快', '撲克', '呼籲', '可憐', '澱粉',
   ];
   assert.equal(
     scanSourceLanguageResiduals({ entries: twValidWords.map((text) => ({ text })), lang: 'tw', baseLanguage: 'cn' }).ok,
@@ -526,13 +535,14 @@ test('review2 回归（P2-1）：完整 Big5/Shift_JIS 字符集覆盖常用 UI 
     '繁体合法 UI 词（含 游泳/游標/拮据）不得误报',
   );
   const jpValidWords = [
+    '触る', '踊る', '政党', '蚕', '淀む', '痒い',
     '料金は据え置きです', '学生です', '写真です', '地区です', '医療です', '一万円', '夢が叶う',
     '無料', '価格', '記録', '識別', '解決', '会員', 'お礼', '公式サイト', '詳細を見る',
   ];
   assert.equal(
     scanSourceLanguageResiduals({ entries: jpValidWords.map((text) => ({ text })), lang: 'jp', baseLanguage: 'cn' }).ok,
     true,
-    '日文 JIS 合法词与新字体不得误报',
+    '日文 JIS 合法词与新字体（含 触/踊/党/蚕/淀/痒）不得误报',
   );
 });
 
