@@ -1,4 +1,6 @@
 import { join as joinPath } from 'node:path';
+import { readFileSync, existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { allNodesOf } from '../../../figma-naming/tool/src/inventory.mjs';
 import { endFile, PACK_FILES } from '../handoff-check.mjs';
 import { auditCopy, checkedLocale, translationIndex } from './locale-copy-audit.mjs';
@@ -894,4 +896,184 @@ export async function localeHtml(page, source, { tag, lang, rows, images, exclud
     }
     return '<!doctype html>\n' + doc.documentElement.outerHTML + '\n';
   }, { source, tag, lang, rows, images, excluded, localizedRuntime, baseTag, flexFrames });
+}
+
+export const DEFAULT_LANG_WHITELIST_PATH = fileURLToPath(new URL('../../config/lang-whitelist.json', import.meta.url));
+
+function normalizeWhitelistTerms(value) {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value.filter((term) => typeof term === 'string' && term.trim()).map((term) => term))];
+}
+
+function mergeWhitelist(base, extra) {
+  if (!extra || typeof extra !== 'object') return base;
+  const global = normalizeWhitelistTerms([...base.global, ...normalizeWhitelistTerms(extra.global)]);
+  const byLang = { ...base.byLang };
+  if (extra.byLang && typeof extra.byLang === 'object' && !Array.isArray(extra.byLang)) {
+    for (const [lang, terms] of Object.entries(extra.byLang)) {
+      byLang[lang] = normalizeWhitelistTerms([...(byLang[lang] ?? []), ...normalizeWhitelistTerms(terms)]);
+    }
+  }
+  return { version: 1, global, byLang };
+}
+
+export function loadLangWhitelist({ basePath = DEFAULT_LANG_WHITELIST_PATH, overridePath = null, inline = null } = {}) {
+  let base = { version: 1, global: [], byLang: {} };
+  if (basePath && existsSync(basePath)) {
+    try {
+      base = mergeWhitelist(base, JSON.parse(readFileSync(basePath, 'utf8')));
+    } catch { /* 坏模板按空白名单处理 */ }
+  }
+  if (overridePath && existsSync(overridePath)) {
+    try {
+      base = mergeWhitelist(base, JSON.parse(readFileSync(overridePath, 'utf8')));
+    } catch { /* 坏覆盖文件忽略 */ }
+  }
+  if (inline) base = mergeWhitelist(base, inline);
+  return { version: 1, global: base.global, byLang: base.byLang };
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function whitelistTermsFor(whitelist, lang) {
+  const terms = [
+    ...normalizeWhitelistTerms(whitelist?.global),
+    ...normalizeWhitelistTerms(whitelist?.byLang?.[lang]),
+  ];
+  return [...new Set(terms)].sort((a, b) => b.length - a.length);
+}
+
+function stripWhitelist(text, terms = []) {
+  let out = String(text ?? '');
+  for (const term of terms) {
+    if (!term) continue;
+    if (/^[\x00-\x7F]+$/.test(term)) {
+      out = out.replace(new RegExp(escapeRegExp(term), 'gi'), '');
+    } else {
+      out = out.split(term).join('');
+    }
+  }
+  return out;
+}
+
+const CJK_HAN = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/u;
+const KANA = /[\u3040-\u309F\u30A0-\u30FF]/u;
+const SIMPLIFIED_ONLY = /[这们为与从时页网录约奖励动详情选择确认关闭输入请领获账号邮箱机验证码隐私协议服务条款游戏官载预开启击查看说明则]/u;
+const normalizeCompare = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
+
+export function scanSourceLanguageResiduals({ entries, lang, baseLanguage = 'cn', whitelist = null }) {
+  const list = Array.isArray(entries) ? entries : [];
+  if (lang === baseLanguage) return { ok: true, count: 0, lang, baseLanguage, residuals: [] };
+  const terms = whitelistTermsFor(whitelist, lang);
+  const residuals = [];
+  for (const entry of list) {
+    if (!entry || entry.visible === false) continue;
+    const text = String(entry.text ?? '');
+    if (!text.trim()) continue;
+    const stripped = stripWhitelist(text, terms);
+    const strippedNorm = normalizeCompare(stripped);
+    if (!strippedNorm) continue;
+    const sourceText = typeof entry.sourceText === 'string' ? entry.sourceText : '';
+    const sourceStrippedNorm = sourceText ? normalizeCompare(stripWhitelist(sourceText, terms)) : '';
+    let reason = null;
+    if (baseLanguage === 'cn') {
+      if (lang === 'en' || lang === 'kr') {
+        if (CJK_HAN.test(stripped)) reason = 'cjk-in-non-han-locale';
+      } else if (lang === 'jp') {
+        if (!KANA.test(stripped)) {
+          if (SIMPLIFIED_ONLY.test(stripped)) reason = 'source-han-residual-in-jp';
+          else if (sourceText && CJK_HAN.test(sourceText) && strippedNorm === sourceStrippedNorm) {
+            reason = 'source-han-residual-in-jp';
+          }
+        }
+      } else if (lang === 'tw') {
+        if (SIMPLIFIED_ONLY.test(stripped)) reason = 'simplified-han-in-tw';
+      }
+    } else if (sourceText && /[A-Za-z]/.test(sourceText)) {
+      const cleaned = stripWhitelist(sourceText, terms).replace(/[\d\p{P}\p{S}\s]/gu, '');
+      if (cleaned && strippedNorm === sourceStrippedNorm) reason = 'untranslated-source-text';
+    }
+    if (!reason) continue;
+    residuals.push({
+      text,
+      strippedText: stripped,
+      ...(sourceText ? { sourceText } : {}),
+      ...(entry.domId != null ? { domId: entry.domId } : {}),
+      ...(entry.selector != null ? { selector: entry.selector } : {}),
+      reason,
+    });
+  }
+  return { ok: residuals.length === 0, count: residuals.length, lang, baseLanguage, residuals };
+}
+
+const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
+function decodeHtmlEntities(text) {
+  return text
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)));
+}
+
+function extractVisibleTextEntries(html) {
+  let source = String(html ?? '');
+  source = source
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/<template\b[^>]*>[\s\S]*?<\/template>/gi, '');
+  const entries = [];
+  const stack = [];
+  let suppressed = 0;
+  let cursor = 0;
+  const flushText = (end) => {
+    if (end <= cursor) return;
+    if (!suppressed) {
+      const raw = source.slice(cursor, end);
+      const text = decodeHtmlEntities(raw).trim();
+      if (text) entries.push({ text, visible: true });
+    }
+    cursor = end;
+  };
+  const tagPattern = /<\/?([a-zA-Z][\w:-]*)\b([^>]*)>/g;
+  let match;
+  while ((match = tagPattern.exec(source))) {
+    flushText(match.index);
+    const full = match[0];
+    const tag = match[1].toLowerCase();
+    const attrs = match[2] ?? '';
+    const closing = /^<\//.test(full);
+    const selfClosing = /\/>$/.test(full) || VOID_TAGS.has(tag);
+    if (!closing) {
+      const hiddenAttr = /\s(?:hidden|inert)(?:\s|=|$)/i.test(' ' + attrs);
+      if (!selfClosing && hiddenAttr) {
+        stack.push({ tag, hidden: true });
+        suppressed += 1;
+      } else if (!selfClosing) {
+        stack.push({ tag, hidden: false });
+      }
+    } else {
+      for (let i = stack.length - 1; i >= 0; i -= 1) {
+        if (stack[i].tag === tag) {
+          const removed = stack.splice(i);
+          for (const item of removed) if (item.hidden) suppressed = Math.max(0, suppressed - 1);
+          break;
+        }
+      }
+    }
+    cursor = match.index + full.length;
+  }
+  flushText(source.length);
+  return entries;
+}
+
+export function scanHtmlSourceResiduals({ html, lang, baseLanguage = 'cn', whitelist = null }) {
+  const entries = extractVisibleTextEntries(html);
+  return scanSourceLanguageResiduals({ entries, lang, baseLanguage, whitelist });
 }

@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "description": "Default empty language retention whitelist template. Provide project-specific allowed terms via a local override file.",
+  "global": [],
+  "byLang": {}
+}

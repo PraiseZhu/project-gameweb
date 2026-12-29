@@ -427,7 +427,8 @@ test('正式段落卡仅显式重开，校验最新卡与回执，重选后自�
   });
   await runB1(confirmed);
   const snap = join(tmp, 'sheet.json');
-  const sheet = { values: [['简中', '英语'], ['甲'], ['欢迎', 'Hello'], ['乙'], ['欢迎', 'Hi']] };
+  // #338：非语言列单格行作为独立段落标题边界（源列单格行未勾选时视为正文不截断上一段）。
+  const sheet = { values: [['简中', '英语', ''], ['', '', '甲'], ['欢迎', 'Hello', ''], ['', '', '乙'], ['欢迎', 'Hi', '']] };
   writeFileSync(snap, JSON.stringify(sheet));
   const opts = { runRoot: tmp, runDir: confirmed.runDir, tokenValue: STUB, l10nSnapshot: snap };
   const batch = (result) => result.questions.find((card) => card.type === 'l10n-batches');

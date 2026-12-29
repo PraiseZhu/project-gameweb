@@ -79,7 +79,9 @@ function displayText(node, byParent) {
 function findHost(inventory, instance, lang, baseLanguage, end) {
   for (const set of inventory?.attachments?.componentSets ?? []) {
     const badgeOnly = end === 'mobile' && set.name === 'fix/顶部导航栏';
-    if (!badgeOnly && !VARIANT_LISTS.has(set.name)) continue;
+    // 顶部导航栏 PC 端的多语言变体子树由外语节点/语言菜单通道管理，此处只在 mobile
+    // 做角标/语言菜单专用注入，避免重复注入（保留既有测试契约）。
+    if (set.name === 'fix/顶部导航栏' && end !== 'mobile') continue;
     const axis = set.componentPropertyDefinitions?.lang;
     if (axis?.type !== 'VARIANT') continue;
     const options = axis.variantOptions ?? [];
@@ -190,7 +192,8 @@ function buildAddition(node, index, ctx) {
   const variantKey = variantPropKey(node);
   const slotKey = variantKey || textKey || normalizeCopyText(node.name || '') || node.id;
   const slotId = ctx.uniqueSlot([ctx.lang, ctx.setId, slotKey].join('/'));
-  const action = matchBehavior(ctx.behaviors, { textKey, variantKey, cnId: null });
+  const action = matchBehavior(ctx.behaviors, { textKey, variantKey, cnId: null })
+    ?? (node.action && typeof node.action === 'object' && node.action.type ? node.action : null);
   const image = node.type === 'TEXT' ? null : (needsImage(node, index.byParent) ? {
     end: ctx.end,
     nodeId: node.id,
@@ -217,6 +220,7 @@ function buildAddition(node, index, ctx) {
     hostDomId: ctx.hostDomId,
     insideBtn,
     sourceId: node.id,
+    lang: ctx.lang,
     name: node.name ?? '',
     text: selfText ? String(node.text?.characters ?? node.characters ?? '') : displayText(node, index.byParent),
     textKey,
@@ -255,8 +259,10 @@ function diffListItems(cnNode, langNode, cnIndex, langIndex, ctx) {
       ctx.records.push({ kind: 'skipped-invisible', id: child.id, name: child.name ?? '', why: child.why ?? null, status: child.status ?? null, instanceId: ctx.instanceId });
     }
   }
-  const cnKids = drawnChildren(cnIndex.byParent, cnNode.id);
-  const langKids = drawnChildren(langIndex.byParent, langNode.id);
+  const cnKids = drawnChildren(cnIndex.byParent, cnNode.id)
+    .filter((child) => child.role !== 'dropmenu');
+  const langKids = drawnChildren(langIndex.byParent, langNode.id)
+    .filter((child) => child.role !== 'dropmenu');
   // 原则 A 整体替换（2026-12-17 Lead 裁定，社媒）：图标配对没有结构锚（同名按钮、
   // 无名图形子层），序号配对会把 cn 图标对错 en 位置。带 lang 变体的这类列表在外语页
   // 整体换变体：cn 子元素全部进 absent 由接入侧隐藏，lang 子元素全部注入。
@@ -583,12 +589,13 @@ export function renderVariantFragments(plan, tag) {
   const wantScript = (plan.additions ?? []).some((item) => item.interaction !== 'reused');
   for (const item of plan.additions ?? []) {
     const slot = esc(item.slotId);
+    const variantNodeAttr = ' data-lang-variant-node="' + esc(item.sourceId) + '" data-lang-variant-lang="' + esc(item.lang ?? tag) + '"';
     const linkAttr = item.interaction === 'reused' ? '' : ' data-variant-link';
     const actionAttr = item.interaction === 'reused' ? ' data-action' : '';
     let html;
     if (item.imagePlan && !item.texts.length && item.layout) {
       rules.push(ruleFor(tag, item.domId, item.layout));
-      html = '<img class="variant-injected" id="' + item.domId + '" data-variant-slot="' + slot + '"' + linkAttr + actionAttr + ' alt="' + esc(item.variantKey || item.text || '') + '" src="' + esc(item.imagePlan.path) + '">';
+      html = '<img class="variant-injected" id="' + item.domId + '" data-variant-slot="' + slot + '"' + variantNodeAttr + linkAttr + actionAttr + ' alt="' + esc(item.variantKey || item.text || '') + '" src="' + esc(item.imagePlan.path) + '">';
     } else {
       const tagName = item.interaction === 'reused' || item.interaction === 'configured' ? 'button' : 'div';
       const typeAttr = tagName === 'button' ? ' type="button"' : '';
@@ -615,7 +622,7 @@ export function renderVariantFragments(plan, tag) {
         rules.push(ruleFor(tag, text.domId, text.layout, extras.join(';')));
         inner += '<span class="copy variant-injected" id="' + text.domId + '">' + esc(text.text) + '</span>';
       }
-      html = '<' + tagName + typeAttr + ' class="module variant-injected" id="' + item.domId + '" data-variant-slot="' + slot + '"' + linkAttr + actionAttr + '>' + inner + '</' + tagName + '>';
+      html = '<' + tagName + typeAttr + ' class="module variant-injected" id="' + item.domId + '" data-variant-slot="' + slot + '"' + variantNodeAttr + linkAttr + actionAttr + '>' + inner + '</' + tagName + '>';
     }
     if (item.interaction === 'reused' && item.action) actions[item.domId] = item.action;
     const host = hosts.get(item.hostDomId) ?? { hostDomId: item.hostDomId, instanceId: item.instanceId, html: '' };

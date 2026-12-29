@@ -161,10 +161,15 @@ export function localeHiddenNodes({ byEnd, meta, lang, scopeLanguages }) {
         && Array.isArray(node.langs) && node.langs.length === 1 && node.langs[0] === meta.baseLanguage) {
         hiddenNodes.add(end + ':' + node.id);
       }
-      // 通用 @lang 出现语言门：只作用于 @lang 适用角色（btn/hot/grp/dropmenu）。
-      // img/ 语言换图实例的 langs 来自 A8 lang 轴变体，不是 A11 显隐门，绝不能隐藏。
-      if (LANG_GATE_ROLES.has(node.role)
-        && Array.isArray(node.langs) && node.langs.length && !node.langs.includes(lang)) {
+      // 通用 @lang 出现语言门：作用于 @lang 适用角色（btn/hot/grp/dropmenu），以及
+      // 显式带 @lang= 标记的节点（如外语专属分隔线/装饰）和纯外语节点（langs 不含基础语言）。
+      // 仅豁免普通 A8 img/ 换图实例（langs 含基础语言且名称不含 @lang=）。
+      const nodeName = node.name ?? '';
+      const hasExplicitLangMarker = nodeName.includes('@lang=');
+      const isPureForeign = Array.isArray(node.langs) && node.langs.length && !node.langs.includes(meta.baseLanguage);
+      const isCopyText = node.role === 'copy' || node.type === 'TEXT';
+      if (Array.isArray(node.langs) && node.langs.length && !node.langs.includes(lang)
+        && (LANG_GATE_ROLES.has(node.role) || (!isCopyText && (hasExplicitLangMarker || isPureForeign)))) {
         hiddenNodes.add(end + ':' + node.id);
       }
       const action = node.action;

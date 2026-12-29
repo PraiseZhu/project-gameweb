@@ -254,6 +254,40 @@ export function runtime() {
   function markMenuHost(menu, open) {
     for (const host of menuHosts(menu)) host.classList.toggle('has-open-menu', open);
   }
+  function clearModalStackAttrs(node) {
+    if (!node) return;
+    node.removeAttribute('data-modal-stack-depth');
+    node.removeAttribute('data-modal-parent');
+    node.removeAttribute('data-modal-stack-state');
+    node.style.zIndex = '';
+  }
+  function syncModalStackAttrs() {
+    for (let idx = 0; idx < overlayStack.length; idx += 1) {
+      const frame = overlayStack[idx];
+      const layer = frame?.overlay;
+      if (!layer) continue;
+      layer.dataset.modalStackDepth = String(idx);
+      layer.dataset.modalStackState = 'background';
+    }
+    if (overlay && !overlay.hasAttribute('data-menu')) {
+      overlay.dataset.modalStackDepth = String(overlayStack.length);
+      overlay.dataset.modalStackState = 'active';
+      if (overlayStack.length > 0) {
+        const parent = overlayStack[overlayStack.length - 1].overlay;
+        if (parent?.id) overlay.dataset.modalParent = parent.id;
+        else overlay.removeAttribute('data-modal-parent');
+      } else {
+        overlay.removeAttribute('data-modal-parent');
+      }
+    }
+  }
+  function isPreviewValidationBypassed() {
+    if (config?.previewMode === true && config?.previewBypassInputValidation === true) return true;
+    if (config?.preview?.mode === true && config?.preview?.bypassInputValidation === true) return true;
+    if (root.getAttribute('data-preview-mode') === 'true'
+      && root.getAttribute('data-preview-bypass-validation') === 'true') return true;
+    return false;
+  }
   function closeOverlay(restore = true) {
     if (!overlay) return;
     const previous = overlay;
@@ -278,6 +312,7 @@ export function runtime() {
       previous.removeAttribute('popover');
       hide(previous, true);
     }
+    clearModalStackAttrs(previous);
     for (const node of overlayOutside) node.inert = false;
     overlayOutside = [];
     overlay = null;
@@ -292,9 +327,20 @@ export function runtime() {
       const frame = overlayStack.pop();
       overlay = frame.overlay;
       overlayOutside = frame.outside;
-      for (const node of overlayOutside) node.inert = true;
       trigger = frame.trigger;
+      if (overlay) {
+        overlay.inert = false;
+        hide(overlay, false);
+        if (overlay.showPopover && !overlay.matches(':popover-open')) {
+          try {
+            overlay.setAttribute('popover', 'manual');
+            overlay.showPopover();
+          } catch { /* 非 top-layer 环境兼容 */ }
+        }
+      }
+      for (const node of overlayOutside) node.inert = true;
     } else trigger = null;
+    syncModalStackAttrs();
     if (overlay && previous?.hasAttribute('data-menu')) trigger = null;
     if (!overlay) root.classList.remove('is-locked');
     if (overlay?.hasAttribute('data-width-panel')) syncWidthPanel(overlay, false);
@@ -407,23 +453,32 @@ export function runtime() {
     }
     positionWidthPanelClose(node);
   }
-  function openOverlay(node, opener) {
+  function openOverlay(node, opener, opts = null) {
     if (!node || !node.closest('[data-device]') || node.closest('[data-device]') !== device) return;
     if (overlay === node) return;
     // 菜单嵌在已开弹层内（预约弹窗里的区号菜单）：宿主弹层保持打开，菜单叠加在其上。
     // 单弹层语义只对「弹层→另一个独立弹层」成立——后者不在当前弹层内才先关宿主（issue #231）。
     const nestedMenu = node.hasAttribute('data-menu') && overlay && overlay.contains(node);
-    const nestedModal = Boolean(overlay && overlay.contains(node) && !node.hasAttribute('data-menu') && !overlay.hasAttribute('data-menu'));
+    const isModalToModal = Boolean(overlay && !node.hasAttribute('data-menu') && !overlay.hasAttribute('data-menu'));
+    const triggeredFromCurrent = Boolean(opener && overlay && overlay.contains(opener));
+    const nestedModal = isModalToModal && !opts?.replaceOverlay && (overlay.contains(node) || triggeredFromCurrent);
     gestureEpoch += 1;
     if (nestedMenu) {
       // 记住宿主，但不关宿主、不解其 inert 链；菜单关闭时在 closeOverlay 恢复。
       if (!menuHost) { menuHost = overlay; menuHostOutside = overlayOutside; overlayOutside = []; }
     } else if (nestedModal) {
       overlayStack.push({ overlay, outside: overlayOutside, trigger });
+      overlay.inert = true;
       overlayOutside = [];
       node.style.zIndex = String(60 + overlayStack.length);
     } else {
-      while (overlayStack.length) hide(overlayStack.pop().overlay, true);
+      while (overlayStack.length) {
+        const frame = overlayStack.pop();
+        if (frame?.overlay) {
+          clearModalStackAttrs(frame.overlay);
+          hide(frame.overlay, true);
+        }
+      }
       menuHost = null;
       menuHostOutside = [];
       closeOverlay(false);
@@ -456,6 +511,7 @@ export function runtime() {
       }
     }
     root.classList.add('is-locked');
+    syncModalStackAttrs();
     images(overlay);
     (query('button,input,a[href],[tabindex="0"]', overlay).find(visible) ?? overlay).focus({ preventScroll: true });
     if (overlay?.hasAttribute('data-width-panel')) syncWidthPanel(overlay, true);
@@ -1051,7 +1107,10 @@ export function runtime() {
         // email 含 @ 与域内点），校验失败标红并阻止提交；输入过程自动清除标红。
         if (destination && overlay && action.validateInputs) {
           const inputs = [...overlay.querySelectorAll('input[data-input-kind]')];
-          if (inputs.length) {
+          if (isPreviewValidationBypassed()) {
+            for (const input of inputs) input.classList.remove('input-invalid');
+            destination.dataset.validationBypassed = 'true';
+          } else if (inputs.length) {
             let valid = true;
             for (const input of inputs) {
               const value = input.value.trim();
@@ -1064,10 +1123,10 @@ export function runtime() {
             if (!valid) break;
           }
         }
-        openOverlay(destination, button);
+        openOverlay(destination, button, { replaceOverlay: Boolean(action.validateInputs || action.replaceOverlay) });
         break;
       }
-      case 'close-modal': case 'close-menu': if (targets.includes(overlay)) closeOverlay(); break;
+      case 'close-modal': case 'close-menu': if (targets.includes(overlay) || (!targets.length && overlay)) closeOverlay(); break;
       case 'toggle-menu': if (targets.includes(overlay)) closeOverlay(); else openOverlay(targets[0], button); break;
       case 'menu-select': {
         // 普通值选项：同一 dropmenu 内 dyn/ 的可见文案换成卡片确认的显示值，

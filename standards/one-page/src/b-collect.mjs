@@ -903,7 +903,7 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
   }
   const rowMetaCheck = validateRowMeta(unwrapped.rowMeta, unwrapped.values);
   translations.source = unwrapped.source || null;
-  const identified = identifyLanguageColumns(unwrapped.values, meta.l10n, { targetLanguages });
+  const identified = identifyLanguageColumns(unwrapped.values, meta.l10n, { targetLanguages, multiSheet: unwrapped.multiSheet === true });
   if (!identified.ok) {
     if (identified.reason) {
       problems.push(problem({
@@ -999,7 +999,7 @@ function l10nCardsAndResult({ snapshot, meta, texts, languages, baseLanguage = '
         maybeBody: Boolean(batch.maybeBody),
       })),
       suggested: null,
-      prompt: `${previous}。勾选后排除标题，纳入其后到下个候选前或表尾的行（飞书行号从 1 开始，跳过表头）。至少选一段时也纳入首个候选前的数据。未选段仅标有“可能是正文”的候选行本身可作正文。空选只保留这些单行，不读取整表。确认后按新范围重新匹配，可能出现待翻译或同句多译卡。`,
+      prompt: `${previous}。勾选后排除标题，纳入其后到下个候选前或表尾的行（飞书行号从 1 开始，跳过表头）。至少选一段时也纳入首个候选前的数据。未勾选的“可能是正文”单格行不是段落边界，不会截断前一个已选段的正文，其自身仍可作正文参与匹配。空选只保留这些单行，不读取整表。确认后按新范围重新匹配，可能出现待翻译或同句多译卡。`,
       splitAllowed: false,
       fingerprint: batchFingerprint,
     });

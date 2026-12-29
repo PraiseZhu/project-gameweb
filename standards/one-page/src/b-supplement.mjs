@@ -160,6 +160,31 @@ function loadL10n(path) {
   }
 }
 
+function loadL10nInput(input) {
+  if (!input) return null;
+  const paths = Array.isArray(input)
+    ? input
+    : (typeof input === 'string' && input.includes(',') ? input.split(',').map((part) => part.trim()).filter(Boolean) : [input]);
+  if (paths.length > 1) {
+    const sheets = paths.map((path, index) => {
+      const raw = loadL10n(path);
+      if (!raw || typeof raw !== 'object') {
+        throw new StoppedError('l10n-invalid', `译文快照第 ${index + 1} 个工作表无法解析`);
+      }
+      const entry = raw.table && typeof raw.table === 'object' && Array.isArray(raw.table.values) ? raw.table : raw;
+      return {
+        name: entry.name ?? entry.title ?? raw.name ?? raw.title ?? `sheet-${index + 1}`,
+        ...(entry.sheetId != null ? { sheetId: entry.sheetId } : raw.sheetId != null ? { sheetId: raw.sheetId } : {}),
+        values: entry.values,
+        ...(entry.rowMeta && typeof entry.rowMeta === 'object' ? { rowMeta: entry.rowMeta } : {}),
+        ...(raw.source ? { source: raw.source } : {}),
+      };
+    });
+    return { sheets, source: sheets[0]?.source ?? {} };
+  }
+  return loadL10n(paths[0]);
+}
+
 function configsDiffer(a, b) {
   return canonicalJson(a) !== canonicalJson(b);
 }
@@ -199,9 +224,9 @@ async function runBSupplementInner(options) {
   const allocated = allocB2Dir(dir);
   const materials = loadB1Materials(b1);
   const loaded = loadProjectConfig(runRoot, materials.scope.fileKey, materials.scope.nodeId);
-  const l10n = options.l10nSnapshot
-    ? loadL10n(options.l10nSnapshot)
-    : (existsSync(join(dir, 'l10n-snapshot.json')) ? loadL10n(join(dir, 'l10n-snapshot.json')) : null);
+  const l10nSource = options.l10nSnapshots ?? options.l10nSnapshot
+    ?? (existsSync(join(dir, 'l10n-snapshot.json')) ? join(dir, 'l10n-snapshot.json') : null);
+  const l10n = l10nSource ? loadL10nInput(l10nSource) : null;
 
   // 迁移归属证据（2026-12-14 数据损坏修复）：本 run 早前轮次的 b1 清单节点 id 集合。
   // 当前轮清单里的 id 不算（消失位置当然不在）；跨轮目录名按 b1.r<数字> 排序。
