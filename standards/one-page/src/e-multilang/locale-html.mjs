@@ -960,10 +960,60 @@ function stripWhitelist(text, terms = []) {
 
 const CJK_HAN = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/u;
 const KANA = /[\u3040-\u309F\u30A0-\u30FF]/u;
-// 严格区分：既非繁体也非日文 JIS 常用汉字的纯简体字（供 jp 与 tw 共用，不含「据/剩/学/写/区/医/万/叶」等日/繁合法字），
-// 以及日文合法但繁体不用的简体字（仅 tw 使用）。
-const SIMPLIFIED_STRICT = /[简欢这们为从时页网录约奖动详选择认关闭输请领获账邮验证码隐协议务戏预开启击说语链备图标钮弹栏换饰线频视剧场绑陆统计权响乐设帮馈联归发测赛兑签资讯闻优购结进马复败错误试见问题电车门长东书爱读听话给让边远连运达钱银无么买卖产亲仅众传伤伟华单卫厂厅历厉压厌变叠叹员唤围圆圣坏块坚坛垫]/u;
-const SIMPLIFIED_FOR_TW = /[简欢这们为从时页网录约奖动详选择认关闭输请领获账邮验证码隐协议务戏预开启击说语链备图标钮弹栏换饰线频视剧场绑陆统计权响乐设帮馈联归发测赛兑签资讯闻优购结进马复败错误试见问题电车门长东书爱读听话给让边远连运达钱银无么买卖产亲仅众传伤伟华单卫厂厅历厉压厌变叠叹员唤围圆圣坏块坚坛垫学写区医万叶体来与号机条游载装国点据当总实对专将属层岁带广应废张战执扩扫扬护报拟拥挡挤挥损摇摄]/u;
+// 基于标准编码字符集（Big5 13070 繁中汉字 / Shift_JIS 6716 日文 JIS 汉字）懒加载构建完整合法汉字集，
+// 零外部依赖，彻底避免手工字表漏报常用 UI 简体字或误报 JIS 合法新字体（如 学/写/区/医/万/叶/据/剩）。
+let cachedBig5HanSet = null;
+let cachedJisHanSet = null;
+function big5HanSet() {
+  if (cachedBig5HanSet) return cachedBig5HanSet;
+  const bytes = [];
+  for (let hi = 0x81; hi <= 0xFE; hi += 1) {
+    for (let lo = 0x40; lo <= 0x7E; lo += 1) bytes.push(hi, lo);
+    for (let lo = 0xA1; lo <= 0xFE; lo += 1) bytes.push(hi, lo);
+  }
+  const decoded = new TextDecoder('big5').decode(new Uint8Array(bytes));
+  const set = new Set();
+  for (const ch of decoded) if (CJK_HAN.test(ch)) set.add(ch);
+  cachedBig5HanSet = set;
+  return set;
+}
+function jisHanSet() {
+  if (cachedJisHanSet) return cachedJisHanSet;
+  const bytes = [];
+  for (let hi = 0x81; hi <= 0xFC; hi += 1) {
+    if (hi >= 0xA0 && hi <= 0xDF) continue;
+    for (let lo = 0x40; lo <= 0xFC; lo += 1) {
+      if (lo === 0x7F) continue;
+      bytes.push(hi, lo);
+    }
+  }
+  const decoded = new TextDecoder('shift_jis').decode(new Uint8Array(bytes));
+  const set = new Set();
+  for (const ch of decoded) if (CJK_HAN.test(ch)) set.add(ch);
+  cachedJisHanSet = set;
+  return set;
+}
+// 补充极少数被 Big5 罕用区或 Shift_JIS 扩展区收录、但在现代繁中/日文 UI 中属纯简体残留的高频字。
+const TW_EXTRA_SIMPLIFIED = new Set([...'价体万与号机条游载装国点据当总实对专将属层岁带广应废张战执扩扫扬护报拟拥挡挤挥损摇摄学写区医叶']);
+const JP_EXTRA_SIMPLIFIED = new Set([...'价决']);
+
+function hasSimplifiedResidualForTw(text) {
+  const big5 = big5HanSet();
+  for (const ch of String(text ?? '')) {
+    if (!CJK_HAN.test(ch)) continue;
+    if (!big5.has(ch) || TW_EXTRA_SIMPLIFIED.has(ch)) return true;
+  }
+  return false;
+}
+
+function hasSimplifiedResidualForJp(text) {
+  const jis = jisHanSet();
+  for (const ch of String(text ?? '')) {
+    if (!CJK_HAN.test(ch)) continue;
+    if (!jis.has(ch) || JP_EXTRA_SIMPLIFIED.has(ch)) return true;
+  }
+  return false;
+}
 const normalizeCompare = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
 
 export function scanSourceLanguageResiduals({ entries, lang, baseLanguage = 'cn', whitelist = null }) {
@@ -985,13 +1035,13 @@ export function scanSourceLanguageResiduals({ entries, lang, baseLanguage = 'cn'
       if (lang === 'en' || lang === 'kr') {
         if (CJK_HAN.test(stripped)) reason = 'cjk-in-non-han-locale';
       } else if (lang === 'jp') {
-        if (SIMPLIFIED_STRICT.test(stripped)) {
+        if (hasSimplifiedResidualForJp(stripped)) {
           reason = 'source-han-residual-in-jp';
         } else if (!KANA.test(stripped) && sourceText && CJK_HAN.test(sourceText) && strippedNorm === sourceStrippedNorm) {
           reason = 'source-han-residual-in-jp';
         }
       } else if (lang === 'tw') {
-        if (SIMPLIFIED_FOR_TW.test(stripped)) reason = 'simplified-han-in-tw';
+        if (hasSimplifiedResidualForTw(stripped)) reason = 'simplified-han-in-tw';
       }
     } else if (sourceText && /[A-Za-z]/.test(sourceText)) {
       const cleaned = stripWhitelist(sourceText, terms).replace(/[\d\p{P}\p{S}\s]/gu, '');

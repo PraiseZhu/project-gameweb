@@ -486,3 +486,140 @@ test('review1 回归（HIGH-3/HIGH-4/MEDIUM-2/LOW-1/2）：ref 与 open-link 解
   assert.equal(unwrapSnapshot({ sheets: [{ name: 'good', values: [['简中', '英语']] }, { name: 'bad' }] }), null, '缺 values 的坏 sheet 必须显式失败');
   assert.equal(unwrapSnapshot({ sheets: [{ name: 'bad-meta', values: [['简中', '英语'], ['一', 'One']], rowMeta: { '99': { confirmed: false, sourceVersion: 'v1' } } }] }), null, '越界 rowMeta key 必须显式失败');
 });
+
+test('review2 回归（P2-1）：完整 Big5/Shift_JIS 字符集覆盖常用 UI 简体字且不误报繁中与 JIS 合法新字体', () => {
+  const scUiWords = [
+    '谢谢', '用户', '还过', '样式', '汉字', '会员', '发现', '间隔', '免费', '价格',
+    '记录', '识别', '订阅', '阅读', '解决', '软件', '咨询', '红包', '礼包', '余额',
+  ];
+  for (const word of scUiWords) {
+    assert.equal(
+      scanSourceLanguageResiduals({ entries: [{ text: word, sourceText: word }], lang: 'tw', baseLanguage: 'cn' }).ok,
+      false,
+      `tw 必须检出常用 UI 简体词：${word}`,
+    );
+  }
+  const jpScWords = scUiWords.filter((w) => w !== '礼包'); // 「礼」「包」均为日文 JIS 合法常用字（如 お礼/包装）
+  for (const word of jpScWords) {
+    assert.equal(
+      scanSourceLanguageResiduals({ entries: [{ text: `これは${word}です` }], lang: 'jp', baseLanguage: 'cn' }).ok,
+      false,
+      `jp 必须检出夹杂常用简体词：${word}`,
+    );
+  }
+  const twValidWords = [
+    '謝謝', '用戶', '樣式', '漢字', '會員', '發現', '間隔', '免費', '價格',
+    '記錄', '識別', '訂閱', '閱讀', '解決', '軟體', '諮詢', '紅包', '禮包', '餘額', '常見問題',
+  ];
+  assert.equal(
+    scanSourceLanguageResiduals({ entries: twValidWords.map((text) => ({ text })), lang: 'tw', baseLanguage: 'cn' }).ok,
+    true,
+    '繁体合法 UI 词不得误报',
+  );
+  const jpValidWords = [
+    '料金は据え置きです', '学生です', '写真です', '地区です', '医療です', '一万円', '夢が叶う',
+    '無料', '価格', '記録', '識別', '解決', '会員', 'お礼', '公式サイト', '詳細を見る',
+  ];
+  assert.equal(
+    scanSourceLanguageResiduals({ entries: jpValidWords.map((text) => ({ text })), lang: 'jp', baseLanguage: 'cn' }).ok,
+    true,
+    '日文 JIS 合法词与新字体不得误报',
+  );
+});
+
+test('review2 回归（P2-2）：--l10n-snapshot 逗号多路径在 b:supplement 与 b:answer 经段落卡回答回放全闭环', async () => {
+  const { mkdtempSync, writeFileSync, readFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { runAScope } = await import('../src/a-scope.mjs');
+  const { runBExtract } = await import('../src/b-extract.mjs');
+  const { runBSupplement } = await import('../src/b-supplement.mjs');
+  const { runBAnswer } = await import('../src/b-answer.mjs');
+
+  const tmp = mkdtempSync(join(tmpdir(), 'wave1a-multisheet-answer-'));
+  try {
+    const fileKey = 'TESTFILEKEY';
+    const nodeId = '1:2';
+    const url = `https://www.figma.com/design/${fileKey}/Demo?node-id=1-2`;
+    const canvasDoc = {
+      name: 'Demo', lastModified: '2026-12-01T00:00:00Z', version: '1',
+      nodes: {
+        [nodeId]: {
+          document: {
+            id: nodeId, name: '规范页', type: 'CANVAS',
+            children: [{
+              id: '10:1', name: 'cn_pc', type: 'FRAME', absoluteBoundingBox: { x: 0, y: 0, width: 1920, height: 1080 },
+              children: [{
+                id: '10:2', name: 'sec/1-首页', type: 'FRAME', absoluteBoundingBox: { x: 0, y: 0, width: 1920, height: 1080 },
+                children: [
+                  { id: '10:3', name: 'title/标题', type: 'FRAME', absoluteBoundingBox: { x: 0, y: 0, width: 200, height: 40 }, children: [] },
+                  { id: '10:9', name: '说明', type: 'TEXT', characters: '活动说明', absoluteBoundingBox: { x: 0, y: 50, width: 200, height: 30 }, style: { fontFamily: 'FakeSans', fontWeight: 400 } },
+                  { id: '10:10', name: '次表文案', type: 'TEXT', characters: '次表按钮', absoluteBoundingBox: { x: 0, y: 90, width: 200, height: 30 }, style: { fontFamily: 'FakeSans', fontWeight: 400 } },
+                  { id: '10:4', name: 'btn/下一屏@sec=next', type: 'FRAME', absoluteBoundingBox: { x: 0, y: 140, width: 120, height: 40 }, children: [] },
+                ],
+              }],
+            }],
+          },
+        },
+      },
+    };
+    const fetchImpl = async () => ({ ok: true, status: 200, json: async () => canvasDoc });
+    const firstA = await runAScope({
+      runRoot: tmp, url, languages: 'cn,en', baseLanguage: 'cn', platform: 'pc',
+      tokenValue: 'stub-token', fetchImpl,
+    });
+    assert.equal(firstA.ok, true, firstA.message);
+    const confirmedA = await runAScope({
+      runRoot: tmp, runDir: firstA.runDir, url, languages: 'cn,en', baseLanguage: 'cn', platform: 'pc',
+      shownFp: firstA.fingerprintPrefix, confirmQuote: '确认范围', confirmSource: 'cindy-card',
+      tokenValue: 'stub-token', fetchImpl,
+    });
+    assert.equal(confirmedA.ok, true, confirmedA.message);
+    const b1 = await runBExtract({
+      runRoot: tmp, runDir: confirmedA.runDir, tokenValue: 'stub-token', fetchImpl,
+    });
+    assert.equal(b1.result, 'pass', 'B1 须通过');
+
+    const sheetAPath = join(tmp, 'sheet-a.json');
+    const sheetBPath = join(tmp, 'sheet-b.json');
+    writeFileSync(sheetAPath, JSON.stringify({
+      name: 'SheetA',
+      values: [
+        ['简中', '英语'],
+        ['', '', '段落甲'],
+        ['活动说明', 'Event Guide'],
+        ['', '', '段落乙'],
+        ['活动说明', 'Other Guide'],
+      ],
+    }));
+    writeFileSync(sheetBPath, JSON.stringify({
+      name: 'SheetB',
+      values: [
+        ['英语', '简中'],
+        ['', '', '段落丙'],
+        ['Secondary Button', '次表按钮'],
+      ],
+    }));
+    const multiPath = `${sheetAPath},${sheetBPath}`;
+    const opts = { runRoot: tmp, runDir: confirmedA.runDir, tokenValue: 'stub-token', l10nSnapshot: multiPath };
+    const sup1 = await runBSupplement(opts);
+    const batchCard = sup1.questions.find((card) => card.type === 'l10n-batches');
+    assert.ok(batchCard, '多路径多工作表含多段落标题时应出段落卡');
+    assert.equal(batchCard.options.length, 3);
+
+    const answersPath = join(tmp, 'answers.json');
+    writeFileSync(answersPath, JSON.stringify({
+      answers: [{ id: batchCard.id, fingerprint: batchCard.fingerprint, value: { batches: ['batch-1', 'batch-3'] } }],
+      confirmSource: 'cindy-card', confirmQuote: '确认选段落甲与段落丙', confirmedAt: '2026-12-01T00:00:00Z',
+    }));
+    const answered = await runBAnswer({ ...opts, answers: answersPath });
+    assert.equal(answered.answered, true, 'b:answer 传入逗号分隔多路径不得报 l10n-missing');
+    const trans = JSON.parse(readFileSync(answered.translationsPath, 'utf8'));
+    assert.equal(trans.matched.find((row) => row.nodeId === '10:9')?.byLang?.en, 'Event Guide');
+    assert.equal(trans.matched.find((row) => row.nodeId === '10:10')?.byLang?.en, 'Secondary Button');
+    const replay = await runBSupplement(opts);
+    assert.equal(replay.questions.some((card) => card.type === 'l10n-batches'), false, '回答后二次复查回放稳定不再重出段落卡');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

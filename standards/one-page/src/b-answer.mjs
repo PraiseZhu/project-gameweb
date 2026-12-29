@@ -6,7 +6,7 @@ import { hasRunPointer, resolveExistingRunDir } from './run-dir.mjs';
 import { parseArgv, prepareEnv } from './a-scope.mjs';
 import { loadProjectConfig, writeProjectConfigAtomic } from './project-config.mjs';
 import { jsonContentDigest, loadCurrentB1, loadLatestSupplement, verifySupplementRecord } from './stage-record.mjs';
-import { runBSupplement } from './b-supplement.mjs';
+import { loadL10nInput, runBSupplement } from './b-supplement.mjs';
 import { applyAnswers } from './apply-answers.mjs';
 import { collectB2 } from './b-collect.mjs';
 import { sha256Hex } from './canonical.mjs';
@@ -29,16 +29,6 @@ function stoppedB2(err) {
   const result = stoppedResult(err);
   if (!isStoppedError(err)) result.message = 'B2 写回答失败，已停止。';
   return result;
-}
-
-function loadL10n(path) {
-  if (!path) return null;
-  if (!existsSync(path)) throw new StoppedError('l10n-missing', `译文快照不存在：${path}`);
-  try {
-    return JSON.parse(readFileSync(path, 'utf8'));
-  } catch {
-    throw new StoppedError('l10n-invalid', '译文快照不是合法 JSON');
-  }
 }
 
 function inputOf(record, kind) {
@@ -155,8 +145,8 @@ async function runBAnswerInner(options) {
   const snapshot = JSON.parse(readFileSync(b1.extract.artifacts.snapshot.path, 'utf8'));
   const loaded = loadProjectConfig(runRoot, scope.fileKey, scope.nodeId);
   const l10n = options.l10nSnapshot
-    ? loadL10n(options.l10nSnapshot)
-    : (existsSync(join(existing.dir, 'l10n-snapshot.json')) ? loadL10n(join(existing.dir, 'l10n-snapshot.json')) : null);
+    ? loadL10nInput(options.l10nSnapshot)
+    : (existsSync(join(existing.dir, 'l10n-snapshot.json')) ? loadL10nInput(join(existing.dir, 'l10n-snapshot.json')) : null);
   const latest = assertFreshSupplement({ dir: existing.dir, b1, config: loaded.config, l10n });
   const previousOutput = JSON.parse(readFileSync(latest.record.output.path, 'utf8'));
   const verified = verifySupplementRecord(previousOutput);

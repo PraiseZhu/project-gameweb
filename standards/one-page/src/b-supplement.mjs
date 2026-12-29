@@ -160,7 +160,7 @@ function loadL10n(path) {
   }
 }
 
-function loadL10nInput(input) {
+export function loadL10nInput(input) {
   if (!input) return null;
   const paths = Array.isArray(input)
     ? input
