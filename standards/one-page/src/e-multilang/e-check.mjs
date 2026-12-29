@@ -4,6 +4,8 @@ import { createSafeStaticServer } from '../../../stop1-figma-pixel/tool/src/safe
 import { checkAssets } from '../assets-manifest.mjs';
 import { checkPage } from '../c-page-check.mjs';
 import { readRegular } from '../c-check/evidence.mjs';
+import { auditG1BrowserPage } from '../c-check/gate-browser.mjs';
+import { G1_REQUIRED_INTERACTIONS, G1_REQUIRED_MENU_KINDS, OVERLAY_EXCLUSION_REASONS } from '../c-check/gate-contract.mjs';
 import { canonicalJson, sha256Hex } from '../canonical.mjs';
 import { checkDesignApproved } from '../d-proof.mjs';
 import { byteDigest, checkHandoff, endFile, isDigest, safeRelative, PACK_FILES } from '../handoff-check.mjs';
@@ -19,6 +21,7 @@ export const E_SCHEMA = 'onepage-e-multilang/v1';
 export const E_MANIFEST = 'e-manifest.json';
 export const E_STAGE = 'stage-record.json';
 export const E_BROWSER_RULE = 'onepage-e-browser/v1';
+export { OVERLAY_EXCLUSION_REASONS };
 export const equal = (left, right) => canonicalJson(left) === canonicalJson(right);
 export const need = (condition, message) => { if (!condition) throw new Error(message); };
 export const readJson = (root, path) => JSON.parse(readRegular(root, path));
@@ -75,8 +78,6 @@ export function deferredOverlayObligations(check) {
     'C3 外语弹窗核验义务清单不合式');
   return report.deferredOverlayProofs;
 }
-
-export const OVERLAY_EXCLUSION_REASONS = Object.freeze(['unreachable-parent', 'not-target-locale', 'unreachable-modal', 'locale-hidden']);
 
 // 从 B3 包与 meta 重建各目标语言的真实隐藏 domId 集合（与 E build 同一真相源）。
 // 缺任一必需输入即返回 null，由调用方按「真相源缺失」严格拒绝语言隐藏排除。
@@ -485,14 +486,19 @@ export function judgeLocaleFontRow(row, fact) {
   return { ok: true, actualAxes, firstFamily };
 }
 
-export async function measureLocale(browser, root, locale, meta, capture) {
+export async function measureLocale(browser, root, locale, meta, capture, options = {}) {
   const server = createSafeStaticServer(root);
   const origin = await server.listen();
   const results = [];
   const problems = [];
   const fontProofCache = new Map();
+  const matrix = options.viewports ?? viewports;
+  const runG1 = options.g1 === true;
+  const requiredInteractions = options.requiredInteractions ?? G1_REQUIRED_INTERACTIONS;
+  const requiredMenuKinds = options.requiredMenuKinds ?? G1_REQUIRED_MENU_KINDS;
+  const requireOverlayStackMarkers = options.requireOverlayStackMarkers === true;
   try {
-    for (const end of meta.ends) for (const [width, height] of viewports[end]) {
+    for (const end of meta.ends) for (const [width, height] of matrix[end]) {
       const context = await browser.newContext({ viewport:{ width, height }, reducedMotion:'reduce', serviceWorkers:'block' });
       try {
         await context.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
@@ -722,7 +728,7 @@ export async function measureLocale(browser, root, locale, meta, capture) {
             }
           };
           await checkState(id);
-          if (capture && index === 0 && width === viewports[end][0][0] && height === viewports[end][0][1]) {
+          if (capture && index === 0 && width === matrix[end][0][0] && height === matrix[end][0][1]) {
             await page.evaluate(async () => {
               await document.fonts.ready;
               if (document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
@@ -778,10 +784,17 @@ export async function measureLocale(browser, root, locale, meta, capture) {
             await checkState(id + ':' + tab.id);
           }
         }
+        if (runG1) {
+          await page.goto(origin + '/' + locale.lang + '.html');
+          await page.waitForFunction(() => document.documentElement.classList.contains('is-enhanced'));
+          const surface = await auditG1BrowserPage(page, { language: locale.lang, tag: locale.tag, end, width, height,
+            requiredInteractions, requiredMenuKinds, requireOverlayStackMarkers });
+          results.push({ end, width, height, state: 'G1:' + width + 'x' + height, rows: [], g1: surface });
+        }
       } finally { await context.close(); }
     }
     for (const sample of locale.filterCases ?? []) {
-      const [width,height] = viewports[sample.end][0];
+      const [width,height] = matrix[sample.end][0];
       const context = await browser.newContext({ viewport:{ width,height }, reducedMotion:'reduce', serviceWorkers:'block' });
       try {
         const endpoint = origin + '/__onepage_e_sample__';
