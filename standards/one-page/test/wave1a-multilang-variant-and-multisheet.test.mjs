@@ -491,6 +491,7 @@ test('review2 回归（P2-1）：完整 Big5/Shift_JIS 字符集覆盖常用 UI 
   const scUiWords = [
     '谢谢', '用户', '还过', '样式', '汉字', '会员', '发现', '间隔', '免费', '价格',
     '记录', '识别', '订阅', '阅读', '解决', '软件', '咨询', '红包', '礼包', '余额',
+    '官网', '优惠', '优秀', '复制', '恢复', '什么', '怎么', '听歌', '厂商', '好坏',
   ];
   for (const word of scUiWords) {
     assert.equal(
@@ -507,14 +508,22 @@ test('review2 回归（P2-1）：完整 Big5/Shift_JIS 字符集覆盖常用 UI 
       `jp 必须检出夹杂常用简体词：${word}`,
     );
   }
+  for (const jpMixed of ['无限に遊べる', '官网です', '从今から']) {
+    assert.equal(
+      scanSourceLanguageResiduals({ entries: [{ text: jpMixed }], lang: 'jp', baseLanguage: 'cn' }).ok,
+      false,
+      `jp 必须检出混合简体残留：${jpMixed}`,
+    );
+  }
   const twValidWords = [
     '謝謝', '用戶', '樣式', '漢字', '會員', '發現', '間隔', '免費', '價格',
     '記錄', '識別', '訂閱', '閱讀', '解決', '軟體', '諮詢', '紅包', '禮包', '餘額', '常見問題',
+    '游泳', '游標', '拮据',
   ];
   assert.equal(
     scanSourceLanguageResiduals({ entries: twValidWords.map((text) => ({ text })), lang: 'tw', baseLanguage: 'cn' }).ok,
     true,
-    '繁体合法 UI 词不得误报',
+    '繁体合法 UI 词（含 游泳/游標/拮据）不得误报',
   );
   const jpValidWords = [
     '料金は据え置きです', '学生です', '写真です', '地区です', '医療です', '一万円', '夢が叶う',

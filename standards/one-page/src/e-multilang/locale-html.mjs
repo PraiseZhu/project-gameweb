@@ -965,43 +965,58 @@ const KANA = /[\u3040-\u309F\u30A0-\u30FF]/u;
 let cachedBig5HanSet = null;
 let cachedJisHanSet = null;
 function big5HanSet() {
-  if (cachedBig5HanSet) return cachedBig5HanSet;
-  const bytes = [];
-  for (let hi = 0x81; hi <= 0xFE; hi += 1) {
-    for (let lo = 0x40; lo <= 0x7E; lo += 1) bytes.push(hi, lo);
-    for (let lo = 0xA1; lo <= 0xFE; lo += 1) bytes.push(hi, lo);
+  if (cachedBig5HanSet !== null) return cachedBig5HanSet;
+  try {
+    const bytes = [];
+    for (let hi = 0x81; hi <= 0xFE; hi += 1) {
+      for (let lo = 0x40; lo <= 0x7E; lo += 1) bytes.push(hi, lo);
+      for (let lo = 0xA1; lo <= 0xFE; lo += 1) bytes.push(hi, lo);
+    }
+    const decoded = new TextDecoder('big5').decode(new Uint8Array(bytes));
+    const set = new Set();
+    for (const ch of decoded) if (CJK_HAN.test(ch)) set.add(ch);
+    cachedBig5HanSet = set;
+  } catch {
+    cachedBig5HanSet = undefined;
   }
-  const decoded = new TextDecoder('big5').decode(new Uint8Array(bytes));
-  const set = new Set();
-  for (const ch of decoded) if (CJK_HAN.test(ch)) set.add(ch);
-  cachedBig5HanSet = set;
-  return set;
+  return cachedBig5HanSet;
 }
 function jisHanSet() {
-  if (cachedJisHanSet) return cachedJisHanSet;
-  const bytes = [];
-  for (let hi = 0x81; hi <= 0xFC; hi += 1) {
-    if (hi >= 0xA0 && hi <= 0xDF) continue;
-    for (let lo = 0x40; lo <= 0xFC; lo += 1) {
-      if (lo === 0x7F) continue;
-      bytes.push(hi, lo);
+  if (cachedJisHanSet !== null) return cachedJisHanSet;
+  try {
+    const bytes = [];
+    for (let hi = 0x81; hi <= 0xFC; hi += 1) {
+      if (hi >= 0xA0 && hi <= 0xDF) continue;
+      for (let lo = 0x40; lo <= 0xFC; lo += 1) {
+        if (lo === 0x7F) continue;
+        bytes.push(hi, lo);
+      }
     }
+    const decoded = new TextDecoder('shift_jis').decode(new Uint8Array(bytes));
+    const set = new Set();
+    for (const ch of decoded) if (CJK_HAN.test(ch)) set.add(ch);
+    cachedJisHanSet = set;
+  } catch {
+    cachedJisHanSet = undefined;
   }
-  const decoded = new TextDecoder('shift_jis').decode(new Uint8Array(bytes));
-  const set = new Set();
-  for (const ch of decoded) if (CJK_HAN.test(ch)) set.add(ch);
-  cachedJisHanSet = set;
-  return set;
+  return cachedJisHanSet;
 }
-// 补充极少数被 Big5 罕用区或 Shift_JIS 扩展区收录、但在现代繁中/日文 UI 中属纯简体残留的高频字。
-const TW_EXTRA_SIMPLIFIED = new Set([...'价体万与号机条游载装国点据当总实对专将属层岁带广应废张战执扩扫扬护报拟拥挡挤挥损摇摄学写区医叶']);
-const JP_EXTRA_SIMPLIFIED = new Set([...'价决']);
+// 补充被 Big5 罕用区或 Shift_JIS 古字/异体区收录、但在现代繁中/日文 UI 中属纯简体残留的高频字
+// （同时作为 legacy TextDecoder 不可用时的降级兜底；不含繁体合法字「游/据」及 JIS 合法新字体「学/写/区/医/万/叶/据/剩」）。
+const TW_EXTRA_SIMPLIFIED = new Set([
+  ...'价体万与号机条载装国点当总实对专将属层岁带广应废张战执扩扫扬护报拟拥挡挤挥损摇摄学写区医叶',
+  ...'网优复听么厂圣坏从无简欢这们为时页录约奖动详选择认关闭输请领获账邮验证码隐协议务戏预开启击说语链备图标钮弹栏换饰线频视剧场绑陆统计权响乐设帮馈联归发测赛兑签资讯闻购结进马败错误试见问题电车门长东书爱读话给让边远连运达钱银买卖产亲仅众传伤伟华单卫厅历厉压厌变叠叹员唤围圆块坚坛垫',
+]);
+const JP_EXTRA_SIMPLIFIED = new Set([
+  ...'价决从网听无厂坏优复么圣',
+  ...'简欢这们为时页录约奖动详选择认关闭输请领获账邮验证码隐协议务戏预开启击说语链备图标钮弹栏换饰线频视剧场绑陆统计权响乐设帮馈联归发测赛兑签资讯闻购结进马败错误试见问题电车门长东书爱读话给让边远连运达钱银买卖产亲仅众传伤伟华单卫厅历厉压厌变叠叹员唤围圆块坚坛垫',
+]);
 
 function hasSimplifiedResidualForTw(text) {
   const big5 = big5HanSet();
   for (const ch of String(text ?? '')) {
     if (!CJK_HAN.test(ch)) continue;
-    if (!big5.has(ch) || TW_EXTRA_SIMPLIFIED.has(ch)) return true;
+    if (TW_EXTRA_SIMPLIFIED.has(ch) || (big5 && !big5.has(ch))) return true;
   }
   return false;
 }
@@ -1010,7 +1025,7 @@ function hasSimplifiedResidualForJp(text) {
   const jis = jisHanSet();
   for (const ch of String(text ?? '')) {
     if (!CJK_HAN.test(ch)) continue;
-    if (!jis.has(ch) || JP_EXTRA_SIMPLIFIED.has(ch)) return true;
+    if (JP_EXTRA_SIMPLIFIED.has(ch) || (jis && !jis.has(ch))) return true;
   }
   return false;
 }
