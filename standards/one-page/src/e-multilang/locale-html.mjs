@@ -961,16 +961,15 @@ function stripWhitelist(text, terms = []) {
 const CJK_HAN = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/u;
 const KANA = /[\u3040-\u309F\u30A0-\u30FF]/u;
 const HAN_SCRIPT_TABLES_PATH = fileURLToPath(new URL('../../config/han-script-tables.json', import.meta.url));
-// 基于权威 OpenCC STCharacters (Apache-2.0) 与 JIS X 0208 Level 1 离线生成的完整纯简体字集：
-// - tw: 覆盖 3,842 个标准简体字（含 Big5 罕用区也收录的纯简体，不含 游/据/后/面/台 等繁体合法字）；
-// - jp: 扣除 JIS Level 1 合法日文新字体（学/写/区/医/万/叶/触/踊/党/蚕/淀/痒 等）后覆盖 3,696 个纯简体字 + 简中特有词组。
+// 基于权威 OpenCC STCharacters (Apache-2.0) 与 JIS X 0208 Level 1 离线生成的独立纯简体字集：
+// - simplifiedForTw 与 simplifiedForJp 彼此解耦，互不干扰；
+// - tw 排除现代合法繁体字并辅以 twSimplifiedWords；jp 排除 JIS 合法新字体并辅以 jpSimplifiedWords。
 let cachedHanScriptSets = null;
 function hanScriptSets() {
   if (cachedHanScriptSets) return cachedHanScriptSets;
   const raw = JSON.parse(readFileSync(HAN_SCRIPT_TABLES_PATH, 'utf8'));
   const twSimplified = new Set([...String(raw.simplifiedForTw ?? '')]);
-  const jpAllowed = new Set([...String(raw.jpAllowedFromSimplified ?? '')]);
-  const jpSimplified = new Set([...twSimplified].filter((ch) => !jpAllowed.has(ch)));
+  const jpSimplified = new Set([...String(raw.simplifiedForJp ?? '')]);
   const twSimplifiedWords = Array.isArray(raw.twSimplifiedWords)
     ? raw.twSimplifiedWords.filter((word) => typeof word === 'string' && word.length > 0)
     : [];
