@@ -278,3 +278,92 @@ test('多语双端真实浏览器：预览态显式受控免校验直通与反�
     await browser.close();
   }
 });
+
+test('真实浏览器回归（review1 HIGH-1/HIGH-2）：嵌套表单提交后底屏不永久 inert，且 DOM 嵌套子弹窗可交互关闭', { skip: skipWithoutPlaywright() }, async () => {
+  const { browser } = await launchChromium();
+  try {
+    const config = {
+      language: 'en',
+      links: {}, social: {}, videos: {}, components: {}, bindings: {},
+      actions: {
+        'open-root': { type: 'open-modal', targets: ['modal-root'] },
+        'open-nested-form': { type: 'open-modal', targets: ['modal-form'] },
+        'submit-nested': { type: 'open-modal', validateInputs: true, langTargets: { en: 'modal-result' } },
+        'close-result': { type: 'close-modal', targets: ['modal-result'] },
+        'open-dom-parent': { type: 'open-modal', targets: ['dom-parent'] },
+        'open-dom-child': { type: 'open-modal', targets: ['dom-child'] },
+        'close-dom-child': { type: 'close-modal', targets: ['dom-child'] },
+        'close-dom-parent': { type: 'close-modal', targets: ['dom-parent'] },
+      },
+    };
+    const html = `<!doctype html><html><head><meta charset="utf-8"><style>
+      [data-overlay]{position:fixed;left:20px;top:20px;padding:8px;background:#fff;}
+    </style></head><body>
+      <div data-device="pc">
+        <section class="screen" data-screen="1" id="screen-1" tabindex="-1">
+          <button id="open-root" data-action type="button">Open Root</button>
+          <button id="open-dom-parent" data-action type="button">Open DOM Parent</button>
+          <button id="ping-screen" type="button" onclick="window.__screenClicked = (window.__screenClicked || 0) + 1">Ping</button>
+        </section>
+        <div id="modal-root" data-overlay hidden inert>
+          <button id="open-nested-form" data-action type="button">Next Form</button>
+        </div>
+        <div id="modal-form" data-overlay hidden inert>
+          <input id="nested-email" data-input-kind="email">
+          <button id="submit-nested" data-action type="button">Submit</button>
+        </div>
+        <div id="modal-result" data-overlay hidden inert>
+          <button id="close-result" data-action type="button">Done</button>
+        </div>
+        <div id="dom-parent" data-overlay hidden inert>
+          <button id="open-dom-child" data-action type="button">Open Child</button>
+          <button id="close-dom-parent" data-action type="button">Close Parent</button>
+          <div id="dom-child" data-overlay hidden inert>
+            <button id="close-dom-child" data-action type="button">Close Child</button>
+          </div>
+        </div>
+      </div>
+      <script>window.OnePageConfig = ${JSON.stringify(config)};(${runtime.toString()})();</script>
+    </body></html>`;
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
+    const errors = [];
+    page.on('pageerror', (error) => errors.push(error));
+    try {
+      const origin = 'http://modal-regression.fixture.invalid';
+      await page.route(origin + '/**', async (route) => {
+        await route.fulfill({ contentType: 'text/html; charset=utf-8', body: html });
+      });
+      await page.goto(origin + '/index.html', { waitUntil: 'load' });
+      await page.waitForFunction(() => document.documentElement.classList.contains('is-enhanced'));
+
+      // HIGH-1: 嵌套表单提交(replaceOverlay) -> 结果弹窗 -> 关闭结果弹窗后，底屏 inert 必须恢复为 false 且可点击
+      await page.locator('#open-root').click();
+      await page.locator('#open-nested-form').click();
+      await page.locator('#nested-email').fill('player@example.com');
+      await page.locator('#submit-nested').click();
+      assert.equal((await stateOf(page, '#modal-result')).hidden, false);
+      await page.locator('#close-result').click();
+      assert.equal((await stateOf(page, '#modal-result')).hidden, true);
+      assert.equal(await page.locator('#screen-1').evaluate((node) => node.inert), false, '清栈后底屏不得残留 inert');
+      await page.locator('#ping-screen').click();
+      assert.equal(await page.evaluate(() => window.__screenClicked), 1, '关闭结果弹窗后底屏必须可交互');
+
+      // HIGH-2: DOM 嵌套子弹窗（#dom-child 在 #dom-parent 内部）打开后不得被父层 inert 卡死
+      await page.locator('#open-dom-parent').click();
+      await page.locator('#open-dom-child').click();
+      assert.equal(await page.locator('#dom-parent').evaluate((node) => node.inert), false, 'DOM 嵌套场景父层不得置 inert');
+      assert.equal((await stateOf(page, '#dom-child')).hidden, false);
+      await page.locator('#close-dom-child').click();
+      assert.equal((await stateOf(page, '#dom-child')).hidden, true);
+      assert.equal((await stateOf(page, '#dom-parent')).hidden, false);
+      await page.locator('#close-dom-parent').click();
+      assert.equal((await stateOf(page, '#dom-parent')).hidden, true);
+      assert.equal(await page.locator('#screen-1').evaluate((node) => node.inert), false);
+      assert.deepEqual(errors, []);
+    } finally {
+      await page.close();
+    }
+  } finally {
+    await browser.close();
+  }
+});

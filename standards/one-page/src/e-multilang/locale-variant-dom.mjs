@@ -11,7 +11,6 @@ import { normalizeCopyText, variantBoxRem, variantDesignPxToRem, variantInstance
 
 const SHAPE = new Set(['VECTOR', 'RECTANGLE', 'ELLIPSE', 'LINE', 'STAR', 'POLYGON', 'BOOLEAN_OPERATION', 'IMAGE']);
 const NAME_NOTE = '以文字内容为准，不以节点名为准';
-const VARIANT_LISTS = new Set(['list/日历按钮', 'list/社媒按钮']);
 const DISCOUNT_BADGE = 'img/折扣角标';
 
 export function variantAssetPath({ end, scope, nodeId, format = 'webp' }) {
@@ -78,6 +77,8 @@ function displayText(node, byParent) {
 
 function findHost(inventory, instance, lang, baseLanguage, end) {
   for (const set of inventory?.attachments?.componentSets ?? []) {
+    // A8 img/ 换图组件集走图片替换通道，不叠加 DOM 注入。
+    if (/^img\//.test(set?.name ?? '')) continue;
     const badgeOnly = end === 'mobile' && set.name === 'fix/顶部导航栏';
     // 顶部导航栏 PC 端的多语言变体子树由外语节点/语言菜单通道管理，此处只在 mobile
     // 做角标/语言菜单专用注入，避免重复注入（保留既有测试契约）。
@@ -488,17 +489,47 @@ function planInstance(input, instance) {
       return scan(index.root);
     };
     const langMenu = dropmenuOf(langIndex);
+    const hasInteractiveDropmenuVariants = (menuNode) => {
+      if (!menuNode) return false;
+      const relation = (input.inventory?.relations ?? []).find((row) => row.kind === 'instance-uses-variant'
+        && row.status === 'determined' && row.from?.id === menuNode.id);
+      const setId = relation?.to?.componentSetId;
+      const set = (input.inventory?.attachments?.componentSets ?? []).find((item) => item.id === setId)
+        ?? (input.inventory?.attachments?.componentSets ?? []).find((item) => item.name === menuNode.name);
+      if (!set) return false;
+      const states = new Set();
+      for (const variant of set.variants ?? []) {
+        for (const raw of Object.values(variant?.componentProperties ?? {})) {
+          const val = raw && typeof raw === 'object' && 'value' in raw ? raw.value : raw;
+          if (val === 'on' || val === 'off') states.add(val);
+        }
+        for (const part of String(variant?.name ?? '').split(',')) {
+          const eq = part.indexOf('=');
+          if (eq < 0) continue;
+          const val = part.slice(eq + 1).trim();
+          if (val === 'on' || val === 'off') states.add(val);
+        }
+      }
+      return states.has('on') && states.has('off');
+    };
     if (langMenu && !dropmenuOf(cnIndex)) {
-      const addition = buildAddition(langMenu, langIndex, ctx);
-      if (addition) {
-        addition.interaction = 'none';
-        addition.action = null;
-        addition.languageMenuOnly = true;
+      if (hasInteractiveDropmenuVariants(langMenu)) {
         ctx.records.push({
-          kind: 'language-menu-draw-only', instanceId: instance.id, sourceId: langMenu.id,
-          note: '外语语言菜单按稿注入；开合/切换语言未接交互（义务体系不覆盖注入节点）。',
+          kind: 'language-menu-delegated-to-foreign-nodes', instanceId: instance.id, sourceId: langMenu.id,
+          note: '外语语言菜单具完整 on/off 变体，已由 variantForeignDropmenus 统一注入，跳过重复 DOM。',
         });
-        ctx.additions.push(addition);
+      } else {
+        const addition = buildAddition(langMenu, langIndex, ctx);
+        if (addition) {
+          addition.interaction = 'none';
+          addition.action = null;
+          addition.languageMenuOnly = true;
+          ctx.records.push({
+            kind: 'language-menu-draw-only', instanceId: instance.id, sourceId: langMenu.id,
+            note: '外语语言菜单按稿注入；开合/切换语言未接交互（义务体系不覆盖注入节点）。',
+          });
+          ctx.additions.push(addition);
+        }
       }
     }
   } else {
@@ -651,6 +682,40 @@ function serializeConfig(config) {
   return 'window.OnePageConfig = JSON.parse(' + JSON.stringify(JSON.stringify(config)) + ');\n';
 }
 
+function resolveRefToDomId(ref, { end, meta, byEnd }) {
+  if (typeof ref === 'string') return ref;
+  if (!ref || typeof ref !== 'object' || !ref.id) return null;
+  const traces = (meta?.nodes ?? []).filter((row) => row.end === end && row.nodeId === ref.id && row.domId);
+  const scoped = ref.scope ? traces.find((row) => (row.scope ?? 'page') === ref.scope) : null;
+  const hit = scoped ?? traces[0];
+  if (hit?.domId) return hit.domId;
+  const node = byEnd?.[end]?.get?.(ref.id);
+  if (node) return pageDomId(end, node);
+  return pageDomId(end, { id: ref.id, scope: ref.scope ?? 'page', role: ref.role ?? 'modal' });
+}
+
+function resolveActionForRuntime(action, ctx) {
+  if (!action || typeof action !== 'object') return action;
+  const out = JSON.parse(JSON.stringify(action));
+  if (Array.isArray(out.targets)) {
+    out.targets = out.targets.map((ref) => resolveRefToDomId(ref, ctx)).filter(Boolean);
+  }
+  if (out.target != null) {
+    const resolved = resolveRefToDomId(out.target, ctx);
+    if (resolved) out.target = resolved;
+    else delete out.target;
+  }
+  if (out.langTargets && typeof out.langTargets === 'object') {
+    const resolvedLangs = {};
+    for (const [k, ref] of Object.entries(out.langTargets)) {
+      const domId = resolveRefToDomId(ref, ctx);
+      if (domId) resolvedLangs[k] = domId;
+    }
+    out.langTargets = resolvedLangs;
+  }
+  return out;
+}
+
 export function attachLocaleVariantDom({ html, configSource, locale, b3, meta, linkConfig = null, behaviors = null, precomputedPlans = null }) {
   const baseConfig = localeConfig(configSource, locale.tag);
   if (!locale?.byEnd || !b3 || !meta?.ends) return { html, configSource: baseConfig, rules: [], records: [], imagePlans: [] };
@@ -686,6 +751,16 @@ export function attachLocaleVariantDom({ html, configSource, locale, b3, meta, l
     return { html, configSource: baseConfig, rules: [], records: plan.records, imagePlans: plan.imagePlans, plan };
   }
   const rendered = renderVariantFragments(plan, locale.tag);
+  const resolvedActions = {};
+  const endByDomId = new Map((plan.additions ?? []).map((item) => [item.domId, item.end ?? 'pc']));
+  for (const [domId, action] of Object.entries(rendered.actions ?? {})) {
+    resolvedActions[domId] = resolveActionForRuntime(action, {
+      end: endByDomId.get(domId) ?? 'pc',
+      meta,
+      byEnd: locale.byEnd,
+    });
+  }
+  rendered.actions = resolvedActions;
   // 配对保留项的外语几何重定位：节点已编进 cn DOM（cnId 是页面实例化后的复合法定 id，
   // 与 c-page-render 的 domid 生成式一致可逆算），在变体坐标系内按变体排布绝对定位。
   for (const kept of plan.kept ?? []) {

@@ -172,6 +172,9 @@ function loadL10nInput(input) {
         throw new StoppedError('l10n-invalid', `译文快照第 ${index + 1} 个工作表无法解析`);
       }
       const entry = raw.table && typeof raw.table === 'object' && Array.isArray(raw.table.values) ? raw.table : raw;
+      if (!Array.isArray(entry.values)) {
+        throw new StoppedError('l10n-invalid', `译文快照第 ${index + 1} 个工作表缺少合法 values 数组`);
+      }
       return {
         name: entry.name ?? entry.title ?? raw.name ?? raw.title ?? `sheet-${index + 1}`,
         ...(entry.sheetId != null ? { sheetId: entry.sheetId } : raw.sheetId != null ? { sheetId: raw.sheetId } : {}),

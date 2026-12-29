@@ -336,9 +336,126 @@ test('SC-A3 默认白名单模板为空，覆盖合并与源语残留扫描正�
   assert.equal(htmlScan.count, 1);
   assert.equal(htmlScan.residuals[0].text, '这是正文');
   const clean = scanHtmlSourceResiduals({
-    html: '<html><body><p>Hello</p><div hidden>汉字</div><script>汉字</script></body></html>',
+    html: '<html><body><p>Hello</p><div hidden>汉字</div><div style="display:none">隐藏简体</div><span aria-hidden="true">辅助隐藏</span><script>汉字</script></body></html>',
     lang: 'en', baseLanguage: 'cn',
   });
   assert.equal(clean.ok, true);
   assert.equal(scanSourceLanguageResiduals({ entries: [{ text: '这是正文' }], lang: 'cn', baseLanguage: 'cn' }).ok, true);
+
+  // review1 MEDIUM-1: tw 简体检测、jp 假名混简体检测、可见 placeholder 属性扫描
+  assert.equal(scanSourceLanguageResiduals({
+    entries: [{ text: '简体中文欢迎来到', sourceText: '简体中文欢迎来到' }],
+    lang: 'tw', baseLanguage: 'cn',
+  }).ok, false, 'tw 不得漏报简体残余');
+  assert.equal(scanSourceLanguageResiduals({
+    entries: [{ text: 'これは说明です' }],
+    lang: 'jp', baseLanguage: 'cn',
+  }).ok, false, 'jp 含假名仍须检出简体专属字');
+  const attrScan = scanHtmlSourceResiduals({
+    html: '<html><body><input placeholder="请输入邮箱"></body></html>',
+    lang: 'en', baseLanguage: 'cn',
+  });
+  assert.equal(attrScan.count, 1, '可见 placeholder 源语残留必须检出');
+});
+
+test('review1 回归（HIGH-3/HIGH-4/MEDIUM-2）：ref 动作解析为 DOM id、mobile dropmenu 去重、>400 行多表头与坏 sheet 拦截', async () => {
+  const { attachLocaleVariantDom } = await import('../src/e-multilang/locale-variant-dom.mjs');
+  const { parseConfig } = await import('../src/e-multilang/locale-html.mjs');
+
+  // HIGH-3: attachLocaleVariantDom 将变体注入按钮的 Figma ref action 解析为字符串 DOM id
+  const instance = { id: 'INST-MODAL', name: 'grp/弹窗操作', type: 'INSTANCE', role: 'grp', scope: 'page', componentId: 'V-CN', box: { x: 0, y: 0, w: 400, h: 80 } };
+  const inv = {
+    fileKey: 'TESTFILEKEY',
+    nodes: [instance],
+    attachments: {
+      componentSets: [{
+        id: 'SET-MODAL',
+        name: 'grp/弹窗操作',
+        componentPropertyDefinitions: { lang: { type: 'VARIANT', variantOptions: ['cn', 'en'] } },
+        variants: [
+          { id: 'V-CN', name: 'lang=cn', componentProperties: { lang: { value: 'cn' } }, nodes: [{ id: 'V-CN', type: 'COMPONENT', box: { x: 0, y: 0, w: 400, h: 80 } }] },
+          {
+            id: 'V-EN', name: 'lang=en', componentProperties: { lang: { value: 'en' } },
+            nodes: [
+              { id: 'V-EN', type: 'COMPONENT', box: { x: 0, y: 0, w: 400, h: 80 } },
+              {
+                id: 'EN-OPEN', parentId: 'V-EN', name: 'btn/继续', type: 'FRAME', role: 'btn', visible: true,
+                box: { x: 10, y: 10, w: 120, h: 40 },
+                action: { type: 'open-modal', targets: [{ id: 'MODAL-NEXT', scope: 'page' }], langTargets: { en: { id: 'MODAL-NEXT-EN', scope: 'page' } } },
+              },
+              { id: 'EN-OPEN-T', parentId: 'EN-OPEN', type: 'TEXT', characters: 'Continue', box: { x: 20, y: 18, w: 100, h: 24 } },
+            ],
+          },
+        ],
+      }],
+    },
+  };
+  const hostDomId = pageDomId('pc', instance);
+  const byEnd = { pc: new Map([[instance.id, instance]]) };
+  const precomputed = [planLocaleVariantDom({ end: 'pc', lang: 'en', baseLanguage: 'cn', inventory: inv, byId: byEnd.pc })];
+  const attached = attachLocaleVariantDom({
+    html: `<div id="${hostDomId}"></div>`,
+    configSource: 'window.OnePageConfig = JSON.parse("{}");',
+    locale: { lang: 'en', tag: 'en', byEnd },
+    b3: { payloads: new Map() },
+    meta: {
+      ends: ['pc'],
+      baseLanguage: 'cn',
+      nodes: [
+        { end: 'pc', nodeId: 'MODAL-NEXT', scope: 'page', domId: 'modal-next-dom' },
+        { end: 'pc', nodeId: 'MODAL-NEXT-EN', scope: 'page', domId: 'modal-next-en-dom' },
+      ],
+    },
+    precomputedPlans: precomputed,
+  });
+  const parsedCfg = parseConfig(attached.configSource);
+  const btnDomId = precomputed[0].additions[0].domId;
+  assert.deepEqual(parsedCfg.actions[btnDomId].targets, ['modal-next-dom']);
+  assert.equal(parsedCfg.actions[btnDomId].langTargets.en, 'modal-next-en-dom');
+
+  // HIGH-4: mobile fix/顶部导航栏具 on/off 变体的 dropmenu 由 variantForeignDropmenus 统一接管，不双份注入
+  const navInst = { id: 'INST-NAV', name: 'fix/顶部导航栏', type: 'INSTANCE', role: 'fix', scope: 'page', componentId: 'NAV-CN', box: { x: 0, y: 0, w: 390, h: 64 } };
+  const navInv = {
+    fileKey: 'TESTFILEKEY',
+    nodes: [navInst],
+    relations: [{ kind: 'instance-uses-variant', status: 'determined', from: { id: 'DM-EN', scope: 'component-set:SET-NAV' }, to: { componentSetId: 'SET-DM' } }],
+    attachments: {
+      componentSets: [
+        {
+          id: 'SET-NAV', name: 'fix/顶部导航栏',
+          componentPropertyDefinitions: { lang: { type: 'VARIANT', variantOptions: ['cn', 'en'] } },
+          variants: [
+            { id: 'NAV-CN', name: 'lang=cn', componentProperties: { lang: { value: 'cn' } }, nodes: [{ id: 'NAV-CN', type: 'COMPONENT', box: { x: 0, y: 0, w: 390, h: 64 } }] },
+            {
+              id: 'NAV-EN', name: 'lang=en', componentProperties: { lang: { value: 'en' } },
+              nodes: [
+                { id: 'NAV-EN', type: 'COMPONENT', box: { x: 0, y: 0, w: 390, h: 64 } },
+                { id: 'DM-EN', parentId: 'NAV-EN', name: 'dropmenu/语言', role: 'dropmenu', type: 'INSTANCE', visible: true, box: { x: 300, y: 12, w: 70, h: 40 } },
+              ],
+            },
+          ],
+        },
+        {
+          id: 'SET-DM', name: 'dropmenu/语言',
+          variants: [
+            { id: 'DM-OFF', name: 'state=off', componentProperties: { state: { value: 'off' } }, nodes: [{ id: 'DM-OFF', type: 'COMPONENT', box: { x: 0, y: 0, w: 70, h: 40 } }] },
+            { id: 'DM-ON', name: 'state=on', componentProperties: { state: { value: 'on' } }, nodes: [{ id: 'DM-ON', type: 'COMPONENT', box: { x: 0, y: 0, w: 70, h: 120 } }] },
+          ],
+        },
+      ],
+    },
+  };
+  const navPlan = planLocaleVariantDom({ end: 'mobile', lang: 'en', baseLanguage: 'cn', inventory: navInv, byId: new Map([[navInst.id, navInst]]) });
+  assert.equal(navPlan.additions.some((item) => item.sourceId === 'DM-EN'), false, 'mobile on/off dropmenu 不得与 variantForeignDropmenus 双份注入');
+  assert.equal(navPlan.records.some((rec) => rec.kind === 'language-menu-delegated-to-foreign-nodes'), true);
+
+  // MEDIUM-2: >400 行多工作表表头识别 + 非法 sheet / 非法 rowMeta key 显式拦截
+  const bigSheet1 = [['简中', '英语'], ...Array.from({ length: 410 }, (_, i) => [`文案${i}`, `Copy ${i}`])];
+  const bigSheet2 = [['英语', '简中'], ['Tail Copy', '尾表文案']];
+  const bigUnwrapped = unwrapSnapshot({ sheets: [{ name: 's1', values: bigSheet1 }, { name: 's2', values: bigSheet2 }] });
+  const bigIdentified = identifyLanguageColumns(bigUnwrapped.values, null, { targetLanguages: ['en'], multiSheet: true });
+  assert.equal(bigIdentified.ok, true, '超过 400 行的第二张工作表表头必须被全量扫描识别');
+  assert.equal(bigIdentified.segments.length, 2);
+  assert.equal(unwrapSnapshot({ sheets: [{ name: 'good', values: [['简中', '英语']] }, { name: 'bad' }] }), null, '缺 values 的坏 sheet 必须显式失败');
+  assert.equal(unwrapSnapshot({ sheets: [{ name: 'bad-meta', values: [['简中', '英语'], ['一', 'One']], rowMeta: { '99': { confirmed: false, sourceVersion: 'v1' } } }] }), null, '越界 rowMeta key 必须显式失败');
 });

@@ -229,10 +229,12 @@ function expandPairs(row, cols) {
   });
 }
 
-export function detectHeaderRows(values) {
+export function detectHeaderRows(values, options = null) {
   // 返回候选表头行号（行内 ≥2 个不同语言别名格）。只读 values，不猜内容语义。
+  // multiSheet / scanAll 模式全量扫描，避免合并后第二张表表头落在 400 行后漏检。
   const rows = [];
-  const scanLimit = Math.min(values?.length ?? 0, 400);
+  const total = values?.length ?? 0;
+  const scanLimit = options?.scanAll ? total : Math.min(total, 400);
   for (let r = 0; r < scanLimit; r += 1) {
     const { cols } = headerRowScan(values, r);
     if (new Set(cols.map((col) => col.lang)).size >= 2) rows.push(r);
@@ -335,9 +337,9 @@ export function validateSegments(values, segments) {
   return { ok: true };
 }
 
-function autoSegments(values) {
+function autoSegments(values, headerOptions = null) {
   // 自动发现段表头（初步提示，人未确认时只在无歧义时直接使用）。
-  const rows = detectHeaderRows(values);
+  const rows = detectHeaderRows(values, headerOptions);
   if (!rows.length) {
     // 兼容：没有多语言表头行时按第一行单列识别（旧单语言别名小表）。
     const { cols, unknown } = headerRowScan(values, 0);
@@ -566,13 +568,13 @@ export function digestTable(values) {
 }
 
 function unwrapMultiSheet(entries, topSource) {
-  if (!Array.isArray(entries)) return null;
+  if (!Array.isArray(entries) || !entries.length) return null;
   const sheetEntries = [];
   for (const entry of entries) {
-    if (!entry || typeof entry !== 'object' || !Array.isArray(entry.values)) continue;
+    // 任一工作表结构损坏（缺 values 数组）显式失败，不静默丢表。
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || !Array.isArray(entry.values)) return null;
     sheetEntries.push(entry);
   }
-  if (!sheetEntries.length) return null;
   const mergedValues = [];
   const mergedRowMeta = {};
   const sheets = [];
@@ -581,10 +583,11 @@ function unwrapMultiSheet(entries, topSource) {
     const rowOffset = mergedValues.length;
     const rowCount = entry.values.length;
     for (const row of entry.values) mergedValues.push(row);
-    if (entry.rowMeta && typeof entry.rowMeta === 'object' && !Array.isArray(entry.rowMeta)) {
+    if (Object.hasOwn(entry, 'rowMeta') && entry.rowMeta != null) {
+      if (typeof entry.rowMeta !== 'object' || Array.isArray(entry.rowMeta)) return null;
       for (const [key, value] of Object.entries(entry.rowMeta)) {
         const row = Number(key);
-        if (!Number.isInteger(row) || String(row) !== key) continue;
+        if (!Number.isInteger(row) || String(row) !== key || row < 1 || row >= rowCount) return null;
         mergedRowMeta[String(rowOffset + row)] = value;
       }
     }
@@ -664,7 +667,8 @@ export function identifyLanguageColumns(values, confirmed = null, options = null
     .filter(([, cols]) => cols.length > 1)
     .map(([lang, cols]) => ({ lang, columns: cols }));
 
-  const headerRows = detectHeaderRows(values);
+  const headerOptions = options?.multiSheet === true ? { scanAll: true } : null;
+  const headerRows = detectHeaderRows(values, headerOptions);
   const needsSegments = headerRows.length > 1
     || (headerRows.length === 1 && headerRows[0] !== 0);
 
@@ -678,7 +682,7 @@ export function identifyLanguageColumns(values, confirmed = null, options = null
         scannedLangs: new Set(detected.map((col) => col.lang)),
       };
     }
-    const auto = autoSegments(values);
+    const auto = autoSegments(values, headerOptions);
     return {
       columns: detected,
       unknown: [...unknown, ...auto.unknown],
@@ -916,7 +920,7 @@ export function rowsForSelectedBatches(values, batches, selectedIds) {
     .sort((a, b) => a.row - b.row);
   const selected = titleBatches.filter((batch) => wanted.has(batch.id));
   const skip = new Set(selected.map((batch) => batch.row));
-  const headerRows = new Set(detectHeaderRows(values));
+  const headerRows = new Set(detectHeaderRows(values, { scanAll: true }));
   // 真实段落边界行：被勾选的标题行，以及未勾选但非语言列（maybeBody === false）的标题行。
   // 未勾选的 maybeBody === true 行（源列单格行）不是段落边界，不得截断正文。
   const boundaryRows = titleBatches

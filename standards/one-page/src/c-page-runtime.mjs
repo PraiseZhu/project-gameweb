@@ -467,13 +467,16 @@ export function runtime() {
       // 记住宿主，但不关宿主、不解其 inert 链；菜单关闭时在 closeOverlay 恢复。
       if (!menuHost) { menuHost = overlay; menuHostOutside = overlayOutside; overlayOutside = []; }
     } else if (nestedModal) {
-      overlayStack.push({ overlay, outside: overlayOutside, trigger });
-      overlay.inert = true;
+      const domNested = overlay.contains(node);
+      overlayStack.push({ overlay, outside: overlayOutside, trigger, domNested });
+      // 仅兄弟 DOM 嵌套时将父层置 inert 防穿透；DOM 嵌套子弹窗在父层子树内，父层置 inert 会导致子弹窗自身不可交互。
+      if (!domNested) overlay.inert = true;
       overlayOutside = [];
       node.style.zIndex = String(60 + overlayStack.length);
     } else {
       while (overlayStack.length) {
         const frame = overlayStack.pop();
+        for (const outsideNode of frame?.outside ?? []) outsideNode.inert = false;
         if (frame?.overlay) {
           clearModalStackAttrs(frame.overlay);
           hide(frame.overlay, true);
@@ -945,7 +948,14 @@ export function runtime() {
     const focusedTab = recoverFocus && document.activeElement.closest('[data-tab-group]');
     const preservePair = changed && overlay && !overlay.hasAttribute('data-menu') ? (overlay.dataset.modalPair || '') : '';
     if (changed) {
-      while (overlayStack.length) hide(overlayStack.pop().overlay, true);
+      while (overlayStack.length) {
+        const frame = overlayStack.pop();
+        for (const outsideNode of frame?.outside ?? []) outsideNode.inert = false;
+        if (frame?.overlay) {
+          clearModalStackAttrs(frame.overlay);
+          hide(frame.overlay, true);
+        }
+      }
       menuHost = null;
       menuHostOutside = [];
       closeOverlay(false);

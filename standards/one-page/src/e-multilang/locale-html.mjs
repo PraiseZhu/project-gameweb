@@ -960,7 +960,9 @@ function stripWhitelist(text, terms = []) {
 
 const CJK_HAN = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/u;
 const KANA = /[\u3040-\u309F\u30A0-\u30FF]/u;
-const SIMPLIFIED_ONLY = /[这们为与从时页网录约奖励动详情选择确认关闭输入请领获账号邮箱机验证码隐私协议服务条款游戏官载预开启击查看说明则]/u;
+// 严格区分：既非繁体也非日文新字体的纯简体字（供 jp 与 tw 共用），以及日文合法但繁体不用的简体字（仅 tw）。
+const SIMPLIFIED_STRICT = /[简欢这们为从时页网录约奖动详选择认关闭输请领获账邮验证码隐协议务戏预开启击说语链备图标钮弹栏换饰线频视剧场绑陆统计据权响乐设帮馈联归发测赛兑签资讯闻优购剩结进马复败错误试]/u;
+const SIMPLIFIED_FOR_TW = /[简欢这们为从时页网录约奖动详选择认关闭输请领获账邮验证码隐协议务戏预开启击说语链备图标钮弹栏换饰线频视剧场绑陆统计据权响乐设帮馈联归发测赛兑签资讯闻优购剩结进马复败错误试体来与号机条游载装国点]/u;
 const normalizeCompare = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
 
 export function scanSourceLanguageResiduals({ entries, lang, baseLanguage = 'cn', whitelist = null }) {
@@ -982,14 +984,13 @@ export function scanSourceLanguageResiduals({ entries, lang, baseLanguage = 'cn'
       if (lang === 'en' || lang === 'kr') {
         if (CJK_HAN.test(stripped)) reason = 'cjk-in-non-han-locale';
       } else if (lang === 'jp') {
-        if (!KANA.test(stripped)) {
-          if (SIMPLIFIED_ONLY.test(stripped)) reason = 'source-han-residual-in-jp';
-          else if (sourceText && CJK_HAN.test(sourceText) && strippedNorm === sourceStrippedNorm) {
-            reason = 'source-han-residual-in-jp';
-          }
+        if (SIMPLIFIED_STRICT.test(stripped)) {
+          reason = 'source-han-residual-in-jp';
+        } else if (!KANA.test(stripped) && sourceText && CJK_HAN.test(sourceText) && strippedNorm === sourceStrippedNorm) {
+          reason = 'source-han-residual-in-jp';
         }
       } else if (lang === 'tw') {
-        if (SIMPLIFIED_ONLY.test(stripped)) reason = 'simplified-han-in-tw';
+        if (SIMPLIFIED_FOR_TW.test(stripped)) reason = 'simplified-han-in-tw';
       }
     } else if (sourceText && /[A-Za-z]/.test(sourceText)) {
       const cleaned = stripWhitelist(sourceText, terms).replace(/[\d\p{P}\p{S}\s]/gu, '');
@@ -1021,7 +1022,23 @@ function decodeHtmlEntities(text) {
     .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)));
 }
 
-function extractVisibleTextEntries(html) {
+function readHtmlAttr(attrs, name) {
+  const re = new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, 'i');
+  const m = re.exec(' ' + attrs);
+  return m ? decodeHtmlEntities(m[1] ?? m[2] ?? m[3] ?? '') : null;
+}
+
+function isHiddenByAttrs(attrs) {
+  const padded = ' ' + attrs;
+  if (/\s(?:hidden|inert)(?:\s|=|$)/i.test(padded)) return true;
+  const ariaHidden = readHtmlAttr(attrs, 'aria-hidden');
+  if (ariaHidden && ariaHidden.trim().toLowerCase() === 'true') return true;
+  const style = readHtmlAttr(attrs, 'style');
+  if (style && /(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/i.test(style)) return true;
+  return false;
+}
+
+function extractVisibleTextEntries(html, sourceMap = null) {
   let source = String(html ?? '');
   source = source
     .replace(/<!--[\s\S]*?-->/g, '')
@@ -1032,12 +1049,26 @@ function extractVisibleTextEntries(html) {
   const stack = [];
   let suppressed = 0;
   let cursor = 0;
+  const currentDomId = () => {
+    for (let i = stack.length - 1; i >= 0; i -= 1) if (stack[i].id) return stack[i].id;
+    return undefined;
+  };
+  const pushVisible = (text, domId) => {
+    const trimmed = String(text ?? '').trim();
+    if (!trimmed) return;
+    const mappedSource = domId && sourceMap && typeof sourceMap[domId] === 'string' ? sourceMap[domId] : undefined;
+    entries.push({
+      text: trimmed,
+      visible: true,
+      ...(domId ? { domId } : {}),
+      ...(mappedSource ? { sourceText: mappedSource } : {}),
+    });
+  };
   const flushText = (end) => {
     if (end <= cursor) return;
     if (!suppressed) {
       const raw = source.slice(cursor, end);
-      const text = decodeHtmlEntities(raw).trim();
-      if (text) entries.push({ text, visible: true });
+      pushVisible(decodeHtmlEntities(raw), currentDomId());
     }
     cursor = end;
   };
@@ -1051,12 +1082,19 @@ function extractVisibleTextEntries(html) {
     const closing = /^<\//.test(full);
     const selfClosing = /\/>$/.test(full) || VOID_TAGS.has(tag);
     if (!closing) {
-      const hiddenAttr = /\s(?:hidden|inert)(?:\s|=|$)/i.test(' ' + attrs);
+      const hiddenAttr = isHiddenByAttrs(attrs);
+      const id = readHtmlAttr(attrs, 'id');
+      if (!suppressed && !hiddenAttr) {
+        for (const attrName of ['placeholder', 'aria-label', 'alt']) {
+          const attrVal = readHtmlAttr(attrs, attrName);
+          if (attrVal && attrVal.trim()) pushVisible(attrVal, id ?? currentDomId());
+        }
+      }
       if (!selfClosing && hiddenAttr) {
-        stack.push({ tag, hidden: true });
+        stack.push({ tag, hidden: true, id });
         suppressed += 1;
       } else if (!selfClosing) {
-        stack.push({ tag, hidden: false });
+        stack.push({ tag, hidden: false, id });
       }
     } else {
       for (let i = stack.length - 1; i >= 0; i -= 1) {
@@ -1073,7 +1111,7 @@ function extractVisibleTextEntries(html) {
   return entries;
 }
 
-export function scanHtmlSourceResiduals({ html, lang, baseLanguage = 'cn', whitelist = null }) {
-  const entries = extractVisibleTextEntries(html);
+export function scanHtmlSourceResiduals({ html, lang, baseLanguage = 'cn', whitelist = null, sourceMap = null }) {
+  const entries = extractVisibleTextEntries(html, sourceMap);
   return scanSourceLanguageResiduals({ entries, lang, baseLanguage, whitelist });
 }
