@@ -488,7 +488,7 @@ function isBlankText(value) {
 // （占位符只认 /、-、—、N/A 一类记号）。空表必须显式报错，不得静默放行。
 export function isEmptyTranslationTable(values) {
   if (!Array.isArray(values) || !values.length) return true;
-  const headerRows = new Set(detectHeaderRows(values));
+  const headerRows = new Set(detectHeaderRows(values, { scanAll: true }));
   const dataRows = values.slice(1).filter((row, offset) => !headerRows.has(offset + 1) && Array.isArray(row)
     && row.some((cell) => !isBlankText(cell) && !/^\s*(\/|-|—|–|n\/a)\s*$/i.test(String(cell))));
   return dataRows.length === 0;

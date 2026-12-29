@@ -342,15 +342,23 @@ test('SC-A3 默认白名单模板为空，覆盖合并与源语残留扫描正�
   assert.equal(clean.ok, true);
   assert.equal(scanSourceLanguageResiduals({ entries: [{ text: '这是正文' }], lang: 'cn', baseLanguage: 'cn' }).ok, true);
 
-  // review1 MEDIUM-1: tw 简体检测、jp 假名混简体检测、可见 placeholder 属性扫描
+  // review1 MEDIUM-1: tw 简体检测、jp 假名混简体检测、jp 合法词不误报、可见 placeholder 属性扫描
   assert.equal(scanSourceLanguageResiduals({
     entries: [{ text: '简体中文欢迎来到', sourceText: '简体中文欢迎来到' }],
     lang: 'tw', baseLanguage: 'cn',
   }).ok, false, 'tw 不得漏报简体残余');
   assert.equal(scanSourceLanguageResiduals({
-    entries: [{ text: 'これは说明です' }],
+    entries: [{ text: '常见问题', sourceText: '常见问题' }],
+    lang: 'tw', baseLanguage: 'cn',
+  }).ok, false, 'tw 不得漏报「常见问题」简体残余');
+  assert.equal(scanSourceLanguageResiduals({
+    entries: [{ text: 'これは说明です' }, { text: 'これは常见问题です' }],
     lang: 'jp', baseLanguage: 'cn',
-  }).ok, false, 'jp 含假名仍须检出简体专属字');
+  }).count, 2, 'jp 含假名仍须检出简体专属字（含见/问/题）');
+  assert.equal(scanSourceLanguageResiduals({
+    entries: [{ text: '料金は据え置きです' }],
+    lang: 'jp', baseLanguage: 'cn',
+  }).ok, true, 'jp 合法日文「据え置き」不得误报');
   const attrScan = scanHtmlSourceResiduals({
     html: '<html><body><input placeholder="请输入邮箱"></body></html>',
     lang: 'en', baseLanguage: 'cn',
@@ -358,11 +366,12 @@ test('SC-A3 默认白名单模板为空，覆盖合并与源语残留扫描正�
   assert.equal(attrScan.count, 1, '可见 placeholder 源语残留必须检出');
 });
 
-test('review1 回归（HIGH-3/HIGH-4/MEDIUM-2）：ref 动作解析为 DOM id、mobile dropmenu 去重、>400 行多表头与坏 sheet 拦截', async () => {
+test('review1 回归（HIGH-3/HIGH-4/MEDIUM-2/LOW-1/2）：ref 与 open-link 解析、mobile dropmenu 全局唯一注入、>400 行多表头与坏 sheet 拦截', async () => {
   const { attachLocaleVariantDom } = await import('../src/e-multilang/locale-variant-dom.mjs');
+  const { variantForeignDropmenus } = await import('../src/e-multilang/locale-foreign-nodes.mjs');
   const { parseConfig } = await import('../src/e-multilang/locale-html.mjs');
 
-  // HIGH-3: attachLocaleVariantDom 将变体注入按钮的 Figma ref action 解析为字符串 DOM id
+  // HIGH-3 + LOW-1: attachLocaleVariantDom 将变体注入按钮的 Figma ref action 解析为字符串 DOM id，并同步 open-link url 到 config.links
   const instance = { id: 'INST-MODAL', name: 'grp/弹窗操作', type: 'INSTANCE', role: 'grp', scope: 'page', componentId: 'V-CN', box: { x: 0, y: 0, w: 400, h: 80 } };
   const inv = {
     fileKey: 'TESTFILEKEY',
@@ -384,6 +393,12 @@ test('review1 回归（HIGH-3/HIGH-4/MEDIUM-2）：ref 动作解析为 DOM id、
                 action: { type: 'open-modal', targets: [{ id: 'MODAL-NEXT', scope: 'page' }], langTargets: { en: { id: 'MODAL-NEXT-EN', scope: 'page' } } },
               },
               { id: 'EN-OPEN-T', parentId: 'EN-OPEN', type: 'TEXT', characters: 'Continue', box: { x: 20, y: 18, w: 100, h: 24 } },
+              {
+                id: 'EN-LINK', parentId: 'V-EN', name: 'btn/外链', type: 'FRAME', role: 'btn', visible: true,
+                box: { x: 150, y: 10, w: 120, h: 40 },
+                action: { type: 'open-link', key: 'help-link', url: 'https://example.invalid/help' },
+              },
+              { id: 'EN-LINK-T', parentId: 'EN-LINK', type: 'TEXT', characters: 'Help', box: { x: 160, y: 18, w: 100, h: 24 } },
             ],
           },
         ],
@@ -409,12 +424,13 @@ test('review1 回归（HIGH-3/HIGH-4/MEDIUM-2）：ref 动作解析为 DOM id、
     precomputedPlans: precomputed,
   });
   const parsedCfg = parseConfig(attached.configSource);
-  const btnDomId = precomputed[0].additions[0].domId;
+  const btnDomId = precomputed[0].additions.find((item) => item.sourceId === 'EN-OPEN').domId;
   assert.deepEqual(parsedCfg.actions[btnDomId].targets, ['modal-next-dom']);
   assert.equal(parsedCfg.actions[btnDomId].langTargets.en, 'modal-next-en-dom');
+  assert.equal(parsedCfg.links['help-link'], 'https://example.invalid/help', 'open-link 动作须同步写入 config.links');
 
-  // HIGH-4: mobile fix/顶部导航栏具 on/off 变体的 dropmenu 由 variantForeignDropmenus 统一接管，不双份注入
-  const navInst = { id: 'INST-NAV', name: 'fix/顶部导航栏', type: 'INSTANCE', role: 'fix', scope: 'page', componentId: 'NAV-CN', box: { x: 0, y: 0, w: 390, h: 64 } };
+  // HIGH-4 + LOW-2: mobile fix/顶部导航栏具 on/off 变体的 dropmenu 由 variantForeignDropmenus 接管且全局恰好 1 份
+  const navInst = { id: 'INST-NAV', name: 'fix/顶部导航栏', type: 'INSTANCE', role: 'fix', scope: 'page', status: 'determined', visible: true, designVisible: true, componentId: 'NAV-CN', box: { x: 0, y: 0, w: 390, h: 64 } };
   const navInv = {
     fileKey: 'TESTFILEKEY',
     nodes: [navInst],
@@ -425,12 +441,12 @@ test('review1 回归（HIGH-3/HIGH-4/MEDIUM-2）：ref 动作解析为 DOM id、
           id: 'SET-NAV', name: 'fix/顶部导航栏',
           componentPropertyDefinitions: { lang: { type: 'VARIANT', variantOptions: ['cn', 'en'] } },
           variants: [
-            { id: 'NAV-CN', name: 'lang=cn', componentProperties: { lang: { value: 'cn' } }, nodes: [{ id: 'NAV-CN', type: 'COMPONENT', box: { x: 0, y: 0, w: 390, h: 64 } }] },
+            { id: 'NAV-CN', name: 'lang=cn', componentProperties: { lang: { value: 'cn' } }, nodes: [{ id: 'NAV-CN', type: 'COMPONENT', visible: true, designVisible: true, box: { x: 0, y: 0, w: 390, h: 64 } }] },
             {
               id: 'NAV-EN', name: 'lang=en', componentProperties: { lang: { value: 'en' } },
               nodes: [
-                { id: 'NAV-EN', type: 'COMPONENT', box: { x: 0, y: 0, w: 390, h: 64 } },
-                { id: 'DM-EN', parentId: 'NAV-EN', name: 'dropmenu/语言', role: 'dropmenu', type: 'INSTANCE', visible: true, box: { x: 300, y: 12, w: 70, h: 40 } },
+                { id: 'NAV-EN', type: 'COMPONENT', visible: true, designVisible: true, box: { x: 0, y: 0, w: 390, h: 64 } },
+                { id: 'DM-EN', parentId: 'NAV-EN', scope: 'component-set:SET-NAV', name: 'dropmenu/语言', role: 'dropmenu', type: 'INSTANCE', visible: true, designVisible: true, box: { x: 300, y: 12, w: 70, h: 40 } },
               ],
             },
           ],
@@ -438,16 +454,19 @@ test('review1 回归（HIGH-3/HIGH-4/MEDIUM-2）：ref 动作解析为 DOM id、
         {
           id: 'SET-DM', name: 'dropmenu/语言',
           variants: [
-            { id: 'DM-OFF', name: 'state=off', componentProperties: { state: { value: 'off' } }, nodes: [{ id: 'DM-OFF', type: 'COMPONENT', box: { x: 0, y: 0, w: 70, h: 40 } }] },
-            { id: 'DM-ON', name: 'state=on', componentProperties: { state: { value: 'on' } }, nodes: [{ id: 'DM-ON', type: 'COMPONENT', box: { x: 0, y: 0, w: 70, h: 120 } }] },
+            { id: 'DM-OFF', name: 'state=off', componentProperties: { state: { value: 'off' } }, nodes: [{ id: 'DM-OFF', type: 'COMPONENT', visible: true, designVisible: true, box: { x: 0, y: 0, w: 70, h: 40 } }] },
+            { id: 'DM-ON', name: 'state=on', componentProperties: { state: { value: 'on' } }, nodes: [{ id: 'DM-ON', type: 'COMPONENT', visible: true, designVisible: true, box: { x: 0, y: 0, w: 70, h: 120 } }] },
           ],
         },
       ],
     },
   };
   const navPlan = planLocaleVariantDom({ end: 'mobile', lang: 'en', baseLanguage: 'cn', inventory: navInv, byId: new Map([[navInst.id, navInst]]) });
+  const foreignDropmenus = variantForeignDropmenus({ inventory: navInv, baseLanguage: 'cn' });
   assert.equal(navPlan.additions.some((item) => item.sourceId === 'DM-EN'), false, 'mobile on/off dropmenu 不得与 variantForeignDropmenus 双份注入');
   assert.equal(navPlan.records.some((rec) => rec.kind === 'language-menu-delegated-to-foreign-nodes'), true);
+  assert.equal(foreignDropmenus.length, 1, 'foreign 通道必须实际接管且全局恰好 1 份');
+  assert.deepEqual(foreignDropmenus[0].langs, ['en']);
 
   // MEDIUM-2: >400 行多工作表表头识别 + 非法 sheet / 非法 rowMeta key 显式拦截
   const bigSheet1 = [['简中', '英语'], ...Array.from({ length: 410 }, (_, i) => [`文案${i}`, `Copy ${i}`])];

@@ -788,7 +788,16 @@ export function attachLocaleVariantDom({ html, configSource, locale, b3, meta, l
   if (hasActions || hasLinks) {
     const config = parseConfig(configSource);
     config.language = locale.tag;
-    if (hasActions) config.actions = { ...(config.actions ?? {}), ...rendered.actions };
+    if (hasActions) {
+      config.actions = { ...(config.actions ?? {}), ...rendered.actions };
+      const extraLinks = {};
+      for (const action of Object.values(rendered.actions)) {
+        if (action?.type === 'open-link' && typeof action.key === 'string' && action.key && typeof action.url === 'string' && action.url.trim()) {
+          extraLinks[action.key] = action.url.trim();
+        }
+      }
+      if (Object.keys(extraLinks).length) config.links = { ...(config.links ?? {}), ...extraLinks };
+    }
     if (hasLinks) config.variantLinks = { ...(config.variantLinks ?? {}), ...rendered.variantLinks };
     configOut = serializeConfig(config);
   }
