@@ -696,6 +696,38 @@ export async function measureLocale(browser, root, locale, meta, capture) {
             const relevant = audited.violations.filter((item) => ['orphan', 'kr-word-split', 'atomic-token-split'].includes(item.type));
             if (relevant.length) fact.lineBreakViolations = relevant;
           }
+          // 注入文本（变体/外语专属）也纳入断行核验：当前视口/scope 下可见注入节点一并检。
+          const injectedSelectors = await page.evaluate((scopeId) => {
+            const scope = scopeId ? document.getElementById(scopeId) : document;
+            if (!scope) return [];
+            const nodes = [...scope.querySelectorAll(
+              '[data-lang-variant-node].copy, [data-foreign-lang-node].copy, .copy.variant-injected, .copy.foreign-injected, .copy.foreign-dyn')];
+            const out = [];
+            const seen = new Set();
+            for (const el of nodes) {
+              if (!el.id || seen.has(el.id)) continue;
+              if (!el.getClientRects().length || el.closest('[hidden],[inert]')) continue;
+              if (scopeId && !scope.contains(el)) continue;
+              seen.add(el.id);
+              out.push('#' + CSS.escape(el.id));
+            }
+            return out;
+          }, scopeId);
+          const injectedLineBreakViolations = [];
+          for (const selector of injectedSelectors) {
+            const audited = await auditRenderedLineBreaks(page, {
+              selectors: [selector],
+              lang: locale.tag ?? locale.lang ?? '',
+              ignoreOverflow: true,
+            });
+            const relevant = audited.violations.filter((item) => ['kr-word-split', 'atomic-token-split'].includes(item.type));
+            if (relevant.length) injectedLineBreakViolations.push(...relevant);
+          }
+          if (injectedLineBreakViolations.length) {
+            locale.lists = locale.lists ?? {};
+            locale.lists.injectedLineBreakViolations = [
+              ...(locale.lists.injectedLineBreakViolations ?? []), ...injectedLineBreakViolations];
+          }
           const pendingFontRows = [];
           for (const fact of facts) {
             if (fact.untranslated === true) continue;
@@ -707,7 +739,8 @@ export async function measureLocale(browser, root, locale, meta, capture) {
             const proofs = await verifyLocaleFontRows(page, context, pendingFontRows.map((item) => item.row));
             for (const [index, item] of pendingFontRows.entries()) fontProofCache.set(item.key, proofs[index]);
           }
-          results.push({ end, width, height, state, rows:facts });
+          results.push({ end, width, height, state, rows:facts,
+            ...(injectedLineBreakViolations.length ? { injectedLineBreakViolations } : {}) });
         };
         const ids = await device.locator('[data-screen]').evaluateAll((nodes) => nodes.map((node) => node.id));
         for (const [index, id] of ids.entries()) {

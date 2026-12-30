@@ -22,20 +22,21 @@ export const SLOT_KIND = Object.freeze({
 
 const SLOT_KINDS = new Set(Object.values(SLOT_KIND));
 const HARD_SINGLE_LINE_NAME = /(?:^|\/)(?:btn|button|badge|tag|pill|nav|tab)(?:\/|$)/i;
-const UNBOUNDED_WRAP_NAME = /(?:^|\/)(?:desc|description|body|note|intro|summary|caption)(?:\/|$)/i;
+const UNBOUNDED_WRAP_NAME = /(?:^|\/)(?:desc|description|body|note|intro|summary|caption)(?:\/|$)|(?:说明|說明|描述|正文|备注|備註|简介|簡介|摘要)/i;
 
 export function classifyTypographySlot(row) {
   const declared = row?.slotKind;
   if (typeof declared === 'string' && SLOT_KINDS.has(declared)) return declared;
+  const rawName = String(row?.name || '').replace(/@[^/\s]*/g, '').trim();
   if (row?.rotated === true || row?.insideBtn === true || row?.hardSingleLine === true || row?.singleLine === true
     || ['btn', 'nav', 'tab'].includes(row?.role) || row?.parentRole === 'nav'
-    || HARD_SINGLE_LINE_NAME.test(row?.name || '')) {
+    || HARD_SINGLE_LINE_NAME.test(rawName)) {
     return SLOT_KIND.HARD_SINGLE_LINE;
   }
   if (row?.unboundedHeight === true || row?.layoutSizingVertical === 'HUG'
     || row?.fontGeometry?.autoResize === 'HEIGHT' || row?.autoResize === 'HEIGHT'
     || (row?.descriptionSlot === true && row?.ceiling?.h == null && row?.maxLines == null)
-    || UNBOUNDED_WRAP_NAME.test(row?.name || '')) {
+    || UNBOUNDED_WRAP_NAME.test(rawName)) {
     return SLOT_KIND.UNBOUNDED_WRAP;
   }
   return SLOT_KIND.STANDARD;

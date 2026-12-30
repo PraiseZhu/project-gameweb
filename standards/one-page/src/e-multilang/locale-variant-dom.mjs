@@ -642,7 +642,8 @@ export function renderVariantFragments(plan, tag) {
       }
       for (const text of item.texts ?? []) {
         // 按钮内注入文本 nowrap（2026-12-17 Lead (c) 裁定第 6 条）；其他注入文本保持 pre-wrap。
-        const extras = [item.insideBtn ? 'white-space:nowrap' : 'white-space:pre-wrap', 'overflow-wrap:normal', 'word-break:normal'];
+        const wordBreak = /^(?:ko|kr)(?:-|$)/i.test(String(tag || '')) ? 'keep-all' : 'normal';
+        const extras = [item.insideBtn ? 'white-space:nowrap' : 'white-space:pre-wrap', 'overflow-wrap:normal', 'word-break:' + wordBreak];
         if (text.align === 'CENTER') extras.push('text-align:center');
         else if (text.align === 'RIGHT') extras.push('text-align:right');
         if (Number.isFinite(text.lineHeightPercent)) extras.push('line-height:' + (text.lineHeightPercent / 100).toFixed(4));

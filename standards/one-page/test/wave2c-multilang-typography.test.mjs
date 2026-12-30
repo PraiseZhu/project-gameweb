@@ -10,6 +10,8 @@ import { buildCopyShortenList, COPY_SHORTEN_SCHEMA, READABLE_FONT_FLOOR_PX } fro
 import { classifyTypographySlot, fitGroup, fitGroups, localeSelector, minimumScale, SLOT_KIND } from '../src/e-multilang/locale-css-fit.mjs';
 import { assertBrowserObservationsClean, planAdjustments, resolveDesignContracts } from '../src/e-multilang/e-build.mjs';
 import { prepareLocale } from '../src/e-multilang/locale-html.mjs';
+import { renderVariantFragments } from '../src/e-multilang/locale-variant-dom.mjs';
+import { planForeignNodes } from '../src/e-multilang/locale-foreign-nodes.mjs';
 import { measureLocale, verifyLocaleFontRows } from '../src/e-multilang/e-check.mjs';
 import { PACK_FILES, endFile } from '../src/handoff-check.mjs';
 import { projectLocaleMeta } from '../src/e-multilang/overlay-proof.mjs';
@@ -53,6 +55,10 @@ test('SC-C1：槽位分流、可读底线与改短清单复用 b-copy-shorten', 
   assert.equal(classifyTypographySlot({ layoutSizingVertical: 'HUG' }), SLOT_KIND.UNBOUNDED_WRAP);
   assert.equal(classifyTypographySlot({ name: 'desc/说明' }), SLOT_KIND.UNBOUNDED_WRAP);
   assert.equal(classifyTypographySlot({ role: 'copy', name: '标题' }), SLOT_KIND.STANDARD);
+  assert.equal(classifyTypographySlot({ name: '说明正文@align=v-center' }), SLOT_KIND.UNBOUNDED_WRAP);
+  assert.equal(classifyTypographySlot({ name: 'copy/说明正文' }), SLOT_KIND.UNBOUNDED_WRAP);
+  assert.equal(classifyTypographySlot({ name: 'description@align=v-center' }), SLOT_KIND.UNBOUNDED_WRAP);
+  assert.equal(classifyTypographySlot({ name: 'nav/主菜单@align=v-center' }), SLOT_KIND.HARD_SINGLE_LINE);
   assert.equal(readableFloorPxForEnd('mobile'), 10);
   assert.equal(readableFloorPxForEnd('desktop'), 12);
   assert.equal(readableFloorPxForEnd('pc'), 12);
@@ -1151,6 +1157,68 @@ test('SC-C4 Chromium：四语 2~3 行语义断行、韩语 keep-all、不间断�
       const clean = await auditRenderedLineBreaks(page, { selectors: ['#zh', '#en'], lang: 'en' });
       assert.equal(clean.ok, true, JSON.stringify(clean.violations));
       assert.doesNotThrow(() => assertRenderedLineBreaksClean(clean));
+    } finally { await browser.close(); }
+  });
+
+test('SC-C4 Chromium：韩语变体/外语注入文本规则输出 keep-all，窄容器 0 kr-word-split',
+  { skip: skipWithoutPlaywright() }, async () => {
+    const koreanText = '별빛이 산과 강을 비춘다';
+    const vplan = {
+      additions: [{
+        domId: 'v-wrap', sourceId: 'S1', lang: 'ko', slotId: 'slot', interaction: 'none', imagePlan: null,
+        layout: { marginLeftRem: 0, marginTopRem: 0, widthRem: 1, heightRem: 0.3 },
+        texts: [{ domId: 'v-text', layout: { marginLeftRem: 0, marginTopRem: 0, widthRem: 1, heightRem: 0.3 }, text: koreanText, insideBtn: false }],
+        text: '',
+      }],
+      kept: [], absent: [], variantLinks: {},
+    };
+    const variantRendered = renderVariantFragments(vplan, 'ko');
+    const variantRule = variantRendered.rules.find((rule) => rule.includes('#v-text') && rule.includes('word-break:'));
+    assert.ok(variantRule && variantRule.includes('word-break:keep-all'), variantRule);
+
+    const secNode = { id: 'sec1', scope: 'page', role: 'sec', status: 'determined', pageBox: { x: 0, y: 0, w: 1000, h: 1000 }, ancestorIds: [] };
+    const grp = { id: 'fg', name: 'grp/说明@lang=ko', type: 'FRAME', role: 'grp', langs: ['ko'], status: 'determined', scope: 'page',
+      parentId: 'sec1', ancestorIds: ['sec1'], pageBox: { x: 100, y: 100, w: 120, h: 60 }, box: { x: 100, y: 100, w: 120, h: 60 } };
+    const txt = { id: 'ft', name: 'copy/说明', type: 'TEXT', role: 'copy', status: 'determined', scope: 'page',
+      parentId: 'fg', ancestorIds: ['fg', 'sec1'], pageBox: { x: 100, y: 100, w: 120, h: 60 }, box: { x: 100, y: 100, w: 120, h: 60 },
+      text: { characters: koreanText, fontSize: 20, color: { r: 0, g: 0, b: 0, a: 1 } } };
+    const inventory = { nodes: [secNode, grp, txt], relations: [], attachments: {} };
+    const meta = { ends: ['pc'], baseLanguage: 'cn', nodes: [{ end: 'pc', role: 'sec', nodeId: 'sec1', domId: 'sec1-dom', scope: 'page', designBox: { x: 0, y: 0, w: 1000, h: 1000 } }] };
+    const foreignPlan = planForeignNodes({
+      end: 'pc', lang: 'ko', baseLanguage: 'cn', languages: ['cn', 'ko'], inventory, meta,
+      obligations: null, translations: { matched: [], pending: [] }, fileKey: 'F', fontFamily: null, tag: 'ko',
+    });
+    const foreignTextRule = foreignPlan.rules.find((rule) => rule.includes('data-foreign') || rule.includes('word-break:'));
+    const keepAllRule = foreignPlan.rules.find((rule) => rule.includes('word-break:'));
+    assert.ok(keepAllRule && keepAllRule.includes('word-break:keep-all'), JSON.stringify(foreignPlan.rules));
+    void foreignTextRule;
+    const foreignSpanMatch = /<span class="copy foreign-injected" id="([^"]+)"[^>]*>([^<]*)<\/span>/.exec(foreignPlan.fragments[0]?.html ?? '');
+    assert.ok(foreignSpanMatch, JSON.stringify(foreignPlan.fragments));
+    const foreignId = foreignSpanMatch[1];
+    const foreignRule = foreignPlan.rules.find((rule) => rule.includes('#' + foreignId + '{') && rule.includes('word-break:'));
+    assert.ok(foreignRule && foreignRule.includes('word-break:keep-all'), foreignRule);
+
+    const { browser } = await launchChromium();
+    try {
+      const page = await browser.newPage({ viewport: { width: 800, height: 400 } });
+      await page.setContent(`<!doctype html><html lang="ko"><head><style>
+        body{margin:0}
+        .box{position:static!important;display:block!important;font-family:"Malgun Gothic",Arial,sans-serif;font-size:16px!important;line-height:24px;width:70px!important;height:auto!important;margin:8px 0;white-space:pre-wrap;overflow-wrap:normal}
+        #v-text{position:static!important;display:block!important;font-family:"Malgun Gothic",Arial,sans-serif;font-size:16px!important;line-height:24px;width:70px!important;height:auto!important;margin:8px 0}
+        #${foreignId}{position:static!important;display:block!important;font-family:"Malgun Gothic",Arial,sans-serif;font-size:16px!important;line-height:24px;width:70px!important;height:auto!important;margin:8px 0}
+        ${variantRendered.rules.join('\n')}
+        ${foreignPlan.rules.join('\n')}
+      </style></head><body>
+        <span class="copy variant-injected box" id="v-text">${koreanText}</span>
+        <span class="copy foreign-injected box" id="${foreignId}">${koreanText}</span>
+      </body></html>`);
+      const audited = await auditRenderedLineBreaks(page, {
+        selectors: ['#v-text', '#' + foreignId],
+        lang: 'ko', orphanRatio: 0.01, ignoreOverflow: true,
+      });
+      assert.equal(audited.violations.some((item) => item.type === 'kr-word-split'), false, JSON.stringify(audited.violations));
+      assert.ok(audited.results.every((item) => item.krWordSplit === false));
+      assert.ok(audited.results.every((item) => item.lineCount >= 2), JSON.stringify(audited.results));
     } finally { await browser.close(); }
   });
 

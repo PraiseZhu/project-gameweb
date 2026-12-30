@@ -387,7 +387,7 @@ function nodePaint(node, fixUnit) {
   return { imageNeeded, hasPaint: imageNeeded || css.length > 0, css: css.join(';') };
 }
 
-function textStyle(node, fixUnit, fontFamily) {
+function textStyle(node, fixUnit, fontFamily, lang = null) {
   const parts = [];
   const text = node.text ?? {};
   if (Number.isFinite(text.fontSize)) parts.push('font-size:' + cssLen(text.fontSize, fixUnit));
@@ -404,7 +404,8 @@ function textStyle(node, fixUnit, fontFamily) {
   else if (text.align === 'JUSTIFIED') parts.push('text-align:justify');
   if (text.vAlign === 'CENTER') parts.push('display:flex;flex-direction:column;justify-content:center');
   else if (text.vAlign === 'BOTTOM') parts.push('display:flex;flex-direction:column;justify-content:flex-end');
-  parts.push('white-space:pre-wrap;overflow-wrap:normal;word-break:normal;pointer-events:none');
+  const wordBreak = /^(?:ko|kr)(?:-|$)/i.test(String(lang || '')) ? 'keep-all' : 'normal';
+  parts.push('white-space:pre-wrap;overflow-wrap:normal;word-break:' + wordBreak + ';pointer-events:none');
   return parts.join(';');
 }
 
@@ -623,7 +624,7 @@ function renderSubtree({ root, nodes, containerId, originBox, ctx, ownerNode, va
     if (!box) return '';
     const id = subDomId(parentDomId, node);
     const text = translate(node);
-    rules.push(rectRule(ctx.tag, id, box, origin, ctx.fixUnit, textStyle(node, ctx.fixUnit, ctx.fontFamily)));
+    rules.push(rectRule(ctx.tag, id, box, origin, ctx.fixUnit, textStyle(node, ctx.fixUnit, ctx.fontFamily, ctx.lang ?? ctx.tag)));
     return `<span class="copy foreign-injected" id="${id}" data-foreign-text-node="${esc(node.id)}">${esc(text)}</span>`;
   };
 
@@ -655,7 +656,7 @@ function renderSubtree({ root, nodes, containerId, originBox, ctx, ownerNode, va
         const descendantsText = index.allVisible().filter((item) => (item.ancestorIds ?? []).includes(node.id)
           && (item.type === 'TEXT' || item.role === 'copy')).map((item) => translate(item)).join(' ');
         const value = descendantsText || translate(node);
-        const style = textStyle(node, ctx.fixUnit, ctx.fontFamily);
+        const style = textStyle(node, ctx.fixUnit, ctx.fontFamily, ctx.lang ?? ctx.tag);
         rules.push(rectRule(ctx.tag, id, box, origin, ctx.fixUnit, style));
         html += `<span class="copy foreign-injected foreign-dyn" id="${id}" data-foreign-dyn-node="${esc(node.id)}">${esc(value)}</span>`;
         continue;
@@ -803,7 +804,7 @@ function renderDropmenu({ dropmenuNode, attrNodeId, name, langs, label, box, hos
         const tbox = boxOf(item);
         if (!tbox) return '';
         const tid = subDomId(toggleId, item);
-        offRender.rules.push(rectRule(tag, tid, tbox, offBox, host.fixUnit, textStyle(item, host.fixUnit, fontFamily)));
+        offRender.rules.push(rectRule(tag, tid, tbox, offBox, host.fixUnit, textStyle(item, host.fixUnit, fontFamily, lang)));
         return `<span class="copy foreign-injected" id="${tid}" data-foreign-text-node="${esc(item.id)}">${esc(translate(item))}</span>`;
       }).join('');
   }
@@ -814,7 +815,7 @@ function renderDropmenu({ dropmenuNode, attrNodeId, name, langs, label, box, hos
           const tbox = boxOf(item);
           if (!tbox) return '';
           const tid = subDomId(panelId, item);
-          rules.push(rectRule(tag, tid, tbox, panelBox, host.fixUnit, textStyle(item, host.fixUnit, fontFamily)));
+          rules.push(rectRule(tag, tid, tbox, panelBox, host.fixUnit, textStyle(item, host.fixUnit, fontFamily, lang)));
           return `<span class="copy foreign-injected" id="${tid}" data-foreign-text-node="${esc(item.id)}">${esc(translate(item))}</span>`;
         }).join(''), rules: [], optionActions: [] }
     : renderSubtree({ root: on.root, nodes: on.nodes, containerId: panelId, originBox: panelBox,
@@ -927,7 +928,7 @@ export function planForeignNodes({
               const tbox = boxOf(item);
               if (!tbox) return '';
               const tid = subDomId(domId, item);
-              rules.push(rectRule(tag, tid, tbox, box, host.fixUnit, textStyle(item, host.fixUnit, fontFamily)));
+              rules.push(rectRule(tag, tid, tbox, box, host.fixUnit, textStyle(item, host.fixUnit, fontFamily, lang)));
               return `<span class="copy foreign-injected" id="${tid}" data-foreign-text-node="${esc(item.id)}">${esc(translate(item))}</span>`;
             }).join('');
         render = { html: inner, rules: [], optionActions: [] };
