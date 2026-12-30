@@ -253,6 +253,113 @@ export function sideFix(node, section, children = []) {
   return side;
 }
 
+export const SIDE_RAIL_MIN_GAP_PX = 16;
+
+export function groupSideFixes(section, children = [], collectChildren = () => []) {
+  const groups = { left: [], right: [] };
+  for (const child of children) {
+    const kids = typeof collectChildren === 'function' ? collectChildren(child) : [];
+    const side = sideFix(child, section, kids);
+    if (!side || !child.parentBox) continue;
+    groups[side].push(child);
+  }
+  for (const side of ['left', 'right']) {
+    groups[side].sort((a, b) => (a.parentBox.y - b.parentBox.y) || (a.parentBox.x - b.parentBox.x));
+  }
+  return groups;
+}
+
+const SIDE_SAFE_CSS = '100dvh - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px)';
+
+function packedDesignBottom(boxes = []) {
+  let bottom = 0;
+  for (let index = 0; index < boxes.length; index += 1) {
+    const y = Math.max(boxes[index]?.y ?? 0, 0);
+    const h = Math.max(boxes[index]?.h ?? 0, 0);
+    const top = index === 0 ? y : Math.max(y, bottom);
+    bottom = top + h;
+  }
+  return Math.max(bottom, 0.01);
+}
+
+export function sideGroupFixUnitCss(boxes = []) {
+  if (!boxes.length) return 'var(--social-unit)';
+  if (boxes.length === 1) {
+    return 'min(var(--social-unit),calc((' + SIDE_SAFE_CSS + ') / ' + Math.max((boxes[0].h ?? 0) / 200, 0.01) + '))';
+  }
+  const gaps = boxes.length - 1;
+  const spanRem = Math.max(packedDesignBottom(boxes) / 200, 0.01);
+  return 'min(var(--social-unit),calc((' + SIDE_SAFE_CSS + ' - ' + (gaps * SIDE_RAIL_MIN_GAP_PX) + 'px) / ' + spanRem + '))';
+}
+
+function sideHeightCss(box) {
+  return 'calc(' + (Math.max(box?.h ?? 0, 0) / 200) + ' * var(--fix-unit))';
+}
+
+function sideDesignTopCss(box, stageH) {
+  const y = Math.max(box?.y ?? 0, 0);
+  if (stageH > 0) return 'calc(' + (y / stageH) + ' * (' + SIDE_SAFE_CSS + '))';
+  return 'calc(' + (y / 200) + ' * var(--fix-unit))';
+}
+
+function sideRemainingCss(boxes, from) {
+  const parts = [];
+  for (let index = from; index < boxes.length; index += 1) {
+    parts.push(sideHeightCss(boxes[index]));
+    if (index < boxes.length - 1) parts.push(SIDE_RAIL_MIN_GAP_PX + 'px');
+  }
+  return parts.length ? parts.join(' + ') : '0px';
+}
+
+function sideActualTopCss(boxes, index, stageH) {
+  const design = sideDesignTopCss(boxes[index], stageH);
+  const minTop = index === 0
+    ? '0px'
+    : 'calc(' + sideActualTopCss(boxes, index - 1, stageH) + ' + ' + sideHeightCss(boxes[index - 1]) + ' + ' + SIDE_RAIL_MIN_GAP_PX + 'px)';
+  return 'max(' + minTop + ',min(' + design + ',calc(' + SIDE_SAFE_CSS + ' - (' + sideRemainingCss(boxes, index) + '))))';
+}
+
+export function sideGroupTopCss(boxes = [], index = 0, { stageH } = {}) {
+  if (!boxes.length || index < 0 || index >= boxes.length) return '';
+  return 'top:' + sideActualTopCss(boxes, index, stageH) + ';transform:none;';
+}
+
+export function planSideGroupRects(boxes = [], {
+  viewportH, socialUnitPx, safe = 0, gapPx = SIDE_RAIL_MIN_GAP_PX, stageH,
+} = {}) {
+  const sorted = [...boxes].sort((a, b) => (a.y - b.y) || (a.x - b.x));
+  if (!sorted.length) return { unit: socialUnitPx ?? 0, rects: [] };
+  const gaps = Math.max(sorted.length - 1, 0);
+  const spanRem = Math.max(packedDesignBottom(sorted) / 200, 0.01);
+  const available = Math.max((viewportH ?? 0) - safe, 0.01);
+  const unitFromSpan = Math.max(available - gaps * gapPx, 0.01) / spanRem;
+  const unit = Math.min(socialUnitPx ?? unitFromSpan, unitFromSpan);
+  const scale = unit / 200;
+  const stage = stageH > 0 ? stageH : 0;
+  const rects = [];
+  for (let index = 0; index < sorted.length; index += 1) {
+    const box = sorted[index];
+    const height = Math.max(box.h, 0) * scale;
+    const remain = sorted.slice(index).reduce((total, item) => total + Math.max(item.h, 0) * scale, 0)
+      + Math.max(sorted.length - 1 - index, 0) * gapPx;
+    const minTop = index === 0 ? 0 : rects[index - 1].bottom + gapPx;
+    const designTop = stage > 0 ? (Math.max(box.y, 0) / stage) * available : Math.max(box.y, 0) * scale;
+    const maxTop = available - remain;
+    const top = Math.max(minTop, Math.min(designTop, maxTop));
+    const width = Math.max(box.w, 0) * scale;
+    const stageW = box.stageW ?? 0;
+    const right = box.side === 'right';
+    const edge = right ? (stageW - box.x - box.w) * scale : box.x * scale;
+    rects.push({
+      id: box.id, side: box.side, top, height, width,
+      left: right ? null : edge, rightInset: right ? edge : null,
+      bottom: top + height, unit, designInset: right ? (stageW - box.x - box.w) : box.x,
+      designW: box.w, designH: box.h,
+    });
+  }
+  return { unit, rects };
+}
+
 export function planScreenLayers(children = []) {
   const kindOf = (child) => {
     if (child?.part === 'foreground' && child?.layer === 'top') return 'top';
