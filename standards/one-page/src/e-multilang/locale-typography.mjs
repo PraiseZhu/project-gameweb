@@ -356,6 +356,54 @@ export function applySemanticCopyPreparation(text, { lang = 'en', supportedChars
   return protectAtomicTokens(normalized, { supportedChars });
 }
 
+const RAW_ATOMIC_TOKEN_PATTERNS = [
+  { kind: 'times', pattern: /(\u00D7)\s*(\d+)/g },
+  { kind: 'times', pattern: /(^|[^\p{L}\p{N}])([xX]\s+\d+)/gu, offset: 1 },
+  { kind: 'date', pattern: new RegExp('\\b(?:' + MONTHS + ')[ \\t]+\\d{1,2}(?![A-Za-z0-9])', 'g') },
+  { kind: 'iso', pattern: /\b\d{4}-\d{2}-\d{2}\b/g },
+  { kind: 'hyphen', pattern: /\b([A-Za-z][A-Za-z0-9]*)-([A-Za-z0-9]+)\b/g, hyphen: true },
+  { kind: 'unit', pattern: /(?:\d+(?:\.\d+)?)[ \t]+(?:%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])(?=$|[^A-Za-z0-9_])/g },
+];
+
+export function extractAtomicTokenRanges(text) {
+  const source = String(text ?? '');
+  const ranges = [];
+  for (const def of RAW_ATOMIC_TOKEN_PATTERNS) {
+    def.pattern.lastIndex = 0;
+    for (const match of source.matchAll(def.pattern)) {
+      if (def.hyphen && !isAtomicHyphenPair(match[1], match[2])) continue;
+      const raw = match[0];
+      const start = match.index + (def.offset ?? 0);
+      const end = match.index + raw.length;
+      if (end <= start) continue;
+      ranges.push({ start, end, kind: def.kind });
+    }
+  }
+  ranges.sort((a, b) => a.start - b.start || b.end - a.end);
+  const out = [];
+  let cursor = 0;
+  for (const range of ranges) {
+    if (range.start < cursor) continue;
+    out.push(range);
+    cursor = range.end;
+  }
+  return out;
+}
+
+export function wrapAtomicTokensHtml(escapedText) {
+  const text = String(escapedText ?? '');
+  const ranges = extractAtomicTokenRanges(text);
+  if (!ranges.length) return text;
+  let out = '';
+  let pos = 0;
+  for (const range of ranges) {
+    out += text.slice(pos, range.start);
+    out += '<span data-atomic-token style="white-space:nowrap">' + text.slice(range.start, range.end) + '</span>';
+    pos = range.end;
+  }
+  return out + text.slice(pos);
+}
+
 const ATOMIC_PATTERNS = [
   { pattern: new RegExp('(?:^|[^\\p{L}\\p{N}])[\\u00D7xX][\\s\\u2060]*\\d+', 'gu') },
   { pattern: new RegExp(ATOMIC_DATE_PATTERN_SOURCE, 'g') },
@@ -506,10 +554,24 @@ export function enrichLocaleRowsTypography(locale, { meta = null, designContract
           if (covered) supportedChars.add(ch);
         }
       }
-      const prepared = applySemanticCopyPreparation(row.text, {
-        lang: locale.tag ?? locale.lang ?? '',
-        supportedChars,
-      });
+      const textLang = locale.tag ?? locale.lang ?? '';
+      const normalizedText = normalizeEnglishQuotesText(row.text, { lang: textLang });
+      const atomicRanges = extractAtomicTokenRanges(normalizedText);
+      const lacksNbsp = supportedChars != null && !supportedChars.has('\u00A0');
+      const hasSpaceToken = atomicRanges.some((range) => /[ \t]/.test(normalizedText.slice(range.start, range.end)));
+      const wrapAtomicTokens = Boolean(atomicRanges.length && lacksNbsp && hasSpaceToken);
+      let prepared;
+      if (wrapAtomicTokens) {
+        // 目标字体缺 NBSP / U+2011 时：row.text 保持原 ASCII 词元（不伪造 NBSP/连字符），
+        // 由 localeHtml 按 atomicTokenRanges 包裹 <span data-atomic-token style="white-space:nowrap">。
+        prepared = normalizedText;
+        row.wrapAtomicTokens = true;
+        row.atomicTokenRanges = atomicRanges;
+      } else {
+        row.wrapAtomicTokens = false;
+        delete row.atomicTokenRanges;
+        prepared = protectAtomicTokens(normalizedText, { supportedChars });
+      }
       if (prepared !== row.text) {
         row.text = prepared;
         if (resources.length) {

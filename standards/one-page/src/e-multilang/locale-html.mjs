@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { allNodesOf } from '../../../figma-naming/tool/src/inventory.mjs';
 import { endFile, PACK_FILES } from '../handoff-check.mjs';
 import { auditCopy, checkedLocale, translationIndex } from './locale-copy-audit.mjs';
-import { normalizeEnglishQuotesText } from './locale-typography.mjs';
+import { extractAtomicTokenRanges, normalizeEnglishQuotesText } from './locale-typography.mjs';
 import { missingGlyphs } from '../cmap.mjs';
 import { localeSelector, readLocaleLocks, boxCeiling } from './locale-css-fit.mjs';
 import { masterPartOf, variantCopyCeiling } from './locale-variant-fit.mjs';
@@ -808,6 +808,11 @@ export function localeRuntime(source, filterCases) {
 }
 
 export async function localeHtml(page, source, { tag, lang, rows, images, excluded = [], localizedRuntime = false, flexFrames = [] }, baseTag) {
+  const preparedRows = rows.map((row) => {
+    if (row?.wrapAtomicTokens !== true || Array.isArray(row.atomicTokenRanges)) return row;
+    const normalized = String(row.text ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    return { ...row, atomicTokenRanges: extractAtomicTokenRanges(normalized) };
+  });
   return page.evaluate(({ source, tag, lang, rows, images, excluded, localizedRuntime, baseTag, flexFrames }) => {
     const doc = new DOMParser().parseFromString(source, 'text/html');
     if (doc.documentElement.lang !== baseTag) throw new Error('基础语言标签不匹配');
@@ -851,7 +856,28 @@ export async function localeHtml(page, source, { tag, lang, rows, images, exclud
         }
         const copy = [...target.childNodes].filter((child) => child.nodeType === Node.TEXT_NODE && child.data.trim());
         if (copy.length !== 1 || normNl(copy[0].data) !== normNl(row.source)) throw new Error('成品文字已漂移：' + row.id);
-        copy[0].data = normNl(row.text);
+        if (row.wrapAtomicTokens === true && Array.isArray(row.atomicTokenRanges) && row.atomicTokenRanges.length) {
+          const value = normNl(row.text);
+          const fragment = doc.createDocumentFragment();
+          let cursor = 0;
+          for (const range of row.atomicTokenRanges) {
+            const start = Math.max(cursor, Math.min(value.length, range.start));
+            const end = Math.max(start, Math.min(value.length, range.end));
+            if (start > cursor) fragment.appendChild(doc.createTextNode(value.slice(cursor, start)));
+            if (end > start) {
+              const span = doc.createElement('span');
+              span.setAttribute('data-atomic-token', '');
+              span.setAttribute('style', 'white-space:nowrap');
+              span.textContent = value.slice(start, end);
+              fragment.appendChild(span);
+            }
+            cursor = end;
+          }
+          if (cursor < value.length) fragment.appendChild(doc.createTextNode(value.slice(cursor)));
+          copy[0].parentNode.replaceChild(fragment, copy[0]);
+        } else {
+          copy[0].data = normNl(row.text);
+        }
         if (row.untranslated) node.setAttribute('data-untranslated', '');
         // <title> 文本经 HTML 空白折叠规则处理（\r\n/\n/\t/连续空格→单个空格），
         // 永远不含换行，不能与 body 文本同一规则比——按折叠后的空白语义比较与写回。
@@ -913,7 +939,7 @@ export async function localeHtml(page, source, { tag, lang, rows, images, exclud
       }
     }
     return '<!doctype html>\n' + doc.documentElement.outerHTML + '\n';
-  }, { source, tag, lang, rows, images, excluded, localizedRuntime, baseTag, flexFrames });
+  }, { source, tag, lang, rows: preparedRows, images, excluded, localizedRuntime, baseTag, flexFrames });
 }
 
 export const DEFAULT_LANG_WHITELIST_PATH = fileURLToPath(new URL('../../config/lang-whitelist.json', import.meta.url));

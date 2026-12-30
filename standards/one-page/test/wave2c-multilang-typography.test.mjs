@@ -9,7 +9,7 @@ import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwri
 import { buildCopyShortenList, COPY_SHORTEN_SCHEMA, READABLE_FONT_FLOOR_PX } from '../src/b-copy-shorten.mjs';
 import { classifyTypographySlot, fitGroup, fitGroups, localeSelector, minimumScale, SLOT_KIND } from '../src/e-multilang/locale-css-fit.mjs';
 import { applyHardSingleNowrapRules, applyUnboundedWrapBaselineRules, assertBrowserObservationsClean, planAdjustments, resolveDesignContracts } from '../src/e-multilang/e-build.mjs';
-import { prepareLocale } from '../src/e-multilang/locale-html.mjs';
+import { localeHtml, prepareLocale } from '../src/e-multilang/locale-html.mjs';
 import { renderVariantFragments } from '../src/e-multilang/locale-variant-dom.mjs';
 import { planForeignNodes } from '../src/e-multilang/locale-foreign-nodes.mjs';
 import { measureLocale, verifyLocaleFontRows } from '../src/e-multilang/e-check.mjs';
@@ -29,6 +29,7 @@ import {
   buildVerticalCenterRules,
   classifyTypographySlot as classifyFromTypography,
   enrichLocaleRowsTypography,
+  extractAtomicTokenRanges,
   groupLockKey,
   normalizeEnglishQuotes,
   normalizeEnglishQuotesText,
@@ -37,6 +38,7 @@ import {
   renderLangWeightMapCss,
   semanticWrapCssForLang,
   validateLangWeightMapTemplate,
+  wrapAtomicTokensHtml,
 } from '../src/e-multilang/locale-typography.mjs';
 import { probeStemWidth, PROBE_GLYPHS } from '../src/c-check/stem-width-probe.mjs';
 import { assertFontsReadyZeroFallback, verifyFontsReadyZeroFallback } from '../src/c-check/font-ready-gate.mjs';
@@ -1216,73 +1218,110 @@ test('SC-C4：多轴目标字体 enrich 后主资源 coveredChars 显式含 U+20
   assert.ok(textChars.every((ch) => declared.has(ch)), 'text 中全部非空白字符均须被 resources.coveredChars 覆盖：' + textChars.filter((ch) => !declared.has(ch)).join(''));
 });
 
-test('SC-C4 Chromium：缺 U+2011 的 e-copy 字体 Model-900 保底折叠且严格 0 系统回退',
+test('SC-C4 Chromium：缺 U+2011/U+00A0 的 e-copy 字体原子词元 span 包裹 0 拆行与严格 0 系统回退',
   { skip: skipWithoutPlaywright() }, async () => {
-    const { locale, b3, meta, targetBytes } = makeQuoteLocaleFixture('Model-900');
+    const { locale, b3, meta } = makeQuoteLocaleFixture('Model-900,Jan 14,100 %');
     const row = locale.rows[0];
     enrichLocaleRowsTypography(locale, { meta, b3 });
-    const preparedModel = protectAtomicTokens('Model-900', { supportedChars: new Set() });
-    const preparedTimes = protectAtomicTokens('\u00D710', { supportedChars: new Set() });
-    assert.equal(preparedModel, 'Model\u2060-\u2060900');
-    assert.equal(preparedTimes, '\u00D7\u206010');
-    assert.ok(row.text.includes('Model\u2060-\u2060900'), row.text);
-    assert.ok(!row.text.includes('Model-900'));
-    const resource = row.targetFont.resources[0];
-    const b64 = targetBytes.toString('base64');
+    assert.equal(row.wrapAtomicTokens, true, '缺 NBSP + 带空格原子词元应触发 wrapAtomicTokens');
+    assert.equal(row.text, 'Model-900,Jan 14,100 %', 'row.text 保持原 ASCII 词元，不插入 NBSP/U+2011');
+    assert.ok(!row.text.includes('\u00A0') && !row.text.includes('\u2011'));
+    assert.ok(Array.isArray(row.atomicTokenRanges) && row.atomicTokenRanges.length === 3);
+    const wrappedModel = wrapAtomicTokensHtml('Model-900');
+    const wrappedDate = wrapAtomicTokensHtml('Jan 14');
+    const wrappedUnit = wrapAtomicTokensHtml('100 %');
+    assert.equal(wrappedModel, '<span data-atomic-token style="white-space:nowrap">Model-900</span>');
+    assert.equal(wrappedDate, '<span data-atomic-token style="white-space:nowrap">Jan 14</span>');
+    assert.equal(wrappedUnit, '<span data-atomic-token style="white-space:nowrap">100 %</span>');
+    const wrappedRow = wrapAtomicTokensHtml(row.text);
+    assert.ok(wrappedRow.includes('<span data-atomic-token style="white-space:nowrap">Model-900</span>'));
+    assert.ok(wrappedRow.includes('<span data-atomic-token style="white-space:nowrap">Jan 14</span>'));
+    assert.ok(wrappedRow.includes('<span data-atomic-token style="white-space:nowrap">100 %</span>'));
     const { browser } = await launchChromium();
     try {
-      // 1) 45px 窄容器：Model-900（\u2060-\u2060）与 ×10（×\u206010）均 0 拆行。
+      // 1) localeHtml 写回：拆分文本节点为 span 且 textContent 保持不变。
+      const htmlPage = await browser.newPage({ viewport: { width: 800, height: 600 } });
+      const source = '<!doctype html><html lang="zh-CN"><head><script src="js/config.js" defer></script></head>'
+        + '<body><p id="copy-quote">原文</p></body></html>';
+      const html = await localeHtml(htmlPage, source, {
+        tag: 'en', lang: 'en', rows: [row], images: [], excluded: [],
+        localizedRuntime: false, flexFrames: [],
+      }, 'zh-CN');
+      assert.ok(html.includes('data-atomic-token'));
+      await htmlPage.setContent(html);
+      const domFacts = await htmlPage.evaluate(() => {
+        const el = document.getElementById('copy-quote');
+        return {
+          text: el.textContent,
+          spans: [...el.querySelectorAll('[data-atomic-token]')].map((node) => ({
+            text: node.textContent, whiteSpace: getComputedStyle(node).whiteSpace,
+          })),
+        };
+      });
+      assert.equal(domFacts.text, row.text);
+      assert.equal(domFacts.spans.length, 3);
+      assert.ok(domFacts.spans.every((span) => span.whiteSpace === 'nowrap'));
+      await htmlPage.close();
+
+      // 2) 30/35/45px 窄容器：Jan 14 / 100 % / Model-900 / ×10 全部 0 拆行。
       const linePage = await browser.newPage({ viewport: { width: 800, height: 600 } });
+      const wrappedTimes = wrapAtomicTokensHtml('×10');
       await linePage.setContent(`<!doctype html><html lang="en"><head><style>
         body{margin:0}
         .narrow{font:16px/24px Arial,sans-serif;margin:4px 0;white-space:normal;word-break:normal}
         #t-model{width:45px}
         #t-times{width:45px}
+        #t-unit{width:35px}
+        #t-date{width:30px}
       </style></head><body>
-        <div id="t-model" class="narrow"></div>
-        <div id="t-times" class="narrow"></div>
+        <div id="t-model" class="narrow">${wrappedModel}</div>
+        <div id="t-times" class="narrow">${wrappedTimes}</div>
+        <div id="t-unit" class="narrow">${wrappedUnit}</div>
+        <div id="t-date" class="narrow">${wrappedDate}</div>
       </body></html>`);
-      await linePage.evaluate(({ m, t }) => {
-        document.getElementById('t-model').textContent = m;
-        document.getElementById('t-times').textContent = t;
-      }, { m: preparedModel, t: preparedTimes });
       const audit = await auditRenderedLineBreaks(linePage, {
-        selectors: ['#t-model', '#t-times'], lang: 'en', ignoreOverflow: true,
-        atomicTokens: [preparedModel, preparedTimes],
+        selectors: ['#t-model', '#t-times', '#t-unit', '#t-date'], lang: 'en', ignoreOverflow: true,
+        atomicTokens: ['Model-900', '×10', '100 %', 'Jan 14'],
       });
       assert.equal(audit.ok, true, JSON.stringify(audit.violations));
       assert.ok(audit.results.every((item) => item.atomicSplits.length === 0));
       await linePage.close();
 
-      // 2) 严格 100% 零系统回退：e-copy 自定义字体直接渲染真实 row.text。
+      // 3) 严格 0 系统回退：e-copy 字体渲染无空格原子词元 Model-900（\\u2060-\\u2060）。
+      const strictFixture = makeQuoteLocaleFixture('Model-900');
+      const strictLocale = strictFixture.locale;
+      const strictRow = strictLocale.rows[0];
+      enrichLocaleRowsTypography(strictLocale, { meta: strictFixture.meta, b3: strictFixture.b3 });
+      assert.equal(strictRow.wrapAtomicTokens, false);
+      assert.ok(strictRow.text.includes('Model\u2060-\u2060900'), strictRow.text);
+      const strictResource = strictRow.targetFont.resources[0];
+      const strictB64 = Buffer.from(readFileSync(new URL('./fixtures/fonts/e-copy-fixture.otf.base64', import.meta.url), 'utf8'), 'base64').toString('base64');
       const context = await browser.newContext({ viewport: { width: 800, height: 600 }, serviceWorkers: 'block' });
       try {
         const page = await context.newPage();
         await page.setContent(`<!doctype html><html lang="en"><head><style>
-          @font-face{font-family:${resource.alias};src:url(data:font/otf;base64,${b64}) format('opentype');font-weight:400;font-display:block}
-          #${row.id}{font-family:${resource.alias},sans-serif;font-weight:400;font-size:40px}
-        </style></head><body><p id="${row.id}">${row.text}</p></body></html>`);
+          @font-face{font-family:${strictResource.alias};src:url(data:font/otf;base64,${strictB64}) format('opentype');font-weight:400;font-display:block}
+          #${strictRow.id}{font-family:${strictResource.alias},sans-serif;font-weight:400;font-size:40px}
+        </style></head><body><p id="${strictRow.id}">${strictRow.text}</p></body></html>`);
         await page.evaluate(() => document.fonts.ready.then(() => undefined));
-        const proofs = await verifyLocaleFontRows(page, context, [row]);
+        const proofs = await verifyLocaleFontRows(page, context, [strictRow]);
         assert.equal(proofs.length, 1);
-        const readyGate = await verifyFontsReadyZeroFallback(page, { selectors: ['#' + row.id] });
-        assert.equal(readyGate.ok, true, JSON.stringify(readyGate.violations));
-
-        // 可见字符缺失反例：严格零回退仍判红。
-        const missingVisible = structuredClone(row);
-        missingVisible.text = row.text + '\u2605';
+        const gate = await verifyFontsReadyZeroFallback(page, { selectors: ['#' + strictRow.id], timeoutMs: 10000 });
+        assert.equal(gate.ok, true, JSON.stringify(gate.violations));
+        const missingVisible = structuredClone(strictRow);
+        missingVisible.text = strictRow.text + '\u2605';
         missingVisible.targetFont.resources[0].coveredChars = [...new Set([...missingVisible.targetFont.resources[0].coveredChars, '\u2605'])];
         await page.setContent(`<!doctype html><html lang="en"><head><style>
-          @font-face{font-family:${resource.alias};src:url(data:font/otf;base64,${b64}) format('opentype');font-weight:400;font-display:block}
-          #${row.id}{font-family:${resource.alias},sans-serif;font-weight:400;font-size:40px}
-        </style></head><body><p id="${row.id}">${missingVisible.text}</p></body></html>`);
+          @font-face{font-family:${strictResource.alias};src:url(data:font/otf;base64,${strictB64}) format('opentype');font-weight:400;font-display:block}
+          #${strictRow.id}{font-family:${strictResource.alias},sans-serif;font-weight:400;font-size:40px}
+        </style></head><body><p id="${strictRow.id}">${missingVisible.text}</p></body></html>`);
         await page.evaluate(() => document.fonts.ready.then(() => undefined));
         await assert.rejects(() => verifyLocaleFontRows(page, context, [missingVisible]), /系统字体回退|字形/);
       } finally { await context.close(); }
     } finally { await browser.close(); }
   });
 
-test('SC-C4 Chromium：覆盖 U+00A0 的真实字体 NBSP 绑定 0 拆行、宽度一致且严格 0 系统回退',
+test('SC-C4 Chromium：覆盖 U+00A0 的真实字体原子词元 span 0 拆行、宽度一致且严格 0 系统回退',
   { skip: skipWithoutPlaywright() }, async () => {
     const fontCandidates = [
       join(process.env.WINDIR ?? 'C:/Windows', 'Fonts', 'arial.ttf'),
@@ -1293,11 +1332,7 @@ test('SC-C4 Chromium：覆盖 U+00A0 的真实字体 NBSP 绑定 0 拆行、宽�
     for (const candidate of fontCandidates) {
       try { fontBytes = readFileSync(candidate); break; } catch { /* try next */ }
     }
-    assert.ok(fontBytes, '需要本机含 U+00A0 的真实字体用于测试');
-    const preparedDate = protectAtomicTokens('Jan 14');
-    const preparedUnit = protectAtomicTokens('100 %');
-    assert.equal(preparedDate, 'Jan\u00A014');
-    assert.equal(preparedUnit, '100\u00A0%');
+    assert.ok(fontBytes, '需要本机真实字体用于测试');
     const b64 = fontBytes.toString('base64');
     const { browser } = await launchChromium();
     try {
@@ -1308,27 +1343,33 @@ test('SC-C4 Chromium：覆盖 U+00A0 的真实字体 NBSP 绑定 0 拆行、宽�
         .narrow{font:16px/24px RealArial,sans-serif;margin:4px 0;white-space:normal;word-break:normal}
         #t-date{width:30px}
         #t-unit{width:35px}
+        #t-model{width:45px}
+        #t-times{width:45px}
         #w-plain{font:16px RealArial,sans-serif;white-space:pre}
-        #w-nbsp{font:16px RealArial,sans-serif;white-space:pre}
+        #w-wrapped{font:16px RealArial,sans-serif;white-space:pre}
       </style></head><body>
-        <div id="t-date" class="narrow">Jan\u00A014</div>
-        <div id="t-unit" class="narrow">100\u00A0%</div>
+        <div id="t-date" class="narrow">${wrapAtomicTokensHtml('Jan 14')}</div>
+        <div id="t-unit" class="narrow">${wrapAtomicTokensHtml('100 %')}</div>
+        <div id="t-model" class="narrow">${wrapAtomicTokensHtml('Model-900')}</div>
+        <div id="t-times" class="narrow">${wrapAtomicTokensHtml('×10')}</div>
         <div><span id="w-plain">Jan 14</span></div>
-        <div><span id="w-nbsp">Jan\u00A014</span></div>
+        <div><span id="w-wrapped">${wrapAtomicTokensHtml('Jan 14')}</span></div>
       </body></html>`);
       await page.evaluate(() => document.fonts.ready.then(() => undefined));
       const audit = await auditRenderedLineBreaks(page, {
-        selectors: ['#t-date', '#t-unit'], lang: 'en', ignoreOverflow: true,
-        atomicTokens: [preparedDate, preparedUnit],
+        selectors: ['#t-date', '#t-unit', '#t-model', '#t-times'], lang: 'en', ignoreOverflow: true,
+        atomicTokens: ['Jan 14', '100 %', 'Model-900', '×10'],
       });
       assert.equal(audit.ok, true, JSON.stringify(audit.violations));
       assert.ok(audit.results.every((item) => item.atomicSplits.length === 0));
       const widths = await page.evaluate(() => ({
         plain: document.getElementById('w-plain').getBoundingClientRect().width,
-        nbsp: document.getElementById('w-nbsp').getBoundingClientRect().width,
+        wrapped: document.getElementById('w-wrapped').getBoundingClientRect().width,
       }));
-      assert.ok(Math.abs(widths.plain - widths.nbsp) <= 0.5, 'NBSP 宽度应与原空格一致：' + JSON.stringify(widths));
-      const gate = await verifyFontsReadyZeroFallback(page, { selectors: ['#t-date', '#t-unit'], timeoutMs: 10000 });
+      assert.ok(Math.abs(widths.plain - widths.wrapped) <= 0.5, 'span 包裹保留原空格宽度：' + JSON.stringify(widths));
+      const gate = await verifyFontsReadyZeroFallback(page, {
+        selectors: ['#t-date', '#t-unit', '#t-model', '#t-times'], timeoutMs: 10000,
+      });
       assert.equal(gate.ok, true, JSON.stringify(gate.violations));
     } finally { await browser.close(); }
   });
@@ -1442,6 +1483,14 @@ test('SC-C4：语义断行 CSS、不间断词元绑定与语种文案预处理',
   assert.equal(protectAtomicTokens('x 10', { supportedChars: missingSupported }), 'x 10');
   assert.equal(protectAtomicTokens('Model-900 100 % Jan 14', { supportedChars: new Set(['\u00A0']) }),
     'Model\u2060-\u2060900 100\u00A0% Jan\u00A014');
+
+  const ranges = extractAtomicTokenRanges('Model-900 ×10 100 % Jan 14 2026-12-30 x 10');
+  const tokens = ranges.map((range) => 'Model-900 ×10 100 % Jan 14 2026-12-30 x 10'.slice(range.start, range.end));
+  for (const expected of ['Model-900', '×10', '100 %', 'Jan 14', '2026-12-30', 'x 10']) {
+    assert.ok(tokens.includes(expected), expected + ' 应被提取：' + JSON.stringify(tokens));
+  }
+  assert.equal(wrapAtomicTokensHtml('Model-900 100 %'),
+    '<span data-atomic-token style="white-space:nowrap">Model-900</span> <span data-atomic-token style="white-space:nowrap">100 %</span>');
 });
 
 test('SC-C4 Chromium：四语 2~3 行语义断行、韩语 keep-all、不间断词元与末行孤字检测',
@@ -1670,13 +1719,36 @@ test('SC-C4：裸 TEXT variant 注入节点写韩语 keep-all 且原子词元受
     }],
     kept: [], absent: [], variantLinks: {},
   };
+  plan.additions[0].text = 'Model-900 100 % 별빛이';
   const rendered = renderVariantFragments(plan, 'ko');
   const rule = rendered.rules.find((item) => item.includes('#v-bare{') && item.includes('word-break:'));
   assert.ok(rule && rule.includes('word-break:keep-all'), '裸 TEXT variant 注入应写韩语 keep-all：' + JSON.stringify(rendered.rules));
-  assert.ok(rendered.hosts[0].html.includes('Model\u2011900'), '正常 webfont 走 U+2011 绑定：' + rendered.hosts[0].html);
+  assert.ok(rendered.hosts[0].html.includes('<span data-atomic-token style="white-space:nowrap">Model-900</span>'),
+    '裸 TEXT 注入应包裹 Model-900：' + rendered.hosts[0].html);
+  assert.ok(rendered.hosts[0].html.includes('<span data-atomic-token style="white-space:nowrap">100 %</span>'),
+    '裸 TEXT 注入应包裹 100 %：' + rendered.hosts[0].html);
+  assert.ok(!rendered.hosts[0].html.includes('Model\u2011900') && !rendered.hosts[0].html.includes('100\u00A0%'));
   const enRendered = renderVariantFragments(plan, 'en');
   const enRule = enRendered.rules.find((item) => item.includes('#v-bare{') && item.includes('word-break:'));
   assert.ok(enRule && enRule.includes('word-break:normal'), enRule);
+
+  // 外语专属节点注入同样输出 atomic span（不含未确认字形 U+2011/U+00A0）。
+  const secNode = { id: 'sec-atomic', scope: 'page', role: 'sec', status: 'determined', pageBox: { x: 0, y: 0, w: 1000, h: 1000 }, ancestorIds: [] };
+  const grpAtomic = { id: 'fg-atomic', name: 'grp/说明@lang=en', type: 'FRAME', role: 'grp', langs: ['en'], status: 'determined', scope: 'page',
+    parentId: 'sec-atomic', ancestorIds: ['sec-atomic'], pageBox: { x: 0, y: 0, w: 300, h: 60 }, box: { x: 0, y: 0, w: 300, h: 60 } };
+  const txtAtomic = { id: 'ft-atomic', name: 'copy/说明', type: 'TEXT', role: 'copy', status: 'determined', scope: 'page',
+    parentId: 'fg-atomic', ancestorIds: ['fg-atomic', 'sec-atomic'], pageBox: { x: 0, y: 0, w: 300, h: 60 }, box: { x: 0, y: 0, w: 300, h: 60 },
+    text: { characters: 'Model-900 100 %', fontSize: 20, color: { r: 0, g: 0, b: 0, a: 1 } } };
+  const planForeign = planForeignNodes({
+    end: 'pc', lang: 'en', baseLanguage: 'cn', languages: ['cn', 'en'],
+    inventory: { nodes: [secNode, grpAtomic, txtAtomic], relations: [], attachments: {} },
+    meta: { ends: ['pc'], baseLanguage: 'cn', nodes: [{ end: 'pc', role: 'sec', nodeId: 'sec-atomic', domId: 'sec-atomic-dom', scope: 'page', designBox: { x: 0, y: 0, w: 1000, h: 1000 } }] },
+    obligations: null, translations: { matched: [], pending: [] }, fileKey: 'F', fontFamily: null, tag: 'en',
+  });
+  const foreignHtml = planForeign.fragments[0]?.html ?? '';
+  assert.ok(foreignHtml.includes('<span data-atomic-token style="white-space:nowrap">Model-900</span>'), foreignHtml);
+  assert.ok(foreignHtml.includes('<span data-atomic-token style="white-space:nowrap">100 %</span>'), foreignHtml);
+  assert.ok(!foreignHtml.includes('Model\u2011900') && !foreignHtml.includes('100\u00A0%'));
 });
 
 test('CLI：stem-width-probe 支持 --out 与 --strip-out', { skip: skipWithoutPlaywright() }, async () => {

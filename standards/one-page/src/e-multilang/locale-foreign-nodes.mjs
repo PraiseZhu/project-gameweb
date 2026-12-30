@@ -7,7 +7,7 @@ import { langCodeOf, localeOfSelfName } from '../../../figma-naming/tool/src/one
 import { sha256Hex } from '../canonical.mjs';
 import { PACK_FILES } from '../handoff-check.mjs';
 import { assetExportPolicyKey } from '../c-assets.mjs';
-import { applySemanticCopyPreparation } from './locale-typography.mjs';
+import { normalizeEnglishQuotesText, wrapAtomicTokensHtml } from './locale-typography.mjs';
 
 const ROLE_SET = new Set(['dropmenu', 'grp', 'btn', 'hot', 'img']);
 const SIMPLE_SHAPE_TYPES = new Set(['RECTANGLE', 'ELLIPSE', 'FRAME', 'GROUP', 'COMPONENT', 'COMPONENT_SET', 'INSTANCE']);
@@ -624,9 +624,10 @@ function renderSubtree({ root, nodes, containerId, originBox, ctx, ownerNode, va
     const box = boxOf(node);
     if (!box) return '';
     const id = subDomId(parentDomId, node);
-    const text = applySemanticCopyPreparation(translate(node), { lang: ctx.lang ?? ctx.tag });
-    rules.push(rectRule(ctx.tag, id, box, origin, ctx.fixUnit, textStyle(node, ctx.fixUnit, ctx.fontFamily, ctx.lang ?? ctx.tag)));
-    return `<span class="copy foreign-injected" id="${id}" data-foreign-text-node="${esc(node.id)}">${esc(text)}</span>`;
+    const lang = ctx.lang ?? ctx.tag;
+    const text = wrapAtomicTokensHtml(esc(normalizeEnglishQuotesText(translate(node), { lang })));
+    rules.push(rectRule(ctx.tag, id, box, origin, ctx.fixUnit, textStyle(node, ctx.fixUnit, ctx.fontFamily, lang)));
+    return `<span class="copy foreign-injected" id="${id}" data-foreign-text-node="${esc(node.id)}">${text}</span>`;
   };
 
   const renderTextOnly = (ownerId, parentDomId, origin) => {
@@ -656,10 +657,11 @@ function renderSubtree({ root, nodes, containerId, originBox, ctx, ownerNode, va
         if (!ctx.dynDomIds.includes(id)) ctx.dynDomIds.push(id);
         const descendantsText = index.allVisible().filter((item) => (item.ancestorIds ?? []).includes(node.id)
           && (item.type === 'TEXT' || item.role === 'copy')).map((item) => translate(item)).join(' ');
-        const value = applySemanticCopyPreparation(descendantsText || translate(node), { lang: ctx.lang ?? ctx.tag });
-        const style = textStyle(node, ctx.fixUnit, ctx.fontFamily, ctx.lang ?? ctx.tag);
+        const lang = ctx.lang ?? ctx.tag;
+        const value = wrapAtomicTokensHtml(esc(normalizeEnglishQuotesText(descendantsText || translate(node), { lang })));
+        const style = textStyle(node, ctx.fixUnit, ctx.fontFamily, lang);
         rules.push(rectRule(ctx.tag, id, box, origin, ctx.fixUnit, style));
-        html += `<span class="copy foreign-injected foreign-dyn" id="${id}" data-foreign-dyn-node="${esc(node.id)}">${esc(value)}</span>`;
+        html += `<span class="copy foreign-injected foreign-dyn" id="${id}" data-foreign-dyn-node="${esc(node.id)}">${value}</span>`;
         continue;
       }
       const paint = nodePaint(node, ctx.fixUnit);
@@ -806,7 +808,7 @@ function renderDropmenu({ dropmenuNode, attrNodeId, name, langs, label, box, hos
         if (!tbox) return '';
         const tid = subDomId(toggleId, item);
         offRender.rules.push(rectRule(tag, tid, tbox, offBox, host.fixUnit, textStyle(item, host.fixUnit, fontFamily, lang)));
-        return `<span class="copy foreign-injected" id="${tid}" data-foreign-text-node="${esc(item.id)}">${esc(applySemanticCopyPreparation(translate(item), { lang }))}</span>`;
+        return `<span class="copy foreign-injected" id="${tid}" data-foreign-text-node="${esc(item.id)}">${wrapAtomicTokensHtml(esc(normalizeEnglishQuotesText(translate(item), { lang })))}</span>`;
       }).join('');
   }
   const onRootPaint = renderRootPaint({ root: on.root, ctx, paint: onPaint, index: onIndex });
@@ -817,7 +819,7 @@ function renderDropmenu({ dropmenuNode, attrNodeId, name, langs, label, box, hos
           if (!tbox) return '';
           const tid = subDomId(panelId, item);
           rules.push(rectRule(tag, tid, tbox, panelBox, host.fixUnit, textStyle(item, host.fixUnit, fontFamily, lang)));
-          return `<span class="copy foreign-injected" id="${tid}" data-foreign-text-node="${esc(item.id)}">${esc(applySemanticCopyPreparation(translate(item), { lang }))}</span>`;
+          return `<span class="copy foreign-injected" id="${tid}" data-foreign-text-node="${esc(item.id)}">${wrapAtomicTokensHtml(esc(normalizeEnglishQuotesText(translate(item), { lang })))}</span>`;
         }).join(''), rules: [], optionActions: [] }
     : renderSubtree({ root: on.root, nodes: on.nodes, containerId: panelId, originBox: panelBox,
         ctx, ownerNode: dropmenuNode, variantRootId: on.variant.id, interactiveControls: true });
@@ -930,7 +932,7 @@ export function planForeignNodes({
               if (!tbox) return '';
               const tid = subDomId(domId, item);
               rules.push(rectRule(tag, tid, tbox, box, host.fixUnit, textStyle(item, host.fixUnit, fontFamily, lang)));
-              return `<span class="copy foreign-injected" id="${tid}" data-foreign-text-node="${esc(item.id)}">${esc(applySemanticCopyPreparation(translate(item), { lang }))}</span>`;
+              return `<span class="copy foreign-injected" id="${tid}" data-foreign-text-node="${esc(item.id)}">${wrapAtomicTokensHtml(esc(normalizeEnglishQuotesText(translate(item), { lang })))}</span>`;
             }).join('');
         render = { html: inner, rules: [], optionActions: [] };
       } else {
