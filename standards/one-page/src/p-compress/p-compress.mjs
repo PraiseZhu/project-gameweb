@@ -22,6 +22,9 @@ const FONT = /\.(ttf|otf|woff|woff2)$/i;
 const TEXTLIKE = /\.(html|css|js|json|txt|md|svg)$/i;
 const helper = fileURLToPath(new URL('./p-compress-helper.py', import.meta.url));
 
+/** assets/retained/** 是溯源留档原件，不参与预览压缩与副本体积统计。 */
+export const isRetainedPath = (rel) => typeof rel === 'string' && rel.startsWith('assets/retained/');
+
 export function requireP(condition, message) {
   if (!condition) throw new Error(message);
 }
@@ -139,7 +142,7 @@ export function compressTree(root, { quality = P_DEFAULTS.quality, chars, python
   writeFileSync(charsFile, chars);
 
   for (const path of files) {
-    if (!IMAGE.test(path)) continue;
+    if (!IMAGE.test(path) || isRetainedPath(path)) continue;
     const source = join(root, path);
     const target = path.replace(IMAGE, '.webp');
     const before = statSync(source).size;
@@ -173,7 +176,7 @@ export function compressTree(root, { quality = P_DEFAULTS.quality, chars, python
 
   const fontJobs = [];
   for (const path of walk(root)) {
-    if (!FONT.test(path) || path.endsWith('.pack.woff2') || path.endsWith('.license.txt')) continue;
+    if (!FONT.test(path) || path.endsWith('.pack.woff2') || path.endsWith('.license.txt') || isRetainedPath(path)) continue;
     fontJobs.push(path);
   }
   for (const path of fontJobs) {
@@ -247,8 +250,8 @@ export function verifyCoverage(root, chars, fonts, python = 'python3') {
   } finally { rmSync(charsFile, { force: true }); }
 }
 
-export function directoryBytes(root) {
-  return walk(root).reduce((sum, path) => sum + statSync(join(root, path)).size, 0);
+export function directoryBytes(root, { excludeRetained = true } = {}) {
+  return walk(root).reduce((sum, path) => (excludeRetained && isRetainedPath(path) ? sum : sum + statSync(join(root, path)).size), 0);
 }
 
 function recordJson(value) {
@@ -279,14 +282,33 @@ export function runPCompress(options) {
   requireP(realpathSync(parent) !== realpathSync(sourceRoot) && !resolve(output).startsWith(realpathSync(sourceRoot) + sep), 'P 副本不能落在主链成品内');
   const scratch = mkdtempSync(join(parent, '.p-writing-'));
   try {
+    const excludedRetained = [];
     for (const [path, hash] of Object.entries(binding.files)) {
       const rel = path.slice('page/'.length);
       const source = join(sourceRoot, path);
       const bytes = readFileSync(source);
       requireP(byteDigest(bytes) === hash.sha256 && bytes.length === hash.bytes, '原成品 SHA 漂移：' + path);
+      if (isRetainedPath(rel)) {
+        excludedRetained.push({ path: rel, bytes: hash.bytes, sha256: hash.sha256 });
+        continue;
+      }
       const target = join(scratch, rel);
       mkdirSync(dirname(target), { recursive: true });
       writeFileSync(target, bytes);
+    }
+    excludedRetained.sort((left, right) => left.path.localeCompare(right.path));
+    const excludedRetainedBytes = excludedRetained.reduce((sum, item) => sum + item.bytes, 0);
+    if (excludedRetained.length) {
+      const textTypes = /\.(html|css|js|json|svg|txt)$/i;
+      const corpus = walk(scratch)
+        .filter((rel) => textTypes.test(rel) && rel !== 'assets/manifest.json' && rel !== 'README.md')
+        .map((rel) => readFileSync(join(scratch, rel), 'utf8'))
+        .join('\n');
+      for (const item of excludedRetained) {
+        if (corpus.includes(item.path) || corpus.includes(basename(item.path))) {
+          throw new Error('retained 溯源资产被页面文本直接引用，禁止排除：' + item.path + '；必须重新验收');
+        }
+      }
     }
     const compressed = compressTree(scratch, { quality, chars, python: options.python });
     const coverage = verifyCoverage(scratch, chars, compressed.fonts, options.python);
@@ -310,13 +332,15 @@ export function runPCompress(options) {
       binding: { approvalVersion, pageVersion: binding.pageVersion, checkDigest: binding.checkDigest, scopeVersion: binding.scopeVersion },
       parameters: { quality, method: P_DEFAULTS.method, budgetBytes, maxMeanError: P_DEFAULTS.maxMeanError,
         subsetTextSource: { translationsSha256: byteDigest(translationsBytes), chars: chars.length, targetLanguages } },
-      result: { actualBytes, estimateBytes, overBudget, breakdown, languages: targetLanguages.length || 1 },
+      result: { actualBytes, estimateBytes, overBudget, breakdown, languages: targetLanguages.length || 1,
+        ...(excludedRetained.length ? { excludedRetainedBytes } : {}) },
       subsetText: chars,
       images: compressed.images,
       fonts: compressed.fonts,
       mapping: compressed.mapping,
       coverage: { missing: coverage.missing, required: coverage.required },
       sourceFiles: Object.fromEntries(Object.entries(binding.files).map(([path, hash]) => [path, hash.sha256])),
+      ...(excludedRetained.length ? { excludedRetained } : {}),
     };
     const version = sha256Hex({ ...reportBody, subsetText: undefined }) ;
     const report = { ...reportBody, version };
@@ -350,7 +374,7 @@ export function runPCompress(options) {
       requireP(verified.ok, verified.reason);
     }
     return { status: overBudget ? 'fail' : 'pass', version, copyDir: resolve(output), evidenceDir,
-      stagePath: join(evidenceDir, P_STAGE), actualBytes, estimateBytes, budgetBytes,
+      stagePath: join(evidenceDir, P_STAGE), actualBytes, estimateBytes, budgetBytes, excludedRetainedBytes,
       ...(overBudget ? { reason: '预估体积超过预算，停下等人处理' } : {}) };
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 }
@@ -396,6 +420,7 @@ export function checkPEntry(recordPath, options = {}) {
         const bytes = readFileSync(join(copyRoot, image.path));
         requireP(byteDigest(bytes) === image.sha256, '副本图片 SHA 漂移：' + image.path);
       }
+      requireP(!walk(copyRoot).some(isRetainedPath), 'P 副本不得残留 assets/retained/** 留档原件');
     }
     return { ok: true, record, report };
   } catch (error) {

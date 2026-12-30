@@ -35,6 +35,8 @@
     "xdsite:approve": "node bin/xdsite-approve.mjs",
     "g:package": "node bin/g-package.mjs",
     "h:freeze": "node bin/h-freeze.mjs",
+    "delivery:clean": "node src/h-freeze/clean-delivery.mjs",
+    "xdsite:smoke": "node src/xdsite/post-deploy-smoke.mjs",
     "auto-onepage": "node bin/auto-onepage.mjs"
   },
   "engines": {

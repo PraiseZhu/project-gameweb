@@ -77,7 +77,7 @@ export function buildAcceptanceFixture(overrides = {}) {
     + '<script src="js/config.js"></script><script src="js/main.js"></script></body></html>';
   const css = 'body{margin:0}\n';
   const manifestBody = {
-    schema: ASSET_SCHEMA, baseLanguage: 'cn', assets: overrides.manifestAssets ?? [], fonts: overrides.manifestFonts ?? [], retained: [],
+    schema: ASSET_SCHEMA, baseLanguage: 'cn', assets: overrides.manifestAssets ?? [], fonts: overrides.manifestFonts ?? [], retained: overrides.manifestRetained ?? [],
     measurement: overrides.manifestMeasurement ?? { totalBytes: 0, warnings: [] },
     b3: { version: hex(1), scopeVersion: hex(2), manifestSha256: hex(3) },
   };

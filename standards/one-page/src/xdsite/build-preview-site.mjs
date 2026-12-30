@@ -821,11 +821,6 @@ function verifyBoundProductFiles(roundDir, manifest, roundFiles, options = {}) {
   const { pImagesCompressed, pImagesKept, pFontsCompressed, pSourceFiles } = pBinding;
   const isMultilingual = isMultilingualEfBinding(manifest);
   const baselineProductBytes = computeBaselineProductBytes(actualProductFiles, mappedTargets, pSourceFiles);
-  need(
-    (isMultilingual ? baselineProductBytes : observedProductBytes) <= compression.estimateBytes
-    && observedProductBytes <= compression.budgetBytes,
-    '压缩副本超出 P 预估或预算',
-  );
   const localeVariants = parseLocaleVariantImages(compression, manifest, bindingProductFiles, pBinding, mappedTargets);
   for (const [fromRel, toRel] of Object.entries(mapping)) {
     if (Object.hasOwn(pSourceFiles, 'page/' + fromRel)) {
@@ -1030,6 +1025,12 @@ function verifyBoundProductFiles(roundDir, manifest, roundFiles, options = {}) {
     classifiedFiles.set(rel, 'compressed-asset-manifest');
   }
 
+  need(
+    (isMultilingual ? baselineProductBytes : observedProductBytes) <= compression.estimateBytes
+    && observedProductBytes <= compression.budgetBytes,
+    '压缩副本超出 P 预估或预算',
+  );
+
   for (const rel of Object.keys(actualProductFiles)) {
     need(classifiedFiles.has(rel), `压缩副本存在未落入任何独立绑定白名单类别的文件：${rel}；必须重新验收`);
   }
@@ -1126,11 +1127,6 @@ export function verifyRoundAgainstSource(manifest, source, options = {}) {
   const { pImagesCompressed, pImagesKept, pFontsCompressed, pSourceFiles } = pBinding;
   const isMultilingual = isMultilingualEfBinding(manifest);
   const baselineProductBytes = computeBaselineProductBytes(actualProductFiles, mappedTargets, pSourceFiles);
-  need(
-    (isMultilingual ? baselineProductBytes : observedProductBytes) <= compression.estimateBytes
-    && observedProductBytes <= compression.budgetBytes,
-    '轮次清单压缩字节统计或预算校验失败；必须重新验收',
-  );
   const localeVariants = parseLocaleVariantImages(compression, manifest, bindingProductFiles, pBinding, mappedTargets);
   for (const [fromRel, toRel] of Object.entries(mapping)) {
     if (Object.hasOwn(pSourceFiles, 'page/' + fromRel)) {
@@ -1248,6 +1244,12 @@ export function verifyRoundAgainstSource(manifest, source, options = {}) {
     );
     verified.add('assets/manifest.json');
   }
+
+  need(
+    (isMultilingual ? baselineProductBytes : observedProductBytes) <= compression.estimateBytes
+    && observedProductBytes <= compression.budgetBytes,
+    '轮次清单压缩字节统计或预算校验失败；必须重新验收',
+  );
 
   for (const rel of Object.keys(actualProductFiles)) {
     need(verified.has(rel), `轮次清单存在未落入任何独立绑定白名单类别的文件：${rel}；必须重新验收`);
