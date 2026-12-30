@@ -1,9 +1,9 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { tightHorizontalGroup } from './rail-groups.mjs';
+import { isEndQuadrant, tightHorizontalGroup } from './rail-groups.mjs';
 import { selectedIndicator, viewportRail } from './viewport-layout.mjs';
 import { readRgba } from './foreground-bitmap.mjs';
-import { bitmapToDesign, bottomAnchorCandidate, bottomAnchorHits, canSplitForeground, designScale, foregroundAnchor, heroKvCover, opaquePixelBox, pieceArtOffset, pieceGridStable, planScreenLayers, sameAnchor, sideFix, splitTransparentIslands, stageMetrics } from './foreground-layout.mjs';
+import { bitmapToDesign, bottomAnchorCandidate, bottomAnchorHits, canSplitForeground, designScale, foregroundAnchor, groupSideFixes, heroKvCover, opaquePixelBox, pieceArtOffset, pieceGridStable, planScreenLayers, sameAnchor, sideFix, sideGroupFixUnitCss, sideGroupTopCss, splitTransparentIslands, stageMetrics } from './foreground-layout.mjs';
 import { proveStateHosts } from './state-hosts.mjs';
 import { scopeNodes } from './inventory-walk.mjs';
 import { parseDataPath } from '../../figma-naming/tool/src/onepage/paths.mjs';
@@ -1982,7 +1982,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       if (navOwner?.authored && descendantId(parent,node) === navOwner.layer.id) {
         layouts[end].push('[data-nav-control]:not([aria-current=true])>.' + id + '{visibility:hidden}\n');
       }
-      const hostFix = !projection && parent?.role === 'sec' && end === 'pc' && (sideFix(node, section, children) || viewportRail(node, section) === 'top');
+      const hostFix = !projection && parent?.role === 'sec' && (sideFix(node, section, children) || (end === 'pc' && viewportRail(node, section) === 'top'));
       const fixUnit = Boolean(inheritedFix || hostFix);
       let pointerEvents = passive ? 'none' : null;
       if (node.role === 'switch' && !layoutSwitchContainer) pointerEvents = 'auto';
@@ -2081,6 +2081,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const railEdge = node.parentId===section?.id ? viewportRail(node,section) : null;
       const parentRail = parent && parent.parentId===section?.id && viewportRail(parent,section);
       let railBleed = false;
+      let railEnd = false;
       if (!rotationPlan && parentRail && node.pageBox && parent.pageBox) {
         const {w:width}=parent.pageBox;
         const {w,x:pageX}=node.pageBox;
@@ -2102,11 +2103,14 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
             ? 'width:calc(100% * ' + (art.w / page.w) + ');left:calc(100% * ' + (offset / page.w) + ');'
             : 'width:100%;';
           layouts[end].push('.' + id + '>.art{' + stretch + '}\n');
-        } else if (probeCenter > width*.7) anchor=absolute ? 'left:auto;right:'+rem(right)+';'
-          : 'justify-self:end;margin-left:0;margin-right:'+rem(right)+';';
-        else if (probeCenter >= width*.3) anchor=absolute ? 'left:calc(50% + '+rem(left-width/2)+');'
+        } else if (isEndQuadrant(probeCenter, width)) {
+          anchor=absolute ? 'left:auto;right:'+rem(right)+';'
+            : 'justify-self:end;margin-left:0;margin-right:'+rem(right)+';';
+          if (end === 'mobile' && parentRail === 'top' && absolute) railEnd = true;
+        } else if (probeCenter >= width*.3) anchor=absolute ? 'left:calc(50% + '+rem(left-width/2)+');'
           : 'justify-self:center;margin-left:'+rem(2*(left+w/2-width/2))+';';
-        if (anchor) layouts[end].push('.'+id+'{'+anchor+'}\n');
+        if (anchor && railEnd) layouts[end].push('.module#' + id + '[data-rail-end]{left:auto;right:' + rem(right) + '}\n');
+        else if (anchor) layouts[end].push('.'+id+'{'+anchor+'}\n');
       }
       const trace = { end, scope: node.scope, nodeId: node.id, role: node.role ?? null, part: node.part ?? null, module: section?.id ?? null, domId: id,
         heroCover: typeof traceHero === 'string' || traceHero === true ? traceHero : null, bottomAnchor: traceBottom,
@@ -2283,6 +2287,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       if (side) { trace.side = side; attrs += attr('data-viewport-side', side); }
       if (fixUnit && parent && (node.role === 'dropmenu' || node.pagination?.kind === 'panels') && (parent.role === 'fix' ? sideFix(parent, section, collectChildren(parent)) : false)) { trace.sidePopover = true; attrs += ' data-side-popover'; }
       if (railBleed) attrs += attr('data-rail-bleed','1');
+      if (railEnd) attrs += attr('data-rail-end','1');
       attrs += attr('data-nav-copy',navCopies.get(ref(node)));
       let tab = tabBindings.find((item) => item.end === end && ref(item.tab) === ref(node));
       const variantOwner = placement?.owner ?? drawnVariant?.owner;
@@ -2914,8 +2919,13 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           if (rotationActiveChild(child, worldContext)) continue;
           const rail = viewportRail(child, node);
           if (end === 'pc' && rail === 'top' && child.parentBox) layouts[end].push('.' + slug(end, child) + '{--fix-h:' + (child.parentBox.h / 200) + ';height:calc(var(--fix-h) * var(--fix-unit))}\n');
-          const side = sideFix(child, node, collectChildren(child));
-          if (side) layouts[end].push('.' + slug(end, child) + '{--fix-unit:min(var(--social-unit),calc((100dvh - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px)) / ' + Math.max(child.parentBox.h / 200, 0.01) + '))}\n');
+        }
+        const sideGroups = groupSideFixes(node, children, collectChildren);
+        for (const side of ['left', 'right']) {
+          const group = sideGroups[side];
+          if (!group.length) continue;
+          const unit = sideGroupFixUnitCss(group.map((item) => item.parentBox));
+          for (const child of group) layouts[end].push('.' + slug(end, child) + '{--fix-unit:' + unit + '}\n');
         }
         const layerPlan = planScreenLayers(children.map((child) => ({ role: child.role, part: child.part, layer: child.layer ?? child.params?.layer ?? null })));
         if (layerPlan.conflicts.length) trace.layerConflicts = layerPlan.conflicts;
@@ -2942,6 +2952,16 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           + (sectionIndex === 0 ? '<div class="hero-video" data-hero-video data-src="" aria-hidden="true" hidden></div>' : '')
           + foregroundHtml
           + '<div class="screen-content">' + children.filter((child) => !isCoverChild(child) && !isForeground(child)).map(renderScreenChild).join('') + '</div>';
+        for (const side of ['left', 'right']) {
+          const group = sideGroups[side];
+          if (!group.length) continue;
+          const boxes = group.map((item) => item.parentBox);
+          const stageH = node.box?.h;
+          for (let index = 0; index < group.length; index += 1) {
+            const top = sideGroupTopCss(boxes, index, { stageH });
+            if (top) layouts[end].push('.' + slug(end, group[index]) + '{' + top + '}\n');
+          }
+        }
       } else if (isVariantSwapped) {
         variantReplacedHosts.set(ref(node), null);
         const menu = node.role === 'dropmenu';
