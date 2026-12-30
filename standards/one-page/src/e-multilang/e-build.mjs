@@ -980,7 +980,12 @@ export async function runEBuild(options = {}) {
           // children 中和规则先行写入 locales.css，DOM 包裹在 localeHtml evaluate 内完成。
           if (!locale.__flexRulesWritten && (locale.flexFrames ?? []).length) {
             locale.__flexRulesWritten = true;
-            for (const frame of locale.flexFrames) for (const rule of flexFrameRules(locale.tag, frame)) locale.rules.add(rule);
+            const hardSingleDomIds = new Set((locale.rows ?? [])
+              .filter((row) => row?.slotKind === SLOT_KIND.HARD_SINGLE_LINE)
+              .map((row) => row.id));
+            for (const frame of locale.flexFrames) {
+              for (const rule of flexFrameRules(locale.tag, frame, { hardSingleDomIds })) locale.rules.add(rule);
+            }
           }
           const variantDom = attachLocaleVariantDom({
             html: await localeHtml(page, originalHtml, locale, checkedLocale(meta.baseLanguage)),

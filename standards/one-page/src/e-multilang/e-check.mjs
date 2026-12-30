@@ -411,7 +411,7 @@ export async function verifyLocaleFontRows(page, context, rows) {
           '外语目标字体资源缺别名/覆盖依据：' + row.id);
         }
       }
-      const textChars = [...new Set([...String(row.text ?? '')].filter((ch) => ![10, 13, 32, 0x2060].includes(ch.codePointAt(0))))];
+      const textChars = [...new Set([...String(row.text ?? '')].filter((ch) => ![10, 13, 32, 0x00A0, 0x2060].includes(ch.codePointAt(0))))];
       const declaredCoverage = new Set(resources.flatMap((resource) => resource.coveredChars));
       need(textChars.every((ch) => declaredCoverage.has(ch)),
         '外语目标已声明资源栈不覆盖显示文字：' + row.id + ' / ' + textChars.join(''));

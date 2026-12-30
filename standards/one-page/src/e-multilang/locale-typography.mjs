@@ -328,7 +328,6 @@ export function protectAtomicTokens(text, { supportedChars = null } = {}) {
   // U+2060 是零宽格式控制符，本来就没有可见字形，永不按 cmap / supportedChars 跳过。
   const wordJoiner = '\u2060';
   const hyphenBind = allowNbHyphen ? '\u2011' : wordJoiner + '-' + wordJoiner;
-  const joiningBind = supportsInsertedChar(supportedChars, '\u00A0') ? '\u00A0' : wordJoiner;
   // ISO 日期：连字符绑定（优先不间断连字符，缺字时 Word Joiner 夹住 ASCII 连字符）。
   out = out.replace(/\b(\d{4})-(\d{2})-(\d{2})\b/g,
     (match, y, m, d) => y + hyphenBind + m + hyphenBind + d);
@@ -337,14 +336,16 @@ export function protectAtomicTokens(text, { supportedChars = null } = {}) {
     if (isAtomicHyphenPair(left, right)) return left + hyphenBind + right;
     return match;
   });
-  // 乘号（含 x 10 形态）+ 数字：始终用 word joiner 绑定。
-  out = out.replace(/(\u00D7)\s*(\d+)/g, '$1' + wordJoiner + '$2');
-  out = out.replace(/(^|[^\p{L}\p{N}])([xX])\s+(\d+)/gu, (match, prefix, sign, digits) => prefix + sign + wordJoiner + digits);
-  // 数字 + 单位：优先 NBSP，缺字时用 word joiner 保底（与审计共用同一正则源码）。
-  out = out.replace(new RegExp(ATOMIC_UNIT_PATTERN_SOURCE, 'g'), '$1' + joiningBind + '$2');
-  // 英文月 + 日：优先 NBSP，缺字时用 word joiner 保底。
+  // 乘号 + 数字：无空格用 word joiner 绑定（×10 → ×\u206010）；
+  // 原带空格保留可见空格语义改用 NBSP（x 10 → x\u00A010），绝不吞空格。
+  out = out.replace(/(\u00D7)(\s*)(\d+)/g, (match, sign, spacing, digits) =>
+    sign + (spacing ? '\u00A0' : wordJoiner) + digits);
+  out = out.replace(/(^|[^\p{L}\p{N}])([xX])\s+(\d+)/gu, (match, prefix, sign, digits) => prefix + sign + '\u00A0' + digits);
+  // 数字 + 单位与英文月 + 日：NBSP 属标准空白，浏览器恒按空格宽度渲染且无 tofu 风险，
+  // 始终使用 NBSP 绑定（绝不改用零宽 \u2060 吞掉可见空格）；与审计共用同一正则源码。
+  out = out.replace(new RegExp(ATOMIC_UNIT_PATTERN_SOURCE, 'g'), '$1\u00A0$2');
   out = out.replace(new RegExp('\\b(' + MONTHS + ')[ \\t\\u00A0]+(\\d{1,2})(?![A-Za-z0-9])', 'g'),
-    '$1' + joiningBind + '$2');
+    '$1\u00A0$2');
   return out;
 }
 
@@ -510,7 +511,7 @@ export function enrichLocaleRowsTypography(locale, { meta = null, designContract
       if (prepared !== row.text) {
         row.text = prepared;
         if (resources.length) {
-          const textChars = [...new Set([...String(row.text)].filter((ch) => ![10, 13, 32, 0x2060].includes(ch.codePointAt(0))))];
+          const textChars = [...new Set([...String(row.text)].filter((ch) => ![10, 13, 32, 0x00A0, 0x2060].includes(ch.codePointAt(0))))];
           for (const resource of resources) {
             if (!Array.isArray(resource?.coveredChars)) continue;
             const bytes = fontBytesForAlias(locale, b3, resource.alias);
@@ -525,12 +526,13 @@ export function enrichLocaleRowsTypography(locale, { meta = null, designContract
         }
       }
     }
-    // U+2060 为零宽格式控制符：不按 cmap 过滤，必须显式纳入主资源 declaredCoverage，
-    // 保证多轴活文字契约（browser-audit verifyVariableLiveText）不因缺 \u2060 抛错。
-    if (typeof row.text === 'string' && row.text.includes('\u2060')) {
+    // U+2060 零宽格式控制符 / U+00A0 标准空白：不按 cmap 过滤，必须显式纳入主资源 declaredCoverage，
+    // 保证多轴活文字契约（browser-audit verifyVariableLiveText）不因缺这些字符抛错。
+    if (typeof row.text === 'string') {
       const primary = row.targetFont?.resources?.[0];
-      if (primary && Array.isArray(primary.coveredChars) && !primary.coveredChars.includes('\u2060')) {
-        primary.coveredChars = [...new Set([...primary.coveredChars, '\u2060'])];
+      if (primary && Array.isArray(primary.coveredChars)) {
+        const additions = ['\u00A0', '\u2060'].filter((ch) => row.text.includes(ch) && !primary.coveredChars.includes(ch));
+        if (additions.length) primary.coveredChars = [...new Set([...primary.coveredChars, ...additions])];
       }
     }
   }
