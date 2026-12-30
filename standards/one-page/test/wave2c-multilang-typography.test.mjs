@@ -817,6 +817,28 @@ test('SC-C2 Chromium：buildVerticalCenterRules 兼容 C2 grid+margin、水平 f
     } finally { await browser.close(); }
   });
 
+test('SC-C1：双组硬单行同时触发 fitGroup 底线抛错时仍合并输出两组改短清单', () => {
+  const mk = (id, parent) => ({
+    id, end: 'desktop', screen: 's1', parent, role: 'btn', slotKind: SLOT_KIND.HARD_SINGLE_LINE,
+    overflow: true, overflowW: true, overflowH: false, fontPx: 12, designFontPx: 12, fontSource: 12, unit: 1,
+    box: { w: 100, h: 24 }, text: 'Already at readable floor ' + id, lang: 'en',
+  });
+  const rows = [mk('btn-a', 'pA'), mk('btn-b', 'pB')];
+  const locale = { lang: 'en', tag: 'en', rows, rules: new Set(), lists: { adjustments: [] } };
+  const observations = () => [{ end: 'desktop', state: 's1', rows: rows.map((row) => ({ fontLoaded: true, ...row })) }];
+  planAdjustments(locale, observations(), 0);
+  let error = null;
+  try { planAdjustments(locale, observations(), 1); } catch (caught) { error = caught; }
+  assert.ok(error, '双组触底应抛错');
+  assert.match(error.message, /底线/);
+  assert.ok(error.copyShortenList, 'error.copyShortenList 必须存在');
+  assert.equal(error.copyShortenList.schema, COPY_SHORTEN_SCHEMA);
+  assert.deepEqual(new Set(error.copyShortenList.items.map((item) => item.nodeId)), new Set(['btn-a', 'btn-b']));
+  assert.ok(locale.lists.copyShortenRecommendations, 'locale.lists.copyShortenRecommendations 必须存在');
+  assert.deepEqual(new Set(locale.lists.copyShortenRecommendations.items.map((item) => item.nodeId)), new Set(['btn-a', 'btn-b']));
+  assert.equal(error.copyShortenList.flaggedCount, error.copyShortenList.items.length);
+});
+
 test('SC-C1：两组独立硬单行同时触底时改短清单合并而非互相覆盖', () => {
   const mk = (id, parent) => ({
     id, end: 'desktop', screen: 's1', parent, role: 'btn', slotKind: SLOT_KIND.HARD_SINGLE_LINE,

@@ -226,6 +226,7 @@ export function planAdjustments(locale, observations, round) {
   const canGrowBox = (row) => Boolean(row.ceiling && !row.flexAuto && !row.flexPushRow && !row.rotated
     && ((row.ceiling.w != null && row.box?.w && row.ceiling.w > row.box.w)
       || (row.ceiling.h != null && row.box?.h && row.ceiling.h > row.box.h)));
+  let deferredFloorError = null;
   for (const group of fitGroups([...byId.values()]).filter((rows) => rows.some((row) => row.overflow || row.occluded)).map((rows) => rows.filter((row) => !row.flexAuto))) {
     if (!group.length) continue;
     need(!group.some((row) => row.locked), '排版组包含手调锁定对象：' + group.map((row) => row.id).join(', '));
@@ -261,7 +262,11 @@ export function planAdjustments(locale, observations, round) {
     if (step > 3) {
       const error = new Error('排版适配链四步用尽仍溢出：' + group.map((row) => row.id).join(', '));
       const hardRows = group.filter((row) => slotOf(row) === SLOT_KIND.HARD_SINGLE_LINE);
-      if (hardRows.length) error.copyShortenList = buildHardSingleShortenReport(locale, hardRows);
+      if (hardRows.length) {
+        buildHardSingleShortenReport(locale, hardRows);
+        deferredFloorError ??= error;
+        continue;
+      }
       throw error;
     }
     for (const row of group) locale.fitStep.set(row.id, step);
@@ -336,7 +341,11 @@ export function planAdjustments(locale, observations, round) {
         } catch (error) {
           if (/底线/.test(error?.message ?? '')) {
             const hardRows = group.filter((row) => slotOf(row) === SLOT_KIND.HARD_SINGLE_LINE);
-            if (hardRows.length) error.copyShortenList = buildHardSingleShortenReport(locale, hardRows);
+            if (hardRows.length) {
+              buildHardSingleShortenReport(locale, hardRows);
+              deferredFloorError ??= error;
+              continue;
+            }
           }
           throw error;
         }
@@ -358,6 +367,10 @@ export function planAdjustments(locale, observations, round) {
         locale.lists.adjustments.push({ ...change, kind:'font-scale' });
       }
     }
+  }
+  if (deferredFloorError != null) {
+    deferredFloorError.copyShortenList = locale.lists.copyShortenRecommendations ?? deferredFloorError.copyShortenList;
+    throw deferredFloorError;
   }
   return broken;
 }
