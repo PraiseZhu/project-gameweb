@@ -13,6 +13,7 @@ import { checkedLocale, localeTags } from './locale-copy-audit.mjs';
 import { verifyLocaleForeignNodes } from './locale-foreign-nodes.mjs';
 import { parseVariationSettings, sameVariationAxes, matchesPlatformFontResource } from '../font-instance.mjs';
 import { evaluateAlignDrift } from './locale-css-fit.mjs';
+import { assertFontsReadyZeroFallback, verifyFontsReadyZeroFallback } from '../c-check/font-ready-gate.mjs';
 
 export const E_KIND = 'e-multilang';
 export const E_SCHEMA = 'onepage-e-multilang/v1';
@@ -454,6 +455,11 @@ export async function verifyLocaleFontRows(page, context, rows) {
           '外语目标使用未承担补字的声明回退：' + row.id + ' / ' + resources[index].alias);
       }
       proofs.push({ id: row.id, alias: target.alias, matched: matched.map((index) => resources[index].alias), platformFonts: fonts });
+    }
+    // 最小单点挂接零回退门禁；单元测试的 mock page 没有 evaluate，保持既有 mock 契约。
+    if (typeof page?.evaluate === 'function') {
+      const gate = await verifyFontsReadyZeroFallback(page, { selectors: targetRows.map((row) => '#' + row.id) });
+      assertFontsReadyZeroFallback(gate);
     }
     return proofs;
   } finally {

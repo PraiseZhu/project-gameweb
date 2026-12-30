@@ -172,7 +172,20 @@ export function flexFrameRules(tag, frame) {
   const { box, grpBox } = frame;
   if (frame.kind === 'horizontal-hug-row') {
     const cls = frame.className ?? flexFrameClassName(frame.frameId, frame.end);
-    const alignItems = frame.counterAxisAlignItems === 'CENTER' ? 'center'
+    const children = frame.children ?? [];
+    const hasTextChild = children.some((child) => child.text);
+    const hasDecoChild = children.some((child) => !child.text);
+    const verticalCenters = children
+      .map((child) => (Number.isFinite(child.box?.y) && Number.isFinite(child.box?.h) ? child.box.y + child.box.h / 2 : null))
+      .filter((value) => value != null);
+    const boxesAligned = verticalCenters.length < 2
+      ? true
+      : (Math.max(...verticalCenters) - Math.min(...verticalCenters)) <= 2;
+    const explicitMinMax = frame.counterAxisAlignItems === 'MIN' || frame.counterAxisAlignItems === 'MAX';
+    // 装饰标题组（左右装饰兄弟 + 文本）：稿面未显式 MIN/MAX 且几何中心本就齐平时，
+    // 默认垂直居中，避免装饰与标题错位。
+    const defaultCenter = hasTextChild && hasDecoChild && !explicitMinMax && boxesAligned;
+    const alignItems = frame.counterAxisAlignItems === 'CENTER' || defaultCenter ? 'center'
       : frame.counterAxisAlignItems === 'MAX' ? 'flex-end' : 'flex-start';
     const wrapper = [
       'display:flex',

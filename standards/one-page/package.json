@@ -37,6 +37,7 @@
     "h:freeze": "node bin/h-freeze.mjs",
     "delivery:clean": "node src/h-freeze/clean-delivery.mjs",
     "xdsite:smoke": "node src/xdsite/post-deploy-smoke.mjs",
+    "font:stem-probe": "node src/c-check/stem-width-probe.mjs",
     "auto-onepage": "node bin/auto-onepage.mjs"
   },
   "engines": {

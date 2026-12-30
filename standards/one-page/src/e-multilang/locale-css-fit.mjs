@@ -14,6 +14,61 @@ export const FIT_POLICY = Object.freeze({
   fontScaleFloorRatio: 0.75,
 });
 
+export const SLOT_KIND = Object.freeze({
+  UNBOUNDED_WRAP: 'unbounded-wrap',
+  HARD_SINGLE_LINE: 'hard-single-line',
+  STANDARD: 'standard',
+});
+
+const SLOT_KINDS = new Set(Object.values(SLOT_KIND));
+const HARD_SINGLE_LINE_NAME = /(?:^|\/)(?:btn|button|badge|tag|pill|nav|tab)(?:\/|$)/i;
+const UNBOUNDED_WRAP_NAME = /(?:^|\/)(?:desc|description|body|note|intro|summary|caption)(?:\/|$)/i;
+
+export function classifyTypographySlot(row) {
+  const declared = row?.slotKind;
+  if (typeof declared === 'string' && SLOT_KINDS.has(declared)) return declared;
+  if (row?.rotated === true || row?.insideBtn === true || row?.hardSingleLine === true || row?.singleLine === true
+    || ['btn', 'nav', 'tab'].includes(row?.role) || row?.parentRole === 'nav'
+    || HARD_SINGLE_LINE_NAME.test(row?.name || '')) {
+    return SLOT_KIND.HARD_SINGLE_LINE;
+  }
+  if (row?.unboundedHeight === true || row?.layoutSizingVertical === 'HUG'
+    || (row?.descriptionSlot === true && row?.ceiling?.h == null && row?.maxLines == null)
+    || UNBOUNDED_WRAP_NAME.test(row?.name || '')) {
+    return SLOT_KIND.UNBOUNDED_WRAP;
+  }
+  return SLOT_KIND.STANDARD;
+}
+
+export function readableFloorPxForEnd(end) {
+  return end === 'mobile' ? 10 : 12;
+}
+
+function lockKeyValue(value) {
+  if (value == null) return null;
+  if (typeof value === 'string' || typeof value === 'number') return String(value);
+  if (typeof value === 'object') {
+    if (typeof value.key === 'string' || typeof value.key === 'number') return String(value.key);
+    try { return JSON.stringify(value); } catch { return null; }
+  }
+  return null;
+}
+
+export function groupLockKey(row) {
+  const end = row?.end ?? '';
+  const candidates = [
+    ['groupLock', row?.groupLock],
+    ['switchGroup', row?.switchGroup ?? row?.parentSwitchId],
+    ['navColumnGroup', row?.navColumnGroup],
+    ['cardRowGroup', row?.cardRowGroup],
+  ];
+  for (const [kind, candidate] of candidates) {
+    const value = lockKeyValue(candidate);
+    if (value != null && value !== '') return kind + ':' + end + ':' + value;
+  }
+  return null;
+}
+
 // 盒子上限：节点自身与其祖先链 layout.maxWidth/maxHeight 中取最接近的一层
 // （就近原则：外层上限约束整框，内层直接约束文本盒）。只认比设计盒大的上限，
 // 比设计盒小的上限与设计稿矛盾，忽略并由溢出核验兜底。
@@ -42,12 +97,14 @@ export function localeSelector(tag, id) {
 export function fitGroups(rows) {
   const groups = new Map();
   for (const row of rows) {
-    // 对称分栏（2026-12-17 Lead 时间组裁定第 3、4 条）：带 splitGroup 的行按
-    // 「分隔线条带 × y 带」跨卡成组——两个标题同组、两个日期同组，链内所有
-    // 步骤同步推进（同缩放比、同时换行），保持左右对称，不允许一边大一边小。
-    const key = row.splitGroup
-      ? JSON.stringify(['split', row.end, row.splitGroup.key, row.splitGroup.band])
-      : JSON.stringify([row.end, row.screen, row.parent, row.role]);
+    // 同组同尺（Wave 2-C）：显式组锁优先跨卡/跨轮播/跨导航列成组；
+    // 其次保持既有对称分栏 splitGroup；最后回退原有布局分组。
+    const locked = groupLockKey(row);
+    const key = locked != null
+      ? JSON.stringify(['lock', locked])
+      : row.splitGroup
+        ? JSON.stringify(['split', row.end, row.splitGroup.key, row.splitGroup.band])
+        : JSON.stringify([row.end, row.screen, row.parent, row.role]);
     const group = groups.get(key) ?? [];
     group.push(row);
     groups.set(key, group);
@@ -67,7 +124,11 @@ export function minimumScale(row) {
   // 9.34px，10px 全尺寸底线 = floor 1.07 锁死；折回后 floor = 10×0.66/9.34 = 0.707，
   // 比例底线 .75 起主导作用，保留缩放余地）。
   const zoomRatio = Number.isFinite(row.zoomRatio) && row.zoomRatio > 0 ? row.zoomRatio : 1;
-  const absoluteFloor = (row.fontPx / zoomRatio >= FIT_POLICY.fontScaleFloorPx ? FIT_POLICY.fontScaleFloorPx : FIT_POLICY.captionScaleFloorPx) * zoomRatio;
+  const slotKind = classifyTypographySlot(row);
+  const end = row.end;
+  const absoluteFloor = slotKind === SLOT_KIND.HARD_SINGLE_LINE && ['mobile', 'pc', 'desktop'].includes(end)
+    ? readableFloorPxForEnd(end) * zoomRatio
+    : (row.fontPx / zoomRatio >= FIT_POLICY.fontScaleFloorPx ? FIT_POLICY.fontScaleFloorPx : FIT_POLICY.captionScaleFloorPx) * zoomRatio;
   return Math.max(FIT_POLICY.fontScaleFloorRatio, absoluteFloor / row.fontPx);
 }
 

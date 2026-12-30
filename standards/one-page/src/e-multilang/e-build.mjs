@@ -22,6 +22,8 @@ import { localeConfig, localeHtml, localeRuntime, parseConfig, payloadJson, prep
 import { attachLocaleVariantDom, planLocaleVariantDom, toAssetExportPlans } from './locale-variant-dom.mjs';
 import { flexFrameRules } from './locale-flex-frames.mjs';
 import { assertTranslationTableContract, checkedLocale } from './locale-copy-audit.mjs';
+import { SLOT_KIND, buildSlotShortenReport, buildVerticalCenterRules, classifyTypographySlot, normalizeEnglishQuotesText, semanticWrapCssForLang } from './locale-typography.mjs';
+import { READABLE_FONT_FLOOR_PX } from '../b-copy-shorten.mjs';
 import { aspectDeviation, imageScaleMode, matchesBasePixels, pruneSupersededMasters, resampleLocaleImage } from './locale-image-resample.mjs';
 import { attachForeignNodesToHtml, auditForeignObligations, foreignAssetPathMap, mergeForeignConfig, planForeignNodes, serializeConfig } from './locale-foreign-nodes.mjs';
 
@@ -147,6 +149,12 @@ export function planAdjustments(locale, observations, round) {
   for (const group of fitGroups([...byId.values()]).filter((rows) => rows.some((row) => row.overflow || row.occluded)).map((rows) => rows.filter((row) => !row.flexAuto))) {
     if (!group.length) continue;
     need(!group.some((row) => row.locked), '排版组包含手调锁定对象：' + group.map((row) => row.id).join(', '));
+    // 旋转节点保持既有 issue #357 适配链（semantic-wrap → letter-spacing → font-scale）；
+    // 其余行按 Wave 2-C 槽位分流。
+    const slotOf = (row) => (row.rotated ? SLOT_KIND.STANDARD : classifyTypographySlot(row));
+    const slotKinds = group.map(slotOf);
+    const allUnbounded = slotKinds.every((kind) => kind === SLOT_KIND.UNBOUNDED_WRAP);
+    const allHardSingle = slotKinds.every((kind) => kind === SLOT_KIND.HARD_SINGLE_LINE);
     // 组内同步推进：取组里最慢的步号（已推进过的行不重复应用）。
     const steps = group.map((row) => locale.fitStep.get(row.id) ?? -1);
     let step = Math.max(...steps) + 1;
@@ -156,9 +164,16 @@ export function planAdjustments(locale, observations, round) {
       // 纯高度溢出（宽度装得下）时换行步无可应用对象——行跳过但步号被标记已消耗，
       // 字距/字号永远走不到，链条死循环耗尽（移动端弹窗外语长句实证）。此时整步不适用，
       // 与「无 ceiling 跳过 box-grow」同型推进到下一步。
-      if (which === 1) return group.some((row) => !(row.overflowH && !row.currentOverflowW));
+      // Wave 2-C 槽位分流：无限高说明槽位必须允许换行；硬单行槽位禁止折行。
+      if (which === 1) {
+        if (allUnbounded) return true;
+        if (allHardSingle) return false;
+        return group.some((row) => !(row.overflowH && !row.currentOverflowW));
+      }
+      if (which === 3) return !allUnbounded;
       return true;
     };
+    if (allUnbounded && step === 3) step = 4; // font-scale 对无限高槽位禁用
     while (step <= 3 && !applicable(step)) step++;
     need(step <= 3, '排版适配链四步用尽仍溢出：' + group.map((row) => row.id).join(', '));
     for (const row of group) locale.fitStep.set(row.id, step);
@@ -195,13 +210,17 @@ export function planAdjustments(locale, observations, round) {
       // 两行 80px 溢出。纯高度溢出的行不归换行管，交给字距/字号。
       // flexAuto 行（弹窗 flex frame 内）按 Lead (c) 裁定整链豁免。
       if (row.flexAuto) continue;
-      if (row.overflowH && !row.currentOverflowW) continue; // 宽溢出行照写 pre-wrap（下行不变）
+      const slotKind = slotOf(row);
+      if (slotKind === SLOT_KIND.HARD_SINGLE_LINE) continue; // 硬单行禁用折行
+      const unbounded = slotKind === SLOT_KIND.UNBOUNDED_WRAP;
+      if (!unbounded && row.overflowH && !row.currentOverflowW) continue; // 宽溢出行照写 pre-wrap（下行不变）
       const selector = localeSelector(locale.tag, row.id);
       // 旋转节点维持既有不写 width/height/margin-left 的约束（issue #357）；
       // 其余行仅在尚无有效宽度约束时覆盖 C2 遗留的 width:max-content。
       const widthDecl = row.rotated || hasConstrainedWidthRule(locale.rules, selector) ? '' : ';width:var(--width)';
-      locale.rules.add(selector + '{white-space:pre-wrap;overflow-wrap:normal;word-break:normal;line-break:strict' + widthDecl + '}');
-      locale.lists.adjustments.push({ id:row.id, kind:'semantic-wrap' });
+      const heightDecl = unbounded ? ';height:auto' : '';
+      locale.rules.add(selector + '{' + semanticWrapCssForLang(locale.tag) + heightDecl + widthDecl + '}');
+      locale.lists.adjustments.push({ id:row.id, kind:'semantic-wrap', ...(unbounded ? { slotKind } : {}) });
     } else if (step === 2) for (const row of group) {
       if (row.flexAuto) continue;
       // 字距按字号相对值收紧（-0.02em），不猜测成品原有 letter-spacing 变量名；
@@ -222,7 +241,35 @@ export function planAdjustments(locale, observations, round) {
           row.zoomRatio = zoomRatio;
         } else if (Number.isFinite(row.unit) && row.unit > 0) row.fontPx = row.fontPx / row.unit;
       }
-        for (const change of fitGroup(group.filter((row) => !row.flexAuto))) {
+        let fontChanges;
+        try {
+          fontChanges = fitGroup(group.filter((row) => !row.flexAuto));
+        } catch (error) {
+          if (/底线/.test(error?.message ?? '')) {
+            const hardRows = group.filter((row) => slotOf(row) === SLOT_KIND.HARD_SINGLE_LINE);
+            if (hardRows.length) {
+              const report = buildSlotShortenReport({
+                rows: group.map((row) => ({
+                  ...row,
+                  baseFontSizePx: row.baseFontSizePx ?? row.fontPx ?? row.designFontPx,
+                  targetText: row.targetText ?? row.text ?? row.translation ?? '',
+                  sourceText: row.sourceText ?? row.source ?? '',
+                  end: row.end ?? group[0].end,
+                  lang: row.lang ?? locale.lang,
+                  box: row.box,
+                  ceiling: row.ceiling,
+                })),
+                lang: locale.lang,
+                end: group[0].end,
+                floors: READABLE_FONT_FLOOR_PX,
+              });
+              locale.lists.copyShortenRecommendations = report;
+              error.copyShortenList = report;
+            }
+          }
+          throw error;
+        }
+        for (const change of fontChanges) {
         locale.rules.add(localeSelector(locale.tag, change.id) + '{font-size:calc(var(--font-size) * ' + change.scale + ')}');
         locale.lists.adjustments.push({ ...change, kind:'font-scale' });
       }
@@ -410,6 +457,23 @@ function applyVariantInstanceLayouts(locale, measured, b3, meta, { eager = false
 
 const isDigestLike = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 
+function resolveDesignContracts(options, b3) {
+  const fromOption = options?.designContracts ?? null;
+  if (fromOption && typeof fromOption === 'object') return fromOption;
+  if (typeof fromOption === 'string' && fromOption) {
+    try { return JSON.parse(readFileSync(fromOption, 'utf8')); } catch { /* 回退 B3 payload */ }
+  }
+  for (const [key, bytes] of b3?.payloads ?? []) {
+    if (!/design-contracts\.json$/.test(String(key))) continue;
+    try {
+      const text = Buffer.isBuffer(bytes) ? bytes.toString('utf8') : String(bytes);
+      const parsed = JSON.parse(text);
+      if (parsed && Array.isArray(parsed.verticalCenterRegions)) return parsed;
+    } catch { /* 忽略非 JSON payload */ }
+  }
+  return null;
+}
+
 // E 入口外语闸（纯函数，可单测）：B 阶段移交的外语问题不为空即硬拦。
 // 字体映射修订豁免（2026-12-15 Lead 裁定，按 #263/4567f7d 已有语义）：
 // revisionTargets 登记过的 family/weight|lang → resourceId，FONT_IDENTITY/FONT_FILE
@@ -539,6 +603,31 @@ export async function runEBuild(options = {}) {
     const originalCss = locks(readRegular(scratch, 'page/css/locales.css').toString());
     const scopeLanguages = b3.manifest.scope.languages;
     const locales = targets.map((lang) => prepareLocale({ b3, meta: { ...meta, pageRoot: join(scratch, 'page') }, lang, runtimeSource, originalCss, scopeLanguages }));
+    const designContracts = resolveDesignContracts(options, b3);
+    for (const locale of locales) {
+      // 韩语基线：整页 .copy 禁止词内折行（与语义换行规则双层保障）。
+      if (/^(?:ko|kr)(?:-|$)/i.test(locale.tag || '')) {
+        locale.rules.add('html:lang(' + locale.tag + ') .copy{word-break:keep-all;overflow-wrap:normal}');
+      }
+      // 英文弯引号规范：译文中的全角/弯引号统一为 ASCII 直引号。
+      if (/^en(?:-|$)/i.test(locale.tag || '')) {
+        for (const row of locale.rows ?? []) {
+          if (typeof row.text === 'string') row.text = normalizeEnglishQuotesText(row.text, { lang: locale.tag });
+        }
+      }
+      // Wave 2-H @align=v-center 设计契约：为垂直居中区域注入 flex 居中规则。
+      if (Array.isArray(designContracts?.verticalCenterRegions) && designContracts.verticalCenterRegions.length) {
+        const domIdByNodeId = new Map();
+        for (const trace of meta.nodes ?? []) {
+          if (trace?.nodeId && trace?.domId) domIdByNodeId.set(trace.nodeId, trace.domId);
+        }
+        for (const rule of buildVerticalCenterRules({
+          tag: locale.tag,
+          verticalCenterRegions: designContracts.verticalCenterRegions,
+          domIdByNodeId,
+        })) locale.rules.add(rule);
+      }
+    }
     // 语言可见性（issue #385）：被 hiddenInLocales / 原生外语弹窗非目标语言隐藏的弹层，
     // 对对应语言显式写入 overlayExclusions（reason=locale-hidden），不再改写义务行或从
     // 原始义务清单上删除；闭环闸与下游验包按同一 hiddenDomIds 真相源交叉核验。

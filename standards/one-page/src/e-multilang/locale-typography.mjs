@@ -1,0 +1,528 @@
+// Wave 2-C 多语言文字排版与字重规范（纯函数 + 真实 Chromium 行断核验）。
+// 所有输入输出均为合成/脱敏接口，不包含任何项目真实文案或路径。
+import {
+  COPY_SHORTEN_SCHEMA,
+  READABLE_FONT_FLOOR_PX,
+  estimateCopyShrink,
+  renderCopyShortenMarkdown,
+} from '../b-copy-shorten.mjs';
+import {
+  SLOT_KIND,
+  classifyTypographySlot,
+  groupLockKey,
+  localeSelector,
+  readableFloorPxForEnd,
+} from './locale-css-fit.mjs';
+
+export { SLOT_KIND, classifyTypographySlot, groupLockKey, readableFloorPxForEnd };
+
+function mergedFloors(floors) {
+  return {
+    mobile: Number(floors?.mobile ?? READABLE_FONT_FLOOR_PX.mobile),
+    desktop: Number(floors?.desktop ?? READABLE_FONT_FLOOR_PX.desktop),
+  };
+}
+
+export function buildSlotShortenReport({ rows = [], lang = 'en', end = 'desktop', floors = READABLE_FONT_FLOOR_PX } = {}) {
+  const resolvedFloors = mergedFloors(floors);
+  const items = [];
+  let totalChecked = 0;
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    const baseFontSizePx = Number(row.baseFontSizePx ?? row.fontPx ?? row.designFontPx ?? row.fontSize ?? NaN);
+    const targetText = String(row.targetText ?? row.text ?? row.translation ?? '');
+    const sourceText = String(row.sourceText ?? row.source ?? '');
+    const slotWidthPx = Number(row.slotWidthPx ?? row.box?.w ?? row.ceiling?.w ?? 0) || 0;
+    const slotHeightPx = Number(row.slotHeightPx ?? row.box?.h ?? row.ceiling?.h ?? 0) || 0;
+    const lineHeightPx = Number(row.lineHeightPx ?? row.lineHeight ?? 0) || 0;
+    const rowEnd = row.end ?? end;
+    const targetLang = row.targetLang ?? row.lang ?? lang;
+    totalChecked += 1;
+    const estimate = Number.isFinite(baseFontSizePx) && baseFontSizePx > 0
+      ? estimateCopyShrink({
+        sourceText,
+        targetText,
+        baseFontSizePx,
+        slotWidthPx,
+        slotHeightPx,
+        lineHeightPx,
+        end: rowEnd,
+        targetLang,
+        maxLines: 1,
+        floors: resolvedFloors,
+      })
+      : { floorPx: rowEnd === 'mobile' ? resolvedFloors.mobile : resolvedFloors.desktop,
+        estimatedFontSizePx: null, shrinkRatio: 1, maxLines: 1, slotWidthPx, slotHeightPx,
+        exceedsFloor: false, suggestedMaxChars: null, suggestedShortenPercent: null,
+        actionRequired: null };
+    const flagged = estimate.exceedsFloor === true || row.forceShortenFlag === true;
+    if (!flagged) continue;
+    items.push({
+      end: rowEnd,
+      nodeId: row.nodeId ?? row.id ?? null,
+      nodeName: row.nodeName ?? row.name ?? null,
+      section: row.section ?? null,
+      targetLang,
+      sourceText,
+      targetText,
+      baseFontSizePx: Number.isFinite(baseFontSizePx) ? baseFontSizePx : null,
+      estimatedFontSizePx: estimate.estimatedFontSizePx,
+      floorPx: estimate.floorPx,
+      shrinkRatio: estimate.shrinkRatio,
+      maxLines: estimate.maxLines ?? 1,
+      slotWidthPx,
+      slotHeightPx,
+      exceedsFloor: true,
+      suggestedMaxChars: estimate.suggestedMaxChars,
+      suggestedShortenPercent: estimate.suggestedShortenPercent,
+      actionRequired: estimate.actionRequired ?? 'human-copy-shorten',
+      ...(row.forceShortenFlag === true ? { forceShortenFlag: true } : {}),
+    });
+  }
+  const report = {
+    schema: COPY_SHORTEN_SCHEMA,
+    floors: resolvedFloors,
+    totalChecked,
+    flaggedCount: items.length,
+    items,
+  };
+  return { ...report, markdown: renderCopyShortenMarkdown(report) };
+}
+
+export function buildVerticalCenterRules({ tag, verticalCenterRegions = [], domIdByNodeId = new Map() } = {}) {
+  if (!tag) throw new Error('缺垂直居中规则语言标签');
+  const lookup = domIdByNodeId instanceof Map
+    ? domIdByNodeId
+    : new Map(Object.entries(domIdByNodeId ?? {}));
+  const rules = [];
+  const seen = new Set();
+  for (const region of verticalCenterRegions ?? []) {
+    if (region?.align !== 'v-center') continue;
+    const domId = region.domId ?? lookup.get(region.nodeId);
+    if (!domId) continue;
+    const selector = localeSelector(tag, domId);
+    if (seen.has(selector)) continue;
+    seen.add(selector);
+    rules.push(selector + '{display:flex;flex-direction:column;justify-content:center}');
+  }
+  return rules;
+}
+
+function rectCenterY(value) {
+  if (!value || typeof value !== 'object') return NaN;
+  if (Number.isFinite(value.centerY)) return value.centerY;
+  if (Number.isFinite(value.top) && Number.isFinite(value.bottom)) return (value.top + value.bottom) / 2;
+  if (Number.isFinite(value.y) && Number.isFinite(value.height)) return value.y + value.height / 2;
+  if (Number.isFinite(value.y) && Number.isFinite(value.h)) return value.y + value.h / 2;
+  return NaN;
+}
+
+export function auditDecoratedTitleCentering({ left, title, right }, { tolerancePx = 2 } = {}) {
+  const leftY = rectCenterY(left);
+  const titleY = rectCenterY(title);
+  const rightY = rectCenterY(right);
+  const deltaLeftPx = Math.abs(leftY - titleY);
+  const deltaRightPx = Math.abs(rightY - titleY);
+  const deltaSidesPx = Math.abs(leftY - rightY);
+  const maxDeltaPx = Math.max(deltaLeftPx, deltaRightPx, deltaSidesPx);
+  return {
+    ok: Number.isFinite(maxDeltaPx) && maxDeltaPx <= tolerancePx,
+    maxDeltaPx,
+    deltaLeftPx,
+    deltaRightPx,
+    deltaSidesPx,
+  };
+}
+
+export function auditGroupLockConsistency(measuredRows, { tolerancePx = 0.01 } = {}) {
+  const groups = new Map();
+  for (const row of measuredRows ?? []) {
+    const key = groupLockKey(row);
+    if (key == null) continue;
+    const list = groups.get(key) ?? [];
+    list.push(row);
+    groups.set(key, list);
+  }
+  const violations = [];
+  const fields = [
+    ['fontSizePx', (row) => Number(row.fontSizePx ?? row.fontPx)],
+    ['lineHeightPx', (row) => Number(row.lineHeightPx ?? row.lineHeight ?? 0)],
+    ['letterSpacingPx', (row) => Number(row.letterSpacingPx ?? row.letterSpacing ?? 0)],
+  ];
+  for (const [key, group] of groups) {
+    if (group.length < 2) continue;
+    const reference = group[0];
+    for (const [field, read] of fields) {
+      const expected = read(reference);
+      for (const member of group.slice(1)) {
+        const actual = read(member);
+        if (!Number.isFinite(expected) || !Number.isFinite(actual) || Math.abs(expected - actual) > tolerancePx) {
+          violations.push({
+            key,
+            field,
+            referenceId: reference.id ?? null,
+            id: member.id ?? null,
+            expected,
+            actual,
+            delta: Number.isFinite(expected) && Number.isFinite(actual) ? Math.abs(expected - actual) : null,
+          });
+        }
+      }
+    }
+  }
+  return { ok: violations.length === 0, groupsChecked: groups.size, violations };
+}
+
+const QUOTE_RULES = [
+  [/[\u2018\u2019\uFF07]/g, "'"],
+  [/[\u201C\u201D\uFF02]/g, '"'],
+];
+
+export function normalizeEnglishQuotes(text, { lang = 'en' } = {}) {
+  const value = String(text ?? '');
+  if (!/^en(?:-|$)/i.test(String(lang || ''))) {
+    return { text: value, normalized: false, count: 0 };
+  }
+  let out = value;
+  let count = 0;
+  for (const [pattern, replacement] of QUOTE_RULES) {
+    out = out.replace(pattern, () => { count += 1; return replacement; });
+  }
+  return { text: out, normalized: count > 0, count };
+}
+
+export function normalizeEnglishQuotesText(text, opts) {
+  return normalizeEnglishQuotes(text, opts).text;
+}
+
+export const LANG_WEIGHT_MAP_SCHEMA = 'onepage-lang-weight-map/v1';
+export const LANG_WEIGHT_SLOTS = Object.freeze(['heading', 'subheading', 'body', 'caption', 'button']);
+export const LANG_WEIGHT_LANGUAGES = Object.freeze(['zh-CN', 'zh-TW', 'en', 'ja', 'ko']);
+
+function weightsContainer(templateObj) {
+  if (templateObj?.languages && typeof templateObj.languages === 'object' && !Array.isArray(templateObj.languages)) {
+    return templateObj.languages;
+  }
+  return templateObj;
+}
+
+export function validateLangWeightMapTemplate(templateObj) {
+  const errors = [];
+  if (!templateObj || typeof templateObj !== 'object' || Array.isArray(templateObj)) {
+    return { ok: false, errors: ['字重映射模板必须是对象'] };
+  }
+  if (templateObj.schema !== LANG_WEIGHT_MAP_SCHEMA) {
+    errors.push('字重映射模板 schema 必须为 ' + LANG_WEIGHT_MAP_SCHEMA);
+  }
+  if (!Object.hasOwn(templateObj, 'projectOverrides')) {
+    errors.push('字重映射模板缺 projectOverrides');
+  } else {
+    const overrides = templateObj.projectOverrides;
+    if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides) || Object.keys(overrides).length) {
+      errors.push('标准仓字重映射模板 projectOverrides 必须为空对象');
+    }
+  }
+  const container = weightsContainer(templateObj);
+  for (const lang of LANG_WEIGHT_LANGUAGES) {
+    const entry = container?.[lang];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      errors.push('字重映射模板缺语言映射：' + lang);
+      continue;
+    }
+    for (const slot of LANG_WEIGHT_SLOTS) {
+      const weight = entry[slot];
+      if (typeof weight !== 'number' || !Number.isFinite(weight) || weight < 100 || weight > 900) {
+        errors.push('字重映射非法：' + lang + '.' + slot + '=' + String(weight));
+      }
+    }
+  }
+  return { ok: errors.length === 0, errors };
+}
+
+export function renderLangWeightMapCss(weightMap) {
+  const container = weightsContainer(weightMap);
+  const rules = [];
+  if (!container || typeof container !== 'object') return rules;
+  for (const [lang, entry] of Object.entries(container)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    if (!/^[a-zA-Z-]+$/.test(lang)) continue;
+    const declarations = [];
+    for (const slot of LANG_WEIGHT_SLOTS) {
+      const weight = entry[slot];
+      if (typeof weight !== 'number' || !Number.isFinite(weight)) continue;
+      declarations.push('--weight-' + slot + ':' + weight);
+    }
+    if (!declarations.length) continue;
+    rules.push('html:lang(' + lang + '){' + declarations.join(';') + '}');
+  }
+  return rules;
+}
+
+function isKoreanTag(tag) {
+  const value = String(tag || '').toLowerCase();
+  return value === 'ko' || value === 'kr' || value.startsWith('ko-') || value.startsWith('kr-');
+}
+
+export function semanticWrapCssForLang(tag) {
+  if (isKoreanTag(tag)) {
+    return 'white-space:pre-wrap;overflow-wrap:normal;word-break:keep-all;line-break:strict';
+  }
+  return 'white-space:pre-wrap;overflow-wrap:normal;word-break:normal;line-break:strict';
+}
+
+const MONTHS = 'Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec';
+
+export function protectAtomicTokens(text) {
+  let out = String(text ?? '');
+  // ISO 日期：ASCII 连字符改不间断连字符，防止 2026-12-30 被折行拆开。
+  out = out.replace(/\b(\d{4})-(\d{2})-(\d{2})\b/g, '$1\u2011$2\u2011$3');
+  // 型号 / 专有连字符：大写开头、数字段或单字母后缀改用不间断连字符。
+  out = out.replace(/\b([A-Za-z][A-Za-z0-9]*)-([A-Za-z0-9]+)\b/g, (match, left, right) => {
+    if (/^[A-Z]/.test(left) || /^\d/.test(right) || /^[A-Z]$/.test(right)) return left + '\u2011' + right;
+    return match;
+  });
+  // 乘号（含 x 10 形态）+ 数字：用 word joiner 绑定。
+  out = out.replace(/(\u00D7)\s*(\d+)/g, '$1\u2060$2');
+  out = out.replace(/(^|[^\p{L}\p{N}])([xX])\s+(\d+)/gu, (match, prefix, sign, digits) => prefix + sign + '\u2060' + digits);
+  // 数字 + 单位：用 NBSP 绑定，避免数值与单位分处两行。
+  out = out.replace(
+    /(\d+(?:[.,]\d+)?)[ \t\u00A0]+(%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])(?![A-Za-z])/g,
+    '$1\u00A0$2',
+  );
+  // 英文月 + 日：NBSP 绑定。
+  out = out.replace(new RegExp('\\b(' + MONTHS + ')[ \\t\\u00A0]+(\\d{1,2})(?![A-Za-z0-9])', 'g'), '$1\u00A0$2');
+  return out;
+}
+
+export function applySemanticCopyPreparation(text, { lang = 'en' } = {}) {
+  const normalized = normalizeEnglishQuotesText(text, { lang });
+  return protectAtomicTokens(normalized);
+}
+
+const ATOMIC_PATTERNS = [
+  new RegExp('(?:^|[^\\p{L}\\p{N}])[\\u00D7xX]\\s*\\d+', 'gu'),
+  new RegExp('\\b(?:' + MONTHS + ')[ \\t\\u00A0]*\\d{1,2}\\b', 'g'),
+  /\b[A-Za-z][A-Za-z0-9]*[-\u2011][A-Za-z0-9]+\b/g,
+  /\b\d{4}[-\u2011]\d{2}[-\u2011]\d{2}\b/g,
+  /\b\d+(?:[.,]\d+)?[ \t\u00A0]*(?:%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])\b/g,
+];
+
+function isHangulSyllable(ch) {
+  if (!ch) return false;
+  const code = ch.codePointAt(0);
+  return code >= 0xAC00 && code <= 0xD7A3;
+}
+
+function collectAtomicTokens(text, provided) {
+  const tokens = [];
+  const seen = new Set();
+  const add = (token, index) => {
+    if (!token) return;
+    const key = index + ':' + token;
+    if (seen.has(key)) return;
+    seen.add(key);
+    tokens.push({ token, index });
+  };
+  for (const token of provided ?? []) {
+    if (typeof token !== 'string' || !token) continue;
+    let from = 0;
+    for (;;) {
+      const index = text.indexOf(token, from);
+      if (index < 0) break;
+      add(token, index);
+      from = index + token.length;
+    }
+  }
+  for (const pattern of ATOMIC_PATTERNS) {
+    pattern.lastIndex = 0;
+    const matches = text.matchAll(pattern);
+    for (const match of matches) {
+      const raw = match[0];
+      const leading = /^[^\p{L}\p{N}×xX]/u.test(raw) ? 1 : 0;
+      const token = raw.slice(leading).trimStart();
+      add(token, match.index + leading + (raw.slice(leading).length - raw.slice(leading).trimStart().length));
+    }
+  }
+  return tokens;
+}
+
+export async function auditRenderedLineBreaks(page, {
+  selectors = [],
+  orphanRatio = 0.25,
+  lang = '',
+  atomicTokens = [],
+} = {}) {
+  const report = await page.evaluate(({ selectors, orphanRatio, lang, atomicTokens }) => {
+    const HANGUL = (ch) => {
+      if (!ch) return false;
+      const code = ch.codePointAt(0);
+      return code >= 0xAC00 && code <= 0xD7A3;
+    };
+    const orphanRatioValue = Number.isFinite(Number(orphanRatio)) && Number(orphanRatio) > 0 ? Number(orphanRatio) : 0.25;
+    const isKorean = /^(?:ko|kr)(?:-|$)/i.test(String(lang || ''));
+    const results = [];
+    const violations = [];
+    const MONTHS = 'Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec';
+    const tokenPatterns = [
+      new RegExp('(?:^|[^\\p{L}\\p{N}])[\\u00D7xX]\\s*\\d+', 'gu'),
+      new RegExp('\\b(?:' + MONTHS + ')[ \\t\\u00A0]*\\d{1,2}\\b', 'g'),
+      /\b[A-Za-z][A-Za-z0-9]*[-\u2011][A-Za-z0-9]+\b/g,
+      /\b\d{4}[-\u2011]\d{2}[-\u2011]\d{2}\b/g,
+      /\b\d+(?:[.,]\d+)?[ \t\u00A0]*(?:%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])\b/g,
+    ];
+    for (const selector of selectors) {
+      const el = document.querySelector(selector);
+      if (!el) {
+        results.push({ selector, found: false });
+        violations.push({ type: 'selector-missing', selector, message: '找不到待检节点：' + selector });
+        continue;
+      }
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      const overflow = el.scrollWidth > el.clientWidth + 1;
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      const chars = [];
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const data = node.data;
+        for (let i = 0; i < data.length; i += 1) {
+          const ch = data[i];
+          const range = document.createRange();
+          range.setStart(node, i);
+          range.setEnd(node, i + 1);
+          const rects = range.getClientRects();
+          const r = rects.length ? rects[0] : range.getBoundingClientRect();
+          chars.push({ ch, textNode: node, index: i, top: r.top, left: r.left, right: r.right, width: r.width });
+        }
+      }
+      const lines = [];
+      for (const item of chars) {
+        if (item.ch === '\n') {
+          lines.push({ chars: [], top: item.top });
+          continue;
+        }
+        const current = lines.at(-1);
+        if (!current || Math.abs(item.top - current.top) > 2) {
+          lines.push({ chars: [item], top: item.top });
+        } else {
+          current.chars.push(item);
+        }
+      }
+      const filtered = lines.filter((line) => line.chars.length > 0);
+      const lineFacts = filtered.map((line) => {
+        const charsInLine = line.chars;
+        const nonSpace = charsInLine.filter((item) => !/\s/.test(item.ch));
+        const left = Math.min(...(nonSpace.length ? nonSpace : charsInLine).map((c) => c.left));
+        const right = Math.max(...(nonSpace.length ? nonSpace : charsInLine).map((c) => c.right));
+        return {
+          text: charsInLine.map((c) => c.ch).join(''),
+          width: Math.max(0, right - left),
+          top: line.top,
+          chars: charsInLine,
+        };
+      });
+      const lineOf = new Map();
+      for (let lineIndex = 0; lineIndex < filtered.length; lineIndex += 1) {
+        for (const item of filtered[lineIndex].chars) lineOf.set(item, lineIndex);
+      }
+      const orphan = (() => {
+        if (lineFacts.length < 2) return false;
+        const last = lineFacts.at(-1).width;
+        const prev = lineFacts.at(-2).width;
+        return prev > 0 && last / prev < orphanRatioValue;
+      })();
+      if (orphan) {
+        violations.push({ type: 'orphan', selector, message: '末行孤字：末行宽度/前行宽度 < ' + orphanRatioValue,
+          lastWidth: lineFacts.at(-1).width, prevWidth: lineFacts.at(-2).width });
+      }
+      if (overflow) violations.push({ type: 'overflow', selector, message: '节点存在水平溢出',
+        scrollWidth: el.scrollWidth, clientWidth: el.clientWidth });
+      let krWordSplit = false;
+      if (isKorean) {
+        for (let i = 0; i + 1 < filtered.length; i += 1) {
+          const a = filtered[i].chars;
+          const b = filtered[i + 1].chars;
+          const last = a.at(-1);
+          const first = b[0];
+          if (!last || !first) continue;
+          if (!HANGUL(last.ch) || !HANGUL(first.ch)) continue;
+          if (last.textNode === first.textNode && first.index === last.index + 1) {
+            krWordSplit = true;
+            violations.push({ type: 'kr-word-split', selector, line: i + 1,
+              message: '韩语词内被拆行：' + last.ch + first.ch });
+          }
+        }
+      }
+      const fullText = chars.map((c) => c.ch).join('');
+      const tokens = [];
+      const seenTokens = new Set();
+      const addToken = (token, startIndex) => {
+        if (!token) return;
+        const key = startIndex + ':' + token;
+        if (seenTokens.has(key)) return;
+        seenTokens.add(key);
+        tokens.push({ token, startIndex });
+      };
+      for (const token of atomicTokens) {
+        if (typeof token !== 'string' || !token) continue;
+        let from = 0;
+        for (;;) {
+          const at = fullText.indexOf(token, from);
+          if (at < 0) break;
+          addToken(token, at);
+          from = at + token.length;
+        }
+      }
+      for (const pattern of tokenPatterns) {
+        pattern.lastIndex = 0;
+        for (const match of fullText.matchAll(pattern)) {
+          const raw = match[0];
+          const leadingMatch = /^[^\p{L}\p{N}×xX]/u.exec(raw);
+          const leading = leadingMatch ? leadingMatch[0].length : 0;
+          const trimmed = raw.slice(leading).trimStart();
+          const offset = leading + (raw.slice(leading).length - raw.slice(leading).trimStart().length);
+          addToken(trimmed, match.index + offset);
+        }
+      }
+      const atomicSplits = [];
+      for (const { token, startIndex } of tokens) {
+        const indices = new Set();
+        for (let i = startIndex; i < startIndex + token.length; i += 1) {
+          const lineIndex = lineOf.get(chars[i]);
+          if (lineIndex != null) indices.add(lineIndex);
+        }
+        if (indices.size > 1) {
+          atomicSplits.push({ token, startIndex, lines: [...indices] });
+          violations.push({ type: 'atomic-token-split', selector, token,
+            message: '不间断词元被拆行：' + token });
+        }
+      }
+      results.push({
+        selector,
+        found: true,
+        text: el.textContent,
+        lineCount: lineFacts.length,
+        lines: lineFacts.map(({ text, width, top }) => ({ text, width, top })),
+        overflow,
+        orphan,
+        krWordSplit,
+        atomicSplits,
+        fontSize: style.fontSize,
+        boxWidth: rect.width,
+      });
+    }
+    return { results, violations };
+  }, { selectors, orphanRatio, lang, atomicTokens });
+  return { ok: report.violations.length === 0, results: report.results, violations: report.violations };
+}
+
+export function assertRenderedLineBreaksClean(reportOrPage, options) {
+  if (typeof reportOrPage?.evaluate === 'function') {
+    return auditRenderedLineBreaks(reportOrPage, options).then((report) => assertRenderedLineBreaksClean(report));
+  }
+  const report = reportOrPage;
+  if (!report?.ok) {
+    const detail = (report?.violations ?? []).map((item) => item.type + '@' + item.selector + ':' + item.message).join('；');
+    throw new Error('多语渲染断行核验未通过：' + (detail || '未知违规'));
+  }
+  return report;
+}
