@@ -20,6 +20,7 @@ import { collectB2 } from './b-collect.mjs';
 import { fatalDesignProblems } from './problems.mjs';
 import { canonicalJson, sha256Hex } from './canonical.mjs';
 import { dynamicNamingFiles } from './b-dynamic-naming.mjs';
+import { renderCopyShortenMarkdown } from './b-copy-shorten.mjs';
 
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const DEFAULT_RUN_ROOT = resolve(PACKAGE_ROOT, '../..');
@@ -294,6 +295,10 @@ function writeB2Outputs({ dir, runId, allocated, materials, collected, config, l
   const dataContractPath = join(outDir, 'data-contract.json');
   const sampleIndexPath = join(outDir, 'data-samples.json');
   const dataCheckPath = join(outDir, 'data-check.json');
+  const designContractsPath = join(outDir, 'design-contracts.json');
+  const copyShortenListPath = join(outDir, 'copy-shorten-list.json');
+  const copyShortenListMarkdownPath = join(outDir, 'copy-shorten-list.md');
+  const copyShortenListMarkdownJsonPath = join(outDir, 'copy-shorten-list-markdown.json');
   const supplementPath = join(outDir, 'b-supplement.json');
   const namingArtifacts = {};
   const namingFiles = dynamicNamingFiles(collected.dynamicNaming);
@@ -327,6 +332,15 @@ function writeB2Outputs({ dir, runId, allocated, materials, collected, config, l
   writeJsonFile(dataContractPath, collected.dataContract);
   writeJsonFile(sampleIndexPath, collected.sampleIndex);
   writeJsonFile(dataCheckPath, collected.dataCheck);
+  assertNoSecret(collected.designContracts, secret);
+  assertNoSecret(collected.copyShortenList, secret);
+  writeJsonFile(designContractsPath, collected.designContracts);
+  writeJsonFile(copyShortenListPath, collected.copyShortenList);
+  const copyShortenMarkdown = renderCopyShortenMarkdown(collected.copyShortenList);
+  assertNoSecret(copyShortenMarkdown, secret);
+  writeFileSync(copyShortenListMarkdownPath, copyShortenMarkdown, { encoding: 'utf8', flag: 'wx' });
+  // b-handoff 把所有 supplement.artifacts 当 JSON 读取；md 以 JSON 字符串侧车登记，正文仍是可读 md。
+  writeJsonFile(copyShortenListMarkdownJsonPath, copyShortenMarkdown);
   if (l10n) {
     l10nPath = join(outDir, 'l10n-snapshot.json');
     writeRawJson(l10nPath, l10n);
@@ -347,6 +361,9 @@ function writeB2Outputs({ dir, runId, allocated, materials, collected, config, l
       dataContract: artifact(dataContractPath),
       sampleIndex: artifact(sampleIndexPath),
       dataCheck: artifact(dataCheckPath),
+      designContracts: artifact(designContractsPath),
+      copyShortenList: artifact(copyShortenListPath),
+      copyShortenListMarkdown: { path: resolve(copyShortenListMarkdownJsonPath), digest: sha256Hex(copyShortenMarkdown), markdownPath: resolve(copyShortenListMarkdownPath) },
       ...(Object.keys(namingArtifacts).length ? { dynamicNaming: namingArtifacts } : {}),
     },
     completionContract: 'b2-input-completion/v1',
@@ -415,6 +432,9 @@ function writeB2Outputs({ dir, runId, allocated, materials, collected, config, l
     supplementPath: resolve(supplementPath),
     stagePath: resolve(stagePath),
     problemsPath: resolve(problemsPath),
+    designContractsPath: resolve(designContractsPath),
+    copyShortenListPath: resolve(copyShortenListPath),
+    copyShortenListMarkdownPath: resolve(copyShortenListMarkdownPath),
     stageVersion: stageDraft.version,
     problems: collected.problems,
     ...(Object.keys(namingArtifacts).length ? { dynamicNaming: namingArtifacts } : {}),

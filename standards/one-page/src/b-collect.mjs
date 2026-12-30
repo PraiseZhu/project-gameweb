@@ -53,6 +53,8 @@ import { canonicalJson, sha256Hex } from './canonical.mjs';
 import { localeHiddenNodes, nativeForeignModalLangs } from './locale-visibility.mjs';
 import { masterPartOf, variantNodePresence, variantCopyCeiling } from './e-multilang/locale-variant-fit.mjs';
 import { c2NodeView } from './c2-contract.mjs';
+import { extractDesignContracts } from './b-design-contracts.mjs';
+import { buildCopyShortenList } from './b-copy-shorten.mjs';
 
 const TYPE_ORDER = [
   'l10n-columns',
@@ -1515,10 +1517,26 @@ export function collectB2({
     })] : []),
   ];
 
+  const designContracts = extractDesignContracts({
+    inventories: compiled.inventories,
+    l10nSnapshot,
+  });
+  const copyShortenList = buildCopyShortenList({
+    inventories: compiled.inventories,
+    translations: l10n.translations,
+  });
   const todos = [];
   todos.push(...aggregateLinkTodos(compiled.inventories, obligations));
   todos.push(...socialIdentityTodos(obligations));
   todos.push(...pendingTranslationTodos(l10n.translations.pending, l10n.translations.targetLanguages));
+  if (copyShortenList.flaggedCount > 0) {
+    todos.push({
+      kind: 'copy-shorten-review',
+      blocking: false,
+      count: copyShortenList.flaggedCount,
+      summary: `有 ${copyShortenList.flaggedCount} 条外语译文估算缩字低于字号底线，请人工改短（不自动缩字或截断）`,
+    });
+  }
   const style = linkKeyStyle(linkKeysInInventories(compiled.inventories));
   if (style.mixed) {
     todos.push({
@@ -1604,5 +1622,7 @@ export function collectB2({
     dataContract: dataContract.contract,
     sampleIndex: dataContract.sampleIndex,
     dataCheck: dataContract.dataCheck,
+    designContracts,
+    copyShortenList,
   };
 }

@@ -309,3 +309,9 @@ XD Sites 预览站（`xdsite/worker-template.js` + `src/xdsite/build-preview-sit
 - **超宽底图横向铺满**：左右超出弹窗框的超宽底图移出缩放布局，按视口 `inset:0;width:100vw;height:100dvh` 定位并以 `object-fit:cover` 自然裁切，不暴露固定设计宽硬切边。
 - **右侧抽屉贴右**：弹窗框本身窄于舞台且贴舞台右边，或透明全舞台弹窗唯一可见内容为右贴面板（排除超宽底图、bg 与角标关闭按钮）时输出 `data-overlay-drawer="right"`，内容层右锚使 `|right - viewportW| <= 1px`；居中弹窗内部右贴插图不误判。
 - **回归**：`standards/one-page/test/issue389-b3-modal-drawer.test.mjs`：居中弹窗三档视口 `min(w,h)` 等比缩放与双轴居中、`3280×863` 超宽底图四边铺满与角点像素无硬切、PC/透明全舞台/移动宽屏抽屉 `<=1px` 及偏移 2px 反例被拒。
+
+## Wave 2-H 设计双向契约与超长外文改短清单
+
+- **5 类设计双向契约**：B1 抽取阶段生成 `b1.r<N>/design-contracts.json`，B2 补充阶段同步落盘 `b2.r<N>/design-contracts.json`，覆盖超宽弹窗底图、`disable` 时间态变体、多级弹窗 `@back=modal/<弹窗名>`、多工作表翻译表结构、轮播/说明正文 `@align=v-center` 垂直居中区域；只记录设计事实与估算，不改写原译文、原字号或设计几何。
+- **SC-A3 白名单标准仓留空口径**：标准仓 `config/lang-whitelist.json` 只保留空白默认模板（`version` / `global: []` / `byLang: {}`），不写入任何业务保留词；项目需要的保留词只在项目侧局部覆盖文件提供。B 阶段核对模板保持零业务词。
+- **SC-H2 超长外文改短清单**：外语译文按槽位宽度估算后若移动端 `< 10px` 或桌面端 `< 12px`，不静默缩字也不截断，B2 输出 `b2.r<N>/copy-shorten-list.json` 与 `copy-shorten-list.md`（逐条列出端别、节点、语种、原字号、估算缩后字号、底线、建议最大字数/缩短比例与文案摘要），并在待办中登记非阻断的 `copy-shorten-review` 供人工改短；该接口（`b-copy-shorten.mjs`）可被后续多语言阶段直接复用。

@@ -278,3 +278,21 @@ B3 的 `production/obligations.json` 绑定同版 B1/B2，条目状态为
 仅用于收集未决事实。
 
 靠不同视口边、并且中间完全分开的前景，应各自写成独立的 @part=foreground，不要合成一张图。
+
+### 设计双向契约（Wave 2-H）
+
+以下 5 类设计侧事实由命名契约与编译器双向记录，供 B 阶段自动提取与下游消费，不改变现役契约版本 `onepage-naming/v1.3`：
+
+1. **超宽弹窗底图**：页面 `modal/` 内 `bg/`（或非 `@part=foreground` 的 `img/`）宽度超过页面画布宽时，底图节点写入 `wideModalBackdrop`，所属弹窗节点写入 `wideBackdrop`，含 `nodeWidth`、`canvasWidth`、`overflowPx` 与 `layoutMode: viewport-cover-crop-x`，表示按视口横向 cover 裁切，不静默拉伸或缩小文字。
+2. **`disable` 时间态变体**：组件集变体属性轴中取值匹配 `disabl(e|ed)`（不区分大小写）时，组件集与对应节点写入 `timeStateVariants`，统一 `canonicalState: disable` 并记录属性轴、取值和禁用变体 ID；同一属性轴同时出现 `disable` 与 `disabled` 等多种写法时报 `TIME_STATE_VARIANT_DUPLICATE`。
+3. **多级弹窗返回**：`@back` 仅允许挂在 `btn/` 与 `hot/`，值必须为 `modal/<弹窗名>`。只能写在弹窗内部按钮上（否则报 `BACK_OUTSIDE_MODAL`），指向当前弹窗自身报 `BACK_SELF_MODAL`，与 `@go` / `@link` / `@action` / 配置动作冲突走既有 `ACTION_CONFLICT`。命中后动作类型为 `back-modal`，记录 `fromModal`、`source: figma:name:@back` 与 `modal-back` 关系。
+4. **多工作表翻译表结构**：翻译表快照支持顶层数组、`raw.sheets`、`raw.tables` 三种多工作表口径；每个工作表须含 `values`，可选 `sheetName` / `sheetId` / `title` / `name` / `source`，B 阶段输出 `schema: l10n-multisheet/v1` 的结构摘要（`sheetCount`、各表 `rowCount` 与 `detected`）。
+5. **轮播/说明正文垂直居中**：`@align` 仅允许挂在 `grp/`、`switch/`、`item/`、`copy/`，只接受 `v-center`（其它值报错）。命中节点写入 `verticalAlign: { mode: center, source: figma:name:@align }`，供多语言等长文案区域按垂直居中布局。
+
+### SC-A3 保留词白名单标准配置口径
+
+标准仓默认模板位于 `standards/one-page/config/lang-whitelist.json`，必须保持空模板：`version` / `global` / `byLang` 三键齐全，`global` 为空数组、`byLang` 为空对象，禁止写入任何业务词。项目允许保留的源语词只在项目侧局部覆盖文件中提供，不进入标准仓默认模板。
+
+### SC-H2 超长外文改短清单底线口径
+
+外文译文在槽位内若按可用宽度估算需要缩字到移动端 `< 10px` 或桌面端 `< 12px`，不得静默继续缩小字号，也不得截断原译文。B 阶段生成非阻断的改短清单（`copy-shorten-list.json` / `copy-shorten-list.md`），逐条列出端别、节点、语种、原字号、估算缩后字号、底线、建议最大字数与建议缩短比例，交由人工改短外文；报告只记录估算，不修改原译文与原字号。

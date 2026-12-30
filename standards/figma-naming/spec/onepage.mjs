@@ -18,7 +18,7 @@ export const PREFIX_NAMES = Object.freeze(Object.keys(ACTIVE_PREFIXES));
 export const LEGACY_ONLY = Object.freeze(['mix']);
 export const PARTS = Object.freeze(['foreground', 'pager', 'empty', 'page-current', 'page-total']);
 export const DATA_KINDS = Object.freeze(['list', 'slots', 'object']);
-export const NEW_PARAMS = Object.freeze(['part', 'show', 'data', 'field', 'state', 'template', 'for', 'action', 'motion', 'layer']);
+export const NEW_PARAMS = Object.freeze(['part', 'show', 'data', 'field', 'state', 'template', 'for', 'action', 'motion', 'layer', 'back', 'align']);
 export const PARAM_NAMES = Object.freeze([...LEGACY_PARAMS, ...NEW_PARAMS]);
 export const FLAGS = Object.freeze(['x', 'y', 'template']);
 export const FIXED_ASSETS = Object.freeze(['bg', 'kv']);
@@ -38,8 +38,25 @@ export const CAPABILITIES = Object.freeze({
 export const ACTION_TYPES = Object.freeze([
   'open-link', 'go-section', 'next-section', 'open-modal', 'close-modal',
   'set-state', 'toggle-state', 'next-page', 'previous-page', 'copy-text', 'show-target', 'hide-target', 'play-video',
-  'menu-select',
+  'menu-select', 'back-modal',
 ]);
+
+export const ALIGN_VALUES = Object.freeze(['v-center']);
+export const TIME_STATE_VARIANTS = Object.freeze(['disable', 'disabled']);
+export const MULTISHEET_CONTRACT = Object.freeze({
+  schema: 'l10n-multisheet/v1',
+  topLevelKeys: Object.freeze(['sheets', 'tables']),
+  requiredSheetFields: Object.freeze(['values']),
+  optionalSheetFields: Object.freeze(['sheetName', 'sheetId', 'title', 'name', 'source']),
+});
+export const LANG_WHITELIST_CONTRACT = Object.freeze({
+  defaultTemplatePath: 'standards/one-page/config/lang-whitelist.json',
+  standardRepoMustBeEmpty: true,
+  overrideScope: 'project-local',
+  requiredKeys: Object.freeze(['version', 'global', 'byLang']),
+});
+export const COPY_SHORTEN_FLOOR = Object.freeze({ mobile: 10, desktop: 12, unit: 'px' });
+
 export const MOTION_STANDARDS = Object.freeze([
   '8.1', '8.2', '9.1', '9.2', '9.3',
 ]);

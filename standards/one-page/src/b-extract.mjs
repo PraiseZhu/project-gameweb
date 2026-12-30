@@ -27,6 +27,7 @@ import { pairEnds } from './same-modules.mjs';
 import { dedupeProblems, fatalDesignProblems, problemFromStopped, problemsFromInventories } from './problems.mjs';
 import { loadProjectConfig } from './project-config.mjs';
 import { designHints } from './data-contract.mjs';
+import { extractDesignContracts } from './b-design-contracts.mjs';
 
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const DEFAULT_RUN_ROOT = resolve(PACKAGE_ROOT, '../..');
@@ -284,12 +285,16 @@ function writeBOutputs({ dir, ctx, secret, runId, beforePublish }) {
   }
   const hints = designHints(ctx.inventories ?? {});
   const hintsPath = join(outDir, 'hints.json');
+  const designContracts = extractDesignContracts({ inventories: ctx.inventories });
+  const designContractsPath = join(outDir, 'design-contracts.json');
   assertNoSecret(hints, secret);
   assertNoSecret(ctx.problems, secret);
   assertNoSecret(ctx.pairing, secret);
+  assertNoSecret(designContracts, secret);
   writeJsonFile(hintsPath, hints);
   writeJsonFile(problemsPath, ctx.problems);
   writeJsonFile(pairingPath, ctx.pairing);
+  writeJsonFile(designContractsPath, designContracts);
 
   const artifact = (filePath) => (
     filePath
@@ -313,6 +318,7 @@ function writeBOutputs({ dir, ctx, secret, runId, beforePublish }) {
       problems: artifact(problemsPath),
       pairing: artifact(pairingPath),
       hints: artifact(hintsPath),
+      designContracts: artifact(designContractsPath),
     },
   });
   assertNoSecret(extractRecord, secret);
@@ -365,6 +371,7 @@ function writeBOutputs({ dir, ctx, secret, runId, beforePublish }) {
     stagePath: resolve(stagePath),
     problemsPath: resolve(problemsPath),
     pairingPath: resolve(pairingPath),
+    designContractsPath: resolve(designContractsPath),
     snapshotPath: ctx.snapshotPath ? resolve(ctx.snapshotPath) : null,
     scopeVersion: ctx.scope?.scopeVersion ?? null,
     fileVersion: ctx.snapshot?.fileVersion ?? null,
