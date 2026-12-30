@@ -904,7 +904,7 @@ test('SC-C1：非旋转硬单行基线写 nowrap，高盒按钮不折行', { ski
   };
   applyHardSingleNowrapRules(locale);
   assert.ok([...locale.rules].includes('html:lang(en) #hard-high{white-space:nowrap}'));
-  assert.equal([...locale.rules].some((rule) => rule.includes('#hard-rot')), false, '旋转行不在基线规则范围');
+  assert.ok([...locale.rules].includes('html:lang(en) #hard-rot{white-space:nowrap}'), '旋转硬单行同样写基线 nowrap');
   const rules = [...locale.rules].join('\n');
   const { browser } = await launchChromium();
   try {
@@ -925,6 +925,27 @@ test('SC-C1：非旋转硬单行基线写 nowrap，高盒按钮不折行', { ski
     assert.equal(facts.lineCount, 1, '高盒硬单行必须保持单行不折行：' + JSON.stringify(facts));
   } finally { await browser.close(); }
 });
+
+test('SC-C4 Chromium：旋转 -45deg 韩语 + Model-900 元素断行审计 0 误报',
+  { skip: skipWithoutPlaywright() }, async () => {
+    const { browser } = await launchChromium();
+    try {
+      const page = await browser.newPage({ viewport: { width: 500, height: 400 } });
+      const text = applySemanticCopyPreparation('별빛이 Model-900 산과 강을', { lang: 'en' });
+      await page.setContent(`<!doctype html><html lang="ko"><head><style>
+        body{margin:0;font-family:"Malgun Gothic",Arial,sans-serif;font-size:16px;line-height:24px}
+        #rot{display:inline-block;width:260px;transform:rotate(-45deg);transform-origin:center;white-space:pre-wrap;overflow-wrap:normal;word-break:keep-all}
+      </style></head><body><div id="rot"></div></body></html>`);
+      await page.evaluate((value) => { document.getElementById('rot').textContent = value; }, text);
+      const audited = await auditRenderedLineBreaks(page, {
+        selectors: ['#rot'], lang: 'ko', orphanRatio: 0.01, ignoreOverflow: true,
+      });
+      assert.equal(audited.results[0].rotated, true);
+      assert.equal(audited.results[0].krWordSplit, false);
+      assert.equal(audited.results[0].atomicSplits.length, 0);
+      assert.equal(audited.ok, true, JSON.stringify(audited.violations));
+    } finally { await browser.close(); }
+  });
 
 test('SC-C1：双组硬单行同时触发 fitGroup 底线抛错时仍合并输出两组改短清单', () => {
   const mk = (id, parent) => ({

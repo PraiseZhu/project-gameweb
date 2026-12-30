@@ -176,7 +176,7 @@ function buildHardSingleShortenReport(locale, rows) {
 
 export function applyHardSingleNowrapRules(locale) {
   for (const row of locale?.rows ?? []) {
-    if (!row || row.slotKind !== SLOT_KIND.HARD_SINGLE_LINE || row.rotated === true) continue;
+    if (!row || classifyTypographySlot(row) !== SLOT_KIND.HARD_SINGLE_LINE) continue;
     locale.rules.add(localeSelector(locale.tag, row.id) + '{white-space:nowrap}');
   }
 }

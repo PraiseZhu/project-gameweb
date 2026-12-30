@@ -575,6 +575,35 @@ export async function auditRenderedLineBreaks(page, {
       const style = getComputedStyle(el);
       const rect = el.getBoundingClientRect();
       const overflow = el.scrollWidth > el.clientWidth + 1;
+      const rotated = (() => {
+        for (let current = el; current && current.nodeType === 1; current = current.parentElement) {
+          const transform = getComputedStyle(current).transform;
+          if (!transform || transform === 'none') continue;
+          const matrix = /^matrix\(([^)]+)\)$/.exec(transform);
+          if (matrix) {
+            const parts = matrix[1].split(',').map(Number);
+            if (Math.abs(parts[1]) > 1e-4 || Math.abs(parts[2]) > 1e-4) return true;
+          }
+          const matrix3d = /^matrix3d\(([^)]+)\)$/.exec(transform);
+          if (matrix3d) {
+            const parts = matrix3d[1].split(',').map(Number);
+            if (Math.abs(parts[1]) > 1e-4 || Math.abs(parts[2]) > 1e-4) return true;
+          }
+        }
+        return false;
+      })();
+      if (rotated) {
+        results.push({
+          selector, found: true, text: el.textContent, rotated: true,
+          lineCount: 0, lines: [], overflow, orphan: false, krWordSplit: false, atomicSplits: [],
+          fontSize: style.fontSize, boxWidth: rect.width,
+        });
+        if (overflow) {
+          violations.push({ type: 'overflow', selector, message: '节点存在水平溢出',
+            scrollWidth: el.scrollWidth, clientWidth: el.clientWidth });
+        }
+        continue;
+      }
       const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
       const chars = [];
       for (let node = walker.nextNode(); node; node = walker.nextNode()) {
@@ -696,6 +725,7 @@ export async function auditRenderedLineBreaks(page, {
       results.push({
         selector,
         found: true,
+        rotated: false,
         text: el.textContent,
         lineCount: lineFacts.length,
         lines: lineFacts.map(({ text, width, top }) => ({ text, width, top })),
