@@ -940,6 +940,16 @@ function rule(node, parent, key, index, family, asset, cover = false, gridChildr
   return '.' + key + '{' + css + '}\n' + negSpacing + localArt;
 }
 
+// SC-B1：首屏保持 heroKvCover 原语义（含 below-rail）；后续屏只提升真正满画布的
+// mode=full kv 背景层，绝不扩大 below-rail。结构门槛（满画布、无文字/交互子树、
+// 非透明裁切/嵌入海报）复用 heroKvCover，两处调用必须走同一判定。
+function screenBackdropKv(node, section, children, sectionIndex, descendants) {
+  if (sectionIndex === 0) return heroKvCover(node, section, children, sectionIndex, descendants);
+  if (node?.role !== 'kv') return false;
+  const decision = heroKvCover(node, section, children, 0, descendants);
+  return decision && decision.mode === 'full' ? decision : false;
+}
+
 export function coversCanvas(box, stage) {
   return Boolean(box && stage && stage.w > 0 && stage.h > 0
     && Math.abs(box.x) <= 1 && Math.abs(box.y) <= 1
@@ -1918,7 +1928,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const ownTab = tabBindings.find((item) => item.end === end && ref(item.tab) === ref(node));
       const childTabCtx = ownTab ? { bindings: tabGroupMaps.get(ref(ownTab.switch)) ?? [] }
         : (node.role === 'tab' || tabCtx) ? tabCtx : null;
-      const kvDecision = section && node.role === 'kv' ? heroKvCover(node, section, collectChildren(section).map((item) => ({ ...item, viewportRail: item.parentId === section.id ? viewportRail(item, section) : null })), sectionIndex, nodes.filter((item) => item.scope === node.scope && (item.ancestorIds ?? []).includes(node.id))) : false;
+      const kvDecision = section && node.role === 'kv' ? screenBackdropKv(node, section, collectChildren(section).map((item) => ({ ...item, viewportRail: item.parentId === section.id ? viewportRail(item, section) : null })), sectionIndex, nodes.filter((item) => item.scope === node.scope && (item.ancestorIds ?? []).includes(node.id))) : false;
       const cover = node.role === 'bg' || kvDecision?.mode === 'full' ? true : kvDecision?.mode === 'below-rail' ? 'below' : false;
       if (cover && node.role === 'kv') traceHero = cover;
       // issue #238 决办：Figma 里容器的透明区域不挡任何东西，网页上满幅容器默认会接收点击。
@@ -2856,7 +2866,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         const described = children.map((item) => ({ ...item, viewportRail: viewportRail(item, node) }));
         const isCoverChild = (child) => {
           if (child.role === 'bg') return true;
-          const mode = heroKvCover(child, node, described, sectionIndex, nodes.filter((item) => item.scope === child.scope && (item.ancestorIds ?? []).includes(child.id)))?.mode;
+          const mode = screenBackdropKv(child, node, described, sectionIndex, nodes.filter((item) => item.scope === child.scope && (item.ancestorIds ?? []).includes(child.id)))?.mode;
           return mode === 'full' || mode === 'below-rail';
         };
         const isForeground = (child) => child.part === 'foreground';
