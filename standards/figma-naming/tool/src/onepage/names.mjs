@@ -1,6 +1,6 @@
 import { parseName as parseLegacyName } from '../parse.mjs';
 import { PREFIXES as LEGACY_PREFIXES, LANG_CODE_SET } from '../../../spec/spec.mjs';
-import { ACTIVE_PREFIXES, LEGACY_ONLY, PARAM_NAMES, FLAGS, PARTS, DATA_KINDS } from '../../../spec/onepage.mjs';
+import { ACTIVE_PREFIXES, LEGACY_ONLY, PARAM_NAMES, FLAGS, PARTS, DATA_KINDS, ALIGN_VALUES } from '../../../spec/onepage.mjs';
 
 const DQ = String.fromCharCode(34);
 const BS = String.fromCharCode(92);
@@ -85,13 +85,17 @@ export function parseOnePageName(raw, { type = null, characters = null } = {}) {
       const allowed = key === 'part' ? (Object.hasOwn(partRoles,value) ? partRoles[value] : [])
         : key === 'template' ? ['item']
           : key === 'action' ? ['btn', 'hot']
-            : key === 'data' ? containers
-              : key === 'field' ? ['copy', 'img', 'btn', 'hot', 'dyn']
-                : key === 'state' ? productRoles.filter((x) => !['copy', 'bg', 'kv'].includes(x))
-                  : key === 'motion' ? productRoles.filter((x) => x !== 'copy')
-                  : key === 'layer' ? partRoles.foreground : productRoles;
+            : key === 'back' ? ['btn', 'hot']
+              : key === 'align' ? ['grp', 'switch', 'item', 'copy']
+                : key === 'data' ? containers
+                  : key === 'field' ? ['copy', 'img', 'btn', 'hot', 'dyn']
+                    : key === 'state' ? productRoles.filter((x) => !['copy', 'bg', 'kv'].includes(x))
+                      : key === 'motion' ? productRoles.filter((x) => x !== 'copy')
+                      : key === 'layer' ? partRoles.foreground : productRoles;
       if (!allowed.includes(role)) out.problems.push(`@${key} 不适用于 ${role || '无角色'}${key === 'part' ? ` / ${value}` : ''}`);
     }
+    if (key === 'back' && !/^modal\/.+/.test(value)) out.problems.push('@back 必须指向 modal/<弹窗名>');
+    if (key === 'align' && !ALIGN_VALUES.includes(value)) out.problems.push('@align 只接受 v-center');
     if ((key === 'sec' && value !== 'next') || key === 'from') {
       if (!/^[1-9][0-9]*$/.test(value) || !Number.isSafeInteger(Number(value))) out.problems.push(`@${key} 需要正整数${key === 'sec' ? '或 next' : ''}`);
     }

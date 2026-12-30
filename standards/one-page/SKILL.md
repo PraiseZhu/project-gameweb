@@ -296,3 +296,9 @@ XD Sites 预览站（`xdsite/worker-template.js` + `src/xdsite/build-preview-sit
 - **目标站点强锁定**：`src/xdsite/deploy-xdsite.mjs` 导出 `checkSiteLock(siteLock, target, manifest)`，校验 `onepage-xdsite-site-lock/v1` 的固定项目、`siteId`、`slug`、可选 `url` 与 `allowedSlugs`，并强比对目标与本轮成品绑定项目；`buildPlan` / `deploymentPlan` 收到 `siteLock`/`siteLockSha256` 或 `requireSiteLock` 时强制校验并在计划写入 `siteLock` 摘要；`xdsite:deploy` 支持 `--site-lock` / `--site-lock-sha256`。
 - **部署后自动冒烟闸**：`xdsite:smoke`（`src/xdsite/post-deploy-smoke.mjs`）默认先执行站点锁强校验（缺失或不匹配直接硬阻断且不发出任何 HTTP 请求），随后探测全部目标语种 HTML、`/api/qa-comments`（可带 `pageKey`）、`js/*.js`/`css/*.css`/`assets/manifest.json`/关键资源与 `/qa-preview/`，要求状态 200、响应非空、HTML 合法、JSON 可解析，输出 `onepage-xdsite-smoke-report/v1`；`assertPostDeploySmoke` 不通过即抛错。
 - **P 压缩排除 retained 留档**：`p:compress` 仍对所有绑定文件校验 SHA-256 并完整保留 `sourceFiles`，但 `assets/retained/**` 不写入副本、不参与转码与体积预算统计，报告记录 `excludedRetained` 与 `excludedRetainedBytes`；若页面文本直接引用任一 retained 路径或 basename 则拒绝排除并硬失败；`checkPEntry` 禁止副本残留 `assets/retained/**`。
+
+## Wave 2-H 设计双向契约与超长外文改短清单
+
+- **5 类设计双向契约**：B1 抽取阶段生成 `b1.r<N>/design-contracts.json`，B2 补充阶段同步落盘 `b2.r<N>/design-contracts.json`，覆盖超宽弹窗底图、`disable` 时间态变体、多级弹窗 `@back=modal/<弹窗名>`、多工作表翻译表结构、轮播/说明正文 `@align=v-center` 垂直居中区域；只记录设计事实与估算，不改写原译文、原字号或设计几何。
+- **SC-A3 白名单标准仓留空口径**：标准仓 `config/lang-whitelist.json` 只保留空白默认模板（`version` / `global: []` / `byLang: {}`），不写入任何业务保留词；项目需要的保留词只在项目侧局部覆盖文件提供。B 阶段核对模板保持零业务词。
+- **SC-H2 超长外文改短清单**：外语译文按槽位宽度估算后若移动端 `< 10px` 或桌面端 `< 12px`，不静默缩字也不截断，B2 输出 `b2.r<N>/copy-shorten-list.json` 与 `copy-shorten-list.md`（逐条列出端别、节点、语种、原字号、估算缩后字号、底线、建议最大字数/缩短比例与文案摘要），并在待办中登记非阻断的 `copy-shorten-review` 供人工改短；该接口（`b-copy-shorten.mjs`）可被后续多语言阶段直接复用。

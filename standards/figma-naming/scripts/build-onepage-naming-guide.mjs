@@ -190,7 +190,7 @@ const allPrefixCards = prefixGroups.flatMap(group => group.items.map(item => ({
 
 const sortedPrefixCards = [...allPrefixCards].sort((a, b) => a.name.localeCompare(b.name));
 
-// 分组参数表：默认展开「日常常用（9行10名）」+ 2 个默认折叠「进阶选填（5行 + 2行）」，共 16 行覆盖全部 17 个参数
+// 分组参数表：默认展开「日常常用（12行13名）」+ 2 个默认折叠「进阶选填（5行 + 2行）」，共 19 行覆盖全部 20 个参数
 const paramGroups = [
   {
     id: 'param-core',
@@ -220,6 +220,8 @@ const paramGroups = [
       ]],
       [['layer'], '@layer=top', '前景装饰', '让这一层压住本屏正文', '只接受 top，并且只能挂在可以标前景的对象上。它只抬高本屏里的这一层，不能挡住菜单和弹窗。', 'img/装饰@part=foreground@layer=top', '新增'],
       [['for'], '@for=<目标对象>', 'pager / ind / empty / tab 等', '指明“我归哪个轮播/列表管”', '仅嵌套在目标 switch/（或 list/）内部时可省略；作为同屏兄弟摆放须显式写 @for=switch/名称，跨屏写 sec/2::switch/名称。只定目标，不产生点击动作。', 'dyn/页码@part=pager@for=switch/奖励轮播', '新增'],
+      [['back'], '@back=modal/<弹窗名>', 'btn / hot（弹窗内）', '多级弹窗返回上一层弹窗', '只允许写在弹窗内部按钮上，值必须指向 modal/<弹窗名> 的其它弹窗；不能指向当前弹窗自身，不能与 @go / @link / @action 等动作来源冲突。', 'btn/返回@back=modal/主弹窗', '新增'],
+      [['align'], '@align=v-center', 'grp / switch / item / copy', '轮播或说明正文区域垂直居中', '只接受 v-center；在清单中记录为垂直居中契约，供多语言等长文案区域对齐。', 'grp/说明正文@align=v-center', '新增'],
     ],
   },
   {
@@ -268,8 +270,8 @@ const glossaryTokens = param => (allParamRows.find(([names]) => names.includes(p
 checkNames('@part 枚举对照', glossaryTokens('part'), PARTS);
 checkNames('@data 枚举对照', glossaryTokens('data').map(token => token.replace(/:$/, '')), DATA_KINDS);
 checkNames('参数', allParamRows.flatMap(([names]) => names), PARAM_NAMES);
-if (!source.includes(CONTRACT_VERSION) || PREFIX_NAMES.length !== 19 || PARAM_NAMES.length !== 18 || NEW_PARAMS.length !== 10
-    || allParamRows.length !== 17 || LEGACY_ONLY.join(',') !== 'mix' || !PREFIX_NAMES.includes('title') || PREFIX_NAMES.includes('mix')) {
+if (!source.includes(CONTRACT_VERSION) || PREFIX_NAMES.length !== 19 || PARAM_NAMES.length !== 20 || NEW_PARAMS.length !== 12
+    || allParamRows.length !== 19 || LEGACY_ONLY.join(',') !== 'mix' || !PREFIX_NAMES.includes('title') || PREFIX_NAMES.includes('mix')) {
   throw new Error('one-page 速查的版本、计数或新旧链边界已变化');
 }
 
@@ -896,7 +898,7 @@ const html = `<!doctype html>
 <header id="top">
 <div class="eyebrow">GAMEWEB / ONE-PAGE FIGMA NAMING FIELD GUIDE</div>
 <h1>命名不用猜<span>先找功能，再选前缀，最后看场景。</span></h1>
-<p class="lede">面向 one-page 设计师的命名速查：19 个现役前缀、17 个 @ 参数与 7 组典型场景。从“我想做什么”出发，也能拿一个名字直接反查怎么用。</p>
+<p class="lede">面向 one-page 设计师的命名速查：19 个现役前缀、20 个 @ 参数与 7 组典型场景。从“我想做什么”出发，也能拿一个名字直接反查怎么用。</p>
 <p class="meta">契约 ${esc(CONTRACT_VERSION)}（${esc(CONTRACT_DATE)}）· 阅读版 ${EDITION} · 图示为结构示意，非 Figma 真稿截图 · 完整条文见<a href="onepage-naming.md">正式命名与绑定规范</a></p>
 <div class="hero-bottom">
 <div class="formula"><code>前缀/用途名称[@参数]</code><small>btn/下一屏@sec=next → 点击跳到下一个可见屏<br>btn/详情@go=modal/详情 → 点击打开对应独立弹窗</small></div>
@@ -919,7 +921,7 @@ const html = `<!doctype html>
 ${prefixGroupsHtml}
 </section>
 <section id="params"><h2><span>03</span>@ 参数对照：常用在前，进阶按需展开</h2>
-<p class="section-note">全部 17 个参数（16 行，<code>@x</code> / <code>@y</code> 同行）已按使用频率分层：日常常用默认展开；接后台数据与特例覆写默认收起，搜关键词会自动展开。</p>
+<p class="section-note">全部 20 个参数（19 行，<code>@x</code> / <code>@y</code> 同行）已按使用频率分层：日常常用默认展开；接后台数据与特例覆写默认收起，搜关键词会自动展开。</p>
 ${paramGroupsHtml}
 <div class="quoting-box" id="start" data-find><p><strong>特殊字符转义与普通 TEXT 保护：</strong>枚举用精确小写，字段路径和配置键保留原大小写；同一参数不可重复。参数值含 <code>@</code> 或引号时，用双引号并按 JSON 字符串转义；普通 TEXT 绑定字段前先另起用途名：</p><pre>${esc(quotedExamples.join('\n'))}</pre></div>
 </section>
@@ -938,7 +940,7 @@ ${handoffHtml}
 <p class="section-note">交稿前花 1 分钟对照排查，能避开绝大部分命名体检阻断。</p>
 <div class="checks">${checksHtml}</div>
 </section>
-<footer><div>规则真源：<a href="onepage-naming.md">onepage-naming.md</a>（${esc(CONTRACT_VERSION)}）<br>本页是设计师阅读速查入口，不改写原规范语义，也不替代正式清单编译与验收。</div><div>19 个现役前缀 / 17 个参数名 / 7 组场景<br>阅读版 ${EDITION} · <a href="#top">回到顶部 ↑</a></div></footer>
+<footer><div>规则真源：<a href="onepage-naming.md">onepage-naming.md</a>（${esc(CONTRACT_VERSION)}）<br>本页是设计师阅读速查入口，不改写原规范语义，也不替代正式清单编译与验收。</div><div>19 个现役前缀 / 20 个参数名 / 7 组场景<br>阅读版 ${EDITION} · <a href="#top">回到顶部 ↑</a></div></footer>
 </main>
 <script>
 const search = document.querySelector('#search');

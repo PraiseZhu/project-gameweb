@@ -26,7 +26,7 @@
 | ind/ | 轮播进度指示（圆点） |
 | title/ | 每屏主标题模块外层 Frame；内部不增加标题标记 |
 
-参数：@link、@go、@sec、@from、@parallax、@x、@y、@lang、@part、@show、@data、@field、@state、@template、@for、@action、@motion、@layer。错挂、重复、冲突阻断。
+参数：@link、@go、@sec、@from、@parallax、@x、@y、@lang、@part、@show、@data、@field、@state、@template、@for、@action、@motion、@layer、@back、@align。错挂、重复、冲突阻断。
 
 默认 `@part=foreground` 在 bg/kv 之上、正文之下。`@layer=top` 只抬高本屏这一层，不挡住全局菜单和弹窗。
 

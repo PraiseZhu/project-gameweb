@@ -7,7 +7,7 @@ import { nameListHit, socialLinkKey, CLOSE_TERMS, SOCIAL_TERMS } from './name-li
 import { CONTRACT_VERSION, INVENTORY_SCHEMA, CAPABILITIES, ACTION_TYPES, ROLE_BEHAVIOR, diagnostic, nodeSectionNumber, CONFIG_KEYS, FONT_RESOURCE_REQUIRED, LANG_CODES, PAGINATION_ENDS } from '../../../spec/onepage.mjs';
 import { parseLangCodes } from '../../../spec/spec.mjs';
 import { foregroundWarnings } from '../foreground-diagnostic.mjs';
-import { variantPropertyPairs, variantPropertyRaw, langValueOfVariant, hasLangVariantAxis } from '../lang-axis.mjs';
+import { variantPropertyPairs, variantPropertyRaw, variantPropertyName, langValueOfVariant, hasLangVariantAxis } from '../lang-axis.mjs';
 
 const own = (obj, key) => obj != null && Object.hasOwn(obj, key) ? obj[key] : undefined;
 const object = x => x != null && typeof x === 'object' && !Array.isArray(x);
@@ -240,6 +240,7 @@ export function compileOnePage(document, options = {}) {
       n.status = 'determined'; delete n.why; n.role = role;
       n.label = p.prefix || Object.keys(p.params).length ? p.label : src.type === 'TEXT' ? n.name : n.label;
       n.params = p.params; n.behavior = ROLE_BEHAVIOR[role]; n.part = p.params.part ?? null; n.layer = p.params.layer === 'top' ? 'top' : null; n.designVisible = src.visible !== false;
+      if (p.params.align === 'v-center') n.verticalAlign = { mode: 'center', source: 'figma:name:@align' };
       if (p.params.lang) { const langs = parseLangCodes(p.params.lang); if (langs) n.langs = langs; }
       if (role === 'title' && !TITLE_CONTAINER_TYPES.has(src.type)) fail('TITLE_FRAME', n, 'title 只标外层 Frame');
       if (['modal','dropmenu'].includes(role)) n.initialState = 'closed';
@@ -375,7 +376,7 @@ export function compileOnePage(document, options = {}) {
     return owner?.componentPropertyDefinitions?.[property]?.variantOptions || def?.componentPropertyDefinitions?.[property]?.variantOptions || [];
   };
   const env = { inv, nodes, byId, raw, ancestors, children, descendants, section, sectionNumber, sectionNodes, resolve, cfg, merge, fail, stateOptions, config };
-  compileData(env); compileRelations(env, config); compileMotion(env, config);
+  compileData(env); compileRelations(env, config); compileDesignContracts(env); compileMotion(env, config);
   for (const n of nodes.filter(runtimeProduct)) {
     const c=cfg(n);
     if (n.params?.from && !numbers.includes(Number(n.params.from))) fail('FROM_SECTION',n,'fix 的 from 指向不存在的屏');
@@ -555,6 +556,101 @@ export function validateOnePageData(inv, data, { state = 'success' } = {}) {
 }
 
 
+function compileDesignContracts({ inv, nodes, descendants, fail }) {
+  const canvasWidth = Number(inv.root?.box?.w || inv.page?.box?.w || inv.page?.pageBox?.w || 0);
+  if (canvasWidth > 0) {
+    for (const modal of nodes.filter((n) => runtimeProduct(n) && n.role === 'modal')) {
+      let widest = null;
+      for (const node of descendants(modal)) {
+        if (!(node.role === 'bg' || (node.role === 'img' && node.part !== 'foreground'))) continue;
+        const width = Number(node.box?.w);
+        if (!Number.isFinite(width) || width <= canvasWidth) continue;
+        const overflowPx = Number((width - canvasWidth).toFixed(2));
+        node.wideModalBackdrop = {
+          wide: true,
+          modalId: modal.id,
+          modalName: modal.name,
+          nodeWidth: width,
+          canvasWidth,
+          overflowPx,
+          layoutMode: 'viewport-cover-crop-x',
+        };
+        if (!widest || width > widest.nodeWidth) {
+          widest = {
+            nodeId: node.id,
+            nodeName: node.name,
+            nodeWidth: width,
+            canvasWidth,
+            overflowPx,
+            layoutMode: 'viewport-cover-crop-x',
+          };
+        }
+      }
+      if (widest) modal.wideBackdrop = widest;
+    }
+  }
+  const sets = inv.componentSets ?? inv.attachments?.componentSets ?? [];
+  const disablePattern = /^disabl(?:e|ed)$/i;
+  for (const set of sets) {
+    const axes = new Map();
+    const occurrence = (property, rawValue, variantId) => {
+      const propertyName = variantPropertyName(property);
+      const value = String(rawValue ?? '').trim();
+      if (!propertyName || !disablePattern.test(value)) return;
+      if (!axes.has(propertyName)) axes.set(propertyName, { spellings: new Set(), values: new Set(), variantIds: new Set() });
+      const row = axes.get(propertyName);
+      const lower = value.toLowerCase();
+      row.spellings.add(lower);
+      row.values.add(lower);
+      if (variantId) row.variantIds.add(variantId);
+    };
+    const defs = set.componentPropertyDefinitions;
+    if (defs && typeof defs === 'object') {
+      for (const [key, definition] of Object.entries(defs)) {
+        if (definition?.type !== 'VARIANT' || !Array.isArray(definition.variantOptions)) continue;
+        for (const option of definition.variantOptions) occurrence(key, option, null);
+      }
+    }
+    for (const variant of set.variants ?? []) {
+      const pairs = variantPropertyPairs(variant.name);
+      if (Array.isArray(pairs) && pairs.length) {
+        for (const pair of pairs) occurrence(pair.key, pair.value, variant.id);
+      } else if (variant?.name && disablePattern.test(String(variant.name).trim())) {
+        occurrence('state', variant.name, variant.id);
+      }
+      const props = variant.componentProperties;
+      if (props && typeof props === 'object') {
+        for (const [key, raw] of Object.entries(props)) occurrence(key, variantPropertyRaw(raw), variant.id);
+      }
+    }
+    const properties = [...axes.keys()].sort();
+    if (!properties.length) continue;
+    for (const property of properties) {
+      const row = axes.get(property);
+      if (row.spellings.size > 1) {
+        fail('TIME_STATE_VARIANT_DUPLICATE', null,
+          `组件集 ${set.name ?? set.id} 的 ${property} 轴同时声明了多个 disable 写法：${[...row.spellings].sort().join('、')}`);
+      }
+    }
+    const property = properties[0];
+    const row = axes.get(property);
+    const contract = {
+      hasDisable: true,
+      canonicalState: 'disable',
+      property,
+      values: [...row.values].sort(),
+      disableVariantIds: [...row.variantIds],
+    };
+    set.timeStateVariants = contract;
+    const variantIds = new Set(row.variantIds);
+    for (const node of nodes) {
+      if (variantIds.has(node.id) || (node.componentId && variantIds.has(node.componentId))) {
+        node.timeStateVariants = contract;
+      }
+    }
+  }
+}
+
 function mergeBindingFields(left, right) {
   const out = { ...left };
   for (const key of Object.keys(right)) {
@@ -578,6 +674,11 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
   for (const n of nodes.filter((node) => runtimeProduct(node)
     || product(node) && ['btn','hot'].includes(node.role) && (node.params?.link || node.params?.sec || cfg(node).action))) {
     const p = n.params || {}, c = cfg(n), candidates = [];
+    const currentModal = [...ancestors(n)].reverse().find(a => a.role === 'modal');
+    if (p.back) {
+      if (!currentModal) fail('BACK_OUTSIDE_MODAL', n, '@back 只能写在弹窗内部按钮上');
+      else candidates.push({ type:'back-modal', target:p.back });
+    }
     if (p.link) {
       const declared = declaredOpenLink(config, p.link);
       if (declared.error) fail(declared.error, n, declared.message);
@@ -617,7 +718,7 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
         && (!object(a.langTargets) || !Object.keys(a.langTargets).length
           || Object.keys(a.langTargets).some((lang) => !LANG_CODE_SET.has(lang)))) fail('ACTION_LANG_TARGETS',n,'langTargets 必须是非空语言映射且语言码合法');
       for (const k of Object.keys(a)) if (!allowed.includes(k)) fail('ACTION_PARAMETER',n,`动作不支持参数 ${k}`);
-      const out = { ...a, source: p.link ? 'figma:name:@link' : p.action ? `config.actions:${p.action}` : p.go ? 'figma:name:@go' : c.action ? 'config.bindings:action' : 'figma:name' };
+      const out = { ...a, source: p.back ? 'figma:name:@back' : p.link ? 'figma:name:@link' : p.action ? `config.actions:${p.action}` : p.go ? 'figma:name:@go' : c.action ? 'config.bindings:action' : 'figma:name' };
       // 预约确认才门控模拟输入。同层「详细规则」也是 open-modal，不能被空输入拦住（issue #231 决办 B）。
       if (a.type === 'open-modal' && /预约确认|預約確認/.test(String(n.name || n.label || ''))) out.validateInputs = true;
       if (a.type === 'go-section') {
@@ -643,13 +744,21 @@ function compileRelations({ inv,nodes,ancestors,descendants,sectionNodes,section
           }
         }
       }
-      if (['open-modal','close-modal','set-state','toggle-state','next-page','previous-page','show-target','hide-target'].includes(a.type)) {
+      if (['open-modal','close-modal','back-modal','set-state','toggle-state','next-page','previous-page','show-target','hide-target'].includes(a.type)) {
         if (a.targets && a.target) fail('ACTION_TARGETS',n,'target 与 targets 不得同时声明');
         const refs = a.targets ?? [a.target ?? p.for ?? c.for];
         if (!Array.isArray(refs) || !refs.length || new Set(refs).size !== refs.length) fail('ACTION_TARGETS',n,'targets 必须是非空、无重复引用数组');
         else {
-          const roles = ['open-modal','close-modal'].includes(a.type) ? ['modal'] : ['next-page','previous-page'].includes(a.type) ? ['switch'] : null;
+          const roles = ['open-modal','close-modal','back-modal'].includes(a.type) ? ['modal'] : ['next-page','previous-page'].includes(a.type) ? ['switch'] : null;
           out.targets = refs.map(r => resolve(r,n,roles)).filter(Boolean).map(t => {
+            if (a.type === 'back-modal') {
+              if (!currentModal) { fail('BACK_OUTSIDE_MODAL', n, '@back 只能写在弹窗内部按钮上'); return refOf(t); }
+              if (t.id === currentModal.id) { fail('BACK_SELF_MODAL', n, '@back 不能指向当前所在弹窗自身'); return refOf(t); }
+              out.fromModal = refOf(currentModal);
+              out.source = 'figma:name:@back';
+              add(n, t, 'modal-back', out.source);
+              return refOf(t);
+            }
             if (['show-target','hide-target'].includes(a.type) && ['modal','dropmenu','switch','sec'].includes(t.role)) fail('ACTION_CONTROL',n,'显隐动作不能绕过弹层、菜单、分页或切屏控制');
             if (['next-page','previous-page'].includes(a.type) && !cfg(t).pagination) fail('PAGINATION',n,'翻页目标未声明分页合同');
             if (a.type === 'set-state' && (!stateOptions(t,a.property).includes(a.value) || ['lang','language','open'].includes(a.property) || ['switch','modal','dropmenu'].includes(t.role))) fail('ACTION_STATE',n,'动作须引用已画出且不绕过语言/开合/分页控制的状态');

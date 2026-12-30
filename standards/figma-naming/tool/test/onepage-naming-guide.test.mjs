@@ -103,15 +103,15 @@ test('one-page guide covers 19 active prefixes and keeps legacy mix out', () => 
   }
 });
 
-test('17 guide rows cover all 18 parameter names in both formats', () => {
+test('19 guide rows cover all 20 parameter names in both formats', () => {
   const htmlRows = [...html.matchAll(/data-params="([a-z ]+)"/g)].map(match => match[1].split(' '));
   const mdRows = [...md.matchAll(/^\| ([^|]+) \| /gm)].map(match =>
     [...match[1].matchAll(new RegExp(tick + '@([a-z]+)' + tick, 'g'))].map(name => name[1])).filter(row => row.length);
-  assert.equal(htmlRows.length, 17);
+  assert.equal(htmlRows.length, 19);
   assert.deepEqual(mdRows, htmlRows);
   assert.deepEqual(htmlRows.find(row => row.length > 1), ['x', 'y']);
-  assert.equal(PARAM_NAMES.length, 18);
-  assert.equal(NEW_PARAMS.length, 10);
+  assert.equal(PARAM_NAMES.length, 20);
+  assert.equal(NEW_PARAMS.length, 12);
   assert.deepEqual(htmlRows.flat().toSorted(), PARAM_NAMES.toSorted());
 });
 
@@ -157,6 +157,8 @@ test('guide semantics align with one-page compiler boundaries for links, motion,
     ['FRAME', 'grp/暂无奖励@part=empty@for=switch/奖励轮播'],
     ['FRAME', 'list/奖励@motion=rewards-entry'],
     ['FRAME', 'grp/报名@state=status'],
+    ['FRAME', 'btn/返回@back=modal/主弹窗'],
+    ['FRAME', 'grp/说明正文@align=v-center'],
   ];
   for (const [type, name] of sampleNames) {
     const parsed = parseOnePageName(name, { type });
