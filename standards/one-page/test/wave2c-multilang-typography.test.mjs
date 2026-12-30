@@ -858,12 +858,13 @@ test('SC-C2 Chromium：C2 grid 多子节点不塌陷重叠且组合包络垂直�
       byEnd: { pc: nodeMap },
       verticalCenterRegions: [{ nodeId: 'n-grid-multi', domId: 'grid-multi', role: 'grp', align: 'v-center' }],
     });
-    assert.ok(rules.some((rule) => rule.includes('#grid-multi{display:grid;align-content:center;row-gap:40px}')), JSON.stringify(rules));
+    assert.ok(rules.some((rule) => rule.includes('#grid-multi{display:grid;align-content:center;row-gap:0.2000rem}')), JSON.stringify(rules));
     assert.ok(rules.includes('html:lang(en) #grid-multi > *{grid-area:auto;margin-top:0}'));
     const { browser } = await launchChromium();
     try {
       const page = await browser.newPage({ viewport: { width: 600, height: 500 } });
       await page.setContent(`<!doctype html><html lang="en"><head><style>
+        html{font-size:200px}
         body{margin:0}
         #grid-multi{width:200px;height:200px}
         .gc{grid-area:1/1;height:20px;background:#333}
@@ -1126,6 +1127,8 @@ test('SC-C4：语义断行 CSS、不间断词元绑定与语种文案预处理',
   assert.equal(protectAtomicTokens('30 FPS'), '30\u00A0FPS');
   assert.equal(protectAtomicTokens('10 px'), '10\u00A0px');
   assert.equal(protectAtomicTokens('Jan 14'), 'Jan\u00A014');
+  assert.equal(protectAtomicTokens('"50 %"'), '"50\u00A0%"');
+  assert.equal(protectAtomicTokens('50 %/s'), '50\u00A0%/s');
   assert.equal(protectAtomicTokens('2026-12-30'), '2026\u201112\u201130');
   assert.equal(protectAtomicTokens('Model-900'), 'Model\u2011900');
   assert.equal(protectAtomicTokens('Tier-2'), 'Tier\u20112');
@@ -1316,7 +1319,7 @@ test('SC-C4 Chromium：普通小写连字符词不误判 atomic-token-split，Mo
     } finally { await browser.close(); }
   });
 
-test('SC-C4 Chromium：100 % / 100\u00A0% 自动提取并检出拆行反例',
+test('SC-C4 Chromium：100 % / 100\u00A0% / "50 %" 自动提取并检出拆行反例',
   { skip: skipWithoutPlaywright() }, async () => {
     const { browser } = await launchChromium();
     try {
@@ -1327,14 +1330,16 @@ test('SC-C4 Chromium：100 % / 100\u00A0% 自动提取并检出拆行反例',
       </style></head><body>
         <div id="pct-space" class="pct">100<br> %</div>
         <div id="pct-nbsp" class="pct">100<br>\u00A0%</div>
+        <div id="pct-quote" class="pct">"50<br> %"</div>
       </body></html>`);
       const audited = await auditRenderedLineBreaks(page, {
-        selectors: ['#pct-space', '#pct-nbsp'], lang: 'en', orphanRatio: 0.01, ignoreOverflow: true,
+        selectors: ['#pct-space', '#pct-nbsp', '#pct-quote'], lang: 'en', orphanRatio: 0.01, ignoreOverflow: true,
       });
-      for (const selector of ['#pct-space', '#pct-nbsp']) {
+      for (const selector of ['#pct-space', '#pct-nbsp', '#pct-quote']) {
         const result = audited.results.find((item) => item.selector === selector);
         assert.ok(result, selector);
-        assert.ok(result.atomicSplits.some((item) => /^100/.test(item.token) && item.token.endsWith('%')),
+        const expectedStart = selector === '#pct-quote' ? /^50/ : /^100/;
+        assert.ok(result.atomicSplits.some((item) => expectedStart.test(item.token) && item.token.endsWith('%')),
           selector + ' 应自动提取数字+%词元：' + JSON.stringify(result.atomicSplits));
         assert.ok(audited.violations.some((item) => item.type === 'atomic-token-split' && item.selector === selector),
           selector + ' 应检出拆行反例：' + JSON.stringify(audited.violations));

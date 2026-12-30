@@ -135,7 +135,7 @@ export function buildVerticalCenterRules({ tag, verticalCenterRegions = [], domI
           if (Number.isFinite(delta) && delta >= 0) gap = gap == null ? delta : Math.min(gap, delta);
         }
       }
-      const gapDecl = gap != null && gap > 0 ? ';row-gap:' + Number(gap.toFixed(2)) + 'px' : '';
+      const gapDecl = gap != null && gap > 0 ? ';row-gap:' + (gap / 200).toFixed(4) + 'rem' : '';
       rules.push(selector + '{display:grid;align-content:center' + gapDecl + '}');
       rules.push(selector + ' > *{grid-area:auto;margin-top:0}');
     }
@@ -306,7 +306,7 @@ export function semanticWrapCssForLang(tag) {
 }
 
 const MONTHS = 'Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec';
-const ATOMIC_UNIT_PATTERN_SOURCE = '(\\d+(?:[.,]\\d+)?)[ \\t\\u00A0\\u2060]+(%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])(?=$|[\\s,.;:!?()[\\]{}“”\'，。、！？：；])';
+const ATOMIC_UNIT_PATTERN_SOURCE = '(\\d+(?:[.,]\\d+)?)[ \\t\\u00A0\\u2060]+(%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])(?=$|[^A-Za-z0-9_])';
 
 function supportsInsertedChar(supportedChars, ch) {
   if (supportedChars == null) return true;
