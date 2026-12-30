@@ -282,3 +282,9 @@ XD Sites 预览站（`xdsite/worker-template.js` + `src/xdsite/build-preview-sit
 - **多级弹窗栈契约**：`[data-overlay]` 弹层在嵌套打开时以兄弟 DOM 压栈，`data-modal-stack-depth` 标记层级（父层 0 起为 `background`，当前活跃层为 `active`），`data-modal-stack-state` 标记状态，`data-modal-parent` 指向父层弹层 id；关闭次级弹层返回父层并恢复焦点，Escape 逐级关闭。
 - **预览态免输入校验受控开关（正式交付默认关闭）**：仅当显式设置 `config.previewMode === true && config.previewBypassInputValidation === true`、或 `config.preview.mode === true && config.preview.bypassInputValidation === true`、或根元素 `data-preview-mode="true"` 且 `data-preview-bypass-validation="true"` 时，带 `validateInputs` 的表单提交跳转才跳过输入校验并在目标弹层标记 `data-validation-bypassed="true"`；只设其中一个开关不生效。
 - **语言保留白名单模板**：`config/lang-whitelist.json` 为空白默认模板（`global: []`、`byLang: {}`）；项目允许保留的源语词通过局部覆盖文件或 `loadLangWhitelist({ overridePath, inline })` 合并提供，不写入公共默认模板。
+
+## Wave 1-B B1 多视口背景铺满（#389-B1）
+
+- **背景盖层不限于首屏**：首屏保持原有满画布/顶栏下铺满语义；后续屏仅提升真正满画布的 `kv/` 视觉层（满屏画布范围、无文字/交互子树、非透明裁切/嵌入海报）与 `bg/` 一样按屏直属 cover 盖层渲染（`img.cover`，`position:absolute; inset:0; width:100%; height:100%; object-fit:cover`），铺满视口，与内容舞台缩放解耦；非首屏顶栏下（below-rail）及非满画布 `kv/` 仍留在 `.screen-content` 内容舞台内。
+- **内容舞台独立缩放**：`.screen-content` 继续按设计宽高比与根字号缩放并居中；PC 6 档（1158×768 / 1366×768 / 1440×900 / 1888×768 / 1920×1080 / 2560×1080）与移动 4 档（375×667 / 390×844 / 768×1024 / 975×768）下不拉伸内容舞台，仅背景按 cover 铺满。
+- **回归**：`standards/one-page/test/issue389-b1-viewport-cover.test.mjs` 覆盖静态渲染与真实 Chromium 10 档 × 5 屏：每屏背景图像已加载、四边覆盖视口、根滚动宽度不超出视口、内容舞台保持设计比例。
