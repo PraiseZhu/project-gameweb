@@ -23,7 +23,7 @@ import { attachLocaleVariantDom, planLocaleVariantDom, toAssetExportPlans } from
 import { flexFrameRules } from './locale-flex-frames.mjs';
 import { assertTranslationTableContract, checkedLocale } from './locale-copy-audit.mjs';
 import { SLOT_KIND, auditGroupLockConsistency, buildSlotShortenReport, buildVerticalCenterRules, classifyTypographySlot, enrichLocaleRowsTypography, groupLockKey, readableFloorPxForEnd, semanticWrapCssForLang } from './locale-typography.mjs';
-import { READABLE_FONT_FLOOR_PX } from '../b-copy-shorten.mjs';
+import { READABLE_FONT_FLOOR_PX, renderCopyShortenMarkdown } from '../b-copy-shorten.mjs';
 import { extractDesignContracts } from '../b-design-contracts.mjs';
 import { aspectDeviation, imageScaleMode, matchesBasePixels, pruneSupersededMasters, resampleLocaleImage } from './locale-image-resample.mjs';
 import { attachForeignNodesToHtml, auditForeignObligations, foreignAssetPathMap, mergeForeignConfig, planForeignNodes, serializeConfig } from './locale-foreign-nodes.mjs';
@@ -129,7 +129,7 @@ export function assertBrowserObservationsClean(observations, targets) {
 function buildHardSingleShortenReport(locale, rows) {
   const list = (rows ?? []).filter(Boolean);
   if (!list.length) return null;
-  const report = buildSlotShortenReport({
+  const fresh = buildSlotShortenReport({
     rows: list.map((row) => ({
       ...row,
       forceShortenFlag: true,
@@ -146,8 +146,24 @@ function buildHardSingleShortenReport(locale, rows) {
     floors: READABLE_FONT_FLOOR_PX,
   });
   locale.lists ??= {};
-  locale.lists.copyShortenRecommendations = report;
-  return report;
+  const existing = locale.lists.copyShortenRecommendations ?? null;
+  const itemsByKey = new Map();
+  for (const item of [...(existing?.items ?? []), ...(fresh?.items ?? [])]) {
+    if (!item) continue;
+    const key = `${item.end ?? ''}|${item.nodeId ?? item.id ?? ''}|${item.targetLang ?? ''}`;
+    itemsByKey.set(key, item);
+  }
+  const items = [...itemsByKey.values()];
+  const merged = {
+    schema: fresh.schema,
+    floors: fresh.floors,
+    totalChecked: (existing?.totalChecked ?? 0) + fresh.totalChecked,
+    flaggedCount: items.length,
+    items,
+  };
+  merged.markdown = renderCopyShortenMarkdown(merged);
+  locale.lists.copyShortenRecommendations = merged;
+  return merged;
 }
 
 export function planAdjustments(locale, observations, round) {
@@ -704,6 +720,7 @@ export async function runEBuild(options = {}) {
           tag: locale.tag,
           verticalCenterRegions: designContracts.verticalCenterRegions,
           domIdByNodeId,
+          byEnd: locale.byEnd,
         })) locale.rules.add(rule);
       }
     }

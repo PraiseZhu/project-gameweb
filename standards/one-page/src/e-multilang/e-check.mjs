@@ -657,7 +657,10 @@ export async function measureLocale(browser, root, locale, meta, capture) {
                 || ink.left < -1 || ink.right > innerWidth + 1 || box.x < -1 || box.right > innerWidth + 1);
               // flexAuto 行（弹窗 flex frame 内，2026-12-17 Lead (c) 裁定）：flex 自然换行
               // + HUG 高度合法增长，宽高溢出判定豁免；遮挡判定照常保留。
-              const overflowH = !row.flexAuto && ink.height > limitH * visualUnit + 1;
+              // 无限高说明槽位（unbounded-wrap / unboundedHeight）：不按原单行固定盒高判 overflowH，
+              // 保留 overflowW 与 occluded 门禁。
+              const unboundedSlot = row.slotKind === 'unbounded-wrap' || row.unboundedHeight === true;
+              const overflowH = !row.flexAuto && !unboundedSlot && ink.height > limitH * visualUnit + 1;
               const lineHeightPx = Number.parseFloat(style.lineHeight) || fontPx * 1.2;
               const letterSpacingPx = style.letterSpacing === 'normal' ? 0 : (Number.parseFloat(style.letterSpacing) || 0);
               return [{ ...row, fontPx, unit, designFontPx, fontLoaded, occluded, computedVariation, computedFontFamily, computedFontWeight,

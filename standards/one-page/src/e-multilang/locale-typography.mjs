@@ -90,11 +90,25 @@ export function buildSlotShortenReport({ rows = [], lang = 'en', end = 'desktop'
   return { ...report, markdown: renderCopyShortenMarkdown(report) };
 }
 
-export function buildVerticalCenterRules({ tag, verticalCenterRegions = [], domIdByNodeId = new Map() } = {}) {
+export function buildVerticalCenterRules({ tag, verticalCenterRegions = [], domIdByNodeId = new Map(), byEnd = null } = {}) {
   if (!tag) throw new Error('缺垂直居中规则语言标签');
   const lookup = domIdByNodeId instanceof Map
     ? domIdByNodeId
     : new Map(Object.entries(domIdByNodeId ?? {}));
+  const nodeFor = (region) => {
+    if (!byEnd) return null;
+    if (byEnd instanceof Map) {
+      const hit = byEnd.get(region?.nodeId);
+      return hit && hit.layout ? hit : null;
+    }
+    if (region?.end && byEnd[region.end] instanceof Map) {
+      return byEnd[region.end].get(region.nodeId) ?? null;
+    }
+    for (const map of Object.values(byEnd)) {
+      if (map instanceof Map && map.has(region?.nodeId)) return map.get(region.nodeId);
+    }
+    return null;
+  };
   const rules = [];
   const seen = new Set();
   for (const region of verticalCenterRegions ?? []) {
@@ -104,7 +118,18 @@ export function buildVerticalCenterRules({ tag, verticalCenterRegions = [], domI
     const selector = localeSelector(tag, domId);
     if (seen.has(selector)) continue;
     seen.add(selector);
-    rules.push(selector + '{display:flex;flex-direction:column;justify-content:center}');
+    const node = nodeFor(region);
+    const layoutMode = node?.layout?.layoutMode ?? null;
+    const pureText = node?.type === 'TEXT' || region.role === 'copy';
+    if (pureText || layoutMode === 'VERTICAL' || (!node && !layoutMode)) {
+      rules.push(selector + '{display:flex;flex-direction:column;justify-content:center}');
+    } else if (layoutMode === 'HORIZONTAL') {
+      rules.push(selector + '{display:flex;flex-direction:row;align-items:center}');
+    } else {
+      // C2 普通 grid 容器：保持 grid 布局用 align-content 居中，并中和子节点 margin-top 偏移。
+      rules.push(selector + '{display:grid;align-content:center}');
+      rules.push(selector + ' > *{margin-top:0}');
+    }
   }
   return rules;
 }
@@ -395,7 +420,13 @@ export function enrichLocaleRowsTypography(locale, { meta = null, designContract
     row.insideBtn = row.insideBtn ?? chain.some((item) => item?.role === 'btn' || /^btn\//i.test(item?.name ?? ''));
     const parentNode = node?.parentId ? nodeMap?.get?.(node.parentId) ?? null : ancestors[0] ?? null;
     row.parentRole = row.parentRole ?? parentNode?.role ?? null;
-    row.unboundedHeight = row.unboundedHeight ?? (row.layoutSizingVertical === 'HUG' || node?.layout?.layoutSizingVertical === 'HUG');
+    row.unboundedHeight = row.unboundedHeight ?? (
+      row.layoutSizingVertical === 'HUG'
+      || node?.layout?.layoutSizingVertical === 'HUG'
+      || node?.text?.autoResize === 'HEIGHT'
+      || node?.text?.textAutoResize === 'HEIGHT'
+      || row.fontGeometry?.autoResize === 'HEIGHT'
+    );
     if (row.singleLine == null) {
       if (typeof node?.singleLine === 'boolean') row.singleLine = node.singleLine;
       else if (node?.text?.autoResize === 'WIDTH_AND_HEIGHT') row.singleLine = true;

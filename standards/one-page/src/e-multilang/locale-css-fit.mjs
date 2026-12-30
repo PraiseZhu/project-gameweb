@@ -33,6 +33,7 @@ export function classifyTypographySlot(row) {
     return SLOT_KIND.HARD_SINGLE_LINE;
   }
   if (row?.unboundedHeight === true || row?.layoutSizingVertical === 'HUG'
+    || row?.fontGeometry?.autoResize === 'HEIGHT' || row?.autoResize === 'HEIGHT'
     || (row?.descriptionSlot === true && row?.ceiling?.h == null && row?.maxLines == null)
     || UNBOUNDED_WRAP_NAME.test(row?.name || '')) {
     return SLOT_KIND.UNBOUNDED_WRAP;

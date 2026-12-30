@@ -671,31 +671,30 @@ function makeQuoteLocaleFixture(translation = "It's") {
   return { locale, b3, meta, targetBytes };
 }
 
-test('SC-C3 Chromium：prepareLocale → enrich 弯引号规范化同步字库覆盖 → verifyLocaleFontRows 通过',
+test('SC-C3 Chromium：prepareLocale 直接接收弯引号 → ASCII 规范化 + warning → verifyLocaleFontRows 通过',
   { skip: skipWithoutPlaywright() }, async () => {
-    const { locale, b3, meta, targetBytes } = makeQuoteLocaleFixture();
+    const { locale, b3, meta, targetBytes } = makeQuoteLocaleFixture('It\u2019s \u201Cgreat\u201D');
     const row = locale.rows[0];
-    // 模拟进入 enrich 前译文尚带弯引号且新增了 ASCII 字符。
-    row.text = 'It\u2019sgood';
-    assert.ok(!row.targetFont.resources[0].coveredChars.includes('g'));
-    enrichLocaleRowsTypography(locale, { meta, b3 });
-    assert.equal(row.text, "It'sgood");
-    assert.ok(row.targetFont.resources[0].coveredChars.includes('g'));
-    assert.ok(row.targetFont.resources[0].coveredChars.includes('d'));
-    assert.equal(row.slotKind, SLOT_KIND.STANDARD);
-    const target = row.targetFont;
-    const resource = target.resources[0];
+    assert.equal(row.text, "It's \"great\"");
+    const warningEntry = locale.lists.translationWarnings.find((item) => item.warnings?.includes('英文弯引号已规范为 ASCII 直引号'));
+    assert.ok(warningEntry, JSON.stringify(locale.lists.translationWarnings));
+    assert.ok(!row.text.includes('\u2019') && !row.text.includes('\u201C') && !row.text.includes('\u201D'));
+    const resource = row.targetFont.resources[0];
     assert.ok(resource.alias);
+    assert.equal(row.slotKind, undefined);
+    enrichLocaleRowsTypography(locale, { meta, b3 });
     const { browser } = await launchChromium();
     try {
       const context = await browser.newContext({ viewport: { width: 800, height: 600 }, serviceWorkers: 'block' });
       try {
         const page = await context.newPage();
         const b64 = targetBytes.toString('base64');
+        // 测试夹具字体不含空格字形（可见 ASCII 之外码点为空），DOM 渲染时去掉空格以避免空格回退；
+        // verifyLocaleFontRows 的覆盖校验仍以 row.text 为准。
         await page.setContent(`<!doctype html><html lang="en"><head><style>
           @font-face{font-family:${resource.alias};src:url(data:font/otf;base64,${b64}) format('opentype');font-weight:400;font-display:block}
           #${row.id}{font-family:${resource.alias},sans-serif;font-weight:400;font-size:40px}
-        </style></head><body><p id="${row.id}">${row.text}</p></body></html>`);
+        </style></head><body><p id="${row.id}">${row.text.replace(/ /g, '')}</p></body></html>`);
         await page.evaluate(() => document.fonts.ready.then(() => undefined));
         const proofs = await verifyLocaleFontRows(page, context, [row]);
         assert.equal(proofs.length, 1);
@@ -703,6 +702,140 @@ test('SC-C3 Chromium：prepareLocale → enrich 弯引号规范化同步字库�
       } finally { await context.close(); }
     } finally { await browser.close(); }
   });
+
+test('SC-C1 Chromium：textAutoResize=HEIGHT 说明槽位自然换行不缩字且 measureLocale 放行 overflowH',
+  { skip: skipWithoutPlaywright() }, async () => {
+    assert.equal(classifyTypographySlot({ fontGeometry: { autoResize: 'HEIGHT' } }), SLOT_KIND.UNBOUNDED_WRAP);
+    const dir = tmpRoot();
+    try {
+      const text = 'A long explanatory copy that naturally wraps across multiple lines without shrinking.';
+      writeFileSync(join(dir, 'en.html'), '<!doctype html><html lang="en"><head><style>'
+        + 'html{font-size:200px}body{margin:0}'
+        + '#desc1{width:120px;margin:0;font-family:Arial,sans-serif;font-size:16px;line-height:24px;white-space:pre-wrap;height:auto}'
+        + '</style></head><body><div data-device="pc"><section class="screen is-current" data-screen="s1" id="s1">'
+        + `<p id="desc1">${text}</p></section></div>`
+        + '<script>window.OnePageConfig={actions:{},bindings:{},social:{}};</script></body></html>');
+      const node = {
+        id: 'desc-node', name: 'copy/说明正文', type: 'TEXT', role: 'copy', scope: 'page',
+        parentId: 'p', ancestorIds: ['p'], layout: {}, text: { characters: text, autoResize: 'HEIGHT' },
+      };
+      const locale = {
+        lang: 'en', tag: 'en',
+        byEnd: { pc: new Map([['desc-node', node]]) },
+        rows: [{
+          id: 'desc1', end: 'pc', screen: 's1', parent: 'p', nodeId: 'desc-node', role: 'copy',
+          untranslated: true, box: { w: 120, h: 20 }, text, source: text,
+        }],
+        rules: new Set(), lists: { adjustments: [] },
+      };
+      enrichLocaleRowsTypography(locale, {});
+      assert.equal(locale.rows[0].slotKind, SLOT_KIND.UNBOUNDED_WRAP);
+      assert.equal(locale.rows[0].unboundedHeight, true);
+      const { browser } = await launchChromium();
+      try {
+        const measured = await measureLocale(browser, dir, locale, { ends: ['pc'] });
+        const record = measured.find((item) => item.state === 's1');
+        const row = record.rows.find((item) => item.id === 'desc1');
+        assert.equal(row.overflowH, false, 'HEIGHT 无限高槽位不得按固定单行盒高判 overflowH');
+        assert.equal(row.overflowW, false);
+        assert.equal(row.overflow, false);
+        assert.ok(row.inkLines >= 2, '长译文应自然折行');
+        const originalFontPx = row.fontPx;
+        const broken = planAdjustments(locale, measured, 0);
+        assert.deepEqual(broken, [], '自然换行后无需缩字/调整');
+        assert.equal(locale.rules.size, 0, '不应写入任何缩字规则');
+        assert.equal(row.fontPx, originalFontPx);
+      } finally { await browser.close(); }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+test('SC-C2 Chromium：buildVerticalCenterRules 兼容 C2 grid+margin、水平 flex 与纯文本',
+  { skip: skipWithoutPlaywright() }, async () => {
+    const nodeMap = new Map([
+      ['n-text', { id: 'n-text', type: 'TEXT', role: 'copy', layout: {} }],
+      ['n-h', { id: 'n-h', type: 'FRAME', role: 'grp', layout: { layoutMode: 'HORIZONTAL' } }],
+      ['n-grid', { id: 'n-grid', type: 'FRAME', role: 'grp', layout: {} }],
+    ]);
+    const rules = buildVerticalCenterRules({
+      tag: 'en',
+      byEnd: { pc: nodeMap },
+      verticalCenterRegions: [
+        { nodeId: 'n-text', domId: 'dom-text', role: 'copy', align: 'v-center' },
+        { nodeId: 'n-h', domId: 'dom-h', role: 'grp', align: 'v-center' },
+        { nodeId: 'n-grid', domId: 'dom-grid', role: 'grp', align: 'v-center' },
+      ],
+    });
+    assert.ok(rules.includes('html:lang(en) #dom-text{display:flex;flex-direction:column;justify-content:center}'));
+    assert.ok(rules.includes('html:lang(en) #dom-h{display:flex;flex-direction:row;align-items:center}'));
+    assert.ok(rules.includes('html:lang(en) #dom-grid{display:grid;align-content:center}'));
+    assert.ok(rules.includes('html:lang(en) #dom-grid > *{margin-top:0}'));
+    const { browser } = await launchChromium();
+    try {
+      const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+      await page.setContent(`<!doctype html><html lang="en"><head><style>
+        body{margin:0}
+        #dom-text{width:200px;height:120px}
+        #dom-text .inner{height:20px}
+        #dom-h{width:300px;height:100px;gap:10px}
+        #dom-h .a{width:30px;height:20px;background:#111}
+        #dom-h .b{width:30px;height:40px;background:#222}
+        #dom-grid{width:200px;height:100px}
+        #dom-grid .grid-child{height:20px;margin-top:80px;background:#333}
+        ${rules.join('\n')}
+      </style></head><body>
+        <div id="dom-text"><div class="inner">Text</div></div>
+        <div id="dom-h"><div class="a"></div><div class="b"></div></div>
+        <div id="dom-grid"><div class="grid-child"></div></div>
+      </body></html>`);
+      const facts = await page.evaluate(() => {
+        const centerY = (el) => { const r = el.getBoundingClientRect(); return (r.top + r.bottom) / 2; };
+        const textParent = document.getElementById('dom-text');
+        const textChild = textParent.querySelector('.inner');
+        const h = document.getElementById('dom-h');
+        const a = h.querySelector('.a');
+        const b = h.querySelector('.b');
+        const grid = document.getElementById('dom-grid');
+        const gridChild = grid.querySelector('.grid-child');
+        const ar = a.getBoundingClientRect();
+        const br = b.getBoundingClientRect();
+        return {
+          textDelta: Math.abs(centerY(textParent) - centerY(textChild)),
+          hDeltaA: Math.abs(centerY(h) - centerY(a)),
+          hDeltaB: Math.abs(centerY(h) - centerY(b)),
+          horizontalOrder: br.left > ar.right,
+          hDirection: getComputedStyle(h).flexDirection,
+          gridDelta: Math.abs(centerY(grid) - centerY(gridChild)),
+          gridChildMarginTop: getComputedStyle(gridChild).marginTop,
+        };
+      });
+      assert.ok(facts.textDelta <= 2, '纯文本形垂直居中误差 <=2px：' + facts.textDelta);
+      assert.ok(facts.hDeltaA <= 2 && facts.hDeltaB <= 2, '水平 flex 交叉轴垂直居中误差 <=2px');
+      assert.equal(facts.horizontalOrder, true, '水平容器未被翻转成纵向');
+      assert.equal(facts.hDirection, 'row');
+      assert.ok(facts.gridDelta <= 2, 'C2 grid+margin 垂直居中误差 <=2px：' + facts.gridDelta);
+      assert.equal(facts.gridChildMarginTop, '0px', '直属子节点 margin-top 被中和');
+    } finally { await browser.close(); }
+  });
+
+test('SC-C1：两组独立硬单行同时触底时改短清单合并而非互相覆盖', () => {
+  const mk = (id, parent) => ({
+    id, end: 'desktop', screen: 's1', parent, role: 'btn', slotKind: SLOT_KIND.HARD_SINGLE_LINE,
+    overflow: true, overflowW: true, overflowH: false, fontPx: 16, designFontPx: 16, fontSource: 16, unit: 1,
+    box: { w: 100, h: 24 }, text: 'A long single-line button label beyond floor ' + id, lang: 'en',
+  });
+  const rows = [mk('btn-a', 'pA'), mk('btn-b', 'pB')];
+  const locale = { lang: 'en', tag: 'en', rows, rules: new Set(), lists: { adjustments: [] } };
+  const observations = () => [{ end: 'desktop', state: 's1', rows: rows.map((row) => ({ fontLoaded: true, ...row })) }];
+  planAdjustments(locale, observations(), 0);
+  planAdjustments(locale, observations(), 1);
+  const report = locale.lists.copyShortenRecommendations;
+  assert.ok(report);
+  assert.equal(report.schema, COPY_SHORTEN_SCHEMA);
+  assert.deepEqual(new Set(report.items.map((item) => item.nodeId)), new Set(['btn-a', 'btn-b']));
+  assert.equal(report.flaggedCount, report.items.length);
+  assert.match(report.markdown, /btn-a/);
+  assert.match(report.markdown, /btn-b/);
+});
 
 test('SC-C4：多轴目标字体 enrich 后主资源 coveredChars 显式含 U+2060，满足 projectLocaleMeta 活文字契约', () => {
   const fixtureBytes = Buffer.from(readFileSync(new URL('./fixtures/fonts/e-copy-fixture.otf.base64', import.meta.url), 'utf8'), 'base64');
