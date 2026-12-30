@@ -1519,6 +1519,30 @@ test('SC-C4：语义断行 CSS、不间断词元绑定与语种文案预处理',
   assert.deepEqual(tokenTexts('😀x 10'), ['x 10']);
   assert.deepEqual(tokenTexts('1,000 %'), ['1,000 %']);
   assert.deepEqual(tokenTexts('1,5 %'), ['1,5 %']);
+  assert.equal(protectAtomicTokens('A ×\n10'), 'A ×\n10', '乘号正则不得吞换行');
+
+  // 缺 NBSP 字体遇到已有 \u00A0 的原子词元：也走 wrapAtomicTokens + ASCII 归一并输出 span。
+  const fixtureBytes = Buffer.from(readFileSync(new URL('./fixtures/fonts/e-copy-fixture.otf.base64', import.meta.url), 'utf8'), 'base64');
+  const fixtureSha = createHash('sha256').update(fixtureBytes).digest('hex');
+  const fixtureAlias = 'locale-en-' + fixtureSha;
+  const nbspLocale = {
+    lang: 'en', tag: 'en',
+    files: new Map([['css/font/' + fixtureSha + '.otf', fixtureBytes]]),
+    rows: [{
+      id: 'nb-row', lang: 'en', end: 'pc', role: 'copy',
+      text: 'Jan\u00A014 / 100\u00A0% / ×\u00A010',
+      targetFont: { resources: [{ alias: fixtureAlias, coveredChars: [] }] },
+    }],
+    lists: { adjustments: [] },
+  };
+  enrichLocaleRowsTypography(nbspLocale, { meta: {}, b3: null });
+  const nbRow = nbspLocale.rows[0];
+  assert.equal(nbRow.wrapAtomicTokens, true, '缺 NBSP 字体遇到已有 NBSP 原子词元也应 wrapAtomicTokens');
+  assert.equal(nbRow.text, 'Jan 14 / 100 % / × 10', 'NBSP 应归为 ASCII 空格');
+  const nbWrapped = wrapAtomicTokensHtml(nbRow.text);
+  assert.ok(nbWrapped.includes('<span data-atomic-token style="white-space:nowrap">Jan 14</span>'), nbWrapped);
+  assert.ok(nbWrapped.includes('<span data-atomic-token style="white-space:nowrap">100 %</span>'), nbWrapped);
+  assert.ok(nbWrapped.includes('<span data-atomic-token style="white-space:nowrap">× 10</span>'), nbWrapped);
 });
 
 test('SC-C4 Chromium：四语 2~3 行语义断行、韩语 keep-all、不间断词元与末行孤字检测',
@@ -1852,6 +1876,34 @@ test('SC-C1：同 parent/role 未溢出硬单行 badge 不与 standard 标题同
   assert.equal([...locale.rules].some((rule) => rule.includes('#badge-small')), false, 'badge 不应被拖入链');
   assert.equal(locale.lists.copyShortenRecommendations, undefined, 'badge 不应误报进改短清单');
 });
+
+test('SC-C4 Chromium：复合注入宿主与 hidden/inert 后代不产生断行/孤字误报',
+  { skip: skipWithoutPlaywright() }, async () => {
+    const dir = tmpRoot();
+    try {
+      writeFileSync(join(dir, 'en.html'), '<!doctype html><html lang="en"><head><style>'
+        + 'body{margin:0;font:16px/24px Arial,sans-serif}'
+        + '.vspan{display:block;width:400px}'
+        + '</style></head><body><div data-device="pc"><section class="screen is-current" data-screen="s1" id="s1">'
+        + '<div id="foreign-host" class="module" data-foreign-lang-node="fg-dropmenu">'
+        + '<button type="button" id="menu-btn">Menu</button>'
+        + '<div hidden inert id="hidden-panel"><span class="copy foreign-injected" id="hidden-option">A hidden long option that must be ignored</span></div>'
+        + '</div>'
+        + '<div id="variant-host" class="module" data-lang-variant-node="vg-host">'
+        + '<span class="copy variant-injected vspan" id="v-title">A very long independently single line title</span>'
+        + '<span class="copy variant-injected vspan" id="v-ok">OK</span>'
+        + '</div>'
+        + '</section></div><script>window.OnePageConfig={actions:{},bindings:{},social:{}};</script></body></html>');
+      const locale = { lang: 'en', tag: 'en', rows: [], rules: new Set(), lists: { adjustments: [] } };
+      const { browser } = await launchChromium();
+      try {
+        const measured = await measureLocale(browser, dir, locale, { ends: ['pc'] });
+        const record = measured.find((r) => r.state === 's1');
+        assert.equal((record.injectedLineBreakViolations ?? []).length, 0,
+          JSON.stringify(record.injectedLineBreakViolations));
+      } finally { await browser.close(); }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
 
 test('CLI：stem-width-probe 支持 --out 与 --strip-out', { skip: skipWithoutPlaywright() }, async () => {
   const dir = tmpRoot();

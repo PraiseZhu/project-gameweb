@@ -343,9 +343,9 @@ export function protectAtomicTokens(text, { supportedChars = null } = {}) {
   });
   // 乘号 + 数字：无空格用 word joiner 绑定（×10 → ×\u206010）；
   // 原带空格保留可见空格语义（有 NBSP 用 NBSP，缺 NBSP 用 WJ+空格+WJ），绝不吞空格。
-  out = out.replace(/(\u00D7)(\s*)(\d+)/g, (match, sign, spacing, digits) =>
+  out = out.replace(/(\u00D7)([ \t\u00A0\u2060]*)(\d+)/g, (match, sign, spacing, digits) =>
     sign + (spacing ? joiningBind : wordJoiner) + digits);
-  out = out.replace(/(^|[^\p{L}\p{N}])([xX])\s+(\d+)/gu, (match, prefix, sign, digits) => prefix + sign + joiningBind + digits);
+  out = out.replace(/(^|[^\p{L}\p{N}])([xX])[ \t\u00A0\u2060]+(\d+)/gu, (match, prefix, sign, digits) => prefix + sign + joiningBind + digits);
   // 数字 + 单位与英文月 + 日：统一 NBSP 绑定（与审计共用同一正则源码）。
   out = out.replace(new RegExp(ATOMIC_UNIT_PATTERN_SOURCE, 'g'), '$1' + joiningBind + '$2');
   out = out.replace(new RegExp(ATOMIC_DATE_PATTERN_SOURCE, 'g'), '$1' + joiningBind + '$2');
@@ -358,12 +358,12 @@ export function applySemanticCopyPreparation(text, { lang = 'en', supportedChars
 }
 
 const RAW_ATOMIC_TOKEN_PATTERNS = [
-  { kind: 'times', pattern: /(\u00D7)\s*(\d+)/g },
-  { kind: 'times', pattern: /(^|[^\p{L}\p{N}])([xX]\s+\d+)/gu, prefix: true },
-  { kind: 'date', pattern: new RegExp('\\b(?:' + MONTHS + ')[ \\t]+\\d{1,2}(?![A-Za-z0-9])', 'g') },
+  { kind: 'times', pattern: /(\u00D7)[ \t\u00A0\u2060]*(\d+)/g },
+  { kind: 'times', pattern: /(^|[^\p{L}\p{N}])([xX][ \t\u00A0\u2060]+\d+)/gu, prefix: true },
+  { kind: 'date', pattern: new RegExp('\\b(?:' + MONTHS + ')[ \\t\\u00A0\\u2060]+\\d{1,2}(?![A-Za-z0-9])', 'g') },
   { kind: 'iso', pattern: /\b\d{4}-\d{2}-\d{2}\b/g },
   { kind: 'hyphen', pattern: /\b([A-Za-z][A-Za-z0-9]*)-([A-Za-z0-9]+)\b/g, hyphen: true },
-  { kind: 'unit', pattern: new RegExp('(?:' + ATOMIC_NUMBER_SOURCE + ')[ \\t]+(?:%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])(?=$|[^A-Za-z0-9_])', 'g') },
+  { kind: 'unit', pattern: new RegExp('(?:' + ATOMIC_NUMBER_SOURCE + ')[ \\t\\u00A0\\u2060]+(?:%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])(?=$|[^A-Za-z0-9_])', 'g') },
 ];
 
 export function extractAtomicTokenRanges(text) {
@@ -393,7 +393,7 @@ export function extractAtomicTokenRanges(text) {
 }
 
 export function wrapAtomicTokensHtml(escapedText) {
-  const text = String(escapedText ?? '');
+  const text = String(escapedText ?? '').replace(/\u00A0/g, ' ').replace(/\u2060/g, '').replace(/\u2011/g, '-');
   const ranges = extractAtomicTokenRanges(text);
   if (!ranges.length) return text;
   let out = '';
@@ -559,17 +559,20 @@ export function enrichLocaleRowsTypography(locale, { meta = null, designContract
       const textLang = locale.tag ?? locale.lang ?? '';
       const normalizedText = normalizeEnglishQuotesText(
         String(row.text ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n'), { lang: textLang });
-      const atomicRanges = extractAtomicTokenRanges(normalizedText);
+      const candidateRanges = extractAtomicTokenRanges(normalizedText);
       const lacksNbsp = supportedChars != null && !supportedChars.has('\u00A0');
-      const hasSpaceToken = atomicRanges.some((range) => /[ \t]/.test(normalizedText.slice(range.start, range.end)));
-      const wrapAtomicTokens = Boolean(atomicRanges.length && lacksNbsp && hasSpaceToken);
+      const hasSpaceToken = candidateRanges.some((range) => /[ \t\u00A0]/.test(normalizedText.slice(range.start, range.end)));
+      const wrapAtomicTokens = Boolean(candidateRanges.length && lacksNbsp && hasSpaceToken);
       let prepared;
       if (wrapAtomicTokens) {
-        // 目标字体缺 NBSP / U+2011 时：row.text 保持原 ASCII 词元（不伪造 NBSP/连字符），
+        // 目标字体缺 NBSP 时：row.text 归一为 ASCII 空格 + 原 ASCII 词元（清除 NBSP/WJ/U+2011），
         // 由 localeHtml 按 atomicTokenRanges 包裹 <span data-atomic-token style="white-space:nowrap">。
-        prepared = normalizedText;
+        prepared = normalizedText
+          .replace(/\u00A0/g, ' ')
+          .replace(/\u2060/g, '')
+          .replace(/\u2011/g, '-');
         row.wrapAtomicTokens = true;
-        row.atomicTokenRanges = atomicRanges;
+        row.atomicTokenRanges = extractAtomicTokenRanges(prepared);
       } else {
         row.wrapAtomicTokens = false;
         delete row.atomicTokenRanges;
@@ -675,6 +678,7 @@ export async function auditRenderedLineBreaks(page, {
       const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
       const chars = [];
       for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (node.parentElement?.closest('[hidden],[inert]')) continue;
         const data = node.data;
         for (let i = 0; i < data.length; i += 1) {
           const ch = data[i];
@@ -683,6 +687,7 @@ export async function auditRenderedLineBreaks(page, {
           range.setEnd(node, i + 1);
           const rects = range.getClientRects();
           const r = rects.length ? rects[0] : range.getBoundingClientRect();
+          if (r.width === 0 && r.height === 0) continue;
           chars.push({ ch, textNode: node, index: i, top: r.top, left: r.left, right: r.right, width: r.width });
         }
       }

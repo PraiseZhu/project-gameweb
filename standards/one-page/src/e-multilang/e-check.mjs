@@ -714,6 +714,9 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               if (!el.getClientRects().length || el.closest('[hidden],[inert]')) continue;
               if (scopeId && !scope.contains(el)) continue;
               if (!(el.textContent ?? '').trim()) continue;
+              // 只审叶子注入文本节点（允许内部仅有 data-atomic-token span），跳过含按钮/子 span/隐藏面板的复合宿主。
+              const childElements = [...el.children];
+              if (childElements.some((child) => !child.matches('[data-atomic-token]'))) continue;
               seen.add(el.id);
               out.push('#' + CSS.escape(el.id));
             }
