@@ -1,4 +1,6 @@
 import { join as joinPath } from 'node:path';
+import { readFileSync, existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { allNodesOf } from '../../../figma-naming/tool/src/inventory.mjs';
 import { endFile, PACK_FILES } from '../handoff-check.mjs';
 import { auditCopy, checkedLocale, translationIndex } from './locale-copy-audit.mjs';
@@ -894,4 +896,262 @@ export async function localeHtml(page, source, { tag, lang, rows, images, exclud
     }
     return '<!doctype html>\n' + doc.documentElement.outerHTML + '\n';
   }, { source, tag, lang, rows, images, excluded, localizedRuntime, baseTag, flexFrames });
+}
+
+export const DEFAULT_LANG_WHITELIST_PATH = fileURLToPath(new URL('../../config/lang-whitelist.json', import.meta.url));
+
+function normalizeWhitelistTerms(value) {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value.filter((term) => typeof term === 'string' && term.trim()).map((term) => term))];
+}
+
+function mergeWhitelist(base, extra) {
+  if (!extra || typeof extra !== 'object') return base;
+  const global = normalizeWhitelistTerms([...base.global, ...normalizeWhitelistTerms(extra.global)]);
+  const byLang = { ...base.byLang };
+  if (extra.byLang && typeof extra.byLang === 'object' && !Array.isArray(extra.byLang)) {
+    for (const [lang, terms] of Object.entries(extra.byLang)) {
+      byLang[lang] = normalizeWhitelistTerms([...(byLang[lang] ?? []), ...normalizeWhitelistTerms(terms)]);
+    }
+  }
+  return { version: 1, global, byLang };
+}
+
+export function loadLangWhitelist({ basePath = DEFAULT_LANG_WHITELIST_PATH, overridePath = null, inline = null } = {}) {
+  let base = { version: 1, global: [], byLang: {} };
+  if (basePath && existsSync(basePath)) {
+    try {
+      base = mergeWhitelist(base, JSON.parse(readFileSync(basePath, 'utf8')));
+    } catch { /* 坏模板按空白名单处理 */ }
+  }
+  if (overridePath && existsSync(overridePath)) {
+    try {
+      base = mergeWhitelist(base, JSON.parse(readFileSync(overridePath, 'utf8')));
+    } catch { /* 坏覆盖文件忽略 */ }
+  }
+  if (inline) base = mergeWhitelist(base, inline);
+  return { version: 1, global: base.global, byLang: base.byLang };
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function whitelistTermsFor(whitelist, lang) {
+  const terms = [
+    ...normalizeWhitelistTerms(whitelist?.global),
+    ...normalizeWhitelistTerms(whitelist?.byLang?.[lang]),
+  ];
+  return [...new Set(terms)].sort((a, b) => b.length - a.length);
+}
+
+function stripWhitelist(text, terms = []) {
+  let out = String(text ?? '');
+  for (const term of terms) {
+    if (!term) continue;
+    if (/^[\x00-\x7F]+$/.test(term)) {
+      out = out.replace(new RegExp(escapeRegExp(term), 'gi'), '');
+    } else {
+      out = out.split(term).join('');
+    }
+  }
+  return out;
+}
+
+const CJK_HAN = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/u;
+const KANA = /[\u3040-\u309F\u30A0-\u30FF]/u;
+const HAN_SCRIPT_TABLES_PATH = fileURLToPath(new URL('../../config/han-script-tables.json', import.meta.url));
+// 基于权威 OpenCC STCharacters (Apache-2.0) 与 JIS X 0208 Level 1 离线生成的独立纯简体字集：
+// - simplifiedForTw 与 simplifiedForJp 彼此解耦，互不干扰；
+// - tw 排除现代合法繁体字并辅以 twSimplifiedWords；jp 排除 JIS 合法新字体并辅以 jpSimplifiedWords。
+let cachedHanScriptSets = null;
+function hanScriptSets() {
+  if (cachedHanScriptSets) return cachedHanScriptSets;
+  const raw = JSON.parse(readFileSync(HAN_SCRIPT_TABLES_PATH, 'utf8'));
+  const twSimplified = new Set([...String(raw.simplifiedForTw ?? '')]);
+  const jpSimplified = new Set([...String(raw.simplifiedForJp ?? '')]);
+  const twSimplifiedWords = Array.isArray(raw.twSimplifiedWords)
+    ? raw.twSimplifiedWords.filter((word) => typeof word === 'string' && word.length > 0)
+    : [];
+  const jpSimplifiedWords = Array.isArray(raw.jpSimplifiedWords)
+    ? raw.jpSimplifiedWords.filter((word) => typeof word === 'string' && word.length > 0)
+    : [];
+  cachedHanScriptSets = { twSimplified, jpSimplified, twSimplifiedWords, jpSimplifiedWords };
+  return cachedHanScriptSets;
+}
+
+function hasSimplifiedResidualForTw(text) {
+  const { twSimplified, twSimplifiedWords } = hanScriptSets();
+  const str = String(text ?? '');
+  for (const ch of str) {
+    if (twSimplified.has(ch)) return true;
+  }
+  for (const word of twSimplifiedWords) {
+    if (str.includes(word)) return true;
+  }
+  return false;
+}
+
+function hasSimplifiedResidualForJp(text) {
+  const { jpSimplified, jpSimplifiedWords } = hanScriptSets();
+  const str = String(text ?? '');
+  for (const ch of str) {
+    if (jpSimplified.has(ch)) return true;
+  }
+  for (const word of jpSimplifiedWords) {
+    if (str.includes(word)) return true;
+  }
+  return false;
+}
+const normalizeCompare = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
+
+export function scanSourceLanguageResiduals({ entries, lang, baseLanguage = 'cn', whitelist = null }) {
+  const list = Array.isArray(entries) ? entries : [];
+  if (lang === baseLanguage) return { ok: true, count: 0, lang, baseLanguage, residuals: [] };
+  const terms = whitelistTermsFor(whitelist, lang);
+  const residuals = [];
+  for (const entry of list) {
+    if (!entry || entry.visible === false) continue;
+    const text = String(entry.text ?? '');
+    if (!text.trim()) continue;
+    const stripped = stripWhitelist(text, terms);
+    const strippedNorm = normalizeCompare(stripped);
+    if (!strippedNorm) continue;
+    const sourceText = typeof entry.sourceText === 'string' ? entry.sourceText : '';
+    const sourceStrippedNorm = sourceText ? normalizeCompare(stripWhitelist(sourceText, terms)) : '';
+    let reason = null;
+    if (baseLanguage === 'cn') {
+      if (lang === 'en' || lang === 'kr') {
+        if (CJK_HAN.test(stripped)) reason = 'cjk-in-non-han-locale';
+      } else if (lang === 'jp') {
+        if (hasSimplifiedResidualForJp(stripped)) {
+          reason = 'source-han-residual-in-jp';
+        } else if (!KANA.test(stripped) && sourceText && CJK_HAN.test(sourceText) && strippedNorm === sourceStrippedNorm) {
+          reason = 'source-han-residual-in-jp';
+        }
+      } else if (lang === 'tw') {
+        if (hasSimplifiedResidualForTw(stripped)) reason = 'simplified-han-in-tw';
+      }
+    } else if (sourceText && /[A-Za-z]/.test(sourceText)) {
+      const cleaned = stripWhitelist(sourceText, terms).replace(/[\d\p{P}\p{S}\s]/gu, '');
+      if (cleaned && strippedNorm === sourceStrippedNorm) reason = 'untranslated-source-text';
+    }
+    if (!reason) continue;
+    residuals.push({
+      text,
+      strippedText: stripped,
+      ...(sourceText ? { sourceText } : {}),
+      ...(entry.domId != null ? { domId: entry.domId } : {}),
+      ...(entry.selector != null ? { selector: entry.selector } : {}),
+      reason,
+    });
+  }
+  return { ok: residuals.length === 0, count: residuals.length, lang, baseLanguage, residuals };
+}
+
+const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
+function decodeHtmlEntities(text) {
+  return text
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)));
+}
+
+function readHtmlAttr(attrs, name) {
+  const re = new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, 'i');
+  const m = re.exec(' ' + attrs);
+  return m ? decodeHtmlEntities(m[1] ?? m[2] ?? m[3] ?? '') : null;
+}
+
+function isHiddenByAttrs(attrs) {
+  const padded = ' ' + attrs;
+  if (/\s(?:hidden|inert)(?:\s|=|$)/i.test(padded)) return true;
+  const ariaHidden = readHtmlAttr(attrs, 'aria-hidden');
+  if (ariaHidden && ariaHidden.trim().toLowerCase() === 'true') return true;
+  const style = readHtmlAttr(attrs, 'style');
+  if (style && /(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/i.test(style)) return true;
+  return false;
+}
+
+function extractVisibleTextEntries(html, sourceMap = null) {
+  let source = String(html ?? '');
+  source = source
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/<template\b[^>]*>[\s\S]*?<\/template>/gi, '');
+  const entries = [];
+  const stack = [];
+  let suppressed = 0;
+  let cursor = 0;
+  const currentDomId = () => {
+    for (let i = stack.length - 1; i >= 0; i -= 1) if (stack[i].id) return stack[i].id;
+    return undefined;
+  };
+  const pushVisible = (text, domId) => {
+    const trimmed = String(text ?? '').trim();
+    if (!trimmed) return;
+    const mappedSource = domId && sourceMap && typeof sourceMap[domId] === 'string' ? sourceMap[domId] : undefined;
+    entries.push({
+      text: trimmed,
+      visible: true,
+      ...(domId ? { domId } : {}),
+      ...(mappedSource ? { sourceText: mappedSource } : {}),
+    });
+  };
+  const flushText = (end) => {
+    if (end <= cursor) return;
+    if (!suppressed) {
+      const raw = source.slice(cursor, end);
+      pushVisible(decodeHtmlEntities(raw), currentDomId());
+    }
+    cursor = end;
+  };
+  const tagPattern = /<\/?([a-zA-Z][\w:-]*)\b([^>]*)>/g;
+  let match;
+  while ((match = tagPattern.exec(source))) {
+    flushText(match.index);
+    const full = match[0];
+    const tag = match[1].toLowerCase();
+    const attrs = match[2] ?? '';
+    const closing = /^<\//.test(full);
+    const selfClosing = /\/>$/.test(full) || VOID_TAGS.has(tag);
+    if (!closing) {
+      const hiddenAttr = isHiddenByAttrs(attrs);
+      const id = readHtmlAttr(attrs, 'id');
+      if (!suppressed && !hiddenAttr) {
+        for (const attrName of ['placeholder', 'aria-label', 'alt']) {
+          const attrVal = readHtmlAttr(attrs, attrName);
+          if (attrVal && attrVal.trim()) pushVisible(attrVal, id ?? currentDomId());
+        }
+      }
+      if (!selfClosing && hiddenAttr) {
+        stack.push({ tag, hidden: true, id });
+        suppressed += 1;
+      } else if (!selfClosing) {
+        stack.push({ tag, hidden: false, id });
+      }
+    } else {
+      for (let i = stack.length - 1; i >= 0; i -= 1) {
+        if (stack[i].tag === tag) {
+          const removed = stack.splice(i);
+          for (const item of removed) if (item.hidden) suppressed = Math.max(0, suppressed - 1);
+          break;
+        }
+      }
+    }
+    cursor = match.index + full.length;
+  }
+  flushText(source.length);
+  return entries;
+}
+
+export function scanHtmlSourceResiduals({ html, lang, baseLanguage = 'cn', whitelist = null, sourceMap = null }) {
+  const entries = extractVisibleTextEntries(html, sourceMap);
+  return scanSourceLanguageResiduals({ entries, lang, baseLanguage, whitelist });
 }

@@ -275,3 +275,10 @@ XD Sites 预览站（`xdsite/worker-template.js` + `src/xdsite/build-preview-sit
 - **离线回退与同步保护**：客户端支持 `localStorage` 队列与自动退避重试（`401/403` 暂停并显示「立即重试同步」），同步去重合并时保留本地未同步记录与状态变更，不覆盖草稿，兼容 `onepage-xdsite-comments/v1` / `onepage-d-comments/v1` 导出与调试摘要。
 - **蓝框点选、图钉与跳回高亮**：点选模式悬停显示蓝框并支持「扩大到父级」（按钮或 `ArrowUp`/`[`）；页面及已打开弹窗顶层同步渲染编号图钉（已解决项不占编号、不画钉）；点击评论条目自动恢复端别/语言/屏/弹窗状态，等待目标帧就绪后滚动定位并短时高亮。
 - **仅草稿离开提示**：`beforeunload` 仅在评论输入框存在非空未发送草稿时触发；提交成功立即清空草稿，导出已提交评论不会抹掉未发草稿。
+
+## Wave 1-A 契约补充（多语变体、多级弹窗栈与白名单模板）
+
+- **语言变体与外语节点选择器契约**：基础语言当前态沿用 `[aria-current="true"]`；外语变体注入元素统一携带 `data-lang-variant-node` 与 `data-lang-variant-lang`（外语专属节点同时保留 `data-foreign-lang-node` / `data-foreign-langs`）。
+- **多级弹窗栈契约**：`[data-overlay]` 弹层在嵌套打开时以兄弟 DOM 压栈，`data-modal-stack-depth` 标记层级（父层 0 起为 `background`，当前活跃层为 `active`），`data-modal-stack-state` 标记状态，`data-modal-parent` 指向父层弹层 id；关闭次级弹层返回父层并恢复焦点，Escape 逐级关闭。
+- **预览态免输入校验受控开关（正式交付默认关闭）**：仅当显式设置 `config.previewMode === true && config.previewBypassInputValidation === true`、或 `config.preview.mode === true && config.preview.bypassInputValidation === true`、或根元素 `data-preview-mode="true"` 且 `data-preview-bypass-validation="true"` 时，带 `validateInputs` 的表单提交跳转才跳过输入校验并在目标弹层标记 `data-validation-bypassed="true"`；只设其中一个开关不生效。
+- **语言保留白名单模板**：`config/lang-whitelist.json` 为空白默认模板（`global: []`、`byLang: {}`）；项目允许保留的源语词通过局部覆盖文件或 `loadLangWhitelist({ overridePath, inline })` 合并提供，不写入公共默认模板。

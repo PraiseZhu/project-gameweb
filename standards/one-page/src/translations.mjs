@@ -229,10 +229,12 @@ function expandPairs(row, cols) {
   });
 }
 
-export function detectHeaderRows(values) {
+export function detectHeaderRows(values, options = null) {
   // 返回候选表头行号（行内 ≥2 个不同语言别名格）。只读 values，不猜内容语义。
+  // multiSheet / scanAll 模式全量扫描，避免合并后第二张表表头落在 400 行后漏检。
   const rows = [];
-  const scanLimit = Math.min(values?.length ?? 0, 400);
+  const total = values?.length ?? 0;
+  const scanLimit = options?.scanAll ? total : Math.min(total, 400);
   for (let r = 0; r < scanLimit; r += 1) {
     const { cols } = headerRowScan(values, r);
     if (new Set(cols.map((col) => col.lang)).size >= 2) rows.push(r);
@@ -335,9 +337,9 @@ export function validateSegments(values, segments) {
   return { ok: true };
 }
 
-function autoSegments(values) {
+function autoSegments(values, headerOptions = null) {
   // 自动发现段表头（初步提示，人未确认时只在无歧义时直接使用）。
-  const rows = detectHeaderRows(values);
+  const rows = detectHeaderRows(values, headerOptions);
   if (!rows.length) {
     // 兼容：没有多语言表头行时按第一行单列识别（旧单语言别名小表）。
     const { cols, unknown } = headerRowScan(values, 0);
@@ -486,7 +488,8 @@ function isBlankText(value) {
 // （占位符只认 /、-、—、N/A 一类记号）。空表必须显式报错，不得静默放行。
 export function isEmptyTranslationTable(values) {
   if (!Array.isArray(values) || !values.length) return true;
-  const dataRows = values.slice(1).filter((row) => Array.isArray(row)
+  const headerRows = new Set(detectHeaderRows(values, { scanAll: true }));
+  const dataRows = values.slice(1).filter((row, offset) => !headerRows.has(offset + 1) && Array.isArray(row)
     && row.some((cell) => !isBlankText(cell) && !/^\s*(\/|-|—|–|n\/a)\s*$/i.test(String(cell))));
   return dataRows.length === 0;
 }
@@ -564,8 +567,53 @@ export function digestTable(values) {
   return sha256Hex(values);
 }
 
+function unwrapMultiSheet(entries, topSource) {
+  if (!Array.isArray(entries) || !entries.length) return null;
+  const sheetEntries = [];
+  for (const entry of entries) {
+    // 任一工作表结构损坏（缺 values 数组）显式失败，不静默丢表。
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry) || !Array.isArray(entry.values)) return null;
+    sheetEntries.push(entry);
+  }
+  const mergedValues = [];
+  const mergedRowMeta = {};
+  const sheets = [];
+  for (let index = 0; index < sheetEntries.length; index += 1) {
+    const entry = sheetEntries[index];
+    const rowOffset = mergedValues.length;
+    const rowCount = entry.values.length;
+    for (const row of entry.values) mergedValues.push(row);
+    if (Object.hasOwn(entry, 'rowMeta') && entry.rowMeta != null) {
+      if (typeof entry.rowMeta !== 'object' || Array.isArray(entry.rowMeta)) return null;
+      for (const [key, value] of Object.entries(entry.rowMeta)) {
+        const row = Number(key);
+        if (!Number.isInteger(row) || String(row) !== key || row < 1 || row >= rowCount) return null;
+        mergedRowMeta[String(rowOffset + row)] = value;
+      }
+    }
+    sheets.push({
+      index,
+      name: entry.name ?? entry.title ?? null,
+      sheetId: entry.sheetId ?? null,
+      rowOffset,
+      rowCount,
+      source: entry.source ?? null,
+    });
+  }
+  return {
+    values: mergedValues,
+    source: topSource ?? {},
+    ...(Object.keys(mergedRowMeta).length ? { rowMeta: mergedRowMeta } : {}),
+    sheets,
+    multiSheet: sheetEntries.length > 1,
+  };
+}
+
 export function unwrapSnapshot(raw) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (Array.isArray(raw)) return unwrapMultiSheet(raw, null);
+  if (!raw || typeof raw !== 'object') return null;
+  if (Array.isArray(raw.sheets)) return unwrapMultiSheet(raw.sheets, raw.source ?? {});
+  if (Array.isArray(raw.tables)) return unwrapMultiSheet(raw.tables, raw.source ?? {});
   if (Array.isArray(raw.values)) {
     return {
       values: raw.values,
@@ -619,7 +667,8 @@ export function identifyLanguageColumns(values, confirmed = null, options = null
     .filter(([, cols]) => cols.length > 1)
     .map(([lang, cols]) => ({ lang, columns: cols }));
 
-  const headerRows = detectHeaderRows(values);
+  const headerOptions = options?.multiSheet === true ? { scanAll: true } : null;
+  const headerRows = detectHeaderRows(values, headerOptions);
   const needsSegments = headerRows.length > 1
     || (headerRows.length === 1 && headerRows[0] !== 0);
 
@@ -633,7 +682,7 @@ export function identifyLanguageColumns(values, confirmed = null, options = null
         scannedLangs: new Set(detected.map((col) => col.lang)),
       };
     }
-    const auto = autoSegments(values);
+    const auto = autoSegments(values, headerOptions);
     return {
       columns: detected,
       unknown: [...unknown, ...auto.unknown],
@@ -641,6 +690,7 @@ export function identifyLanguageColumns(values, confirmed = null, options = null
       segmented: true,
       autoSegments: auto.segments.map((seg) => ({
         row: seg.row,
+        end: seg.end,
         columns: seg.columns.map((col) => ({ lang: col.lang, indices: col.indices, header: col.header })),
       })),
       scannedLangs: new Set(auto.segments.flatMap((seg) => seg.columns.map((col) => col.lang))),
@@ -704,8 +754,39 @@ export function identifyLanguageColumns(values, confirmed = null, options = null
   }
 
   if (needsSegments) {
-    // 多段/首行非表头：自动发现只做提示，必须出卡由人确认，不静默猜。
     const scan = buildAutoScan();
+    // 多工作表（SC-A3）：仅当显式声明 multiSheet 且自动分段无任何歧义时直通；
+    // 单表行为 100% 保持不变，任何 unknown/duplicates/缺 cn/缺目标语种照旧出卡。
+    if (options?.multiSheet === true && scan.autoSegments?.length) {
+      const autoSegs = segmentsFromAutoSegments(values, scan.autoSegments);
+      const segValid = validateSegments(values, autoSegs);
+      const segmentDupes = autoSegs.some((seg) => {
+        const counts = new Map();
+        for (const col of seg.columns) counts.set(col.lang, (counts.get(col.lang) ?? 0) + 1);
+        return [...counts.values()].some((count) => count > 1);
+      });
+      const covered = new Set(autoSegs.flatMap((seg) => seg.columns.map((col) => col.lang)));
+      const coversTargets = targetLanguages.every((lang) => covered.has(lang));
+      if (segValid.ok && !segmentDupes && !scan.unknown.length && !duplicates.length
+        && autoSegs.every((seg) => seg.columns.filter((col) => col.lang === 'cn').length === 1)
+        && coversTargets) {
+        const flat = [];
+        for (const seg of autoSegs) {
+          for (const col of seg.columns) {
+            for (const index of col.indices) {
+              flat.push({
+                index,
+                lang: col.lang,
+                header: (values[seg.row] || [])[index] != null ? String((values[seg.row] || [])[index]) : col.header,
+                row: seg.row,
+              });
+            }
+          }
+        }
+        return { ok: true, columns: flat, segments: autoSegs, unknown: [], duplicates: [], segmented: true };
+      }
+    }
+    // 多段/首行非表头：自动发现只做提示，必须出卡由人确认，不静默猜。
     const absentInSnapshot = targetLanguages.filter((lang) => !scan.scannedLangs.has(lang));
     return {
       ok: false,
@@ -824,13 +905,32 @@ export function detectBatches(values, languageColumns = []) {
   }));
 }
 
+function segmentsFromAutoSegments(values, autoSegments) {
+  return autoSegments.map((seg, index) => ({
+    row: seg.row,
+    end: seg.end ?? autoSegments[index + 1]?.row ?? values.length,
+    columns: seg.columns.map((col) => ({ lang: col.lang, indices: [...col.indices], header: col.header })),
+  }));
+}
+
 export function rowsForSelectedBatches(values, batches, selectedIds) {
   const wanted = new Set(selectedIds || []);
-  const titleBatches = (batches || []).filter((batch) => Number.isInteger(batch.row));
-  const selected = titleBatches
-    .filter((batch) => wanted.has(batch.id))
+  const titleBatches = (batches || [])
+    .filter((batch) => Number.isInteger(batch.row))
     .sort((a, b) => a.row - b.row);
+  const selected = titleBatches.filter((batch) => wanted.has(batch.id));
   const skip = new Set(selected.map((batch) => batch.row));
+  const headerRows = new Set(detectHeaderRows(values, { scanAll: true }));
+  // 真实段落边界行：被勾选的标题行，以及未勾选但非语言列（maybeBody === false）的标题行。
+  // 未勾选的 maybeBody === true 行（源列单格行）不是段落边界，不得截断正文。
+  const boundaryRows = titleBatches
+    .filter((batch) => wanted.has(batch.id) || !batch.maybeBody)
+    .map((batch) => batch.row)
+    .sort((a, b) => a - b);
+  const nextBoundaryAfter = (row) => {
+    for (const boundary of boundaryRows) if (boundary > row) return boundary;
+    return values.length;
+  };
   const rows = [];
   const seen = new Set();
   const pushRow = (row, batchId) => {
@@ -850,17 +950,15 @@ export function rowsForSelectedBatches(values, batches, selectedIds) {
     return rows.sort((a, b) => a.row - b.row);
   }
   if (!selected.length) {
-    for (let i = 1; i < values.length; i += 1) pushRow(i, 'batch-1');
+    for (let i = 1; i < values.length; i += 1) {
+      if (headerRows.has(i)) continue;
+      pushRow(i, 'batch-1');
+    }
     return rows;
   }
-  // 隐式首段（2026-12-14 必修）：第一个被选中标题行之前的数据行参与匹配——
-  // 首屏导航/按钮/下载/适龄提示的译文常在这一区（第 2–23 行在第 24 行首个标题之前）。
-  // 表头行（语言名行）不是数据行，必须排除，否则「简中/英语」会被当文案匹配。
-  const firstTitleRow = titleBatches.length
-    ? Math.min(...titleBatches.map((batch) => batch.row))
-    : null;
+  // 隐式首段：第一个候选标题行之前的数据行参与匹配，避免未选前序批次正文串入造成多译。
+  const firstTitleRow = titleBatches.length ? titleBatches[0].row : null;
   if (Number.isInteger(firstTitleRow)) {
-    const headerRows = new Set(detectHeaderRows(values));
     for (let row = 1; row < firstTitleRow; row += 1) {
       if (headerRows.has(row)) continue;
       pushRow(row, 'batch-head-implicit');
@@ -868,8 +966,11 @@ export function rowsForSelectedBatches(values, batches, selectedIds) {
   }
   for (const batch of selected) {
     const from = batch.row + 1;
-    const to = batch.end;
-    for (let row = from; row <= to && row < values.length; row += 1) pushRow(row, batch.id);
+    const to = Math.min(nextBoundaryAfter(batch.row) - 1, values.length - 1);
+    for (let row = from; row <= to; row += 1) {
+      if (headerRows.has(row)) continue;
+      pushRow(row, batch.id);
+    }
   }
   pushMaybeBodyRows();
   return rows.sort((a, b) => a.row - b.row);
@@ -1333,7 +1434,11 @@ export function matchTranslations({
 export function snapshotDigest(raw) {
   const unwrapped = unwrapSnapshot(raw);
   if (!unwrapped) return createHash('sha256').update('null').digest('hex');
-  return sha256Hex({ values: unwrapped.values, source: unwrapped.source });
+  return sha256Hex({
+    values: unwrapped.values,
+    source: unwrapped.source,
+    ...(unwrapped.sheets ? { sheets: unwrapped.sheets } : {}),
+  });
 }
 
 export { LANG_CODES, LANG_CODE_SET };

@@ -8,7 +8,7 @@ import { sha256Hex } from '../canonical.mjs';
 import { PACK_FILES } from '../handoff-check.mjs';
 import { assetExportPolicyKey } from '../c-assets.mjs';
 
-const ROLE_SET = new Set(['dropmenu', 'grp', 'btn', 'hot']);
+const ROLE_SET = new Set(['dropmenu', 'grp', 'btn', 'hot', 'img']);
 const SIMPLE_SHAPE_TYPES = new Set(['RECTANGLE', 'ELLIPSE', 'FRAME', 'GROUP', 'COMPONENT', 'COMPONENT_SET', 'INSTANCE']);
 const COMPLEX_SHAPE_TYPES = new Set(['VECTOR', 'LINE', 'STAR', 'POLYGON', 'BOOLEAN_OPERATION']);
 const esc = (value) => String(value ?? '').replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
@@ -61,6 +61,7 @@ function screenDomIdOf({ node, meta, end, inventory }) {
   if (secAncestor) {
     const trace = sections.find((row) => row.nodeId === secAncestor.id);
     if (trace) return trace.domId;
+    return null;
   }
   const fixAncestor = [...(node.ancestorIds ?? [])].reverse().map((id) => byId.get(id)).find((item) => item?.role === 'fix');
   if (fixAncestor) {
@@ -721,9 +722,18 @@ function computeHost({ node, meta, end, inventory }) {
   const all = allNodesOf(inventory);
   const byId = new Map(all.map((item) => [item.id, item]));
   const traces = (meta.nodes ?? []).filter((row) => row.end === end);
+  const nodeSecId = secAncestorIdOf(node, byId);
   let host = null;
   for (const id of [...(node.ancestorIds ?? [])].reverse()) {
     const ancestor = byId.get(id);
+    if (nodeSecId) {
+      const candIsSec = id === nodeSecId || ancestor?.role === 'sec';
+      if (candIsSec) {
+        if (id !== nodeSecId) continue;
+      } else if (secAncestorIdOf(ancestor, byId) !== nodeSecId) {
+        continue;
+      }
+    }
     const trace = traces.find((row) => row.nodeId === id && (row.scope ?? 'page') === (ancestor?.scope ?? 'page') && row.domId)
       ?? traces.find((row) => row.nodeId === id && row.domId);
     if (trace) { host = { trace, ancestor: ancestor ?? null }; break; }
@@ -835,7 +845,7 @@ function renderDropmenu({ dropmenuNode, attrNodeId, name, langs, label, box, hos
     nodeRules.push(`html[lang="${tag}"] #${panelId}>.foreign-art-fill{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none}`);
   }
   rules.push(...offRender.rules, ...onRender.rules);
-  const html = `<div class="module ${domId}" id="${domId}" data-role="dropmenu" data-foreign-lang-node="${esc(attrNodeId)}" data-foreign-langs="${esc(langs.join(','))}">`
+  const html = `<div class="module ${domId}" id="${domId}" data-role="dropmenu" data-foreign-lang-node="${esc(attrNodeId)}" data-foreign-langs="${esc(langs.join(','))}" data-lang-variant-node="${esc(attrNodeId)}" data-lang-variant-lang="${esc(lang)}">`
     + `<button class="menu-toggle" type="button" data-action id="${toggleId}" aria-expanded="false" aria-controls="${panelId}" aria-label="${esc(label || name || 'menu')}">${offRender.html}</button>`
     + `<div class="menu-panel" data-overlay data-menu data-dismiss-outside hidden inert tabindex="-1" id="${panelId}">${panelRootArt}${onRender.html}</div>`
     + `</div>`;
@@ -937,11 +947,11 @@ export function planForeignNodes({
         const style = ['display:block;padding:0;border:0;background:none;font:inherit;color:inherit;text-align:left;cursor:pointer;overflow:visible;', rootPaintCss];
         rules.push(rectRule(tag, domId, box, host.hostBox, host.fixUnit, style.filter(Boolean).join('') + ';z-index:20;'));
         rules.push(fillRule);
-        html = `<button type="button" class="module foreign-injected foreign-interactive ${domId}" id="${domId}" data-role="${node.role}" data-foreign-lang-node="${esc(node.id)}" data-foreign-langs="${esc(node.langs.join(','))}"${wired ? ' data-action' : ''}>${render.html}</button>`;
+        html = `<button type="button" class="module foreign-injected foreign-interactive ${domId}" id="${domId}" data-role="${node.role}" data-foreign-lang-node="${esc(node.id)}" data-foreign-langs="${esc(node.langs.join(','))}" data-lang-variant-node="${esc(node.id)}" data-lang-variant-lang="${esc(lang)}"${wired ? ' data-action' : ''}>${render.html}</button>`;
       } else {
         rules.push(rectRule(tag, domId, box, host.hostBox, host.fixUnit, rootPaintCss + ';z-index:20;'));
         rules.push(fillRule);
-        html = `<div class="module foreign-injected ${domId}" id="${domId}" data-role="${node.role}" data-foreign-lang-node="${esc(node.id)}" data-foreign-langs="${esc(node.langs.join(','))}">${render.html}</div>`;
+        html = `<div class="module foreign-injected ${domId}" id="${domId}" data-role="${node.role}" data-foreign-lang-node="${esc(node.id)}" data-foreign-langs="${esc(node.langs.join(','))}" data-lang-variant-node="${esc(node.id)}" data-lang-variant-lang="${esc(lang)}">${render.html}</div>`;
       }
     }
     fragments.push({ html, hostDomId: host.hostDomId, hostIsScreen: host.hostIsScreen });
