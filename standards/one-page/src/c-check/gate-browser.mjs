@@ -511,19 +511,19 @@ async function auditSecondaryOverlay(page, end, config, interactions, requireOve
   const markers = await page.evaluate(({ parentId, childId }) => {
     const parent = document.getElementById(parentId);
     const child = document.getElementById(childId);
-    const depthPresent = parent?.hasAttribute('data-overlay-depth') || child?.hasAttribute('data-overlay-depth');
-    const parentPresent = child?.hasAttribute('data-overlay-parent');
+    const depthPresent = parent?.hasAttribute('data-modal-stack-depth') || child?.hasAttribute('data-modal-stack-depth');
+    const parentPresent = child?.hasAttribute('data-modal-parent');
     return { present: Boolean(depthPresent || parentPresent),
-      parentDepth: Number(parent?.getAttribute('data-overlay-depth')),
-      childDepth: Number(child?.getAttribute('data-overlay-depth')),
-      childParent: child?.getAttribute('data-overlay-parent') ?? null };
+      parentDepth: Number(parent?.getAttribute('data-modal-stack-depth')),
+      childDepth: Number(child?.getAttribute('data-modal-stack-depth')),
+      childParent: child?.getAttribute('data-modal-parent') ?? null };
   }, candidate);
   let markerVerdict = { ok: false, failures: ['overlay-stack-markers-missing'] };
   if (markers.present) {
     markerVerdict = judgeOverlayStackMarkers({ parentId: candidate.parentId, childId: candidate.childId, ...markers, present: true });
     if (!markerVerdict.ok) throw new Error('G1 弹窗层级栈标记不符：' + markerVerdict.failures.join(','));
   } else if (requireOverlayStackMarkers) {
-    throw new Error('G1 弹窗缺少 data-overlay-depth / data-overlay-parent 层级契约');
+    throw new Error('G1 弹窗缺少 data-modal-stack-depth / data-modal-parent 层级契约');
   }
   const closeControl = await page.evaluate(({ childId, actions }) => {
     const visible = (node) => {

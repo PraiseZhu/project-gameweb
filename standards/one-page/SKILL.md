@@ -227,7 +227,7 @@ E 的 LOCALE_GATE 消费端复用 #263（4567f7d）的 revisionTargets 语义：
 ### 弹窗层级、关闭与返回
 
 - 非菜单弹层统一使用 `[data-overlay]:not([data-menu])`，并具备 `role="dialog"`、`aria-modal="true"`、`tabindex="-1"`。关闭态必须同时带 `hidden` 与 `inert`，打开态必须去掉两者。
-- 叠层顺序由可见弹层当前 `z-index` 与 DOM 顺序从低到高确定。层级栈契约由 A 运行时实现并由 G 严格门禁核验。打开的第一层挂 `data-overlay-depth="0"`，第 n 层挂 `data-overlay-depth="n"`，子层同时挂 `data-overlay-parent="<上一层弹窗 id>"`。关闭后移除该层标记，上一层恢复可见与可交互。
+- 叠层顺序由可见弹层当前 `z-index` 与 DOM 顺序从低到高确定。层级栈契约由 A 运行时实现并由 G 严格门禁核验。打开的第一层挂 `data-modal-stack-depth="0"`，第 n 层挂 `data-modal-stack-depth="n"`，子层同时挂 `data-modal-parent="<上一层弹窗 id>"`，各层以 `data-modal-stack-state="background|active"` 标记状态。关闭后移除该层标记，上一层恢复可见与可交互。
 - 关闭入口统一使用 `[data-dialog-close]`、配置动作 `close-modal` / `close-menu` 或 `Escape`。每次只关闭最上层。次级弹窗关闭后，父弹窗必须可见且非 `inert`，焦点回到子层 opener。
 - `data-modal-pair` 只表示跨端续开身份，不能代替层级栈或返回关系。
 

@@ -46,8 +46,8 @@ export const GATE_SELECTORS = Object.freeze({
   foreignNode: '[data-foreign-lang-node][data-foreign-langs]',
   injectedVariant: '[data-variant-slot].variant-injected',
   overlayClose: '[data-dialog-close]',
-  overlayDepth: '[data-overlay][data-overlay-depth]',
-  overlayParent: '[data-overlay][data-overlay-parent]',
+  overlayDepth: '[data-overlay][data-modal-stack-depth]',
+  overlayParent: '[data-overlay][data-modal-parent]',
 });
 
 const LOCALE_TAGS = Object.freeze({ cn: 'zh-CN', tw: 'zh-TW', en: 'en', jp: 'ja', kr: 'ko' });

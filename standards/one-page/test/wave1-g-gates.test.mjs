@@ -237,7 +237,8 @@ test('Wave 1-G Chromium：cn/tw/en/kr × SC-B1 十档真实交互与几何门禁
   for (const locale of LOCALES) {
     const measured = await measureLocale(browser, root, { lang: locale.code, tag: locale.tag, rows: [], filterCases: [] },
       { ends: ['pc', 'mobile'] }, undefined, { g1: true, viewports: SC_B1_VIEWPORTS,
-        requiredInteractions: G1_REQUIRED_INTERACTIONS, requiredMenuKinds: G1_REQUIRED_MENU_KINDS });
+        requiredInteractions: G1_REQUIRED_INTERACTIONS, requiredMenuKinds: G1_REQUIRED_MENU_KINDS,
+        requireOverlayStackMarkers: true });
     const surfaces = surfaceRecords(measured);
     assert.equal(surfaces.length, 10, locale.code + ' 必须产出 6 PC + 4 移动端 G1 证据');
     assert.ok(surfaces.some((item) => item.end === 'pc' && item.width === 1158 && item.height === 768));
