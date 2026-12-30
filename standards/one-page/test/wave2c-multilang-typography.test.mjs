@@ -420,6 +420,16 @@ test('SC-C2：resolveDesignContracts 从 B3 inventories 兜底抽取 @align=v-ce
     domIdByNodeId: new Map([['vc-node', 'dom-vc']]),
   });
   assert.ok(rules.includes('html:lang(en) #dom-vc{display:flex;flex-direction:column;justify-content:center}'));
+  const dualRules = buildVerticalCenterRules({
+    tag: 'en',
+    verticalCenterRegions: [
+      { nodeId: 'same-id', end: 'pc', role: 'copy', align: 'v-center' },
+      { nodeId: 'same-id', end: 'mobile', role: 'copy', align: 'v-center' },
+    ],
+    domIdByNodeId: new Map([['pc:same-id', 'dom-pc'], ['mobile:same-id', 'dom-mobile']]),
+  });
+  assert.ok(dualRules.some((rule) => rule.startsWith('html:lang(en) #dom-pc{')));
+  assert.ok(dualRules.some((rule) => rule.startsWith('html:lang(en) #dom-mobile{')));
 });
 
 function verifyMeasure(browser, root, locale) {
@@ -1519,6 +1529,9 @@ test('SC-C4：语义断行 CSS、不间断词元绑定与语种文案预处理',
   assert.equal(protectAtomicTokens('x 10', { supportedChars: missingSupported }), 'x 10');
   assert.equal(protectAtomicTokens('Model-900 100 % Jan 14', { supportedChars: new Set(['\u00A0']) }),
     'Model\u2060-\u2060900 100\u00A0% Jan\u00A014');
+  assert.equal(protectAtomicTokens('Model\u2011900', { supportedChars: new Set() }), 'Model\u2060-\u2060900');
+  assert.equal(protectAtomicTokens('2026\u201112\u201130', { supportedChars: new Set() }),
+    '2026\u2060-\u206012\u2060-\u206030');
 
   const ranges = extractAtomicTokenRanges('Model-900 ×10 100 % Jan 14 2026-12-30 x 10');
   const tokens = ranges.map((range) => 'Model-900 ×10 100 % Jan 14 2026-12-30 x 10'.slice(range.start, range.end));
@@ -1734,10 +1747,11 @@ test('SC-C4 Chromium：100 % / 100\u00A0% / "50 %" 自动提取并检出拆行�
       await page.setContent(`<!doctype html><html lang="en"><head><style>
         body{margin:0;font-family:monospace;font-size:16px;line-height:24px}
         .pct{width:200px}
+        .seg{display:block}
       </style></head><body>
-        <div id="pct-space" class="pct">100<br> %</div>
-        <div id="pct-nbsp" class="pct">100<br>\u00A0%</div>
-        <div id="pct-quote" class="pct">"50<br> %"</div>
+        <div id="pct-space" class="pct"><span class="seg">100</span><span class="seg"> %</span></div>
+        <div id="pct-nbsp" class="pct"><span class="seg">100</span><span class="seg">\u00A0%</span></div>
+        <div id="pct-quote" class="pct"><span class="seg">"50</span><span class="seg"> %"</span></div>
       </body></html>`);
       const audited = await auditRenderedLineBreaks(page, {
         selectors: ['#pct-space', '#pct-nbsp', '#pct-quote'], lang: 'en', orphanRatio: 0.01, ignoreOverflow: true,
@@ -1814,6 +1828,19 @@ test('SC-C4：裸 TEXT variant 注入节点写韩语 keep-all 且原子词元受
   assert.ok(foreignHtml.includes('<span data-atomic-token style="white-space:nowrap">Model-900</span>'), foreignHtml);
   assert.ok(foreignHtml.includes('<span data-atomic-token style="white-space:nowrap">100 %</span>'), foreignHtml);
   assert.ok(!foreignHtml.includes('Model\u2011900') && !foreignHtml.includes('100\u00A0%'));
+
+  const btnPlan = {
+    additions: [{
+      domId: 'v-btn-bare', sourceId: 'S-BTN', lang: 'en', slotId: 'slot-btn', interaction: 'none', imagePlan: null,
+      layout: { marginLeftRem: 0, marginTopRem: 0, widthRem: 1, heightRem: 0.3 },
+      texts: [], text: 'Submit', insideBtn: true,
+    }],
+    kept: [], absent: [], variantLinks: {},
+  };
+  const btnRendered = renderVariantFragments(btnPlan, 'en');
+  const btnRule = btnRendered.rules.find((rule) => rule.includes('#v-btn-bare{'));
+  assert.ok(btnRule && btnRule.includes('white-space:nowrap'), btnRule);
+  assert.equal(btnRule.includes('white-space:pre-wrap'), false);
 });
 
 test('SC-C1 Chromium：flexAuto unbounded-wrap 窄盒不可断长词仍报 scrollWidth 溢出',
@@ -1993,6 +2020,19 @@ test('SC-C4 Chromium：显式硬换行 A × [换行] 10 不被误报 atomic-toke
       await page.setContent('<!doctype html><html lang="en"><head><style>body{margin:0}#multiline{display:inline-block;width:200px;font:16px/24px Arial,sans-serif;white-space:pre-wrap}</style></head><body><div id="multiline">A ×\n10</div></body></html>');
       const audited = await auditRenderedLineBreaks(page, { selectors: ['#multiline'], lang: 'en', ignoreOverflow: true });
       assert.equal(audited.results[0].lineCount, 2);
+      assert.equal(audited.violations.some((item) => item.type === 'atomic-token-split'), false, JSON.stringify(audited.violations));
+      assert.equal(audited.ok, true, JSON.stringify(audited.violations));
+    } finally { await browser.close(); }
+  });
+
+test('SC-C4 Chromium：A ×<br>10 的 BR 哨兵换行不误报 atomic-token-split',
+  { skip: skipWithoutPlaywright() }, async () => {
+    const { browser } = await launchChromium();
+    try {
+      const page = await browser.newPage({ viewport: { width: 400, height: 200 } });
+      await page.setContent('<!doctype html><html lang="en"><head><style>body{margin:0}#br-multi{display:inline-block;width:200px;font:16px/24px Arial,sans-serif;white-space:pre-wrap}</style></head><body><div id="br-multi">A ×<br>10</div></body></html>');
+      const audited = await auditRenderedLineBreaks(page, { selectors: ['#br-multi'], lang: 'en', ignoreOverflow: true });
+      assert.equal(audited.results[0].lineCount, 2, JSON.stringify(audited.results[0].lines));
       assert.equal(audited.violations.some((item) => item.type === 'atomic-token-split'), false, JSON.stringify(audited.violations));
       assert.equal(audited.ok, true, JSON.stringify(audited.violations));
     } finally { await browser.close(); }

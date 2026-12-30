@@ -109,7 +109,7 @@ export function buildVerticalCenterRules({ tag, verticalCenterRegions = [], domI
   const seen = new Set();
   for (const region of verticalCenterRegions ?? []) {
     if (region?.align !== 'v-center') continue;
-    const domId = region.domId ?? lookup.get(region.nodeId);
+    const domId = region.domId ?? lookup.get((region.end ?? '') + ':' + region.nodeId) ?? lookup.get(region.nodeId);
     if (!domId) continue;
     const selector = localeSelector(tag, domId);
     if (seen.has(selector)) continue;
@@ -333,6 +333,10 @@ export function protectAtomicTokens(text, { supportedChars = null } = {}) {
   // 未传 supportedChars 或字体真实覆盖 NBSP 时用 \u00A0 绑定（不断行、保空格宽）；
   // 显式传入 supportedChars 且字体 cmap 缺 \u00A0 时保留 ASCII 空格，不吞空格也不制造系统回退。
   const joiningBind = supportsInsertedChar(supportedChars, '\u00A0') ? '\u00A0' : ' ';
+  // 显式传入 supportedChars 且字体缺 U+2011 时，文本中已存在的 U+2011 同样回退为 WJ 夹 ASCII 连字符。
+  if (supportedChars != null && !allowNbHyphen) {
+    out = out.replace(/\u2011/g, wordJoiner + '-' + wordJoiner);
+  }
   // ISO 日期：连字符绑定（优先不间断连字符，缺字时 Word Joiner 夹住 ASCII 连字符）。
   out = out.replace(/\b(\d{4})-(\d{2})-(\d{2})\b/g,
     (match, y, m, d) => y + hyphenBind + m + hyphenBind + d);
@@ -676,9 +680,15 @@ export async function auditRenderedLineBreaks(page, {
         }
         continue;
       }
-      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
       const chars = [];
       for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        if (node.nodeType === Node.ELEMENT_NODE) {
+          if (node.tagName === 'BR' && !node.closest('[hidden],[inert]')) {
+            chars.push({ ch: '\n', textNode: null, index: -1, top: -Infinity, left: 0, right: 0, width: 0, sentinel: true });
+          }
+          continue;
+        }
         if (node.parentElement?.closest('[hidden],[inert]')) continue;
         const data = node.data;
         for (let i = 0; i < data.length; i += 1) {

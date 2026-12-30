@@ -634,7 +634,8 @@ export function renderVariantFragments(plan, tag) {
       const wordBreak = /^(?:ko|kr)(?:-|$)/i.test(String(tag || '')) ? 'keep-all' : 'normal';
       const bareText = !item.texts.length && item.text;
       rules.push(ruleFor(tag, item.domId, item.layout, bareText
-        ? 'white-space:pre-wrap;overflow-wrap:normal;word-break:' + wordBreak : undefined));
+        ? (item.insideBtn ? 'white-space:nowrap' : 'white-space:pre-wrap')
+          + ';overflow-wrap:normal;word-break:' + wordBreak : undefined));
       let inner = '';
       if (item.imagePlan) {
         const artId = item.domId + '-art';

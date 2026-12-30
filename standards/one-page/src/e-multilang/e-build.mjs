@@ -766,7 +766,11 @@ export async function runEBuild(options = {}) {
       if (Array.isArray(designContracts?.verticalCenterRegions) && designContracts.verticalCenterRegions.length) {
         const domIdByNodeId = new Map();
         for (const trace of meta.nodes ?? []) {
-          if (trace?.nodeId && trace?.domId) domIdByNodeId.set(trace.nodeId, trace.domId);
+          if (trace?.nodeId && trace?.domId) {
+            domIdByNodeId.set(trace.end + ':' + trace.nodeId, trace.domId);
+            if (!trace.end) domIdByNodeId.set(trace.nodeId, trace.domId);
+            domIdByNodeId.set(trace.nodeId, trace.domId);
+          }
         }
         for (const rule of buildVerticalCenterRules({
           tag: locale.tag,
