@@ -302,3 +302,10 @@ XD Sites 预览站（`xdsite/worker-template.js` + `src/xdsite/build-preview-sit
 - **同侧悬浮块统一缩放**：左右 `fix` 侧栏按侧成组，共享 `--fix-unit`；`top` 按设计 y/舞台高映射进 `100dvh`，再夹在上一块实际底边+16px 与屏底预留剩余高度（含间隙）之间，首块同样受限。三块偏离中心也不重叠、不裁切。
 - **移动顶栏右侧组**：仅移动顶栏端象限组保留基础 `left:auto;right`（选择器压过外语 `left`）；宽度仍由原有外语链输出。变体簇只对确认的移动顶栏直子组按基础右缘反推 `leftRem`+`widthRem`，不改 PC、弹窗、嵌套子节点。
 - **回归**：`standards/one-page/test/issue389-b2-rail-locale-align.test.mjs` 与 `locale-variant-fit.test.mjs`：间距 ≥16px（15px 负例）、右边距 ≤2px（3px 负例）、非顶栏不变。
+
+## Wave 1-B B3 弹窗缩放与抽屉贴边（#389-B3）
+
+- **居中弹窗等比缩放**：非全屏且非 `[data-width-panel]` 的 `.overlay` 固定覆盖视口，`.overlay-layout` 用 `zoom:min(1, 100vw / 设计宽, 视口高 / 设计高)` 按 `min(w,h)` 等比缩放（只缩不放），不再被单轴 `max-width`/`max-height` 压扁；全屏弹窗与宽度面板保持原路径。
+- **超宽底图横向铺满**：左右超出弹窗框的超宽底图移出缩放布局，按视口 `inset:0;width:100vw;height:100dvh` 定位并以 `object-fit:cover` 自然裁切，不暴露固定设计宽硬切边。
+- **右侧抽屉贴右**：弹窗框本身窄于舞台且贴舞台右边，或透明全舞台弹窗唯一可见内容为右贴面板（排除超宽底图、bg 与角标关闭按钮）时输出 `data-overlay-drawer="right"`，内容层右锚使 `|right - viewportW| <= 1px`；居中弹窗内部右贴插图不误判。
+- **回归**：`standards/one-page/test/issue389-b3-modal-drawer.test.mjs`：居中弹窗三档视口 `min(w,h)` 等比缩放与双轴居中、`3280×863` 超宽底图四边铺满与角点像素无硬切、PC/透明全舞台/移动宽屏抽屉 `<=1px` 及偏移 2px 反例被拒。
