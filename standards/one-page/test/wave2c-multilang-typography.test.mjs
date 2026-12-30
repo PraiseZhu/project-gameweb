@@ -1985,6 +1985,19 @@ test('SC-C4 Chromium：注入文本含 data-atomic-flow 叶节点仍纳入 orpha
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
+test('SC-C4 Chromium：显式硬换行 A × [换行] 10 不被误报 atomic-token-split',
+  { skip: skipWithoutPlaywright() }, async () => {
+    const { browser } = await launchChromium();
+    try {
+      const page = await browser.newPage({ viewport: { width: 400, height: 200 } });
+      await page.setContent('<!doctype html><html lang="en"><head><style>body{margin:0}#multiline{display:inline-block;width:200px;font:16px/24px Arial,sans-serif;white-space:pre-wrap}</style></head><body><div id="multiline">A ×\n10</div></body></html>');
+      const audited = await auditRenderedLineBreaks(page, { selectors: ['#multiline'], lang: 'en', ignoreOverflow: true });
+      assert.equal(audited.results[0].lineCount, 2);
+      assert.equal(audited.violations.some((item) => item.type === 'atomic-token-split'), false, JSON.stringify(audited.violations));
+      assert.equal(audited.ok, true, JSON.stringify(audited.violations));
+    } finally { await browser.close(); }
+  });
+
 test('CLI：stem-width-probe 支持 --out 与 --strip-out', { skip: skipWithoutPlaywright() }, async () => {
   const dir = tmpRoot();
   try {

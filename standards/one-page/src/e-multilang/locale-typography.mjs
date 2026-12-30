@@ -408,7 +408,7 @@ export function wrapAtomicTokensHtml(escapedText) {
 }
 
 const ATOMIC_PATTERNS = [
-  { pattern: new RegExp('(?:^|[^\\p{L}\\p{N}])[\\u00D7xX][\\s\\u2060]*\\d+', 'gu') },
+  { pattern: new RegExp('(?:^|[^\\p{L}\\p{N}])[\\u00D7xX][ \\t\\u00A0\\u2060]*\\d+', 'gu') },
   { pattern: new RegExp(ATOMIC_DATE_PATTERN_SOURCE, 'g') },
   { pattern: /\b([A-Za-z][A-Za-z0-9]*)(?:\u2060)?[-\u2011](?:\u2060)?([A-Za-z0-9]+)\b/g, hyphen: true },
   { pattern: /\b\d{4}(?:\u2060)?[-\u2011](?:\u2060)?\d{2}(?:\u2060)?[-\u2011](?:\u2060)?\d{2}\b/g },
@@ -631,7 +631,7 @@ export async function auditRenderedLineBreaks(page, {
     const MONTHS = 'Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec';
     const atomicHyphen = (0, eval)('(' + atomicHyphenSource + ')');
     const tokenPatterns = [
-      { pattern: new RegExp('(?:^|[^\\p{L}\\p{N}])[\\u00D7xX][\\s\\u2060]*\\d+', 'gu') },
+      { pattern: new RegExp('(?:^|[^\\p{L}\\p{N}])[\\u00D7xX][ \\t\\u00A0\\u2060]*\\d+', 'gu') },
       { pattern: new RegExp(atomicDateSource, 'g') },
       { pattern: /\b([A-Za-z][A-Za-z0-9]*)(?:\u2060)?[-\u2011](?:\u2060)?([A-Za-z0-9]+)\b/g, hyphen: true },
       { pattern: /\b\d{4}(?:\u2060)?[-\u2011](?:\u2060)?\d{2}(?:\u2060)?[-\u2011](?:\u2060)?\d{2}\b/g },
