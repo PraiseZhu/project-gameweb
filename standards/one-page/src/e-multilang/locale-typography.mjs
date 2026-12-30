@@ -329,8 +329,9 @@ export function protectAtomicTokens(text, { supportedChars = null } = {}) {
   // U+2060 是零宽格式控制符，本来就没有可见字形，永不按 cmap / supportedChars 跳过。
   const wordJoiner = '\u2060';
   const hyphenBind = allowNbHyphen ? '\u2011' : wordJoiner + '-' + wordJoiner;
-  // 数字+单位 / 英文月+日 / 带空格乘号统一用 NBSP 绑定：Chromium 中 NBSP 既保留精确空格宽度又不断行。
-  const joiningBind = '\u00A0';
+  // 未传 supportedChars 或字体真实覆盖 NBSP 时用 \u00A0 绑定（不断行、保空格宽）；
+  // 显式传入 supportedChars 且字体 cmap 缺 \u00A0 时保留 ASCII 空格，不吞空格也不制造系统回退。
+  const joiningBind = supportsInsertedChar(supportedChars, '\u00A0') ? '\u00A0' : ' ';
   // ISO 日期：连字符绑定（优先不间断连字符，缺字时 Word Joiner 夹住 ASCII 连字符）。
   out = out.replace(/\b(\d{4})-(\d{2})-(\d{2})\b/g,
     (match, y, m, d) => y + hyphenBind + m + hyphenBind + d);
@@ -512,7 +513,7 @@ export function enrichLocaleRowsTypography(locale, { meta = null, designContract
       if (prepared !== row.text) {
         row.text = prepared;
         if (resources.length) {
-          const textChars = [...new Set([...String(row.text)].filter((ch) => ![10, 13, 32, 0x00A0, 0x2060].includes(ch.codePointAt(0))))];
+          const textChars = [...new Set([...String(row.text)].filter((ch) => ![10, 13, 32, 0x2060].includes(ch.codePointAt(0))))];
           for (const resource of resources) {
             if (!Array.isArray(resource?.coveredChars)) continue;
             const bytes = fontBytesForAlias(locale, b3, resource.alias);
@@ -527,13 +528,12 @@ export function enrichLocaleRowsTypography(locale, { meta = null, designContract
         }
       }
     }
-    // U+00A0 / U+2060 为空白/零宽不间断控制符：不按 cmap 过滤，必须显式纳入主资源 declaredCoverage，
-    // 保证多轴活文字契约（browser-audit verifyVariableLiveText）不因缺这些字符抛错。
-    if (typeof row.text === 'string') {
+    // 仅 U+2060 零宽格式控制符：不按 cmap 过滤，显式纳入主资源 declaredCoverage；
+    // U+00A0 必须由字体真实 cmap 覆盖，绝不伪造写入 coveredChars。
+    if (typeof row.text === 'string' && row.text.includes('\u2060')) {
       const primary = row.targetFont?.resources?.[0];
-      if (primary && Array.isArray(primary.coveredChars)) {
-        const additions = ['\u00A0', '\u2060'].filter((ch) => row.text.includes(ch) && !primary.coveredChars.includes(ch));
-        if (additions.length) primary.coveredChars = [...new Set([...primary.coveredChars, ...additions])];
+      if (primary && Array.isArray(primary.coveredChars) && !primary.coveredChars.includes('\u2060')) {
+        primary.coveredChars = [...new Set([...primary.coveredChars, '\u2060'])];
       }
     }
   }

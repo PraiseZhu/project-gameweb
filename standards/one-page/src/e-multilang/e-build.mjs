@@ -108,6 +108,9 @@ export function assertBrowserObservationsClean(observations, targets) {
       const injectedBreaks = Array.isArray(record?.injectedLineBreakViolations) ? record.injectedLineBreakViolations : [];
       need(!injectedBreaks.length, 'E 浏览器实测注入文本断行门禁未通过，禁止发布：' + lang + ' '
         + injectedBreaks.map((item) => item.type + '@' + (item.selector ?? '?') + ':' + item.message).join('；'));
+      const decoratedTitle = Array.isArray(record?.decoratedTitleViolations) ? record.decoratedTitleViolations : [];
+      need(!decoratedTitle.length, 'E 浏览器实测装饰标题组垂直居中门禁未通过，禁止发布：' + lang + ' '
+        + decoratedTitle.map((item) => (item.selector ?? '?') + ' Δ' + Number(item.maxDeltaPx).toFixed(2) + 'px').join('；'));
     }
     // 跨 tab / 隐藏 panel 聚合：同一语言同一视口维度下把不同 state 的 rows 合在一起再核一次，
     // 防止同 switchGroup 的标题在不同 tab 中以不同字号/行高/字距漏网。
@@ -250,7 +253,7 @@ export function planAdjustments(locale, observations, round) {
     && ((row.ceiling.w != null && row.box?.w && row.ceiling.w > row.box.w)
       || (row.ceiling.h != null && row.box?.h && row.ceiling.h > row.box.h)));
   let deferredFloorError = null;
-  for (const group of fitGroups([...byId.values()]).filter((rows) => rows.some((row) => row.overflow || row.occluded)).map((rows) => rows.filter((row) => !row.flexAuto))) {
+  for (const group of fitGroups([...byId.values()]).filter((rows) => rows.some((row) => row.overflow || row.occluded)).map((rows) => rows.filter((row) => !row.flexAuto || slotOf(row) === SLOT_KIND.HARD_SINGLE_LINE))) {
     if (!group.length) continue;
     need(!group.some((row) => row.locked), '排版组包含手调锁定对象：' + group.map((row) => row.id).join(', '));
     // 旋转节点保持既有 issue #357 适配链（semantic-wrap → letter-spacing → font-scale）；
@@ -278,8 +281,10 @@ export function planAdjustments(locale, observations, round) {
         if (allHardSingle) return false;
         return group.some((row) => slotOf(row) === SLOT_KIND.UNBOUNDED_WRAP || !(row.overflowH && !row.currentOverflowW));
       }
-      if (which === 2) return group.some((row) => !row.flexAuto && slotOf(row) !== SLOT_KIND.UNBOUNDED_WRAP);
-      if (which === 3) return group.some((row) => !row.flexAuto && slotOf(row) !== SLOT_KIND.UNBOUNDED_WRAP);
+      if (which === 2) return group.some((row) => (!row.flexAuto || slotOf(row) === SLOT_KIND.HARD_SINGLE_LINE)
+        && slotOf(row) !== SLOT_KIND.UNBOUNDED_WRAP);
+      if (which === 3) return group.some((row) => (!row.flexAuto || slotOf(row) === SLOT_KIND.HARD_SINGLE_LINE)
+        && slotOf(row) !== SLOT_KIND.UNBOUNDED_WRAP);
       return true;
     };
     while (step <= 3 && !applicable(step)) step++;
@@ -339,7 +344,7 @@ export function planAdjustments(locale, observations, round) {
       locale.rules.add(selector + '{' + semanticWrapCssForLang(locale.tag) + heightDecl + widthDecl + '}');
       locale.lists.adjustments.push({ id:row.id, kind:'semantic-wrap', ...(unbounded ? { slotKind } : {}) });
     } else if (step === 2) for (const row of group) {
-      if (row.flexAuto) continue;
+      if (row.flexAuto && slotOf(row) !== SLOT_KIND.HARD_SINGLE_LINE) continue;
       if (slotOf(row) === SLOT_KIND.UNBOUNDED_WRAP) continue;
       // 字距按字号相对值收紧（-0.02em），不猜测成品原有 letter-spacing 变量名；
       // 视觉上是 absolute 增量收紧，设计稿字距大于 0 时净效果仍为收紧 0.02em。
@@ -359,7 +364,8 @@ export function planAdjustments(locale, observations, round) {
           row.zoomRatio = zoomRatio;
         } else if (Number.isFinite(row.unit) && row.unit > 0) row.fontPx = row.fontPx / row.unit;
       }
-        const scalable = group.filter((row) => !row.flexAuto && slotOf(row) !== SLOT_KIND.UNBOUNDED_WRAP);
+        const scalable = group.filter((row) => (!row.flexAuto || slotOf(row) === SLOT_KIND.HARD_SINGLE_LINE)
+          && slotOf(row) !== SLOT_KIND.UNBOUNDED_WRAP);
         let fontChanges;
         try {
           fontChanges = fitGroup(scalable);

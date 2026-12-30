@@ -1046,6 +1046,86 @@ test('SC-C1 Chromium：UNBOUNDED_WRAP 基线写语义换行 + height:auto，固�
     } finally { await browser.close(); }
   });
 
+test('SC-C1 Chromium：flex frame 内硬单行 flexAuto 超宽报 overflowW 并进入缩字链',
+  { skip: skipWithoutPlaywright() }, async () => {
+    const dir = tmpRoot();
+    try {
+      const text = 'HardLabelLongTextNowExtra';
+      const makeHtml = (extraCss = '') => `<!doctype html><html lang="en"><head><style>
+        html{font-size:100px}
+        body{margin:0;font-family:Arial,sans-serif}
+        #hard-flex{--font-size:0.16rem;font-size:var(--font-size);line-height:24px;width:190px;white-space:nowrap}
+        ${extraCss}
+      </style></head><body><div data-device="pc"><section class="screen is-current" data-screen="s1" id="s1">
+        <div id="hard-flex" class="copy">${text}</div>
+      </section></div><script>window.OnePageConfig={actions:{},bindings:{},social:{}};</script></body></html>`;
+      writeFileSync(join(dir, 'en.html'), makeHtml());
+      const row = {
+        id: 'hard-flex', end: 'pc', screen: 's1', parent: 'p', role: 'copy',
+        slotKind: SLOT_KIND.HARD_SINGLE_LINE, flexAuto: true, name: 'btn/提交',
+        untranslated: true, box: { w: 380, h: 48 }, text, source: text,
+      };
+      const locale = { lang: 'en', tag: 'en', rows: [row], rules: new Set(), lists: { adjustments: [] } };
+      const { browser } = await launchChromium();
+      try {
+        const measured0 = await measureLocale(browser, dir, locale, { ends: ['pc'] });
+        let rowFact = measured0.find((r) => r.state === 's1').rows.find((r) => r.id === 'hard-flex');
+        assert.equal(rowFact.overflowW, true, 'flexAuto 硬单行 nowrap 超宽必须报 overflowW');
+        planAdjustments(locale, measured0, 0);
+        assert.equal(locale.lists.adjustments.at(-1).kind, 'letter-spacing');
+        writeFileSync(join(dir, 'en.html'), makeHtml([...locale.rules].join('\n')));
+        const measured1 = await measureLocale(browser, dir, locale, { ends: ['pc'] });
+        planAdjustments(locale, measured1, 1);
+        assert.equal(locale.lists.adjustments.at(-1).kind, 'font-scale');
+        const finalCss = [...locale.rules].join('\n');
+        writeFileSync(join(dir, 'en.html'), makeHtml(finalCss));
+        const measured2 = await measureLocale(browser, dir, locale, { ends: ['pc'] });
+        rowFact = measured2.find((r) => r.state === 's1').rows.find((r) => r.id === 'hard-flex');
+        assert.equal(rowFact.overflowW, false, '缩字后应不溢出：' + JSON.stringify(rowFact));
+        const verifyPage = await browser.newPage({ viewport: { width: 800, height: 600 } });
+        await verifyPage.setContent(makeHtml(finalCss));
+        const delta = await verifyPage.evaluate(() => {
+          const el = document.getElementById('hard-flex');
+          return el.scrollWidth - el.clientWidth;
+        });
+        assert.ok(delta <= 1, '缩字后 scrollWidth <= clientWidth + 1：' + delta);
+        await verifyPage.close();
+      } finally { await browser.close(); }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+test('SC-C2 Chromium：measureLocale → assertBrowserObservationsClean 装饰标题居中门禁',
+  { skip: skipWithoutPlaywright() }, async () => {
+    const dir = tmpRoot();
+    try {
+      const makeHtml = (alignItems, decoMarginTop) => `<!doctype html><html lang="en"><head><style>
+        body{margin:0}
+        .flex-frame{display:flex;flex-direction:row;align-items:${alignItems};width:300px;height:60px}
+        .deco{width:20px;height:20px;background:#111;margin-top:${decoMarginTop}px}
+        #deco-title{font:20px/40px Arial,sans-serif;height:40px;margin:0}
+      </style></head><body><div data-device="pc"><section class="screen is-current" data-screen="s1" id="s1">
+        <div class="flex-frame" id="deco-group"><div class="deco"></div><p id="deco-title">Title</p><div class="deco"></div></div>
+      </section></div><script>window.OnePageConfig={actions:{},bindings:{},social:{}};</script></body></html>`;
+      const locale = { lang: 'en', tag: 'en', rows: [], rules: new Set(), lists: { adjustments: [] } };
+      const { browser } = await launchChromium();
+      try {
+        writeFileSync(join(dir, 'en.html'), makeHtml('center', 0));
+        const good = await measureLocale(browser, dir, locale, { ends: ['pc'] });
+        const goodRecord = good.find((r) => r.state === 's1');
+        assert.equal(goodRecord.decoratedTitleViolations, undefined, JSON.stringify(goodRecord.decoratedTitleViolations));
+        assert.doesNotThrow(() => assertBrowserObservationsClean({ en: [goodRecord] }, ['en']));
+
+        writeFileSync(join(dir, 'en.html'), makeHtml('flex-start', 0));
+        const bad = await measureLocale(browser, dir, locale, { ends: ['pc'] });
+        const badRecord = bad.find((r) => r.state === 's1');
+        assert.ok(Array.isArray(badRecord.decoratedTitleViolations) && badRecord.decoratedTitleViolations.length === 1,
+          JSON.stringify(badRecord.decoratedTitleViolations));
+        assert.ok(badRecord.decoratedTitleViolations[0].maxDeltaPx > 2);
+        assert.throws(() => assertBrowserObservationsClean({ en: [badRecord] }, ['en']), /装饰标题组垂直居中/);
+      } finally { await browser.close(); }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
 test('SC-C1：双组硬单行同时触发 fitGroup 底线抛错时仍合并输出两组改短清单', () => {
   const mk = (id, parent) => ({
     id, end: 'desktop', screen: 's1', parent, role: 'btn', slotKind: SLOT_KIND.HARD_SINGLE_LINE,
@@ -1136,74 +1216,48 @@ test('SC-C4：多轴目标字体 enrich 后主资源 coveredChars 显式含 U+20
   assert.ok(textChars.every((ch) => declared.has(ch)), 'text 中全部非空白字符均须被 resources.coveredChars 覆盖：' + textChars.filter((ch) => !declared.has(ch)).join(''));
 });
 
-test('SC-C4 Chromium：缺 U+2011/U+00A0 时 Word Joiner 保底不拆行且 verifyLocaleFontRows 通过',
+test('SC-C4 Chromium：缺 U+2011 的 e-copy 字体 Model-900 保底折叠且严格 0 系统回退',
   { skip: skipWithoutPlaywright() }, async () => {
-    const { locale, b3, meta, targetBytes } = makeQuoteLocaleFixture('Model-900,Jan 14');
+    const { locale, b3, meta, targetBytes } = makeQuoteLocaleFixture('Model-900');
     const row = locale.rows[0];
     enrichLocaleRowsTypography(locale, { meta, b3 });
     const preparedModel = protectAtomicTokens('Model-900', { supportedChars: new Set() });
     const preparedTimes = protectAtomicTokens('\u00D710', { supportedChars: new Set() });
-    const preparedDate = protectAtomicTokens('Jan 14', { supportedChars: new Set() });
     assert.equal(preparedModel, 'Model\u2060-\u2060900');
     assert.equal(preparedTimes, '\u00D7\u206010');
-    assert.equal(preparedDate, 'Jan\u00A014');
     assert.ok(row.text.includes('Model\u2060-\u2060900'), row.text);
-    assert.ok(row.text.includes('Jan\u00A014'), row.text);
-    assert.ok(!row.text.includes('Jan14'), 'NBSP 绑定不得吞掉可见空格');
     assert.ok(!row.text.includes('Model-900'));
-    assert.ok(row.targetFont.resources[0].coveredChars.includes('\u00A0'), 'NBSP 应并入主资源 coveredChars');
+    const resource = row.targetFont.resources[0];
+    const b64 = targetBytes.toString('base64');
     const { browser } = await launchChromium();
     try {
-      // 1) 真实 Chromium 16px Arial、窄容器（30/35/45px）：四个原子词元均 0 拆行。
-      const preparedUnit = protectAtomicTokens('100 %', { supportedChars: new Set() });
-      assert.equal(preparedUnit, '100\u00A0%');
+      // 1) 45px 窄容器：Model-900（\u2060-\u2060）与 ×10（×\u206010）均 0 拆行。
       const linePage = await browser.newPage({ viewport: { width: 800, height: 600 } });
       await linePage.setContent(`<!doctype html><html lang="en"><head><style>
         body{margin:0}
-        .narrow{font:16px Arial,sans-serif;margin:4px 0;white-space:normal;word-break:normal}
+        .narrow{font:16px/24px Arial,sans-serif;margin:4px 0;white-space:normal;word-break:normal}
         #t-model{width:45px}
         #t-times{width:45px}
-        #t-unit{width:35px}
-        #t-date{width:30px}
       </style></head><body>
         <div id="t-model" class="narrow"></div>
         <div id="t-times" class="narrow"></div>
-        <div id="t-unit" class="narrow"></div>
-        <div id="t-date" class="narrow"></div>
-        <div><span id="w-plain" style="white-space:pre">Jan 14</span></div>
-        <div><span id="w-nbsp" style="white-space:pre">${preparedDate}</span></div>
       </body></html>`);
-      await linePage.evaluate(({ m, t, u, d }) => {
+      await linePage.evaluate(({ m, t }) => {
         document.getElementById('t-model').textContent = m;
         document.getElementById('t-times').textContent = t;
-        document.getElementById('t-unit').textContent = u;
-        document.getElementById('t-date').textContent = d;
-      }, { m: preparedModel, t: preparedTimes, u: preparedUnit, d: preparedDate });
+      }, { m: preparedModel, t: preparedTimes });
       const audit = await auditRenderedLineBreaks(linePage, {
-        selectors: ['#t-model', '#t-times', '#t-unit', '#t-date'],
-        lang: 'en',
-        ignoreOverflow: true,
-        atomicTokens: [preparedModel, preparedTimes, preparedUnit, preparedDate],
+        selectors: ['#t-model', '#t-times'], lang: 'en', ignoreOverflow: true,
+        atomicTokens: [preparedModel, preparedTimes],
       });
       assert.equal(audit.ok, true, JSON.stringify(audit.violations));
-      assert.equal(audit.violations.some((item) => item.type === 'atomic-token-split'), false);
       assert.ok(audit.results.every((item) => item.atomicSplits.length === 0));
-      const widths = await linePage.evaluate(() => ({
-        plain: document.getElementById('w-plain').getBoundingClientRect().width,
-        nbsp: document.getElementById('w-nbsp').getBoundingClientRect().width,
-      }));
-      assert.ok(Math.abs(widths.plain - widths.nbsp) <= 0.5,
-        'Jan\u00A014 宽度应与原 Jan 14 一致（不吞空格）：' + JSON.stringify(widths));
       await linePage.close();
 
-      // 2) verifyLocaleFontRows：U+2060 不计入缺字，声明字库覆盖校验通过。
-      const target = row.targetFont;
-      const resource = target.resources[0];
+      // 2) 严格 100% 零系统回退：e-copy 自定义字体直接渲染真实 row.text。
       const context = await browser.newContext({ viewport: { width: 800, height: 600 }, serviceWorkers: 'block' });
       try {
         const page = await context.newPage();
-        const b64 = targetBytes.toString('base64');
-        // 直接按真实 row.text 渲染进 DOM，不删任何字符，验证 0 系统字体回退。
         await page.setContent(`<!doctype html><html lang="en"><head><style>
           @font-face{font-family:${resource.alias};src:url(data:font/otf;base64,${b64}) format('opentype');font-weight:400;font-display:block}
           #${row.id}{font-family:${resource.alias},sans-serif;font-weight:400;font-size:40px}
@@ -1214,7 +1268,7 @@ test('SC-C4 Chromium：缺 U+2011/U+00A0 时 Word Joiner 保底不拆行且 veri
         const readyGate = await verifyFontsReadyZeroFallback(page, { selectors: ['#' + row.id] });
         assert.equal(readyGate.ok, true, JSON.stringify(readyGate.violations));
 
-        // 可见字符缺自定义字形反例：即使 declaredCoverage 含该字符，customGlyphTotal < visibleCount 仍严格判红。
+        // 可见字符缺失反例：严格零回退仍判红。
         const missingVisible = structuredClone(row);
         missingVisible.text = row.text + '\u2605';
         missingVisible.targetFont.resources[0].coveredChars = [...new Set([...missingVisible.targetFont.resources[0].coveredChars, '\u2605'])];
@@ -1223,9 +1277,59 @@ test('SC-C4 Chromium：缺 U+2011/U+00A0 时 Word Joiner 保底不拆行且 veri
           #${row.id}{font-family:${resource.alias},sans-serif;font-weight:400;font-size:40px}
         </style></head><body><p id="${row.id}">${missingVisible.text}</p></body></html>`);
         await page.evaluate(() => document.fonts.ready.then(() => undefined));
-        await assert.rejects(() => verifyLocaleFontRows(page, context, [missingVisible]),
-          /系统字体回退|可见字符|字形/);
+        await assert.rejects(() => verifyLocaleFontRows(page, context, [missingVisible]), /系统字体回退|字形/);
       } finally { await context.close(); }
+    } finally { await browser.close(); }
+  });
+
+test('SC-C4 Chromium：覆盖 U+00A0 的真实字体 NBSP 绑定 0 拆行、宽度一致且严格 0 系统回退',
+  { skip: skipWithoutPlaywright() }, async () => {
+    const fontCandidates = [
+      join(process.env.WINDIR ?? 'C:/Windows', 'Fonts', 'arial.ttf'),
+      '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+      '/Library/Fonts/Arial.ttf',
+    ];
+    let fontBytes = null;
+    for (const candidate of fontCandidates) {
+      try { fontBytes = readFileSync(candidate); break; } catch { /* try next */ }
+    }
+    assert.ok(fontBytes, '需要本机含 U+00A0 的真实字体用于测试');
+    const preparedDate = protectAtomicTokens('Jan 14');
+    const preparedUnit = protectAtomicTokens('100 %');
+    assert.equal(preparedDate, 'Jan\u00A014');
+    assert.equal(preparedUnit, '100\u00A0%');
+    const b64 = fontBytes.toString('base64');
+    const { browser } = await launchChromium();
+    try {
+      const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+      await page.setContent(`<!doctype html><html lang="en"><head><style>
+        @font-face{font-family:RealArial;src:url(data:font/ttf;base64,${b64}) format('truetype');font-weight:400;font-display:block}
+        body{margin:0}
+        .narrow{font:16px/24px RealArial,sans-serif;margin:4px 0;white-space:normal;word-break:normal}
+        #t-date{width:30px}
+        #t-unit{width:35px}
+        #w-plain{font:16px RealArial,sans-serif;white-space:pre}
+        #w-nbsp{font:16px RealArial,sans-serif;white-space:pre}
+      </style></head><body>
+        <div id="t-date" class="narrow">Jan\u00A014</div>
+        <div id="t-unit" class="narrow">100\u00A0%</div>
+        <div><span id="w-plain">Jan 14</span></div>
+        <div><span id="w-nbsp">Jan\u00A014</span></div>
+      </body></html>`);
+      await page.evaluate(() => document.fonts.ready.then(() => undefined));
+      const audit = await auditRenderedLineBreaks(page, {
+        selectors: ['#t-date', '#t-unit'], lang: 'en', ignoreOverflow: true,
+        atomicTokens: [preparedDate, preparedUnit],
+      });
+      assert.equal(audit.ok, true, JSON.stringify(audit.violations));
+      assert.ok(audit.results.every((item) => item.atomicSplits.length === 0));
+      const widths = await page.evaluate(() => ({
+        plain: document.getElementById('w-plain').getBoundingClientRect().width,
+        nbsp: document.getElementById('w-nbsp').getBoundingClientRect().width,
+      }));
+      assert.ok(Math.abs(widths.plain - widths.nbsp) <= 0.5, 'NBSP 宽度应与原空格一致：' + JSON.stringify(widths));
+      const gate = await verifyFontsReadyZeroFallback(page, { selectors: ['#t-date', '#t-unit'], timeoutMs: 10000 });
+      assert.equal(gate.ok, true, JSON.stringify(gate.violations));
     } finally { await browser.close(); }
   });
 
@@ -1333,9 +1437,9 @@ test('SC-C4：语义断行 CSS、不间断词元绑定与语种文案预处理',
   assert.equal(protectAtomicTokens('Model-900', { supportedChars: missingSupported }), 'Model\u2060-\u2060900');
   assert.equal(protectAtomicTokens('Tier-2', { supportedChars: missingSupported }), 'Tier\u2060-\u20602');
   assert.equal(protectAtomicTokens('2026-12-30', { supportedChars: missingSupported }), '2026\u2060-\u206012\u2060-\u206030');
-  assert.equal(protectAtomicTokens('100 %', { supportedChars: missingSupported }), '100\u00A0%');
-  assert.equal(protectAtomicTokens('Jan 14', { supportedChars: missingSupported }), 'Jan\u00A014');
-  assert.equal(protectAtomicTokens('x 10', { supportedChars: missingSupported }), 'x\u00A010');
+  assert.equal(protectAtomicTokens('100 %', { supportedChars: missingSupported }), '100 %');
+  assert.equal(protectAtomicTokens('Jan 14', { supportedChars: missingSupported }), 'Jan 14');
+  assert.equal(protectAtomicTokens('x 10', { supportedChars: missingSupported }), 'x 10');
   assert.equal(protectAtomicTokens('Model-900 100 % Jan 14', { supportedChars: new Set(['\u00A0']) }),
     'Model\u2060-\u2060900 100\u00A0% Jan\u00A014');
 });
@@ -1569,8 +1673,7 @@ test('SC-C4：裸 TEXT variant 注入节点写韩语 keep-all 且原子词元受
   const rendered = renderVariantFragments(plan, 'ko');
   const rule = rendered.rules.find((item) => item.includes('#v-bare{') && item.includes('word-break:'));
   assert.ok(rule && rule.includes('word-break:keep-all'), '裸 TEXT variant 注入应写韩语 keep-all：' + JSON.stringify(rendered.rules));
-  assert.ok(rendered.hosts[0].html.includes('Model\u2060-\u2060900'), '裸 TEXT 注入应使用 U+2060 保底绑定：' + rendered.hosts[0].html);
-  assert.ok(!rendered.hosts[0].html.includes('Model\u2011900'), '未确认字体 cmap 时不得写入 U+2011');
+  assert.ok(rendered.hosts[0].html.includes('Model\u2011900'), '正常 webfont 走 U+2011 绑定：' + rendered.hosts[0].html);
   const enRendered = renderVariantFragments(plan, 'en');
   const enRule = enRendered.rules.find((item) => item.includes('#v-bare{') && item.includes('word-break:'));
   assert.ok(enRule && enRule.includes('word-break:normal'), enRule);
