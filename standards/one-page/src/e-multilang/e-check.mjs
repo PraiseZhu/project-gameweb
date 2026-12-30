@@ -433,7 +433,15 @@ export async function verifyLocaleFontRows(page, context, rows) {
         need(Number.isFinite(loaded.fontWeight) && Math.abs(loaded.fontWeight - target.expectedWeight) <= 0.01,
           '外语目标字体字重与预期不符：' + row.id + ' / ' + loaded.fontWeight + ' != ' + target.expectedWeight);
       }
-      const { fonts } = await session.send('CSS.getPlatformFontsForNode', { nodeId });
+      let { fonts } = await session.send('CSS.getPlatformFontsForNode', { nodeId });
+      if (!Array.isArray(fonts) || !fonts.length) {
+        // atomic-flow 包裹后文本在子 span 中；对宿主无字体结果时回退查询叶子 token span。
+        const fallback = await session.send('DOM.querySelector', { nodeId, selector: '[data-atomic-token]' });
+        if (fallback?.nodeId) {
+          const nested = await session.send('CSS.getPlatformFontsForNode', { nodeId: fallback.nodeId });
+          if (Array.isArray(nested?.fonts) && nested.fonts.length) fonts = nested.fonts;
+        }
+      }
       need(Array.isArray(fonts) && fonts.length, '外语目标 CDP 未报告实际字体：' + row.id);
       const matched = [];
       // 严格 100% 零系统回退：CDP 报告的每一个平台字体都必须是自定义字体且有字形。

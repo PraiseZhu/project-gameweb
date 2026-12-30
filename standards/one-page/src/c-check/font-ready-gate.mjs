@@ -148,7 +148,14 @@ export async function verifyFontsReadyZeroFallback(page, {
         violations.push({ type: 'selector-missing', selector, message: '字体门禁找不到节点：' + selector });
         continue;
       }
-      const { fonts } = await session.send('CSS.getPlatformFontsForNode', { nodeId });
+      let { fonts } = await session.send('CSS.getPlatformFontsForNode', { nodeId });
+      if (!Array.isArray(fonts) || !fonts.length) {
+        const fallback = await session.send('DOM.querySelector', { nodeId, selector: '[data-atomic-token]' });
+        if (fallback?.nodeId) {
+          const nested = await session.send('CSS.getPlatformFontsForNode', { nodeId: fallback.nodeId });
+          if (Array.isArray(nested?.fonts) && nested.fonts.length) fonts = nested.fonts;
+        }
+      }
       const entry = { selector, fonts: fonts ?? [] };
       results.push(entry);
       if (!Array.isArray(fonts) || !fonts.length) {

@@ -403,7 +403,8 @@ export function wrapAtomicTokensHtml(escapedText) {
     out += '<span data-atomic-token style="white-space:nowrap">' + text.slice(range.start, range.end) + '</span>';
     pos = range.end;
   }
-  return out + text.slice(pos);
+  out += text.slice(pos);
+  return '<span data-atomic-flow style="display:inline">' + out + '</span>';
 }
 
 const ATOMIC_PATTERNS = [

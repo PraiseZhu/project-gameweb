@@ -46,6 +46,17 @@ function auditLocaleCopy({ source, translation, fonts, target, lang = null }) {
     warnings.push('译文包含边界空白、控制字符或替换字符');
   }
   if (!fonts?.length) throw new Error('缺目标语言核验字体：' + target);
+  // 字体全栈缺 NBSP / U+2011 时先归一为等价 ASCII，避免 prepareLocale 提前缺字阻断后续 wrapAtomicTokens span 包裹。
+  const stackCovers = (ch) => {
+    let residualChar = missingGlyphs(fonts[0], ch);
+    for (const bytes of fonts.slice(1)) {
+      if (!residualChar.length) break;
+      residualChar = missingGlyphs(bytes, residualChar.join(''));
+    }
+    return residualChar.length === 0;
+  };
+  if (text.includes('\u00A0') && !stackCovers('\u00A0')) text = text.replace(/\u00A0/g, ' ');
+  if (text.includes('\u2011') && !stackCovers('\u2011')) text = text.replace(/\u2011/g, '-');
   let residual = missingGlyphs(fonts[0], text);
   for (const bytes of fonts.slice(1)) {
     if (!residual.length) break;
@@ -858,23 +869,25 @@ export async function localeHtml(page, source, { tag, lang, rows, images, exclud
         if (copy.length !== 1 || normNl(copy[0].data) !== normNl(row.source)) throw new Error('成品文字已漂移：' + row.id);
         if (row.wrapAtomicTokens === true && Array.isArray(row.atomicTokenRanges) && row.atomicTokenRanges.length) {
           const value = normNl(row.text);
-          const fragment = doc.createDocumentFragment();
+          const flow = doc.createElement('span');
+          flow.setAttribute('data-atomic-flow', '');
+          flow.setAttribute('style', 'display:inline');
           let cursor = 0;
           for (const range of row.atomicTokenRanges) {
             const start = Math.max(cursor, Math.min(value.length, range.start));
             const end = Math.max(start, Math.min(value.length, range.end));
-            if (start > cursor) fragment.appendChild(doc.createTextNode(value.slice(cursor, start)));
+            if (start > cursor) flow.appendChild(doc.createTextNode(value.slice(cursor, start)));
             if (end > start) {
               const span = doc.createElement('span');
               span.setAttribute('data-atomic-token', '');
               span.setAttribute('style', 'white-space:nowrap');
               span.textContent = value.slice(start, end);
-              fragment.appendChild(span);
+              flow.appendChild(span);
             }
             cursor = end;
           }
-          if (cursor < value.length) fragment.appendChild(doc.createTextNode(value.slice(cursor)));
-          copy[0].parentNode.replaceChild(fragment, copy[0]);
+          if (cursor < value.length) flow.appendChild(doc.createTextNode(value.slice(cursor)));
+          copy[0].parentNode.replaceChild(flow, copy[0]);
         } else {
           copy[0].data = normNl(row.text);
         }

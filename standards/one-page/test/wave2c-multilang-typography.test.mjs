@@ -1230,9 +1230,9 @@ test('SC-C4 Chromium：缺 U+2011/U+00A0 的 e-copy 字体原子词元 span 包�
     const wrappedModel = wrapAtomicTokensHtml('Model-900');
     const wrappedDate = wrapAtomicTokensHtml('Jan 14');
     const wrappedUnit = wrapAtomicTokensHtml('100 %');
-    assert.equal(wrappedModel, '<span data-atomic-token style="white-space:nowrap">Model-900</span>');
-    assert.equal(wrappedDate, '<span data-atomic-token style="white-space:nowrap">Jan 14</span>');
-    assert.equal(wrappedUnit, '<span data-atomic-token style="white-space:nowrap">100 %</span>');
+    assert.equal(wrappedModel, '<span data-atomic-flow style="display:inline"><span data-atomic-token style="white-space:nowrap">Model-900</span></span>');
+    assert.equal(wrappedDate, '<span data-atomic-flow style="display:inline"><span data-atomic-token style="white-space:nowrap">Jan 14</span></span>');
+    assert.equal(wrappedUnit, '<span data-atomic-flow style="display:inline"><span data-atomic-token style="white-space:nowrap">100 %</span></span>');
     const wrappedRow = wrapAtomicTokensHtml(row.text);
     assert.ok(wrappedRow.includes('<span data-atomic-token style="white-space:nowrap">Model-900</span>'));
     assert.ok(wrappedRow.includes('<span data-atomic-token style="white-space:nowrap">Jan 14</span>'));
@@ -1253,12 +1253,14 @@ test('SC-C4 Chromium：缺 U+2011/U+00A0 的 e-copy 字体原子词元 span 包�
         const el = document.getElementById('copy-quote');
         return {
           text: el.textContent,
+          flowCount: el.querySelectorAll('[data-atomic-flow]').length,
           spans: [...el.querySelectorAll('[data-atomic-token]')].map((node) => ({
             text: node.textContent, whiteSpace: getComputedStyle(node).whiteSpace,
           })),
         };
       });
       assert.equal(domFacts.text, row.text);
+      assert.equal(domFacts.flowCount, 1, '内联内容应整体包进唯一 data-atomic-flow');
       assert.equal(domFacts.spans.length, 3);
       assert.ok(domFacts.spans.every((span) => span.whiteSpace === 'nowrap'));
 
@@ -1513,7 +1515,7 @@ test('SC-C4：语义断行 CSS、不间断词元绑定与语种文案预处理',
     assert.ok(tokens.includes(expected), expected + ' 应被提取：' + JSON.stringify(tokens));
   }
   assert.equal(wrapAtomicTokensHtml('Model-900 100 %'),
-    '<span data-atomic-token style="white-space:nowrap">Model-900</span> <span data-atomic-token style="white-space:nowrap">100 %</span>');
+    '<span data-atomic-flow style="display:inline"><span data-atomic-token style="white-space:nowrap">Model-900</span> <span data-atomic-token style="white-space:nowrap">100 %</span></span>');
   const tokenTexts = (value) => extractAtomicTokenRanges(value).map((range) => value.slice(range.start, range.end));
   assert.deepEqual(tokenTexts('x 10'), ['x 10']);
   assert.deepEqual(tokenTexts('😀x 10'), ['x 10']);
@@ -1903,6 +1905,52 @@ test('SC-C4 Chromium：复合注入宿主与 hidden/inert 后代不产生断行/
           JSON.stringify(record.injectedLineBreakViolations));
       } finally { await browser.close(); }
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+test('SC-C4：缺 NBSP 字体下 prepareLocale 接收 Jan\\u00A014 不抛缺字并触发 wrapAtomicTokens', () => {
+  const { locale, b3, meta } = makeQuoteLocaleFixture('Jan\u00A014');
+  const row = locale.rows[0];
+  assert.equal(row.text, 'Jan 14');
+  enrichLocaleRowsTypography(locale, { meta, b3 });
+  assert.equal(row.wrapAtomicTokens, true);
+  assert.ok(row.atomicTokenRanges.some((range) => row.text.slice(range.start, range.end) === 'Jan 14'));
+});
+
+test('SC-C4 Chromium：display:flex column .copy 内 atomic flow 保持单行不竖排',
+  { skip: skipWithoutPlaywright() }, async () => {
+    const { browser } = await launchChromium();
+    try {
+      const page = await browser.newPage({ viewport: { width: 800, height: 400 } });
+      const wrapped = wrapAtomicTokensHtml('Release Jan 14 Model-900 ok');
+      await page.setContent(`<!doctype html><html lang="en"><head><style>
+        body{margin:0}
+        #copy-flex{display:flex;flex-direction:column;justify-content:center;width:240px;height:60px;font:16px/24px Arial,sans-serif}
+      </style></head><body><div id="copy-flex" class="copy">${wrapped}</div></body></html>`);
+      const facts = await page.evaluate(() => {
+        const el = document.getElementById('copy-flex');
+        const tokens = [...el.querySelectorAll('[data-atomic-token]')];
+        const tops = tokens.map((node) => node.getBoundingClientRect().top);
+        const lineTops = new Set();
+        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          for (const rect of range.getClientRects()) lineTops.add(Math.round(rect.top));
+        }
+        return {
+          flowCount: el.querySelectorAll('[data-atomic-flow]').length,
+          tokenCount: tokens.length,
+          topSpread: Math.max(...tops) - Math.min(...tops),
+          lineTops: [...lineTops],
+          text: el.textContent,
+        };
+      });
+      assert.equal(facts.text, 'Release Jan 14 Model-900 ok');
+      assert.equal(facts.flowCount, 1);
+      assert.equal(facts.tokenCount, 2);
+      assert.ok(facts.topSpread <= 2, '所有词元应在同一水平行：' + JSON.stringify(facts));
+      assert.equal(facts.lineTops.length, 1, '总行数应为 1，绝不竖排：' + JSON.stringify(facts));
+    } finally { await browser.close(); }
   });
 
 test('CLI：stem-width-probe 支持 --out 与 --strip-out', { skip: skipWithoutPlaywright() }, async () => {
