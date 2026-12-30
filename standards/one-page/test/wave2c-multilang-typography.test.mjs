@@ -947,6 +947,24 @@ test('SC-C4 Chromium：旋转 -45deg 韩语 + Model-900 元素断行审计 0 误
     } finally { await browser.close(); }
   });
 
+test('SC-C1：modal flex frame 硬单行直接文本 child 输出 nowrap 而非 pre-wrap', () => {
+  const frame = {
+    kind: 'modal', frameId: 'modal-frame-1', end: 'pc', layoutMode: 'VERTICAL',
+    layoutSizingHorizontal: 'FIXED', itemSpacing: 8, counterAxisAlignItems: null,
+    box: { x: 100, y: 100, w: 400, h: 200 }, grpBox: { x: 0, y: 0, w: 800, h: 600 },
+    children: [
+      { domId: 'child-hard', text: true, name: 'btn/提交', role: 'copy', type: 'TEXT', box: { w: 120, h: 24 }, layoutSizingHorizontal: 'FIXED' },
+      { domId: 'child-copy', text: true, name: 'copy/说明', role: 'copy', type: 'TEXT', box: { w: 220, h: 60 }, layoutSizingHorizontal: 'FIXED' },
+    ],
+  };
+  const rules = flexFrameRules('en', frame);
+  const hardRule = rules.find((rule) => rule.includes('#child-hard'));
+  const copyRule = rules.find((rule) => rule.includes('#child-copy'));
+  assert.ok(hardRule && hardRule.includes('white-space:nowrap'), hardRule);
+  assert.equal(hardRule.includes('white-space:pre-wrap'), false, hardRule);
+  assert.ok(copyRule && copyRule.includes('white-space:pre-wrap') && copyRule.includes('height:auto'), copyRule);
+});
+
 test('SC-C1：双组硬单行同时触发 fitGroup 底线抛错时仍合并输出两组改短清单', () => {
   const mk = (id, parent) => ({
     id, end: 'desktop', screen: 's1', parent, role: 'btn', slotKind: SLOT_KIND.HARD_SINGLE_LINE,

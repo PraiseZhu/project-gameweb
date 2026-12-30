@@ -4,7 +4,7 @@
 // <div class="flex-frame"> wrapper，用 CSS flex 原生语义排版：自然换行 + HUG 高度，
 // 底缘钉在设计位置向上长。BOTTOM 锚定 margin 上移方案整体废除。
 import { pageDomId } from './locale-variant-dom.mjs';
-import { localeSelector } from './locale-css-fit.mjs';
+import { classifyTypographySlot, localeSelector, SLOT_KIND } from './locale-css-fit.mjs';
 import { isPushableHorizontalHugFrame } from './locale-hug-fit.mjs';
 import { scopeNodes } from '../inventory-walk.mjs';
 
@@ -252,7 +252,9 @@ export function flexFrameRules(tag, frame) {
     const parts = ['margin-left:0', 'margin-top:0', 'margin-bottom:0',
       'align-self:' + (centerChildren ? 'center' : 'stretch')];
     if (child.text) {
-      parts.push('white-space:pre-wrap', 'height:auto');
+      const hardSingle = classifyTypographySlot(child) === SLOT_KIND.HARD_SINGLE_LINE;
+      if (hardSingle) parts.push('white-space:nowrap');
+      else parts.push('white-space:pre-wrap', 'height:auto');
       // 文本宽按 layoutSizingHorizontal 分三档（2026-12-17 预约弹窗实证）：
       // FIXED 按稿文本宽写死；FILL 填满容器（flex:1 让兄弟固定元素先占位）；
       // HUG 不设宽度——内容自然宽、上限容器剩余空间（width:100% 会把 HORIZONTAL
