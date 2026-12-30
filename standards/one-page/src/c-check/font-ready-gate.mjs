@@ -149,12 +149,28 @@ export async function verifyFontsReadyZeroFallback(page, {
         continue;
       }
       let { fonts } = await session.send('CSS.getPlatformFontsForNode', { nodeId });
-      if (!Array.isArray(fonts) || !fonts.length) {
-        const fallback = await session.send('DOM.querySelector', { nodeId, selector: '[data-atomic-token]' });
-        if (fallback?.nodeId) {
-          const nested = await session.send('CSS.getPlatformFontsForNode', { nodeId: fallback.nodeId });
-          if (Array.isArray(nested?.fonts) && nested.fonts.length) fonts = nested.fonts;
+      // atomic-flow / atomic-token 包裹文本：合并宿主与全部 atomic 子 span 的 CDP 字体结果。
+      const { nodeIds: atomicNodeIds } = await session.send('DOM.querySelectorAll', {
+        nodeId, selector: '[data-atomic-flow], [data-atomic-token]',
+      });
+      if (Array.isArray(atomicNodeIds) && atomicNodeIds.length) {
+        const mergedFonts = [];
+        const seenFonts = new Set();
+        const collect = (items) => {
+          for (const item of items ?? []) {
+            const key = JSON.stringify(item);
+            if (seenFonts.has(key)) continue;
+            seenFonts.add(key);
+            mergedFonts.push(item);
+          }
+        };
+        collect(fonts);
+        for (const atomicNodeId of atomicNodeIds) {
+          if (atomicNodeId === nodeId) continue;
+          const nested = await session.send('CSS.getPlatformFontsForNode', { nodeId: atomicNodeId });
+          collect(nested?.fonts);
         }
+        fonts = mergedFonts;
       }
       const entry = { selector, fonts: fonts ?? [] };
       results.push(entry);

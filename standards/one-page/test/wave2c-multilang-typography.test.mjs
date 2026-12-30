@@ -1466,6 +1466,17 @@ test('SC-C3 Chromium：font-ready-gate 真实 @font-face 通过，缺失/损坏�
       assert.ok(badReport.violations.some((item) => ['font-face-not-loaded', 'system-font-fallback', 'required-family-mismatch'].includes(item.type)),
         JSON.stringify(badReport.violations));
       assert.throws(() => assertFontsReadyZeroFallback(badReport), /字体就绪零回退门禁未通过/);
+
+      // atomic-flow / atomic-token 嵌套 span 缺字回退也必须被聚合 CDP 校验拦截。
+      await page.setContent(`<!doctype html><html lang="en"><head><style>
+        @font-face{font-family:FixtureFont;src:url(data:font/otf;base64,${fixtureBase64}) format('opentype');font-weight:400;font-display:block}
+        #nested{font-family:FixtureFont,sans-serif;font-size:32px}
+      </style></head><body><p id="nested">Home<span data-atomic-flow style="display:inline"><span data-atomic-token style="white-space:nowrap">★</span></span></p></body></html>`);
+      await page.evaluate(() => document.fonts.ready.then(() => undefined));
+      const nestedReport = await verifyFontsReadyZeroFallback(page, { selectors: ['#nested'], timeoutMs: 10000 });
+      assert.equal(nestedReport.ok, false, '嵌套 atomic span 缺字回退必须判红：' + JSON.stringify(nestedReport.violations));
+      assert.ok(nestedReport.violations.some((item) => ['system-font-fallback', 'visible-glyph-shortfall', 'zero-glyph'].includes(item.type)),
+        JSON.stringify(nestedReport.violations));
     } finally { await browser.close(); }
   });
 
@@ -1951,6 +1962,27 @@ test('SC-C4 Chromium：display:flex column .copy 内 atomic flow 保持单行不
       assert.ok(facts.topSpread <= 2, '所有词元应在同一水平行：' + JSON.stringify(facts));
       assert.equal(facts.lineTops.length, 1, '总行数应为 1，绝不竖排：' + JSON.stringify(facts));
     } finally { await browser.close(); }
+  });
+
+test('SC-C4 Chromium：注入文本含 data-atomic-flow 叶节点仍纳入 orphan 断行审计',
+  { skip: skipWithoutPlaywright() }, async () => {
+    const dir = tmpRoot();
+    try {
+      writeFileSync(join(dir, 'en.html'), '<!doctype html><html lang="en"><head><style>'
+        + 'body{margin:0}#inj-flow{display:inline-block;width:62px;font:16px/24px monospace;white-space:normal;word-break:normal}'
+        + '</style></head><body><div data-device="pc"><section class="screen is-current" data-screen="s1" id="s1">'
+        + '<span id="inj-flow" class="copy variant-injected"><span data-atomic-flow style="display:inline">MMMMMM B</span></span>'
+        + '</section></div><script>window.OnePageConfig={actions:{},bindings:{},social:{}};</script></body></html>');
+      const locale = { lang: 'en', tag: 'en', rows: [], rules: new Set(), lists: { adjustments: [] } };
+      const { browser } = await launchChromium();
+      try {
+        const measured = await measureLocale(browser, dir, locale, { ends: ['pc'] });
+        const record = measured.find((r) => r.state === 's1');
+        assert.ok(Array.isArray(record.injectedLineBreakViolations), JSON.stringify(record));
+        assert.ok(record.injectedLineBreakViolations.some((item) => item.type === 'orphan' && item.selector === '#inj-flow'),
+          JSON.stringify(record.injectedLineBreakViolations));
+      } finally { await browser.close(); }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
 test('CLI：stem-width-probe 支持 --out 与 --strip-out', { skip: skipWithoutPlaywright() }, async () => {

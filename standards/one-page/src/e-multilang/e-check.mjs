@@ -434,13 +434,28 @@ export async function verifyLocaleFontRows(page, context, rows) {
           '外语目标字体字重与预期不符：' + row.id + ' / ' + loaded.fontWeight + ' != ' + target.expectedWeight);
       }
       let { fonts } = await session.send('CSS.getPlatformFontsForNode', { nodeId });
-      if (!Array.isArray(fonts) || !fonts.length) {
-        // atomic-flow 包裹后文本在子 span 中；对宿主无字体结果时回退查询叶子 token span。
-        const fallback = await session.send('DOM.querySelector', { nodeId, selector: '[data-atomic-token]' });
-        if (fallback?.nodeId) {
-          const nested = await session.send('CSS.getPlatformFontsForNode', { nodeId: fallback.nodeId });
-          if (Array.isArray(nested?.fonts) && nested.fonts.length) fonts = nested.fonts;
+      // atomic-flow / atomic-token 包裹文本：合并宿主与全部 atomic 子 span 的 CDP 字体结果。
+      const { nodeIds: atomicNodeIds } = await session.send('DOM.querySelectorAll', {
+        nodeId, selector: '[data-atomic-flow], [data-atomic-token]',
+      });
+      if (Array.isArray(atomicNodeIds) && atomicNodeIds.length) {
+        const mergedFonts = [];
+        const seenFonts = new Set();
+        const collect = (items) => {
+          for (const item of items ?? []) {
+            const key = JSON.stringify(item);
+            if (seenFonts.has(key)) continue;
+            seenFonts.add(key);
+            mergedFonts.push(item);
+          }
+        };
+        collect(fonts);
+        for (const atomicNodeId of atomicNodeIds) {
+          if (atomicNodeId === nodeId) continue;
+          const nested = await session.send('CSS.getPlatformFontsForNode', { nodeId: atomicNodeId });
+          collect(nested?.fonts);
         }
+        fonts = mergedFonts;
       }
       need(Array.isArray(fonts) && fonts.length, '外语目标 CDP 未报告实际字体：' + row.id);
       const matched = [];
@@ -724,7 +739,7 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               if (!(el.textContent ?? '').trim()) continue;
               // 只审叶子注入文本节点（允许内部仅有 data-atomic-token span），跳过含按钮/子 span/隐藏面板的复合宿主。
               const childElements = [...el.children];
-              if (childElements.some((child) => !child.matches('[data-atomic-token]'))) continue;
+              if (childElements.some((child) => !child.matches('[data-atomic-flow],[data-atomic-token]'))) continue;
               seen.add(el.id);
               out.push('#' + CSS.escape(el.id));
             }
