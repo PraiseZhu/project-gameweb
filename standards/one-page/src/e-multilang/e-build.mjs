@@ -181,6 +181,13 @@ export function applyHardSingleNowrapRules(locale) {
   }
 }
 
+export function applyUnboundedWrapBaselineRules(locale) {
+  for (const row of locale?.rows ?? []) {
+    if (!row || row.flexAuto || classifyTypographySlot(row) !== SLOT_KIND.UNBOUNDED_WRAP) continue;
+    locale.rules.add(localeSelector(locale.tag, row.id) + '{' + semanticWrapCssForLang(locale.tag) + ';height:auto}');
+  }
+}
+
 export function planAdjustments(locale, observations, round) {
   const byId = new Map();
   for (const row of observations.flatMap((state) => state.rows)) {
@@ -739,6 +746,7 @@ export async function runEBuild(options = {}) {
       enrichLocaleRowsTypography(locale, { meta, designContracts, b3 });
       // 非旋转硬单行行写入基线 nowrap，防止高盒按钮按 .copy pre-wrap 折成多行。
       applyHardSingleNowrapRules(locale);
+      applyUnboundedWrapBaselineRules(locale);
       // 韩语基线：整页 .copy 禁止词内折行（与语义换行规则双层保障）。
       if (/^(?:ko|kr)(?:-|$)/i.test(locale.tag || '')) {
         locale.rules.add('html:lang(' + locale.tag + ') .copy{word-break:keep-all;overflow-wrap:normal}');

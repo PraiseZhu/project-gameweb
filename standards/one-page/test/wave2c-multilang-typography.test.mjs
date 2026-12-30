@@ -8,7 +8,7 @@ import test from 'node:test';
 import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
 import { buildCopyShortenList, COPY_SHORTEN_SCHEMA, READABLE_FONT_FLOOR_PX } from '../src/b-copy-shorten.mjs';
 import { classifyTypographySlot, fitGroup, fitGroups, localeSelector, minimumScale, SLOT_KIND } from '../src/e-multilang/locale-css-fit.mjs';
-import { applyHardSingleNowrapRules, assertBrowserObservationsClean, planAdjustments, resolveDesignContracts } from '../src/e-multilang/e-build.mjs';
+import { applyHardSingleNowrapRules, applyUnboundedWrapBaselineRules, assertBrowserObservationsClean, planAdjustments, resolveDesignContracts } from '../src/e-multilang/e-build.mjs';
 import { prepareLocale } from '../src/e-multilang/locale-html.mjs';
 import { renderVariantFragments } from '../src/e-multilang/locale-variant-dom.mjs';
 import { planForeignNodes } from '../src/e-multilang/locale-foreign-nodes.mjs';
@@ -1010,6 +1010,42 @@ test('SC-C1 Chromium：modal flex frame 直接文本 child 走完整链路后 no
     } finally { await browser.close(); }
   });
 
+test('SC-C1 Chromium：UNBOUNDED_WRAP 基线写语义换行 + height:auto，固定高盒多行不溢出',
+  { skip: skipWithoutPlaywright() }, async () => {
+    const locale = {
+      lang: 'en', tag: 'en',
+      rows: [{ id: 'desc-unbounded', slotKind: SLOT_KIND.UNBOUNDED_WRAP, flexAuto: false }],
+      rules: new Set(), lists: { adjustments: [] },
+    };
+    applyUnboundedWrapBaselineRules(locale);
+    const expected = 'html:lang(en) #desc-unbounded{' + semanticWrapCssForLang('en') + ';height:auto}';
+    assert.ok([...locale.rules].includes(expected), JSON.stringify([...locale.rules]));
+    const { browser } = await launchChromium();
+    try {
+      const page = await browser.newPage({ viewport: { width: 400, height: 300 } });
+      const text = 'A long explanatory description that wraps across multiple lines naturally.';
+      await page.setContent(`<!doctype html><html lang="en"><head><style>
+        body{margin:0}
+        .copy{font:16px/24px Arial,sans-serif;width:140px;height:20px;white-space:pre-wrap}
+        ${[...locale.rules].join('\n')}
+      </style></head><body><div id="desc-unbounded" class="copy">${text}</div></body></html>`);
+      const facts = await page.evaluate(() => {
+        const el = document.getElementById('desc-unbounded');
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        return {
+          height: el.getBoundingClientRect().height,
+          inkHeight: range.getBoundingClientRect().height,
+          overflowW: el.scrollWidth > el.clientWidth + 1,
+          overflowH: el.scrollHeight > el.clientHeight + 1,
+        };
+      });
+      assert.ok(facts.height >= facts.inkHeight - 1, 'height:auto 应容纳多行墨迹：' + JSON.stringify(facts));
+      assert.equal(facts.overflowW, false);
+      assert.equal(facts.overflowH, false);
+    } finally { await browser.close(); }
+  });
+
 test('SC-C1：双组硬单行同时触发 fitGroup 底线抛错时仍合并输出两组改短清单', () => {
   const mk = (id, parent) => ({
     id, end: 'desktop', screen: 's1', parent, role: 'btn', slotKind: SLOT_KIND.HARD_SINGLE_LINE,
@@ -1110,12 +1146,13 @@ test('SC-C4 Chromium：缺 U+2011/U+00A0 时 Word Joiner 保底不拆行且 veri
     const preparedDate = protectAtomicTokens('Jan 14', { supportedChars: new Set() });
     assert.equal(preparedModel, 'Model\u2060-\u2060900');
     assert.equal(preparedTimes, '\u00D7\u206010');
-    assert.equal(preparedDate, 'Jan\u00A014');
+    assert.equal(preparedDate, 'Jan\u2060 \u206014');
     assert.ok(row.text.includes('Model\u2060-\u2060900'), row.text);
-    assert.ok(row.text.includes('Jan\u00A014'), row.text);
-    assert.ok(!row.text.includes('Jan14'), 'NBSP 绑定不得吞掉可见空格');
+    assert.ok(row.text.includes('Jan\u2060 \u206014'), row.text);
+    assert.ok(!row.text.includes('Jan14'), 'WJ+空格+WJ 绑定不得吞掉可见空格');
+    assert.ok(!row.text.includes('\u00A0'), '缺 NBSP 字体的 row.text 不得含 NBSP');
     assert.ok(!row.text.includes('Model-900'));
-    assert.ok(row.targetFont.resources[0].coveredChars.includes('\u00A0'), 'NBSP 应并入主资源 coveredChars');
+    assert.equal(row.targetFont.resources[0].coveredChars.includes('\u00A0'), false, '不得无条件将 NBSP 塞进主资源 coveredChars');
     const { browser } = await launchChromium();
     try {
       // 1) 真实 Chromium 16px Arial、窄容器：三个原子词元均 0 拆行。
@@ -1131,7 +1168,7 @@ test('SC-C4 Chromium：缺 U+2011/U+00A0 时 Word Joiner 保底不拆行且 veri
         <div id="t-times" class="narrow"></div>
         <div id="t-date" class="narrow"></div>
         <div><span id="w-plain" style="white-space:pre">Jan 14</span></div>
-        <div><span id="w-nbsp" style="white-space:pre">Jan\u00A014</span></div>
+        <div><span id="w-nbsp" style="white-space:pre">${preparedDate}</span></div>
       </body></html>`);
       await linePage.evaluate(({ m, t, d }) => {
         document.getElementById('t-model').textContent = m;
@@ -1152,7 +1189,7 @@ test('SC-C4 Chromium：缺 U+2011/U+00A0 时 Word Joiner 保底不拆行且 veri
         nbsp: document.getElementById('w-nbsp').getBoundingClientRect().width,
       }));
       assert.ok(Math.abs(widths.plain - widths.nbsp) <= 0.5,
-        'Jan\u00A014 宽度应与原 Jan 14 一致（不吞空格）：' + JSON.stringify(widths));
+        'Jan\u2060 \u206014 宽度应与原 Jan 14 一致（不吞空格）：' + JSON.stringify(widths));
       await linePage.close();
 
       // 2) verifyLocaleFontRows：U+2060 不计入缺字，声明字库覆盖校验通过。
@@ -1162,14 +1199,16 @@ test('SC-C4 Chromium：缺 U+2011/U+00A0 时 Word Joiner 保底不拆行且 veri
       try {
         const page = await context.newPage();
         const b64 = targetBytes.toString('base64');
-        // 夹具字体仅覆盖可见 ASCII，DOM 渲染去除 NBSP（verify 覆盖校验仍以 row.text 为准）。
+        // 直接按真实 row.text 渲染进 DOM，不删任何字符，验证 0 系统字体回退。
         await page.setContent(`<!doctype html><html lang="en"><head><style>
           @font-face{font-family:${resource.alias};src:url(data:font/otf;base64,${b64}) format('opentype');font-weight:400;font-display:block}
           #${row.id}{font-family:${resource.alias},sans-serif;font-weight:400;font-size:40px}
-        </style></head><body><p id="${row.id}">${row.text.replace(/\u00A0/g, '')}</p></body></html>`);
+        </style></head><body><p id="${row.id}">${row.text}</p></body></html>`);
         await page.evaluate(() => document.fonts.ready.then(() => undefined));
         const proofs = await verifyLocaleFontRows(page, context, [row]);
         assert.equal(proofs.length, 1);
+        const readyGate = await verifyFontsReadyZeroFallback(page, { selectors: ['#' + row.id] });
+        assert.equal(readyGate.ok, true, JSON.stringify(readyGate.violations));
       } finally { await context.close(); }
     } finally { await browser.close(); }
   });
@@ -1278,9 +1317,9 @@ test('SC-C4：语义断行 CSS、不间断词元绑定与语种文案预处理',
   assert.equal(protectAtomicTokens('Model-900', { supportedChars: missingSupported }), 'Model\u2060-\u2060900');
   assert.equal(protectAtomicTokens('Tier-2', { supportedChars: missingSupported }), 'Tier\u2060-\u20602');
   assert.equal(protectAtomicTokens('2026-12-30', { supportedChars: missingSupported }), '2026\u2060-\u206012\u2060-\u206030');
-  assert.equal(protectAtomicTokens('100 %', { supportedChars: missingSupported }), '100\u00A0%');
-  assert.equal(protectAtomicTokens('Jan 14', { supportedChars: missingSupported }), 'Jan\u00A014');
-  assert.equal(protectAtomicTokens('x 10', { supportedChars: missingSupported }), 'x\u00A010');
+  assert.equal(protectAtomicTokens('100 %', { supportedChars: missingSupported }), '100\u2060 \u2060%');
+  assert.equal(protectAtomicTokens('Jan 14', { supportedChars: missingSupported }), 'Jan\u2060 \u206014');
+  assert.equal(protectAtomicTokens('x 10', { supportedChars: missingSupported }), 'x\u2060 \u206010');
   assert.equal(protectAtomicTokens('Model-900 100 % Jan 14', { supportedChars: new Set(['\u00A0']) }),
     'Model\u2060-\u2060900 100\u00A0% Jan\u00A014');
 });

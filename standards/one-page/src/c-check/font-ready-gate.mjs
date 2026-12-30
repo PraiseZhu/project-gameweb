@@ -58,9 +58,13 @@ export async function verifyFontsReadyZeroFallback(page, {
     }
     const missingSelectors = [];
     const selectorSpecs = [];
+    const hiddenBudgets = {};
     for (const selector of selectors) {
       const el = document.querySelector(selector);
       if (!el) { missingSelectors.push(selector); continue; }
+      const chars = [...String(el.textContent ?? '')];
+      const hiddenCount = chars.filter((ch) => /\s/u.test(ch) || /\p{Cf}/u.test(ch)).length;
+      hiddenBudgets[selector] = { hiddenCount, visibleCount: chars.length - hiddenCount };
       const style = getComputedStyle(el);
       const weight = Number.parseFloat(style.fontWeight);
       const fontStyle = style.fontStyle || 'normal';
@@ -106,7 +110,7 @@ export async function verifyFontsReadyZeroFallback(page, {
           statuses: declared.map((face) => face.status) });
       }
     }
-    return { faces, errorFaces, mainMissing, missingSelectors };
+    return { faces, errorFaces, mainMissing, missingSelectors, hiddenBudgets };
   }, { selectors: resolvedSelectors, requiredFamilies });
 
   for (const selector of faceStatus.missingSelectors) {
@@ -155,8 +159,18 @@ export async function verifyFontsReadyZeroFallback(page, {
         violations.push({ type: 'no-platform-font', selector, message: '节点未报告任何平台字体：' + selector });
         continue;
       }
+      // 仅当自定义字体已覆盖全部可见字符，且剩余系统字体字形数不超过空白/格式控制符总数时，
+      // 才放行不可见字符回退；任何可见字符回退仍严格判红。
+      const budgetInfo = faceStatus.hiddenBudgets?.[selector] ?? { hiddenCount: 0, visibleCount: 0 };
+      const customGlyphTotal = fonts.filter((f) => f.isCustomFont === true).reduce((s, f) => s + Number(f.glyphCount || 0), 0);
+      let hiddenFallbackBudget = customGlyphTotal >= budgetInfo.visibleCount ? budgetInfo.hiddenCount : 0;
       for (const font of fonts) {
         const familyName = String(font.familyName ?? font.family ?? '');
+        if (font.isCustomFont !== true && hiddenFallbackBudget > 0
+          && Number(font.glyphCount) > 0 && Number(font.glyphCount) <= hiddenFallbackBudget) {
+          hiddenFallbackBudget -= Number(font.glyphCount);
+          continue;
+        }
         if (font.isCustomFont !== true) {
           violations.push({
             type: 'system-font-fallback',

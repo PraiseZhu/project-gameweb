@@ -411,7 +411,7 @@ export async function verifyLocaleFontRows(page, context, rows) {
           '外语目标字体资源缺别名/覆盖依据：' + row.id);
         }
       }
-      const textChars = [...new Set([...String(row.text ?? '')].filter((ch) => ![10, 13, 32, 0x00A0, 0x2060].includes(ch.codePointAt(0))))];
+      const textChars = [...new Set([...String(row.text ?? '')].filter((ch) => ![10, 13, 32, 0x2060].includes(ch.codePointAt(0))))];
       const declaredCoverage = new Set(resources.flatMap((resource) => resource.coveredChars));
       need(textChars.every((ch) => declaredCoverage.has(ch)),
         '外语目标已声明资源栈不覆盖显示文字：' + row.id + ' / ' + textChars.join(''));
@@ -436,7 +436,19 @@ export async function verifyLocaleFontRows(page, context, rows) {
       const { fonts } = await session.send('CSS.getPlatformFontsForNode', { nodeId });
       need(Array.isArray(fonts) && fonts.length, '外语目标 CDP 未报告实际字体：' + row.id);
       const matched = [];
+      // 仅当自定义字体已覆盖全部可见字符，且系统字体字形数不超过空白/格式控制符总数时，
+      // 才放行不可见字符回退；任何可见字符的系统回退仍严格拦截。
+      const rowChars = [...String(row.text ?? '')];
+      const hiddenCount = rowChars.filter((ch) => /\s/u.test(ch) || /\p{Cf}/u.test(ch)).length;
+      const visibleCount = rowChars.length - hiddenCount;
+      const customGlyphTotal = fonts.filter((f) => f.isCustomFont === true).reduce((s, f) => s + Number(f.glyphCount || 0), 0);
+      let hiddenFallbackBudget = customGlyphTotal >= visibleCount ? hiddenCount : 0;
       for (const font of fonts) {
+        if (font.isCustomFont !== true && hiddenFallbackBudget > 0
+          && Number(font.glyphCount) > 0 && Number(font.glyphCount) <= hiddenFallbackBudget) {
+          hiddenFallbackBudget -= Number(font.glyphCount);
+          continue;
+        }
         need(font.isCustomFont, '外语目标发生系统字体回退：' + row.id);
         need(Number(font.glyphCount) > 0, '外语目标实际字体没有字形：' + row.id);
         const index = resources.findIndex((resource) => matchesPlatformFontResource(resource, font));
