@@ -106,7 +106,8 @@ export function fitGroups(rows) {
       ? JSON.stringify(['lock', locked])
       : row.splitGroup
         ? JSON.stringify(['split', row.end, row.splitGroup.key, row.splitGroup.band])
-        : JSON.stringify([row.end, row.screen, row.parent, row.role]);
+        : JSON.stringify([row.end, row.screen, row.parent, row.role,
+          classifyTypographySlot(row) === SLOT_KIND.HARD_SINGLE_LINE ? 'hard' : 'other']);
     const group = groups.get(key) ?? [];
     group.push(row);
     groups.set(key, group);

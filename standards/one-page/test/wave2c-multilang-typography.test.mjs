@@ -1779,6 +1779,80 @@ test('SC-C4：裸 TEXT variant 注入节点写韩语 keep-all 且原子词元受
   assert.ok(!foreignHtml.includes('Model\u2011900') && !foreignHtml.includes('100\u00A0%'));
 });
 
+test('SC-C1 Chromium：flexAuto unbounded-wrap 窄盒不可断长词仍报 scrollWidth 溢出',
+  { skip: skipWithoutPlaywright() }, async () => {
+    const dir = tmpRoot();
+    try {
+      const text = 'SUPERLONGUNBREAKABLETOKENWITHOUTSPACES';
+      writeFileSync(join(dir, 'en.html'), '<!doctype html><html lang="en"><head><style>'
+        + 'html{font-size:100px}body{margin:0}'
+        + '#unbounded-flex{width:100px;font:16px/24px Arial,sans-serif;white-space:normal;word-break:normal;overflow-wrap:normal}'
+        + '</style></head><body><div data-device="pc"><section class="screen is-current" data-screen="s1" id="s1">'
+        + `<p id="unbounded-flex">${text}</p></section></div>`
+        + '<script>window.OnePageConfig={actions:{},bindings:{},social:{}};</script></body></html>');
+      const row = {
+        id: 'unbounded-flex', end: 'pc', screen: 's1', parent: 'p', role: 'copy',
+        slotKind: SLOT_KIND.UNBOUNDED_WRAP, flexAuto: true, untranslated: true,
+        box: { w: 200, h: 48 }, text, source: text,
+      };
+      const locale = { lang: 'en', tag: 'en', rows: [row], rules: new Set(), lists: { adjustments: [] } };
+      const { browser } = await launchChromium();
+      try {
+        const measured = await measureLocale(browser, dir, locale, { ends: ['pc'] });
+        const fact = measured.find((r) => r.state === 's1').rows.find((r) => r.id === 'unbounded-flex');
+        assert.equal(fact.overflowW, true, 'flexAuto 非硬单行也必须检查 scrollWidth 溢出');
+      } finally { await browser.close(); }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+test('SC-C4 Chromium：.copy.variant-injected 末行孤字写入 injectedLineBreakViolations',
+  { skip: skipWithoutPlaywright() }, async () => {
+    const dir = tmpRoot();
+    try {
+      writeFileSync(join(dir, 'en.html'), '<!doctype html><html lang="en"><head><style>'
+        + 'body{margin:0}#inj{display:inline-block;width:62px;font:16px/24px monospace;white-space:normal;word-break:normal}'
+        + '</style></head><body><div data-device="pc"><section class="screen is-current" data-screen="s1" id="s1">'
+        + '<span id="inj" class="copy variant-injected">MMMMMM B</span></section></div>'
+        + '<script>window.OnePageConfig={actions:{},bindings:{},social:{}};</script></body></html>');
+      const locale = { lang: 'en', tag: 'en', rows: [], rules: new Set(), lists: { adjustments: [] } };
+      const { browser } = await launchChromium();
+      try {
+        const measured = await measureLocale(browser, dir, locale, { ends: ['pc'] });
+        const record = measured.find((r) => r.state === 's1');
+        assert.ok(Array.isArray(record.injectedLineBreakViolations), JSON.stringify(record));
+        assert.ok(record.injectedLineBreakViolations.some((item) => item.type === 'orphan' && item.selector === '#inj'),
+          JSON.stringify(record.injectedLineBreakViolations));
+      } finally { await browser.close(); }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+test('SC-C1：同 parent/role 未溢出硬单行 badge 不与 standard 标题同组互不拖累', () => {
+  const badge = {
+    id: 'badge-small', end: 'desktop', screen: 's1', parent: 'p', role: 'copy', name: 'badge/角标',
+    slotKind: SLOT_KIND.HARD_SINGLE_LINE, overflow: false, overflowW: false, overflowH: false,
+    fontPx: 11.4, designFontPx: 11.4, fontSource: 11.4, unit: 1, box: { w: 60, h: 24 }, text: 'NEW', lang: 'en',
+  };
+  const title = {
+    id: 'title-standard', end: 'desktop', screen: 's1', parent: 'p', role: 'copy', name: 'copy/标题',
+    slotKind: SLOT_KIND.STANDARD, overflow: true, overflowW: true, overflowH: false,
+    fontPx: 16, designFontPx: 16, fontSource: 16, unit: 1, box: { w: 100, h: 24 }, text: 'A long standard title', lang: 'en',
+  };
+  const groups = fitGroups([badge, title]);
+  assert.equal(groups.length, 2, '硬单行与非硬单行 fallback 分组必须分离');
+  const locale = { lang: 'en', tag: 'en', rows: [badge, title], rules: new Set(), lists: { adjustments: [] } };
+  const obs = () => [{ end: 'desktop', state: 's1', rows: [
+    { ...badge, fontLoaded: true },
+    { ...title, fontLoaded: true },
+  ] }];
+  planAdjustments(locale, obs(), 0);
+  planAdjustments(locale, obs(), 1);
+  planAdjustments(locale, obs(), 2);
+  assert.ok([...locale.rules].some((rule) => rule.includes('#title-standard') && rule.includes('font-size:calc(var(--font-size) * 0.75)')),
+    'title 应正常缩字收敛：' + JSON.stringify([...locale.rules]));
+  assert.equal([...locale.rules].some((rule) => rule.includes('#badge-small')), false, 'badge 不应被拖入链');
+  assert.equal(locale.lists.copyShortenRecommendations, undefined, 'badge 不应误报进改短清单');
+});
+
 test('CLI：stem-width-probe 支持 --out 与 --strip-out', { skip: skipWithoutPlaywright() }, async () => {
   const dir = tmpRoot();
   try {

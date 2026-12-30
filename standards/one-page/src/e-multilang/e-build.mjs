@@ -248,6 +248,11 @@ export function planAdjustments(locale, observations, round) {
   // 放宽，5 行墨迹实际压到上方按钮——静态导出没有 reflow，行数增长无处安放，唯一出路是
   // box-grow 变宽减行数或缩字号）。v7 实证：遮挡行进链后 box-grow 收敛、遮挡自愈、E 通过；
   // 纯溢出过滤的 v8 反致同一行永卡硬闸。纯遮挡组（组内无任何溢出行）仍由上方硬闸拦下。
+  const activeHardRows = (group) => {
+    const hard = group.filter((row) => slotOf(row) === SLOT_KIND.HARD_SINGLE_LINE);
+    const active = hard.filter((row) => row.overflow || row.occluded);
+    return active.length ? active : hard;
+  };
   const canGrowBox = (row) => Boolean(row.ceiling && !row.flexAuto && !row.flexPushRow && !row.rotated
     && slotOf(row) !== SLOT_KIND.UNBOUNDED_WRAP
     && ((row.ceiling.w != null && row.box?.w && row.ceiling.w > row.box.w)
@@ -290,7 +295,7 @@ export function planAdjustments(locale, observations, round) {
     while (step <= 3 && !applicable(step)) step++;
     if (step > 3) {
       const error = new Error('排版适配链四步用尽仍溢出：' + group.map((row) => row.id).join(', '));
-      const hardRows = group.filter((row) => slotOf(row) === SLOT_KIND.HARD_SINGLE_LINE);
+      const hardRows = activeHardRows(group);
       if (hardRows.length) {
         buildHardSingleShortenReport(locale, hardRows);
         deferredFloorError ??= error;
@@ -371,7 +376,7 @@ export function planAdjustments(locale, observations, round) {
           fontChanges = fitGroup(scalable);
         } catch (error) {
           if (/底线/.test(error?.message ?? '')) {
-            const hardRows = group.filter((row) => slotOf(row) === SLOT_KIND.HARD_SINGLE_LINE);
+            const hardRows = activeHardRows(group);
             if (hardRows.length) {
               buildHardSingleShortenReport(locale, hardRows);
               deferredFloorError ??= error;
@@ -390,7 +395,7 @@ export function planAdjustments(locale, observations, round) {
           if (scaledPx <= floorPx + 0.05) touchesFloor = true;
         }
         if (touchesFloor) {
-          const hardRows = group.filter((row) => slotOf(row) === SLOT_KIND.HARD_SINGLE_LINE);
+          const hardRows = activeHardRows(group);
           if (hardRows.length) buildHardSingleShortenReport(locale, hardRows);
         }
         for (const change of fontChanges) {

@@ -656,8 +656,10 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               // 两标题墨迹在中线相碰 25px，宽度闸全程绿灯。
               // flexAuto 自然折行仅豁免非硬单行行；flex frame 内硬单行 nowrap 行仍按真实溢出进入链。
               const flexWrapExempt = Boolean(row.flexAuto && row.slotKind !== 'hard-single-line');
-              const baseOverflowW = !flexWrapExempt && (ink.width > limitW * visualUnit + 1 || item.scrollWidth > item.clientWidth + 1
-                || ink.left < -1 || ink.right > innerWidth + 1 || box.x < -1 || box.right > innerWidth + 1);
+              // 所有槽位（含 flexAuto 非硬单行）都检查真实 scrollWidth 溢出；flexWrapExempt 仅豁免设计盒宽/位置与 overflowH。
+              const scrollOverflowW = item.scrollWidth > item.clientWidth + 1;
+              const baseOverflowW = scrollOverflowW || (!flexWrapExempt && (ink.width > limitW * visualUnit + 1
+                || ink.left < -1 || ink.right > innerWidth + 1 || box.x < -1 || box.right > innerWidth + 1));
               // flexAuto 行（弹窗 flex frame 内，2026-12-17 Lead (c) 裁定）：flex 自然换行
               // + HUG 高度合法增长，宽高溢出判定豁免；遮挡判定照常保留。
               // 无限高说明槽位（unbounded-wrap）：不按原单行固定盒高判 overflowH，保留 overflowW 与 occluded 门禁。
@@ -672,7 +674,7 @@ export async function measureLocale(browser, root, locale, meta, capture) {
                 // 墨迹绝对位置（css px，当前视口）：对称分栏居中 pass 用墨迹中心与
                 // 分隔线/条带边缘的偏差算 margin 偏移（按墨迹不按文本框居中）。
                 inkLeft: ink.left, inkRight: ink.right, inkWidth: ink.width, inkTop: ink.top, inkHeight: ink.height, inkLines: range.getClientRects().length,
-                overflowH, __alignGeom: { boxX: box.x, boxWidth: box.width, visualUnit, baseOverflowW } }];
+                overflowH, __alignGeom: { boxX: box.x, boxWidth: box.width, visualUnit, baseOverflowW, scrollOverflowW } }];
             });
           }, { rows: locale.rows.filter((row) => row.end === end), scopeId });
           for (const [index, raw] of facts.entries()) {
@@ -684,7 +686,7 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               visualUnit: geom.visualUnit,
             });
             const flexWrapExempt = Boolean(fact.flexAuto && fact.slotKind !== 'hard-single-line');
-            const overflowW = !flexWrapExempt && (geom.baseOverflowW || centerBreach || alignDrift);
+            const overflowW = geom.scrollOverflowW || (!flexWrapExempt && (geom.baseOverflowW || centerBreach || alignDrift));
             facts[index] = { ...fact, centerBreach, alignDrift, overflowW, overflow: overflowW || fact.overflowH };
           }
           for (const fact of facts) judgeLocaleFontRow(fact, fact);
@@ -724,7 +726,7 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               lang: locale.tag ?? locale.lang ?? '',
               ignoreOverflow: true,
             });
-            const relevant = audited.violations.filter((item) => ['kr-word-split', 'atomic-token-split'].includes(item.type));
+            const relevant = audited.violations.filter((item) => ['orphan', 'kr-word-split', 'atomic-token-split'].includes(item.type));
             if (relevant.length) injectedLineBreakViolations.push(...relevant);
           }
           if (injectedLineBreakViolations.length) {
