@@ -1,3 +1,6 @@
+import { isEndQuadrant } from '../rail-groups.mjs';
+import { viewportRail } from '../viewport-layout.mjs';
+
 // 外语变体框适配（2026-12-14 Lead 裁定，回 report yd3526gbsuopz05eisxfcnza）：
 // 适配链第 0 步 box-grow 的本义是「先看 Figma 稿给 frame 的尺寸，在稿允许的范围内长大」。
 // 稿上带 lang 轴的组件集（如 fix/顶部导航栏）本来就画了外语变体的宽版布局
@@ -309,6 +312,33 @@ function pagePrefix(instanceId) {
   return 'I' + instanceId + ';';
 }
 
+function isMobileTopRailHost(instance, inventory, byId) {
+  if (!instance || instance.role === 'modal') return false;
+  const host = {
+    ...instance,
+    role: instance.role || (String(instance.name ?? '').startsWith('fix/') ? 'fix' : instance.role),
+    parentBox: instance.parentBox ?? instance.box,
+  };
+  if (host.role !== 'fix') return false;
+  const section = instance.parentId
+    ? (byId.get(instance.parentId) || (inventory.nodes ?? []).find((node) => node.id === instance.parentId))
+    : null;
+  if (section?.role !== 'sec' || !(section.box?.w > 0) || section.box.w > 1024) return false;
+  return viewportRail(host, section) === 'top';
+}
+
+function endAnchorFields(cnRel, cnCtx, variantBox, scale, { allow } = {}) {
+  if (!allow) return {};
+  const contextW = cnCtx?.w ?? 0;
+  if (!(contextW > 0) || !cnRel || !variantBox) return {};
+  if (!isEndQuadrant(cnRel.x + cnRel.w / 2, contextW)) return {};
+  const cnRight = cnRel.x + cnRel.w;
+  return {
+    leftRem: (cnRight - variantBox.w) * scale / 200,
+    widthRem: variantBox.w * scale / 200,
+  };
+}
+
 /**
  * 计算实例的变体簇布局。
  * @param instanceId 页实例 id（裸 id，如 1944:12241）
@@ -456,6 +486,11 @@ export function variantClusterLayout({ instanceId, inventory, byId, lang, baseLa
       fontSizeRem: Number.isFinite(fontSize) && Number.isFinite(cnFontSize) && Math.abs(fontSize - cnFontSize) >= 0.5 ? fontSize * scale / 200 : null,
       variantBox: { x: vRel.x, y: vRel.y, w: variantNode.box.w, h: variantNode.box.h },
       cnBox: { x: cnRel.x, y: cnRel.y, w: cnNode.box.w, h: cnNode.box.h },
+      ...endAnchorFields({ x: cnRel.x, y: cnRel.y, w: cnNode.box.w, h: cnNode.box.h }, cnCtx, variantNode.box, scale, {
+        allow: isMobileTopRailHost(instance, inventory, byId)
+          && cnNode.parentId === cnVariantRoot.id
+          && (!contextMasterId || contextMasterId === cnVariantRoot.id),
+      }),
     });
   }
   // 碰撞检测：变体布局下，移动元素与「未随簇移动的实例内兄弟」（不在成对表或位置不变）重叠。

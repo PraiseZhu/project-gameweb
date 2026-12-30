@@ -297,6 +297,12 @@ XD Sites 预览站（`xdsite/worker-template.js` + `src/xdsite/build-preview-sit
 - **部署后自动冒烟闸**：`xdsite:smoke`（`src/xdsite/post-deploy-smoke.mjs`）默认先执行站点锁强校验（缺失或不匹配直接硬阻断且不发出任何 HTTP 请求），随后探测全部目标语种 HTML、`/api/qa-comments`（可带 `pageKey`）、`js/*.js`/`css/*.css`/`assets/manifest.json`/关键资源与 `/qa-preview/`，要求状态 200、响应非空、HTML 合法、JSON 可解析，输出 `onepage-xdsite-smoke-report/v1`；`assertPostDeploySmoke` 不通过即抛错。
 - **P 压缩排除 retained 留档**：`p:compress` 仍对所有绑定文件校验 SHA-256 并完整保留 `sourceFiles`，但 `assets/retained/**` 不写入副本、不参与转码与体积预算统计，报告记录 `excludedRetained` 与 `excludedRetainedBytes`；若页面文本直接引用任一 retained 路径或 basename 则拒绝排除并硬失败；`checkPEntry` 禁止副本残留 `assets/retained/**`。
 
+## Wave 1-B B2 悬浮层与外语顶栏几何（#389-B2）
+
+- **同侧悬浮块统一缩放**：左右 `fix` 侧栏按侧成组，共享 `--fix-unit`；`top` 按设计 y/舞台高映射进 `100dvh`，再夹在上一块实际底边+16px 与屏底预留剩余高度（含间隙）之间，首块同样受限。三块偏离中心也不重叠、不裁切。
+- **移动顶栏右侧组**：仅移动顶栏端象限组保留基础 `left:auto;right`（选择器压过外语 `left`）；宽度仍由原有外语链输出。变体簇只对确认的移动顶栏直子组按基础右缘反推 `leftRem`+`widthRem`，不改 PC、弹窗、嵌套子节点。
+- **回归**：`standards/one-page/test/issue389-b2-rail-locale-align.test.mjs` 与 `locale-variant-fit.test.mjs`：间距 ≥16px（15px 负例）、右边距 ≤2px（3px 负例）、非顶栏不变。
+
 ## Wave 2-H 设计双向契约与超长外文改短清单
 
 - **5 类设计双向契约**：B1 抽取阶段生成 `b1.r<N>/design-contracts.json`，B2 补充阶段同步落盘 `b2.r<N>/design-contracts.json`，覆盖超宽弹窗底图、`disable` 时间态变体、多级弹窗 `@back=modal/<弹窗名>`、多工作表翻译表结构、轮播/说明正文 `@align=v-center` 垂直居中区域；只记录设计事实与估算，不改写原译文、原字号或设计几何。

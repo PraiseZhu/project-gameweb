@@ -1,3 +1,9 @@
+export const RAIL_END_QUADRANT_RATIO = 0.7;
+
+export function isEndQuadrant(center, width, ratio = RAIL_END_QUADRANT_RATIO) {
+  return width > 0 && center > width * ratio;
+}
+
 function layoutMode(node) {
   return node?.layout?.layoutMode ?? ({ row: 'HORIZONTAL', column: 'VERTICAL', grid: 'GRID' }[node?.dataBinding?.layout?.mode]);
 }
@@ -49,7 +55,7 @@ export function railControlGroups(inventory, end) {
       const center = group.pageBox.x - rail.pageBox.x + group.pageBox.w / 2;
       groups.push({
         end, railId: rail.id, screenId: host.id, groupId: group.id,
-        quadrant: center > rail.pageBox.w * 0.7 ? 'end' : center >= rail.pageBox.w * 0.3 ? 'center' : 'start',
+        quadrant: isEndQuadrant(center, rail.pageBox.w) ? 'end' : center >= rail.pageBox.w * 0.3 ? 'center' : 'start',
         span: group.pageBox.w,
         railWidth: rail.pageBox.w,
         edge: group.pageBox.x - rail.pageBox.x,

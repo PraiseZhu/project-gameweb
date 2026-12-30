@@ -303,3 +303,52 @@ test('变体簇布局：无 lang 轴组件集的实例返回 null', () => {
   const byId = new Map([{ id: '1944:99999', type: 'INSTANCE', box: { x: 0, y: 0, w: 100, h: 100 } }].map((n) => [n.id, n]));
   assert.equal(variantClusterLayout({ instanceId: '1944:99999', inventory: { attachments: { componentSets: [] } }, byId, lang: 'en' }), null);
 });
+
+function attachMobileTopRail(inventory, byId) {
+  const section = { id: 'm-s1', role: 'sec', type: 'FRAME', box: { x: 0, y: 0, w: 750, h: 1430 }, parentBox: { x: 0, y: 0, w: 750, h: 1430 } };
+  const instance = byId.get('1944:12241');
+  instance.role = 'fix';
+  instance.parentId = 'm-s1';
+  instance.parentBox = { x: 0, y: 0, w: 750, h: 86 };
+  instance.layout = { constraints: { vertical: 'TOP', horizontal: 'CENTER' } };
+  byId.set('m-s1', section);
+  inventory.nodes = [section, instance];
+  return { inventory, byId, instance };
+}
+
+test('变体簇布局：移动顶栏右侧组按基础语种右缘反推 leftRem+widthRem', () => {
+  const seeded = clusterFixture();
+  const { inventory, byId } = attachMobileTopRail(seeded.inventory, seeded.byId);
+  const aligned = variantClusterLayout({ instanceId: '1944:12241', inventory, byId, lang: 'en' });
+  const list = aligned.rules.find((row) => row.masterId === 'CN-LIST');
+  assert.equal(list.rightRem, undefined);
+  assert.ok(Math.abs(list.widthRem - 999 / 200) < 0.01, '宽按外语变体');
+  assert.ok(Math.abs((list.leftRem + list.widthRem) - 3734 / 200) < 0.01, 'left+width 钉在简中右缘');
+  const btn = aligned.rules.find((row) => row.masterId === 'CN-BTN2');
+  assert.ok(btn && Math.abs((btn.widthRem ?? 0) - 379 / 200) < 0.01, '图标按钮宽按变体');
+  assert.ok(!Number.isFinite(btn.rightRem));
+
+  const enList = inventory.attachments.componentSets[0].variants[1].nodes.find((node) => node.id === 'EN-LIST');
+  enList.box.x = 3500;
+  const shifted = variantClusterLayout({ instanceId: '1944:12241', inventory, byId, lang: 'en' });
+  const shiftedList = shifted.rules.find((row) => row.masterId === 'CN-LIST');
+  assert.ok(Math.abs(shiftedList.leftRem - (3734 - 999) / 200) < 0.01, '外语左移仍按简中右缘反推 left');
+  assert.ok(Math.abs((shiftedList.leftRem + shiftedList.widthRem) - 3734 / 200) < 0.01);
+});
+
+test('变体簇布局：非移动顶栏（PC / 弹窗 / 嵌套）不改 leftRem', () => {
+  const pc = clusterFixture();
+  const pcOut = variantClusterLayout({ instanceId: '1944:12241', inventory: pc.inventory, byId: pc.byId, lang: 'en' });
+  const pcList = pcOut.rules.find((row) => row.masterId === 'CN-LIST');
+  assert.ok(Math.abs(pcList.leftRem - 2735 / 200) < 0.01, 'PC 仍跟变体 left');
+
+  const modal = clusterFixture();
+  const inst = modal.byId.get('1944:12241');
+  inst.role = 'modal';
+  inst.parentId = 'm-s1';
+  inst.parentBox = { x: 0, y: 0, w: 750, h: 400 };
+  modal.byId.set('m-s1', { id: 'm-s1', role: 'sec', box: { x: 0, y: 0, w: 750, h: 1430 } });
+  const modalOut = variantClusterLayout({ instanceId: '1944:12241', inventory: modal.inventory, byId: modal.byId, lang: 'en' });
+  const modalList = modalOut.rules.find((row) => row.masterId === 'CN-LIST');
+  assert.ok(Math.abs(modalList.leftRem - 2735 / 200) < 0.01, '弹窗不钉右缘');
+});
