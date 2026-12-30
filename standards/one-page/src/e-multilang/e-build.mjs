@@ -106,6 +106,23 @@ export function assertBrowserObservationsClean(observations, targets) {
           + audit.violations.slice(0, 6).map((item) => item.key + '/' + item.field + ' ' + item.expected + '!=' + item.actual).join('；'));
       }
     }
+    // 跨 tab / 隐藏 panel 聚合：同一语言同一视口维度下把不同 state 的 rows 合在一起再核一次，
+    // 防止同 switchGroup 的标题在不同 tab 中以不同字号/行高/字距漏网。
+    const viewportBuckets = new Map();
+    for (const record of records) {
+      const key = [record?.end ?? '', record?.width ?? '', record?.height ?? ''].join('|');
+      const bucket = viewportBuckets.get(key) ?? [];
+      bucket.push(...(record?.rows ?? []));
+      viewportBuckets.set(key, bucket);
+    }
+    for (const [bucketKey, rows] of viewportBuckets) {
+      const locked = rows.filter((row) => row && groupLockKey(row) != null);
+      if (!locked.length) continue;
+      const audit = auditGroupLockConsistency(locked);
+      need(audit.ok, 'E 浏览器实测跨状态同组同尺一致性未通过，禁止发布：' + lang + ' '
+        + bucketKey + ' '
+        + audit.violations.slice(0, 6).map((item) => item.key + '/' + item.field + ' ' + item.expected + '!=' + item.actual).join('；'));
+    }
   }
 }
 

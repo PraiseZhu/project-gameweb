@@ -284,29 +284,29 @@ function supportsInsertedChar(supportedChars, ch) {
 export function protectAtomicTokens(text, { supportedChars = null } = {}) {
   let out = String(text ?? '');
   const allowNbHyphen = supportsInsertedChar(supportedChars, '\u2011');
-  const allowWordJoiner = supportsInsertedChar(supportedChars, '\u2060');
-  const allowNbsp = supportsInsertedChar(supportedChars, '\u00A0');
-  // ISO 日期：ASCII 连字符改不间断连字符，防止 2026-12-30 被折行拆开。
-  if (allowNbHyphen) out = out.replace(/\b(\d{4})-(\d{2})-(\d{2})\b/g, '$1\u2011$2\u2011$3');
-  // 型号 / 专有连字符：大写开头、数字段或单字母后缀改用不间断连字符。
-  if (allowNbHyphen) out = out.replace(/\b([A-Za-z][A-Za-z0-9]*)-([A-Za-z0-9]+)\b/g, (match, left, right) => {
-    if (/^[A-Z]/.test(left) || /^\d/.test(right) || /^[A-Z]$/.test(right)) return left + '\u2011' + right;
+  // U+2060 是零宽格式控制符，本来就没有可见字形，永不按 cmap / supportedChars 跳过。
+  const wordJoiner = '\u2060';
+  const hyphenBind = allowNbHyphen ? '\u2011' : wordJoiner + '-' + wordJoiner;
+  const joiningBind = supportsInsertedChar(supportedChars, '\u00A0') ? '\u00A0' : wordJoiner;
+  // ISO 日期：连字符绑定（优先不间断连字符，缺字时 Word Joiner 夹住 ASCII 连字符）。
+  out = out.replace(/\b(\d{4})-(\d{2})-(\d{2})\b/g,
+    (match, y, m, d) => y + hyphenBind + m + hyphenBind + d);
+  // 型号 / 专有连字符：大写开头、数字段或单字母后缀改用不间断绑定。
+  out = out.replace(/\b([A-Za-z][A-Za-z0-9]*)-([A-Za-z0-9]+)\b/g, (match, left, right) => {
+    if (/^[A-Z]/.test(left) || /^\d/.test(right) || /^[A-Z]$/.test(right)) return left + hyphenBind + right;
     return match;
   });
-  // 乘号（含 x 10 形态）+ 数字：用 word joiner 绑定。
-  if (allowWordJoiner) {
-    out = out.replace(/(\u00D7)\s*(\d+)/g, '$1\u2060$2');
-    out = out.replace(/(^|[^\p{L}\p{N}])([xX])\s+(\d+)/gu, (match, prefix, sign, digits) => prefix + sign + '\u2060' + digits);
-  }
-  // 数字 + 单位：用 NBSP 绑定，避免数值与单位分处两行。
-  if (allowNbsp) {
-    out = out.replace(
-      /(\d+(?:[.,]\d+)?)[ \t\u00A0]+(%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])(?![A-Za-z])/g,
-      '$1\u00A0$2',
-    );
-    // 英文月 + 日：NBSP 绑定。
-    out = out.replace(new RegExp('\\b(' + MONTHS + ')[ \\t\\u00A0]+(\\d{1,2})(?![A-Za-z0-9])', 'g'), '$1\u00A0$2');
-  }
+  // 乘号（含 x 10 形态）+ 数字：始终用 word joiner 绑定。
+  out = out.replace(/(\u00D7)\s*(\d+)/g, '$1' + wordJoiner + '$2');
+  out = out.replace(/(^|[^\p{L}\p{N}])([xX])\s+(\d+)/gu, (match, prefix, sign, digits) => prefix + sign + wordJoiner + digits);
+  // 数字 + 单位：优先 NBSP，缺字时用 word joiner 保底。
+  out = out.replace(
+    /(\d+(?:[.,]\d+)?)[ \t\u00A0]+(%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])(?![A-Za-z])/g,
+    '$1' + joiningBind + '$2',
+  );
+  // 英文月 + 日：优先 NBSP，缺字时用 word joiner 保底。
+  out = out.replace(new RegExp('\\b(' + MONTHS + ')[ \\t\\u00A0]+(\\d{1,2})(?![A-Za-z0-9])', 'g'),
+    '$1' + joiningBind + '$2');
   return out;
 }
 
@@ -316,11 +316,11 @@ export function applySemanticCopyPreparation(text, { lang = 'en', supportedChars
 }
 
 const ATOMIC_PATTERNS = [
-  new RegExp('(?:^|[^\\p{L}\\p{N}])[\\u00D7xX]\\s*\\d+', 'gu'),
-  new RegExp('\\b(?:' + MONTHS + ')[ \\t\\u00A0]*\\d{1,2}\\b', 'g'),
-  /\b[A-Za-z][A-Za-z0-9]*[-\u2011][A-Za-z0-9]+\b/g,
-  /\b\d{4}[-\u2011]\d{2}[-\u2011]\d{2}\b/g,
-  /\b\d+(?:[.,]\d+)?[ \t\u00A0]*(?:%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])\b/g,
+  new RegExp('(?:^|[^\\p{L}\\p{N}])[\\u00D7xX][\\s\\u2060]*\\d+', 'gu'),
+  new RegExp('\\b(?:' + MONTHS + ')[ \\t\\u00A0\\u2060]*\\d{1,2}\\b', 'g'),
+  /\b[A-Za-z][A-Za-z0-9]*(?:\u2060)?[-\u2011](?:\u2060)?[A-Za-z0-9]+\b/g,
+  /\b\d{4}(?:\u2060)?[-\u2011](?:\u2060)?\d{2}(?:\u2060)?[-\u2011](?:\u2060)?\d{2}\b/g,
+  /\b\d+(?:[.,]\d+)?[ \t\u00A0\u2060]*(?:%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])\b/g,
 ];
 
 function isHangulSyllable(ch) {
@@ -402,32 +402,43 @@ export function enrichLocaleRowsTypography(locale, { meta = null, designContract
       else if (row.fontGeometry?.singleLine === true && (row.fontGeometry?.autoWidth === true || row.insideBtn)) row.singleLine = true;
       else row.singleLine = false;
     }
-    const slotRole = (() => {
-      if (row.role && row.role !== 'copy') return String(row.role);
-      const raw = String(row.name ?? node?.name ?? '');
-      const first = raw.split(/[\/:@]/)[0].trim();
-      return first || String(row.role ?? 'copy');
+    const slotName = (() => {
+      let raw = String(row.name ?? node?.name ?? '');
+      raw = raw.replace(/@[^\s/]*/g, '').trim();
+      raw = raw.replace(/^(?:copy|text|label|btn|button)(?:\/|$)/i, '').trim();
+      raw = raw.replace(/^\/+/, '').trim();
+      return raw || String(row.role ?? 'copy');
     })();
-    const endKey = String(locale.tag ?? locale.lang ?? '');
-    const switchAncestor = chain.find((item) => item?.role === 'switch' || /^switch\//i.test(item?.name ?? ''));
+    const switchAncestor = chain.find((item) => item?.role === 'switch' || /^switch(?:\/|$)/i.test(item?.name ?? ''));
     if (row.switchGroup == null && switchAncestor) {
-      row.switchGroup = [endKey, row.end ?? '', switchAncestor.id ?? switchAncestor.name, slotRole].join('|');
+      row.switchGroup = String(switchAncestor.id ?? switchAncestor.name) + ':' + slotName;
     }
-    const navAncestor = chain.find((item) => item?.role === 'nav' || /^(?:nav|menu|sidebar)\//i.test(item?.name ?? ''));
+    const navAncestor = chain.find((item) => item?.role === 'nav' || /^(?:nav|menu|sidebar)(?:\/|$)/i.test(item?.name ?? ''));
     if (row.navColumnGroup == null && navAncestor) {
-      row.navColumnGroup = [endKey, row.end ?? '', navAncestor.id ?? navAncestor.name, slotRole].join('|');
+      row.navColumnGroup = String(navAncestor.id ?? navAncestor.name);
     }
-    const horizontalAncestor = chain.find((item) => {
-      if (!item || item.id === node?.id || item.layout?.layoutMode !== 'HORIZONTAL') return false;
-      if (item.role === 'card' || /card|row|item|list|grid/i.test(item.name ?? '')) return true;
-      if (item.role && item.role !== 'grp' && item.role !== 'sec') return true;
-      if (!nodeMap?.values) return false;
-      let siblings = 0;
-      for (const candidate of nodeMap.values()) if (candidate?.parentId === item.id) siblings += 1;
-      return siblings >= 2;
-    });
-    if (row.cardRowGroup == null && horizontalAncestor) {
-      row.cardRowGroup = [endKey, row.end ?? '', horizontalAncestor.id, slotRole].join('|');
+    const cardAncestor = ancestors.find((item) => /(?:^|\/)(?:card|item|tile)(?:\/|$)/i.test(item?.name ?? ''));
+    const rowContainer = (() => {
+      if (cardAncestor) {
+        const cardIndex = chain.indexOf(cardAncestor);
+        const above = [
+          ...(cardAncestor.ancestorIds ?? []).map((id) => nodeMap?.get?.(id)).filter(Boolean),
+          ...(cardIndex >= 0 ? chain.slice(cardIndex + 1) : []),
+        ];
+        return above.find((item) => item && item.id !== cardAncestor.id && item.layout?.layoutMode === 'HORIZONTAL') ?? null;
+      }
+      return chain.find((item) => {
+        if (!item || item.id === node?.id || item.layout?.layoutMode !== 'HORIZONTAL') return false;
+        if (item.role === 'card' || /card|row|item|list|grid/i.test(item.name ?? '')) return true;
+        if (item.role && item.role !== 'grp' && item.role !== 'sec') return true;
+        if (!nodeMap?.values) return false;
+        let siblings = 0;
+        for (const candidate of nodeMap.values()) if (candidate?.parentId === item.id) siblings += 1;
+        return siblings >= 2;
+      }) ?? null;
+    })();
+    if (row.cardRowGroup == null && rowContainer) {
+      row.cardRowGroup = String(rowContainer.id) + ':' + slotName;
     }
     row.slotKind = classifyTypographySlot(row);
 
@@ -451,7 +462,7 @@ export function enrichLocaleRowsTypography(locale, { meta = null, designContract
       if (prepared !== row.text) {
         row.text = prepared;
         if (resources.length) {
-          const textChars = [...new Set([...String(row.text)].filter((ch) => ![10, 13, 32].includes(ch.codePointAt(0))))];
+          const textChars = [...new Set([...String(row.text)].filter((ch) => ![10, 13, 32, 0x2060].includes(ch.codePointAt(0))))];
           for (const resource of resources) {
             if (!Array.isArray(resource?.coveredChars)) continue;
             const bytes = fontBytesForAlias(locale, b3, resource.alias);
@@ -491,11 +502,11 @@ export async function auditRenderedLineBreaks(page, {
     const violations = [];
     const MONTHS = 'Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec';
     const tokenPatterns = [
-      new RegExp('(?:^|[^\\p{L}\\p{N}])[\\u00D7xX]\\s*\\d+', 'gu'),
-      new RegExp('\\b(?:' + MONTHS + ')[ \\t\\u00A0]*\\d{1,2}\\b', 'g'),
-      /\b[A-Za-z][A-Za-z0-9]*[-\u2011][A-Za-z0-9]+\b/g,
-      /\b\d{4}[-\u2011]\d{2}[-\u2011]\d{2}\b/g,
-      /\b\d+(?:[.,]\d+)?[ \t\u00A0]*(?:%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])\b/g,
+      new RegExp('(?:^|[^\\p{L}\\p{N}])[\\u00D7xX][\\s\\u2060]*\\d+', 'gu'),
+      new RegExp('\\b(?:' + MONTHS + ')[ \\t\\u00A0\\u2060]*\\d{1,2}\\b', 'g'),
+      /\b[A-Za-z][A-Za-z0-9]*(?:\u2060)?[-\u2011](?:\u2060)?[A-Za-z0-9]+\b/g,
+      /\b\d{4}(?:\u2060)?[-\u2011](?:\u2060)?\d{2}(?:\u2060)?[-\u2011](?:\u2060)?\d{2}\b/g,
+      /\b\d+(?:[.,]\d+)?[ \t\u00A0\u2060]*(?:%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])\b/g,
     ];
     for (const selector of selectors) {
       const el = document.querySelector(selector);

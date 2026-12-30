@@ -345,6 +345,18 @@ test('SC-C2：enrich 派生 switch/nav/card 组键；实测字段与一致性门
       assert.doesNotThrow(() => assertBrowserObservationsClean({ en: [{ end: 'pc', state: 's1', rows: cleanRows }] }, ['en']));
       const badRecord = { end: 'pc', state: 's1', rows: [{ ...cleanRows[0] }, { ...cleanRows[1], lineHeightPx: cleanRows[1].lineHeightPx + 5 }] };
       assert.throws(() => assertBrowserObservationsClean({ en: [badRecord] }, ['en']), /同组同尺/);
+      // 跨 tab / 隐藏 panel 同 switchGroup 字号不一致：逐 record 各自只合单行，聚合审计必须拦住。
+      const tab1 = {
+        end: 'pc', width: 1280, height: 720, state: 's1:tab1',
+        rows: [{ id: 'sw-title', groupLock: 'sw:标题', switchGroup: 'sw:标题', fontLoaded: true, overflow: false, occluded: false,
+          fontSizePx: 20, lineHeightPx: 28, letterSpacingPx: 0 }],
+      };
+      const tab2 = {
+        end: 'pc', width: 1280, height: 720, state: 's1:tab2',
+        rows: [{ id: 'sw-title', groupLock: 'sw:标题', switchGroup: 'sw:标题', fontLoaded: true, overflow: false, occluded: false,
+          fontSizePx: 16, lineHeightPx: 24, letterSpacingPx: 0 }],
+      };
+      assert.throws(() => assertBrowserObservationsClean({ en: [tab1, tab2] }, ['en']), /跨状态同组同尺/);
     } finally { await browser.close(); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
@@ -376,6 +388,60 @@ test('SC-C2：resolveDesignContracts 从 B3 inventories 兜底抽取 @align=v-ce
 function verifyMeasure(browser, root, locale) {
   return measureLocale(browser, root, locale, { ends: ['pc'] });
 }
+
+test('SC-C2 Group Lock：导航列同锁、switch 槽位去前缀不误锁、水平卡片跨卡同锁', () => {
+  const switchNode = { id: 'sw-main', name: 'switch/轮播', role: 'switch', type: 'FRAME', parentId: 'sec', ancestorIds: ['sec'], layout: {} };
+  const slideA = { id: 'slide-a', name: 'panel/1', type: 'FRAME', parentId: 'sw-main', ancestorIds: ['sw-main', 'sec'], layout: {} };
+  const slideB = { id: 'slide-b', name: 'panel/2', type: 'FRAME', parentId: 'sw-main', ancestorIds: ['sw-main', 'sec'], layout: {} };
+  const navNode = { id: 'nav-main', name: 'nav/顶栏', role: 'nav', type: 'FRAME', parentId: 'sec', ancestorIds: ['sec'], layout: {} };
+  const rowContainer = { id: 'row-cards', name: 'row/卡片行', type: 'FRAME', parentId: 'sec', ancestorIds: ['sec'], layout: { layoutMode: 'HORIZONTAL' } };
+  const cardA = { id: 'card-a', name: 'card/甲', type: 'FRAME', parentId: 'row-cards', ancestorIds: ['row-cards', 'sec'], layout: { layoutMode: 'HORIZONTAL' } };
+  const cardB = { id: 'card-b', name: 'card/乙', type: 'FRAME', parentId: 'row-cards', ancestorIds: ['row-cards', 'sec'], layout: { layoutMode: 'HORIZONTAL' } };
+  const makeText = (id, name, parentId, ancestors) => ({ id, name, role: 'copy', type: 'TEXT', parentId, ancestorIds: ancestors, layout: {}, text: { characters: '文' } });
+  const nodes = [
+    { id: 'sec', name: 'sec', role: 'sec', type: 'FRAME', parentId: null, layout: {} },
+    switchNode, slideA, slideB, navNode, rowContainer, cardA, cardB,
+    makeText('st-a-title', 'copy/标题', 'slide-a', ['slide-a', 'sw-main', 'sec']),
+    makeText('st-b-title', 'copy/标题', 'slide-b', ['slide-b', 'sw-main', 'sec']),
+    makeText('st-body', 'copy/正文', 'slide-a', ['slide-a', 'sw-main', 'sec']),
+    makeText('nav-plain-home', '首页', 'nav-main', ['nav-main', 'sec']),
+    makeText('nav-plain-prod', '产品', 'nav-main', ['nav-main', 'sec']),
+    makeText('nav-prefix-home', 'copy/首页', 'nav-main', ['nav-main', 'sec']),
+    makeText('nav-prefix-prod', 'copy/产品', 'nav-main', ['nav-main', 'sec']),
+    makeText('card-a-title', 'copy/标题', 'card-a', ['card-a', 'row-cards', 'sec']),
+    makeText('card-b-title', 'copy/标题', 'card-b', ['card-b', 'row-cards', 'sec']),
+  ];
+  const map = new Map(nodes.map((node) => [node.id, node]));
+  const locale = {
+    lang: 'en', tag: 'en', byEnd: { pc: map },
+    rows: [
+      { id: 't-a', end: 'pc', nodeId: 'st-a-title', role: 'copy', text: 'Title' },
+      { id: 't-b', end: 'pc', nodeId: 'st-b-title', role: 'copy', text: 'Title' },
+      { id: 't-body', end: 'pc', nodeId: 'st-body', role: 'copy', text: 'Body' },
+      { id: 'n-home', end: 'pc', nodeId: 'nav-plain-home', role: 'copy', text: 'Home' },
+      { id: 'n-prod', end: 'pc', nodeId: 'nav-plain-prod', role: 'copy', text: 'Products' },
+      { id: 'n-c-home', end: 'pc', nodeId: 'nav-prefix-home', role: 'copy', text: 'Home' },
+      { id: 'n-c-prod', end: 'pc', nodeId: 'nav-prefix-prod', role: 'copy', text: 'Products' },
+      { id: 'c-a', end: 'pc', nodeId: 'card-a-title', role: 'copy', text: 'Title' },
+      { id: 'c-b', end: 'pc', nodeId: 'card-b-title', role: 'copy', text: 'Title' },
+    ],
+    rules: new Set(), lists: { adjustments: [] },
+  };
+  enrichLocaleRowsTypography(locale, {});
+  const rows = new Map(locale.rows.map((row) => [row.id, row]));
+  // copy/标题（24px 形象）与 copy/正文（14px）绝不误锁；不同幻灯片 copy/标题 同组锁尺。
+  assert.equal(rows.get('t-a').switchGroup, 'sw-main:标题');
+  assert.equal(rows.get('t-b').switchGroup, 'sw-main:标题');
+  assert.equal(rows.get('t-body').switchGroup, 'sw-main:正文');
+  assert.notEqual(rows.get('t-a').switchGroup, rows.get('t-body').switchGroup);
+  // 同一 nav 祖先全部用 navAncestor.id，无前缀与 copy/ 前缀均同锁。
+  for (const id of ['n-home', 'n-prod', 'n-c-home', 'n-c-prod']) {
+    assert.equal(rows.get(id).navColumnGroup, 'nav-main', id);
+  }
+  // 卡片自身为 HORIZONTAL，仍跨卡锁到卡片之上的 HORIZONTAL 排容器。
+  assert.equal(rows.get('c-a').cardRowGroup, 'row-cards:标题');
+  assert.equal(rows.get('c-b').cardRowGroup, 'row-cards:标题');
+});
 
 test('SC-C2：同组同尺分组、垂直居中规则与装饰标题居中审计', () => {
   const row = (id, extra = {}) => ({ id, end: 'pc', screen: 's1', parent: 'p-' + id, role: 'copy', ...extra });
@@ -550,7 +616,7 @@ test('SC-C3：英文弯引号规范化、字重映射模板校验与 :lang() CSS
   assert.ok(css.every((rule) => /^html:lang\([a-zA-Z-]+\)\{/.test(rule)));
 });
 
-function makeQuoteLocaleFixture() {
+function makeQuoteLocaleFixture(translation = "It's") {
   const baseBytes = readFileSync(new URL('./fixtures/fonts/one-page-variable.otf', import.meta.url));
   const targetBytes = Buffer.from(readFileSync(new URL('./fixtures/fonts/e-copy-fixture.otf.base64', import.meta.url), 'utf8'), 'base64');
   const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -585,7 +651,7 @@ function makeQuoteLocaleFixture() {
     payloads: new Map([
       [PACK_FILES.fonts, JSON.stringify(fonts)],
       [PACK_FILES.translations, JSON.stringify({
-        matched: [{ end: 'pc', nodeId: '1:1', characters: '原文', byLang: { en: "It's" } }],
+        matched: [{ end: 'pc', nodeId: '1:1', characters: '原文', byLang: { en: translation } }],
         pending: [],
       })],
       [PACK_FILES.assets, JSON.stringify({ assets: [], retained: [] })],
@@ -633,6 +699,69 @@ test('SC-C3 Chromium：prepareLocale → enrich 弯引号规范化同步字库�
         const proofs = await verifyLocaleFontRows(page, context, [row]);
         assert.equal(proofs.length, 1);
         assert.equal(proofs[0].id, row.id);
+      } finally { await context.close(); }
+    } finally { await browser.close(); }
+  });
+
+test('SC-C4 Chromium：缺 U+2011/U+00A0 时 Word Joiner 保底不拆行且 verifyLocaleFontRows 通过',
+  { skip: skipWithoutPlaywright() }, async () => {
+    const { locale, b3, meta, targetBytes } = makeQuoteLocaleFixture('Model-900,Jan 14');
+    const row = locale.rows[0];
+    enrichLocaleRowsTypography(locale, { meta, b3 });
+    const preparedModel = protectAtomicTokens('Model-900', { supportedChars: new Set() });
+    const preparedTimes = protectAtomicTokens('\u00D710', { supportedChars: new Set() });
+    const preparedDate = protectAtomicTokens('Jan 14', { supportedChars: new Set() });
+    assert.equal(preparedModel, 'Model\u2060-\u2060900');
+    assert.equal(preparedTimes, '\u00D7\u206010');
+    assert.equal(preparedDate, 'Jan\u206014');
+    assert.ok(row.text.includes('Model\u2060-\u2060900'), row.text);
+    assert.ok(row.text.includes('Jan\u206014'), row.text);
+    assert.ok(!row.text.includes('Model-900'));
+    const { browser } = await launchChromium();
+    try {
+      // 1) 真实 Chromium 16px Arial、窄容器：三个原子词元均 0 拆行。
+      const linePage = await browser.newPage({ viewport: { width: 800, height: 600 } });
+      await linePage.setContent(`<!doctype html><html lang="en"><head><style>
+        body{margin:0}
+        .narrow{font:16px Arial,sans-serif;margin:4px 0;white-space:normal;word-break:normal}
+        #t-model{width:55px}
+        #t-times{width:45px}
+        #t-date{width:55px}
+      </style></head><body>
+        <div id="t-model" class="narrow"></div>
+        <div id="t-times" class="narrow"></div>
+        <div id="t-date" class="narrow"></div>
+      </body></html>`);
+      await linePage.evaluate(({ m, t, d }) => {
+        document.getElementById('t-model').textContent = m;
+        document.getElementById('t-times').textContent = t;
+        document.getElementById('t-date').textContent = d;
+      }, { m: preparedModel, t: preparedTimes, d: preparedDate });
+      const audit = await auditRenderedLineBreaks(linePage, {
+        selectors: ['#t-model', '#t-times', '#t-date'],
+        lang: 'en',
+        ignoreOverflow: true,
+        atomicTokens: [preparedModel, preparedTimes, preparedDate],
+      });
+      assert.equal(audit.ok, true, JSON.stringify(audit.violations));
+      assert.equal(audit.violations.some((item) => item.type === 'atomic-token-split'), false);
+      assert.ok(audit.results.every((item) => item.atomicSplits.length === 0));
+      await linePage.close();
+
+      // 2) verifyLocaleFontRows：U+2060 不计入缺字，声明字库覆盖校验通过。
+      const target = row.targetFont;
+      const resource = target.resources[0];
+      const context = await browser.newContext({ viewport: { width: 800, height: 600 }, serviceWorkers: 'block' });
+      try {
+        const page = await context.newPage();
+        const b64 = targetBytes.toString('base64');
+        await page.setContent(`<!doctype html><html lang="en"><head><style>
+          @font-face{font-family:${resource.alias};src:url(data:font/otf;base64,${b64}) format('opentype');font-weight:400;font-display:block}
+          #${row.id}{font-family:${resource.alias},sans-serif;font-weight:400;font-size:40px}
+        </style></head><body><p id="${row.id}">${row.text}</p></body></html>`);
+        await page.evaluate(() => document.fonts.ready.then(() => undefined));
+        const proofs = await verifyLocaleFontRows(page, context, [row]);
+        assert.equal(proofs.length, 1);
       } finally { await context.close(); }
     } finally { await browser.close(); }
   });
@@ -732,6 +861,17 @@ test('SC-C4：语义断行 CSS、不间断词元绑定与语种文案预处理',
     'It\'s ×\u206010 Jan\u00A014 Model\u2011900');
   assert.equal(applySemanticCopyPreparation('中文\u201C引号\u201D ×10', { lang: 'zh-CN' }),
     '中文\u201C引号\u201D ×\u206010');
+
+  // 缺 U+2011 / U+00A0 时：U+2060 永不按 cmap 跳过；连字符/数字单位/月日用 U+2060 保底绑定。
+  const missingSupported = new Set();
+  assert.equal(protectAtomicTokens('×10', { supportedChars: missingSupported }), '×\u206010');
+  assert.equal(protectAtomicTokens('Model-900', { supportedChars: missingSupported }), 'Model\u2060-\u2060900');
+  assert.equal(protectAtomicTokens('Tier-2', { supportedChars: missingSupported }), 'Tier\u2060-\u20602');
+  assert.equal(protectAtomicTokens('2026-12-30', { supportedChars: missingSupported }), '2026\u2060-\u206012\u2060-\u206030');
+  assert.equal(protectAtomicTokens('100 %', { supportedChars: missingSupported }), '100\u2060%');
+  assert.equal(protectAtomicTokens('Jan 14', { supportedChars: missingSupported }), 'Jan\u206014');
+  assert.equal(protectAtomicTokens('Model-900 100 % Jan 14', { supportedChars: new Set(['\u00A0']) }),
+    'Model\u2060-\u2060900 100\u00A0% Jan\u00A014');
 });
 
 test('SC-C4 Chromium：四语 2~3 行语义断行、韩语 keep-all、不间断词元与末行孤字检测',
