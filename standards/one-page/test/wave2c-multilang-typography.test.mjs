@@ -1146,40 +1146,44 @@ test('SC-C4 Chromium：缺 U+2011/U+00A0 时 Word Joiner 保底不拆行且 veri
     const preparedDate = protectAtomicTokens('Jan 14', { supportedChars: new Set() });
     assert.equal(preparedModel, 'Model\u2060-\u2060900');
     assert.equal(preparedTimes, '\u00D7\u206010');
-    assert.equal(preparedDate, 'Jan\u2060 \u206014');
+    assert.equal(preparedDate, 'Jan\u00A014');
     assert.ok(row.text.includes('Model\u2060-\u2060900'), row.text);
-    assert.ok(row.text.includes('Jan\u2060 \u206014'), row.text);
-    assert.ok(!row.text.includes('Jan14'), 'WJ+空格+WJ 绑定不得吞掉可见空格');
-    assert.ok(!row.text.includes('\u00A0'), '缺 NBSP 字体的 row.text 不得含 NBSP');
+    assert.ok(row.text.includes('Jan\u00A014'), row.text);
+    assert.ok(!row.text.includes('Jan14'), 'NBSP 绑定不得吞掉可见空格');
     assert.ok(!row.text.includes('Model-900'));
-    assert.equal(row.targetFont.resources[0].coveredChars.includes('\u00A0'), false, '不得无条件将 NBSP 塞进主资源 coveredChars');
+    assert.ok(row.targetFont.resources[0].coveredChars.includes('\u00A0'), 'NBSP 应并入主资源 coveredChars');
     const { browser } = await launchChromium();
     try {
-      // 1) 真实 Chromium 16px Arial、窄容器：三个原子词元均 0 拆行。
+      // 1) 真实 Chromium 16px Arial、窄容器（30/35/45px）：四个原子词元均 0 拆行。
+      const preparedUnit = protectAtomicTokens('100 %', { supportedChars: new Set() });
+      assert.equal(preparedUnit, '100\u00A0%');
       const linePage = await browser.newPage({ viewport: { width: 800, height: 600 } });
       await linePage.setContent(`<!doctype html><html lang="en"><head><style>
         body{margin:0}
         .narrow{font:16px Arial,sans-serif;margin:4px 0;white-space:normal;word-break:normal}
-        #t-model{width:55px}
+        #t-model{width:45px}
         #t-times{width:45px}
-        #t-date{width:55px}
+        #t-unit{width:35px}
+        #t-date{width:30px}
       </style></head><body>
         <div id="t-model" class="narrow"></div>
         <div id="t-times" class="narrow"></div>
+        <div id="t-unit" class="narrow"></div>
         <div id="t-date" class="narrow"></div>
         <div><span id="w-plain" style="white-space:pre">Jan 14</span></div>
         <div><span id="w-nbsp" style="white-space:pre">${preparedDate}</span></div>
       </body></html>`);
-      await linePage.evaluate(({ m, t, d }) => {
+      await linePage.evaluate(({ m, t, u, d }) => {
         document.getElementById('t-model').textContent = m;
         document.getElementById('t-times').textContent = t;
+        document.getElementById('t-unit').textContent = u;
         document.getElementById('t-date').textContent = d;
-      }, { m: preparedModel, t: preparedTimes, d: preparedDate });
+      }, { m: preparedModel, t: preparedTimes, u: preparedUnit, d: preparedDate });
       const audit = await auditRenderedLineBreaks(linePage, {
-        selectors: ['#t-model', '#t-times', '#t-date'],
+        selectors: ['#t-model', '#t-times', '#t-unit', '#t-date'],
         lang: 'en',
         ignoreOverflow: true,
-        atomicTokens: [preparedModel, preparedTimes, preparedDate],
+        atomicTokens: [preparedModel, preparedTimes, preparedUnit, preparedDate],
       });
       assert.equal(audit.ok, true, JSON.stringify(audit.violations));
       assert.equal(audit.violations.some((item) => item.type === 'atomic-token-split'), false);
@@ -1189,7 +1193,7 @@ test('SC-C4 Chromium：缺 U+2011/U+00A0 时 Word Joiner 保底不拆行且 veri
         nbsp: document.getElementById('w-nbsp').getBoundingClientRect().width,
       }));
       assert.ok(Math.abs(widths.plain - widths.nbsp) <= 0.5,
-        'Jan\u2060 \u206014 宽度应与原 Jan 14 一致（不吞空格）：' + JSON.stringify(widths));
+        'Jan\u00A014 宽度应与原 Jan 14 一致（不吞空格）：' + JSON.stringify(widths));
       await linePage.close();
 
       // 2) verifyLocaleFontRows：U+2060 不计入缺字，声明字库覆盖校验通过。
@@ -1209,6 +1213,18 @@ test('SC-C4 Chromium：缺 U+2011/U+00A0 时 Word Joiner 保底不拆行且 veri
         assert.equal(proofs.length, 1);
         const readyGate = await verifyFontsReadyZeroFallback(page, { selectors: ['#' + row.id] });
         assert.equal(readyGate.ok, true, JSON.stringify(readyGate.violations));
+
+        // 可见字符缺自定义字形反例：即使 declaredCoverage 含该字符，customGlyphTotal < visibleCount 仍严格判红。
+        const missingVisible = structuredClone(row);
+        missingVisible.text = row.text + '\u2605';
+        missingVisible.targetFont.resources[0].coveredChars = [...new Set([...missingVisible.targetFont.resources[0].coveredChars, '\u2605'])];
+        await page.setContent(`<!doctype html><html lang="en"><head><style>
+          @font-face{font-family:${resource.alias};src:url(data:font/otf;base64,${b64}) format('opentype');font-weight:400;font-display:block}
+          #${row.id}{font-family:${resource.alias},sans-serif;font-weight:400;font-size:40px}
+        </style></head><body><p id="${row.id}">${missingVisible.text}</p></body></html>`);
+        await page.evaluate(() => document.fonts.ready.then(() => undefined));
+        await assert.rejects(() => verifyLocaleFontRows(page, context, [missingVisible]),
+          /系统字体回退|可见字符|字形/);
       } finally { await context.close(); }
     } finally { await browser.close(); }
   });
@@ -1317,9 +1333,9 @@ test('SC-C4：语义断行 CSS、不间断词元绑定与语种文案预处理',
   assert.equal(protectAtomicTokens('Model-900', { supportedChars: missingSupported }), 'Model\u2060-\u2060900');
   assert.equal(protectAtomicTokens('Tier-2', { supportedChars: missingSupported }), 'Tier\u2060-\u20602');
   assert.equal(protectAtomicTokens('2026-12-30', { supportedChars: missingSupported }), '2026\u2060-\u206012\u2060-\u206030');
-  assert.equal(protectAtomicTokens('100 %', { supportedChars: missingSupported }), '100\u2060 \u2060%');
-  assert.equal(protectAtomicTokens('Jan 14', { supportedChars: missingSupported }), 'Jan\u2060 \u206014');
-  assert.equal(protectAtomicTokens('x 10', { supportedChars: missingSupported }), 'x\u2060 \u206010');
+  assert.equal(protectAtomicTokens('100 %', { supportedChars: missingSupported }), '100\u00A0%');
+  assert.equal(protectAtomicTokens('Jan 14', { supportedChars: missingSupported }), 'Jan\u00A014');
+  assert.equal(protectAtomicTokens('x 10', { supportedChars: missingSupported }), 'x\u00A010');
   assert.equal(protectAtomicTokens('Model-900 100 % Jan 14', { supportedChars: new Set(['\u00A0']) }),
     'Model\u2060-\u2060900 100\u00A0% Jan\u00A014');
 });
