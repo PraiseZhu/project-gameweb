@@ -29,7 +29,49 @@ export function checkTarget(site) {
   return targetFields(site);
 }
 
-export function buildPlan({ manifest, manifestSha256 }, site, live, confirmation) {
+export function checkSiteLock(siteLock, target, manifest = null) {
+  const fail = (reason) => { throw new Error('目标站点锁定校验失败：' + reason); };
+  if (!siteLock || typeof siteLock !== 'object' || Array.isArray(siteLock) || siteLock.schema !== 'onepage-xdsite-site-lock/v1') {
+    fail('缺合法的 siteLock（schema 必须为 onepage-xdsite-site-lock/v1）');
+  }
+  if (!hasText(siteLock.project)) fail('siteLock.project 缺失');
+  if (!hasText(siteLock.siteId)) fail('siteLock.siteId 缺失');
+  if (typeof siteLock.slug !== 'string' || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(siteLock.slug)) {
+    fail('siteLock.slug 非法');
+  }
+  if (siteLock.url !== undefined) {
+    if (siteLock.url !== 'https://' + siteLock.slug + '.workers.xd.team/') {
+      fail('siteLock.url 与 slug 不匹配：' + String(siteLock.url));
+    }
+  }
+  if (siteLock.allowedSlugs !== undefined) {
+    if (!Array.isArray(siteLock.allowedSlugs) || siteLock.allowedSlugs.length === 0
+      || !siteLock.allowedSlugs.every((slug) => typeof slug === 'string' && slug.length > 0)) {
+      fail('siteLock.allowedSlugs 必须是非空字符串数组');
+    }
+  }
+  if (!target || typeof target !== 'object') fail('缺目标站点 target');
+  if (siteLock.project !== target.project) fail('锁定项目与目标项目不一致');
+  if (manifest?.binding?.project !== undefined && manifest.binding.project !== siteLock.project) {
+    fail('锁定项目与本轮成品绑定项目不一致');
+  }
+  if (siteLock.siteId !== target.siteId) fail('锁定 siteId 与目标 siteId 不一致');
+  if (siteLock.slug !== target.slug) fail('锁定 slug 与目标 slug 不一致');
+  if (siteLock.url !== undefined && siteLock.url !== target.url) fail('锁定 url 与目标 url 不一致');
+  if (siteLock.allowedSlugs !== undefined && !siteLock.allowedSlugs.includes(target.slug)) {
+    fail('目标 slug 不在 siteLock.allowedSlugs 白名单内');
+  }
+  return {
+    schema: siteLock.schema,
+    project: siteLock.project,
+    siteId: siteLock.siteId,
+    slug: siteLock.slug,
+    url: siteLock.url ?? target.url,
+    ...(siteLock.allowedSlugs !== undefined ? { allowedSlugs: [...siteLock.allowedSlugs] } : {}),
+  };
+}
+
+export function buildPlan({ manifest, manifestSha256 }, site, live, confirmation, options = {}) {
   const target = checkTarget(site);
   need(manifest.binding.project === target.project,'本轮成品与固定项目不一致');
   validateFileManifest(manifest.files,{ label:'XD Sites 部署文件清单' });
@@ -38,8 +80,12 @@ export function buildPlan({ manifest, manifestSha256 }, site, live, confirmation
   need(confirmation?.schema === 'onepage-xdsite-deploy-confirmation/v1' && hasText(confirmation.basis)
     && confirmation.manifestSha256 === manifestSha256 && equal(confirmation.target,target)
     && confirmation.previousDeploymentId === live.deploymentId, '部署确认不属于本轮、站点或现网基线');
+  const siteLock = options && (options.siteLock !== undefined || options.requireSiteLock === true)
+    ? checkSiteLock(options.siteLock, target, manifest)
+    : undefined;
   return { schema:'onepage-xdsite-plan/v1',manifestSha256,round:manifest.round,target,
     previousDeploymentId:live.deploymentId,sourceRevision:manifestSha256,files:manifest.files,
+    ...(siteLock ? { siteLock } : {}),
     previewUrl:new URL('/qa-preview/?v=' + manifestSha256.slice(0,12),target.url).href };
 }
 
@@ -62,7 +108,12 @@ export function deploymentPlan(options) {
   const site = boundJson(options.target,options.targetSha256).value;
   const live = boundJson(options.live,options.liveSha256).value;
   const confirmation = boundJson(options.confirmation,options.confirmationSha256).value;
-  const plan = buildPlan(round,site,live,confirmation);
+  const planOptions = {};
+  if (options.siteLock !== undefined || options.siteLockSha256 !== undefined) {
+    planOptions.siteLock = boundJson(options.siteLock,options.siteLockSha256).value;
+  }
+  if (options.requireSiteLock === true) planOptions.requireSiteLock = true;
+  const plan = buildPlan(round,site,live,confirmation,planOptions);
   return { status:'plan-only',plan,plugin:{ tool:'sites_publish_plan',args:{ intent:'update_existing',publishNow:true,
     controlPlane:'worker',name:site.slug,proposed:{ slug:site.slug,dir:round.roundDir,assets:'assets',
       workerEntry:'worker-template.js',notFoundHandling:'none',exposure:'internal',accessMode:site.accessMode } } } };

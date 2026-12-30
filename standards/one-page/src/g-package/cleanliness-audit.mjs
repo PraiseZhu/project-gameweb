@@ -8,6 +8,7 @@ import { verifyDeliveryFiles } from '../c-patch-fingerprint.mjs';
 import { safeRelative } from '../handoff-check.mjs';
 import { exactFile, localTarget, referencesIn } from './case-sensitive-refs.mjs';
 import { scanFont } from './font-scan.mjs';
+import { scanPrivacyAndSensitivity } from './privacy-scan.mjs';
 
 const textFiles = /\.(?:html?|css|m?js|svg|json|md|txt)$/i;
 const font = /\.(?:otf|ttf|woff2?)$/i;
@@ -153,7 +154,7 @@ function cssStrings(text,visit) {
   }
 }
 
-function includesMachinePath(text,expected,binary = false,first = true,explicitOnly = false) {
+export function includesMachinePath(text,expected,binary = false,first = true,explicitOnly = false) {
   for (const match of text.matchAll(pathTokens)) {
     const [,boundary,token] = match;
     if (/^(?:(?:https?:)?\/\/|(?:data|mailto|tel):)/i.test(token)) continue;
@@ -177,7 +178,7 @@ function includesMachinePath(text,expected,binary = false,first = true,explicitO
   return false;
 }
 
-function textMachinePath(text,file,expected) {
+export function textMachinePath(text,file,expected) {
   const spans = [];
   let found = false;
   const visit = (raw,start,decode) => {
@@ -270,7 +271,7 @@ export function missingParts(root,files) {
   return warnings;
 }
 
-export function auditCleanliness(root,expected) {
+export function auditCleanliness(root,expected,options = {}) {
   verifyDeliveryFiles(root,expected,{
     label:'G 交付 dist 目录',
     messagePrefix:'dist 路径集或逐文件 SHA-256 不一致',
@@ -290,7 +291,7 @@ export function auditCleanliness(root,expected) {
     }
     const text = readRegular(root,file).toString('utf8');
     if (textMachinePath(text,file,files)) add(file,'本机绝对路径');
-    if (/\.(?:m?js|json|html?)$/i.test(file) && /["']?testData["']?\s*:\s*true\b/.test(text)) add(file,'模拟测试数据');
+    if (/\.(?:m?js|json|html?)$/i.test(file) && /(?:\\?["']?)testData(?:\\?["']?)\s*(?::|=(?!=))\s*true\b/.test(text)) add(file,'模拟测试数据');
     if (/\.css$/i.test(file)) css.push(text);
     try {
       for (const { ref,base } of referencesIn(file,text)) {
@@ -326,7 +327,20 @@ export function auditCleanliness(root,expected) {
       if (!Object.hasOwn(files,row.path) || files[row.path].sha256 !== row.sha256 || files[row.path].bytes !== row.bytes) add(ASSET_MANIFEST,'素材清单不匹配：' + row.path);
     }
   }
+  const privacy = scanPrivacyAndSensitivity(root, files, options);
+  for (const hit of privacy.hits) {
+    if (hit.category === 'machine-path') continue;
+    if (hit.category === 'test-trace' && hit.rule === 'test-data-samples' && /\.(?:m?js|json|html?)$/i.test(hit.file)) continue;
+    const reason = hit.category === 'qa-preview' ? 'QA 预览壳残留：' + hit.detail
+      : hit.category === 'preview-switch' ? '正式交付预览免检开关未关闭：' + hit.detail
+      : hit.category === 'personal-account' ? '个人或内网邮箱：' + hit.detail
+      : hit.category === 'internal-url' ? '内网/设计稿链接：' + hit.detail
+      : hit.category === 'secret-token' ? '疑似令牌或密钥：' + hit.detail
+      : hit.category === 'test-trace' ? '调试或测试痕迹：' + hit.detail
+      : '隐私或敏感内容命中：' + hit.detail;
+    add(hit.file, reason);
+  }
   const sizes = Object.entries(files).map(([path,value]) => ({ path,bytes:value.bytes }));
-  return { problems, references:[...referenced].sort(), ...measureAssets(sizes),
+  return { problems, references:[...referenced].sort(), privacy, ...measureAssets(sizes),
     top10:sizes.sort((left,right) => right.bytes - left.bytes || left.path.localeCompare(right.path)).slice(0,10) };
 }

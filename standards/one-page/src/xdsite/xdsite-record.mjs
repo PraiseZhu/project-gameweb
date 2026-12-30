@@ -121,7 +121,7 @@ export function approveXdsite(options) {
 
 const inputs = 'p-record p-version python approval approval-version page-pack page-version check check-version scope-version handoff-pack handoff-version consumer-contract assets-pack assets-version assets-sha256 e-record e-version f-record f-version strip-record strip-version monolingual-preview';
 const deploy = 'round-dir manifest-sha256 target target-sha256 live live-sha256 confirmation confirmation-sha256';
-const flags = { build:inputs + ' output',deploy:deploy + ' p-record p-version',triage:'round-dir manifest-sha256 comments decisions p-record p-version',
+const flags = { build:inputs + ' output',deploy:deploy + ' p-record p-version site-lock site-lock-sha256',triage:'round-dir manifest-sha256 comments decisions p-record p-version',
   approve:inputs + ' ' + deploy + ' deploy-confirmation deploy-confirmation-sha256 receipt receipt-sha256 output' };
 
 function readInput(path) {
