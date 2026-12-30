@@ -809,7 +809,7 @@ export function localeRuntime(source, filterCases) {
 
 export async function localeHtml(page, source, { tag, lang, rows, images, excluded = [], localizedRuntime = false, flexFrames = [] }, baseTag) {
   const preparedRows = rows.map((row) => {
-    if (row?.wrapAtomicTokens !== true || Array.isArray(row.atomicTokenRanges)) return row;
+    if (row?.wrapAtomicTokens !== true) return row;
     const normalized = String(row.text ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
     return { ...row, atomicTokenRanges: extractAtomicTokenRanges(normalized) };
   });

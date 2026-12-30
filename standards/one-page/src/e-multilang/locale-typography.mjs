@@ -306,7 +306,8 @@ export function semanticWrapCssForLang(tag) {
 }
 
 const MONTHS = 'Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec';
-const ATOMIC_UNIT_PATTERN_SOURCE = '(\\d+(?:[.,]\\d+)?)[ \\t\\u00A0\\u2060]+(%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])(?=$|[^A-Za-z0-9_])';
+const ATOMIC_NUMBER_SOURCE = '\\d+(?:[.,]\\d+)?';
+const ATOMIC_UNIT_PATTERN_SOURCE = '(' + ATOMIC_NUMBER_SOURCE + ')[ \\t\\u00A0\\u2060]+(%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])(?=$|[^A-Za-z0-9_])';
 const ATOMIC_DATE_PATTERN_SOURCE = '\\b(' + MONTHS + ')[ \\t\\u00A0\\u2060]+(\\d{1,2})(?![A-Za-z0-9])';
 
 function supportsInsertedChar(supportedChars, ch) {
@@ -358,11 +359,11 @@ export function applySemanticCopyPreparation(text, { lang = 'en', supportedChars
 
 const RAW_ATOMIC_TOKEN_PATTERNS = [
   { kind: 'times', pattern: /(\u00D7)\s*(\d+)/g },
-  { kind: 'times', pattern: /(^|[^\p{L}\p{N}])([xX]\s+\d+)/gu, offset: 1 },
+  { kind: 'times', pattern: /(^|[^\p{L}\p{N}])([xX]\s+\d+)/gu, prefix: true },
   { kind: 'date', pattern: new RegExp('\\b(?:' + MONTHS + ')[ \\t]+\\d{1,2}(?![A-Za-z0-9])', 'g') },
   { kind: 'iso', pattern: /\b\d{4}-\d{2}-\d{2}\b/g },
   { kind: 'hyphen', pattern: /\b([A-Za-z][A-Za-z0-9]*)-([A-Za-z0-9]+)\b/g, hyphen: true },
-  { kind: 'unit', pattern: /(?:\d+(?:\.\d+)?)[ \t]+(?:%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])(?=$|[^A-Za-z0-9_])/g },
+  { kind: 'unit', pattern: new RegExp('(?:' + ATOMIC_NUMBER_SOURCE + ')[ \\t]+(?:%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])(?=$|[^A-Za-z0-9_])', 'g') },
 ];
 
 export function extractAtomicTokenRanges(text) {
@@ -373,7 +374,8 @@ export function extractAtomicTokenRanges(text) {
     for (const match of source.matchAll(def.pattern)) {
       if (def.hyphen && !isAtomicHyphenPair(match[1], match[2])) continue;
       const raw = match[0];
-      const start = match.index + (def.offset ?? 0);
+      const prefixLen = def.prefix && typeof match[1] === 'string' ? match[1].length : 0;
+      const start = match.index + prefixLen;
       const end = match.index + raw.length;
       if (end <= start) continue;
       ranges.push({ start, end, kind: def.kind });
@@ -555,7 +557,8 @@ export function enrichLocaleRowsTypography(locale, { meta = null, designContract
         }
       }
       const textLang = locale.tag ?? locale.lang ?? '';
-      const normalizedText = normalizeEnglishQuotesText(row.text, { lang: textLang });
+      const normalizedText = normalizeEnglishQuotesText(
+        String(row.text ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n'), { lang: textLang });
       const atomicRanges = extractAtomicTokenRanges(normalizedText);
       const lacksNbsp = supportedChars != null && !supportedChars.has('\u00A0');
       const hasSpaceToken = atomicRanges.some((range) => /[ \t]/.test(normalizedText.slice(range.start, range.end)));

@@ -1220,11 +1220,11 @@ test('SC-C4：多轴目标字体 enrich 后主资源 coveredChars 显式含 U+20
 
 test('SC-C4 Chromium：缺 U+2011/U+00A0 的 e-copy 字体原子词元 span 包裹 0 拆行与严格 0 系统回退',
   { skip: skipWithoutPlaywright() }, async () => {
-    const { locale, b3, meta } = makeQuoteLocaleFixture('Model-900,Jan 14,100 %');
+    const { locale, b3, meta } = makeQuoteLocaleFixture('Model-900, Jan 14, 100 %');
     const row = locale.rows[0];
     enrichLocaleRowsTypography(locale, { meta, b3 });
     assert.equal(row.wrapAtomicTokens, true, '缺 NBSP + 带空格原子词元应触发 wrapAtomicTokens');
-    assert.equal(row.text, 'Model-900,Jan 14,100 %', 'row.text 保持原 ASCII 词元，不插入 NBSP/U+2011');
+    assert.equal(row.text, 'Model-900, Jan 14, 100 %', 'row.text 保持原 ASCII 词元，不插入 NBSP/U+2011');
     assert.ok(!row.text.includes('\u00A0') && !row.text.includes('\u2011'));
     assert.ok(Array.isArray(row.atomicTokenRanges) && row.atomicTokenRanges.length === 3);
     const wrappedModel = wrapAtomicTokensHtml('Model-900');
@@ -1261,6 +1261,29 @@ test('SC-C4 Chromium：缺 U+2011/U+00A0 的 e-copy 字体原子词元 span 包�
       assert.equal(domFacts.text, row.text);
       assert.equal(domFacts.spans.length, 3);
       assert.ok(domFacts.spans.every((span) => span.whiteSpace === 'nowrap'));
+
+      // CRLF 文案：localeHtml 基于 normNl(row.text) 重新提取 ranges，精确包裹且不错位。
+      const crlfRow = {
+        ...row, id: 'copy-crlf', source: 'Intro\nModel-900 100 %', text: 'Intro\r\nModel-900 100 %',
+        wrapAtomicTokens: true,
+      };
+      delete crlfRow.atomicTokenRanges;
+      const crlfSource = '<!doctype html><html lang="zh-CN"><head><script src="js/config.js" defer></script></head>'
+        + '<body><p id="copy-crlf">Intro\nModel-900 100 %</p></body></html>';
+      const crlfHtml = await localeHtml(htmlPage, crlfSource, {
+        tag: 'en', lang: 'en', rows: [crlfRow], images: [], excluded: [],
+        localizedRuntime: false, flexFrames: [],
+      }, 'zh-CN');
+      await htmlPage.setContent(crlfHtml);
+      const crlfFacts = await htmlPage.evaluate(() => {
+        const el = document.getElementById('copy-crlf');
+        return {
+          text: el.textContent,
+          spans: [...el.querySelectorAll('[data-atomic-token]')].map((node) => node.textContent),
+        };
+      });
+      assert.equal(crlfFacts.text, 'Intro\nModel-900 100 %');
+      assert.deepEqual(crlfFacts.spans, ['Model-900', '100 %']);
       await htmlPage.close();
 
       // 2) 30/35/45px 窄容器：Jan 14 / 100 % / Model-900 / ×10 全部 0 拆行。
@@ -1491,6 +1514,11 @@ test('SC-C4：语义断行 CSS、不间断词元绑定与语种文案预处理',
   }
   assert.equal(wrapAtomicTokensHtml('Model-900 100 %'),
     '<span data-atomic-token style="white-space:nowrap">Model-900</span> <span data-atomic-token style="white-space:nowrap">100 %</span>');
+  const tokenTexts = (value) => extractAtomicTokenRanges(value).map((range) => value.slice(range.start, range.end));
+  assert.deepEqual(tokenTexts('x 10'), ['x 10']);
+  assert.deepEqual(tokenTexts('😀x 10'), ['x 10']);
+  assert.deepEqual(tokenTexts('1,000 %'), ['1,000 %']);
+  assert.deepEqual(tokenTexts('1,5 %'), ['1,5 %']);
 });
 
 test('SC-C4 Chromium：四语 2~3 行语义断行、韩语 keep-all、不间断词元与末行孤字检测',
