@@ -33,12 +33,14 @@ function lineVisualUnits(line) {
   return units;
 }
 
-export function visualUnits(text) {
+function totalVisualUnits(text) {
   const value = String(text ?? '');
   if (!value) return 0;
-  const lines = value.split(/\r?\n/);
-  if (lines.length === 1) return lineVisualUnits(lines[0]);
-  return Math.max(...lines.map((line) => lineVisualUnits(line)));
+  return value.split(/\r?\n/).reduce((sum, line) => sum + lineVisualUnits(line), 0);
+}
+
+export function visualUnits(text) {
+  return totalVisualUnits(text);
 }
 
 function codePointLength(text) {
@@ -62,8 +64,16 @@ export function estimateCopyShrink({
   const width = Number(slotWidthPx) || 0;
   const height = Number(slotHeightPx) || 0;
   const lineHeight = Number(lineHeightPx) || 0;
-  const targetUnits = visualUnits(targetText);
-  const sourceUnits = visualUnits(sourceText);
+  const targetStr = String(targetText ?? '');
+  const hasHardBreak = /\r?\n/.test(targetStr);
+  const targetLines = targetStr.split(/\r?\n/);
+  const nonEmptyLines = targetLines.filter((line) => line.trim().length > 0);
+  const maxLineUnits = Math.max(0, ...targetLines.map((line) => lineVisualUnits(line)));
+  const maxLineText = targetLines.reduce((best, line) => (
+    lineVisualUnits(line) > lineVisualUnits(best) ? line : best
+  ), '');
+  const targetUnits = totalVisualUnits(targetStr);
+  const sourceUnits = totalVisualUnits(sourceText);
   const resolvedMaxLines = Number.isInteger(maxLines) && maxLines > 0
     ? maxLines
     : width > 0 && height > 0
@@ -71,27 +81,55 @@ export function estimateCopyShrink({
       : 1;
   let shrinkRatio = 1;
   let capacityPx = 0;
+  let widthShrinkRatio = 1;
+  let lineShrinkRatio = 1;
   if (width > 0) {
     capacityPx = width * resolvedMaxLines;
-    const neededPx = targetUnits * base;
-    shrinkRatio = neededPx > 0 ? Math.min(1, capacityPx / neededPx) : 1;
+    if (hasHardBreak) {
+      const neededLinePx = maxLineUnits * base;
+      widthShrinkRatio = neededLinePx > 0 ? Math.min(1, width / neededLinePx) : 1;
+      const lineCount = Math.max(1, nonEmptyLines.length);
+      lineShrinkRatio = lineCount > resolvedMaxLines ? resolvedMaxLines / lineCount : 1;
+      shrinkRatio = Math.min(1, widthShrinkRatio, lineShrinkRatio);
+    } else {
+      const neededPx = targetUnits * base;
+      shrinkRatio = neededPx > 0 ? Math.min(1, capacityPx / neededPx) : 1;
+    }
   } else if (sourceText !== '') {
     shrinkRatio = targetUnits > 0 ? Math.min(1, sourceUnits / targetUnits) : 1;
   }
   const estimatedFontSizePx = Number.isFinite(base) ? Number((base * shrinkRatio).toFixed(2)) : base;
   const exceedsFloor = Number.isFinite(base) && base > 0 && estimatedFontSizePx < floorPx;
   let allowedUnits = null;
+  let relevantUnits = targetUnits;
+  let lineLimited = false;
+  if (hasHardBreak && width > 0 && lineShrinkRatio <= widthShrinkRatio) lineLimited = true;
   if (Number.isFinite(base) && base > 0 && floorPx > 0) {
-    if (capacityPx > 0) allowedUnits = capacityPx / floorPx;
-    else if (sourceText !== '') allowedUnits = (sourceUnits * base) / floorPx;
+    if (width > 0) {
+      if (hasHardBreak && !lineLimited) {
+        allowedUnits = width / floorPx;
+        relevantUnits = maxLineUnits;
+      } else {
+        allowedUnits = capacityPx / floorPx;
+        relevantUnits = hasHardBreak ? targetUnits : targetUnits;
+      }
+    } else if (sourceText !== '') {
+      allowedUnits = (sourceUnits * base) / floorPx;
+    }
   }
-  const chars = codePointLength(targetText);
+  const chars = codePointLength(targetStr.replace(/\r?\n/g, ''));
   let suggestedMaxChars = null;
   let suggestedShortenPercent = null;
-  if (exceedsFloor && targetUnits > 0 && allowedUnits != null) {
-    const unitsPerChar = targetUnits / Math.max(1, chars);
-    suggestedMaxChars = Math.max(1, Math.floor(allowedUnits / (unitsPerChar || 1)));
-    suggestedShortenPercent = Math.max(1, Math.min(100, Math.ceil((1 - allowedUnits / targetUnits) * 100)));
+  if (exceedsFloor && relevantUnits > 0 && allowedUnits != null) {
+    let unitsPerChar;
+    if (hasHardBreak && width > 0 && !lineLimited) {
+      const lineChars = Math.max(1, codePointLength(maxLineText));
+      unitsPerChar = maxLineUnits / lineChars;
+    } else {
+      unitsPerChar = targetUnits / Math.max(1, chars);
+    }
+    suggestedMaxChars = Math.min(Math.max(1, chars), Math.max(1, Math.floor(allowedUnits / (unitsPerChar || 1))));
+    suggestedShortenPercent = Math.max(1, Math.min(100, Math.ceil((1 - allowedUnits / relevantUnits) * 100)));
   }
   return {
     floorPx,
@@ -112,9 +150,25 @@ export function estimateCopyShrink({
 function inventoryNodesById(inventory) {
   const map = new Map();
   if (!inventory || typeof inventory !== 'object') return map;
-  for (const node of inventory.nodes || []) if (node?.id) map.set(node.id, node);
-  for (const item of inventory.attachments?.modals || []) {
-    for (const node of item.nodes || []) if (node?.id && !map.has(node.id)) map.set(node.id, node);
+  const add = (node) => {
+    if (node?.id && !map.has(node.id)) map.set(node.id, node);
+  };
+  const addGroup = (item) => {
+    if (!item || typeof item !== 'object') return;
+    for (const node of item.nodes || []) add(node);
+    for (const variant of item.variants || []) {
+      for (const node of variant.nodes || []) add(node);
+      add(variant);
+    }
+    add(item);
+  };
+  for (const node of inventory.nodes || []) add(node);
+  for (const item of inventory.attachments?.modals || []) addGroup(item);
+  for (const list of [inventory.componentSets, inventory.attachments?.componentSets]) {
+    for (const item of list || []) addGroup(item);
+  }
+  for (const list of [inventory.components, inventory.attachments?.components]) {
+    for (const item of list || []) addGroup(item);
   }
   return map;
 }

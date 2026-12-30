@@ -277,6 +277,31 @@ export function compileOnePage(document, options = {}) {
       if (definition?.langs?.length) { n.langs = [...definition.langs]; n.langsInherited = true; }
     }
   }
+  {
+    const byNodeId = new Map(nodes.map((node) => [node.id, node]));
+    const setOfVariant = new Map();
+    for (const set of inv.attachments?.componentSets ?? []) {
+      const root = byNodeId.get(set.id);
+      const setAlign = set?.verticalAlign ?? root?.verticalAlign;
+      if (setAlign) {
+        if (!set.verticalAlign) set.verticalAlign = { ...setAlign };
+        for (const variant of set.variants ?? []) {
+          const variantNode = byNodeId.get(variant.id);
+          const variantAlign = variant?.verticalAlign ?? variantNode?.verticalAlign;
+          if (variantAlign) continue;
+          if (!variant.verticalAlign) variant.verticalAlign = { ...setAlign };
+          if (variantNode && !variantNode.verticalAlign) variantNode.verticalAlign = { ...setAlign };
+        }
+      }
+      for (const variant of set.variants ?? []) setOfVariant.set(variant.id, set);
+    }
+    for (const n of nodes) {
+      if (!runtimeProduct(n) || n.verticalAlign || !n.componentId) continue;
+      const definition = byNodeId.get(n.componentId);
+      const inherited = definition?.verticalAlign ?? setOfVariant.get(n.componentId)?.verticalAlign;
+      if (inherited) n.verticalAlign = { ...inherited };
+    }
+  }
   const section = n => [...ancestors(n), n].reverse().find(a => a.role === 'sec');
   const scopeKey = n => section(n)?.id ?? n.scope;
   const resolve = (reference, origin, roles = null) => {

@@ -411,3 +411,111 @@ test('端到端：B1/B2 落盘 design-contracts.json、copy-shorten-list.json �
   assert.ok(todos.some((item) => item.kind === 'copy-shorten-review' && item.blocking === false));
   void mkdirSync;
 });
+
+test('SC-H2 多行硬换行按逐行宽度与行数综合收缩，建议字数不虚高', () => {
+  const result = estimateCopyShrink({
+    sourceText: '短源文', targetText: 'A very long foreign line\nB', baseFontSizePx: 20,
+    slotWidthPx: 100, slotHeightPx: 100, lineHeightPx: 24, end: 'desktop',
+  });
+  assert.equal(result.exceedsFloor, true);
+  assert.ok(result.estimatedFontSizePx < 12, String(result.estimatedFontSizePx));
+  assert.ok(result.suggestedMaxChars >= 1);
+  assert.ok(result.suggestedMaxChars < 'A very long foreign line'.length, String(result.suggestedMaxChars));
+
+  const overflowLines = estimateCopyShrink({
+    sourceText: '源', targetText: 'aaaa\nbbbb\ncccc', baseFontSizePx: 20,
+    slotWidthPx: 100, slotHeightPx: 24, lineHeightPx: 24, end: 'desktop',
+  });
+  assert.equal(overflowLines.exceedsFloor, true);
+  assert.ok(overflowLines.suggestedMaxChars <= 12, String(overflowLines.suggestedMaxChars));
+});
+
+test('SC-H2 switch 组件集面板变体内 TEXT 能命中节点并触发改短清单', () => {
+  const panelText = {
+    id: '10:92', name: '面板标题', type: 'TEXT', characters: '面板标题',
+    absoluteBoundingBox: box(0, 0, 60, 24),
+    style: { fontFamily: 'FakeSans', fontWeight: 400, fontSize: 20 },
+  };
+  const panelSet = frame('10:90', 'switch/面板', [
+    frame('10:91', 'State=A', [panelText], { type: 'COMPONENT', absoluteBoundingBox: box(0, 0, 200, 40) }),
+    frame('10:93', 'State=B', [], { type: 'COMPONENT', absoluteBoundingBox: box(0, 40, 200, 40) }),
+  ], {
+    type: 'COMPONENT_SET', absoluteBoundingBox: box(0, 0, 200, 80),
+    componentPropertyDefinitions: { State: { type: 'VARIANT', variantOptions: ['A', 'B'] } },
+  });
+  const snapshot = {
+    fileKey: FILE_ID,
+    fileVersion: VERSION,
+    document: {
+      id: CANVAS_ID, name: '规范页', type: 'CANVAS',
+      children: [{
+        id: '10:1', name: 'cn_pc', type: 'FRAME', absoluteBoundingBox: box(0, 0, 1920, 1080),
+        children: [
+          frame('10:2', 'sec/1-首页', [
+            frame('10:10', 'switch/面板', [], { type: 'INSTANCE', componentId: '10:91' }),
+          ], { absoluteBoundingBox: box(0, 0, 1920, 1080) }),
+          panelSet,
+        ],
+      }],
+    },
+  };
+  const config = {
+    bindings: {
+      'node:10:10': { pagination: { kind: 'panels', panels: ['node:10:91', 'node:10:93'] } },
+    },
+  };
+  const sheet = { values: [['简中', '英语'], ['面板标题', 'A very long foreign panel headline that overflows']] };
+  const collected = collectB2({
+    snapshot,
+    scope: { platform: 'pc', languages: ['cn', 'en'], baseLanguage: 'cn' },
+    config,
+    l10nSnapshot: sheet,
+  });
+  assert.equal(collected.translations.matched.some((row) => row.nodeId === '10:92'), true,
+    JSON.stringify(collected.translations.matched));
+  assert.ok(collected.copyShortenList.totalChecked >= 1, JSON.stringify(collected.copyShortenList));
+  assert.ok(collected.copyShortenList.flaggedCount >= 1, JSON.stringify(collected.copyShortenList));
+  assert.ok(collected.copyShortenList.items.some((item) => item.nodeId === '10:92'));
+});
+
+test('SC-H1 @align=v-center 随组件集/变体/实例继承进入 verticalCenterRegions', () => {
+  const set = frame('10:90', 'switch/轮播@align=v-center', [
+    frame('10:91', 'State=A', [
+      textNode('10:92', '说明正文@align=v-center', '正文内容', { box: box(0, 0, 120, 24), fontSize: 20 }),
+    ], { type: 'COMPONENT', absoluteBoundingBox: box(0, 0, 300, 80) }),
+    frame('10:93', 'State=B', [], { type: 'COMPONENT', absoluteBoundingBox: box(0, 80, 300, 80) }),
+  ], {
+    type: 'COMPONENT_SET', absoluteBoundingBox: box(0, 0, 300, 160),
+    componentPropertyDefinitions: { State: { type: 'VARIANT', variantOptions: ['A', 'B'] } },
+  });
+  const snapshot = {
+    fileKey: FILE_ID,
+    fileVersion: VERSION,
+    document: {
+      id: CANVAS_ID, name: '规范页', type: 'CANVAS',
+      children: [{
+        id: '10:1', name: 'cn_pc', type: 'FRAME', absoluteBoundingBox: box(0, 0, 1920, 1080),
+        children: [
+          frame('10:2', 'sec/1-首页', [
+            frame('10:10', 'switch/轮播', [], { type: 'INSTANCE', componentId: '10:91' }),
+          ], { absoluteBoundingBox: box(0, 0, 1920, 1080) }),
+          set,
+        ],
+      }],
+    },
+  };
+  const collected = collectB2({
+    snapshot,
+    scope: { platform: 'pc', languages: ['cn'], baseLanguage: 'cn' },
+    config: {},
+    l10nSnapshot: null,
+  });
+  const regions = collected.designContracts.verticalCenterRegions;
+  const ids = new Set(regions.map((row) => row.nodeId));
+  assert.ok(ids.has('10:90'), JSON.stringify(regions));
+  assert.ok(ids.has('10:91'), JSON.stringify(regions));
+  assert.ok(ids.has('10:92'), JSON.stringify(regions));
+  assert.ok(ids.has('10:10'), JSON.stringify(regions));
+  assert.ok(regions.every((row) => row.align === 'v-center'));
+  assert.ok(regions.every((row) => row.source === 'figma:name:@align'));
+});

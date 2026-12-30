@@ -4,11 +4,34 @@ export const DESIGN_CONTRACTS_SCHEMA = 'b-design-contracts/v1';
 
 function nodesOf(inventory) {
   if (!inventory || typeof inventory !== 'object') return [];
-  return [
-    ...(Array.isArray(inventory.nodes) ? inventory.nodes : []),
-    ...(inventory.attachments?.modals || []).flatMap((item) => item.nodes || []),
-    ...(inventory.attachments?.components || []).flatMap((item) => item.nodes || []),
-  ];
+  const out = [];
+  const seen = new Set();
+  const add = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (node.id != null) {
+      if (seen.has(node.id)) return;
+      seen.add(node.id);
+    }
+    out.push(node);
+  };
+  const addGroup = (item) => {
+    if (!item || typeof item !== 'object') return;
+    for (const node of item.nodes || []) add(node);
+    for (const variant of item.variants || []) {
+      for (const node of variant.nodes || []) add(node);
+      add(variant);
+    }
+    add(item);
+  };
+  for (const node of Array.isArray(inventory.nodes) ? inventory.nodes : []) add(node);
+  for (const item of inventory.attachments?.modals || []) addGroup(item);
+  for (const list of [inventory.componentSets, inventory.attachments?.componentSets]) {
+    for (const item of list || []) addGroup(item);
+  }
+  for (const list of [inventory.components, inventory.attachments?.components]) {
+    for (const item of list || []) addGroup(item);
+  }
+  return out;
 }
 
 function canvasWidthOf(inventory) {
