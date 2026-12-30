@@ -136,7 +136,7 @@ function buildHardSingleShortenReport(locale, rows) {
     rows: list.map((row) => ({
       ...row,
       forceShortenFlag: true,
-      baseFontSizePx: row.baseFontSizePx ?? row.fontPx ?? row.designFontPx,
+      baseFontSizePx: row.baseFontSizePx ?? row.fontSource ?? row.designFontPx ?? row.fontPx,
       targetText: row.targetText ?? row.text ?? row.translation ?? '',
       sourceText: row.sourceText ?? row.source ?? '',
       end: row.end ?? list[0].end,

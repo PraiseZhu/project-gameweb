@@ -95,20 +95,16 @@ export function buildVerticalCenterRules({ tag, verticalCenterRegions = [], domI
   const lookup = domIdByNodeId instanceof Map
     ? domIdByNodeId
     : new Map(Object.entries(domIdByNodeId ?? {}));
-  const nodeFor = (region) => {
+  const mapFor = (region) => {
     if (!byEnd) return null;
-    if (byEnd instanceof Map) {
-      const hit = byEnd.get(region?.nodeId);
-      return hit && hit.layout ? hit : null;
-    }
-    if (region?.end && byEnd[region.end] instanceof Map) {
-      return byEnd[region.end].get(region.nodeId) ?? null;
-    }
+    if (byEnd instanceof Map) return byEnd;
+    if (region?.end && byEnd[region.end] instanceof Map) return byEnd[region.end];
     for (const map of Object.values(byEnd)) {
-      if (map instanceof Map && map.has(region?.nodeId)) return map.get(region.nodeId);
+      if (map instanceof Map && map.has(region?.nodeId)) return map;
     }
     return null;
   };
+  const nodeFor = (region) => mapFor(region)?.get(region?.nodeId) ?? null;
   const rules = [];
   const seen = new Set();
   for (const region of verticalCenterRegions ?? []) {
@@ -126,9 +122,22 @@ export function buildVerticalCenterRules({ tag, verticalCenterRegions = [], domI
     } else if (layoutMode === 'HORIZONTAL') {
       rules.push(selector + '{display:flex;flex-direction:row;align-items:center}');
     } else {
-      // C2 普通 grid 容器：保持 grid 布局用 align-content 居中，并中和子节点 margin-top 偏移。
-      rules.push(selector + '{display:grid;align-content:center}');
-      rules.push(selector + ' > *{margin-top:0}');
+      // C2 普通 grid 容器：保持 grid 布局用 align-content 居中；子节点恢复独立自动网格行
+      // （不沿用 C2 的 grid-area:1/1，避免多子节点叠进同一个 cell），并中和 margin-top 偏移。
+      let gap = null;
+      const map = mapFor(region);
+      if (map && node) {
+        const children = [...map.values()]
+          .filter((item) => item?.parentId === node.id && Number.isFinite(item?.box?.y) && Number.isFinite(item?.box?.h))
+          .sort((a, b) => a.box.y - b.box.y);
+        for (let i = 0; i + 1 < children.length; i += 1) {
+          const delta = children[i + 1].box.y - (children[i].box.y + children[i].box.h);
+          if (Number.isFinite(delta) && delta >= 0) gap = gap == null ? delta : Math.min(gap, delta);
+        }
+      }
+      const gapDecl = gap != null && gap > 0 ? ';row-gap:' + Number(gap.toFixed(2)) + 'px' : '';
+      rules.push(selector + '{display:grid;align-content:center' + gapDecl + '}');
+      rules.push(selector + ' > *{grid-area:auto;margin-top:0}');
     }
   }
   return rules;
@@ -297,6 +306,7 @@ export function semanticWrapCssForLang(tag) {
 }
 
 const MONTHS = 'Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec';
+const ATOMIC_UNIT_PATTERN_SOURCE = '(\\d+(?:[.,]\\d+)?)[ \\t\\u00A0\\u2060]+(%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])(?=$|[\\s,.;:!?()[\\]{}“”\'，。、！？：；])';
 
 function supportsInsertedChar(supportedChars, ch) {
   if (supportedChars == null) return true;
@@ -330,11 +340,8 @@ export function protectAtomicTokens(text, { supportedChars = null } = {}) {
   // 乘号（含 x 10 形态）+ 数字：始终用 word joiner 绑定。
   out = out.replace(/(\u00D7)\s*(\d+)/g, '$1' + wordJoiner + '$2');
   out = out.replace(/(^|[^\p{L}\p{N}])([xX])\s+(\d+)/gu, (match, prefix, sign, digits) => prefix + sign + wordJoiner + digits);
-  // 数字 + 单位：优先 NBSP，缺字时用 word joiner 保底。
-  out = out.replace(
-    /(\d+(?:[.,]\d+)?)[ \t\u00A0]+(%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])(?![A-Za-z])/g,
-    '$1' + joiningBind + '$2',
-  );
+  // 数字 + 单位：优先 NBSP，缺字时用 word joiner 保底（与审计共用同一正则源码）。
+  out = out.replace(new RegExp(ATOMIC_UNIT_PATTERN_SOURCE, 'g'), '$1' + joiningBind + '$2');
   // 英文月 + 日：优先 NBSP，缺字时用 word joiner 保底。
   out = out.replace(new RegExp('\\b(' + MONTHS + ')[ \\t\\u00A0]+(\\d{1,2})(?![A-Za-z0-9])', 'g'),
     '$1' + joiningBind + '$2');
@@ -351,7 +358,7 @@ const ATOMIC_PATTERNS = [
   { pattern: new RegExp('\\b(?:' + MONTHS + ')[ \\t\\u00A0\\u2060]*\\d{1,2}\\b', 'g') },
   { pattern: /\b([A-Za-z][A-Za-z0-9]*)(?:\u2060)?[-\u2011](?:\u2060)?([A-Za-z0-9]+)\b/g, hyphen: true },
   { pattern: /\b\d{4}(?:\u2060)?[-\u2011](?:\u2060)?\d{2}(?:\u2060)?[-\u2011](?:\u2060)?\d{2}\b/g },
-  { pattern: /\b\d+(?:[.,]\d+)?[ \t\u00A0\u2060]*(?:%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])\b/g },
+  { pattern: new RegExp(ATOMIC_UNIT_PATTERN_SOURCE, 'g') },
 ];
 
 function isHangulSyllable(ch) {
@@ -537,7 +544,7 @@ export async function auditRenderedLineBreaks(page, {
   atomicTokens = [],
   ignoreOverflow = false,
 } = {}) {
-  const report = await page.evaluate(({ selectors, orphanRatio, lang, atomicTokens, atomicHyphenSource }) => {
+  const report = await page.evaluate(({ selectors, orphanRatio, lang, atomicTokens, atomicHyphenSource, atomicUnitSource }) => {
     const HANGUL = (ch) => {
       if (!ch) return false;
       const code = ch.codePointAt(0);
@@ -554,7 +561,7 @@ export async function auditRenderedLineBreaks(page, {
       { pattern: new RegExp('\\b(?:' + MONTHS + ')[ \\t\\u00A0\\u2060]*\\d{1,2}\\b', 'g') },
       { pattern: /\b([A-Za-z][A-Za-z0-9]*)(?:\u2060)?[-\u2011](?:\u2060)?([A-Za-z0-9]+)\b/g, hyphen: true },
       { pattern: /\b\d{4}(?:\u2060)?[-\u2011](?:\u2060)?\d{2}(?:\u2060)?[-\u2011](?:\u2060)?\d{2}\b/g },
-      { pattern: /\b\d+(?:[.,]\d+)?[ \t\u00A0\u2060]*(?:%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])\b/g },
+      { pattern: new RegExp(atomicUnitSource, 'g') },
     ];
     for (const selector of selectors) {
       const el = document.querySelector(selector);
@@ -699,7 +706,7 @@ export async function auditRenderedLineBreaks(page, {
       });
     }
     return { results, violations };
-  }, { selectors, orphanRatio, lang, atomicTokens, atomicHyphenSource: isAtomicHyphenPair.toString() });
+  }, { selectors, orphanRatio, lang, atomicTokens, atomicHyphenSource: isAtomicHyphenPair.toString(), atomicUnitSource: ATOMIC_UNIT_PATTERN_SOURCE });
   const violations = ignoreOverflow
     ? report.violations.filter((item) => item?.type !== 'overflow')
     : report.violations;

@@ -797,7 +797,7 @@ test('SC-C2 Chromium：buildVerticalCenterRules 兼容 C2 grid+margin、水平 f
     assert.ok(rules.includes('html:lang(en) #dom-text{display:flex;flex-direction:column;justify-content:center}'));
     assert.ok(rules.includes('html:lang(en) #dom-h{display:flex;flex-direction:row;align-items:center}'));
     assert.ok(rules.includes('html:lang(en) #dom-grid{display:grid;align-content:center}'));
-    assert.ok(rules.includes('html:lang(en) #dom-grid > *{margin-top:0}'));
+    assert.ok(rules.includes('html:lang(en) #dom-grid > *{grid-area:auto;margin-top:0}'));
     const { browser } = await launchChromium();
     try {
       const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
@@ -843,6 +843,47 @@ test('SC-C2 Chromium：buildVerticalCenterRules 兼容 C2 grid+margin、水平 f
       assert.equal(facts.hDirection, 'row');
       assert.ok(facts.gridDelta <= 2, 'C2 grid+margin 垂直居中误差 <=2px：' + facts.gridDelta);
       assert.equal(facts.gridChildMarginTop, '0px', '直属子节点 margin-top 被中和');
+    } finally { await browser.close(); }
+  });
+
+test('SC-C2 Chromium：C2 grid 多子节点不塌陷重叠且组合包络垂直居中',
+  { skip: skipWithoutPlaywright() }, async () => {
+    const nodeMap = new Map([
+      ['n-grid-multi', { id: 'n-grid-multi', type: 'FRAME', role: 'grp', layout: {}, parentId: 'sec' }],
+      ['gc1', { id: 'gc1', parentId: 'n-grid-multi', box: { y: 0, h: 20 } }],
+      ['gc2', { id: 'gc2', parentId: 'n-grid-multi', box: { y: 60, h: 20 } }],
+    ]);
+    const rules = buildVerticalCenterRules({
+      tag: 'en',
+      byEnd: { pc: nodeMap },
+      verticalCenterRegions: [{ nodeId: 'n-grid-multi', domId: 'grid-multi', role: 'grp', align: 'v-center' }],
+    });
+    assert.ok(rules.some((rule) => rule.includes('#grid-multi{display:grid;align-content:center;row-gap:40px}')), JSON.stringify(rules));
+    assert.ok(rules.includes('html:lang(en) #grid-multi > *{grid-area:auto;margin-top:0}'));
+    const { browser } = await launchChromium();
+    try {
+      const page = await browser.newPage({ viewport: { width: 600, height: 500 } });
+      await page.setContent(`<!doctype html><html lang="en"><head><style>
+        body{margin:0}
+        #grid-multi{width:200px;height:200px}
+        .gc{grid-area:1/1;height:20px;background:#333}
+        #gc1{margin-top:40px}
+        #gc2{margin-top:100px}
+        ${rules.join('\n')}
+      </style></head><body>
+        <div id="grid-multi"><div id="gc1" class="gc"></div><div id="gc2" class="gc"></div></div>
+      </body></html>`);
+      const facts = await page.evaluate(() => {
+        const container = document.getElementById('grid-multi').getBoundingClientRect();
+        const c1 = document.getElementById('gc1').getBoundingClientRect();
+        const c2 = document.getElementById('gc2').getBoundingClientRect();
+        const envelopeCenter = (Math.min(c1.top, c2.top) + Math.max(c1.bottom, c2.bottom)) / 2;
+        const containerCenter = (container.top + container.bottom) / 2;
+        return { c1Top: c1.top, c1Bottom: c1.bottom, c2Top: c2.top, c2Bottom: c2.bottom, envelopeCenter, containerCenter };
+      });
+      assert.ok(facts.c2Top >= facts.c1Bottom, '多子节点不得塌陷重叠：' + JSON.stringify(facts));
+      assert.ok(Math.abs(facts.envelopeCenter - facts.containerCenter) <= 2,
+        '两子节点组合包络垂直中心应与容器中心对齐：' + JSON.stringify(facts));
     } finally { await browser.close(); }
   });
 
@@ -1274,6 +1315,52 @@ test('SC-C4 Chromium：普通小写连字符词不误判 atomic-token-split，Mo
       assert.equal(modelAudit.ok, true, JSON.stringify(modelAudit.violations));
     } finally { await browser.close(); }
   });
+
+test('SC-C4 Chromium：100 % / 100\u00A0% 自动提取并检出拆行反例',
+  { skip: skipWithoutPlaywright() }, async () => {
+    const { browser } = await launchChromium();
+    try {
+      const page = await browser.newPage({ viewport: { width: 400, height: 300 } });
+      await page.setContent(`<!doctype html><html lang="en"><head><style>
+        body{margin:0;font-family:monospace;font-size:16px;line-height:24px}
+        .pct{width:200px}
+      </style></head><body>
+        <div id="pct-space" class="pct">100<br> %</div>
+        <div id="pct-nbsp" class="pct">100<br>\u00A0%</div>
+      </body></html>`);
+      const audited = await auditRenderedLineBreaks(page, {
+        selectors: ['#pct-space', '#pct-nbsp'], lang: 'en', orphanRatio: 0.01, ignoreOverflow: true,
+      });
+      for (const selector of ['#pct-space', '#pct-nbsp']) {
+        const result = audited.results.find((item) => item.selector === selector);
+        assert.ok(result, selector);
+        assert.ok(result.atomicSplits.some((item) => /^100/.test(item.token) && item.token.endsWith('%')),
+          selector + ' 应自动提取数字+%词元：' + JSON.stringify(result.atomicSplits));
+        assert.ok(audited.violations.some((item) => item.type === 'atomic-token-split' && item.selector === selector),
+          selector + ' 应检出拆行反例：' + JSON.stringify(audited.violations));
+      }
+    } finally { await browser.close(); }
+  });
+
+test('SC-C1：生产字体坐标行 buildHardSingleShortenReport 采用 fontSource 与 box.w 同口径', () => {
+  const row = {
+    id: 'prod-btn', end: 'desktop', screen: 's1', parent: 'p1', role: 'btn', slotKind: SLOT_KIND.HARD_SINGLE_LINE,
+    overflow: true, overflowW: true, overflowH: false,
+    fontSource: 32, designFontPx: 16, fontPx: 10.67, unit: 1,
+    box: { w: 120, h: 40 }, text: 'Production label text', lang: 'en',
+  };
+  const locale = { lang: 'en', tag: 'en', rows: [row], rules: new Set(), lists: { adjustments: [] } };
+  const observations = () => [{ end: 'desktop', state: 's1', rows: [{ fontLoaded: true, ...row }] }];
+  planAdjustments(locale, observations(), 0);
+  planAdjustments(locale, observations(), 1);
+  let error = null;
+  try { planAdjustments(locale, observations(), 2); } catch (caught) { error = caught; }
+  assert.ok(error && error.copyShortenList, '触底应输出结构化改短清单');
+  const item = error.copyShortenList.items.find((entry) => entry.nodeId === 'prod-btn');
+  assert.ok(item, JSON.stringify(error.copyShortenList));
+  assert.equal(item.baseFontSizePx, 32, '应优先使用 Figma 坐标 fontSource 32');
+  assert.equal(item.slotWidthPx, 120, '槽宽应与 fontSource 同属 Figma 设计 px（box.w=120）');
+});
 
 test('SC-C4：裸 TEXT variant 注入节点写韩语 keep-all 且原子词元受保护', () => {
   const plan = {
