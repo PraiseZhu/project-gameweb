@@ -710,6 +710,14 @@ const common = [
   '.menu-panel,.overlay-content,.page-footer-mount{scrollbar-width:none;overflow-x:hidden}.menu-panel::-webkit-scrollbar,.overlay-content::-webkit-scrollbar,.page-footer-mount::-webkit-scrollbar{display:none;width:0;height:0}',
   '.menu-toggle,.variant-face,.menu-panel{display:grid;position:relative;width:100%}.variant-face,.menu-panel{min-height:inherit}.module:has(>.menu-toggle){pointer-events:none}.menu-toggle,.menu-panel{pointer-events:auto}.menu-toggle{align-self:start;height:auto;padding:0;border:0;background:none}.menu-panel{position:absolute;inset:var(--menu-offset,0px) auto auto 0;z-index:40;width:var(--menu-width,100%);height:var(--menu-height,auto);max-height:var(--menu-space,var(--viewport-height,100dvh));min-height:0;padding-block-end:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain}.menu-panel[inert]{pointer-events:none}:is([data-viewport-rail],[data-viewport-side],[data-fixed],.module):is(:has(.menu-panel:not([hidden])),:has([data-menu]:not([hidden])),.has-open-menu){z-index:45}[data-selected-art]{opacity:0}[aria-selected=true] [data-selected-art]{opacity:1}.tab-indicator{position:absolute;inset:auto 0 0;border-block-end:.03rem solid currentColor;pointer-events:none}',
   '[data-carousel]{touch-action:pan-y}.overlay{position:fixed;inset:0;margin:0;width:auto;min-height:0;display:grid;place-items:center;z-index:50;animation:overlay-in var(--panel-duration) ease;background:rgba(0,0,0,.6)}.overlay-content{position:relative;display:grid;max-height:var(--viewport-height,100dvh);overflow:auto}.overlay:not(.overlay-fullscreen)>.overlay-content{pointer-events:none}.overlay:not(.overlay-fullscreen)>.overlay-content>.overlay-layout{display:grid;position:relative;isolation:isolate;width:var(--overlay-width);height:var(--overlay-height);max-width:100%;max-height:var(--viewport-height,100dvh);pointer-events:none}.overlay:not(.overlay-fullscreen)>.overlay-content>.overlay-layout>.module{grid-area:1/1}:where(.overlay:not(.overlay-fullscreen)>.overlay-content>.overlay-layout>.module:not(.overlay-backdrop)){pointer-events:auto}.sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap;border:0}[data-video-inline]{position:absolute;inset:0;z-index:2;background:#000}[data-video-inline] video{width:100%;height:100%;object-fit:contain;display:block}.status{pointer-events:none}.status:empty{display:none}.status:not(:empty){position:fixed;left:50%;transform:translateX(-50%);bottom:max(28px,calc(env(safe-area-inset-bottom,0px) + 20px));z-index:var(--status-layer);box-sizing:border-box;width:max-content;max-width:min(90vw,420px);padding:8px 18px;border-radius:999px;background:rgba(18,20,32,.92);color:var(--status-color);border:1px solid rgba(255,255,255,.24);box-shadow:0 6px 20px rgba(0,0,0,.45);font-size:clamp(14px,.16rem,20px);line-height:1.4;text-align:center;white-space:normal;overflow-wrap:anywhere}.page-footer-mount{max-height:var(--viewport-height,100dvh);overflow:auto;position:absolute;inset:auto 0 0;z-index:2}.is-footer-open [data-fixed],.is-footer-open [data-foreground]{visibility:hidden}@keyframes overlay-in{from{opacity:0}}',
+  '/* Overlay geometry (issue #389 SC-B3) */',
+  '.module.overlay:not(.overlay-fullscreen){position:fixed;inset:0;margin:0;width:auto;height:auto;min-width:0;min-height:0;max-width:none;max-height:none;display:grid;place-items:center;z-index:50}'
+    + '.overlay:not(.overlay-fullscreen){overflow:hidden}'
+    + '.overlay:not(.overlay-fullscreen):not([data-width-panel])>.overlay-content{overflow:visible;max-height:none}'
+    + '.overlay:not(.overlay-fullscreen):not([data-width-panel])>.overlay-content>.overlay-layout{max-width:none;max-height:none;zoom:min(1,calc(100vw / var(--overlay-width,100vw)),calc(var(--viewport-height,100dvh) / var(--overlay-height,100dvh)))}'
+    + '.overlay:not(.overlay-fullscreen)[data-overlay-drawer="right"]{place-items:center end}'
+    + '.overlay:not(.overlay-fullscreen)[data-overlay-drawer="right"]>.overlay-content{justify-self:end;margin-left:auto;margin-right:0;max-width:100vw}'
+    + '.overlay:not(.overlay-fullscreen)[data-overlay-drawer="right"]>.overlay-content>.overlay-layout{margin-left:auto;margin-right:0}',
   '@media (prefers-reduced-motion:reduce){:root{--screen-duration:0ms;--panel-duration:0ms;--hover-duration:0ms}}',
   '[data-dialog-close]{transform:none;flex-shrink:0}.overlay-backdrop{z-index:0;pointer-events:none}.overlay-content{position:relative;z-index:1}',
   ':root{--intro-nav-delay:320ms;--intro-crystal-delay:440ms;--intro-social-delay:480ms;--intro-slogan-delay:600ms;--intro-flash-delay:700ms;--return-slogan-delay:80ms;--return-flash-delay:180ms;--intro-chrome-duration:500ms;--intro-slogan-duration:650ms;--intro-flash-duration:200ms;--intro-crystal-duration:600ms;--intro-shift:.18rem;--intro-flash-floor:.5}',
@@ -2271,11 +2279,47 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         closeBox: cornerClose?.box ?? null,
         closeId: cornerClose ? slug(end, cornerClose.child) : null,
       } : null;
+      // issue #389 SC-B3：超宽底图（左右超出弹窗框）独立铺满视口自然裁切；
+      // 透明全舞台弹窗仅唯一右贴可见面板、或弹窗框本身右锚舞台右边，判为右侧抽屉。
+      const overlayBleedChildren = overlay && !fullOverlay && !widthPanel && frameBox?.w > 0 && frameBox?.h > 0
+        ? children.filter((child) => {
+          if (child === cornerClose?.child) return false;
+          const box = child.parentBox;
+          const art = assets.get(child.id);
+          if (!box || !art?.box) return false;
+          return box.w > frameBox.w * 1.05 && box.h >= frameBox.h * 0.45
+            && box.x < -frameBox.w * 0.05 && box.x + box.w > frameBox.w * 1.05;
+        })
+        : [];
+      const overlayBleedSet = new Set(overlayBleedChildren);
+      const panelChildren = overlay && !fullOverlay && !widthPanel && frameBox?.w > 0 && frameBox?.h > 0
+        ? children.filter((child) => child !== cornerClose?.child && !overlayBleedSet.has(child)
+          && child.role !== 'bg' && child.parentBox && child.parentBox.w > 0 && child.parentBox.h > 0)
+        : [];
+      const rightPanels = panelChildren.filter((child) => {
+        const box = child.parentBox;
+        return box.w < frameBox.w * 0.9 && box.h >= frameBox.h * 0.45
+          && Math.abs((box.x + box.w) - frameBox.w) <= Math.max(2, frameBox.w * 0.005)
+          && box.x > frameBox.w * 0.35;
+      });
+      const centeredPanel = panelChildren.some((child) => {
+        const box = child.parentBox;
+        return box.w >= frameBox.w * 0.15 && box.h >= frameBox.h * 0.15
+          && Math.abs((box.x + box.w / 2) - frameBox.w / 2) <= Math.max(4, frameBox.w * 0.06);
+      });
+      const panelRightDrawer = rightPanels.length === 1 && !centeredPanel
+        && panelChildren.every((child) => child === rightPanels[0] || child.parentBox.w * child.parentBox.h <= frameBox.w * frameBox.h * 0.08);
+      const frameRightAnchored = Boolean(stageBox?.w > 0 && frameBox?.w > 0
+        && frameBox.w < stageBox.w * 0.98
+        && Math.abs(frameBox.x + frameBox.w - stageBox.w) <= Math.max(2, stageBox.w * 0.005));
+      const drawerRight = Boolean(overlay && !fullOverlay && !widthPanel && stageBox?.w > 0 && frameBox?.w > 0
+        && (frameRightAnchored || panelRightDrawer));
       // issue #237 决办：遮罩是流程的一部分，所有弹窗打开时统一 60% 黑色遮罩（CSS .overlay），
       // 不依赖设计稿（本稿遮罩画在 ref/ 不出页）；稿上全屏遮罩层被跳过渲染，不重复叠加。
       if (fullOverlay) trace.fullscreen = true;
       if (centeredDialog) trace.centeredDialog = true;
       if (widthPanel) trace.widthPanel = widthPanel;
+      if (drawerRight) trace.drawerRight = true;
       nodesTrace.push(trace);
       let tag = node.role === 'sec' ? 'section' : node.role === 'nav' ? 'nav' : node.text ? 'p' : 'div';
       let attrs = attr('id', id) + attr('class', [node.role === 'sec' ? 'screen' : 'module', id,
@@ -2605,6 +2649,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       if (data) attrs += attr('data-node-key',instanceSource?.dataBinding && !confirmedData ? instanceSource.id : node.id);
       if (node.role === 'item') attrs += ' data-carousel-item' + attr('data-item-key', groupKey(node));
       if (overlay) attrs += ' data-overlay data-dismiss-backdrop hidden inert role="dialog" aria-modal="true" tabindex="-1"'
+        + (drawerRight ? ' data-overlay-drawer="right"' : '')
         + (!fullOverlay ? attr('data-overlay-canvas', canvasOverlay ? '1' : '0') : '')
         + attr('data-modal-key', node.id) + attr('data-modal-pair', node.name || node.label || node.id)
         + (widthPanel ? ' data-width-panel="1"' + attr('data-width-panel-art', widthPanel.artId)
@@ -2841,7 +2886,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         variantReplacedHosts.set(ref(node), null);
         inside = '';
       } else {
-        inside = renderChildren(children.filter((child) => child !== cornerClose?.child && !(fullOverlay && child.role === 'bg') && (!tab?.selectedArt || ref(child) !== ref(tab.selectedArt))));
+        inside = renderChildren(children.filter((child) => child !== cornerClose?.child && !overlayBleedSet.has(child) && !(fullOverlay && child.role === 'bg') && (!tab?.selectedArt || ref(child) !== ref(tab.selectedArt))));
       }
       const selection = selectedArt ? '<img class="art" data-selected-art alt="" data-src="' + escape(selectedArt.path) + '">'
         : tab?.selection === 'sliding-indicator' ? '<span class="tab-indicator" data-selected-art aria-hidden="true"></span>' : '';
@@ -3092,7 +3137,13 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
             fixed = classify(render(close, node, children.indexOf(close), section, projection, null, null, null, fixUnit, chain), close, 'data-dialog-close');
             skipClose.add(close.id);
           }
-          inner = fixed + '<div class="overlay-content" data-overlay-content><div class="overlay-layout">' + inner + '</div></div>';
+          const bleedHtml = overlayBleedChildren.length ? renderChildren(overlayBleedChildren) : '';
+          for (const child of overlayBleedChildren) {
+            const cid = slug(end, child);
+            layouts[end].push('.' + id + '>.' + cid + '{position:absolute;inset:0;margin:0;width:100vw;height:100dvh;z-index:0;pointer-events:none}\n'
+              + '.' + id + '>.' + cid + '>.art,.' + id + '>.' + cid + '>.cover{position:absolute;inset:0;left:0;top:0;width:100%;height:100%;max-width:none;object-fit:cover}\n');
+          }
+          inner = fixed + bleedHtml + '<div class="overlay-content" data-overlay-content><div class="overlay-layout">' + inner + '</div></div>';
           if (close) skipClose.delete(close.id);
         }
       } else if (node.role === 'ind' && children.some((child) => !available(child))) {
