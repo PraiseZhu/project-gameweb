@@ -477,6 +477,14 @@ export function enrichLocaleRowsTypography(locale, { meta = null, designContract
         }
       }
     }
+    // U+2060 为零宽格式控制符：不按 cmap 过滤，必须显式纳入主资源 declaredCoverage，
+    // 保证多轴活文字契约（browser-audit verifyVariableLiveText）不因缺 \u2060 抛错。
+    if (typeof row.text === 'string' && row.text.includes('\u2060')) {
+      const primary = row.targetFont?.resources?.[0];
+      if (primary && Array.isArray(primary.coveredChars) && !primary.coveredChars.includes('\u2060')) {
+        primary.coveredChars = [...new Set([...primary.coveredChars, '\u2060'])];
+      }
+    }
   }
   void meta;
   void designContracts;

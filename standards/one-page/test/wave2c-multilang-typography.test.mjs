@@ -12,6 +12,7 @@ import { assertBrowserObservationsClean, planAdjustments, resolveDesignContracts
 import { prepareLocale } from '../src/e-multilang/locale-html.mjs';
 import { measureLocale, verifyLocaleFontRows } from '../src/e-multilang/e-check.mjs';
 import { PACK_FILES, endFile } from '../src/handoff-check.mjs';
+import { projectLocaleMeta } from '../src/e-multilang/overlay-proof.mjs';
 import { skipWithoutPlaywright } from './helpers/env.mjs';
 import { flexFrameRules } from '../src/e-multilang/locale-flex-frames.mjs';
 import { auditCopy } from '../src/e-multilang/locale-copy-audit.mjs';
@@ -702,6 +703,54 @@ test('SC-C3 Chromium：prepareLocale → enrich 弯引号规范化同步字库�
       } finally { await context.close(); }
     } finally { await browser.close(); }
   });
+
+test('SC-C4：多轴目标字体 enrich 后主资源 coveredChars 显式含 U+2060，满足 projectLocaleMeta 活文字契约', () => {
+  const fixtureBytes = Buffer.from(readFileSync(new URL('./fixtures/fonts/e-copy-fixture.otf.base64', import.meta.url), 'utf8'), 'base64');
+  const sha = createHash('sha256').update(fixtureBytes).digest('hex');
+  const alias = 'locale-en-' + sha;
+  const rawText = 'Model-900 ×10';
+  const rawChars = [...new Set([...rawText].filter((ch) => ![10, 13, 32].includes(ch.codePointAt(0))))];
+  const expectedAxes = { wght: 400, wdth: 100 };
+  const resource = {
+    alias, family: 'One Page Fixture', postscript: 'OnePageFixture-Regular',
+    familyAliases: ['One Page Fixture'], postscriptAliases: ['OnePageFixture-Regular'],
+    primary: true, identityMode: 'multi-axis', multiAxis: true, expectedAxes,
+    coveredChars: rawChars, missingChars: [], coverageError: null,
+  };
+  const row = {
+    id: 'copy-multi', lang: 'en', tag: 'en', end: 'pc', nodeId: '1:1', role: 'copy',
+    name: 'copy/title', text: rawText, source: '原文',
+    fontGeometry: { fontWeight: 400, fontSize: 24, lineHeight: 30, fontItalic: false, letterSpacing: 0 },
+    targetFont: {
+      alias, family: 'One Page Fixture', postscript: 'OnePageFixture-Regular',
+      familyAliases: ['One Page Fixture'], postscriptAliases: ['OnePageFixture-Regular'],
+      identityMode: 'multi-axis', multiAxis: true, expectedWeight: 400, styleApplied: true,
+      expectedAxes, variationSettings: "'wght' 400, 'wdth' 100",
+      resources: [resource],
+    },
+  };
+  const locale = {
+    lang: 'en', tag: 'en',
+    files: new Map([['css/font/' + sha + '.otf', fixtureBytes]]),
+    rows: [row],
+    lists: { adjustments: [] },
+  };
+  enrichLocaleRowsTypography(locale, { meta: {}, b3: null });
+  assert.ok(row.text.includes('\u2060'), row.text);
+  assert.ok(row.targetFont.resources[0].coveredChars.includes('\u2060'), JSON.stringify(row.targetFont.resources[0].coveredChars));
+  const meta = {
+    baseLanguage: 'cn', ends: ['pc'],
+    nodes: [{ end: 'pc', nodeId: '1:1', domId: 'copy-multi', role: 'copy', module: 'sec', text: '原文' }],
+  };
+  const projected = projectLocaleMeta(meta, locale, 'en');
+  const projectedNode = projected.nodes.find((node) => node.domId === 'copy-multi');
+  assert.ok(projectedNode.text.includes('\u2060'));
+  const projectedResources = projectedNode.fontInstance.resources;
+  assert.ok(projectedResources[0].coveredChars.includes('\u2060'));
+  const declared = new Set(projectedResources.flatMap((item) => item.coveredChars));
+  const textChars = [...new Set([...projectedNode.text].filter((ch) => ![10, 13, 32].includes(ch.codePointAt(0))))];
+  assert.ok(textChars.every((ch) => declared.has(ch)), 'text 中全部非空白字符均须被 resources.coveredChars 覆盖：' + textChars.filter((ch) => !declared.has(ch)).join(''));
+});
 
 test('SC-C4 Chromium：缺 U+2011/U+00A0 时 Word Joiner 保底不拆行且 verifyLocaleFontRows 通过',
   { skip: skipWithoutPlaywright() }, async () => {
