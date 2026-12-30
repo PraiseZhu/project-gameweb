@@ -156,17 +156,29 @@ function buildHardSingleShortenReport(locale, rows) {
     const key = `${item.end ?? ''}|${item.nodeId ?? item.id ?? ''}|${item.targetLang ?? ''}`;
     itemsByKey.set(key, item);
   }
+  const checkedKeys = locale.__copyShortenCheckedKeys ??= new Set();
+  for (const item of [...(existing?.items ?? []), ...(fresh?.items ?? [])]) {
+    if (!item) continue;
+    checkedKeys.add(`${item.end ?? ''}|${item.nodeId ?? item.id ?? ''}|${item.targetLang ?? ''}`);
+  }
   const items = [...itemsByKey.values()];
   const merged = {
     schema: fresh.schema,
     floors: fresh.floors,
-    totalChecked: (existing?.totalChecked ?? 0) + fresh.totalChecked,
+    totalChecked: checkedKeys.size,
     flaggedCount: items.length,
     items,
   };
   merged.markdown = renderCopyShortenMarkdown(merged);
   locale.lists.copyShortenRecommendations = merged;
   return merged;
+}
+
+export function applyHardSingleNowrapRules(locale) {
+  for (const row of locale?.rows ?? []) {
+    if (!row || row.slotKind !== SLOT_KIND.HARD_SINGLE_LINE || row.rotated === true) continue;
+    locale.rules.add(localeSelector(locale.tag, row.id) + '{white-space:nowrap}');
+  }
 }
 
 export function planAdjustments(locale, observations, round) {
@@ -725,6 +737,8 @@ export async function runEBuild(options = {}) {
     for (const locale of locales) {
       // Wave 2-C 生产槽位/同组同尺派生，以及弯引号/原子词元预处理 + 字库覆盖同步。
       enrichLocaleRowsTypography(locale, { meta, designContracts, b3 });
+      // 非旋转硬单行行写入基线 nowrap，防止高盒按钮按 .copy pre-wrap 折成多行。
+      applyHardSingleNowrapRules(locale);
       // 韩语基线：整页 .copy 禁止词内折行（与语义换行规则双层保障）。
       if (/^(?:ko|kr)(?:-|$)/i.test(locale.tag || '')) {
         locale.rules.add('html:lang(' + locale.tag + ') .copy{word-break:keep-all;overflow-wrap:normal}');

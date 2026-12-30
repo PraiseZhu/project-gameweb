@@ -8,7 +8,7 @@ import test from 'node:test';
 import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
 import { buildCopyShortenList, COPY_SHORTEN_SCHEMA, READABLE_FONT_FLOOR_PX } from '../src/b-copy-shorten.mjs';
 import { classifyTypographySlot, fitGroup, fitGroups, localeSelector, minimumScale, SLOT_KIND } from '../src/e-multilang/locale-css-fit.mjs';
-import { assertBrowserObservationsClean, planAdjustments, resolveDesignContracts } from '../src/e-multilang/e-build.mjs';
+import { applyHardSingleNowrapRules, assertBrowserObservationsClean, planAdjustments, resolveDesignContracts } from '../src/e-multilang/e-build.mjs';
 import { prepareLocale } from '../src/e-multilang/locale-html.mjs';
 import { renderVariantFragments } from '../src/e-multilang/locale-variant-dom.mjs';
 import { planForeignNodes } from '../src/e-multilang/locale-foreign-nodes.mjs';
@@ -230,7 +230,7 @@ test('SC-C1：enrich 生产槽位派生、混合组不缩 unbounded、多轮触�
   const desc = { id: 'desc-node', name: 'desc/说明正文', role: 'copy', type: 'TEXT', parentId: 'sec', ancestorIds: ['sec'],
     layout: { layoutSizingVertical: 'HUG' }, text: { characters: '说明' } };
   const label = { id: 'label-node', name: '按钮文案', role: 'copy', type: 'TEXT', parentId: 'btn-anc', ancestorIds: ['btn-anc', 'sec'],
-    layout: {}, text: { characters: '按钮' } };
+    layout: { layoutSizingVertical: 'HUG' }, text: { characters: '按钮' } };
   const rotatedNode = { id: 'rot-node', name: '角标', role: 'copy', type: 'TEXT', parentId: 'sec', ancestorIds: ['sec'], layout: {}, rotation: 15, text: { characters: '角标' } };
   const byEnd = { pc: new Map([['sec', { id: 'sec', role: 'sec', name: 'sec' }], ['btn-anc', button], ['desc-node', desc], ['label-node', label], ['rot-node', rotatedNode]]) };
   const locale = {
@@ -249,6 +249,7 @@ test('SC-C1：enrich 生产槽位派生、混合组不缩 unbounded、多轮触�
   assert.equal(byId.get('r-desc').unboundedHeight, true);
   assert.equal(byId.get('r-label').insideBtn, true);
   assert.equal(byId.get('r-label').slotKind, SLOT_KIND.HARD_SINGLE_LINE);
+  assert.notEqual(byId.get('r-label').unboundedHeight, true, 'HARD_SINGLE_LINE 即使带 HUG 也不得设 unboundedHeight=true');
   assert.equal(byId.get('r-rot').slotKind, SLOT_KIND.HARD_SINGLE_LINE);
 
   // 经 enrich 的旋转硬单行与显式硬单行均写 nowrap；旧版无 slotKind 纯 rotated 夹具兼容 #357。
@@ -302,11 +303,15 @@ test('SC-C1：enrich 生产槽位派生、混合组不缩 unbounded、多轮触�
   assert.equal(floorLocale.lists.adjustments.at(-1).kind, 'font-scale');
   assert.ok(floorLocale.lists.copyShortenRecommendations, '触及底线即产出改短建议');
   assert.ok(floorLocale.lists.copyShortenRecommendations.items.every((item) => item.forceShortenFlag === true));
+  assert.equal(floorLocale.lists.copyShortenRecommendations.totalChecked, 1);
+  assert.equal(floorLocale.lists.copyShortenRecommendations.flaggedCount, 1);
   let floorError = null;
   try { planAdjustments(floorLocale, floorObs(), 2); } catch (caught) { floorError = caught; }
   assert.ok(floorError && floorError.copyShortenList, '下一轮仍溢出必须挂结构化改短清单');
   assert.equal(floorError.copyShortenList.schema, COPY_SHORTEN_SCHEMA);
   assert.equal(floorError.copyShortenList.items[0].actionRequired, 'human-copy-shorten');
+  assert.equal(floorError.copyShortenList.totalChecked, 1, '同一行跨两轮合并后 totalChecked 不累加');
+  assert.equal(floorError.copyShortenList.flaggedCount, 1);
   // 轮次耗尽路径同样挂载改短清单。
   const exhausted = { lang: 'en', tag: 'en', rows: [floorRow], rules: new Set(), lists: { adjustments: [] } };
   let roundError = null;
@@ -888,6 +893,39 @@ test('SC-C2 Chromium：C2 grid 多子节点不塌陷重叠且组合包络垂直�
     } finally { await browser.close(); }
   });
 
+test('SC-C1：非旋转硬单行基线写 nowrap，高盒按钮不折行', { skip: skipWithoutPlaywright() }, async () => {
+  const locale = {
+    lang: 'en', tag: 'en',
+    rows: [
+      { id: 'hard-high', slotKind: SLOT_KIND.HARD_SINGLE_LINE, rotated: false },
+      { id: 'hard-rot', slotKind: SLOT_KIND.HARD_SINGLE_LINE, rotated: true },
+    ],
+    rules: new Set(), lists: { adjustments: [] },
+  };
+  applyHardSingleNowrapRules(locale);
+  assert.ok([...locale.rules].includes('html:lang(en) #hard-high{white-space:nowrap}'));
+  assert.equal([...locale.rules].some((rule) => rule.includes('#hard-rot')), false, '旋转行不在基线规则范围');
+  const rules = [...locale.rules].join('\n');
+  const { browser } = await launchChromium();
+  try {
+    const page = await browser.newPage({ viewport: { width: 400, height: 300 } });
+    await page.setContent(`<!doctype html><html lang="en"><head><style>
+      body{margin:0;font-family:Arial,sans-serif}
+      .copy{white-space:pre-wrap;font-size:16px;line-height:24px}
+      #hard-high{width:80px;height:100px}
+      ${rules}
+    </style></head><body><div id="hard-high" class="copy">High box hard single line label</div></body></html>`);
+    const facts = await page.evaluate(() => {
+      const el = document.getElementById('hard-high');
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      return { whiteSpace: getComputedStyle(el).whiteSpace, lineCount: range.getClientRects().length };
+    });
+    assert.equal(facts.whiteSpace, 'nowrap');
+    assert.equal(facts.lineCount, 1, '高盒硬单行必须保持单行不折行：' + JSON.stringify(facts));
+  } finally { await browser.close(); }
+});
+
 test('SC-C1：双组硬单行同时触发 fitGroup 底线抛错时仍合并输出两组改短清单', () => {
   const mk = (id, parent) => ({
     id, end: 'desktop', screen: 's1', parent, role: 'btn', slotKind: SLOT_KIND.HARD_SINGLE_LINE,
@@ -1380,7 +1418,8 @@ test('SC-C4：裸 TEXT variant 注入节点写韩语 keep-all 且原子词元受
   const rendered = renderVariantFragments(plan, 'ko');
   const rule = rendered.rules.find((item) => item.includes('#v-bare{') && item.includes('word-break:'));
   assert.ok(rule && rule.includes('word-break:keep-all'), '裸 TEXT variant 注入应写韩语 keep-all：' + JSON.stringify(rendered.rules));
-  assert.ok(rendered.hosts[0].html.includes('Model\u2011900'), '裸 TEXT 注入应在写 DOM 前完成原子绑定：' + rendered.hosts[0].html);
+  assert.ok(rendered.hosts[0].html.includes('Model\u2060-\u2060900'), '裸 TEXT 注入应使用 U+2060 保底绑定：' + rendered.hosts[0].html);
+  assert.ok(!rendered.hosts[0].html.includes('Model\u2011900'), '未确认字体 cmap 时不得写入 U+2011');
   const enRendered = renderVariantFragments(plan, 'en');
   const enRule = enRendered.rules.find((item) => item.includes('#v-bare{') && item.includes('word-break:'));
   assert.ok(enRule && enRule.includes('word-break:normal'), enRule);

@@ -487,6 +487,8 @@ export function enrichLocaleRowsTypography(locale, { meta = null, designContract
       row.cardRowGroup = String(rowContainer.id) + ':' + slotName;
     }
     row.slotKind = classifyTypographySlot(row);
+    // unboundedHeight 只属于 unbounded-wrap；HARD_SINGLE_LINE 即使带 HUG / HEIGHT 也不得豁免 overflowH。
+    row.unboundedHeight = row.slotKind === SLOT_KIND.UNBOUNDED_WRAP;
 
     if (typeof row.text === 'string' && row.text) {
       const resources = Array.isArray(row.targetFont?.resources) ? row.targetFont.resources : [];

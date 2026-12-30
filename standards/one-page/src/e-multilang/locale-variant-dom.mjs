@@ -642,7 +642,7 @@ export function renderVariantFragments(plan, tag) {
         inner += '<img class="variant-injected-art" id="' + artId + '" alt="" aria-hidden="true" src="' + esc(item.imagePlan.path) + '">';
       }
       if (bareText) {
-        inner += esc(applySemanticCopyPreparation(item.text, { lang: tag }));
+        inner += esc(applySemanticCopyPreparation(item.text, { lang: tag, supportedChars: new Set() }));
       }
       for (const text of item.texts ?? []) {
         // 按钮内注入文本 nowrap（2026-12-17 Lead (c) 裁定第 6 条）；其他注入文本保持 pre-wrap。
@@ -655,7 +655,7 @@ export function renderVariantFragments(plan, tag) {
           extras.push('color:rgba(' + r255 + ',' + g255 + ',' + b255 + ',' + (text.color.a ?? 1) + ')');
         }
         rules.push(ruleFor(tag, text.domId, text.layout, extras.join(';')));
-        inner += '<span class="copy variant-injected" id="' + text.domId + '">' + esc(applySemanticCopyPreparation(text.text, { lang: tag })) + '</span>';
+        inner += '<span class="copy variant-injected" id="' + text.domId + '">' + esc(applySemanticCopyPreparation(text.text, { lang: tag, supportedChars: new Set() })) + '</span>';
       }
       html = '<' + tagName + typeAttr + ' class="module variant-injected" id="' + item.domId + '" data-variant-slot="' + slot + '"' + variantNodeAttr + linkAttr + actionAttr + '>' + inner + '</' + tagName + '>';
     }

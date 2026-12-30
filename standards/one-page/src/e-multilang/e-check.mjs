@@ -659,7 +659,7 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               // + HUG 高度合法增长，宽高溢出判定豁免；遮挡判定照常保留。
               // 无限高说明槽位（unbounded-wrap / unboundedHeight）：不按原单行固定盒高判 overflowH，
               // 保留 overflowW 与 occluded 门禁。
-              const unboundedSlot = row.slotKind === 'unbounded-wrap' || row.unboundedHeight === true;
+              const unboundedSlot = row.slotKind === 'unbounded-wrap';
               const overflowH = !row.flexAuto && !unboundedSlot && ink.height > limitH * visualUnit + 1;
               const lineHeightPx = Number.parseFloat(style.lineHeight) || fontPx * 1.2;
               const letterSpacingPx = style.letterSpacing === 'normal' ? 0 : (Number.parseFloat(style.letterSpacing) || 0);
