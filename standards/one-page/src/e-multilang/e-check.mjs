@@ -701,13 +701,14 @@ export async function measureLocale(browser, root, locale, meta, capture) {
             const scope = scopeId ? document.getElementById(scopeId) : document;
             if (!scope) return [];
             const nodes = [...scope.querySelectorAll(
-              '[data-lang-variant-node].copy, [data-foreign-lang-node].copy, .copy.variant-injected, .copy.foreign-injected, .copy.foreign-dyn')];
+              '[data-lang-variant-node], [data-foreign-lang-node], .copy.variant-injected, .copy.foreign-injected, .copy.foreign-dyn')];
             const out = [];
             const seen = new Set();
             for (const el of nodes) {
               if (!el.id || seen.has(el.id)) continue;
               if (!el.getClientRects().length || el.closest('[hidden],[inert]')) continue;
               if (scopeId && !scope.contains(el)) continue;
+              if (!(el.textContent ?? '').trim()) continue;
               seen.add(el.id);
               out.push('#' + CSS.escape(el.id));
             }

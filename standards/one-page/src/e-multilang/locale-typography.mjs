@@ -306,6 +306,12 @@ function supportsInsertedChar(supportedChars, ch) {
   return true;
 }
 
+export function isAtomicHyphenPair(left, right) {
+  return /^[A-Z]/.test(String(left ?? ''))
+    || /^\d/.test(String(right ?? ''))
+    || /^[A-Z]$/.test(String(right ?? ''));
+}
+
 export function protectAtomicTokens(text, { supportedChars = null } = {}) {
   let out = String(text ?? '');
   const allowNbHyphen = supportsInsertedChar(supportedChars, '\u2011');
@@ -318,7 +324,7 @@ export function protectAtomicTokens(text, { supportedChars = null } = {}) {
     (match, y, m, d) => y + hyphenBind + m + hyphenBind + d);
   // 型号 / 专有连字符：大写开头、数字段或单字母后缀改用不间断绑定。
   out = out.replace(/\b([A-Za-z][A-Za-z0-9]*)-([A-Za-z0-9]+)\b/g, (match, left, right) => {
-    if (/^[A-Z]/.test(left) || /^\d/.test(right) || /^[A-Z]$/.test(right)) return left + hyphenBind + right;
+    if (isAtomicHyphenPair(left, right)) return left + hyphenBind + right;
     return match;
   });
   // 乘号（含 x 10 形态）+ 数字：始终用 word joiner 绑定。
@@ -341,11 +347,11 @@ export function applySemanticCopyPreparation(text, { lang = 'en', supportedChars
 }
 
 const ATOMIC_PATTERNS = [
-  new RegExp('(?:^|[^\\p{L}\\p{N}])[\\u00D7xX][\\s\\u2060]*\\d+', 'gu'),
-  new RegExp('\\b(?:' + MONTHS + ')[ \\t\\u00A0\\u2060]*\\d{1,2}\\b', 'g'),
-  /\b[A-Za-z][A-Za-z0-9]*(?:\u2060)?[-\u2011](?:\u2060)?[A-Za-z0-9]+\b/g,
-  /\b\d{4}(?:\u2060)?[-\u2011](?:\u2060)?\d{2}(?:\u2060)?[-\u2011](?:\u2060)?\d{2}\b/g,
-  /\b\d+(?:[.,]\d+)?[ \t\u00A0\u2060]*(?:%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])\b/g,
+  { pattern: new RegExp('(?:^|[^\\p{L}\\p{N}])[\\u00D7xX][\\s\\u2060]*\\d+', 'gu') },
+  { pattern: new RegExp('\\b(?:' + MONTHS + ')[ \\t\\u00A0\\u2060]*\\d{1,2}\\b', 'g') },
+  { pattern: /\b([A-Za-z][A-Za-z0-9]*)(?:\u2060)?[-\u2011](?:\u2060)?([A-Za-z0-9]+)\b/g, hyphen: true },
+  { pattern: /\b\d{4}(?:\u2060)?[-\u2011](?:\u2060)?\d{2}(?:\u2060)?[-\u2011](?:\u2060)?\d{2}\b/g },
+  { pattern: /\b\d+(?:[.,]\d+)?[ \t\u00A0\u2060]*(?:%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])\b/g },
 ];
 
 function isHangulSyllable(ch) {
@@ -374,10 +380,12 @@ function collectAtomicTokens(text, provided) {
       from = index + token.length;
     }
   }
-  for (const pattern of ATOMIC_PATTERNS) {
+  for (const def of ATOMIC_PATTERNS) {
+    const pattern = def.pattern;
     pattern.lastIndex = 0;
     const matches = text.matchAll(pattern);
     for (const match of matches) {
+      if (def.hyphen && !isAtomicHyphenPair(match[1], match[2])) continue;
       const raw = match[0];
       const leading = /^[^\p{L}\p{N}×xX]/u.test(raw) ? 1 : 0;
       const token = raw.slice(leading).trimStart();
@@ -529,7 +537,7 @@ export async function auditRenderedLineBreaks(page, {
   atomicTokens = [],
   ignoreOverflow = false,
 } = {}) {
-  const report = await page.evaluate(({ selectors, orphanRatio, lang, atomicTokens }) => {
+  const report = await page.evaluate(({ selectors, orphanRatio, lang, atomicTokens, atomicHyphenSource }) => {
     const HANGUL = (ch) => {
       if (!ch) return false;
       const code = ch.codePointAt(0);
@@ -540,12 +548,13 @@ export async function auditRenderedLineBreaks(page, {
     const results = [];
     const violations = [];
     const MONTHS = 'Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec';
+    const atomicHyphen = (0, eval)('(' + atomicHyphenSource + ')');
     const tokenPatterns = [
-      new RegExp('(?:^|[^\\p{L}\\p{N}])[\\u00D7xX][\\s\\u2060]*\\d+', 'gu'),
-      new RegExp('\\b(?:' + MONTHS + ')[ \\t\\u00A0\\u2060]*\\d{1,2}\\b', 'g'),
-      /\b[A-Za-z][A-Za-z0-9]*(?:\u2060)?[-\u2011](?:\u2060)?[A-Za-z0-9]+\b/g,
-      /\b\d{4}(?:\u2060)?[-\u2011](?:\u2060)?\d{2}(?:\u2060)?[-\u2011](?:\u2060)?\d{2}\b/g,
-      /\b\d+(?:[.,]\d+)?[ \t\u00A0\u2060]*(?:%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])\b/g,
+      { pattern: new RegExp('(?:^|[^\\p{L}\\p{N}])[\\u00D7xX][\\s\\u2060]*\\d+', 'gu') },
+      { pattern: new RegExp('\\b(?:' + MONTHS + ')[ \\t\\u00A0\\u2060]*\\d{1,2}\\b', 'g') },
+      { pattern: /\b([A-Za-z][A-Za-z0-9]*)(?:\u2060)?[-\u2011](?:\u2060)?([A-Za-z0-9]+)\b/g, hyphen: true },
+      { pattern: /\b\d{4}(?:\u2060)?[-\u2011](?:\u2060)?\d{2}(?:\u2060)?[-\u2011](?:\u2060)?\d{2}\b/g },
+      { pattern: /\b\d+(?:[.,]\d+)?[ \t\u00A0\u2060]*(?:%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])\b/g },
     ];
     for (const selector of selectors) {
       const el = document.querySelector(selector);
@@ -649,9 +658,11 @@ export async function auditRenderedLineBreaks(page, {
           from = at + token.length;
         }
       }
-      for (const pattern of tokenPatterns) {
+      for (const def of tokenPatterns) {
+        const pattern = def.pattern;
         pattern.lastIndex = 0;
         for (const match of fullText.matchAll(pattern)) {
+          if (def.hyphen && !atomicHyphen(match[1], match[2])) continue;
           const raw = match[0];
           const leadingMatch = /^[^\p{L}\p{N}×xX]/u.exec(raw);
           const leading = leadingMatch ? leadingMatch[0].length : 0;
@@ -688,7 +699,7 @@ export async function auditRenderedLineBreaks(page, {
       });
     }
     return { results, violations };
-  }, { selectors, orphanRatio, lang, atomicTokens });
+  }, { selectors, orphanRatio, lang, atomicTokens, atomicHyphenSource: isAtomicHyphenPair.toString() });
   const violations = ignoreOverflow
     ? report.violations.filter((item) => item?.type !== 'overflow')
     : report.violations;

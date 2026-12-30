@@ -119,6 +119,26 @@ test('SC-C1：无限高槽位不缩字、硬单行禁止折行并在底线处输
       try { planAdjustments(locale, baseObs(row), round); } catch { /* 允许在步骤 3 前用尽抛出 */ }
     }
     assert.ok(!locale.lists.adjustments.some((item) => item.kind === 'font-scale'), '无限高槽位绝不触发字号缩放');
+    assert.ok(!locale.lists.adjustments.some((item) => item.kind === 'letter-spacing'), '无限高槽位绝不触发字距收紧');
+    assert.ok(![...locale.rules].some((rule) => rule.includes('letter-spacing')), '规则不得写 letter-spacing');
+    assert.ok([...locale.rules].every((rule) => rule.includes('white-space:pre-wrap') && rule.includes('height:auto')),
+      '纯 infinite 槽位只写 semantic-wrap + height:auto：' + [...locale.rules].join('|'));
+  }
+  {
+    // 有 ceiling 的纯 unbounded-wrap 组也不得 box-grow，只写 semantic-wrap + height:auto。
+    const row = {
+      id: 'desc-ceil', end: 'desktop', screen: 's1', parent: 'p1', role: 'copy',
+      slotKind: SLOT_KIND.UNBOUNDED_WRAP, overflow: true, overflowW: true, overflowH: false,
+      fontPx: 16, designFontPx: 16, fontSource: 16, unit: 1,
+      box: { w: 100, h: 40 }, ceiling: { w: 200, h: 100 }, text: 'Long description', lang: 'en',
+    };
+    const locale = { lang: 'en', tag: 'en', rows: [row], rules: new Set(), lists: { adjustments: [] } };
+    const obs = [{ end: 'desktop', state: 's1', rows: [{ fontLoaded: true, ...row }] }];
+    planAdjustments(locale, obs, 0);
+    assert.equal(locale.lists.adjustments.at(-1).kind, 'semantic-wrap');
+    assert.ok(!locale.lists.adjustments.some((item) => item.kind === 'box-grow'));
+    assert.ok(![...locale.rules].some((rule) => rule.includes('width:calc(var(--width)') || rule.includes('height:calc(var(--height)')));
+    assert.ok([...locale.rules].some((rule) => rule.includes('white-space:pre-wrap') && rule.includes('height:auto')));
   }
   {
     const row = {
@@ -263,7 +283,10 @@ test('SC-C1：enrich 生产槽位派生、混合组不缩 unbounded、多轮触�
   planAdjustments(mixed, mixedObs(), 2);
   assert.ok([...mixed.rules].some((rule) => rule.includes('#mix-standard') && rule.includes('font-size:calc(var(--font-size)')), 'standard 行可缩字');
   assert.ok(![...mixed.rules].some((rule) => rule.includes('#mix-unbounded') && rule.includes('font-size:')), 'unbounded-wrap 行绝不可被写入 font-size');
+  assert.ok(![...mixed.rules].some((rule) => rule.includes('#mix-unbounded') && rule.includes('letter-spacing')), 'unbounded-wrap 行绝不可被写入 letter-spacing');
+  assert.ok(![...mixed.rules].some((rule) => rule.includes('#mix-unbounded') && rule.includes('width:calc(var(--width)')), 'unbounded-wrap 行绝不可被写入 box-grow');
   assert.ok(!mixed.lists.adjustments.some((item) => item.kind === 'font-scale' && item.id === 'mix-unbounded'));
+  assert.ok(!mixed.lists.adjustments.some((item) => item.kind === 'letter-spacing' && item.id === 'mix-unbounded'));
 
   // 多轮触底：desktop 16px → letter-spacing → 缩至 12px 底线 → 下一轮仍溢出输出改短清单。
   const floorRow = {
@@ -1221,6 +1244,55 @@ test('SC-C4 Chromium：韩语变体/外语注入文本规则输出 keep-all，�
       assert.ok(audited.results.every((item) => item.lineCount >= 2), JSON.stringify(audited.results));
     } finally { await browser.close(); }
   });
+
+test('SC-C4 Chromium：普通小写连字符词不误判 atomic-token-split，Model-900 保持 0 拆行',
+  { skip: skipWithoutPlaywright() }, async () => {
+    const model = protectAtomicTokens('Model-900');
+    assert.equal(model, 'Model\u2011900');
+    const { browser } = await launchChromium();
+    try {
+      const page = await browser.newPage({ viewport: { width: 400, height: 300 } });
+      await page.setContent(`<!doctype html><html lang="en"><head><style>
+        body{margin:0;font-family:monospace;font-size:16px;line-height:24px}
+        #lower{width:60px;word-break:normal;overflow-wrap:normal}
+        #model{width:55px;word-break:normal;overflow-wrap:normal}
+      </style></head><body>
+        <div id="lower">one-page</div>
+        <div id="model">${model}</div>
+      </body></html>`);
+      const lower = await auditRenderedLineBreaks(page, { selectors: ['#lower'], lang: 'en', orphanRatio: 0.01 });
+      assert.ok(lower.results[0].lineCount >= 2, 'one-page 应在连字符处真实换行：' + JSON.stringify(lower.results[0].lines));
+      assert.equal(lower.results[0].atomicSplits.length, 0);
+      assert.equal(lower.violations.some((item) => item.type === 'atomic-token-split'), false, JSON.stringify(lower.violations));
+      assert.equal(lower.ok, true, JSON.stringify(lower.violations));
+
+      const modelAudit = await auditRenderedLineBreaks(page, {
+        selectors: ['#model'], lang: 'en', ignoreOverflow: true, atomicTokens: [model],
+      });
+      assert.equal(modelAudit.results[0].atomicSplits.length, 0);
+      assert.equal(modelAudit.violations.some((item) => item.type === 'atomic-token-split'), false, JSON.stringify(modelAudit.violations));
+      assert.equal(modelAudit.ok, true, JSON.stringify(modelAudit.violations));
+    } finally { await browser.close(); }
+  });
+
+test('SC-C4：裸 TEXT variant 注入节点写韩语 keep-all 且原子词元受保护', () => {
+  const plan = {
+    additions: [{
+      domId: 'v-bare', sourceId: 'S-BARE', lang: 'ko', slotId: 'slot-bare', interaction: 'none', imagePlan: null,
+      layout: { marginLeftRem: 0, marginTopRem: 0, widthRem: 1, heightRem: 0.4 },
+      texts: [],
+      text: 'Model-900 별빛이 산과 강을',
+    }],
+    kept: [], absent: [], variantLinks: {},
+  };
+  const rendered = renderVariantFragments(plan, 'ko');
+  const rule = rendered.rules.find((item) => item.includes('#v-bare{') && item.includes('word-break:'));
+  assert.ok(rule && rule.includes('word-break:keep-all'), '裸 TEXT variant 注入应写韩语 keep-all：' + JSON.stringify(rendered.rules));
+  assert.ok(rendered.hosts[0].html.includes('Model\u2011900'), '裸 TEXT 注入应在写 DOM 前完成原子绑定：' + rendered.hosts[0].html);
+  const enRendered = renderVariantFragments(plan, 'en');
+  const enRule = enRendered.rules.find((item) => item.includes('#v-bare{') && item.includes('word-break:'));
+  assert.ok(enRule && enRule.includes('word-break:normal'), enRule);
+});
 
 test('CLI：stem-width-probe 支持 --out 与 --strip-out', { skip: skipWithoutPlaywright() }, async () => {
   const dir = tmpRoot();

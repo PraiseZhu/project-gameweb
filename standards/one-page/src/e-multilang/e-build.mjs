@@ -227,6 +227,7 @@ export function planAdjustments(locale, observations, round) {
   // box-grow 变宽减行数或缩字号）。v7 实证：遮挡行进链后 box-grow 收敛、遮挡自愈、E 通过；
   // 纯溢出过滤的 v8 反致同一行永卡硬闸。纯遮挡组（组内无任何溢出行）仍由上方硬闸拦下。
   const canGrowBox = (row) => Boolean(row.ceiling && !row.flexAuto && !row.flexPushRow && !row.rotated
+    && slotOf(row) !== SLOT_KIND.UNBOUNDED_WRAP
     && ((row.ceiling.w != null && row.box?.w && row.ceiling.w > row.box.w)
       || (row.ceiling.h != null && row.box?.h && row.ceiling.h > row.box.h)));
   let deferredFloorError = null;
@@ -258,6 +259,7 @@ export function planAdjustments(locale, observations, round) {
         if (allHardSingle) return false;
         return group.some((row) => slotOf(row) === SLOT_KIND.UNBOUNDED_WRAP || !(row.overflowH && !row.currentOverflowW));
       }
+      if (which === 2) return group.some((row) => !row.flexAuto && slotOf(row) !== SLOT_KIND.UNBOUNDED_WRAP);
       if (which === 3) return group.some((row) => !row.flexAuto && slotOf(row) !== SLOT_KIND.UNBOUNDED_WRAP);
       return true;
     };
@@ -319,6 +321,7 @@ export function planAdjustments(locale, observations, round) {
       locale.lists.adjustments.push({ id:row.id, kind:'semantic-wrap', ...(unbounded ? { slotKind } : {}) });
     } else if (step === 2) for (const row of group) {
       if (row.flexAuto) continue;
+      if (slotOf(row) === SLOT_KIND.UNBOUNDED_WRAP) continue;
       // 字距按字号相对值收紧（-0.02em），不猜测成品原有 letter-spacing 变量名；
       // 视觉上是 absolute 增量收紧，设计稿字距大于 0 时净效果仍为收紧 0.02em。
       locale.rules.add(localeSelector(locale.tag, row.id) + '{letter-spacing:calc(var(--font-size) * -' + FIT_POLICY.letterSpacingStepEm + ')}');
