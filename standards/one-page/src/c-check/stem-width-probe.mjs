@@ -61,7 +61,7 @@ export async function probeStemWidth(input = {}, maybeOptions = {}) {
     try {
       const page = await context.newPage();
       await page.setContent('<!doctype html><html><head><meta charset="utf-8"><link rel="icon" href="data:,"></head><body></body></html>');
-      const raw = await page.evaluate(({ probePx, languages, glyphMap, fontStacks }) => {
+      const raw = await page.evaluate(({ probePx, languages, glyphMap, fontStacks, includeStrip }) => {
         const canvas = document.createElement('canvas');
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
         const out = [];
@@ -99,7 +99,7 @@ export async function probeStemWidth(input = {}, maybeOptions = {}) {
           out.push({ lang, glyphs, stemWidthPx: Number(median.toFixed(2)), runs: runs.length });
         }
         let stripDataUrl = null;
-        if (true) {
+        if (includeStrip) {
           const rowHeight = 120;
           const strip = document.createElement('canvas');
           strip.width = 760;
@@ -119,7 +119,7 @@ export async function probeStemWidth(input = {}, maybeOptions = {}) {
           stripDataUrl = strip.toDataURL('image/png');
         }
         return { results: out, stripDataUrl };
-      }, { probePx, languages, glyphMap: PROBE_GLYPHS, fontStacks: FONT_STACKS });
+      }, { probePx, languages, glyphMap: PROBE_GLYPHS, fontStacks: FONT_STACKS, includeStrip });
       const base = raw.results.find((item) => item.lang === baseLang) ?? raw.results[0] ?? null;
       const baseStem = base?.stemWidthPx > 0 ? base.stemWidthPx : null;
       const results = raw.results.map((item) => {
@@ -173,18 +173,18 @@ export async function main(argv = process.argv.slice(2)) {
     baseLang: values['base-lang'],
     includeStrip: Boolean(values['strip-out']),
   });
+  const printable = { ...report };
+  delete printable.stripPng;
   if (values.out) {
     const target = resolve(values.out);
     mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(target, JSON.stringify(report, null, 2) + '\n');
+    writeFileSync(target, JSON.stringify(printable, null, 2) + '\n');
   }
   if (values['strip-out'] && report.stripPng) {
     const target = resolve(values['strip-out']);
     mkdirSync(dirname(target), { recursive: true });
     writeFileSync(target, report.stripPng);
   }
-  const printable = { ...report };
-  delete printable.stripPng;
   console.log(JSON.stringify(printable, null, 2));
   return 0;
 }

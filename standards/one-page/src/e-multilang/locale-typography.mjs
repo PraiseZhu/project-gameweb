@@ -6,6 +6,7 @@ import {
   estimateCopyShrink,
   renderCopyShortenMarkdown,
 } from '../b-copy-shorten.mjs';
+import { missingGlyphs } from '../cmap.mjs';
 import {
   SLOT_KIND,
   classifyTypographySlot,
@@ -272,31 +273,46 @@ export function semanticWrapCssForLang(tag) {
 
 const MONTHS = 'Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec';
 
-export function protectAtomicTokens(text) {
+function supportsInsertedChar(supportedChars, ch) {
+  if (supportedChars == null) return true;
+  if (supportedChars instanceof Set) return supportedChars.has(ch);
+  if (Array.isArray(supportedChars)) return supportedChars.includes(ch);
+  if (typeof supportedChars === 'string') return supportedChars.includes(ch);
+  return true;
+}
+
+export function protectAtomicTokens(text, { supportedChars = null } = {}) {
   let out = String(text ?? '');
+  const allowNbHyphen = supportsInsertedChar(supportedChars, '\u2011');
+  const allowWordJoiner = supportsInsertedChar(supportedChars, '\u2060');
+  const allowNbsp = supportsInsertedChar(supportedChars, '\u00A0');
   // ISO 日期：ASCII 连字符改不间断连字符，防止 2026-12-30 被折行拆开。
-  out = out.replace(/\b(\d{4})-(\d{2})-(\d{2})\b/g, '$1\u2011$2\u2011$3');
+  if (allowNbHyphen) out = out.replace(/\b(\d{4})-(\d{2})-(\d{2})\b/g, '$1\u2011$2\u2011$3');
   // 型号 / 专有连字符：大写开头、数字段或单字母后缀改用不间断连字符。
-  out = out.replace(/\b([A-Za-z][A-Za-z0-9]*)-([A-Za-z0-9]+)\b/g, (match, left, right) => {
+  if (allowNbHyphen) out = out.replace(/\b([A-Za-z][A-Za-z0-9]*)-([A-Za-z0-9]+)\b/g, (match, left, right) => {
     if (/^[A-Z]/.test(left) || /^\d/.test(right) || /^[A-Z]$/.test(right)) return left + '\u2011' + right;
     return match;
   });
   // 乘号（含 x 10 形态）+ 数字：用 word joiner 绑定。
-  out = out.replace(/(\u00D7)\s*(\d+)/g, '$1\u2060$2');
-  out = out.replace(/(^|[^\p{L}\p{N}])([xX])\s+(\d+)/gu, (match, prefix, sign, digits) => prefix + sign + '\u2060' + digits);
+  if (allowWordJoiner) {
+    out = out.replace(/(\u00D7)\s*(\d+)/g, '$1\u2060$2');
+    out = out.replace(/(^|[^\p{L}\p{N}])([xX])\s+(\d+)/gu, (match, prefix, sign, digits) => prefix + sign + '\u2060' + digits);
+  }
   // 数字 + 单位：用 NBSP 绑定，避免数值与单位分处两行。
-  out = out.replace(
-    /(\d+(?:[.,]\d+)?)[ \t\u00A0]+(%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])(?![A-Za-z])/g,
-    '$1\u00A0$2',
-  );
-  // 英文月 + 日：NBSP 绑定。
-  out = out.replace(new RegExp('\\b(' + MONTHS + ')[ \\t\\u00A0]+(\\d{1,2})(?![A-Za-z0-9])', 'g'), '$1\u00A0$2');
+  if (allowNbsp) {
+    out = out.replace(
+      /(\d+(?:[.,]\d+)?)[ \t\u00A0]+(%|FPS|fps|GB|MB|KB|TB|ms|min|hrs?|days?|px|em|rem|pt|cm|mm|kg|km|ml|[hmsLg])(?![A-Za-z])/g,
+      '$1\u00A0$2',
+    );
+    // 英文月 + 日：NBSP 绑定。
+    out = out.replace(new RegExp('\\b(' + MONTHS + ')[ \\t\\u00A0]+(\\d{1,2})(?![A-Za-z0-9])', 'g'), '$1\u00A0$2');
+  }
   return out;
 }
 
-export function applySemanticCopyPreparation(text, { lang = 'en' } = {}) {
+export function applySemanticCopyPreparation(text, { lang = 'en', supportedChars = null } = {}) {
   const normalized = normalizeEnglishQuotesText(text, { lang });
-  return protectAtomicTokens(normalized);
+  return protectAtomicTokens(normalized, { supportedChars });
 }
 
 const ATOMIC_PATTERNS = [
@@ -346,11 +362,122 @@ function collectAtomicTokens(text, provided) {
   return tokens;
 }
 
+function fontBytesForAlias(locale, b3, alias) {
+  const sha = /^locale-[^-]+-([0-9a-f]{8,})$/.exec(String(alias ?? ''))?.[1] ?? null;
+  if (sha) {
+    if (locale?.files instanceof Map) {
+      for (const [path, bytes] of locale.files) {
+        const clean = String(path).replace(/\\/g, '/');
+        if (clean.includes('/font/' + sha + '.') || clean.startsWith('font/' + sha + '.')) return bytes;
+      }
+    }
+    for (const [key, bytes] of b3?.payloads ?? []) {
+      if (String(key).includes(sha)) return bytes;
+    }
+  }
+  return null;
+}
+
+export function enrichLocaleRowsTypography(locale, { meta = null, designContracts = null, b3 = null } = {}) {
+  if (!locale || !Array.isArray(locale.rows)) return locale;
+  const byEnd = locale.byEnd ?? {};
+  for (const row of locale.rows) {
+    if (!row || typeof row !== 'object') continue;
+    const nodeMap = byEnd[row.end];
+    const node = nodeMap?.get?.(row.nodeId) ?? null;
+    const ancestors = (node?.ancestorIds ?? []).map((id) => nodeMap?.get?.(id)).filter(Boolean);
+    const chain = [node, ...ancestors].filter(Boolean);
+    if (row.name == null) row.name = node?.name ?? ancestors.find((item) => item?.name)?.name ?? null;
+    row.layoutSizingVertical = row.layoutSizingVertical ?? node?.layout?.layoutSizingVertical ?? null;
+    if (row.rotated == null) {
+      row.rotated = Boolean(node?.rotated || (Number(node?.rotation ?? 0) % 360 !== 0));
+    }
+    row.insideBtn = row.insideBtn ?? chain.some((item) => item?.role === 'btn' || /^btn\//i.test(item?.name ?? ''));
+    const parentNode = node?.parentId ? nodeMap?.get?.(node.parentId) ?? null : ancestors[0] ?? null;
+    row.parentRole = row.parentRole ?? parentNode?.role ?? null;
+    row.unboundedHeight = row.unboundedHeight ?? (row.layoutSizingVertical === 'HUG' || node?.layout?.layoutSizingVertical === 'HUG');
+    if (row.singleLine == null) {
+      if (typeof node?.singleLine === 'boolean') row.singleLine = node.singleLine;
+      else if (node?.text?.autoResize === 'WIDTH_AND_HEIGHT') row.singleLine = true;
+      else if (row.fontGeometry?.singleLine === true && (row.fontGeometry?.autoWidth === true || row.insideBtn)) row.singleLine = true;
+      else row.singleLine = false;
+    }
+    const slotRole = (() => {
+      if (row.role && row.role !== 'copy') return String(row.role);
+      const raw = String(row.name ?? node?.name ?? '');
+      const first = raw.split(/[\/:@]/)[0].trim();
+      return first || String(row.role ?? 'copy');
+    })();
+    const endKey = String(locale.tag ?? locale.lang ?? '');
+    const switchAncestor = chain.find((item) => item?.role === 'switch' || /^switch\//i.test(item?.name ?? ''));
+    if (row.switchGroup == null && switchAncestor) {
+      row.switchGroup = [endKey, row.end ?? '', switchAncestor.id ?? switchAncestor.name, slotRole].join('|');
+    }
+    const navAncestor = chain.find((item) => item?.role === 'nav' || /^(?:nav|menu|sidebar)\//i.test(item?.name ?? ''));
+    if (row.navColumnGroup == null && navAncestor) {
+      row.navColumnGroup = [endKey, row.end ?? '', navAncestor.id ?? navAncestor.name, slotRole].join('|');
+    }
+    const horizontalAncestor = chain.find((item) => {
+      if (!item || item.id === node?.id || item.layout?.layoutMode !== 'HORIZONTAL') return false;
+      if (item.role === 'card' || /card|row|item|list|grid/i.test(item.name ?? '')) return true;
+      if (item.role && item.role !== 'grp' && item.role !== 'sec') return true;
+      if (!nodeMap?.values) return false;
+      let siblings = 0;
+      for (const candidate of nodeMap.values()) if (candidate?.parentId === item.id) siblings += 1;
+      return siblings >= 2;
+    });
+    if (row.cardRowGroup == null && horizontalAncestor) {
+      row.cardRowGroup = [endKey, row.end ?? '', horizontalAncestor.id, slotRole].join('|');
+    }
+    row.slotKind = classifyTypographySlot(row);
+
+    if (typeof row.text === 'string' && row.text) {
+      const resources = Array.isArray(row.targetFont?.resources) ? row.targetFont.resources : [];
+      const bytesList = resources.map((resource) => fontBytesForAlias(locale, b3, resource?.alias)).filter(Boolean);
+      let supportedChars = null;
+      if (bytesList.length) {
+        supportedChars = new Set();
+        for (const ch of ['\u00A0', '\u2011', '\u2060']) {
+          const covered = bytesList.some((bytes) => {
+            try { return missingGlyphs(bytes, ch).length === 0; } catch { return false; }
+          });
+          if (covered) supportedChars.add(ch);
+        }
+      }
+      const prepared = applySemanticCopyPreparation(row.text, {
+        lang: locale.tag ?? locale.lang ?? '',
+        supportedChars,
+      });
+      if (prepared !== row.text) {
+        row.text = prepared;
+        if (resources.length) {
+          const textChars = [...new Set([...String(row.text)].filter((ch) => ![10, 13, 32].includes(ch.codePointAt(0))))];
+          for (const resource of resources) {
+            if (!Array.isArray(resource?.coveredChars)) continue;
+            const bytes = fontBytesForAlias(locale, b3, resource.alias);
+            if (!bytes) continue;
+            let missing = [];
+            try { missing = missingGlyphs(bytes, textChars.join('')); } catch { continue; }
+            const missingSet = new Set(missing);
+            const merged = new Set(resource.coveredChars);
+            for (const ch of textChars) if (!missingSet.has(ch)) merged.add(ch);
+            resource.coveredChars = [...merged];
+          }
+        }
+      }
+    }
+  }
+  void meta;
+  void designContracts;
+  return locale;
+}
+
 export async function auditRenderedLineBreaks(page, {
   selectors = [],
   orphanRatio = 0.25,
   lang = '',
   atomicTokens = [],
+  ignoreOverflow = false,
 } = {}) {
   const report = await page.evaluate(({ selectors, orphanRatio, lang, atomicTokens }) => {
     const HANGUL = (ch) => {
@@ -512,7 +639,10 @@ export async function auditRenderedLineBreaks(page, {
     }
     return { results, violations };
   }, { selectors, orphanRatio, lang, atomicTokens });
-  return { ok: report.violations.length === 0, results: report.results, violations: report.violations };
+  const violations = ignoreOverflow
+    ? report.violations.filter((item) => item?.type !== 'overflow')
+    : report.violations;
+  return { ok: violations.length === 0, results: report.results, violations };
 }
 
 export function assertRenderedLineBreaksClean(reportOrPage, options) {

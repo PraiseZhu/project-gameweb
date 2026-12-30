@@ -22,8 +22,9 @@ import { localeConfig, localeHtml, localeRuntime, parseConfig, payloadJson, prep
 import { attachLocaleVariantDom, planLocaleVariantDom, toAssetExportPlans } from './locale-variant-dom.mjs';
 import { flexFrameRules } from './locale-flex-frames.mjs';
 import { assertTranslationTableContract, checkedLocale } from './locale-copy-audit.mjs';
-import { SLOT_KIND, buildSlotShortenReport, buildVerticalCenterRules, classifyTypographySlot, normalizeEnglishQuotesText, semanticWrapCssForLang } from './locale-typography.mjs';
+import { SLOT_KIND, auditGroupLockConsistency, buildSlotShortenReport, buildVerticalCenterRules, classifyTypographySlot, enrichLocaleRowsTypography, groupLockKey, readableFloorPxForEnd, semanticWrapCssForLang } from './locale-typography.mjs';
 import { READABLE_FONT_FLOOR_PX } from '../b-copy-shorten.mjs';
+import { extractDesignContracts } from '../b-design-contracts.mjs';
 import { aspectDeviation, imageScaleMode, matchesBasePixels, pruneSupersededMasters, resampleLocaleImage } from './locale-image-resample.mjs';
 import { attachForeignNodesToHtml, auditForeignObligations, foreignAssetPathMap, mergeForeignConfig, planForeignNodes, serializeConfig } from './locale-foreign-nodes.mjs';
 
@@ -93,9 +94,43 @@ export function assertBrowserObservationsClean(observations, targets) {
       for (const row of record.rows) {
         need(row?.fontLoaded === true && row?.overflow === false && row?.occluded === false,
           'E 浏览器实测存在未通过行，禁止发布：' + lang + ' ' + (record.end ?? '?') + ' ' + (record.width ?? '?') + 'x' + (record.height ?? '?') + ' ' + (record.state ?? '?') + ' ' + (row?.id ?? 'unknown'));
+        const lineBreaks = Array.isArray(row?.lineBreakViolations) ? row.lineBreakViolations : [];
+        need(!lineBreaks.length,
+          'E 浏览器实测多语断行门禁未通过，禁止发布：' + lang + ' ' + (row?.id ?? 'unknown') + ' '
+          + lineBreaks.map((item) => item.type + ':' + item.message).join('；'));
+      }
+      const locked = record.rows.filter((row) => row && groupLockKey(row) != null);
+      if (locked.length) {
+        const audit = auditGroupLockConsistency(locked);
+        need(audit.ok, 'E 浏览器实测同组同尺一致性未通过，禁止发布：' + lang + ' '
+          + audit.violations.slice(0, 6).map((item) => item.key + '/' + item.field + ' ' + item.expected + '!=' + item.actual).join('；'));
       }
     }
   }
+}
+
+function buildHardSingleShortenReport(locale, rows) {
+  const list = (rows ?? []).filter(Boolean);
+  if (!list.length) return null;
+  const report = buildSlotShortenReport({
+    rows: list.map((row) => ({
+      ...row,
+      forceShortenFlag: true,
+      baseFontSizePx: row.baseFontSizePx ?? row.fontPx ?? row.designFontPx,
+      targetText: row.targetText ?? row.text ?? row.translation ?? '',
+      sourceText: row.sourceText ?? row.source ?? '',
+      end: row.end ?? list[0].end,
+      lang: row.lang ?? locale.lang,
+      box: row.box,
+      ceiling: row.ceiling,
+    })),
+    lang: locale.lang,
+    end: list[0].end ?? 'desktop',
+    floors: READABLE_FONT_FLOOR_PX,
+  });
+  locale.lists ??= {};
+  locale.lists.copyShortenRecommendations = report;
+  return report;
 }
 
 export function planAdjustments(locale, observations, round) {
@@ -136,8 +171,20 @@ export function planAdjustments(locale, observations, round) {
     const zOrderOccluded = broken.filter((row) => row.zOrderOccluded);
     need(!zOrderOccluded.length, '外语文案被遮挡：' + zOrderOccluded.map((row) => row.id).join(', '));
   }
-  need(round < 4, '排版适配链四步用尽仍溢出（轮次耗尽）：' + broken.map((row) => row.id).join(', '));
+  if (round >= 4) {
+    const error = new Error('排版适配链四步用尽仍溢出（轮次耗尽）：' + broken.map((row) => row.id).join(', '));
+    const hardBroken = broken.filter((row) => (row?.slotKind && Object.values(SLOT_KIND).includes(row.slotKind) ? row.slotKind : classifyTypographySlot(row)) === SLOT_KIND.HARD_SINGLE_LINE);
+    if (hardBroken.length) error.copyShortenList = buildHardSingleShortenReport(locale, hardBroken);
+    throw error;
+  }
   locale.fitStep ??= new Map();
+  const slotOf = (row) => {
+    if (row?.slotKind != null && Object.values(SLOT_KIND).includes(row.slotKind)) return row.slotKind;
+    // 兼容 issue #357 旧版纯 rotated 夹具（无 slotKind / 无显式 hardSingleLine）；
+    // 经 enrichLocaleRowsTypography 或显式标为旋转角标硬单行时严格走 HARD_SINGLE_LINE。
+    if (row?.rotated === true && row?.hardSingleLine !== true && row?.insideBtn !== true) return SLOT_KIND.STANDARD;
+    return classifyTypographySlot(row);
+  };
   // 链输入含溢出行与同组遮挡行（2026-12-16 两轮实证定稿）：遮挡行的排版病灶经常真实存在
   // 但 measure 的 ceiling 放行使它不标 overflow（modal 日历说明：纵向 ceiling 按「下方无物」
   // 放宽，5 行墨迹实际压到上方按钮——静态导出没有 reflow，行数增长无处安放，唯一出路是
@@ -151,10 +198,14 @@ export function planAdjustments(locale, observations, round) {
     need(!group.some((row) => row.locked), '排版组包含手调锁定对象：' + group.map((row) => row.id).join(', '));
     // 旋转节点保持既有 issue #357 适配链（semantic-wrap → letter-spacing → font-scale）；
     // 其余行按 Wave 2-C 槽位分流。
-    const slotOf = (row) => (row.rotated ? SLOT_KIND.STANDARD : classifyTypographySlot(row));
     const slotKinds = group.map(slotOf);
     const allUnbounded = slotKinds.every((kind) => kind === SLOT_KIND.UNBOUNDED_WRAP);
     const allHardSingle = slotKinds.every((kind) => kind === SLOT_KIND.HARD_SINGLE_LINE);
+    for (const row of group) {
+      if (slotOf(row) === SLOT_KIND.HARD_SINGLE_LINE) {
+        locale.rules.add(localeSelector(locale.tag, row.id) + '{white-space:nowrap}');
+      }
+    }
     // 组内同步推进：取组里最慢的步号（已推进过的行不重复应用）。
     const steps = group.map((row) => locale.fitStep.get(row.id) ?? -1);
     let step = Math.max(...steps) + 1;
@@ -168,14 +219,18 @@ export function planAdjustments(locale, observations, round) {
       if (which === 1) {
         if (allUnbounded) return true;
         if (allHardSingle) return false;
-        return group.some((row) => !(row.overflowH && !row.currentOverflowW));
+        return group.some((row) => slotOf(row) === SLOT_KIND.UNBOUNDED_WRAP || !(row.overflowH && !row.currentOverflowW));
       }
-      if (which === 3) return !allUnbounded;
+      if (which === 3) return group.some((row) => !row.flexAuto && slotOf(row) !== SLOT_KIND.UNBOUNDED_WRAP);
       return true;
     };
-    if (allUnbounded && step === 3) step = 4; // font-scale 对无限高槽位禁用
     while (step <= 3 && !applicable(step)) step++;
-    need(step <= 3, '排版适配链四步用尽仍溢出：' + group.map((row) => row.id).join(', '));
+    if (step > 3) {
+      const error = new Error('排版适配链四步用尽仍溢出：' + group.map((row) => row.id).join(', '));
+      const hardRows = group.filter((row) => slotOf(row) === SLOT_KIND.HARD_SINGLE_LINE);
+      if (hardRows.length) error.copyShortenList = buildHardSingleShortenReport(locale, hardRows);
+      throw error;
+    }
     for (const row of group) locale.fitStep.set(row.id, step);
     if (step === 0) {
       for (const row of group) {
@@ -241,33 +296,29 @@ export function planAdjustments(locale, observations, round) {
           row.zoomRatio = zoomRatio;
         } else if (Number.isFinite(row.unit) && row.unit > 0) row.fontPx = row.fontPx / row.unit;
       }
+        const scalable = group.filter((row) => !row.flexAuto && slotOf(row) !== SLOT_KIND.UNBOUNDED_WRAP);
         let fontChanges;
         try {
-          fontChanges = fitGroup(group.filter((row) => !row.flexAuto));
+          fontChanges = fitGroup(scalable);
         } catch (error) {
           if (/底线/.test(error?.message ?? '')) {
             const hardRows = group.filter((row) => slotOf(row) === SLOT_KIND.HARD_SINGLE_LINE);
-            if (hardRows.length) {
-              const report = buildSlotShortenReport({
-                rows: group.map((row) => ({
-                  ...row,
-                  baseFontSizePx: row.baseFontSizePx ?? row.fontPx ?? row.designFontPx,
-                  targetText: row.targetText ?? row.text ?? row.translation ?? '',
-                  sourceText: row.sourceText ?? row.source ?? '',
-                  end: row.end ?? group[0].end,
-                  lang: row.lang ?? locale.lang,
-                  box: row.box,
-                  ceiling: row.ceiling,
-                })),
-                lang: locale.lang,
-                end: group[0].end,
-                floors: READABLE_FONT_FLOOR_PX,
-              });
-              locale.lists.copyShortenRecommendations = report;
-              error.copyShortenList = report;
-            }
+            if (hardRows.length) error.copyShortenList = buildHardSingleShortenReport(locale, hardRows);
           }
           throw error;
+        }
+        const rowById = new Map(group.map((row) => [row.id, row]));
+        let touchesFloor = false;
+        for (const change of fontChanges) {
+          const row = rowById.get(change.id);
+          if (!row || slotOf(row) !== SLOT_KIND.HARD_SINGLE_LINE) continue;
+          const floorPx = readableFloorPxForEnd(row.end ?? group[0].end) * (row.zoomRatio ?? 1);
+          const scaledPx = change.scale * row.fontPx;
+          if (scaledPx <= floorPx + 0.05) touchesFloor = true;
+        }
+        if (touchesFloor) {
+          const hardRows = group.filter((row) => slotOf(row) === SLOT_KIND.HARD_SINGLE_LINE);
+          if (hardRows.length) buildHardSingleShortenReport(locale, hardRows);
         }
         for (const change of fontChanges) {
         locale.rules.add(localeSelector(locale.tag, change.id) + '{font-size:calc(var(--font-size) * ' + change.scale + ')}');
@@ -457,11 +508,11 @@ function applyVariantInstanceLayouts(locale, measured, b3, meta, { eager = false
 
 const isDigestLike = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 
-function resolveDesignContracts(options, b3) {
+export function resolveDesignContracts(options, b3) {
   const fromOption = options?.designContracts ?? null;
   if (fromOption && typeof fromOption === 'object') return fromOption;
   if (typeof fromOption === 'string' && fromOption) {
-    try { return JSON.parse(readFileSync(fromOption, 'utf8')); } catch { /* 回退 B3 payload */ }
+    try { return JSON.parse(readFileSync(fromOption, 'utf8')); } catch { /* 回退 B3 payload / 库存推导 */ }
   }
   for (const [key, bytes] of b3?.payloads ?? []) {
     if (!/design-contracts\.json$/.test(String(key))) continue;
@@ -470,6 +521,21 @@ function resolveDesignContracts(options, b3) {
       const parsed = JSON.parse(text);
       if (parsed && Array.isArray(parsed.verticalCenterRegions)) return parsed;
     } catch { /* 忽略非 JSON payload */ }
+  }
+  // 最终兜底：直接从 B3 包内的双端 inventories 重新抽取设计契约（无需 handoff-check 新字段）。
+  const inventories = {};
+  const ends = Array.isArray(b3?.ends) && b3.ends.length ? b3.ends : ['pc', 'mobile'];
+  for (const end of ends) {
+    const bytes = b3?.payloads?.get?.(endFile(end));
+    if (!bytes) continue;
+    try {
+      const text = Buffer.isBuffer(bytes) ? bytes.toString('utf8') : String(bytes);
+      const parsed = JSON.parse(text);
+      if (parsed?.inventory) inventories[end] = parsed.inventory;
+    } catch { /* 跳过不可解析库存 */ }
+  }
+  if (Object.keys(inventories).length) {
+    try { return extractDesignContracts({ inventories }); } catch { /* 兜底失败则不注入 */ }
   }
   return null;
 }
@@ -605,15 +671,11 @@ export async function runEBuild(options = {}) {
     const locales = targets.map((lang) => prepareLocale({ b3, meta: { ...meta, pageRoot: join(scratch, 'page') }, lang, runtimeSource, originalCss, scopeLanguages }));
     const designContracts = resolveDesignContracts(options, b3);
     for (const locale of locales) {
+      // Wave 2-C 生产槽位/同组同尺派生，以及弯引号/原子词元预处理 + 字库覆盖同步。
+      enrichLocaleRowsTypography(locale, { meta, designContracts, b3 });
       // 韩语基线：整页 .copy 禁止词内折行（与语义换行规则双层保障）。
       if (/^(?:ko|kr)(?:-|$)/i.test(locale.tag || '')) {
         locale.rules.add('html:lang(' + locale.tag + ') .copy{word-break:keep-all;overflow-wrap:normal}');
-      }
-      // 英文弯引号规范：译文中的全角/弯引号统一为 ASCII 直引号。
-      if (/^en(?:-|$)/i.test(locale.tag || '')) {
-        for (const row of locale.rows ?? []) {
-          if (typeof row.text === 'string') row.text = normalizeEnglishQuotesText(row.text, { lang: locale.tag });
-        }
       }
       // Wave 2-H @align=v-center 设计契约：为垂直居中区域注入 flex 居中规则。
       if (Array.isArray(designContracts?.verticalCenterRegions) && designContracts.verticalCenterRegions.length) {
@@ -1177,7 +1239,7 @@ const flags = { approval:'approval', 'approval-version':'approvalVersion', 'page
   'check-version':'checkVersion', 'scope-version':'scopeVersion', 'handoff-pack':'handoffPack', 'handoff-version':'handoffVersion',
   'consumer-contract':'consumerContract', 'assets-pack':'assetsPack', 'assets-version':'assetsVersion', 'assets-sha256':'assetsSha256', 'run-dir':'runDir',
   'locale-locks':'localeLocks', 'locale-locks-sha256':'localeLocksSha256', 'previous-e':'previousE', 'previous-e-version':'previousEVersion',
-  'references':'references', 'references-sha256':'referencesSha256' };
+  'references':'references', 'references-sha256':'referencesSha256', 'design-contracts':'designContracts' };
 
 export async function main(argv) {
   try {

@@ -13,6 +13,7 @@ import { checkedLocale, localeTags } from './locale-copy-audit.mjs';
 import { verifyLocaleForeignNodes } from './locale-foreign-nodes.mjs';
 import { parseVariationSettings, sameVariationAxes, matchesPlatformFontResource } from '../font-instance.mjs';
 import { evaluateAlignDrift } from './locale-css-fit.mjs';
+import { auditRenderedLineBreaks } from './locale-typography.mjs';
 import { assertFontsReadyZeroFallback, verifyFontsReadyZeroFallback } from '../c-check/font-ready-gate.mjs';
 
 export const E_KIND = 'e-multilang';
@@ -657,7 +658,10 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               // flexAuto 行（弹窗 flex frame 内，2026-12-17 Lead (c) 裁定）：flex 自然换行
               // + HUG 高度合法增长，宽高溢出判定豁免；遮挡判定照常保留。
               const overflowH = !row.flexAuto && ink.height > limitH * visualUnit + 1;
+              const lineHeightPx = Number.parseFloat(style.lineHeight) || fontPx * 1.2;
+              const letterSpacingPx = style.letterSpacing === 'normal' ? 0 : (Number.parseFloat(style.letterSpacing) || 0);
               return [{ ...row, fontPx, unit, designFontPx, fontLoaded, occluded, computedVariation, computedFontFamily, computedFontWeight,
+                lineHeightPx, letterSpacingPx,
                 occludedRects: occlusionFacts.occludedRects, occludedOutsideRects: occlusionFacts.occludedOutsideRects,
                 visibleRects: occlusionFacts.visibleRects,
                 // 墨迹绝对位置（css px，当前视口）：对称分栏居中 pass 用墨迹中心与
@@ -678,6 +682,17 @@ export async function measureLocale(browser, root, locale, meta, capture) {
             facts[index] = { ...fact, centerBreach, alignDrift, overflowW, overflow: overflowW || fact.overflowH };
           }
           for (const fact of facts) judgeLocaleFontRow(fact, fact);
+          for (const fact of facts) {
+            if (fact.untranslated === true || fact.hidden === true) continue;
+            if (!(Number(fact.inkLines) >= 2)) continue;
+            const audited = await auditRenderedLineBreaks(page, {
+              selectors: ['#' + fact.id],
+              lang: locale.tag ?? locale.lang ?? '',
+              ignoreOverflow: true,
+            });
+            const relevant = audited.violations.filter((item) => ['orphan', 'kr-word-split', 'atomic-token-split'].includes(item.type));
+            if (relevant.length) fact.lineBreakViolations = relevant;
+          }
           const pendingFontRows = [];
           for (const fact of facts) {
             if (fact.untranslated === true) continue;

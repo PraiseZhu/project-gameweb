@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFileSync, mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { readFileSync, writeFileSync, mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,7 +8,11 @@ import test from 'node:test';
 import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
 import { buildCopyShortenList, COPY_SHORTEN_SCHEMA, READABLE_FONT_FLOOR_PX } from '../src/b-copy-shorten.mjs';
 import { classifyTypographySlot, fitGroup, fitGroups, localeSelector, minimumScale, SLOT_KIND } from '../src/e-multilang/locale-css-fit.mjs';
-import { planAdjustments } from '../src/e-multilang/e-build.mjs';
+import { assertBrowserObservationsClean, planAdjustments, resolveDesignContracts } from '../src/e-multilang/e-build.mjs';
+import { prepareLocale } from '../src/e-multilang/locale-html.mjs';
+import { measureLocale, verifyLocaleFontRows } from '../src/e-multilang/e-check.mjs';
+import { PACK_FILES, endFile } from '../src/handoff-check.mjs';
+import { skipWithoutPlaywright } from './helpers/env.mjs';
 import { flexFrameRules } from '../src/e-multilang/locale-flex-frames.mjs';
 import { auditCopy } from '../src/e-multilang/locale-copy-audit.mjs';
 import {
@@ -20,6 +25,7 @@ import {
   buildSlotShortenReport,
   buildVerticalCenterRules,
   classifyTypographySlot as classifyFromTypography,
+  enrichLocaleRowsTypography,
   groupLockKey,
   normalizeEnglishQuotes,
   normalizeEnglishQuotesText,
@@ -129,35 +135,247 @@ test('SC-C1：无限高槽位不缩字、硬单行禁止折行并在底线处输
   }
 });
 
-test('SC-C1 Chromium：无限高槽位自然换行、硬单行槽位无水平溢出',
-  async () => {
+test('SC-C1 Chromium：无限高槽位自然换行；硬单行真实溢出缩字至底线且不越界',
+  { skip: skipWithoutPlaywright() }, async () => {
+    const hardText = 'HARD_SINGLE_LINE_BUTTON_LABEL_LONG_TEXT_50_CHARS';
+    const row = {
+      id: 'hard-btn', end: 'desktop', screen: 's1', parent: 'p1', role: 'btn',
+      slotKind: SLOT_KIND.HARD_SINGLE_LINE, name: 'btn/主按钮',
+      overflow: true, overflowW: true, overflowH: false,
+      fontPx: 16, designFontPx: 16, fontSource: 16, unit: 1,
+      box: { w: 400, h: 24 }, text: hardText, source: '硬单行', lang: 'en',
+    };
+    const observation = [{ end: 'desktop', state: 's1', rows: [{ fontLoaded: true, ...row }] }];
+    const locale = { lang: 'en', tag: 'en', rows: [row], rules: new Set(), lists: { adjustments: [] } };
+    planAdjustments(locale, observation, 0);
+    assert.ok(![...locale.rules].some((rule) => rule.includes('white-space:pre-wrap')), '硬单行不得被写 pre-wrap');
+    assert.ok([...locale.rules].some((rule) => rule.includes('white-space:nowrap')), '硬单行应写 nowrap');
+    planAdjustments(locale, observation, 1);
+    assert.ok([...locale.rules].some((rule) => rule.includes('font-size:calc(var(--font-size) * 0.75)')), '缩至桌面底线 12px');
+    const rules = [...locale.rules].join('\n');
     const { browser } = await launchChromium();
     try {
-      const page = await browser.newPage();
+      const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } });
       await page.setContent(`<!doctype html><html lang="en"><head><style>
-        body{margin:0;font-family:Arial,sans-serif}
+        html{font-size:calc(100vw / 19.2)}
+        body{margin:0;font-family:monospace}
+        .copy{margin:0;white-space:pre;font-size:var(--font-size);line-height:1.5}
+        #hard-btn{--font-size:0.16rem;--width:4rem;width:400px;position:relative}
+        ${rules}
         #wrap{width:180px;font-size:16px;line-height:24px;white-space:pre-wrap;overflow-wrap:normal;word-break:normal;line-break:strict;height:auto}
-        #hard{width:140px;font-size:12px;white-space:nowrap;overflow:hidden}
       </style></head><body>
         <p id="wrap">A generic explanatory sentence wraps naturally across several lines without shrinking.</p>
-        <div id="hard">Short label</div>
+        <p id="hard-btn" class="copy">${hardText}</p>
       </body></html>`);
       const facts = await page.evaluate(() => {
         const wrap = document.getElementById('wrap');
-        const hard = document.getElementById('hard');
+        const hard = document.getElementById('hard-btn');
         const range = document.createRange();
         range.selectNodeContents(wrap);
+        const hardStyle = getComputedStyle(hard);
         return {
           wrapOverflow: wrap.scrollWidth - wrap.clientWidth,
           hardOverflow: hard.scrollWidth - hard.clientWidth,
           wrapLines: range.getClientRects().length,
+          hardFontSize: Number.parseFloat(hardStyle.fontSize),
+          hardWhiteSpace: hardStyle.whiteSpace,
         };
       });
       assert.ok(facts.wrapOverflow <= 1, '无限高槽位不得水平溢出');
-      assert.ok(facts.hardOverflow <= 1, '硬单行槽位不得水平溢出');
+      assert.ok(facts.hardOverflow <= 1, '硬单行缩字后不得水平溢出：' + JSON.stringify(facts));
       assert.ok(facts.wrapLines >= 2, '无限高槽位应自然折成多行');
+      assert.equal(facts.hardWhiteSpace, 'nowrap');
+      assert.ok(facts.hardFontSize >= 12 - 0.01, '桌面硬单行缩字不得低于 12px：' + facts.hardFontSize);
+
+      // 触底后下一轮仍溢出：必须输出结构化改短清单，不静默越界或截断。
+      let error = null;
+      try { planAdjustments(locale, observation, 2); } catch (caught) { error = caught; }
+      assert.ok(error, '触底后仍溢出应阻断');
+      assert.ok(error.copyShortenList, '阻断错误应携带 copyShortenList');
+      assert.equal(error.copyShortenList.schema, COPY_SHORTEN_SCHEMA);
+      assert.ok(error.copyShortenList.items.some((item) => item.forceShortenFlag === true));
+      assert.equal(locale.lists.copyShortenRecommendations?.schema, COPY_SHORTEN_SCHEMA);
     } finally { await browser.close(); }
   });
+
+test('SC-C1：enrich 生产槽位派生、混合组不缩 unbounded、多轮触底输出改短清单', () => {
+  const button = { id: 'btn-anc', name: 'btn/主按钮', role: 'btn', type: 'FRAME', parentId: 'sec', ancestorIds: ['sec'], layout: {} };
+  const desc = { id: 'desc-node', name: 'desc/说明正文', role: 'copy', type: 'TEXT', parentId: 'sec', ancestorIds: ['sec'],
+    layout: { layoutSizingVertical: 'HUG' }, text: { characters: '说明' } };
+  const label = { id: 'label-node', name: '按钮文案', role: 'copy', type: 'TEXT', parentId: 'btn-anc', ancestorIds: ['btn-anc', 'sec'],
+    layout: {}, text: { characters: '按钮' } };
+  const rotatedNode = { id: 'rot-node', name: '角标', role: 'copy', type: 'TEXT', parentId: 'sec', ancestorIds: ['sec'], layout: {}, rotation: 15, text: { characters: '角标' } };
+  const byEnd = { pc: new Map([['sec', { id: 'sec', role: 'sec', name: 'sec' }], ['btn-anc', button], ['desc-node', desc], ['label-node', label], ['rot-node', rotatedNode]]) };
+  const locale = {
+    lang: 'en', tag: 'en', byEnd,
+    rows: [
+      { id: 'r-desc', end: 'pc', nodeId: 'desc-node', role: 'copy', text: 'Description copy' },
+      { id: 'r-label', end: 'pc', nodeId: 'label-node', role: 'copy', text: 'Button label' },
+      { id: 'r-rot', end: 'pc', nodeId: 'rot-node', role: 'copy', text: 'Badge' },
+    ],
+    rules: new Set(), lists: { adjustments: [] },
+  };
+  enrichLocaleRowsTypography(locale, { meta: {}, designContracts: null, b3: null });
+  const byId = new Map(locale.rows.map((row) => [row.id, row]));
+  assert.equal(byId.get('r-desc').slotKind, SLOT_KIND.UNBOUNDED_WRAP);
+  assert.equal(byId.get('r-desc').layoutSizingVertical, 'HUG');
+  assert.equal(byId.get('r-desc').unboundedHeight, true);
+  assert.equal(byId.get('r-label').insideBtn, true);
+  assert.equal(byId.get('r-label').slotKind, SLOT_KIND.HARD_SINGLE_LINE);
+  assert.equal(byId.get('r-rot').slotKind, SLOT_KIND.HARD_SINGLE_LINE);
+
+  // 经 enrich 的旋转硬单行与显式硬单行均写 nowrap；旧版无 slotKind 纯 rotated 夹具兼容 #357。
+  const rotLocale = {
+    lang: 'en', tag: 'en',
+    rows: [{ id: 'rot-hard', end: 'pc', screen: 's1', parent: 'p', role: 'copy', slotKind: SLOT_KIND.HARD_SINGLE_LINE, rotated: true, overflow: true, overflowW: true, fontPx: 16, designFontPx: 16, fontSource: 16, unit: 1, box: { w: 100, h: 24 }, text: 'Badge' }],
+    rules: new Set(), lists: { adjustments: [] },
+  };
+  planAdjustments(rotLocale, [{ end: 'pc', state: 's1', rows: [{ fontLoaded: true, ...rotLocale.rows[0] }] }], 0);
+  assert.ok(![...rotLocale.rules].some((rule) => rule.includes('white-space:pre-wrap')), '硬单行旋转角标不得折行');
+  assert.ok([...rotLocale.rules].some((rule) => rule.includes('white-space:nowrap')));
+  const legacyRot = {
+    lang: 'en', tag: 'en',
+    rows: [{ id: 'rot-legacy', end: 'pc', screen: 's1', parent: 'p', role: 'copy', rotated: true, overflow: true, overflowW: true, fontPx: 16, designFontPx: 16, fontSource: 16, unit: 1, box: { w: 100, h: 24 } }],
+    rules: new Set(), lists: { adjustments: [] },
+  };
+  planAdjustments(legacyRot, [{ end: 'pc', state: 's1', rows: [{ fontLoaded: true, ...legacyRot.rows[0] }] }], 0);
+  assert.ok([...legacyRot.rules].some((rule) => rule.includes('white-space:pre-wrap')), '旧版纯 rotated 夹具保持 #357 兼容');
+
+  // 混合组：unbounded-wrap 与 standard 同组，font-scale 只作用于 standard。
+  const mixed = {
+    lang: 'en', tag: 'en',
+    rows: [
+      { id: 'mix-unbounded', end: 'desktop', screen: 's1', parent: 'p1', role: 'copy', slotKind: SLOT_KIND.UNBOUNDED_WRAP, overflow: true, overflowW: true, overflowH: false, fontPx: 16, designFontPx: 16, fontSource: 16, unit: 1, box: { w: 120, h: 40 }, text: 'Description copy' },
+      { id: 'mix-standard', end: 'desktop', screen: 's1', parent: 'p1', role: 'copy', slotKind: SLOT_KIND.STANDARD, overflow: true, overflowW: true, overflowH: false, fontPx: 16, designFontPx: 16, fontSource: 16, unit: 1, box: { w: 120, h: 40 }, text: 'Standard copy' },
+    ],
+    rules: new Set(), lists: { adjustments: [] },
+  };
+  const mixedObs = () => [{ end: 'desktop', state: 's1', rows: mixed.rows.map((row) => ({ fontLoaded: true, ...row })) }];
+  planAdjustments(mixed, mixedObs(), 0);
+  planAdjustments(mixed, mixedObs(), 1);
+  planAdjustments(mixed, mixedObs(), 2);
+  assert.ok([...mixed.rules].some((rule) => rule.includes('#mix-standard') && rule.includes('font-size:calc(var(--font-size)')), 'standard 行可缩字');
+  assert.ok(![...mixed.rules].some((rule) => rule.includes('#mix-unbounded') && rule.includes('font-size:')), 'unbounded-wrap 行绝不可被写入 font-size');
+  assert.ok(!mixed.lists.adjustments.some((item) => item.kind === 'font-scale' && item.id === 'mix-unbounded'));
+
+  // 多轮触底：desktop 16px → letter-spacing → 缩至 12px 底线 → 下一轮仍溢出输出改短清单。
+  const floorRow = {
+    id: 'btn-floor', end: 'desktop', screen: 's1', parent: 'p1', role: 'btn', slotKind: SLOT_KIND.HARD_SINGLE_LINE,
+    overflow: true, overflowW: true, overflowH: false, fontPx: 16, designFontPx: 16, fontSource: 16, unit: 1,
+    box: { w: 100, h: 24 }, text: 'A very long single-line button label beyond the floor', lang: 'en',
+  };
+  const floorLocale = { lang: 'en', tag: 'en', rows: [floorRow], rules: new Set(), lists: { adjustments: [] } };
+  const floorObs = () => [{ end: 'desktop', state: 's1', rows: [{ fontLoaded: true, ...floorRow }] }];
+  planAdjustments(floorLocale, floorObs(), 0);
+  assert.equal(floorLocale.lists.adjustments.at(-1).kind, 'letter-spacing');
+  planAdjustments(floorLocale, floorObs(), 1);
+  assert.equal(floorLocale.lists.adjustments.at(-1).kind, 'font-scale');
+  assert.ok(floorLocale.lists.copyShortenRecommendations, '触及底线即产出改短建议');
+  assert.ok(floorLocale.lists.copyShortenRecommendations.items.every((item) => item.forceShortenFlag === true));
+  let floorError = null;
+  try { planAdjustments(floorLocale, floorObs(), 2); } catch (caught) { floorError = caught; }
+  assert.ok(floorError && floorError.copyShortenList, '下一轮仍溢出必须挂结构化改短清单');
+  assert.equal(floorError.copyShortenList.schema, COPY_SHORTEN_SCHEMA);
+  assert.equal(floorError.copyShortenList.items[0].actionRequired, 'human-copy-shorten');
+  // 轮次耗尽路径同样挂载改短清单。
+  const exhausted = { lang: 'en', tag: 'en', rows: [floorRow], rules: new Set(), lists: { adjustments: [] } };
+  let roundError = null;
+  try { planAdjustments(exhausted, floorObs(), 4); } catch (caught) { roundError = caught; }
+  assert.ok(roundError && roundError.copyShortenList?.schema === COPY_SHORTEN_SCHEMA);
+});
+
+test('SC-C2：enrich 派生 switch/nav/card 组键；实测字段与一致性门禁', { skip: skipWithoutPlaywright() }, async () => {
+  const switchNode = { id: 'sw1', name: 'switch/轮播', role: 'switch', type: 'FRAME', parentId: 'sec', ancestorIds: ['sec'], layout: {} };
+  const titleNode = { id: 't1', name: '标题', role: 'copy', type: 'TEXT', parentId: 'sw1', ancestorIds: ['sw1', 'sec'], layout: {}, text: { characters: '标题' } };
+  const bodyNode = { id: 'b1', name: '正文', role: 'copy', type: 'TEXT', parentId: 'sw1', ancestorIds: ['sw1', 'sec'], layout: {}, text: { characters: '正文' } };
+  const navNode = { id: 'nav1', name: 'nav/侧栏', role: 'nav', type: 'FRAME', parentId: 'sec', ancestorIds: ['sec'], layout: {} };
+  const navItem = { id: 'ni1', name: '菜单项', role: 'copy', type: 'TEXT', parentId: 'nav1', ancestorIds: ['nav1', 'sec'], layout: {}, text: { characters: '菜单' } };
+  const card = { id: 'card1', name: 'card-row', role: 'card', type: 'FRAME', parentId: 'sec', ancestorIds: ['sec'], layout: { layoutMode: 'HORIZONTAL' } };
+  const c1 = { id: 'c1', name: 'copy/标题', role: 'copy', type: 'TEXT', parentId: 'card1', ancestorIds: ['card1', 'sec'], layout: {}, text: { characters: '甲' } };
+  const c2 = { id: 'c2', name: 'copy/标题', role: 'copy', type: 'TEXT', parentId: 'card1', ancestorIds: ['card1', 'sec'], layout: {}, text: { characters: '乙' } };
+  const map = new Map([['sec', { id: 'sec', role: 'sec', name: 'sec' }], ['sw1', switchNode], ['t1', titleNode], ['b1', bodyNode], ['nav1', navNode], ['ni1', navItem], ['card1', card], ['c1', c1], ['c2', c2]]);
+  const locale = {
+    lang: 'en', tag: 'en', byEnd: { pc: map },
+    rows: [
+      { id: 'row-title', end: 'pc', nodeId: 't1', role: 'copy', text: 'Title' },
+      { id: 'row-body', end: 'pc', nodeId: 'b1', role: 'copy', text: 'Body' },
+      { id: 'row-nav', end: 'pc', nodeId: 'ni1', role: 'copy', text: 'Menu' },
+      { id: 'row-c1', end: 'pc', nodeId: 'c1', role: 'copy', text: 'One' },
+      { id: 'row-c2', end: 'pc', nodeId: 'c2', role: 'copy', text: 'Two' },
+    ],
+    rules: new Set(), lists: { adjustments: [] },
+  };
+  enrichLocaleRowsTypography(locale, {});
+  const rows = new Map(locale.rows.map((row) => [row.id, row]));
+  assert.ok(rows.get('row-title').switchGroup);
+  assert.ok(rows.get('row-body').switchGroup);
+  assert.notEqual(rows.get('row-title').switchGroup, rows.get('row-body').switchGroup, '同 switch 不同槽角色不得混锁');
+  assert.ok(rows.get('row-nav').navColumnGroup);
+  assert.equal(rows.get('row-c1').cardRowGroup, rows.get('row-c2').cardRowGroup);
+
+  // 真实 Chromium measureLocale 输出 lineHeightPx / letterSpacingPx。
+  const dir = tmpRoot();
+  try {
+    const html = '<!doctype html><html lang="en"><head><style>'
+      + '#r1,#r2{font:16px/24px Arial,sans-serif;letter-spacing:1px;width:200px}'
+      + '</style></head><body><div data-device="pc"><section class="screen is-current" data-screen="s1" id="s1">'
+      + '<p id="r1">One</p><p id="r2">Two</p></section></div>'
+      + '<script>window.OnePageConfig={actions:{},bindings:{},social:{}};</script></body></html>';
+    writeFileSync(join(dir, 'en.html'), html);
+    const measuredLocale = {
+      lang: 'en', tag: 'en',
+      rows: [
+        { id: 'r1', end: 'pc', screen: 's1', parent: 'p', role: 'copy', untranslated: true, groupLock: 'g1', box: { w: 200, h: 24 } },
+        { id: 'r2', end: 'pc', screen: 's1', parent: 'p', role: 'copy', untranslated: true, groupLock: 'g1', box: { w: 200, h: 24 } },
+      ],
+      rules: new Set(), lists: { adjustments: [] },
+    };
+    const { browser } = await launchChromium();
+    try {
+      const measured = await verifyMeasure(browser, dir, measuredLocale);
+      const record = measured.find((item) => item.state === 's1');
+      assert.ok(record.rows.every((row) => row.lineHeightPx === 24 && Math.abs(row.letterSpacingPx - 1) < 0.01),
+        JSON.stringify(record.rows.map((row) => ({ lineHeightPx: row.lineHeightPx, letterSpacingPx: row.letterSpacingPx }))));
+      const locked = record.rows.filter((row) => groupLockKey(row));
+      assert.equal(auditGroupLockConsistency(locked).ok, true);
+      const cleanRows = record.rows.map((row) => ({
+        id: row.id, groupLock: 'g1', fontLoaded: true, overflow: false, occluded: false,
+        fontSizePx: 16, lineHeightPx: row.lineHeightPx, letterSpacingPx: row.letterSpacingPx,
+      }));
+      assert.doesNotThrow(() => assertBrowserObservationsClean({ en: [{ end: 'pc', state: 's1', rows: cleanRows }] }, ['en']));
+      const badRecord = { end: 'pc', state: 's1', rows: [{ ...cleanRows[0] }, { ...cleanRows[1], lineHeightPx: cleanRows[1].lineHeightPx + 5 }] };
+      assert.throws(() => assertBrowserObservationsClean({ en: [badRecord] }, ['en']), /同组同尺/);
+    } finally { await browser.close(); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('SC-C2：resolveDesignContracts 从 B3 inventories 兜底抽取 @align=v-center 并生成规则', () => {
+  const inventory = {
+    nodes: [{
+      id: 'vc-node', name: 'grp/说明正文@align=v-center', role: 'grp', status: 'determined', scope: 'page',
+      box: { x: 0, y: 0, w: 400, h: 300 }, ancestorIds: [], params: { align: 'v-center' },
+      verticalAlign: { mode: 'center', source: 'figma:name:@align' },
+    }],
+    relations: [],
+  };
+  const b3 = {
+    ends: ['pc'],
+    payloads: new Map([[endFile('pc'), JSON.stringify({ inventory })]]),
+  };
+  const contracts = resolveDesignContracts({}, b3);
+  assert.ok(contracts && contracts.schema === 'b-design-contracts/v1');
+  assert.ok(contracts.verticalCenterRegions.some((row) => row.nodeId === 'vc-node' && row.align === 'v-center'));
+  const rules = buildVerticalCenterRules({
+    tag: 'en',
+    verticalCenterRegions: contracts.verticalCenterRegions,
+    domIdByNodeId: new Map([['vc-node', 'dom-vc']]),
+  });
+  assert.ok(rules.includes('html:lang(en) #dom-vc{display:flex;flex-direction:column;justify-content:center}'));
+});
+
+function verifyMeasure(browser, root, locale) {
+  return measureLocale(browser, root, locale, { ends: ['pc'] });
+}
 
 test('SC-C2：同组同尺分组、垂直居中规则与装饰标题居中审计', () => {
   const row = (id, extra = {}) => ({ id, end: 'pc', screen: 's1', parent: 'p-' + id, role: 'copy', ...extra });
@@ -221,7 +439,7 @@ test('SC-C2：同组同尺分组、垂直居中规则与装饰标题居中审计
 });
 
 test('SC-C2 Chromium：装饰标题组默认垂直居中（≤2px），偏置反例被检出',
-  async () => {
+  { skip: skipWithoutPlaywright() }, async () => {
     const box = (x, y, w, h) => ({ x, y, w, h });
     const frame = {
       kind: 'horizontal-hug-row',
@@ -332,8 +550,95 @@ test('SC-C3：英文弯引号规范化、字重映射模板校验与 :lang() CSS
   assert.ok(css.every((rule) => /^html:lang\([a-zA-Z-]+\)\{/.test(rule)));
 });
 
+function makeQuoteLocaleFixture() {
+  const baseBytes = readFileSync(new URL('./fixtures/fonts/one-page-variable.otf', import.meta.url));
+  const targetBytes = Buffer.from(readFileSync(new URL('./fixtures/fonts/e-copy-fixture.otf.base64', import.meta.url), 'utf8'), 'base64');
+  const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');
+  const resource = (path, bytes, format) => ({
+    path, sha256: sha(bytes), format, source: 'test', license: 'fixture license',
+    licenseReview: { status: 'confirmed', evidence: 'fixture' }, weights: [400],
+    axes: { wght: { min: 100, max: 900 } },
+  });
+  const node = {
+    id: '1:1', name: 'copy/title', type: 'TEXT', role: 'copy', status: 'determined', scope: 'page',
+    parentId: '1:0', ancestorIds: ['1:0'],
+    box: { x: 0, y: 0, w: 200, h: 40 }, parentBox: { x: 0, y: 0, w: 200, h: 40 },
+    pageBox: { x: 0, y: 0, w: 800, h: 600 }, renderBox: { x: 0, y: 0, w: 200, h: 40 }, rotation: 0,
+    layout: { layoutSizingHorizontal: 'FIXED', layoutSizingVertical: 'FIXED' },
+    text: { characters: '原文', fontFamily: 'One Page Fixture', fontWeight: 400, fontStyle: 'Normal',
+      fontPostScriptName: 'OnePageFixture-Regular', fontSize: 40, lineHeight: 48, lineHeightPercent: 120,
+      letterSpacing: 0, autoResize: 'NONE' },
+  };
+  const inventory = { nodes: [node], relations: [], attachments: {} };
+  const fonts = {
+    faces: [{
+      key: 'One Page Fixture/400',
+      locations: [{ end: 'pc', nodeId: '1:1' }],
+      langs: { cn: { resource: 'base', digest: sha(baseBytes) }, en: { resource: 'target', digest: sha(targetBytes) } },
+    }],
+    resources: {
+      base: resource('resources/fonts/base.otf', baseBytes, 'otf'),
+      target: resource('resources/fonts/target.otf', targetBytes, 'otf'),
+    },
+  };
+  const b3 = {
+    payloads: new Map([
+      [PACK_FILES.fonts, JSON.stringify(fonts)],
+      [PACK_FILES.translations, JSON.stringify({
+        matched: [{ end: 'pc', nodeId: '1:1', characters: '原文', byLang: { en: "It's" } }],
+        pending: [],
+      })],
+      [PACK_FILES.assets, JSON.stringify({ assets: [], retained: [] })],
+      [endFile('pc'), JSON.stringify({ inventory })],
+      ['resources/fonts/base.otf', baseBytes],
+      ['resources/fonts/target.otf', targetBytes],
+    ]),
+  };
+  const meta = {
+    ends: ['pc'], baseLanguage: 'cn',
+    nodes: [{ end: 'pc', nodeId: '1:1', domId: 'copy-quote', role: 'copy', module: 'sec', text: '原文' }],
+  };
+  const locale = prepareLocale({
+    b3, meta, lang: 'en', runtimeSource: "const m={en:['OK','OK']};", originalCss: '', scopeLanguages: ['cn', 'en'],
+  });
+  return { locale, b3, meta, targetBytes };
+}
+
+test('SC-C3 Chromium：prepareLocale → enrich 弯引号规范化同步字库覆盖 → verifyLocaleFontRows 通过',
+  { skip: skipWithoutPlaywright() }, async () => {
+    const { locale, b3, meta, targetBytes } = makeQuoteLocaleFixture();
+    const row = locale.rows[0];
+    // 模拟进入 enrich 前译文尚带弯引号且新增了 ASCII 字符。
+    row.text = 'It\u2019sgood';
+    assert.ok(!row.targetFont.resources[0].coveredChars.includes('g'));
+    enrichLocaleRowsTypography(locale, { meta, b3 });
+    assert.equal(row.text, "It'sgood");
+    assert.ok(row.targetFont.resources[0].coveredChars.includes('g'));
+    assert.ok(row.targetFont.resources[0].coveredChars.includes('d'));
+    assert.equal(row.slotKind, SLOT_KIND.STANDARD);
+    const target = row.targetFont;
+    const resource = target.resources[0];
+    assert.ok(resource.alias);
+    const { browser } = await launchChromium();
+    try {
+      const context = await browser.newContext({ viewport: { width: 800, height: 600 }, serviceWorkers: 'block' });
+      try {
+        const page = await context.newPage();
+        const b64 = targetBytes.toString('base64');
+        await page.setContent(`<!doctype html><html lang="en"><head><style>
+          @font-face{font-family:${resource.alias};src:url(data:font/otf;base64,${b64}) format('opentype');font-weight:400;font-display:block}
+          #${row.id}{font-family:${resource.alias},sans-serif;font-weight:400;font-size:40px}
+        </style></head><body><p id="${row.id}">${row.text}</p></body></html>`);
+        await page.evaluate(() => document.fonts.ready.then(() => undefined));
+        const proofs = await verifyLocaleFontRows(page, context, [row]);
+        assert.equal(proofs.length, 1);
+        assert.equal(proofs[0].id, row.id);
+      } finally { await context.close(); }
+    } finally { await browser.close(); }
+  });
+
 test('SC-C3 Chromium：多语单笔画探针输出比值与推荐字重',
-  async () => {
+  { skip: skipWithoutPlaywright() }, async () => {
     const { browser } = await launchChromium();
     try {
       const report = await probeStemWidth({ browser, probePx: 80 });
@@ -351,7 +656,7 @@ test('SC-C3 Chromium：多语单笔画探针输出比值与推荐字重',
   });
 
 test('SC-C3 Chromium：font-ready-gate 真实 @font-face 通过，缺失/损坏字体回退必红',
-  async () => {
+  { skip: skipWithoutPlaywright() }, async () => {
     const fixtureBase64 = readFileSync(new URL('./fixtures/fonts/e-copy-fixture.otf.base64', import.meta.url), 'utf8').trim();
     const { browser } = await launchChromium();
     try {
@@ -368,6 +673,22 @@ test('SC-C3 Chromium：font-ready-gate 真实 @font-face 通过，缺失/损坏�
       assert.equal(okReport.ok, true, JSON.stringify(okReport.violations));
       assert.ok(okReport.results[0].fonts.every((font) => font.isCustomFont && font.glyphCount > 0));
       assert.doesNotThrow(() => assertFontsReadyZeroFallback(okReport));
+
+      // 未被使用的备用 fallback 字体保持 unloaded，不得误杀。
+      await page.setContent(`<!doctype html><html lang="en"><head><style>
+        @font-face{font-family:MainFont;src:url(data:font/otf;base64,${fixtureBase64}) format('opentype');font-weight:400;font-display:block}
+        @font-face{font-family:UnusedFallback;src:url(data:font/otf;base64,${fixtureBase64}) format('opentype');font-weight:400;font-display:block}
+        #ok2{font-family:MainFont,UnusedFallback,sans-serif;font-size:32px}
+      </style></head><body><p id="ok2">Home</p></body></html>`);
+      await page.evaluate(() => document.fonts.ready.then(() => undefined));
+      const statuses = await page.evaluate(() => [...document.fonts].map((face) => ({ family: face.family, status: face.status })));
+      assert.ok(statuses.some((face) => face.family === 'UnusedFallback' && face.status === 'unloaded'), JSON.stringify(statuses));
+      const fallbackReport = await verifyFontsReadyZeroFallback(page, {
+        selectors: ['#ok2'],
+        requiredFamilies: ['MainFont'],
+        timeoutMs: 10000,
+      });
+      assert.equal(fallbackReport.ok, true, JSON.stringify(fallbackReport.violations));
 
       await page.setContent(`<!doctype html><html lang="en"><head><style>
         @font-face{font-family:BrokenFont;src:url(data:font/otf;base64,AAAA) format('opentype');font-weight:400;font-display:block}
@@ -414,7 +735,7 @@ test('SC-C4：语义断行 CSS、不间断词元绑定与语种文案预处理',
 });
 
 test('SC-C4 Chromium：四语 2~3 行语义断行、韩语 keep-all、不间断词元与末行孤字检测',
-  async () => {
+  { skip: skipWithoutPlaywright() }, async () => {
     const { browser } = await launchChromium();
     try {
       const page = await browser.newPage();
@@ -428,7 +749,7 @@ test('SC-C4 Chromium：四语 2~3 行语义断行、韩语 keep-all、不间断�
         #orphan{width:62px;font-family:monospace}
         #kr-split{width:48px;word-break:normal;overflow-wrap:normal}
         #atomic-bad{width:58px;font-family:monospace;word-break:normal;overflow-wrap:normal}
-        #atomic-good{width:112px;font-family:monospace;word-break:normal;overflow-wrap:normal}
+        #atomic-good{width:180px;font-family:monospace;word-break:normal;overflow-wrap:normal}
         #zh-punct{width:52px;line-break:strict}
       </style></head><body>
         <div id="zh" class="box">星光照耀山谷河流草原</div>
@@ -438,7 +759,7 @@ test('SC-C4 Chromium：四语 2~3 行语义断行、韩语 keep-all、不间断�
         <div id="orphan" class="box">MMMMMM B</div>
         <div id="kr-split" class="box">가나다라마바사</div>
         <div id="atomic-bad" class="box">Model-900</div>
-        <div id="atomic-good" class="box">intro Model\u2011900</div>
+        <div id="atomic-good" class="box"></div>
         <div id="zh-punct" class="box">你好，世界。测试</div>
       </body></html>`);
 
@@ -470,8 +791,14 @@ test('SC-C4 Chromium：四语 2~3 行语义断行、韩语 keep-all、不间断�
       assert.equal(atomicBad.ok, false);
       assert.ok(atomicBad.violations.some((item) => item.type === 'atomic-token-split'), JSON.stringify(atomicBad));
 
+      const preparedAtomic = applySemanticCopyPreparation('intro ×10 Model-900 Jan 14', { lang: 'en' });
+      const atomicTokens = ['×10', 'Model-900', 'Jan 14'].map((token) => protectAtomicTokens(token));
+      assert.ok(preparedAtomic.includes('×\u206010'));
+      assert.ok(preparedAtomic.includes('Model\u2011900'));
+      assert.ok(preparedAtomic.includes('Jan\u00A014'));
+      await page.evaluate((text) => { document.getElementById('atomic-good').textContent = text; }, preparedAtomic);
       const atomicGood = await auditRenderedLineBreaks(page, {
-        selectors: ['#atomic-good'], lang: 'en', atomicTokens: ['Model\u2011900'],
+        selectors: ['#atomic-good'], lang: 'en', orphanRatio: 0.01, atomicTokens,
       });
       assert.equal(atomicGood.ok, true, JSON.stringify(atomicGood.violations));
       assert.equal(atomicGood.results[0].atomicSplits.length, 0);
@@ -483,7 +810,7 @@ test('SC-C4 Chromium：四语 2~3 行语义断行、韩语 keep-all、不间断�
     } finally { await browser.close(); }
   });
 
-test('CLI：stem-width-probe 支持 --out 与 --strip-out', async () => {
+test('CLI：stem-width-probe 支持 --out 与 --strip-out', { skip: skipWithoutPlaywright() }, async () => {
   const dir = tmpRoot();
   try {
     const out = join(dir, 'probe.json');
@@ -501,6 +828,7 @@ test('CLI：stem-width-probe 支持 --out 与 --strip-out', async () => {
     assert.ok(existsSync(strip));
     const parsed = JSON.parse(readFileSync(out, 'utf8'));
     assert.equal(parsed.results.length, 5);
+    assert.equal(Object.hasOwn(parsed, 'stripPng'), false, '--out JSON 不得夹带 stripPng Buffer');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

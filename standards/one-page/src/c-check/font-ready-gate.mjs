@@ -54,18 +54,22 @@ export async function verifyFontsReadyZeroFallback(page, {
     const specs = [];
     for (const family of requiredFamilies) {
       const clean = String(family ?? '').replace(/["']/g, '').trim().toLowerCase();
-      if (clean) specs.push({ family: clean, weight: null, style: null });
+      if (clean) specs.push({ family: clean, weight: null, style: null, primary: false });
     }
     const missingSelectors = [];
+    const selectorSpecs = [];
     for (const selector of selectors) {
       const el = document.querySelector(selector);
       if (!el) { missingSelectors.push(selector); continue; }
       const style = getComputedStyle(el);
       const weight = Number.parseFloat(style.fontWeight);
       const fontStyle = style.fontStyle || 'normal';
-      for (const token of String(style.fontFamily || '').split(',')) {
-        const clean = token.replace(/["']/g, '').trim().toLowerCase();
-        if (clean) specs.push({ family: clean, weight: Number.isFinite(weight) ? weight : null, style: fontStyle });
+      const tokens = String(style.fontFamily || '').split(',')
+        .map((token) => token.replace(/["']/g, '').trim().toLowerCase())
+        .filter(Boolean);
+      selectorSpecs.push({ selector, primaryFamily: tokens[0] ?? null, weight: Number.isFinite(weight) ? weight : null, style: fontStyle });
+      for (const family of tokens) {
+        specs.push({ family, weight: Number.isFinite(weight) ? weight : null, style: fontStyle, primary: false });
       }
     }
     const weightMatches = (descriptor, weight) => {
@@ -84,30 +88,45 @@ export async function verifyFontsReadyZeroFallback(page, {
         && weightMatches(face.weight, spec.weight)
         && (!spec.style || spec.style === style);
     };
-    const relevant = [...document.fonts].filter((face) => specs.some((spec) => faceMatchesSpec(face, spec)));
-    const faces = relevant.map((face, index) => ({ index, family: face.family, status: face.status, weight: face.weight, style: face.style }));
-    const bad = faces.filter((face) => {
-      if (face.status === 'loaded') return false;
-      if (face.status === 'error') return true;
-      // 同一族在同一声明样式/字重区间下已有已加载条目时，其余未使用声明不算回退。
-      const source = relevant[face.index];
-      const matchedSpecs = specs.filter((spec) => faceMatchesSpec(source, spec));
-      return !relevant.some((other, otherIndex) => otherIndex !== face.index
-        && other.status === 'loaded'
-        && matchedSpecs.some((spec) => faceMatchesSpec(other, spec)));
-    });
-    return { faces, bad, missingSelectors, specs };
+    const relevantFaces = [...document.fonts].filter((face) => specs.some((spec) => faceMatchesSpec(face, spec)));
+    const faces = relevantFaces.map((face) => ({ family: face.family, status: face.status, weight: face.weight, style: face.style }));
+    const errorFaces = faces.filter((face) => face.status === 'error');
+    const mainMissing = [];
+    for (const info of selectorSpecs) {
+      if (!info.primaryFamily) continue;
+      const declared = [...document.fonts].filter((face) => {
+        const family = String(face.family ?? '').replace(/["']/g, '').trim().toLowerCase();
+        return family === info.primaryFamily
+          && weightMatches(face.weight, info.weight)
+          && String(face.style || 'normal') === info.style;
+      });
+      if (!declared.length) continue;
+      if (!declared.some((face) => face.status === 'loaded')) {
+        mainMissing.push({ selector: info.selector, family: info.primaryFamily,
+          statuses: declared.map((face) => face.status) });
+      }
+    }
+    return { faces, errorFaces, mainMissing, missingSelectors };
   }, { selectors: resolvedSelectors, requiredFamilies });
 
   for (const selector of faceStatus.missingSelectors) {
     violations.push({ type: 'selector-missing', selector, message: '字体门禁找不到节点：' + selector });
   }
-  for (const face of faceStatus.bad) {
+  for (const face of faceStatus.errorFaces) {
     violations.push({
-      type: 'font-face-not-loaded',
+      type: 'font-face-error',
       family: face.family,
       status: face.status,
-      message: '字体未就绪或加载失败：' + face.family + ' (' + face.status + ')',
+      message: '字体加载失败：' + face.family + ' (' + face.status + ')',
+    });
+  }
+  for (const info of faceStatus.mainMissing) {
+    violations.push({
+      type: 'main-family-not-loaded',
+      selector: info.selector,
+      family: info.family,
+      statuses: info.statuses,
+      message: '节点主字族未就绪：' + info.selector + ' → ' + info.family + ' (' + info.statuses.join(',') + ')',
     });
   }
   const required = new Set(requiredFamilies.map(normalizeFamily).filter(Boolean));
