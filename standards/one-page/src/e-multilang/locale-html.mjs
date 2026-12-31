@@ -946,6 +946,11 @@ export async function localeHtml(page, source, { tag, lang, rows, images, exclud
       for (const node of nodes) {
         if (!image.replacement) node.setAttribute('data-untranslated-image', '');
         for (const art of node.querySelectorAll(':scope > img, :scope > noscript > img')) {
+          if (image.replacement) art.setAttribute('data-locale-image', 'replaced');
+          else {
+            art.setAttribute('data-locale-image', 'missing');
+            art.setAttribute('data-untranslated-image', '');
+          }
           for (const attribute of ['data-src','src']) if (art.getAttribute(attribute) === image.asset) {
             if (image.replacement) art.setAttribute(attribute, image.replacement);
             else art.removeAttribute(attribute);

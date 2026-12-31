@@ -25,6 +25,25 @@ export const equal = (left, right) => canonicalJson(left) === canonicalJson(righ
 export const need = (condition, message) => { if (!condition) throw new Error(message); };
 export const readJson = (root, path) => JSON.parse(readRegular(root, path));
 
+/** gw #10 外语图可见性判定（纯函数）：缺图占位、未加载、空源、零尺寸任一即失败；隐藏项放行。
+ * previewMissing=true 仅用于构建预览：且只豁免精确登记的缺图占位（untranslatedImage），
+ * 其他坏图（未加载、空源、零尺寸）照旧拦下。 */
+export function judgeLocaleImages(facts = []) {
+  const failures = [];
+  for (const fact of facts ?? []) {
+    if (!fact || !fact.visible) continue;
+    const id = fact.id ?? 'img';
+    if (fact.untranslatedImage) {
+      if (fact.previewMissing === true) continue;
+      failures.push({ id, reason: '外语图缺切图占位' });
+    }
+    else if (!fact.src) failures.push({ id, reason: '外语图缺图片地址' });
+    else if (!fact.loaded) failures.push({ id, reason: '外语图未加载或解码失败' });
+    else if (!(fact.width > 0 && fact.height > 0)) failures.push({ id, reason: '外语图渲染尺寸为零' });
+  }
+  return { ok: failures.length === 0, failures };
+}
+
 // issue #251 后续批：外语分流弹窗像素核验义务的读取与校验。
 // C3 报告体 deferredOverlayProofs 是机器可核的义务清单（C3 已完成结构核验，像素核验移交 E）。
 // 老版 C3 报告没有该字段——向后兼容视为无义务；字段一旦存在必须逐行合式。
@@ -516,7 +535,7 @@ export function judgeLocaleFontRow(row, fact) {
   return { ok: true, actualAxes, firstFamily };
 }
 
-export async function measureLocale(browser, root, locale, meta, capture) {
+export async function measureLocale(browser, root, locale, meta, capture, options = {}) {
   const server = createSafeStaticServer(root);
   const origin = await server.listen();
   const results = [];
@@ -549,10 +568,53 @@ export async function measureLocale(browser, root, locale, meta, capture) {
         }
         const measure = async (state, scopeId = null) => {
           await page.evaluate(() => document.fonts.ready.then(() => undefined));
-          const facts = await page.evaluate(({ rows, scopeId }) => {
+          const { facts, localeImages } = await page.evaluate(({ rows, scopeId }) => {
             const scope = scopeId ? document.getElementById(scopeId) : null;
-            if (scopeId && !scope) return [];
-            return rows.flatMap((row) => {
+            if (scopeId && !scope) return { facts: [], localeImages: [] };
+            const imageFacts = [...document.querySelectorAll('img[data-locale-image], img[data-untranslated-image]')]
+              .filter((el) => !scope || scope.contains(el))
+              .map((el) => {
+                const style = getComputedStyle(el);
+                const hiddenAncestor = Boolean(el.closest('[hidden],[inert]'));
+                const rect = el.getBoundingClientRect();
+                const ownVisible = Boolean(el.getClientRects().length && !hiddenAncestor
+                  && style.display !== 'none' && style.visibility !== 'hidden' && style.visibility !== 'collapse' && Number(style.opacity) > 0);
+                // gw #10 B1：locale-html 对缺切图占位删掉 src 后，生成页 `.is-enhanced img:not([src]){visibility:hidden}`
+                // 会把 img 自身藏成 visibility:hidden；只要宿主容器真的可见，这张“可见宿主上的缺图”
+                // 仍必须参与核验（与 overlay-proof 底页沉降同口径）。宿主真隐藏时不计入，放行。
+                const placeholder = el.hasAttribute('data-untranslated-image') && !el.hasAttribute('src') && !el.getAttribute('data-src');
+                const missingSlot = el.getAttribute('data-locale-image') === 'missing' || placeholder;
+                // gw #10 PR432 B2：replaced 图带 src 时走原有正常加载/已加载判定（不扩修原 P2）；
+                // 永久无 src（只有 data-src 或两者都无）会被 `.is-enhanced img:not([src])` 藏起来，
+                // 只要宿主可见就仍参与核验；真隐藏宿主放行。
+                const replacedPermanent = el.getAttribute('data-locale-image') === 'replaced' && !el.getAttribute('src');
+                const hostFallback = missingSlot || replacedPermanent;
+                const hostVisible = (() => {
+                  if (!hostFallback || style.display === 'none' || Number(style.opacity) <= 0) return false;
+                  const host = el.parentElement;
+                  if (!host) return false;
+                  for (let cur = host; cur; cur = cur.parentElement) {
+                    if (cur.hidden || cur.inert) return false;
+                    const s = getComputedStyle(cur);
+                    if (s.display === 'none' || s.visibility === 'hidden' || s.visibility === 'collapse' || Number(s.opacity) <= 0) return false;
+                  }
+                  return Boolean(host.getClientRects().length);
+                })();
+                const visible = Boolean(ownVisible || hostVisible);
+                const box = visible ? rect : { width: 0, height: 0 };
+                return {
+                  id: el.id || el.getAttribute('src') || el.getAttribute('data-src') || 'img',
+                  anchorId: el.closest('[id]')?.id ?? el.id ?? '',
+                  placeholder,
+                  untranslatedImage: el.hasAttribute('data-untranslated-image'),
+                  loaded: Boolean(el.complete && el.naturalWidth > 0),
+                  width: box.width,
+                  height: box.height,
+                  visible,
+                  src: el.getAttribute('src') || el.currentSrc || el.getAttribute('data-src') || ''
+                };
+              });
+            const rowsOut = rows.flatMap((row) => {
               const item = document.getElementById(row.id);
               if (!item || (scope && !scope.contains(item)) || !item.getClientRects().length || item.closest('[hidden],[inert]')) return [];
               // cover 裁切模型（2026-12-13 用户决定）：PC 恒宽缩放，扁视口下首屏底部按比例
@@ -699,7 +761,17 @@ export async function measureLocale(browser, root, locale, meta, capture) {
                 inkLeft: ink.left, inkRight: ink.right, inkWidth: ink.width, inkTop: ink.top, inkHeight: ink.height, inkLines: range.getClientRects().length,
                 overflowH, __alignGeom: { boxX: box.x, boxWidth: box.width, visualUnit, baseOverflowW, scrollOverflowW } }];
             });
+            return { facts: rowsOut, localeImages: imageFacts };
           }, { rows: locale.rows.filter((row) => row.end === end), scopeId });
+          const imageVerdict = judgeLocaleImages(localeImages.map((fact) => {
+            // 仅构建预览：精确匹配当前端已登记 missingImages 的 domId（锚点 id）且页面确为缺图占位时，
+            // 才标 previewMissing 保留提示；measureLocale 默认（未传 options）始终严格拒绝。
+            const registered = fact.placeholder === true && fact.visible && fact.untranslatedImage
+              && (options.previewMissingImages ?? []).some((row) => row && row.end === end && typeof row.id === 'string'
+                && row.id.length > 0 && row.id === fact.anchorId);
+            return registered ? { ...fact, previewMissing: true } : fact;
+          }));
+          need(imageVerdict.ok, '外语图不可见或未加载：' + JSON.stringify(imageVerdict.failures));
           for (const [index, raw] of facts.entries()) {
             const { __alignGeom: geom, ...fact } = raw;
             const { centerBreach, alignDrift } = evaluateAlignDrift({
