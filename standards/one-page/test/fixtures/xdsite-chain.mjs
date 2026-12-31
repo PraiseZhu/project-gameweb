@@ -203,6 +203,17 @@ export async function verifyXdsiteChain(options,root) {
   const blocked = await reviewPreview(locked,deliveryInputs,transport('/qa-preview/'));
   assert.equal(blocked.previewAllowed,false);
   assert.equal(blocked.previewUrl,undefined);
+  const otherConfig = JSON.parse(readFileSync(join(second.roundDir,'assets/qa-preview/config.json'),'utf8'));
+  const currentConfig = JSON.parse(readFileSync(join(first.roundDir,'assets/qa-preview/config.json'),'utf8'));
+  for (const config of [otherConfig,{ ...currentConfig,languages:['cn'] }]) {
+    const stale = await reviewPreview(locked,deliveryInputs,{
+      fetchImpl:(url,init) => new URL(url).pathname === '/qa-preview/config.json'
+        ? Response.json(config) : transport().fetchImpl(url,init),
+    });
+    assert.equal(stale.previewAllowed,false,'wrong deployment config');
+    assert.equal(stale.previewUrl,undefined);
+    assert.ok(stale.failures.some(row => row.kind === 'qa-config'));
+  }
   const recovered = await reviewPreview(locked,deliveryInputs,transport());
   assert.equal(recovered.commentRead,'passed',recovered.message);
   assert.equal(recovered.commentWrite,'unverified');
@@ -240,6 +251,21 @@ export async function verifyXdsiteChain(options,root) {
     const shared = new URL(await page.evaluate(() => navigator.clipboard.readText()));
     assert.equal(shared.origin+shared.pathname+shared.search,origin + '/qa-preview/?v=' + first.manifestSha256.slice(0,12));
     assert.equal(new URLSearchParams(shared.hash.slice(1)).get('screen'),secondScreen);
+    const fresh = await browser.newContext({ viewport:{ width:1450,height:900 },reducedMotion:'reduce' });
+    try {
+      await fresh.route('**/*',route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
+      const opened = await fresh.newPage();
+      for (const reload of [false,true]) {
+        const configResponse = opened.waitForResponse(res => new URL(res.url()).pathname === '/qa-preview/config.json');
+        if (reload) await opened.reload();
+        else await opened.goto(shared.href);
+        assert.equal((await (await configResponse).json()).siteRound,plan.round);
+        await opened.frameLocator('#product').locator('html[lang=en] #' + secondScreen + '.is-current').waitFor({ state:'visible' });
+        for (const selector of ['#languages','#devices','#states']) {
+          assert.equal(await opened.locator(selector).inputValue(),await page.locator(selector).inputValue(),selector);
+        }
+      }
+    } finally { await fresh.close(); }
     assert.equal(await page.locator('#simulation').isVisible(),false);
     await page.locator('#comment').fill('未定位合成意见');
     await page.locator('#comments button[type=submit]').click();

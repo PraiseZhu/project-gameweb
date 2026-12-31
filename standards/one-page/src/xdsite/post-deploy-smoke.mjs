@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseArgs } from 'node:util';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { checkSiteLock, boundJson, checkDeployment } from './deploy-xdsite.mjs';
 
 export const SMOKE_SCHEMA = 'onepage-xdsite-smoke-report/v1';
@@ -130,6 +130,7 @@ export async function runPostDeploySmoke({
   commentApi = '/api/qa-comments',
   criticalAssets = [],
   manifest = null,
+  expectedConfig = null,
   roundDir = null,
   siteLock,
   target,
@@ -183,6 +184,10 @@ export async function runPostDeploySmoke({
     return inputFailure('冒烟目标生成失败：' + error.message);
   }
 
+  if (expectedConfig) {
+    const path = '/qa-preview/config.json';
+    targets.push({ kind:'qa-config', path, url:new URL(path, parsedBase).href, json:true });
+  }
   const results = [];
   const failures = [];
   for (const item of targets) {
@@ -201,6 +206,10 @@ export async function runPostDeploySmoke({
       else if (item.json || /\.json(?:$|\?)/i.test(item.url)) {
         try {
           const data = JSON.parse(text);
+          if (item.kind === 'qa-config' && !isDeepStrictEqual(data, expectedConfig)) {
+            reason = data?.siteRound !== expectedConfig.siteRound
+              ? '站点预览轮次与本次部署不符' : '站点预览配置与本次组装包不符';
+          }
           if (item.kind === 'comment-api' && (data?.durable !== true || !Array.isArray(data.comments))) {
             reason = '未确认持久化或缺少评论列表';
           }
@@ -268,7 +277,7 @@ export async function checkPreviewDelivery(plan, receipt, roundDir, { fetchImpl,
   }
   const report = await runPostDeploySmoke({
     baseUrl:plan.target.url, target:plan.target, siteLock:plan.siteLock, manifest,
-    languages:manifest.binding.languages, commentPageId:config.commentPageId, commentApi:config.commentApi,
+    expectedConfig:config, languages:manifest.binding.languages, commentPageId:config.commentPageId, commentApi:config.commentApi,
     fetchImpl, headers,
   });
   const { previewAllowed, message } = report.delivery;

@@ -2834,6 +2834,7 @@ fb.save(sys.argv[2])
   let commentsOffline = true;
   const transport = { xdsite: { fetchImpl: async (url) => {
     const path = new URL(url).pathname;
+    if (path === '/qa-preview/config.json') return new Response(readFileSync(join(interruptedForResume.roundDir, 'assets/qa-preview/config.json')));
     if (path === '/api/qa-comments') return commentsOffline ? new Response('offline', { status: 503 }) : Response.json({ durable: true, comments: [] });
     return new Response(path.endsWith('.json') ? '{}' : '<html>preview</html>');
   } } };
