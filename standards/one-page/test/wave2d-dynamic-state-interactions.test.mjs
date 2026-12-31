@@ -51,6 +51,9 @@ function dropmenuFixture({ panelStyle = null, panelOpacity = null } = {}) {
   const rows = [['tw', '选项一'], ['hk', '选项二']].map(([key, label], index) => frame('row-' + key, 'btn/选项', [
     text('row-' + key + '-t', '文字', label, { absoluteBoundingBox: rect(10, 5, 100, 20) }),
     frame('row-' + key + '-mark', 'img/selected-mark', [], { absoluteBoundingBox: rect(120, 10, 16, 16) }),
+    text('row-' + key + '-ticket-copy', 'Ticket', 'Ticket', { absoluteBoundingBox: rect(10, 25, 60, 12) }),
+    frame('row-' + key + '-ticket', 'img/ticket', [], { absoluteBoundingBox: rect(80, 25, 16, 16) }),
+    frame('row-' + key + '-check', 'img/check', [], { absoluteBoundingBox: rect(100, 25, 16, 16) }),
   ], { absoluteBoundingBox: rect(10, 10 + index * 50, 140, 40) }));
   const mkRows = (prefix) => rows.map((row) => ({ ...row, id: prefix + row.id, children: row.children.map((child) => ({ ...child, id: prefix + child.id })) }));
   const dyn = frame('dyn-off', 'dyn/当前值', [text('dyn-text', '文字', '+000', { absoluteBoundingBox: rect(0, 0, 80, 20) })], { absoluteBoundingBox: rect(10, 5, 100, 24) });
@@ -97,6 +100,10 @@ function dropmenuFixture({ panelStyle = null, panelOpacity = null } = {}) {
     { end: 'pc', nodeId: 'collapse-image', path: 'assets/inside.png', box: box(60, 350, 40, 40), width: 1, height: 1 },
     { end: 'pc', nodeId: 'row-tw-mark', path: 'assets/mark.png', box: box(130, 20, 16, 16), width: 1, height: 1 },
     { end: 'pc', nodeId: 'row-hk-mark', path: 'assets/mark.png', box: box(130, 70, 16, 16), width: 1, height: 1 },
+    { end: 'pc', nodeId: 'row-tw-ticket', path: 'assets/ticket.png', box: box(90, 35, 16, 16), width: 1, height: 1 },
+    { end: 'pc', nodeId: 'row-hk-ticket', path: 'assets/ticket.png', box: box(90, 85, 16, 16), width: 1, height: 1 },
+    { end: 'pc', nodeId: 'row-tw-check', path: 'assets/check.png', box: box(110, 35, 16, 16), width: 1, height: 1 },
+    { end: 'pc', nodeId: 'row-hk-check', path: 'assets/check.png', box: box(110, 85, 16, 16), width: 1, height: 1 },
   ];
   const built = buildPage({ baseLanguage: 'cn', ends: ['pc'], inventories: { pc: inventory }, manifest: { assets, fonts: [FONT] }, pairing: {}, obligations });
   return { built, inventory, compiledOk: compiled.ok };
@@ -242,7 +249,7 @@ test('SC-D2 浏览器：成对正反态（nav / dropmenu / switch / modal）双�
       + '<div id="menu" data-menu><button id="opt-a" data-action aria-selected="false"><span id="mark-a" class="menu-selected-mark">*</span></button>'
       + '<button id="opt-b" data-action aria-selected="false"><span id="mark-b" class="menu-selected-mark">*</span></button></div>'
       + '<button id="tab-a" data-tab-group aria-selected="false"><span id="sel-a" data-selected-art>*</span></button>'
-      + '<div id="modal-note" style="position:fixed;inset:0"><div id="modal-root" class="overlay" data-overlay><button id="modal-close" data-dialog-close>*</button></div></div>'
+      + '<div id="modal-note" style="position:fixed;inset:0"><div id="modal-root" class="overlay" data-overlay hidden inert><button id="modal-close" data-dialog-close>*</button></div></div>'
       + '</body></html>');
     const cases = [
       { name: 'dropmenu-a', kind: 'dropmenu', root: '#opt-a', targets: ['#mark-a'] },
@@ -253,12 +260,16 @@ test('SC-D2 浏览器：成对正反态（nav / dropmenu / switch / modal）双�
     const audit = await auditPairedStateTransitions(page2, cases.slice(0, 3));
     assert.equal(audit.ok, true, JSON.stringify(audit.results));
     assert.equal(await page2.locator('#opt-a').getAttribute('aria-selected'), 'false', '成对审计后恢复原选项属性');
-    // modal 用 hidden 属性开合：显式 boolean 态
+    // modal 默认成对审计同步 hidden + inert，并在结束后完整恢复原状态
     const modalAudit = await auditPairedStateTransitions(page2, [{
-      name: 'modal-hidden', kind: 'modal', root: '#modal-root', boolean: true,
-      activeValue: 'false', inactiveValue: 'true', targets: ['#modal-close'],
+      name: 'modal-hidden', kind: 'modal', root: '#modal-root', targets: ['#modal-close'],
     }]);
     assert.equal(modalAudit.ok, true, JSON.stringify(modalAudit.results));
+    const modalRestored = await page2.evaluate(() => {
+      const root = document.getElementById('modal-root');
+      return { hidden: root.hasAttribute('hidden'), inert: root.hasAttribute('inert') };
+    });
+    assert.deepEqual(modalRestored, { hidden: true, inert: true }, 'modal 成对审计后必须恢复 hidden 与 inert 原状态');
     await page2.close();
   } finally {
     await browser.close();
@@ -853,6 +864,21 @@ test('SC-D2/P2-7 集成：buildPage 产物自带 data-menu-arrow / menu-selected
     assert.equal(visibility.iconVisibility, 'visible', '展开菜单后普通图标保持可见');
     assert.equal(visibility.iconHostVisibility, 'visible', '普通图标宿主保持可见');
     assert.equal(await page.locator('[data-menu] .menu-selected-mark').count() > 0, true, '展开态选中装饰层存在');
+    const markFacts = await page.evaluate(() => {
+      const menu = document.querySelector('[data-menu]');
+      const ticketCopy = [...(menu?.querySelectorAll('*') ?? [])].find((node) => node.children.length === 0 && node.textContent?.trim() === 'Ticket');
+      const ticketImg = menu?.querySelector('img[src*="ticket.png"], img[data-src*="ticket.png"]');
+      const checkImgs = [...(menu?.querySelectorAll('img[src*="check.png"], img[data-src*="check.png"]') ?? [])];
+      return {
+        ticketCopyMarked: Boolean(ticketCopy?.closest('.menu-selected-mark')),
+        ticketImgMarked: Boolean(ticketImg?.closest('.menu-selected-mark')),
+        checkTotal: checkImgs.length,
+        checkMarked: checkImgs.filter((img) => Boolean(img.closest('.menu-selected-mark'))).length,
+      };
+    });
+    assert.equal(markFacts.ticketCopyMarked, false, 'copy 文案 Ticket 不得标 menu-selected-mark');
+    assert.equal(markFacts.ticketImgMarked, false, 'img/ticket 不得标 menu-selected-mark');
+    assert.ok(markFacts.checkTotal >= 1 && markFacts.checkMarked === markFacts.checkTotal, 'img/check 必须正确带 menu-selected-mark：' + JSON.stringify(markFacts));
     await page.locator('#' + selectEntries[0][0]).click();
     await page.waitForTimeout(300);
     await page.locator('#' + toggleEntry[0]).click();
@@ -1177,4 +1203,38 @@ test('P2-4 fitMenu 表单避让：输入框在下方与短视口上方两种布�
   } finally {
     await browser.close();
   }
+});
+
+
+test('P2-2 navArt 通过 selection.set 选取高亮变体独占装饰层，产出 nav-selection 与成对正反态规则', () => {
+  const s = 'component-set:nav-set';
+  const screen = { id: 's1', role: 'sec', parentId: null, box: box(0, 0, 1920, 1080), parentBox: box(0, 0, 1920, 1080), pageBox: box(0, 0, 1920, 1080), status: 'determined', scope: 'page', name: 'sec/1', label: '1', ancestorIds: [] };
+  const normalRoot = { id: 'nav-normal', scope: s, type: 'COMPONENT', role: 'btn', name: 'Property 1=normal', status: 'determined', parentId: 'nav-set', box: box(0, 0, 120, 60), parentBox: box(0, 0, 120, 60), pageBox: box(0, 0, 120, 60), ancestorIds: ['nav-set'] };
+  const shared = { id: 'deco-shared', scope: s, type: 'RECTANGLE', role: 'img', name: 'img/shared', status: 'determined', parentId: 'nav-normal', box: box(10, 10, 20, 20), parentBox: box(10, 10, 20, 20), pageBox: box(10, 10, 20, 20), ancestorIds: ['nav-set', 'nav-normal'] };
+  const highlightRoot = { id: 'nav-highlight', scope: s, type: 'COMPONENT', role: 'btn', name: 'Property 1=highlight', status: 'determined', parentId: 'nav-set', box: box(0, 120, 120, 60), parentBox: box(0, 120, 120, 60), pageBox: box(0, 120, 120, 60), ancestorIds: ['nav-set'] };
+  const sharedHi = { ...shared, parentId: 'nav-highlight', box: box(10, 130, 20, 20), pageBox: box(10, 130, 20, 20), ancestorIds: ['nav-set', 'nav-highlight'] };
+  const exclusive = { id: 'deco-exclusive', scope: s, type: 'RECTANGLE', role: 'img', name: 'img/exclusive', status: 'determined', parentId: 'nav-highlight', box: box(40, 140, 30, 30), parentBox: box(40, 20, 30, 30), pageBox: box(40, 140, 30, 30), ancestorIds: ['nav-set', 'nav-highlight'] };
+  const set = { id: 'nav-set', scope: s, type: 'COMPONENT_SET', role: 'btn', name: 'btn/nav', status: 'determined', box: box(0, 0, 120, 200), componentPropertyDefinitions: { 'Property 1': { type: 'VARIANT', variantOptions: ['normal', 'highlight'] } }, variants: [
+    { id: 'nav-normal', name: 'Property 1=normal', componentProperties: { 'Property 1': 'normal' }, nodes: [normalRoot, shared] },
+    { id: 'nav-highlight', name: 'Property 1=highlight', componentProperties: { 'Property 1': 'highlight' }, nodes: [highlightRoot, sharedHi, exclusive] },
+  ], nodes: [normalRoot, shared, highlightRoot, exclusive] };
+  const nav1 = { id: 'nav1', scope: 'page', type: 'INSTANCE', role: 'btn', name: 'btn/nav', status: 'determined', parentId: 's1', box: box(600, 60, 120, 60), parentBox: box(600, 60, 120, 60), pageBox: box(600, 60, 120, 60), ancestorIds: ['s1'], action: { type: 'go-section', targets: [{ id: 's1', scope: 'page' }] } };
+  const nav1Exclusive = { id: 'Inav1;deco-exclusive', scope: 'page', type: 'RECTANGLE', role: 'img', name: 'img/exclusive', status: 'determined', parentId: 'nav1', box: box(640, 80, 30, 30), parentBox: box(40, 20, 30, 30), pageBox: box(640, 80, 30, 30), ancestorIds: ['s1', 'nav1'] };
+  const nav2 = { id: 'nav2', scope: 'page', type: 'INSTANCE', role: 'btn', name: 'btn/nav', status: 'determined', parentId: 's1', box: box(800, 60, 120, 60), parentBox: box(800, 60, 120, 60), pageBox: box(800, 60, 120, 60), ancestorIds: ['s1'], action: { type: 'go-section', targets: [{ id: 's1', scope: 'page' }] } };
+  const assets = [
+    { end: 'pc', nodeId: 'deco-shared', path: 'assets/shared.png', box: box(10, 130, 20, 20), width: 1, height: 1 },
+    { end: 'pc', nodeId: 'deco-exclusive', path: 'assets/exclusive.png', box: box(40, 140, 30, 30), width: 1, height: 1 },
+    { end: 'pc', nodeId: 'Inav1;deco-exclusive', path: 'assets/exclusive.png', box: box(640, 80, 30, 30), width: 1, height: 1 },
+  ];
+  const inventory = { nodes: [screen, nav1, nav1Exclusive, nav2], attachments: { componentSets: [set], modals: [] }, relations: [
+    { status: 'determined', kind: 'instance-uses-variant', from: { id: 'nav1', scope: 'page' }, to: { id: 'nav-highlight', componentSetId: 'nav-set', scope: s } },
+    { status: 'determined', kind: 'instance-uses-variant', from: { id: 'nav2', scope: 'page' }, to: { id: 'nav-normal', componentSetId: 'nav-set', scope: s } },
+  ], fonts: plainFonts };
+  const built = buildSingle(inventory, assets);
+  const html = built.files['cn.html'];
+  const css = built.files['css/styles.css'];
+  assert.match(html, /class="art nav-selection"[^>]*data-src="assets\/exclusive\.png"/, '非选中态实例应选用高亮独占装饰层作为 nav-selection');
+  assert.doesNotMatch(html.match(/<img class="art nav-selection"[^>]*>/)?.[0] ?? '', /shared\.png/, '不得误选与 normal 共享的装饰层');
+  assert.match(css, /\[data-nav-control\]:not\(\[aria-current="true"\]\) \.img-[a-f0-9]+\{visibility:hidden\}/, '独占装饰层应输出非激活隐藏规则');
+  assert.match(css, /\[data-nav-control\]\[aria-current="true"\] \.img-[a-f0-9]+\{visibility:visible\}/, '独占装饰层应输出激活显示规则');
 });

@@ -137,17 +137,20 @@ const DEFAULT_STATE = {
   nav: { attr: 'aria-current', active: 'true', inactive: 'false', property: 'visibility', activeValue: 'visible', inactiveValue: 'hidden' },
   dropmenu: { attr: 'aria-selected', active: 'true', inactive: 'false', property: 'visibility', activeValue: 'visible', inactiveValue: 'hidden' },
   switch: { attr: 'aria-selected', active: 'true', inactive: 'false', property: 'opacity', activeValue: '1', inactiveValue: '0' },
-  modal: { attr: 'hidden', active: 'false', inactive: 'true', boolean: true },
+  modal: { attr: 'hidden', syncInert: true, active: 'false', inactive: 'true', boolean: true },
 };
 
 async function setState(page, item) {
-  await page.evaluate(({ selector, attr, value, bool }) => {
+  await page.evaluate(({ selector, attrs, attr, value, bool }) => {
     const element = document.querySelector(selector);
     if (!element) return;
-    if (bool) {
-      if (value === 'true') element.setAttribute(attr, '');
-      else element.removeAttribute(attr);
-    } else element.setAttribute(attr, value);
+    const list = attrs ?? [attr];
+    for (const name of list) {
+      if (bool) {
+        if (value === 'true') element.setAttribute(name, '');
+        else element.removeAttribute(name);
+      } else element.setAttribute(name, value);
+    }
   }, item);
 }
 
@@ -178,18 +181,20 @@ export async function auditPairedStateTransitions(page, cases = []) {
     const rootSelector = entry.root ?? entry.selector;
     const stateSelector = entry.stateSelector ?? rootSelector;
     const attr = entry.attr ?? preset.attr;
+    const syncInert = entry.syncInert ?? preset.syncInert ?? false;
+    const attrs = entry.attrs ?? preset.attrs ?? (syncInert ? [attr, 'inert'] : [attr]);
     const activeValue = String(entry.activeValue ?? preset.active ?? 'true');
     const inactiveValue = String(entry.inactiveValue ?? preset.inactive ?? 'false');
     const bool = entry.boolean ?? preset.boolean ?? false;
     const targets = (entry.targets ?? (entry.target ? [entry.target] : []))
       .map((target) => typeof target === 'string' ? { selector: target } : target);
     const checks = [];
-    const originalState = await page.evaluate(({ selector, attr }) => {
+    const originalState = await page.evaluate(({ selector, attrs }) => {
       const element = document.querySelector(selector);
       if (!element) return null;
-      return { hadAttr: element.hasAttribute(attr), originalValue: element.getAttribute(attr) };
-    }, { selector: stateSelector, attr });
-    const apply = (value) => setState(page, { selector: stateSelector, attr, value, bool });
+      return attrs.map((name) => ({ attr: name, hadAttr: element.hasAttribute(name), originalValue: element.getAttribute(name) }));
+    }, { selector: stateSelector, attrs });
+    const apply = (value) => setState(page, { selector: stateSelector, attrs, attr, value, bool });
     const verify = async (phase, expectVisible) => {
       const observed = await inspectTargets(page, targets.map((target) => target.selector));
       for (const row of observed) {
@@ -217,12 +222,14 @@ export async function auditPairedStateTransitions(page, cases = []) {
       await verify('inactive-return', false);
     } finally {
       if (originalState) {
-        await page.evaluate(({ selector, attr, hadAttr, originalValue }) => {
+        await page.evaluate(({ selector, originalState }) => {
           const element = document.querySelector(selector);
           if (!element) return;
-          if (hadAttr) element.setAttribute(attr, originalValue ?? '');
-          else element.removeAttribute(attr);
-        }, { selector: stateSelector, attr, ...originalState });
+          for (const item of originalState) {
+            if (item.hadAttr) element.setAttribute(item.attr, item.originalValue ?? '');
+            else element.removeAttribute(item.attr);
+          }
+        }, { selector: stateSelector, originalState });
       }
     }
     results.push({

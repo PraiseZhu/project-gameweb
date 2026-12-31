@@ -1836,7 +1836,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const selected = set?.variants.filter((variant) => wanted ? variant.id === wanted.id && wanted.scope === authored.scope
         : [...variantValues(variant).values()].some((value) => /^(highlight|selected|active|选中|高亮)$/i.test(value)));
       if (selected?.length !== 1) return null;
-      return {variant:selected[0],authored:selected[0].id === authored.id};
+      return {variant:selected[0],authored:selected[0].id === authored.id,set};
     };
     const navArt = (owner) => {
       const selection = navSelection(owner);
@@ -1858,7 +1858,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       let layer = null;
       if (layers.length === 1) layer = layers[0];
       else {
-        const set = inventory.attachments?.componentSets?.find((row) => row.id === variantRoot.componentSetId);
+        const set = selection.set;
         const otherIds = new Set((set?.variants ?? []).filter((variant) => variant.id !== variantRoot.id)
           .flatMap((variant) => (variant.nodes ?? []).map((item) => item.id)));
         const exclusive = layers.filter((item) => !otherIds.has(item.id));
@@ -3362,7 +3362,8 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       if (menuArrowRender && isVisualLayer && arrowPattern.test(labelKey)) {
         attrs += ' data-menu-arrow';
       }
-      if (menuMarkRender && /(selected|check|tick|勾|选中)/i.test(labelKey)) {
+      const selectedMarkPattern = /(?:^|[\/_\-\s])(selected|checkmark|check|tick|checked)(?:$|[\/_\-\s])|(?:选中|勾选|对勾|打勾)/i;
+      if (menuMarkRender && isVisualLayer && selectedMarkPattern.test(labelKey)) {
         attrs = /class="[^"]*"/.test(attrs)
           ? attrs.replace(/class="([^"]*)"/, (all, value) => /\bmenu-selected-mark\b/.test(value) ? all : 'class="' + value + ' menu-selected-mark"')
           : attrs + ' class="menu-selected-mark"';
