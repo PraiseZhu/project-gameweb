@@ -1531,18 +1531,29 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
     };
     const originOf = (node) => byRef.get(ref({ id: node.parentId, scope: node.scope }));
     const nodeTextKey = (item) => [item?.name, item?.label].filter(Boolean).join(' ');
-    const isCollapseHost = (item) => item?.role === 'collapse' || item?.role === 'collapse-host'
-      || item?.params?.collapse === true || ['on', 'off', 'host'].includes(String(item?.params?.collapse ?? '').toLowerCase());
-    const collapsePartOf = (item) => {
-      const declared = String(item?.params?.collapse ?? '').toLowerCase();
-      if (['panel', 'toggle', 'trigger', 'close'].includes(declared)) return declared === 'trigger' ? 'toggle' : declared;
-      if (item?.role === 'collapse-panel' || item?.part === 'collapse-panel' || item?.part === 'panel') return 'panel';
-      if (item?.role === 'collapse-toggle') return 'toggle';
-      if (item?.role === 'collapse-close') return 'close';
-      const text = nodeTextKey(item);
-      if (/(panel|content|body|内容|面板)/i.test(text)) return 'panel';
-      if (/(close|收起|关闭)/i.test(text)) return 'close';
-      if (/(toggle|trigger|open|展开|标题)/i.test(text)) return 'toggle';
+    const collapseLabelPattern = /(?:collapse|accordion|折叠)/i;
+    const collapseTogglePattern = /(toggle|header|top|展开|标题)/i;
+    const collapseClosePattern = /(close|bottom|收起|底部)/i;
+    const isCollapseHost = (item) => {
+      if (!item || item.role !== 'grp' || !collapseLabelPattern.test(nodeTextKey(item))) return false;
+      const children = collectChildren(item);
+      const triggers = children.filter((child) => child.role === 'btn' || child.action);
+      const content = children.filter((child) => ['grp', 'scroll', 'copy'].includes(child.role) && child.role !== 'btn' && !child.action);
+      return triggers.length > 0 && content.length > 0;
+    };
+    const collapseTriggersOf = (host) => {
+      const buttons = collectChildren(host).filter((child) => child.role === 'btn' || child.action);
+      const top = buttons.find((child) => collapseTogglePattern.test(nodeTextKey(child))) ?? buttons[0] ?? null;
+      const close = buttons.find((child) => child !== top && collapseClosePattern.test(nodeTextKey(child))) ?? null;
+      return { top, close };
+    };
+    const collapsePartOf = (item, host) => {
+      if (!host) return null;
+      const { top, close } = collapseTriggersOf(host);
+      if (item === top) return 'toggle';
+      if (item === close) return 'close';
+      if (collectChildren(host).includes(item) && ['grp', 'scroll', 'copy'].includes(item.role)
+        && item.role !== 'btn' && !item.action) return 'panel';
       return null;
     };
     const collapseHostOf = (item) => {
@@ -3225,14 +3236,12 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           }
           if (onOpacity < 1) panelRule.push('opacity:' + onOpacity);
           if (panelRule.length) layouts[end].push('.' + id + ' #' + panel + '{' + panelRule.join(';') + ';}\n');
-          const overlap = Boolean(node.params?.menuOverlap || node.menuOverlap || node.params?.overlap
-            || onRoot?.params?.menuOverlap || offRoot?.params?.menuOverlap);
           let expandedHtml;
           menuMarkRender = true;
           try { expandedHtml = draw(on, overlay); } finally { menuMarkRender = false; }
           config.actions[id + '-toggle'] = { type:'toggle-menu', targets:[panel] };
           inner = '<button class="menu-toggle" type="button" data-action id="' + id + '-toggle" aria-expanded="false" aria-controls="' + panel + '"' + attr('aria-label', node.label) + '>' + closed + '</button>'
-            + '<div class="menu-panel" data-overlay data-menu data-dismiss-outside hidden inert tabindex="-1"' + attr('data-menu-overlap', overlap ? '' : null) + ' id="' + panel + '">' + expandedHtml + '</div>';
+            + '<div class="menu-panel" data-overlay data-menu data-dismiss-outside hidden inert tabindex="-1" id="' + panel + '">' + expandedHtml + '</div>';
         } else {
           const declaredHost = stateHosts.find((item) => item.end === end && item.declared && (item.hostRef.id === node.id || item.hostRef.id === (instanceSource?.id) || item.hostRef.id.endsWith(';' + String(node.id).replace(/^I/, ''))));
           attrs += attr('data-state', plan.initial) + attr('data-state-host', declaredHost?.hostRef.id || (instanceSource?.bindings?.state ? instanceSource.id : node.id));
@@ -3330,7 +3339,9 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         }
       }
       const labelKey = nodeTextKey(node);
-      if (menuArrowRender && (/(arrow|箭头|caret|chevron|三角|下拉)/i.test(labelKey) || (node.role === 'img' && !node.text))) {
+      const arrowPattern = /(?:^|[\/_\-\s])(arrow|caret|chevron|triangle)(?:$|[\/_\-\s])|(?:箭头|三角)/i;
+      const isVisualLayer = !node.text && (node.role === 'img' || node.type === 'VECTOR' || node.type === 'BOOLEAN_OPERATION');
+      if (menuArrowRender && isVisualLayer && arrowPattern.test(labelKey)) {
         attrs += ' data-menu-arrow';
       }
       if (menuMarkRender && /(selected|check|tick|勾|选中)/i.test(labelKey)) {
@@ -3340,18 +3351,14 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       }
       const collapseHost = collapseHostOf(node);
       if (collapseHost === node) {
-        const initial = node.params?.collapse === 'on' || node.params?.state === 'on' || node.initialState === 'on' ? 'on' : 'off';
         attrs += ' data-collapse';
-        if (!/\sdata-state=/.test(attrs)) attrs += attr('data-state', initial);
-        if (!/\saria-expanded=/.test(attrs)) attrs += attr('aria-expanded', String(initial === 'on'));
+        if (!/\sdata-state=/.test(attrs)) attrs += ' data-state="off"';
+        if (!/\saria-expanded=/.test(attrs)) attrs += ' aria-expanded="false"';
       } else if (collapseHost) {
-        const part = collapsePartOf(node);
-        if (part === 'panel') {
-          attrs += ' data-collapse-panel';
-          const initial = collapseHost.params?.collapse === 'on' || collapseHost.params?.state === 'on' || collapseHost.initialState === 'on' ? 'on' : 'off';
-          if (initial === 'off') attrs += ' hidden inert';
-        } else if (part === 'close') attrs += ' data-collapse-close';
-        else if (part === 'toggle') attrs += ' data-collapse-toggle';
+        const part = collapsePartOf(node, collapseHost);
+        if (part === 'panel') attrs += ' data-collapse-panel hidden inert';
+        else if (part === 'close') attrs += ' data-collapse-close aria-expanded="false"';
+        else if (part === 'toggle') attrs += ' data-collapse-toggle aria-expanded="false"';
       }
       if (widthPanel && node.role === 'modal' && videoModalKeys.has(ref(node))) {
         delete trace.widthPanel;

@@ -55,43 +55,47 @@ function dropmenuFixture({ panelStyle = null, panelOpacity = null } = {}) {
   const mkRows = (prefix) => rows.map((row) => ({ ...row, id: prefix + row.id, children: row.children.map((child) => ({ ...child, id: prefix + child.id })) }));
   const dyn = frame('dyn-off', 'dyn/当前值', [text('dyn-text', '文字', '+000', { absoluteBoundingBox: rect(0, 0, 80, 20) })], { absoluteBoundingBox: rect(10, 5, 100, 24) });
   const arrow = frame('dm-off-arrow', 'img/arrow', [], { absoluteBoundingBox: rect(120, 5, 20, 20) });
+  const icon = frame('dm-off-icon', 'img/icon', [], { absoluteBoundingBox: rect(120, 26, 20, 10) });
+  const arrowCopy = text('dm-off-copy', '下拉选择', '下拉选择', { absoluteBoundingBox: rect(0, 26, 80, 12) });
   dyn.absoluteBoundingBox = rect(10, 5, 100, 24);
   const set = frame('dm-set', 'dropmenu/选择', [
-    { id: 'dm-off', name: 'Property 1=off', type: 'COMPONENT', absoluteBoundingBox: rect(0, 0, 160, 40), children: [dyn, arrow], componentProperties: { 'Property 1': 'off' } },
+    { id: 'dm-off', name: 'Property 1=off', type: 'COMPONENT', absoluteBoundingBox: rect(0, 0, 160, 40), children: [dyn, arrow, icon, arrowCopy], componentProperties: { 'Property 1': 'off' } },
     { id: 'dm-on', name: 'Property 1=on', type: 'COMPONENT', absoluteBoundingBox: rect(0, 0, 160, 220), children: [frame('dm-list', 'list/选项', rows, { absoluteBoundingBox: rect(0, 0, 160, 220) })], componentProperties: { 'Property 1': 'on' } },
   ], { type: 'COMPONENT_SET', componentPropertyDefinitions: { 'Property 1': { type: 'VARIANT', defaultValue: 'off', variantOptions: ['off', 'on'] } } });
   const inst = { id: 'dm1', name: 'dropmenu/选择', type: 'INSTANCE', componentId: 'dm-on', absoluteBoundingBox: rect(100, 100, 160, 220), children: [frame('Idm1;dm-list', 'list/选项', mkRows('Idm1;'), { absoluteBoundingBox: rect(0, 0, 160, 220) })] };
-  const page = frame('page', 'cn_pc', [frame('sec1', 'sec/1', [frame('modal1', 'modal/面板', [inst], { absoluteBoundingBox: rect(50, 50, 700, 500) }), frame('open', 'btn/打开@go=modal/面板', [], { absoluteBoundingBox: rect(20, 600, 120, 40) })], { absoluteBoundingBox: rect(0, 0, 1440, 900) })], { absoluteBoundingBox: rect(0, 0, 1440, 900) });
+  const collapse = frame('collapse-demo', 'grp/折叠面板', [
+    frame('collapse-trigger', 'btn/展开@action=collapseToggle', [], { absoluteBoundingBox: rect(50, 300, 300, 40) }),
+    frame('collapse-panel', 'grp/内容', [], { absoluteBoundingBox: rect(50, 340, 300, 140) }),
+    frame('collapse-close', 'btn/收起@action=collapseClose', [], { absoluteBoundingBox: rect(50, 480, 300, 40) }),
+  ], { absoluteBoundingBox: rect(50, 300, 300, 220) });
+  const page = frame('page', 'cn_pc', [frame('sec1', 'sec/1', [frame('modal1', 'modal/面板', [inst], { absoluteBoundingBox: rect(50, 50, 700, 500) }), frame('open', 'btn/打开@go=modal/面板', [], { absoluteBoundingBox: rect(20, 600, 120, 40) }), collapse], { absoluteBoundingBox: rect(0, 0, 1440, 900) })], { absoluteBoundingBox: rect(0, 0, 1440, 900) });
   const document = { id: 'doc', name: 'Canvas', type: 'CANVAS', children: [frame('shelf', '货架', [page, set])] };
-  let inventory = compileOnePage(document, { requestedNodeId: 'page', config: {} });
+  const collapseActions = { collapseToggle: { type: 'copy-text', value: '' }, collapseClose: { type: 'copy-text', value: '' } };
+  let inventory = compileOnePage(document, { requestedNodeId: 'page', config: { actions: collapseActions } });
   assert.equal(inventory.ok, true, JSON.stringify(inventory.issues));
   let obligations = deriveObligations({ scope: scopeData, inventories: { pc: inventory }, config: {} });
-  const cards = obligationCards(obligations);
+  const cards = obligationCards(obligations).filter((card) => card.options.some((item) => item.id === 'menu-select'));
   const answers = cards.map((card, index) => {
     const option = card.options.find((item) => item.id === 'menu-select');
     return { id: card.id, fingerprint: card.fingerprint, value: { ...option.value, ...(option.extra.includes('value') ? { value: index === 0 ? '+886' : '+852' } : {}) } };
   });
   const applied = applyAnswers({ config: {}, questions: cards, answers, inventories: { pc: inventory } });
-  inventory = compileOnePage(document, { requestedNodeId: 'page', config: applied });
+  const compiled = compileOnePage(document, { requestedNodeId: 'page', config: { ...applied, actions: { ...(applied.actions ?? {}), ...collapseActions } } });
+  assert.equal(compiled.ok, true, JSON.stringify(compiled.issues));
+  inventory = compiled;
   obligations = deriveObligations({ scope: scopeData, inventories: { pc: inventory }, config: applied });
   const setInventory = inventory.attachments.componentSets.find((item) => item.id === 'dm-set');
   const onRoot = setInventory.variants.find((item) => item.id === 'dm-on').nodes.find((node) => node.id === 'dm-on');
   onRoot.style = panelStyle ? { ...panelStyle } : { radius: 16, strokeWeight: 2, strokeAlign: 'INSIDE', strokeColor: { r: 0.2, g: 0.3, b: 0.4, a: 1 }, fills: [{ type: 'SOLID', visible: true, opacity: 0.8, color: { r: 0.9, g: 0.9, b: 0.9, a: 1 } }] };
   onRoot.opacity = panelOpacity ?? 0.8;
-  const collapseNodes = [
-    { id: 'collapse-demo', role: 'collapse', scope: 'page', type: 'FRAME', name: 'collapse/折叠', label: '折叠', status: 'determined', parentId: 'sec1', ancestorIds: ['sec1'], box: box(50, 300, 300, 220), parentBox: box(50, 300, 300, 220), pageBox: box(50, 300, 300, 220), params: { collapse: 'off' } },
-    { id: 'collapse-trigger', role: 'btn', scope: 'page', type: 'FRAME', name: 'btn/展开', label: '展开', status: 'determined', parentId: 'collapse-demo', ancestorIds: ['sec1', 'collapse-demo'], box: box(50, 300, 300, 40), parentBox: box(0, 0, 300, 40), pageBox: box(50, 300, 300, 40) },
-    { id: 'collapse-panel', role: 'grp', scope: 'page', type: 'FRAME', name: 'grp/panel', label: '内容面板', status: 'determined', parentId: 'collapse-demo', ancestorIds: ['sec1', 'collapse-demo'], box: box(50, 340, 300, 140), parentBox: box(0, 40, 300, 140), pageBox: box(50, 340, 300, 140) },
-    { id: 'collapse-close', role: 'btn', scope: 'page', type: 'FRAME', name: 'btn/收起', label: '收起', status: 'determined', parentId: 'collapse-demo', ancestorIds: ['sec1', 'collapse-demo'], box: box(50, 480, 300, 40), parentBox: box(0, 180, 300, 40), pageBox: box(50, 480, 300, 40) },
-  ];
-  const fullInventory = { ...inventory, nodes: [...inventory.nodes, ...collapseNodes] };
   const assets = [
     { end: 'pc', nodeId: 'dm-off-arrow', path: 'assets/arrow.png', box: box(120, 5, 20, 20), width: 1, height: 1 },
+    { end: 'pc', nodeId: 'dm-off-icon', path: 'assets/icon.png', box: box(120, 26, 20, 10), width: 1, height: 1 },
     { end: 'pc', nodeId: 'row-tw-mark', path: 'assets/mark.png', box: box(130, 20, 16, 16), width: 1, height: 1 },
     { end: 'pc', nodeId: 'row-hk-mark', path: 'assets/mark.png', box: box(130, 70, 16, 16), width: 1, height: 1 },
   ];
-  const built = buildPage({ baseLanguage: 'cn', ends: ['pc'], inventories: { pc: fullInventory }, manifest: { assets, fonts: [FONT] }, pairing: {}, obligations });
-  return { built, inventory: fullInventory };
+  const built = buildPage({ baseLanguage: 'cn', ends: ['pc'], inventories: { pc: inventory }, manifest: { assets, fonts: [FONT] }, pairing: {}, obligations });
+  return { built, inventory, compiledOk: compiled.ok };
 }
 
 function inputFixture() {
@@ -757,40 +761,63 @@ test('SC-D2/P2-5 渲染：dropmenu 线性渐变透传 opacity，径向/角度渐
 });
 
 test('SC-D2/P2-7 集成：buildPage 产物自带 data-menu-arrow / menu-selected-mark / data-collapse 并可端到端交互', { skip: skipWithoutPlaywright(), timeout: 120000 }, async () => {
-  const { built } = dropmenuFixture();
+  const fixture = dropmenuFixture();
+  const { built } = fixture;
+  assert.equal(fixture.compiledOk, true, '夹具必须 100% 通过 compileOnePage');
   const html = built.files['cn.html'];
   assert.match(html, /class="menu-toggle"[^>]*>[^]*?data-menu-arrow/, 'dropmenu 关闭态箭头应带 data-menu-arrow');
+  assert.equal((html.match(/data-menu-arrow/g) ?? []).length, 1, '仅箭头层可带 data-menu-arrow，不得误伤 img/icon 或 copy');
   assert.match(html, /menu-selected-mark/, '展开态选项装饰层应带 menu-selected-mark 类');
-  assert.match(html, /data-collapse[^>]*data-state="off"/, '折叠宿主应输出 data-collapse');
-  assert.match(html, /data-collapse-toggle/);
-  assert.match(html, /data-collapse-panel/);
-  assert.match(html, /data-collapse-close/);
+  assert.match(html, /data-collapse[^>]*data-state="off"/, '合法 grp/折叠面板应输出 data-collapse 与初始 off');
+  assert.match(html, /data-collapse-toggle[^>]*aria-expanded="false"|aria-expanded="false"[^>]*data-collapse-toggle/, '顶部触发器初始即带 aria-expanded="false"');
+  assert.match(html, /data-collapse-close[^>]*aria-expanded="false"|aria-expanded="false"[^>]*data-collapse-close/, '底部收起按钮初始即带 aria-expanded="false"');
+  assert.match(html, /data-collapse-panel[^>]*hidden[^>]*inert|data-collapse-panel[^>]*inert[^>]*hidden/, '内容面板初始隐藏且 inert');
   const { browser } = await launchChromium();
   try {
-    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce' });
     await openBuilt(page, built);
+    await page.waitForTimeout(120);
     const config = JSON.parse(JSON.parse(built.files['js/config.js'].match(/JSON\.parse\((.*)\)/)[1]));
     const openEntry = Object.entries(config.actions).find(([, action]) => action.type === 'open-modal');
     const toggleEntry = Object.entries(config.actions).find(([, action]) => action.type === 'toggle-menu');
     const selectEntries = Object.entries(config.actions).filter(([, action]) => action.type === 'menu-select');
     assert.ok(openEntry && toggleEntry && selectEntries.length >= 2);
-    await page.locator('[data-collapse-toggle]').click();
-    let collapse = await page.evaluate(() => {
-      const host = document.querySelector('[data-collapse]');
-      return { state: host?.dataset.state, hidden: host?.querySelector('[data-collapse-panel]')?.hidden };
-    });
-    assert.deepEqual(collapse, { state: 'on', hidden: false });
-    await page.locator('[data-collapse-close]').click();
-    collapse = await page.evaluate(() => {
-      const host = document.querySelector('[data-collapse]');
-      return { state: host?.dataset.state, hidden: host?.querySelector('[data-collapse-panel]')?.hidden };
-    });
-    assert.deepEqual(collapse, { state: 'off', hidden: true });
     await page.locator('#' + openEntry[0]).click();
     await page.waitForTimeout(120);
-    assert.equal(await page.locator('.menu-toggle [data-menu-arrow]').count() > 0, true, '关闭态箭头在真实 DOM 中存在');
+    const arrowFacts = await page.evaluate(() => {
+      const toggle = document.querySelector('.menu-toggle');
+      const arrowImg = toggle?.querySelector('img[src*="arrow.png"], img[data-src*="arrow.png"]');
+      const iconImg = toggle?.querySelector('img[src*="icon.png"], img[data-src*="icon.png"]');
+      const arrowHost = toggle?.querySelector('[data-menu-arrow]');
+      const iconHost = iconImg?.closest('[data-menu-arrow]');
+      const dropCopy = [...(toggle?.querySelectorAll('*') ?? [])].find((node) => node.children.length === 0 && node.textContent?.trim() === '下拉选择');
+      return {
+        arrowCount: toggle?.querySelectorAll('[data-menu-arrow]').length ?? 0,
+        arrowHost: Boolean(arrowHost),
+        arrowImagePresent: Boolean(arrowImg),
+        iconHost: Boolean(iconHost),
+        dropCopyMarked: Boolean(dropCopy?.closest('[data-menu-arrow]')),
+        dropCopyText: dropCopy?.textContent?.trim() ?? null,
+      };
+    });
+    assert.deepEqual(arrowFacts, { arrowCount: 1, arrowHost: true, arrowImagePresent: true, iconHost: false, dropCopyMarked: false, dropCopyText: '下拉选择' },
+      '仅 img/arrow 可带 data-menu-arrow，img/icon 与 copy/下拉选择 不得命中');
     await page.locator('#' + toggleEntry[0]).click();
     await page.waitForTimeout(120);
+    const visibility = await page.evaluate(() => {
+      const toggle = document.querySelector('.menu-toggle');
+      const arrowHost = toggle?.querySelector('[data-menu-arrow]');
+      const iconImg = toggle?.querySelector('img[src*="icon.png"], img[data-src*="icon.png"]');
+      const iconHost = iconImg?.closest('.module') ?? iconImg;
+      return {
+        arrowVisibility: arrowHost ? getComputedStyle(arrowHost).visibility : null,
+        iconVisibility: iconImg ? getComputedStyle(iconImg).visibility : null,
+        iconHostVisibility: iconHost ? getComputedStyle(iconHost).visibility : null,
+      };
+    });
+    assert.equal(visibility.arrowVisibility, 'hidden', '展开菜单后箭头隐藏');
+    assert.equal(visibility.iconVisibility, 'visible', '展开菜单后普通图标保持可见');
+    assert.equal(visibility.iconHostVisibility, 'visible', '普通图标宿主保持可见');
     assert.equal(await page.locator('[data-menu] .menu-selected-mark').count() > 0, true, '展开态选中装饰层存在');
     await page.locator('#' + selectEntries[0][0]).click();
     await page.waitForTimeout(300);
@@ -802,6 +829,34 @@ test('SC-D2/P2-7 集成：buildPage 产物自带 data-menu-arrow / menu-selected
       return Boolean(selected && mark && getComputedStyle(mark).visibility === 'visible');
     });
     assert.equal(markVisible, true, '选中选项的 menu-selected-mark 应可见');
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(260);
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(260);
+
+    // 折叠面板：展开 + 顶部/底部/外部三处收起
+    assert.equal(await page.locator('[data-collapse-toggle]').getAttribute('aria-expanded'), 'false');
+    const collapseState = () => page.evaluate(() => {
+      const host = document.querySelector('[data-collapse]');
+      const panel = host?.querySelector('[data-collapse-panel]');
+      const top = host?.querySelector('[data-collapse-toggle]');
+      const close = host?.querySelector('[data-collapse-close]');
+      return {
+        state: host?.dataset.state, hidden: panel?.hidden, inert: panel?.inert,
+        topExpanded: top?.getAttribute('aria-expanded'), closeExpanded: close?.getAttribute('aria-expanded'),
+      };
+    });
+    assert.deepEqual(await collapseState(), { state: 'off', hidden: true, inert: true, topExpanded: 'false', closeExpanded: 'false' });
+    await page.locator('[data-collapse-toggle]').click();
+    assert.deepEqual(await collapseState(), { state: 'on', hidden: false, inert: false, topExpanded: 'true', closeExpanded: 'true' });
+    await page.locator('[data-collapse-toggle]').click();
+    assert.equal((await collapseState()).state, 'off', '顶部触发器应收起');
+    await page.locator('[data-collapse-toggle]').click();
+    await page.locator('[data-collapse-close]').click();
+    assert.equal((await collapseState()).state, 'off', '底部收起按钮应收起');
+    await page.locator('[data-collapse-toggle]').click();
+    await page.mouse.click(1220, 760);
+    assert.deepEqual(await collapseState(), { state: 'off', hidden: true, inert: true, topExpanded: 'false', closeExpanded: 'false' }, '外部点击应收起');
     await page.close();
   } finally {
     await browser.close();
