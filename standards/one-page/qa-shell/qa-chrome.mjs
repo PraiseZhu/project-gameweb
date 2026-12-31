@@ -1,4 +1,4 @@
-import { createQaComments, framePoint, locateComment, locateElement, regionAt, regionBounds } from './qa-comments.mjs';
+import { createQaComments, framePoint, isAnchorVisibleAt, locateComment, locateElement, matchesLocationState, regionAt, regionBounds } from './qa-comments.mjs';
 import { createQaDebug, visualAddress } from './qa-debug.mjs';
 import { attachImageEditor, mountCanvasEdit } from './qa-visual.mjs';
 import { activeOverlayIn, currentScreen, frameState, openOverlaysIn, restoreFrame, restoreScreen } from './locale-switcher.mjs';
@@ -511,17 +511,25 @@ export function bootQaChrome(config, presets) {
       if (!target || target.closest('[hidden],[inert]') || !target.getClientRects().length) continue;
       if (activeOverlay && !loc.rect && !activeOverlay.contains(target)) continue;
       if (loc.rect && loc.screen !== state.screen) continue;
+      if (!matchesLocationState(loc, state)) continue;
+      const anchorEl = loc.anchorEl?.domId ? doc.getElementById(loc.anchorEl.domId) : null;
+      if (loc.anchorEl?.domId && !anchorEl) continue;
+      const visualTarget = anchorEl || target;
       const rect = regionBounds(target, loc, activeOverlay);
       if (!rect) continue;
       let x = rect.left + rect.width * 0.5;
       let y = rect.top + Math.min(20, rect.height * 0.5);
-      if (loc.rect) y = rect.top + rect.height / 2;
-      else if (Number.isFinite(loc.point?.x) && Number.isFinite(loc.point?.y) && !overlayId) {
+      if (loc.rect) {
+        y = rect.top + rect.height / 2;
+      } else if (Number.isFinite(loc.rel?.x) && Number.isFinite(loc.rel?.y) && rect.width > 0 && rect.height > 0) {
+        x = rect.left + rect.width * Math.max(0, Math.min(1, loc.rel.x));
+        y = rect.top + rect.height * Math.max(0, Math.min(1, loc.rel.y));
+      } else if (Number.isFinite(loc.point?.x) && Number.isFinite(loc.point?.y) && !overlayId) {
         const inside = loc.point.x >= rect.left - 8 && loc.point.x <= rect.right + 8
           && loc.point.y >= rect.top - 8 && loc.point.y <= rect.bottom + 8;
         if (inside) { x = loc.point.x; y = loc.point.y; }
       }
-      if (x < -8 || y < -8 || x > winW + 8 || y > winH + 8) continue;
+      if (!isAnchorVisibleAt(visualTarget, x, y, doc, view.contentWindow, config)) continue;
       const pin = document.createElement('button');
       pin.type = 'button';
       pin.className = 'qc-pin' + (overlayId ? ' is-modal-pin' : '');
@@ -559,10 +567,24 @@ export function bootQaChrome(config, presets) {
       });
     };
     const observer = new MutationObserver(schedule);
-    observer.observe(doc.body, { subtree: true, attributes: true, attributeFilter: ['hidden', 'inert', 'class', 'style', 'aria-selected'] });
+    observer.observe(doc.body, { subtree: true, attributes: true, attributeFilter: ['hidden', 'inert', 'class', 'style', 'aria-selected', 'aria-current', 'aria-pressed'] });
     pinObservers.set(view, observer);
+    let animDeadline = 0;
+    let animRaf = 0;
+    const stepAnim = () => {
+      animRaf = 0;
+      renderPinsForView(view);
+      if (performance.now() < animDeadline) animRaf = requestAnimationFrame(stepAnim);
+    };
+    const trackTransition = () => {
+      animDeadline = performance.now() + 900;
+      if (!animRaf) animRaf = requestAnimationFrame(stepAnim);
+    };
     view.contentWindow?.addEventListener('scroll', schedule, { passive: true });
     doc.addEventListener('scroll', schedule, { passive: true, capture: true });
+    doc.addEventListener('transitionrun', trackTransition, true);
+    doc.addEventListener('transitionend', schedule, true);
+    doc.addEventListener('animationend', schedule, true);
     schedule();
   }
 
@@ -686,6 +708,23 @@ export function bootQaChrome(config, presets) {
         }
       }
       if (token !== jumpToken) return;
+      for (const saved of loc?.tabs ?? []) {
+        const tab = doc.getElementById(saved.id) ?? [...doc.querySelectorAll('[data-tab-group]')].find((el) => el.dataset.tabGroup === saved.group && el.dataset.contentKey === saved.key);
+        if (tab && !tab.closest('[hidden],[inert]') && tab.getAttribute('aria-selected') !== 'true') {
+          tab.click();
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+        }
+      }
+      for (const saved of loc?.pages ?? []) {
+        const owner = [...doc.querySelectorAll('[data-carousel]')].find((el) => (el.dataset.carousel || el.id) === saved.group);
+        if (!owner) continue;
+        const pageBtn = [...doc.querySelectorAll('[data-carousel-page]')].find((btn) =>
+          btn.dataset.carouselTarget === owner.id && Number(btn.dataset.carouselPage) === saved.index);
+        if (pageBtn && pageBtn.getAttribute('aria-pressed') !== 'true') {
+          pageBtn.click();
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+        }
+      }
       for (const tab of doc.querySelectorAll('[data-tab-group][data-tab-target]')) {
         const panel = doc.getElementById(tab.dataset.tabTarget);
         if (panel?.contains(target) && !tab.closest('[hidden],[inert]') && tab.getAttribute('aria-selected') !== 'true') {
@@ -693,12 +732,18 @@ export function bootQaChrome(config, presets) {
           await new Promise((resolve) => requestAnimationFrame(resolve));
         }
       }
-      const carouselItem = target.closest('[data-carousel-item]');
+      const anchorNode = loc?.anchorEl?.domId ? doc.getElementById(loc.anchorEl.domId) : null;
+      const carouselItem = (anchorNode || target).closest('[data-carousel-item]');
       const carouselOwner = carouselItem?.closest('[data-carousel]');
-      if (carouselOwner && (carouselItem.hidden || !carouselItem.getClientRects().length)) {
+      if (carouselOwner) {
         const targetIndex = Number.isInteger(loc?.rowIndex) ? loc.rowIndex
           : (carouselItem.dataset.rowIndex !== undefined ? Number(carouselItem.dataset.rowIndex) : NaN);
-        if (Number.isInteger(targetIndex)) {
+        const needSwitch = carouselItem.hidden || !carouselItem.getClientRects().length
+          || (() => {
+            const cr = carouselItem.getBoundingClientRect();
+            return !isAnchorVisibleAt(carouselItem, cr.left + cr.width / 2, cr.top + cr.height / 2, doc, frame.contentWindow, config);
+          })();
+        if (needSwitch && Number.isInteger(targetIndex)) {
           const pageBtn = [...doc.querySelectorAll('[data-carousel-page]')].find((btn) =>
             btn.dataset.carouselTarget === carouselOwner.id && Number(btn.dataset.carouselPage) === targetIndex);
           if (pageBtn) {
@@ -708,13 +753,17 @@ export function bootQaChrome(config, presets) {
         }
       }
       if (token !== jumpToken) return;
+      if (anchorNode) {
+        anchorNode.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+      }
       if (loc?.rect) {
         const box = regionBounds(target, loc, ownerOverlay);
         if (!box) return;
         const win = frame.contentWindow;
         const cy = box.top + box.height / 2;
         if (cy < 0 || cy >= win.innerHeight) win.scrollBy({ top: cy - win.innerHeight / 2, behavior: 'instant' });
-      } else target.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+      } else target.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
       await new Promise((resolve) => setTimeout(resolve, 180));
       if (token !== jumpToken) return;
       flashElementHighlight(frame, target, loc);

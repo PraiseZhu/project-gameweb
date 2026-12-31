@@ -307,7 +307,157 @@ function regionSurface(screen, overlay) {
   return overlay?.querySelector('[data-overlay-content], .overlay-content') ?? overlay ?? screen;
 }
 
+export function visibleClipRect(element, win) {
+  if (!element || !win) return null;
+  let left = 0;
+  let top = 0;
+  let right = win.innerWidth || 0;
+  let bottom = win.innerHeight || 0;
+  if (right <= 0 || bottom <= 0) return null;
+  const clipModes = new Set(['hidden', 'clip', 'auto', 'scroll']);
+  const docEl = element.ownerDocument?.documentElement;
+  for (let cursor = element.parentElement; cursor && cursor !== docEl; cursor = cursor.parentElement) {
+    const style = win.getComputedStyle?.(cursor);
+    if (!style) continue;
+    const clipX = clipModes.has(style.overflowX);
+    const clipY = clipModes.has(style.overflowY);
+    if (!clipX && !clipY) continue;
+    const box = cursor.getBoundingClientRect();
+    if (clipX) {
+      left = Math.max(left, box.left);
+      right = Math.min(right, box.right);
+    }
+    if (clipY) {
+      top = Math.max(top, box.top);
+      bottom = Math.min(bottom, box.bottom);
+    }
+    if (right <= left || bottom <= top) return null;
+  }
+  return { left, top, right, bottom };
+}
+
+function isOpaqueOverlayingNode(node, win) {
+  const style = win.getComputedStyle?.(node);
+  if (!style) return false;
+  if (style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+  const op = Number(style.opacity);
+  if (Number.isFinite(op) && op <= 0.05) return false;
+  if (style.pointerEvents === 'none') return false;
+  if (style.backgroundImage && style.backgroundImage !== 'none') return true;
+  const bg = style.backgroundColor || '';
+  if (bg && bg !== 'transparent' && bg !== 'rgba(0, 0, 0, 0)') {
+    const m = bg.match(/rgba\([^,]+,[^,]+,[^,]+,\s*([0-9.]+)\s*\)/);
+    if (!m || Number(m[1]) >= 0.85) return true;
+  }
+  return node.matches?.('img,video,canvas,svg,button,a,[role="tabpanel"],[data-carousel-item],[data-slide]');
+}
+
+export function isAnchorVisibleAt(element, x, y, doc, win, config = null) {
+  if (!element || !doc || !win) return false;
+  if (element.closest?.('[hidden],[inert]') || !element.getClientRects?.().length) return false;
+  for (let cursor = element; cursor && cursor !== doc.documentElement; cursor = cursor.parentElement) {
+    const style = win.getComputedStyle?.(cursor);
+    if (!style) continue;
+    if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+    const opacity = Number(style.opacity);
+    if (Number.isFinite(opacity) && opacity <= 0.05) return false;
+  }
+  const clip = visibleClipRect(element, win);
+  if (!clip) return false;
+  if (x < clip.left - 1 || x > clip.right + 1 || y < clip.top - 1 || y > clip.bottom + 1) return false;
+  if (typeof doc.elementsFromPoint === 'function' && x >= 0 && y >= 0 && x < win.innerWidth && y < win.innerHeight) {
+    const stack = doc.elementsFromPoint(x, y);
+    const targetSlide = element.closest?.('[data-carousel-item],[role="tabpanel"],[data-slide]') ?? null;
+    for (const hit of stack) {
+      if (hit === element || element.contains(hit) || hit.contains(element)) break;
+      if (config && isEmptyDecoration(hit, config)) continue;
+      if (hit.closest?.('[data-foreground-group]')) continue;
+      const hitSlide = hit.closest?.('[data-carousel-item],[role="tabpanel"],[data-slide]') ?? null;
+      if (targetSlide && hitSlide && hitSlide !== targetSlide && isOpaqueOverlayingNode(hit, win)) return false;
+      if (isOpaqueOverlayingNode(hit, win)) return false;
+    }
+  }
+  return true;
+}
+
+export function matchesLocationState(location, state) {
+  if (!location || !state) return true;
+  if (Array.isArray(location.tabs) && location.tabs.length) {
+    for (const saved of location.tabs) {
+      const liveTab = (state.tabs ?? []).find((t) => t.group === saved.group);
+      if (liveTab && liveTab.id !== saved.id && liveTab.key !== saved.key) return false;
+    }
+  }
+  if (Array.isArray(location.pages) && location.pages.length) {
+    for (const saved of location.pages) {
+      const livePage = (state.pages ?? []).find((p) => p.group === saved.group);
+      if (!livePage) continue;
+      if (saved.anchor && livePage.anchor) {
+        if (livePage.anchor !== saved.anchor) return false;
+      } else if (Number.isInteger(saved.index) && livePage.index !== saved.index) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function scopedStateForElement(element, state, doc) {
+  const tabs = [];
+  const pages = [];
+  if (!element || !state || !doc) return { tabs, pages };
+  const panel = element.closest?.('[role="tabpanel"]');
+  if (panel?.id) {
+    for (const tab of state.tabs ?? []) {
+      const tabEl = doc.getElementById?.(tab.id);
+      if (tabEl?.dataset?.tabTarget === panel.id) tabs.push({ group: tab.group, key: tab.key, id: tab.id });
+    }
+  }
+  const carousel = element.closest?.('[data-carousel]');
+  if (carousel) {
+    const group = carousel.dataset?.carousel || carousel.id;
+    const match = (state.pages ?? []).find((p) => p.group === group);
+    if (match) pages.push({ group: match.group, index: match.index, ...(match.anchor ? { anchor: match.anchor } : {}) });
+  }
+  return { tabs, pages };
+}
+
+function slidingAnchorForHit(hitEl, surface, win) {
+  if (!hitEl || !surface || !surface.contains(hitEl)) return null;
+  const direct = hitEl.closest?.('[data-carousel-item],[role="tabpanel"],[data-slide]');
+  if (direct && direct !== surface && surface.contains(direct) && direct.id) return direct;
+  const scrollModes = new Set(['auto', 'scroll', 'hidden', 'clip']);
+  for (let cursor = hitEl; cursor && cursor !== surface; cursor = cursor.parentElement) {
+    const parent = cursor.parentElement;
+    if (!parent || !surface.contains(parent)) break;
+    const pStyle = win?.getComputedStyle?.(parent);
+    const gpStyle = parent.parentElement && surface.contains(parent.parentElement) ? win?.getComputedStyle?.(parent.parentElement) : null;
+    const parentScrolls = Boolean(pStyle && (scrollModes.has(pStyle.overflowX) || scrollModes.has(pStyle.overflowY))
+      && (parent.scrollWidth > parent.clientWidth + 2 || parent.scrollHeight > parent.clientHeight + 2));
+    const parentSlides = Boolean(pStyle && pStyle.transform && pStyle.transform !== 'none'
+      && gpStyle && (scrollModes.has(gpStyle.overflowX) || scrollModes.has(gpStyle.overflowY)));
+    if ((parentScrolls || parentSlides) && cursor.id) return cursor;
+  }
+  return null;
+}
+
 export function regionBounds(target, location, overlay = null) {
+  if (location?.anchorEl?.domId && location?.anchorEl?.rect) {
+    const anchor = target?.ownerDocument?.getElementById?.(location.anchorEl.domId);
+    const ar = location.anchorEl.rect;
+    if (anchor && [ar.x, ar.y, ar.w, ar.h].every(Number.isFinite) && ar.w > 0 && ar.h > 0
+      && ar.x >= -0.05 && ar.y >= -0.05 && ar.x + ar.w <= 1.05 && ar.y + ar.h <= 1.05) {
+      const ab = anchor.getBoundingClientRect();
+      if (ab.width > 0 && ab.height > 0) {
+        return {
+          left: ab.left + ab.width * ar.x,
+          top: ab.top + ab.height * ar.y,
+          width: ab.width * ar.w,
+          height: ab.height * ar.h,
+        };
+      }
+    }
+  }
   const r = location?.rect;
   if (!r) return target.getBoundingClientRect();
   if (![r.x, r.y, r.w, r.h].every(Number.isFinite) || r.x < 0 || r.y < 0 ||
@@ -336,11 +486,25 @@ export function regionAt(frame, config, start, end) {
   const bottom = Math.min(frame.contentWindow.innerHeight, b.bottom, (Math.max(start.y, end.y) - box.top) * sy);
   if (right <= left || bottom <= top) return null;
   const point = { x: (left + right) / 2, y: (top + bottom) / 2 };
-  const hit = { node, state, element: surface, stableRow: null, overlayId: overlay?.id };
+  const hitEl = hitContent(doc, point, config);
+  const hit = { node, state, element: surface, stableRow: null, overlayId: overlay?.id, contextElement: hitEl, isRegion: true };
   const location = locationForHit(frame, point, config, hit);
   if (!location) return null;
   location.rect = { x: (left - b.left) / b.width, y: (top - b.top) / b.height,
     w: (right - left) / b.width, h: (bottom - top) / b.height };
+  const anchorNode = slidingAnchorForHit(hitEl, surface, frame.contentWindow);
+  if (anchorNode) {
+    const ab = anchorNode.getBoundingClientRect();
+    if (ab.width > 0 && ab.height > 0) {
+      const rx = (left - ab.left) / ab.width;
+      const ry = (top - ab.top) / ab.height;
+      const rw = (right - left) / ab.width;
+      const rh = (bottom - top) / ab.height;
+      if (rx >= -0.05 && ry >= -0.05 && rx + rw <= 1.05 && ry + rh <= 1.05) {
+        location.anchorEl = { domId: anchorNode.id, rect: { x: rx, y: ry, w: rw, h: rh } };
+      }
+    }
+  }
   return { location, left: left / sx, top: top / sy, width: (right - left) / sx, height: (bottom - top) / sy };
 }
 
@@ -350,7 +514,7 @@ export function locateComment(frame, point, config, options = {}) {
 }
 
 function locationForHit(frame, point, config, hit) {
-  const { element, node, state, item, stableRow, overlayId } = hit;
+  const { element, node, state, item, stableRow, overlayId, contextElement = null, isRegion = false } = hit;
   const document = frame.contentDocument;
   const { end, module, nodeId, domId, role } = node;
   const candidates = config.cases.filter((row) => row.screen === state.screen);
@@ -364,6 +528,10 @@ function locationForHit(frame, point, config, hit) {
   if (!exact && !overlayId) return null;
   const rect = element.getBoundingClientRect();
   const anchorPoint = point ?? { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  const rel = !isRegion && rect.width > 0 && rect.height > 0
+    ? { x: clamp01((anchorPoint.x - rect.left) / rect.width), y: clamp01((anchorPoint.y - rect.top) / rect.height) }
+    : null;
+  const scoped = scopedStateForElement(contextElement || element, state, document);
   const sampleId = (() => {
     try { return new URL(frame.src).pathname.split('/')[2]; } catch { return 'real'; }
   })();
@@ -374,6 +542,9 @@ function locationForHit(frame, point, config, hit) {
     caseId: exact?.caseId ?? null,
     ...(overlayId ? { overlayId } : {}),
     point: anchorPoint,
+    ...(rel ? { rel } : {}),
+    ...(scoped.tabs.length ? { tabs: scoped.tabs } : {}),
+    ...(scoped.pages.length ? { pages: scoped.pages } : {}),
     viewport: { width: frame.contentWindow.innerWidth, height: frame.contentWindow.innerHeight },
     sampleId,
     ...(stableRow !== null ? { rowKey: stableRow } : item?.dataset.rowIndex !== undefined ? { rowIndex: Number(item.dataset.rowIndex) } : {}),
