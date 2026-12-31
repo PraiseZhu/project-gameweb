@@ -36,6 +36,8 @@ Project Gameweb/
     └── workflow-runner/   # 通用弱模型流程编排内核（WorkflowAdapter 抽象）
 ```
 
+> **冻结声明：** `skills/torchlight-web/`、`skills/yise-web-ui/`、`skills/ews-web/` **已冻结，不再使用，也不再接受任何修改**（新增、编辑、重命名、删除）；未来统一以 **`standards/one-page/`**（及配套公共规范 `standards/figma-naming/`、`standards/workflow-runner/`）作为主要输出流程。仓库已添加临时门禁脚本 `.github/scripts/frozen-project-skills-gate.mjs`，在 PR 检查中强制拦截任何对上述旧项目 `skills/*` 的改动；门禁为过渡期临时脚本，待旧项目 `skills/*` 正式清理下线后一并退场。
+
 **`skills/` — 按项目切。** 一个游戏宣发页对应一个 skill，每个 skill **自包含**：自己的 `SKILL.md`（含 frontmatter）、`package.json`、`scripts/` 与 `__tests__/`、`docs/`、以及自己的发布边界清单。skill 之间不互相 import，各自可以独立发布。
 
 **`standards/` — 横切复用。** 放不属于任何单个游戏、而是被多个 skill 共同引用的规范与工具链。`standards/one-page/`：one-page 标准流程（A～H 全链命令与 `auto-onepage` 编排）。`standards/figma-naming/`：命名规范正文（`spec/`）、体检工具（CLI）、以及已规范稿的 `inventory/v2` ready 抽取。`standards/skill-shared/`：伊瑟 / 火炬公共文件清单，预览和校验漂移；默认 apply 不覆盖已经分化的文件。`standards/design-policy/`：解析 `DESIGN.md` 文首 YAML，并对做页实现做数字镜像。`standards/stop1-figma-pixel/`：停 1 像素门真源，做页 skill 只转口。`standards/workflow-runner/`：通用弱模型流程编排内核与 Adapter 抽象。skill 之间仍不互相 import。
@@ -43,6 +45,8 @@ Project Gameweb/
 **落位规则**：新增一个游戏宣发页 skill → 放 `skills/<name>/`；新增一份跨项目共用的规范或工具链 → 放 `standards/<name>/`。判断不清时，看它是否只服务于单个游戏：是则进 `skills/`，否则进 `standards/`。未规范出清单不进本仓。
 
 ## 触发词扫描（本仓）
+
+> **冻结声明：** `skills/torchlight-web/`、`skills/yise-web-ui/`、`skills/ews-web/` **已冻结不再使用与修改**（新增、编辑、重命名、删除一律拦截）；未来统一以 **`standards/one-page/`** 为主要输出流程。仓库已添加临时门禁脚本 `.github/scripts/frozen-project-skills-gate.mjs`，在 PR 检查中强制拦截任何对上述旧项目 `skills/*` 的改动；所有通用问题修复与新需求请改在 `standards/one-page/` 等公共层实现。
 
 | 规则 | 直接触发词 | 动作 |
 |------|-----------|------|
