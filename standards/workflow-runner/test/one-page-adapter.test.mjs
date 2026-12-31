@@ -601,3 +601,20 @@ test('confirm() auto-chain is a generic engine capability (mock adapter)', async
   assert.equal(out.stage, 'gate2');
   assert.deepEqual(execCalls, ['confirm', 'step', 'step']);
 });
+
+test('status verifies removal options before reusing a previous F approval', async () => {
+  const { runDir } = buildRunDir({ stopAt: 'F', multilang: true });
+  const registry = createAdapterRegistry();
+  const calls = [];
+  registry.register(createOnePageAdapter({ onePageDir, execCli(argv) {
+    calls.push(argv);
+    return { status: 0, stdout: JSON.stringify({ status: 'skipped' }) };
+  } }));
+  const options = { stripRecord: join(runDir, 'strip.json'), stripVersion: '1'.repeat(64) };
+  const card = await createWorkflowEngine({ registry, packageRoot }).status({ workflow: 'one-page', runDir, options });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][2], 'accept');
+  assert.equal(calls[0][calls[0].indexOf('--strip-record') + 1], options.stripRecord);
+  assert.equal(card.action, 'BLOCKED');
+  assert.match(card.reason, /仅剩基础语言/);
+});
