@@ -9,7 +9,7 @@ import { fileHashes } from '../../src/e-multilang/e-check.mjs';
 import { checkEntry } from '../../src/stage-record.mjs';
 import { buildPreviewSite, inspectRound } from '../../src/xdsite/build-preview-site.mjs';
 import { deploymentPlan, checkDeployment } from '../../src/xdsite/deploy-xdsite.mjs';
-import { approveXdsite } from '../../src/xdsite/xdsite-record.mjs';
+import { approveXdsite, main as xdsiteMain, reviewPreview } from '../../src/xdsite/xdsite-record.mjs';
 import { triageComments } from '../../src/xdsite/comment-triage.mjs';
 import { runGPackage } from '../../src/g-package/g-package.mjs';
 import { runHFreeze } from '../../src/h-freeze/h-freeze.mjs';
@@ -175,6 +175,39 @@ export async function verifyXdsiteChain(options,root) {
       headers:{ 'Content-Type':types[path.split('.').at(-1)] ?? 'application/octet-stream' },
     });
   } };
+  // 读真实组装包，网络只走本地 Worker。仅评论故障时仍应给出本轮预览地址。
+  const deliveryInputs = { ...deploy,...evidence('confirmation',consent),
+    ...evidence('siteLock',{ schema:'onepage-xdsite-site-lock/v1',...target }),...proof };
+  const locked = deploymentPlan(deliveryInputs).plan;
+  const transport = fault => ({
+    fetchImpl:(url,init) => {
+      if (new URL(url).pathname === fault) return new Response('offline',{ status:503 });
+      return worker.fetch(new Request(url,init),{ ASSETS });
+    },
+  });
+  const args = Object.entries(deliveryInputs).filter(([key]) => key !== 'status')
+    .flatMap(([key,value]) => ['--' + key.replace(/[A-Z]/g, c => '-' + c.toLowerCase()),value]);
+  const log = console.log;
+  let cliResult;
+  try {
+    console.log = line => { cliResult = JSON.parse(line); };
+    assert.equal(await xdsiteMain('deploy',args,transport('/api/qa-comments')),0);
+  } finally { console.log = log; }
+  assert.equal(cliResult.status,'preview');
+  const warning = cliResult.delivery;
+  assert.equal(warning.previewUrl,plan.previewUrl,warning.message);
+  assert.ok(warning.message.includes(plan.previewUrl));
+  assert.match(warning.message,/评论异常.*修复.*复验/);
+  assert.equal(warning.deploymentId,receipt.result.deployment.id);
+  assert.equal(warning.round,1);
+  const blocked = await reviewPreview(locked,deliveryInputs,transport('/qa-preview/'));
+  assert.equal(blocked.previewAllowed,false);
+  assert.equal(blocked.previewUrl,undefined);
+  const recovered = await reviewPreview(locked,deliveryInputs,transport());
+  assert.equal(recovered.commentRead,'passed',recovered.message);
+  assert.equal(recovered.commentWrite,'unverified');
+  assert.equal(recovered.failures.length,0);
+
   const server = createServer(async (request,response) => {
     try {
       const result = await worker.fetch(new Request('http://127.0.0.1:' + server.address().port + request.url,{

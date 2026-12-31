@@ -2803,6 +2803,7 @@ fb.save(sys.argv[2])
     previousDeploymentId: null,
     basis: 'auto-onepage 压缩部署确认',
   });
+  attachEv('siteLock', { schema: 'onepage-xdsite-site-lock/v1', ...target });
   const planned = await runAutoOnePage(interruptedForResume.engine, {});
   assert.equal(planned.status, 'waiting', JSON.stringify(planned));
   assert.equal(planned.details.status, 'plan-only');
@@ -2830,7 +2831,15 @@ fb.save(sys.argv[2])
     comments: [{ commentId: 'c1', version: manifest.round, lang: 'cn', end: 'pc', screen: null, text: '压缩轮次评论分类测试' }],
   });
   interruptedForResume.engine.stages.xdsite.batches = [commentBatch];
-  const triaged = await runAutoOnePage(interruptedForResume.engine, {});
+  let commentsOffline = true;
+  const transport = { xdsite: { fetchImpl: async (url) => {
+    const path = new URL(url).pathname;
+    if (path === '/api/qa-comments') return commentsOffline ? new Response('offline', { status: 503 }) : Response.json({ durable: true, comments: [] });
+    return new Response(path.endsWith('.json') ? '{}' : '<html>preview</html>');
+  } } };
+  const triaged = await runAutoOnePage(interruptedForResume.engine, transport);
+  assert.equal(triaged.delivery.previewUrl, plan.previewUrl);
+  assert.match(triaged.delivery.message, /评论异常.*503.*修复.*复验/);
   assert.equal(triaged.status, 'waiting', JSON.stringify(triaged));
   assert.equal(triaged.group, 4);
   assert.equal(triaged.step, 'xdsite');
@@ -2839,7 +2848,9 @@ fb.save(sys.argv[2])
   interruptedForResume.engine.stages.xdsite.decisions = writeJsonArtifact(evDir, 'decisions', {
     c1: { kind: 'base-language', basis: '合成测试已确认分类' },
   });
-  const waitFinalConfirm = await runAutoOnePage(interruptedForResume.engine, {});
+  commentsOffline = false;
+  const waitFinalConfirm = await runAutoOnePage(interruptedForResume.engine, transport);
+  assert.equal(waitFinalConfirm.delivery.commentRead, 'passed');
   assert.equal(waitFinalConfirm.status, 'waiting', JSON.stringify(waitFinalConfirm));
   assert.deepEqual(waitFinalConfirm.details, { manifestSha256 });
 
@@ -2852,9 +2863,15 @@ fb.save(sys.argv[2])
     receiptSha256: interruptedForResume.engine.stages.xdsite.receiptSha256,
     previewUrl: plan.previewUrl,
   });
-  const afterXdsite = await runAutoOnePage(interruptedForResume.engine, {});
+  const afterXdsite = await runAutoOnePage(interruptedForResume.engine, transport);
   assert.ok(['G', 'H'].includes(afterXdsite.step), '压缩轮次应已顺利通过 xdsite 终审并推进至 G/H：' + JSON.stringify(afterXdsite));
   const finalState = JSON.parse(readFileSync(join(interruptedForResume.stateDir, 'auto-onepage.json'), 'utf8'));
+  assert.deepEqual(finalState.previewChecks.map(row => row.commentRead), ['failed', 'passed', 'passed']);
+  // G/H 被阻断时不返回预览地址，评论检查结果仍应保存在本轮记录中。
+  const latestCheck = finalState.previewChecks.at(-1);
+  assert.equal(latestCheck.commentWrite, 'unverified');
+  if (afterXdsite.status === 'stopped') assert.equal(afterXdsite.delivery, undefined);
+  else assert.deepEqual(afterXdsite.delivery, latestCheck);
   assert.ok(finalState.receipts.some((entry) => entry.step === 'xdsite'), 'xdsite 终审阶段应已落账');
 
   // 非压缩轮次（无 P 阶段记录）在 xdsite-preview 中断恢复路径行为不变

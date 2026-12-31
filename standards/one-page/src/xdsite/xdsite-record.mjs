@@ -10,6 +10,7 @@ import { byteDigest, isDigest } from '../handoff-check.mjs';
 import { buildStageRecord } from '../stage-record.mjs';
 import { buildPreviewSite, inspectRound, inspectSiteSource, json, plainPath, SITE_MANIFEST, verifyRoundAgainstSource } from './build-preview-site.mjs';
 import { boundJson, buildPlan, checkDeployment, deploymentPlan, hasText, verifyDeployRound } from './deploy-xdsite.mjs';
+import { checkPreviewDelivery } from './post-deploy-smoke.mjs';
 import { triageComments } from './comment-triage.mjs';
 import { XDSITE_KIND } from './kind.mjs';
 
@@ -121,7 +122,7 @@ export function approveXdsite(options) {
 
 const inputs = 'p-record p-version python approval approval-version page-pack page-version check check-version scope-version handoff-pack handoff-version consumer-contract assets-pack assets-version assets-sha256 e-record e-version f-record f-version strip-record strip-version monolingual-preview';
 const deploy = 'round-dir manifest-sha256 target target-sha256 live live-sha256 confirmation confirmation-sha256';
-const flags = { build:inputs + ' output',deploy:deploy + ' p-record p-version site-lock site-lock-sha256',triage:'round-dir manifest-sha256 comments decisions p-record p-version',
+const flags = { build:inputs + ' output',deploy:deploy + ' receipt receipt-sha256 p-record p-version site-lock site-lock-sha256',triage:'round-dir manifest-sha256 comments decisions p-record p-version',
   approve:inputs + ' ' + deploy + ' deploy-confirmation deploy-confirmation-sha256 receipt receipt-sha256 output' };
 
 function readInput(path) {
@@ -129,7 +130,12 @@ function readInput(path) {
   return JSON.parse(readRegular(dirname(file),basename(file)));
 }
 
-export function main(mode,argv) {
+export function reviewPreview(plan,options,transport) {
+  const receipt = boundJson(options.receipt,options.receiptSha256).value;
+  return checkPreviewDelivery(plan,receipt,options.roundDir,transport);
+}
+
+export function main(mode,argv,transport) {
   try {
     const keys = flags[mode].split(' ');
     const { values } = parseArgs({ args:argv,options:{ help:{ type:'boolean' },...Object.fromEntries(keys.map((key) => [key,{ type:'string',multiple:key === 'comments' }])) } });
@@ -137,7 +143,18 @@ export function main(mode,argv) {
     const options = Object.fromEntries(Object.entries(values).map(([key,value]) => [key.replace(/-([a-z])/g,(_,letter) => letter.toUpperCase()),value]));
     let result;
     if (mode === 'build') result = buildPreviewSite(options);
-    else if (mode === 'deploy') result = deploymentPlan(options);
+    else if (mode === 'deploy') {
+      result = deploymentPlan(options);
+      if (options.receipt || options.receiptSha256) {
+        return reviewPreview(result.plan,options,transport).then(delivery => {
+          console.log(JSON.stringify({ status:delivery.previewAllowed ? 'preview' : 'stopped',delivery }));
+          return delivery.previewAllowed ? 0 : 1;
+        }).catch(error => {
+          console.error(JSON.stringify({ status:'fail',reason:error.message }));
+          return 1;
+        });
+      }
+    }
     else if (mode === 'approve') result = approveXdsite(options);
     else {
       const pOptions = {};

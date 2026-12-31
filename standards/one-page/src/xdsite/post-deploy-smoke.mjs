@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { checkSiteLock, boundJson } from './deploy-xdsite.mjs';
+import { checkSiteLock, boundJson, checkDeployment } from './deploy-xdsite.mjs';
 
 export const SMOKE_SCHEMA = 'onepage-xdsite-smoke-report/v1';
 
@@ -40,7 +40,7 @@ export function collectSmokeTargets({
 
   if (commentApi) {
     const url = new URL(commentApi, root);
-    if (commentPageId) url.searchParams.set('pageKey', commentPageId);
+    if (commentPageId?.trim()) url.searchParams.set('pageKey', commentPageId);
     add({ kind: 'comment-api', path: url.pathname + url.search, url: url.href, json: true });
   }
 
@@ -76,11 +76,27 @@ export function collectSmokeTargets({
   return targets;
 }
 
+// 严格检查记录每一项失败，只有评论问题可以单独放行预览。
+function deliveryStatus(results, lock, pageKey) {
+  const comment = results.find(row => row.kind === 'comment-api');
+  const previewAllowed = Boolean(lock) && results.some(row => row.kind === 'html')
+    && results.some(row => row.kind === 'qa-shell')
+    && results.every(row => row.kind === 'comment-api' || row.ok);
+  const commentRead = !comment || !pageKey?.trim() ? 'unverified' : comment.ok ? 'passed' : 'failed';
+  const action = [401,403].includes(comment?.status) ? '请登录并检查访问权限，仍异常时修复后复验。'
+    : '请修复共享评论后复验读取、发布和定位。';
+  const notice = commentRead === 'failed' ? '共享评论异常（' + comment.reason + '），' + action
+    : commentRead === 'passed' ? '共享评论读取正常，写入未验证。' : '评论未验证，请核对本轮配置并补测。';
+  return { previewAllowed, commentRead, commentWrite:'unverified',
+    message:(previewAllowed ? '预览可交付。' : '预览交付已阻断。') + notice };
+}
+
 function blockedBySiteLock(reason) {
   return {
     schema: SMOKE_SCHEMA,
     ok: false,
     blockedBy: 'site-lock',
+    delivery: deliveryStatus([]),
     reason,
     checkedCount: 0,
     passedCount: 0,
@@ -96,6 +112,7 @@ function inputFailure(reason) {
     schema: SMOKE_SCHEMA,
     ok: false,
     blockedBy: 'input',
+    delivery: deliveryStatus([]),
     reason,
     checkedCount: 0,
     passedCount: 0,
@@ -173,15 +190,21 @@ export async function runPostDeploySmoke({
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const response = await fetchImpl(item.url, { method: 'GET', headers, signal: controller.signal });
+      if (item.kind === 'comment-api' && !commentPageId?.trim()) throw new Error('缺少本轮页面编号');
+      const response = await fetchImpl(item.url, { method: 'GET', headers, signal: controller.signal, redirect: 'manual' });
       const status = response.status;
       const text = await response.text();
       let reason = null;
       if (status !== 200) reason = 'HTTP 状态非 200：' + status;
       else if (!text || text.length === 0) reason = '响应体为空';
-      else if (item.kind === 'html' && !/<html/i.test(text) && !/<!doctype/i.test(text)) reason = 'HTML 响应缺少 <html 或 <!doctype';
+      else if (['html','qa-shell'].includes(item.kind) && !/<html/i.test(text) && !/<!doctype/i.test(text)) reason = 'HTML 响应缺少 <html 或 <!doctype';
       else if (item.json || /\.json(?:$|\?)/i.test(item.url)) {
-        try { JSON.parse(text); } catch { reason = '响应体不是合法 JSON'; }
+        try {
+          const data = JSON.parse(text);
+          if (item.kind === 'comment-api' && (data?.durable !== true || !Array.isArray(data.comments))) {
+            reason = '未确认持久化或缺少评论列表';
+          }
+        } catch { reason = '响应体不是合法 JSON'; }
       }
       result = {
         kind: item.kind,
@@ -228,9 +251,32 @@ export async function runPostDeploySmoke({
     passedCount,
     failedCount,
     siteLock: lockSummary,
+    delivery: deliveryStatus(results, lockSummary, commentPageId),
     results,
     failures,
     summary,
+  };
+}
+
+// 仅在部署回执与本地轮次均核对通过后发起只读检查，不在评审站写测试评论。
+export async function checkPreviewDelivery(plan, receipt, roundDir, { fetchImpl, headers } = {}) {
+  const deployment = checkDeployment(plan,receipt,{ roundDir });
+  const config = JSON.parse(readFileSync(join(roundDir,'assets/qa-preview/config.json'),'utf8'));
+  const manifest = JSON.parse(readFileSync(join(roundDir,'xdsite-manifest.json'),'utf8'));
+  if (config.siteRound !== plan.round || manifest.round !== plan.round || config.fingerprint !== manifest.fingerprint) {
+    throw new Error('预览配置与部署轮次不符');
+  }
+  const report = await runPostDeploySmoke({
+    baseUrl:plan.target.url, target:plan.target, siteLock:plan.siteLock, manifest,
+    languages:manifest.binding.languages, commentPageId:config.commentPageId, commentApi:config.commentApi,
+    fetchImpl, headers,
+  });
+  const { previewAllowed, message } = report.delivery;
+  return {
+    ...report.delivery, deploymentId:deployment.deploymentId, round:plan.round, commentPageId:config.commentPageId,
+    checkedAt:new Date().toISOString(), failures:report.failures,
+    ...(previewAllowed ? { previewUrl:deployment.previewUrl } : {}),
+    message:previewAllowed ? deployment.previewUrl + ' ' + message : message + ' ' + report.summary,
   };
 }
 

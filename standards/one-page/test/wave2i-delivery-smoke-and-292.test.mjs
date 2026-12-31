@@ -420,7 +420,7 @@ async function withSmokeServer(t) {
     enStatus: 200,
     enBody: '<!doctype html><html><body>EN</body></html>',
     commentsStatus: 200,
-    commentsBody: '{"ok":true}',
+    commentsBody: '{"durable":true,"comments":[]}',
     jsStatus: 200,
     jsBody: 'window.__ready = true;\n',
     manifestStatus: 200,
@@ -432,11 +432,15 @@ async function withSmokeServer(t) {
     const url = new URL(req.url, 'http://127.0.0.1');
     if (url.pathname === '/product/real/cn.html') { res.writeHead(200, { 'content-type': 'text/html' }); return res.end('<html><body>CN</body></html>'); }
     if (url.pathname === '/product/real/en.html') { res.writeHead(state.enStatus, { 'content-type': 'text/html' }); return res.end(state.enBody); }
-    if (url.pathname === '/api/qa-comments') { res.writeHead(state.commentsStatus, { 'content-type': 'application/json' }); return res.end(state.commentsBody); }
+    if (url.pathname === '/api/qa-comments') {
+      state.pageKey = url.searchParams.get('pageKey');
+      res.writeHead(state.commentsStatus, { 'content-type': 'application/json' });
+      return res.end(state.commentsBody);
+    }
     if (url.pathname === '/product/real/js/config.js') { res.writeHead(state.jsStatus, { 'content-type': 'text/javascript' }); return res.end(state.jsBody); }
     if (url.pathname === '/product/real/assets/manifest.json') { res.writeHead(state.manifestStatus, { 'content-type': 'application/json' }); return res.end(state.manifestBody); }
     if (url.pathname === '/product/real/css/main.css') { res.writeHead(200, { 'content-type': 'text/css' }); return res.end(state.cssBody); }
-    if (url.pathname === '/qa-preview/') { res.writeHead(200, { 'content-type': 'text/html' }); return res.end('<html>qa</html>'); }
+    if (url.pathname === '/qa-preview/') { res.writeHead(state.shellStatus ?? 200, { 'content-type': 'text/html' }); return res.end('<html>qa</html>'); }
     res.writeHead(404); return res.end('not found');
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -444,6 +448,53 @@ async function withSmokeServer(t) {
   const baseUrl = 'http://127.0.0.1:' + server.address().port + '/';
   return { state, baseUrl };
 }
+
+test('P0-19 仅评论故障允许预览，严格检查仍失败，重测只确认读取', async (t) => {
+  const { state, baseUrl } = await withSmokeServer(t);
+  const options = { baseUrl, languages: ['cn'], manifest: smokeManifest, siteLock: smokeSiteLock,
+    target: smokeTarget, commentPageId: 'round-1' };
+  state.commentsStatus = 503;
+  const failed = await runPostDeploySmoke(options);
+  assert.equal(failed.ok, false);
+  assert.equal(failed.delivery.previewAllowed, true);
+  assert.equal(failed.delivery.commentRead, 'failed');
+  assert.match(failed.delivery.message, /评论异常.*503.*修复.*复验/);
+  assert.equal(state.pageKey, 'round-1');
+  await assert.rejects(assertPostDeploySmoke(options), /503/);
+  state.commentsStatus = 200;
+  const fixed = await runPostDeploySmoke(options);
+  assert.equal(fixed.ok, true);
+  assert.equal(fixed.delivery.commentRead, 'passed');
+  assert.equal(fixed.delivery.commentWrite, 'unverified');
+  assert.match(fixed.delivery.message, /写入未验证/);
+  assert.equal(failed.delivery.commentRead, 'failed');
+});
+
+test('P0-19 登录、无效回执、未检查及混合故障分别处理', async (t) => {
+  const { state, baseUrl } = await withSmokeServer(t);
+  const run = (extra = {}) => runPostDeploySmoke({ baseUrl, languages: ['cn'], manifest: smokeManifest,
+    siteLock: smokeSiteLock, target: smokeTarget, commentPageId: 'round-1', ...extra });
+  for (const body of ['<html>Login</html>', '{}', '{"durable":false,"comments":[]}', '{"durable":true,"comments":{}}']) {
+    state.commentsBody = body;
+    const report = await run();
+    assert.equal(report.ok, false);
+    assert.equal(report.delivery.commentRead, 'failed');
+    assert.equal(report.delivery.previewAllowed, true);
+  }
+  state.commentsStatus = 401;
+  assert.match((await run()).delivery.message, /登录/);
+  for (const extra of [{ commentApi: '' }, { commentPageId: '' }]) {
+    const report = await run(extra);
+    assert.equal(report.delivery.commentRead, 'unverified');
+    assert.match(report.delivery.message, /评论未验证/);
+  }
+  state.shellStatus = 404;
+  const mixed = await run();
+  assert.equal(mixed.delivery.previewAllowed, false);
+  assert.match(mixed.delivery.message, /评论异常/);
+  assert.equal((await run({ siteLock: null })).delivery.previewAllowed, false);
+  assert.equal((await run({ checkQaShell: false })).delivery.previewAllowed, false);
+});
 
 test('SC-I2 冒烟正例：200 全通、目标清单完整并返回通过报告', async (t) => {
   const { state, baseUrl } = await withSmokeServer(t);
@@ -530,7 +581,7 @@ test('SC-I2 反例：HTML 404、评论 API 500/非 JSON、关键静态资源 404
   report = await run();
   assert.equal(report.ok, false);
   assert.ok(report.failures.some((row) => row.kind === 'comment-api' && /不是合法 JSON/.test(row.reason)));
-  state.commentsBody = '{"ok":true}';
+  state.commentsBody = '{"durable":true,"comments":[]}';
 
   state.jsStatus = 404; state.jsBody = 'missing';
   report = await run();
