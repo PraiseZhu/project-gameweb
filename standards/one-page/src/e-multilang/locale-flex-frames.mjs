@@ -4,8 +4,8 @@
 // <div class="flex-frame"> wrapper，用 CSS flex 原生语义排版：自然换行 + HUG 高度，
 // 底缘钉在设计位置向上长。BOTTOM 锚定 margin 上移方案整体废除。
 import { pageDomId } from './locale-variant-dom.mjs';
-import { localeSelector } from './locale-css-fit.mjs';
-import { isPushableHorizontalHugFrame } from './locale-hug-fit.mjs';
+import { classifyTypographySlot, localeSelector, SLOT_KIND } from './locale-css-fit.mjs';
+import { isPushableHorizontalHugFrame, isRotatedNode } from './locale-hug-fit.mjs';
 import { scopeNodes } from '../inventory-walk.mjs';
 
 const FINITE = (v) => Number.isFinite(v);
@@ -64,13 +64,31 @@ export function collectModalFlexFrames({ end, inventory, byId }) {
       grpBox: grpAncestor.box,
       directChildIds: directChildren.map((child) => child.id),
       childDomIds,
-      children: directChildren.map((child) => ({
-        id: child.id, domId: pageDomId(end, child), role: child.role ?? null,
-        type: child.type, name: child.name ?? '', box: child.box ?? null,
-        layoutSizingHorizontal: child.layout?.layoutSizingHorizontal ?? null,
-        text: child.type === 'TEXT' || child.role === 'copy',
-        btn: child.role === 'btn' || /^btn\//.test(child.name ?? ''),
-      })),
+      children: directChildren.map((child) => {
+        const textAutoResize = child.text?.autoResize ?? child.text?.textAutoResize ?? null;
+        const insideBtn = child.role === 'btn' || /^btn\//.test(child.name ?? '')
+          || (child.ancestorIds ?? []).some((id) => {
+            const ancestor = lookup.get(id);
+            return ancestor && (ancestor.role === 'btn' || /^btn\//.test(ancestor.name ?? ''));
+          });
+        const singleLine = child.type === 'TEXT' || child.role === 'copy'
+          ? Boolean(child.text?.singleLine === true || textAutoResize === 'WIDTH_AND_HEIGHT')
+          : false;
+        const descriptor = {
+          id: child.id, domId: pageDomId(end, child), role: child.role ?? null,
+          type: child.type, name: child.name ?? '', box: child.box ?? null,
+          layoutSizingHorizontal: child.layout?.layoutSizingHorizontal ?? null,
+          layoutSizingVertical: child.layout?.layoutSizingVertical ?? null,
+          textAutoResize,
+          rotated: isRotatedNode(child, lookup),
+          insideBtn,
+          singleLine,
+          text: child.type === 'TEXT' || child.role === 'copy',
+          btn: child.role === 'btn' || /^btn\//.test(child.name ?? ''),
+        };
+        descriptor.slotKind = classifyTypographySlot(descriptor);
+        return descriptor;
+      }),
     });
   }
   return out;
@@ -167,12 +185,25 @@ const rem = (designPx) => (designPx / 200).toFixed(6).replace(/0+$/, '').replace
  * 不需要重居中；counterAxisAlignItems=CENTER 只影响 children 的 align-self）。
  * children：清零绝对定位 margin，文本 child 换行+HUG，btn child 只清零 margin。
  */
-export function flexFrameRules(tag, frame) {
+export function flexFrameRules(tag, frame, { hardSingleDomIds = null } = {}) {
   const rules = [];
   const { box, grpBox } = frame;
   if (frame.kind === 'horizontal-hug-row') {
     const cls = frame.className ?? flexFrameClassName(frame.frameId, frame.end);
-    const alignItems = frame.counterAxisAlignItems === 'CENTER' ? 'center'
+    const children = frame.children ?? [];
+    const hasTextChild = children.some((child) => child.text);
+    const hasDecoChild = children.some((child) => !child.text);
+    const verticalCenters = children
+      .map((child) => (Number.isFinite(child.box?.y) && Number.isFinite(child.box?.h) ? child.box.y + child.box.h / 2 : null))
+      .filter((value) => value != null);
+    const boxesAligned = verticalCenters.length < 2
+      ? true
+      : (Math.max(...verticalCenters) - Math.min(...verticalCenters)) <= 2;
+    const explicitMinMax = frame.counterAxisAlignItems === 'MIN' || frame.counterAxisAlignItems === 'MAX';
+    // 装饰标题组（左右装饰兄弟 + 文本）：稿面未显式 MIN/MAX 且几何中心本就齐平时，
+    // 默认垂直居中，避免装饰与标题错位。
+    const defaultCenter = hasTextChild && hasDecoChild && !explicitMinMax && boxesAligned;
+    const alignItems = frame.counterAxisAlignItems === 'CENTER' || defaultCenter ? 'center'
       : frame.counterAxisAlignItems === 'MAX' ? 'flex-end' : 'flex-start';
     const wrapper = [
       'display:flex',
@@ -239,7 +270,10 @@ export function flexFrameRules(tag, frame) {
     const parts = ['margin-left:0', 'margin-top:0', 'margin-bottom:0',
       'align-self:' + (centerChildren ? 'center' : 'stretch')];
     if (child.text) {
-      parts.push('white-space:pre-wrap', 'height:auto');
+      const hardSingle = hardSingleDomIds?.has?.(child.domId)
+        || classifyTypographySlot(child) === SLOT_KIND.HARD_SINGLE_LINE;
+      if (hardSingle) parts.push('white-space:nowrap');
+      else parts.push('white-space:pre-wrap', 'height:auto');
       // 文本宽按 layoutSizingHorizontal 分三档（2026-12-17 预约弹窗实证）：
       // FIXED 按稿文本宽写死；FILL 填满容器（flex:1 让兄弟固定元素先占位）；
       // HUG 不设宽度——内容自然宽、上限容器剩余空间（width:100% 会把 HORIZONTAL

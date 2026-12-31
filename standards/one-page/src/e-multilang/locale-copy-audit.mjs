@@ -1,4 +1,5 @@
 import { missingGlyphs } from '../cmap.mjs';
+import { normalizeEnglishQuotesText } from './locale-typography.mjs';
 
 const token = /\{\{\s*[\w.]+\s*\}\}|\{[\w.]+\}|%\d+\$[sdif]|%[sdif]/gu;
 const tokens = (text) => [...text.matchAll(token)].map(([match]) => match.replace(/\s/g, '')).sort();
@@ -9,7 +10,7 @@ export function checkedLocale(lang) {
   return localeTags[lang];
 }
 
-export function auditCopy({ source, translation, font, target }) {
+export function auditCopy({ source, translation, font, target, lang = null }) {
   if (translation == null || typeof translation === 'string' && !translation.trim()) {
     return { text:'—', untranslated:true, warnings:[] };
   }
@@ -17,11 +18,19 @@ export function auditCopy({ source, translation, font, target }) {
     throw new Error('动态占位符不一致：' + target);
   }
   const warnings = [];
-  if (translation !== translation.trim() || /[\p{Cc}\p{Cf}\uFFFD]/u.test(translation.replace(/[\n\t]/g, ''))) warnings.push('译文包含边界空白、控制字符或替换字符');
+  let text = translation;
+  if (typeof lang === 'string' && /^en(?:-|$)/i.test(lang)) {
+    const normalized = normalizeEnglishQuotesText(text, { lang });
+    if (normalized !== text) {
+      warnings.push('英文弯引号已规范为 ASCII 直引号');
+      text = normalized;
+    }
+  }
+  if (text !== text.trim() || /[\p{Cc}\p{Cf}\uFFFD]/u.test(text.replace(/[\n\t]/g, ''))) warnings.push('译文包含边界空白、控制字符或替换字符');
   if (!font) throw new Error('缺目标语言核验字体：' + target);
-  const missing = missingGlyphs(font, translation);
+  const missing = missingGlyphs(font, text);
   if (missing.length) throw new Error('目标语言字体缺字：' + target + ' / ' + missing.join(' '));
-  return { text:translation, untranslated:false, warnings };
+  return { text, untranslated:false, warnings };
 }
 
 export function translationIndex({ matched, pending }, lang) {

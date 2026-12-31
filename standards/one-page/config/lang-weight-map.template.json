@@ -1,0 +1,41 @@
+{
+  "schema": "onepage-lang-weight-map/v1",
+  "languages": {
+    "zh-CN": {
+      "heading": 700,
+      "subheading": 600,
+      "body": 400,
+      "caption": 400,
+      "button": 600
+    },
+    "zh-TW": {
+      "heading": 700,
+      "subheading": 600,
+      "body": 400,
+      "caption": 400,
+      "button": 600
+    },
+    "en": {
+      "heading": 700,
+      "subheading": 600,
+      "body": 400,
+      "caption": 400,
+      "button": 600
+    },
+    "ja": {
+      "heading": 700,
+      "subheading": 600,
+      "body": 400,
+      "caption": 400,
+      "button": 600
+    },
+    "ko": {
+      "heading": 700,
+      "subheading": 600,
+      "body": 400,
+      "caption": 400,
+      "button": 600
+    }
+  },
+  "projectOverrides": {}
+}

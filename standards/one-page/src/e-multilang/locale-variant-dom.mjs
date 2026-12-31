@@ -6,6 +6,7 @@
 import { localeConfig, parseConfig, payloadJson } from './locale-html.mjs';
 import { endFile } from '../handoff-check.mjs';
 import { localeSelector } from './locale-css-fit.mjs';
+import { normalizeEnglishQuotesText, wrapAtomicTokensHtml } from './locale-typography.mjs';
 import { sha256Hex } from '../canonical.mjs';
 import { normalizeCopyText, variantBoxRem, variantDesignPxToRem, variantInstanceScale, VARIANT_DESIGN_PX_PER_REM } from './locale-variant-fit.mjs';
 
@@ -630,19 +631,23 @@ export function renderVariantFragments(plan, tag) {
     } else {
       const tagName = item.interaction === 'reused' || item.interaction === 'configured' ? 'button' : 'div';
       const typeAttr = tagName === 'button' ? ' type="button"' : '';
-      rules.push(ruleFor(tag, item.domId, item.layout));
+      const wordBreak = /^(?:ko|kr)(?:-|$)/i.test(String(tag || '')) ? 'keep-all' : 'normal';
+      const bareText = !item.texts.length && item.text;
+      rules.push(ruleFor(tag, item.domId, item.layout, bareText
+        ? (item.insideBtn ? 'white-space:nowrap' : 'white-space:pre-wrap')
+          + ';overflow-wrap:normal;word-break:' + wordBreak : undefined));
       let inner = '';
       if (item.imagePlan) {
         const artId = item.domId + '-art';
         rules.push(localeSelector(tag, artId) + '{position:absolute;left:0;top:0;width:100%;height:100%;margin:0;pointer-events:none}');
         inner += '<img class="variant-injected-art" id="' + artId + '" alt="" aria-hidden="true" src="' + esc(item.imagePlan.path) + '">';
       }
-      if (!item.texts.length && item.text) {
-        inner += esc(item.text);
+      if (bareText) {
+        inner += wrapAtomicTokensHtml(esc(normalizeEnglishQuotesText(item.text, { lang: tag })));
       }
       for (const text of item.texts ?? []) {
         // 按钮内注入文本 nowrap（2026-12-17 Lead (c) 裁定第 6 条）；其他注入文本保持 pre-wrap。
-        const extras = [item.insideBtn ? 'white-space:nowrap' : 'white-space:pre-wrap', 'overflow-wrap:normal', 'word-break:normal'];
+        const extras = [item.insideBtn ? 'white-space:nowrap' : 'white-space:pre-wrap', 'overflow-wrap:normal', 'word-break:' + wordBreak];
         if (text.align === 'CENTER') extras.push('text-align:center');
         else if (text.align === 'RIGHT') extras.push('text-align:right');
         if (Number.isFinite(text.lineHeightPercent)) extras.push('line-height:' + (text.lineHeightPercent / 100).toFixed(4));
@@ -651,7 +656,7 @@ export function renderVariantFragments(plan, tag) {
           extras.push('color:rgba(' + r255 + ',' + g255 + ',' + b255 + ',' + (text.color.a ?? 1) + ')');
         }
         rules.push(ruleFor(tag, text.domId, text.layout, extras.join(';')));
-        inner += '<span class="copy variant-injected" id="' + text.domId + '">' + esc(text.text) + '</span>';
+        inner += '<span class="copy variant-injected" id="' + text.domId + '">' + wrapAtomicTokensHtml(esc(normalizeEnglishQuotesText(text.text, { lang: tag }))) + '</span>';
       }
       html = '<' + tagName + typeAttr + ' class="module variant-injected" id="' + item.domId + '" data-variant-slot="' + slot + '"' + variantNodeAttr + linkAttr + actionAttr + '>' + inner + '</' + tagName + '>';
     }

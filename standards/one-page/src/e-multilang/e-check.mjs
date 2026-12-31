@@ -13,6 +13,8 @@ import { checkedLocale, localeTags } from './locale-copy-audit.mjs';
 import { verifyLocaleForeignNodes } from './locale-foreign-nodes.mjs';
 import { parseVariationSettings, sameVariationAxes, matchesPlatformFontResource } from '../font-instance.mjs';
 import { evaluateAlignDrift } from './locale-css-fit.mjs';
+import { auditDecoratedTitleCentering, auditRenderedLineBreaks } from './locale-typography.mjs';
+import { assertFontsReadyZeroFallback, verifyFontsReadyZeroFallback } from '../c-check/font-ready-gate.mjs';
 
 export const E_KIND = 'e-multilang';
 export const E_SCHEMA = 'onepage-e-multilang/v1';
@@ -409,7 +411,7 @@ export async function verifyLocaleFontRows(page, context, rows) {
           '外语目标字体资源缺别名/覆盖依据：' + row.id);
         }
       }
-      const textChars = [...new Set([...String(row.text ?? '')].filter((ch) => ![10, 13, 32].includes(ch.codePointAt(0))))];
+      const textChars = [...new Set([...String(row.text ?? '')].filter((ch) => ![10, 13, 32, 0x2060].includes(ch.codePointAt(0))))];
       const declaredCoverage = new Set(resources.flatMap((resource) => resource.coveredChars));
       need(textChars.every((ch) => declaredCoverage.has(ch)),
         '外语目标已声明资源栈不覆盖显示文字：' + row.id + ' / ' + textChars.join(''));
@@ -431,9 +433,33 @@ export async function verifyLocaleFontRows(page, context, rows) {
         need(Number.isFinite(loaded.fontWeight) && Math.abs(loaded.fontWeight - target.expectedWeight) <= 0.01,
           '外语目标字体字重与预期不符：' + row.id + ' / ' + loaded.fontWeight + ' != ' + target.expectedWeight);
       }
-      const { fonts } = await session.send('CSS.getPlatformFontsForNode', { nodeId });
+      let { fonts } = await session.send('CSS.getPlatformFontsForNode', { nodeId });
+      // atomic-flow / atomic-token 包裹文本：合并宿主与全部 atomic 子 span 的 CDP 字体结果。
+      const { nodeIds: atomicNodeIds } = await session.send('DOM.querySelectorAll', {
+        nodeId, selector: '[data-atomic-flow], [data-atomic-token]',
+      });
+      if (Array.isArray(atomicNodeIds) && atomicNodeIds.length) {
+        const mergedFonts = [];
+        const seenFonts = new Set();
+        const collect = (items) => {
+          for (const item of items ?? []) {
+            const key = JSON.stringify(item);
+            if (seenFonts.has(key)) continue;
+            seenFonts.add(key);
+            mergedFonts.push(item);
+          }
+        };
+        collect(fonts);
+        for (const atomicNodeId of atomicNodeIds) {
+          if (atomicNodeId === nodeId) continue;
+          const nested = await session.send('CSS.getPlatformFontsForNode', { nodeId: atomicNodeId });
+          collect(nested?.fonts);
+        }
+        fonts = mergedFonts;
+      }
       need(Array.isArray(fonts) && fonts.length, '外语目标 CDP 未报告实际字体：' + row.id);
       const matched = [];
+      // 严格 100% 零系统回退：CDP 报告的每一个平台字体都必须是自定义字体且有字形。
       for (const font of fonts) {
         need(font.isCustomFont, '外语目标发生系统字体回退：' + row.id);
         need(Number(font.glyphCount) > 0, '外语目标实际字体没有字形：' + row.id);
@@ -454,6 +480,11 @@ export async function verifyLocaleFontRows(page, context, rows) {
           '外语目标使用未承担补字的声明回退：' + row.id + ' / ' + resources[index].alias);
       }
       proofs.push({ id: row.id, alias: target.alias, matched: matched.map((index) => resources[index].alias), platformFonts: fonts });
+    }
+    // 最小单点挂接零回退门禁；单元测试的 mock page 没有 evaluate，保持既有 mock 契约。
+    if (typeof page?.evaluate === 'function') {
+      const gate = await verifyFontsReadyZeroFallback(page, { selectors: targetRows.map((row) => '#' + row.id) });
+      assertFontsReadyZeroFallback(gate);
     }
     return proofs;
   } finally {
@@ -646,18 +677,27 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               // 是「离中心±maxWidth/2 以内」，墨迹任一侧超出即排版失败。实证：pc 时间组
               // en 标题单行 534 设计宽 < 未收紧上限 687 放行，但 ink 中心偏包络右侧，
               // 两标题墨迹在中线相碰 25px，宽度闸全程绿灯。
-              const baseOverflowW = !row.flexAuto && (ink.width > limitW * visualUnit + 1 || item.scrollWidth > item.clientWidth + 1
-                || ink.left < -1 || ink.right > innerWidth + 1 || box.x < -1 || box.right > innerWidth + 1);
+              // flexAuto 自然折行仅豁免非硬单行行；flex frame 内硬单行 nowrap 行仍按真实溢出进入链。
+              const flexWrapExempt = Boolean(row.flexAuto && row.slotKind !== 'hard-single-line');
+              // 所有槽位（含 flexAuto 非硬单行）都检查真实 scrollWidth 溢出；flexWrapExempt 仅豁免设计盒宽/位置与 overflowH。
+              const scrollOverflowW = item.scrollWidth > item.clientWidth + 1;
+              const baseOverflowW = scrollOverflowW || (!flexWrapExempt && (ink.width > limitW * visualUnit + 1
+                || ink.left < -1 || ink.right > innerWidth + 1 || box.x < -1 || box.right > innerWidth + 1));
               // flexAuto 行（弹窗 flex frame 内，2026-12-17 Lead (c) 裁定）：flex 自然换行
               // + HUG 高度合法增长，宽高溢出判定豁免；遮挡判定照常保留。
-              const overflowH = !row.flexAuto && ink.height > limitH * visualUnit + 1;
+              // 无限高说明槽位（unbounded-wrap）：不按原单行固定盒高判 overflowH，保留 overflowW 与 occluded 门禁。
+              const unboundedSlot = row.slotKind === 'unbounded-wrap';
+              const overflowH = !flexWrapExempt && !unboundedSlot && ink.height > limitH * visualUnit + 1;
+              const lineHeightPx = Number.parseFloat(style.lineHeight) || fontPx * 1.2;
+              const letterSpacingPx = style.letterSpacing === 'normal' ? 0 : (Number.parseFloat(style.letterSpacing) || 0);
               return [{ ...row, fontPx, unit, designFontPx, fontLoaded, occluded, computedVariation, computedFontFamily, computedFontWeight,
+                lineHeightPx, letterSpacingPx,
                 occludedRects: occlusionFacts.occludedRects, occludedOutsideRects: occlusionFacts.occludedOutsideRects,
                 visibleRects: occlusionFacts.visibleRects,
                 // 墨迹绝对位置（css px，当前视口）：对称分栏居中 pass 用墨迹中心与
                 // 分隔线/条带边缘的偏差算 margin 偏移（按墨迹不按文本框居中）。
                 inkLeft: ink.left, inkRight: ink.right, inkWidth: ink.width, inkTop: ink.top, inkHeight: ink.height, inkLines: range.getClientRects().length,
-                overflowH, __alignGeom: { boxX: box.x, boxWidth: box.width, visualUnit, baseOverflowW } }];
+                overflowH, __alignGeom: { boxX: box.x, boxWidth: box.width, visualUnit, baseOverflowW, scrollOverflowW } }];
             });
           }, { rows: locale.rows.filter((row) => row.end === end), scopeId });
           for (const [index, raw] of facts.entries()) {
@@ -668,10 +708,100 @@ export async function measureLocale(browser, root, locale, meta, capture) {
               ink: { left: fact.inkLeft, right: fact.inkRight, width: fact.inkWidth },
               visualUnit: geom.visualUnit,
             });
-            const overflowW = !fact.flexAuto && (geom.baseOverflowW || centerBreach || alignDrift);
+            const flexWrapExempt = Boolean(fact.flexAuto && fact.slotKind !== 'hard-single-line');
+            const overflowW = geom.scrollOverflowW || (!flexWrapExempt && (geom.baseOverflowW || centerBreach || alignDrift));
             facts[index] = { ...fact, centerBreach, alignDrift, overflowW, overflow: overflowW || fact.overflowH };
           }
           for (const fact of facts) judgeLocaleFontRow(fact, fact);
+          for (const fact of facts) {
+            if (fact.untranslated === true || fact.hidden === true) continue;
+            if (!(Number(fact.inkLines) >= 2)) continue;
+            const audited = await auditRenderedLineBreaks(page, {
+              selectors: ['#' + fact.id],
+              lang: locale.tag ?? locale.lang ?? '',
+              ignoreOverflow: true,
+            });
+            const relevant = audited.violations.filter((item) => ['orphan', 'kr-word-split', 'atomic-token-split'].includes(item.type));
+            if (relevant.length) fact.lineBreakViolations = relevant;
+          }
+          // 注入文本（变体/外语专属）也纳入断行核验：当前视口/scope 下可见注入节点一并检。
+          const injectedSelectors = await page.evaluate((scopeId) => {
+            const scope = scopeId ? document.getElementById(scopeId) : document;
+            if (!scope) return [];
+            const nodes = [...scope.querySelectorAll(
+              '[data-lang-variant-node], [data-foreign-lang-node], .copy.variant-injected, .copy.foreign-injected, .copy.foreign-dyn')];
+            const out = [];
+            const seen = new Set();
+            for (const el of nodes) {
+              if (!el.id || seen.has(el.id)) continue;
+              if (!el.getClientRects().length || el.closest('[hidden],[inert]')) continue;
+              if (scopeId && !scope.contains(el)) continue;
+              if (!(el.textContent ?? '').trim()) continue;
+              // 只审叶子注入文本节点（允许内部仅有 data-atomic-token span），跳过含按钮/子 span/隐藏面板的复合宿主。
+              const childElements = [...el.children];
+              if (childElements.some((child) => !child.matches('[data-atomic-flow],[data-atomic-token]'))) continue;
+              seen.add(el.id);
+              out.push('#' + CSS.escape(el.id));
+            }
+            return out;
+          }, scopeId);
+          const injectedLineBreakViolations = [];
+          for (const selector of injectedSelectors) {
+            const audited = await auditRenderedLineBreaks(page, {
+              selectors: [selector],
+              lang: locale.tag ?? locale.lang ?? '',
+              ignoreOverflow: true,
+            });
+            const relevant = audited.violations.filter((item) => ['orphan', 'kr-word-split', 'atomic-token-split'].includes(item.type));
+            if (relevant.length) injectedLineBreakViolations.push(...relevant);
+          }
+          if (injectedLineBreakViolations.length) {
+            locale.lists = locale.lists ?? {};
+            locale.lists.injectedLineBreakViolations = [
+              ...(locale.lists.injectedLineBreakViolations ?? []), ...injectedLineBreakViolations];
+          }
+          // 装饰标题组垂直居中核验（生产门禁）：.flex-frame 行内左右非文本装饰夹中间文本，或显式标记组。
+          const decoratedGroups = await page.evaluate((scopeId) => {
+            const scope = scopeId ? document.getElementById(scopeId) : document;
+            if (!scope) return [];
+            const out = [];
+            const candidates = [...scope.querySelectorAll('.flex-frame, [data-decorated-title-group]')];
+            for (const el of candidates) {
+              if (!el.getClientRects().length || el.closest('[hidden],[inert]')) continue;
+              if (scopeId && !scope.contains(el)) continue;
+              const explicit = el.hasAttribute('data-decorated-title-group');
+              const style = getComputedStyle(el);
+              if (!explicit && !(style.display === 'flex' && style.flexDirection === 'row')) continue;
+              const children = [...el.children].filter((child) => child.getClientRects().length && !child.closest('[hidden],[inert]'));
+              if (children.length < 3) continue;
+              const textIndex = children.findIndex((child) => (child.textContent ?? '').trim().length > 0);
+              if (textIndex <= 0 || textIndex >= children.length - 1) continue;
+              const left = children[textIndex - 1];
+              const title = children[textIndex];
+              const right = children[textIndex + 1];
+              if ((left.textContent ?? '').trim() || (right.textContent ?? '').trim()) continue;
+              const rect = (node) => {
+                const r = node.getBoundingClientRect();
+                return { top: r.top, bottom: r.bottom, height: r.height };
+              };
+              out.push({
+                selector: el.id ? '#' + el.id : '[data-decorated-title-group]',
+                geometry: { left: rect(left), title: rect(title), right: rect(right) },
+              });
+            }
+            return out;
+          }, scopeId);
+          const decoratedTitleViolations = [];
+          for (const group of decoratedGroups) {
+            const audit = auditDecoratedTitleCentering(group.geometry, { tolerancePx: 2 });
+            if (!audit.ok) {
+              decoratedTitleViolations.push({
+                type: 'decorated-title-centering',
+                selector: group.selector,
+                ...audit,
+              });
+            }
+          }
           const pendingFontRows = [];
           for (const fact of facts) {
             if (fact.untranslated === true) continue;
@@ -683,7 +813,9 @@ export async function measureLocale(browser, root, locale, meta, capture) {
             const proofs = await verifyLocaleFontRows(page, context, pendingFontRows.map((item) => item.row));
             for (const [index, item] of pendingFontRows.entries()) fontProofCache.set(item.key, proofs[index]);
           }
-          results.push({ end, width, height, state, rows:facts });
+          results.push({ end, width, height, state, rows:facts,
+            ...(injectedLineBreakViolations.length ? { injectedLineBreakViolations } : {}),
+            ...(decoratedTitleViolations.length ? { decoratedTitleViolations } : {}) });
         };
         const ids = await device.locator('[data-screen]').evaluateAll((nodes) => nodes.map((node) => node.id));
         for (const [index, id] of ids.entries()) {

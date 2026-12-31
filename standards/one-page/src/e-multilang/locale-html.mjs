@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { allNodesOf } from '../../../figma-naming/tool/src/inventory.mjs';
 import { endFile, PACK_FILES } from '../handoff-check.mjs';
 import { auditCopy, checkedLocale, translationIndex } from './locale-copy-audit.mjs';
+import { extractAtomicTokenRanges, normalizeEnglishQuotesText } from './locale-typography.mjs';
 import { missingGlyphs } from '../cmap.mjs';
 import { localeSelector, readLocaleLocks, boxCeiling } from './locale-css-fit.mjs';
 import { masterPartOf, variantCopyCeiling } from './locale-variant-fit.mjs';
@@ -25,7 +26,7 @@ const formatName = (format) => ({ otf:'opentype', ttf:'truetype' })[format] ?? f
 // 与 locale-copy-audit.auditCopy 同口径，但按 B3 face 字体栈逐级合并缺字（合法补位可放行）。
 const COPY_TOKEN = /\{\{\s*[\w.]+\s*\}\}|\{[\w.]+\}|%\d+\$[sdif]|%[sdif]/gu;
 const copyTokens = (text) => [...text.matchAll(COPY_TOKEN)].map(([match]) => match.replace(/\s/g, '')).sort();
-function auditLocaleCopy({ source, translation, fonts, target }) {
+function auditLocaleCopy({ source, translation, fonts, target, lang = null }) {
   if (translation == null || typeof translation === 'string' && !translation.trim()) {
     return { text:'—', untranslated:true, warnings:[] };
   }
@@ -33,17 +34,36 @@ function auditLocaleCopy({ source, translation, fonts, target }) {
     throw new Error('动态占位符不一致：' + target);
   }
   const warnings = [];
-  if (translation !== translation.trim() || /[\p{Cc}\p{Cf}\uFFFD]/u.test(translation.replace(/[\n\t]/g, ''))) {
+  let text = translation;
+  if (typeof lang === 'string' && /^en(?:-|$)/i.test(lang)) {
+    const normalized = normalizeEnglishQuotesText(text, { lang });
+    if (normalized !== text) {
+      warnings.push('英文弯引号已规范为 ASCII 直引号');
+      text = normalized;
+    }
+  }
+  if (text !== text.trim() || /[\p{Cc}\p{Cf}\uFFFD]/u.test(text.replace(/[\n\t]/g, ''))) {
     warnings.push('译文包含边界空白、控制字符或替换字符');
   }
   if (!fonts?.length) throw new Error('缺目标语言核验字体：' + target);
-  let residual = missingGlyphs(fonts[0], translation);
+  // 字体全栈缺 NBSP / U+2011 时先归一为等价 ASCII，避免 prepareLocale 提前缺字阻断后续 wrapAtomicTokens span 包裹。
+  const stackCovers = (ch) => {
+    let residualChar = missingGlyphs(fonts[0], ch);
+    for (const bytes of fonts.slice(1)) {
+      if (!residualChar.length) break;
+      residualChar = missingGlyphs(bytes, residualChar.join(''));
+    }
+    return residualChar.length === 0;
+  };
+  if (text.includes('\u00A0') && !stackCovers('\u00A0')) text = text.replace(/\u00A0/g, ' ');
+  if (text.includes('\u2011') && !stackCovers('\u2011')) text = text.replace(/\u2011/g, '-');
+  let residual = missingGlyphs(fonts[0], text);
   for (const bytes of fonts.slice(1)) {
     if (!residual.length) break;
     residual = missingGlyphs(bytes, residual.join(''));
   }
   if (residual.length) throw new Error('目标语言字体缺字：' + target + ' / ' + residual.join(' '));
-  return { text:translation, untranslated:false, warnings };
+  return { text, untranslated:false, warnings };
 }
 
 
@@ -387,7 +407,7 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     const effectiveTranslation = hasTranslation ? sourceTranslation : (variantNativeText ?? sourceTranslation);
     const audited = auditLocaleCopy({
       source:trace.text, translation:effectiveTranslation,
-      fonts: faceStackFonts.length ? faceStackFonts : (font ? [font] : []), target:key,
+      fonts: faceStackFonts.length ? faceStackFonts : (font ? [font] : []), target:key, lang,
     });
     // 母语弹窗内的行：稿面原文即该语言定稿（裁定第 1 条），不计缺译文。
     const nativeCopy = audited.untranslated && inNativeModal(trace.end, node);
@@ -395,7 +415,6 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     const untranslated = audited.untranslated && !nativeCopy;
     const warnings = audited.warnings;
     if (untranslated) lists.missingTranslations.push(anchor);
-    if (warnings.length) lists.translationWarnings.push({ ...anchor, warnings });
     const selector = localeSelector(tag, trace.domId);
     // 无字体分配的未翻译行回落到第一个覆盖目标语言的 face：保证外语原文字形可渲染，
     // 否则按历史 system-ui 口径渲染成方框（字形核验彻底失真）。有 face 的正常行不受影响。
@@ -511,6 +530,16 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
         finalText = vc.variantText;
       }
     }
+    if (/^en(?:-|$)/i.test(String(lang ?? '')) && typeof finalText === 'string') {
+      const normalizedFinal = normalizeEnglishQuotesText(finalText, { lang });
+      if (normalizedFinal !== finalText) {
+        if (!warnings.includes('英文弯引号已规范为 ASCII 直引号')) {
+          warnings.push('英文弯引号已规范为 ASCII 直引号');
+        }
+        finalText = normalizedFinal;
+      }
+    }
+    if (warnings.length) lists.translationWarnings.push({ ...anchor, warnings });
     // 未翻译文案也按目标语字体排版（2026-12-13 修复）：原稿本身就是外语的文字
     //（韩文隐私说明等）在对应语言页不该被 system-ui 替换字体——系统字体未必有
     // 该字形会渲染成「—」方框，导致后续核验拿不到真实字体与墨迹。未翻译的
@@ -790,6 +819,11 @@ export function localeRuntime(source, filterCases) {
 }
 
 export async function localeHtml(page, source, { tag, lang, rows, images, excluded = [], localizedRuntime = false, flexFrames = [] }, baseTag) {
+  const preparedRows = rows.map((row) => {
+    if (row?.wrapAtomicTokens !== true) return row;
+    const normalized = String(row.text ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    return { ...row, atomicTokenRanges: extractAtomicTokenRanges(normalized) };
+  });
   return page.evaluate(({ source, tag, lang, rows, images, excluded, localizedRuntime, baseTag, flexFrames }) => {
     const doc = new DOMParser().parseFromString(source, 'text/html');
     if (doc.documentElement.lang !== baseTag) throw new Error('基础语言标签不匹配');
@@ -833,7 +867,30 @@ export async function localeHtml(page, source, { tag, lang, rows, images, exclud
         }
         const copy = [...target.childNodes].filter((child) => child.nodeType === Node.TEXT_NODE && child.data.trim());
         if (copy.length !== 1 || normNl(copy[0].data) !== normNl(row.source)) throw new Error('成品文字已漂移：' + row.id);
-        copy[0].data = normNl(row.text);
+        if (row.wrapAtomicTokens === true && Array.isArray(row.atomicTokenRanges) && row.atomicTokenRanges.length) {
+          const value = normNl(row.text);
+          const flow = doc.createElement('span');
+          flow.setAttribute('data-atomic-flow', '');
+          flow.setAttribute('style', 'display:inline');
+          let cursor = 0;
+          for (const range of row.atomicTokenRanges) {
+            const start = Math.max(cursor, Math.min(value.length, range.start));
+            const end = Math.max(start, Math.min(value.length, range.end));
+            if (start > cursor) flow.appendChild(doc.createTextNode(value.slice(cursor, start)));
+            if (end > start) {
+              const span = doc.createElement('span');
+              span.setAttribute('data-atomic-token', '');
+              span.setAttribute('style', 'white-space:nowrap');
+              span.textContent = value.slice(start, end);
+              flow.appendChild(span);
+            }
+            cursor = end;
+          }
+          if (cursor < value.length) flow.appendChild(doc.createTextNode(value.slice(cursor)));
+          copy[0].parentNode.replaceChild(flow, copy[0]);
+        } else {
+          copy[0].data = normNl(row.text);
+        }
         if (row.untranslated) node.setAttribute('data-untranslated', '');
         // <title> 文本经 HTML 空白折叠规则处理（\r\n/\n/\t/连续空格→单个空格），
         // 永远不含换行，不能与 body 文本同一规则比——按折叠后的空白语义比较与写回。
@@ -895,7 +952,7 @@ export async function localeHtml(page, source, { tag, lang, rows, images, exclud
       }
     }
     return '<!doctype html>\n' + doc.documentElement.outerHTML + '\n';
-  }, { source, tag, lang, rows, images, excluded, localizedRuntime, baseTag, flexFrames });
+  }, { source, tag, lang, rows: preparedRows, images, excluded, localizedRuntime, baseTag, flexFrames });
 }
 
 export const DEFAULT_LANG_WHITELIST_PATH = fileURLToPath(new URL('../../config/lang-whitelist.json', import.meta.url));
