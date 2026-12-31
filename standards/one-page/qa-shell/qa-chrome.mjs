@@ -1,4 +1,4 @@
-import { createQaComments, framePoint, locateComment, locateElement } from './qa-comments.mjs';
+import { createQaComments, framePoint, locateComment, locateElement, regionAt, regionBounds } from './qa-comments.mjs';
 import { createQaDebug, visualAddress } from './qa-debug.mjs';
 import { attachImageEditor, mountCanvasEdit } from './qa-visual.mjs';
 import { activeOverlayIn, currentScreen, frameState, openOverlaysIn, restoreFrame, restoreScreen } from './locale-switcher.mjs';
@@ -365,13 +365,14 @@ export function bootQaChrome(config, presets) {
     return hit;
   }
 
-  function flashElementHighlight(view, element) {
+  function flashElementHighlight(view, element, loc) {
     const container = canvasForView(view);
     const scale = frameScale(view);
     if (!container || !scale || !element) return;
     container.querySelector('.qc-jump-highlight')?.remove();
-    const rect = element.getBoundingClientRect();
-    if (!rect.width && !rect.height) return;
+    const owner = loc?.overlayId ? view.contentDocument.getElementById(loc.overlayId) : null;
+    const rect = regionBounds(element, loc, owner);
+    if (!rect || (!rect.width && !rect.height)) return;
     const box = document.createElement('div');
     box.className = 'qc-jump-highlight';
     Object.assign(box.style, {
@@ -432,11 +433,14 @@ export function bootQaChrome(config, presets) {
       }
       const target = doc.getElementById(domId);
       if (!target || target.closest('[hidden],[inert]') || !target.getClientRects().length) continue;
-      if (activeOverlay && !activeOverlay.contains(target)) continue;
-      const rect = target.getBoundingClientRect();
+      if (activeOverlay && !loc.rect && !activeOverlay.contains(target)) continue;
+      if (loc.rect && loc.screen !== state.screen) continue;
+      const rect = regionBounds(target, loc, activeOverlay);
+      if (!rect) continue;
       let x = rect.left + rect.width * 0.5;
       let y = rect.top + Math.min(20, rect.height * 0.5);
-      if (Number.isFinite(loc.point?.x) && Number.isFinite(loc.point?.y) && !overlayId) {
+      if (loc.rect) y = rect.top + rect.height / 2;
+      else if (Number.isFinite(loc.point?.x) && Number.isFinite(loc.point?.y) && !overlayId) {
         const inside = loc.point.x >= rect.left - 8 && loc.point.x <= rect.right + 8
           && loc.point.y >= rect.top - 8 && loc.point.y <= rect.bottom + 8;
         if (inside) { x = loc.point.x; y = loc.point.y; }
@@ -454,7 +458,7 @@ export function bootQaChrome(config, presets) {
       pin.addEventListener('click', (event) => {
         event.stopPropagation();
         comments.selectComment?.(row.commentId);
-        flashElementHighlight(view, target);
+        flashElementHighlight(view, target, loc);
       });
       layer.append(pin);
     }
@@ -628,12 +632,33 @@ export function bootQaChrome(config, presets) {
         }
       }
       if (token !== jumpToken) return;
-      target.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+      if (loc?.rect) {
+        const box = regionBounds(target, loc, ownerOverlay);
+        if (!box) return;
+        const win = frame.contentWindow;
+        const cy = box.top + box.height / 2;
+        if (cy < 0 || cy >= win.innerHeight) win.scrollBy({ top: cy - win.innerHeight / 2, behavior: 'instant' });
+      } else target.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
       await new Promise((resolve) => setTimeout(resolve, 180));
       if (token !== jumpToken) return;
-      flashElementHighlight(frame, target);
+      flashElementHighlight(frame, target, loc);
     }
     refreshAllPins();
+  }
+
+  let drag = null;
+  function cancelDrag() {
+    if (!drag) return;
+    const { overlay, id, box } = drag;
+    drag = null;
+    box?.remove();
+    if (overlay.hasPointerCapture(id)) overlay.releasePointerCapture(id);
+  }
+  function composeAt(location) {
+    comments.setLocation(location);
+    setPicking(false);
+    comments.open();
+    fields.comment.focus();
   }
 
   function installView(view, overlay) {
@@ -649,8 +674,53 @@ export function bootQaChrome(config, presets) {
       watchPins(view);
       syncDeviceControls();
     });
+    let suppressClick = false;
+    function track(event) {
+      if (drag?.overlay !== overlay || drag.id !== event.pointerId) return false;
+      const end = { x: event.clientX, y: event.clientY };
+      if (!drag.box && Math.hypot(end.x - drag.start.x, end.y - drag.start.y) < 5) return false;
+      if (!drag.box) {
+        hideHoverBox();
+        drag.box = ensureCanvasLayer(canvasForView(view), 'qa-region');
+        drag.box.classList.add('qa-hover-box');
+      }
+      const area = regionAt(view, config, drag.start, end);
+      drag.box.hidden = !area;
+      if (area) Object.assign(drag.box.style, {
+        left: area.left + 'px', top: area.top + 'px', width: area.width + 'px', height: area.height + 'px',
+      });
+      return area;
+    }
+    overlay.addEventListener('pointerdown', event => {
+      if (overlay.hidden || !event.isPrimary || event.button !== 0 || drag) return;
+      suppressClick = false;
+      drag = { overlay, id: event.pointerId, start: { x: event.clientX, y: event.clientY } };
+      overlay.setPointerCapture(event.pointerId);
+    });
+    overlay.addEventListener('pointerup', event => {
+      if (drag?.overlay !== overlay || drag.id !== event.pointerId) return;
+      const area = track(event);
+      const moved = Boolean(drag.box);
+      cancelDrag();
+      if (!moved) return;
+      suppressClick = true;
+      if (area?.location) {
+        activate(view);
+        composeAt(area.location);
+      } else fields.status.textContent = '请在当前画面内框选有效区域';
+    });
+    for (const type of ['lostpointercapture', 'pointercancel']) {
+      overlay.addEventListener(type, event => {
+        if (drag?.overlay === overlay && drag.id === event.pointerId) {
+          suppressClick = true;
+          cancelDrag();
+        }
+      });
+    }
     overlay.addEventListener('pointermove', (event) => {
       if (overlay.hidden) return;
+      track(event);
+      if (drag?.box) return;
       const point = framePoint(view, event.clientX, event.clientY);
       if (!point) { hideHoverBox(); return; }
       // Preserve an explicitly expanded parent selection while the pointer remains inside it.
@@ -677,6 +747,7 @@ export function bootQaChrome(config, presets) {
       }
     });
     overlay.addEventListener('click',(event) => {
+      if (overlay.hidden || (event.detail && suppressClick)) return;
       activate(view);
       const useHover = hoverState?.view === view ? hoverState : null;
       const point = event.detail ? framePoint(view,event.clientX,event.clientY) : null;
@@ -684,14 +755,12 @@ export function bootQaChrome(config, presets) {
       const located = useHover
         ? locateComment(view, useHover.point, config, { parentSteps: 0, targetElement: useHover.element })
         : locateComment(view, point, config);
-      comments.setLocation(located);
-      setPicking(false);
-      comments.open();
-      fields.comment.focus();
+      composeAt(located);
     });
   }
   let visual = null;
   function makeComparison(active,snapshot = authoritativeSnapshot(),preferred) {
+    cancelDrag();
     fields.tile.setAttribute('aria-pressed',String(active));
     stage.classList.toggle('is-tiled',active);
     if (!active) {
@@ -834,9 +903,10 @@ export function bootQaChrome(config, presets) {
   }
   function setPicking(active) {
     if (active && fields['debug-panel']?.getAttribute('aria-hidden') === 'false') debug.close?.();
-    if (!active) hideHoverBox();
+    if (!active) { cancelDrag(); hideHoverBox(); }
     picker.hidden = !active;
     if (comparison) comparison.overlay.hidden = !active;
+    stage.classList.toggle('qa-picking', active);
     fields.locate.setAttribute('aria-pressed',String(active));
   }
   function syncDeviceControls() {
@@ -906,6 +976,7 @@ export function bootQaChrome(config, presets) {
     return pending?.snapshot ?? lastSnapshot;
   }
   function load(destination = {}) {
+    cancelDrag();
     const generation = ++loadGeneration;
     // 失败页仍保留目标 src，重试时必须重新赋值。
     const forceReload = destination.forceReload || frame.dataset.localeState === 'error';
@@ -944,7 +1015,7 @@ export function bootQaChrome(config, presets) {
   function handleEscape(event, fromProduct) {
     if (event.key !== 'Escape') return;
     fields['data-menu'].open = false;
-    if (!picker.hidden) setPicking(false);
+    if (!picker.hidden) { setPicking(false); focusProduct(); return; }
     if (comments.isOpen()) comments.close();
     if (fields['debug-panel']?.getAttribute('aria-hidden') === 'false') debug.close?.();
     if (!fromProduct) escapeProduct(activeFrame, 'Escape');
@@ -1023,6 +1094,7 @@ export function bootQaChrome(config, presets) {
     load({ restoreFocus:true, forceReload:true });
   });
   document.addEventListener('keydown', (event) => handleEscape(event, false));
+  fields.locate.title = '点击选择元素，拖动框选区域，Esc 取消';
   fields.locate.addEventListener('click', () => {
     const entering = picker.hidden;
     if (entering) comments.close();
