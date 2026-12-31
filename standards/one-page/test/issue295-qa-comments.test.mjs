@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
+import { makeMemoryKv } from './fixtures/comment-kv.mjs';
 import { browserCaseMs } from './browser-test-budget.mjs';
 import { skipWithoutPlaywright } from './helpers/env.mjs';
 import { shellFiles } from '../qa-shell/shell-files.mjs';
@@ -24,33 +25,6 @@ import {
 
 const FP_A = 'a'.repeat(64);
 const FP_B = 'b'.repeat(64);
-
-function makeMemoryKv() {
-  const store = new Map();
-  return {
-    store,
-    async get(key, options) {
-      if (!store.has(key)) return null;
-      const raw = store.get(key);
-      return options?.type === 'json' ? JSON.parse(raw) : raw;
-    },
-    async put(key, value, options) {
-      store.set(key, options?.type === 'json' ? JSON.stringify(value) : String(value));
-    },
-    async list({ prefix = '', limit = 100, cursor } = {}) {
-      const names = [...store.keys()].filter((name) => name.startsWith(prefix)).sort();
-      const start = cursor ? Number(cursor) : 0;
-      const slice = names.slice(start, start + limit);
-      const next = start + slice.length;
-      const complete = next >= names.length;
-      return {
-        keys: slice.map((name) => ({ name })),
-        list_complete: complete,
-        ...(complete ? {} : { cursor: String(next) }),
-      };
-    },
-  };
-}
 
 async function loadRenderedWorkerModule(t) {
   const dir = mkdtempSync(join(tmpdir(), 'xdsite-295-worker-'));
@@ -1506,7 +1480,8 @@ test('SC1/SC2/SC3 Chromium：悬停蓝框、扩大父级、页面/弹窗图钉�
     assert.ok(Math.abs(modalLoc.rect.w * modal.width - 80) < 2);
     await page2.keyboard.press('Escape');
     await product.locator('#modal-info').waitFor({ state:'hidden', timeout:3000 });
-    assert.equal(await page2.locator('.qc-pin.is-modal-pin').count(), 0);
+    // 弹窗在 iframe 内先关闭，外层图钉在下一次渲染时移除。
+    await page2.waitForFunction(() => !document.querySelector('.qc-pin.is-modal-pin'), null, { timeout: 3000 });
 
     await page2.locator('#tile').click();
     const peer = page2.frameLocator('iframe[title="对比产品"]');

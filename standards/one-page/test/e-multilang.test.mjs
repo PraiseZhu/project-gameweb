@@ -901,7 +901,7 @@ test('E/F Chromium：同版 A→D 合成凭证、独立页验收、锁区迁移�
       const blankSha = byteDigest(Buffer.from('{}'));
       const monoEvidence = Object.fromEntries(['target','live','confirmation','deployConfirmation','receipt']
         .flatMap((key) => [[key,blank],[key + 'Sha256',blankSha]]));
-      assert.throws(() => approveXdsite({ ...monoInputs,roundDir:built.roundDir,manifestSha256:monoRound.manifestSha256,...monoEvidence,
+      assert.throws(() => approveXdsite({ ...monoInputs,monolingualPreview:true,roundDir:built.roundDir,manifestSha256:monoRound.manifestSha256,...monoEvidence,
         output:join(root,'mono-approval') }),/单语预览轮不能作为终审交付/);
     }
     const approvalDir = dirname(approved.record);
