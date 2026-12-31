@@ -1501,6 +1501,56 @@ test('SC1/SC2/SC3 Chromium：悬停蓝框、扩大父级、页面/弹窗图钉�
   }
 });
 
+test('预览入口：生成的 HTML 在脚本启动前就包含对应的评论指引', () => {
+  const local = shellFiles().get('index.html').toString();
+  const site = shellFiles({ remote: true }).get('index.html').toString();
+  assert.match(local, /单语[^。]*d:preview/);
+  assert.match(local, /多语[^。]*f:preview/);
+  assert.match(local, /本机 HTTP 地址/);
+  assert.match(site, /内部预览链接/);
+  for (const html of [local, site]) {
+    assert.match(html, /file:\/\/[^。]*无法评论/);
+  }
+});
+
+async function assertCommentsUnavailable(page) {
+  for (const id of ['locate', 'toggle-comments']) {
+    const button = page.locator('#' + id);
+    assert.equal(await button.count(), 1);
+    assert.ok(await button.isHidden() || await button.isDisabled(), id + ' 未初始化时不可点击');
+  }
+}
+
+test('预览入口 Chromium：文件直开时评论不可用，320px 下完整显示启动指引', { skip: skipWithoutPlaywright(), timeout: browserCaseMs }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'qa-file-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { browser } = await launchChromium();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 320, height: 640 } });
+  // 直接打开仓库里的模板时不会经过 shellFiles() 替换。
+  await page.goto(new URL('../qa-shell/index.html', import.meta.url).href);
+  await assertCommentsUnavailable(page);
+  assert.match(await page.locator('#status').innerText(), /d:preview.*f:preview/s);
+  for (const remote of [false, true]) {
+    const folder = join(dir, remote ? 'site' : 'local');
+    mkdirSync(folder);
+    for (const [name, bytes] of shellFiles({ remote })) writeFileSync(join(folder, name), bytes);
+    await page.goto(pathToFileURL(join(folder, 'index.html')).href);
+    await assertCommentsUnavailable(page);
+    assert.ok(await page.locator('#review').isHidden());
+    const status = page.locator('#status');
+    const hint = await status.innerText();
+    assert.match(hint, remote ? /内部预览链接/ : /d:preview.*f:preview/s);
+    if (remote) assert.doesNotMatch(hint, /[df]:preview/);
+    assert.ok(await status.evaluate(el => {
+      const box = el.getBoundingClientRect();
+      return box.width > 0 && box.height > 0 && box.left >= 0 && box.right <= innerWidth
+        && box.top >= 0 && box.bottom <= innerHeight
+        && el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight;
+    }), '启动指引应在首屏完整可见');
+  }
+});
+
 test('SC3/D单语壳 Chromium：真实提交有定位与未定位评论并下载解析 onepage-d-comments/v1 精确断言', { skip: skipWithoutPlaywright(), timeout: browserCaseMs }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'd-shell-export-295-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -1550,8 +1600,31 @@ test('SC3/D单语壳 Chromium：真实提交有定位与未定位评论并下载
     const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, acceptDownloads: true });
     const errors = [];
     page.on('pageerror', (err) => errors.push(String(err)));
-    await page.goto(origin + '/qa-preview/');
+    // 先阻塞配置，再返回失败，确认两种情况下都没有可点击的空按钮。
+    const configUrl = origin + '/qa-preview/config.json';
+    let release;
+    const pending = new Promise(resolve => { release = resolve; });
+    await page.route(configUrl, async route => {
+      await pending;
+      await route.fulfill({ status: 503 });
+    });
+    try {
+      await Promise.all([
+        page.waitForRequest(configUrl),
+        page.goto(origin + '/qa-preview/', { waitUntil: 'commit' }),
+      ]);
+      await page.locator('#status').filter({ hasText: '正在加载预览配置' }).waitFor();
+      await assertCommentsUnavailable(page);
+    } finally { release(); }
+    await page.locator('#status').filter({ hasText: '预览配置不可用' }).waitFor();
+    await assertCommentsUnavailable(page);
+    await page.unroute(configUrl);
+    await page.reload();
     await page.locator('#product[data-locale-state=ready]').waitFor({ timeout: 20000 });
+    assert.doesNotMatch(await page.locator('#status').innerText(), /file:\/\/|预览配置不可用/);
+    await page.locator('#toggle-comments').click();
+    assert.equal(await page.locator('#toggle-comments').getAttribute('aria-expanded'), 'true');
+    await page.locator('#close-comments').click();
 
     // Submit located comment on #art-box
     await page.locator('#locate').click();

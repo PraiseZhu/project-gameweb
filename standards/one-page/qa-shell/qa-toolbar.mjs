@@ -4,6 +4,7 @@ import { renderWaiverBanner } from './qa-waivers.mjs';
 const remote = /\/xdsite-toolbar\.mjs$/.test(new URL(import.meta.url).pathname);
 if ((location.protocol === 'http:' && location.hostname === '127.0.0.1') || (remote && location.protocol === 'https:')) {
   const status = document.getElementById('status');
+  status.textContent = '正在加载预览配置…';
   try {
     const [config, presets] = await Promise.all(['config.json', 'qa-devices.json'].map(async (path) => {
       const response = await fetch(path);
@@ -20,5 +21,6 @@ if ((location.protocol === 'http:' && location.hostname === '127.0.0.1') || (rem
     // 红色横幅只装未复核项，全复核完横幅整个消失；已复核项保留一条可查的静默记录。
     renderWaiverBanner(config.waivers, document);
     bootQaChrome(config, presets);
+    document.querySelector('.qc-toolbar').hidden = false;
   } catch (error) { status.textContent = error.message; }
 }
