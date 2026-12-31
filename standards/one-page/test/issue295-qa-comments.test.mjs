@@ -1349,6 +1349,15 @@ test('SC1/SC2/SC3 Chromium：悬停蓝框、扩大父级、页面/弹窗图钉�
     // 1. Hover blue box & expand to parent (#card-btn -> #card-wrap), then move mouse back over canvas!
     await page.locator('#locate').click();
     const btnBox = await page.frameLocator('#product').locator('#card-btn').boundingBox();
+    // The second hit test for a passive button must also skip the decoration.
+    await page.frameLocator('#product').locator('#card-btn').evaluate(btn => {
+      btn.disabled = true;
+      btn.style.pointerEvents = 'none';
+      btn.parentElement.style.position = 'relative';
+      const glass = document.createElement('div');
+      glass.style.cssText = 'position:absolute;inset:0';
+      btn.after(glass);
+    });
     await page.mouse.move(btnBox.x + btnBox.width / 2, btnBox.y + btnBox.height / 2);
     await page.locator('.qa-hover-box').waitFor({ timeout: 5000 });
     assert.equal(await page.locator('.qa-hover-tag').textContent(), 'card-btn');
@@ -1464,7 +1473,7 @@ test('SC3/D单语壳 Chromium：真实提交有定位与未定位评论并下载
     + '[data-screen]{width:100vw;height:100vh;padding:40px;box-sizing:border-box}'
     + '#art-box{width:240px;height:120px;background:#ef4444}'
     + '</style></head><body><div data-device="pc"><section id="sec-1" class="is-current" data-screen="1">'
-    + '<div id="art-box">合成图块</div></section></div></body></html>',
+    + '<div id="art-box">合成图块</div><div id="glass" style="position:absolute;inset:0"></div></section></div></body></html>',
   ));
   const types = { html: 'text/html', css: 'text/css', mjs: 'text/javascript', js: 'text/javascript', json: 'application/json' };
   const server = createServer((req, res) => {
@@ -1494,7 +1503,17 @@ test('SC3/D单语壳 Chromium：真实提交有定位与未定位评论并下载
     // Submit located comment on #art-box
     await page.locator('#locate').click();
     const box = await page.frameLocator('#product').locator('#art-box').boundingBox();
+    const glass = page.frameLocator('#product').locator('#glass');
+    // A real control or opaque layer must block the image behind it.
+    await glass.evaluate(el => el.setAttribute('role', 'button'));
+    await page.mouse.move(box.x + 8, box.y + 8);
+    assert.equal(await page.locator('.qa-hover-tag').textContent(), 'sec-1');
+    await glass.evaluate(el => { el.removeAttribute('role'); el.style.background = 'white'; });
+    await page.mouse.move(box.x + 12, box.y + 12);
+    assert.equal(await page.locator('.qa-hover-tag').textContent(), 'sec-1');
+    await glass.evaluate(el => el.style.removeProperty('background'));
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    assert.equal(await page.locator('.qa-hover-tag').textContent(), 'art-box');
     await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
     await page.locator('#comment').fill('调低不透明度');
     await page.locator('#comments [type=submit]').click();
