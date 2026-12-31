@@ -2,7 +2,7 @@ import { approvalArgs, fArgs } from './approval-args.mjs';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
-import { readOnePageState, StateReadError } from './state-reader.mjs';
+import { c3EvidenceDir, readOnePageState, StateReadError } from './state-reader.mjs';
 import { createCliRunner, renderCommand, parseJsonResult, isPassedResult } from './cli-runner.mjs';
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
@@ -324,7 +324,7 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
           '--pack', e.c2.dir.dir,
           '--expect-version', e.c2.record.output.version,
           '--scope-version', state.scope.scopeVersion,
-          '--out', state.runDir,
+          '--out', c3EvidenceDir(state.runDir),
           ...(e.b3 ? ['--handoff-pack', e.b3.dir.dir] : []),
           ...(state.options?.consumerContract ? ['--consumer-contract', state.options.consumerContract] : []),
           ...(options.references ? ['--references', options.references] : []),
@@ -781,6 +781,7 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
     const binName = step?.bin;
     const args = step?.args ?? [];
     if (!binName) throw new Error('executeStep requires step.bin');
+    if (binName === 'c-check' && state?.runDir) ensureDir(c3EvidenceDir(state.runDir));
     const result = runner.run(binName, args);
     return handleCliResult(binName, result, state);
   }
@@ -853,7 +854,10 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
   }
 
   function cliError(name, result, parsed) {
-    let detail = firstLine(result.stderr);
+    const stderr = String(result.stderr ?? '').trim();
+    const error = parseJsonResult(stderr);
+    const exception = stderr.match(/^[ \t]*(?:[\w$]*Error|Exception)(?: \[[^\]\r\n]+\])?:[ \t]*\S[^\r\n]*/m);
+    let detail = error?.reason || error?.message || exception?.[0].trim() || firstLine(stderr);
     if (!parsed) {
       // Only use a trailing failure for diagnostics, never to authorize advancement.
       const tail = String(result.stdout ?? '').trim().split(/}\s*(?=\{)/).at(-1);
