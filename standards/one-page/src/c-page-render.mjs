@@ -521,6 +521,7 @@ function linearGradient(paint, box) {
   const [start, end] = paint?.gradientHandlePositions ?? [];
   const stops = paint?.gradientStops ?? [];
   if (!start || !end || !stops.length) return null;
+  const paintOpacity = Number.isFinite(paint?.opacity) ? paint.opacity : 1;
   const width = box?.w ?? 1;
   const height = box?.h ?? 1;
   const dx = (end.x - start.x) * width;
@@ -531,7 +532,7 @@ function linearGradient(paint, box) {
   const span = (Math.abs(dx) * width + Math.abs(dy) * height) / length;
   const origin = .5 + ((start.x - .5) * width * dx + (start.y - .5) * height * dy) / (length * span);
   const stopsCss = stops.map((stop) => {
-    const color = rgb(stop.color);
+    const color = rgb(stop.color, paintOpacity);
     return color ? color + ' ' + Number(((origin + stop.position * length / span) * 100).toFixed(5)) + '%' : null;
   });
   if (stopsCss.some((item) => !item)) return null;
@@ -687,11 +688,12 @@ const common = [
   '*,*::before,*::after{box-sizing:border-box}[data-action],[data-tab-group],[data-carousel-page],[data-dynamic-link],input[data-input-kind]{pointer-events:auto}[data-scrollable],a[href]{pointer-events:auto}body{margin:0;font-size:.16rem;user-select:none;background:#0a0b10;-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}input,textarea,[contenteditable],[data-copy]{user-select:text}button{margin:0;padding:0;border:0;background:none;color:inherit;font:inherit;cursor:pointer;-webkit-font-smoothing:auto;-moz-osx-font-smoothing:auto}img{display:block;max-width:100%;-webkit-user-drag:none}button:focus-visible,a:focus-visible{outline:.03rem solid var(--focus-color);outline-offset:.05rem}[hidden]{display:none!important}',
   ':root{font-synthesis:none}.vector-art{overflow:visible}.overlay.overlay-fullscreen:popover-open,.overlay.overlay-fullscreen{background:#0a0b10;isolation:isolate;display:grid;grid-template-rows:minmax(0,1fr);place-items:stretch;overflow:hidden}.overlay-fullscreen>.overlay-backdrop{pointer-events:none}.overlay-fullscreen>.overlay-content{display:block;min-height:0;width:100%;max-height:100%;overflow:auto;overscroll-behavior:contain;touch-action:pan-y}.overlay-fullscreen .overlay-layout{display:grid;position:relative;isolation:isolate;margin-inline:auto;width:var(--overlay-width);height:var(--overlay-height);max-width:100%}.overlay-fullscreen .overlay-layout>.module{grid-area:1/1}.overlay-fullscreen .overlay-layout button{flex-shrink:0}.carousel-design{display:contents}[data-carousel-page]:not([data-carousel-segment]){flex:1 1 0;min-width:0;height:100%;background:#dce5f5;box-shadow:0 0 0 1px #25233b;border-radius:1em;opacity:.65}[data-carousel-page][aria-pressed=true]:not([data-carousel-segment]){opacity:1;background:#fff}[data-carousel-page][data-ind-artwork]:not([data-carousel-segment]){background:none;box-shadow:none;opacity:1}button[data-carousel-segment]{appearance:none;-webkit-appearance:none;background:transparent;border:0;padding:0;box-shadow:none;border-radius:0}',
   'button[data-page-arrow]:disabled{cursor:not-allowed}button[data-page-arrow]:disabled:not([data-authored-disabled]){filter:grayscale(1) brightness(.7);opacity:.55}'
-    + 'button[data-authored-disabled]>.disabled-arrow-art,button[data-authored-disabled]:disabled>:not(.disabled-arrow-art){visibility:hidden}'
-    + 'button[data-authored-disabled]:disabled>.disabled-arrow-art{visibility:visible;inset:0;width:100%;height:100%}',
+    + 'button[data-authored-disabled] .disabled-arrow-art{visibility:hidden}'
+    + 'button[data-authored-disabled]:disabled .disabled-arrow-art{visibility:visible;inset:0;width:100%;height:100%}'
+    + 'button[data-authored-disabled]:disabled>:not(.disabled-arrow-art):not(:has(.disabled-arrow-art)){visibility:hidden}',
   '/* Skeleton */',
   '[data-text-slot][data-bound-text]{box-sizing:border-box;width:var(--width);max-width:100%;min-width:0;min-height:0;max-height:var(--height);overflow:hidden;text-overflow:ellipsis;overflow-wrap:anywhere;display:block;align-content:var(--text-slot-align,normal);white-space:nowrap}[data-text-slot="multi"][data-bound-text]{display:-webkit-box;white-space:pre-wrap;-webkit-box-orient:vertical;-webkit-line-clamp:var(--text-slot-lines)}',
-  '.stage{position:relative;min-height:100vh;min-height:100dvh}.screen{position:relative;display:grid;place-items:center;isolation:isolate;min-height:100dvh}.screen-content{position:relative;display:grid;width:var(--stage-width);height:var(--stage-height)}.module{position:relative;min-width:0}.art{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}.cover{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:-1}.copy{margin:0;white-space:pre-wrap;overflow-wrap:break-word}input.module.copy[data-input-kind]{display:block;box-sizing:border-box;width:var(--width);min-width:0;max-width:var(--width);height:var(--height);margin:0;padding:0;border:0;outline:none;background:transparent;font:inherit;color:inherit;caret-color:currentColor;user-select:text;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}input.module.copy[data-input-kind]::placeholder{color:inherit;opacity:.55}input.module.copy[data-input-kind].input-invalid{outline:.02rem solid #e5484d;outline-offset:.02rem}.is-enhanced img:not([src]){visibility:hidden}',
+  '.stage{position:relative;min-height:100vh;min-height:100dvh}.screen{position:relative;display:grid;place-items:center;isolation:isolate;min-height:100dvh}.screen-content{position:relative;display:grid;width:var(--stage-width);height:var(--stage-height)}.module{position:relative;min-width:0}.art{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}.cover{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:-1}.copy{margin:0;white-space:pre-wrap;overflow-wrap:break-word}input.module.copy[data-input-kind]{display:block;box-sizing:border-box;width:var(--width);min-width:0;max-width:var(--width);height:var(--height);margin:0;padding:0;border:0;outline:none;background:transparent;font:inherit;color:inherit;caret-color:currentColor;user-select:text;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}input.module[data-input-kind]::placeholder{color:var(--placeholder-color,currentColor);opacity:1}input.module.copy[data-input-kind].input-invalid{outline:.02rem solid #e5484d;outline-offset:.02rem}.is-enhanced img:not([src]){visibility:hidden}',
   '/* Screens */',
   '.is-enhanced{overflow:hidden}.is-enhanced .screen{position:absolute;inset:0;opacity:0;transition:opacity var(--screen-duration) ease;pointer-events:none}.is-enhanced .screen.is-current{opacity:1;pointer-events:auto}.is-aligning .screen{transition:none}.is-locked{overflow:hidden}.hero-video{position:absolute;inset:0;z-index:-1}.hero-video video{width:100%;height:100%;object-fit:cover}',
   '/* Modules */',
@@ -701,14 +703,15 @@ const common = [
   '[data-stage]{--next-section-duration:2400ms}@keyframes next-section-hint{50%{opacity:.72}}@media(prefers-reduced-motion:no-preference){[data-next-section]{animation:next-section-hint var(--next-section-duration) ease-in-out infinite}}',
   ':root{--hover-duration:160ms}@media(hover:hover){button:is([data-action],[data-tab-group],[data-dynamic-link],[data-carousel-page]):not(:disabled){transition:filter var(--hover-duration) ease}button:is([data-action],[data-tab-group],[data-dynamic-link],[data-carousel-page]):not(:disabled):hover{filter:brightness(1.12) drop-shadow(0 0 .06rem rgba(255,255,255,.28))}}button:is([data-action],[data-tab-group],[data-dynamic-link],[data-carousel-page]):focus-visible{outline:2px solid currentColor;outline-offset:2px}',
   '.carousel-empty{--carousel-empty-ink:#fff;display:grid;place-items:center}.list-empty-fallback{position:absolute;inset:0;pointer-events:none}.carousel-empty>span{padding:.08rem .17rem;color:var(--carousel-empty-ink);background:#282442;border:1px solid #8d86a7;border-radius:.06rem;font-size:clamp(14px,.15rem,24px);line-height:1.4}',
-  '.nav-selection{visibility:hidden;pointer-events:none}[data-nav-control][aria-current=true]>.nav-selection{visibility:visible}',
+  '[data-nav-control] .nav-selection{visibility:hidden;pointer-events:none}[data-nav-control][aria-current="true"] .nav-selection{visibility:visible}',
   '[data-fixed-from]{position:fixed;padding-block-end:var(--safe-bottom)}.overlay:popover-open{display:grid;position:fixed;inset:0;width:100%;height:100%;max-width:none;max-height:none;border:0;padding:0;background:rgba(0,0,0,.6);color:inherit}.menu-panel,.overlay-content,.page-footer-mount{padding-block-end:var(--safe-bottom)}[data-nav-control]{font-size:var(--nav-unit)}',
   '.module[data-viewport-rail]{position:fixed;left:0;right:auto;width:100%}.module[data-viewport-rail="top"]{top:0;bottom:auto}.module[data-viewport-rail="bottom"]{top:calc(100dvh - var(--height) + clamp(0px,calc(var(--stage-height) - 100dvh),1px));bottom:auto}',
-  '[data-nav-dialog]{--nav-excess:max(0px,calc(var(--nav-content-bottom) - var(--viewport-height,100dvh)));--nav-lift:min(var(--nav-excess),var(--nav-top-room));--nav-gap-cut:min(var(--nav-original-gap),calc((var(--nav-excess) - var(--nav-lift)) / var(--nav-gaps)));--nav-shrink:calc(var(--nav-gap-cut)*var(--nav-gaps))}[data-nav-dialog] .overlay-layout{height:min(var(--overlay-height),max(var(--viewport-height,100dvh),calc(var(--nav-content-bottom) - var(--nav-lift) - var(--nav-shrink))))}.overlay > [data-dialog-close]{position:absolute;z-index:4;top:var(--dialog-close-top);left:auto;right:max(env(safe-area-inset-right, 0px), var(--dialog-close-right));margin:0}[data-nav-dialog] [data-dialog-nav]{margin-top:calc(var(--nav-layout-y) - var(--nav-lift));gap:calc(var(--nav-original-gap) - var(--nav-gap-cut));height:calc(var(--height) - var(--nav-shrink))}[data-nav-dialog] [data-dialog-follow]{margin-top:calc(var(--nav-layout-y) - var(--nav-lift) - var(--nav-shrink))}',
+  '[data-nav-dialog]{--nav-excess:max(0px,calc(var(--nav-content-bottom) - var(--viewport-height,100dvh)));--nav-lift:min(var(--nav-excess),var(--nav-top-room));--nav-gap-cut:min(var(--nav-original-gap),calc((var(--nav-excess) - var(--nav-lift)) / var(--nav-gaps)));--nav-shrink:calc(var(--nav-gap-cut)*var(--nav-gaps))}[data-nav-dialog] .overlay-layout{height:min(var(--overlay-height),max(var(--viewport-height,100dvh),calc(var(--nav-content-bottom) - var(--nav-lift) - var(--nav-shrink))))}.overlay > [data-dialog-close]{position:absolute;z-index:999;top:var(--dialog-close-top);left:auto;right:max(env(safe-area-inset-right, 0px), var(--dialog-close-right));margin:0}.overlay > [data-dialog-close], .overlay [data-dialog-close]{z-index:999;pointer-events:auto}[data-nav-dialog] [data-dialog-nav]{margin-top:calc(var(--nav-layout-y) - var(--nav-lift));gap:calc(var(--nav-original-gap) - var(--nav-gap-cut));height:calc(var(--height) - var(--nav-shrink))}[data-nav-dialog] [data-dialog-follow]{margin-top:calc(var(--nav-layout-y) - var(--nav-lift) - var(--nav-shrink))}',
   '[data-single-indicator][data-ind-single]{display:grid;place-items:center}[data-ind-active]{position:relative;width:var(--indicator-width);height:var(--indicator-height);pointer-events:none;display:block}',
   ':root{--track-duration:420ms}.carousel-viewport{position:relative;overflow:clip;min-width:0;width:100%;grid-area:1/1}.carousel-track{display:flex;width:100%}.carousel-page{flex:0 0 100%;min-width:0;justify-content:center;box-sizing:border-box}',
-  '.menu-panel,.overlay-content,.page-footer-mount{scrollbar-width:none;overflow-x:hidden}.menu-panel::-webkit-scrollbar,.overlay-content::-webkit-scrollbar,.page-footer-mount::-webkit-scrollbar{display:none;width:0;height:0}',
-  '.menu-toggle,.variant-face,.menu-panel{display:grid;position:relative;width:100%}.variant-face,.menu-panel{min-height:inherit}.screen>.variant-face{place-items:center;min-height:inherit}.module:has(>.menu-toggle){pointer-events:none}.menu-toggle,.menu-panel{pointer-events:auto}.menu-toggle{align-self:start;height:auto;padding:0;border:0;background:none}.menu-panel{position:absolute;inset:var(--menu-offset,0px) auto auto 0;z-index:40;width:var(--menu-width,100%);height:var(--menu-height,auto);max-height:var(--menu-space,var(--viewport-height,100dvh));min-height:0;padding-block-end:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain}.menu-panel[inert]{pointer-events:none}:is([data-viewport-rail],[data-viewport-side],[data-fixed],.module):is(:has(.menu-panel:not([hidden])),:has([data-menu]:not([hidden])),.has-open-menu){z-index:45}[data-selected-art]{opacity:0}[aria-selected=true] [data-selected-art]{opacity:1}.tab-indicator{position:absolute;inset:auto 0 0;border-block-end:.03rem solid currentColor;pointer-events:none}',
+  '.menu-panel,.overlay-content,.page-footer-mount,[data-scrollable]{scrollbar-width:none;-ms-overflow-style:none;overflow-x:hidden}.menu-panel::-webkit-scrollbar,.overlay-content::-webkit-scrollbar,.page-footer-mount::-webkit-scrollbar,[data-scrollable]::-webkit-scrollbar{display:none;width:0;height:0}',
+  '.menu-toggle,.variant-face,.menu-panel{display:grid;position:relative;width:100%}.variant-face,.menu-panel{min-height:inherit}.screen>.variant-face{place-items:center;min-height:inherit}.module:has(>.menu-toggle){pointer-events:none}.menu-toggle,.menu-panel{pointer-events:auto}.menu-toggle{align-self:start;height:auto;padding:0;border:0;background:none}.menu-panel{position:absolute;inset:var(--menu-offset,0px) auto auto 0;z-index:40;width:var(--menu-width,100%);height:var(--menu-height,auto);max-height:var(--menu-space,var(--viewport-height,100dvh));min-height:0;padding-block-end:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain}.menu-panel[inert]{pointer-events:none}:is([data-viewport-rail],[data-viewport-side],[data-fixed],.module):is(:has(.menu-panel:not([hidden])),:has([data-menu]:not([hidden])),.has-open-menu){z-index:45}[data-selected-art]{opacity:0}[data-tab-group]:not([aria-selected="true"]) [data-selected-art]{opacity:0}[data-tab-group][aria-selected="true"] [data-selected-art]{opacity:1}.tab-indicator{position:absolute;inset:auto 0 0;border-block-end:.03rem solid currentColor;pointer-events:none}',
+  'select.module,[data-menu] select{appearance:none;-webkit-appearance:none}[data-menu-open="true"] .menu-toggle [data-menu-arrow],.menu-toggle[aria-expanded="true"] [data-menu-arrow]{opacity:0;visibility:hidden}[data-state="disable" i][data-action]:not([data-page-arrow]),[data-state="disabled" i][data-action]:not([data-page-arrow]),[data-state="disable" i] [data-action]:not([data-page-arrow]),[data-state="disabled" i] [data-action]:not([data-page-arrow]){pointer-events:none;cursor:not-allowed}[data-menu] [data-action][aria-selected="true"] .menu-selected-mark{visibility:visible}[data-menu] [data-action]:not([aria-selected="true"]) .menu-selected-mark{visibility:hidden}',
   '[data-carousel]{touch-action:pan-y}.overlay{position:fixed;inset:0;margin:0;width:auto;min-height:0;display:grid;place-items:center;z-index:50;animation:overlay-in var(--panel-duration) ease;background:rgba(0,0,0,.6)}.overlay-content{position:relative;display:grid;max-height:var(--viewport-height,100dvh);overflow:auto}.overlay:not(.overlay-fullscreen)>.overlay-content{pointer-events:none}.overlay:not(.overlay-fullscreen)>.overlay-content>.overlay-layout{display:grid;position:relative;isolation:isolate;width:var(--overlay-width);height:var(--overlay-height);max-width:100%;max-height:var(--viewport-height,100dvh);pointer-events:none}.overlay:not(.overlay-fullscreen)>.overlay-content>.overlay-layout>.module{grid-area:1/1}:where(.overlay:not(.overlay-fullscreen)>.overlay-content>.overlay-layout>.module:not(.overlay-backdrop)){pointer-events:auto}.sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap;border:0}[data-video-inline]{position:absolute;inset:0;z-index:2;background:#000}[data-video-inline] video{width:100%;height:100%;object-fit:contain;display:block}.status{pointer-events:none}.status:empty{display:none}.status:not(:empty){position:fixed;left:50%;transform:translateX(-50%);bottom:max(28px,calc(env(safe-area-inset-bottom,0px) + 20px));z-index:var(--status-layer);box-sizing:border-box;width:max-content;max-width:min(90vw,420px);padding:8px 18px;border-radius:999px;background:rgba(18,20,32,.92);color:var(--status-color);border:1px solid rgba(255,255,255,.24);box-shadow:0 6px 20px rgba(0,0,0,.45);font-size:clamp(14px,.16rem,20px);line-height:1.4;text-align:center;white-space:normal;overflow-wrap:anywhere}.page-footer-mount{max-height:var(--viewport-height,100dvh);overflow:auto;position:absolute;inset:auto 0 0;z-index:2}.is-footer-open [data-fixed],.is-footer-open [data-foreground]{visibility:hidden}@keyframes overlay-in{from{opacity:0}}',
   '/* Overlay geometry (issue #389 SC-B3) */',
   '.module.overlay:not(.overlay-fullscreen){position:fixed;inset:0;margin:0;width:auto;height:auto;min-width:0;min-height:0;max-width:none;max-height:none;display:grid;place-items:center;z-index:50}'
@@ -925,6 +928,11 @@ function rule(node, parent, key, index, family, asset, cover = false, gridChildr
     else css += 'grid-area:1/1;align-self:start;justify-self:start;' + size('margin-left', box.x) + size('margin-top', box.y);
   }
   if (node.text) {
+    if (node.input?.kind || node.role === 'input' || parent?.role === 'input') {
+      const ink = node.text.color?.gradientStops?.[0]?.color ?? node.text.color;
+      const placeholder = rgb(ink, ink?.opacity);
+      if (placeholder) css += '--placeholder-color:' + placeholder + ';';
+    }
     css += size('font-size', node.text.fontSize) + size('line-height', node.text.lineHeight) + size('letter-spacing', node.text.letterSpacing);
     if (Number.isFinite(node.text.lineHeightPercent)) css += '--leading:' + node.text.lineHeightPercent + '%;line-height:var(--leading);';
     if (family) css += 'font-family:var(--' + family + ');';
@@ -1417,6 +1425,8 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
   const preloads = [];
   const markup = ends.map((end) => {
     const skipClose = new Set();
+    let menuArrowRender = false;
+    let menuMarkRender = false;
     const videoModalKeys = new Set();
     // issue #316：记录本次渲染中变体展开实际取代的 page 作用域宿主及其仍保留的直子 tab，
     // 以及实际展开的 component-set 变体根，供 #245 覆盖核验精确豁免镜像后代。
@@ -1520,6 +1530,57 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       appliedWorlds.set(geometryKey(node), plan?.appliedWorld ?? uprightWorldOf(node));
     };
     const originOf = (node) => byRef.get(ref({ id: node.parentId, scope: node.scope }));
+    const nodeTextKey = (item) => [item?.name, item?.label].filter(Boolean).join(' ');
+    const collapseLabelPattern = /(?:collapse|accordion|折叠)/i;
+    const collapseTogglePattern = /(toggle|header|top|展开|标题)/i;
+    const collapseClosePattern = /(close|bottom|收起|底部)/i;
+    const isCollapseHost = (item) => {
+      if (!item || item.role !== 'grp' || !collapseLabelPattern.test(nodeTextKey(item))) return false;
+      const children = collectChildren(item);
+      const triggers = children.filter((child) => child.role === 'btn' || child.action);
+      const content = children.filter((child) => ['grp', 'scroll', 'copy'].includes(child.role) && child.role !== 'btn' && !child.action);
+      return triggers.length > 0 && content.length > 0;
+    };
+    const collapseTriggersOf = (host) => {
+      const buttons = collectChildren(host).filter((child) => child.role === 'btn' || child.action);
+      const top = buttons.find((child) => collapseTogglePattern.test(nodeTextKey(child))) ?? buttons[0] ?? null;
+      const close = buttons.find((child) => child !== top && collapseClosePattern.test(nodeTextKey(child))) ?? null;
+      return { top, close };
+    };
+    const collapsePanelNamePattern = /(?:panel|content|body|detail|内容|面板|详情)/i;
+    const collapseTitlePattern = /(?:title|header|标题)/i;
+    const collapsePanelNodeOf = (host, children) => {
+      if (!host) return null;
+      const pool = children ?? collectChildren(host);
+      const content = pool.filter((child) => ['grp', 'scroll', 'copy'].includes(child.role)
+        && child.role !== 'btn' && !child.action
+        && !isCollapseHost(child) && !collapseTitlePattern.test(nodeTextKey(child)));
+      const namedGrp = content.filter((child) => ['grp', 'scroll'].includes(child.role) && collapsePanelNamePattern.test(nodeTextKey(child)));
+      if (namedGrp.length === 1) return namedGrp[0];
+      const namedCopy = content.filter((child) => child.role === 'copy' && collapsePanelNamePattern.test(nodeTextKey(child)));
+      if (namedCopy.length === 1) return namedCopy[0];
+      const grpContent = content.filter((child) => ['grp', 'scroll'].includes(child.role));
+      if (grpContent.length === 1) return grpContent[0];
+      const copyContent = content.filter((child) => child.role === 'copy');
+      if (copyContent.length === 1) return copyContent[0];
+      return null;
+    };
+    const collapsePartOf = (item, host) => {
+      if (!host) return null;
+      const { top, close } = collapseTriggersOf(host);
+      if (item === top) return 'toggle';
+      if (item === close) return 'close';
+      if (item === collapsePanelNodeOf(host, collectChildren(host))) return 'panel';
+      return null;
+    };
+    const collapseHostOf = (item) => {
+      const seen = new Set();
+      for (let current = item; current && !seen.has(current.id); current = current === item ? originOf(item) : originOf(current)) {
+        seen.add(current.id);
+        if (isCollapseHost(current)) return current;
+      }
+      return null;
+    };
     const enclosingModal = (node) => {
       const seen = new Set();
       for (let current = node; current && !seen.has(current); current = originOf(current)) {
@@ -1775,12 +1836,47 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const selected = set?.variants.filter((variant) => wanted ? variant.id === wanted.id && wanted.scope === authored.scope
         : [...variantValues(variant).values()].some((value) => /^(highlight|selected|active|选中|高亮)$/i.test(value)));
       if (selected?.length !== 1) return null;
-      return {variant:selected[0],authored:selected[0].id === authored.id};
+      return {variant:selected[0],authored:selected[0].id === authored.id,set};
     };
     const navArt = (owner) => {
       const selection = navSelection(owner);
-      const layers = selection?.variant.nodes.filter((node) => node.parentId === selection.variant.id && node.role === 'img' && assets.has(node.id));
-      return layers?.length === 1 ? { layer:layers[0], authored:selection.authored } : null;
+      if (!selection) return null;
+      const variantRoot = selection.variant;
+      const variantById = new Map(variantRoot.nodes.map((node) => [node.id, node]));
+      const descendsFromRoot = (node) => {
+        if ((node.ancestorIds ?? []).includes(variantRoot.id)) return true;
+        const seen = new Set();
+        for (let cur = node; cur && !seen.has(cur.id); cur = variantById.get(cur.parentId)) {
+          seen.add(cur.id);
+          if (cur.parentId === variantRoot.id) return true;
+        }
+        return false;
+      };
+      const layers = variantRoot.nodes.filter((node) => node.id !== variantRoot.id && node.role === 'img' && assets.has(node.id)
+        && descendsFromRoot(node));
+      if (!layers.length) return null;
+      let layer = null;
+      if (layers.length === 1) layer = layers[0];
+      else {
+        const set = selection.set;
+        const otherNodes = (set?.variants ?? []).filter((variant) => variant.id !== variantRoot.id)
+          .flatMap((variant) => variant.nodes ?? []);
+        const otherIds = new Set(otherNodes.map((item) => item.id));
+        const otherAssets = new Set(otherNodes.filter((item) => item.role === 'img')
+          .map((item) => assets.get(item.id)?.sha256 ?? assets.get(item.id)?.path)
+          .filter(Boolean));
+        const otherNames = new Set(otherNodes.filter((item) => item.role === 'img')
+          .map((item) => String(item.name ?? item.label ?? '').trim())
+          .filter(Boolean));
+        const exclusive = layers.filter((item) => {
+          const art = assets.get(item.id);
+          const artKey = art?.sha256 ?? art?.path;
+          const nameKey = String(item.name ?? item.label ?? '').trim();
+          return !otherIds.has(item.id) && !(artKey && otherAssets.has(artKey)) && !(nameKey && otherNames.has(nameKey));
+        });
+        if (exclusive.length === 1) layer = exclusive[0];
+      }
+      return layer ? { layer, authored: selection.authored, variant: selection.variant } : null;
     };
     const navGroups = new Map();
     const navCopies = new Map();
@@ -1948,7 +2044,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       // 所以可交互的元素必须显式 pointer-events:auto 恢复。弹层 overlay/menu 与分屏 sec
       // 保持原命中语义，不参与。义务合同推出的交互（下滑箭头等稿上 img/ 的 next-section）
       // 同样算交互，漏算会给按钮刷 pointer-events:none，点在固定条里却打不中（#233 ⑤）。
-      const INTERACTIVE_ROLES = new Set(['btn', 'hot', 'tab', 'dropmenu', 'scroll']);
+      const INTERACTIVE_ROLES = new Set(['btn', 'hot', 'tab', 'dropmenu', 'scroll', 'input']);
       const selfInteractive = (item) => Boolean(item.action || INTERACTIVE_ROLES.has(item.role)
         || item.bindings?.field?.target === 'link' || item.input?.kind
         || item.bindings?.state || item.implicitClick);
@@ -1989,9 +2085,24 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         && (node.role === 'switch' ? layoutSwitchContainer
           : (layoutSwitchContainer || (!hasInteractiveSubtree(node) && !obligationInteractive)));
       const decorativeImg = node.role === 'img' && !node.action && !ownTab && !obligationInteractive && !hasInteractiveSubtree(node);
-      const navOwner = parent?.action?.type === 'go-section' ? navArt(parent) : null;
-      if (navOwner?.authored && descendantId(parent,node) === navOwner.layer.id) {
-        layouts[end].push('[data-nav-control]:not([aria-current=true])>.' + id + '{visibility:hidden}\n');
+      const navControlOf = () => {
+        if (parent?.action?.type === 'go-section') return parent;
+        for (const ancestorId of [...(node.ancestorIds ?? [])].reverse()) {
+          const owner = byRef.get(ref({ scope: node.scope, id: ancestorId }));
+          if (owner?.action?.type === 'go-section') return owner;
+        }
+        return null;
+      };
+      const navControl = navControlOf();
+      const navOwner = navControl ? navArt(navControl) : null;
+      const navLayerId = navOwner?.layer.id;
+      const isNavLayer = Boolean(navOwner?.authored && navLayerId
+        && (node.id === navLayerId
+          || (navControl && descendantId(navControl, node) === navLayerId)
+          || descendantId(parent, node) === navLayerId));
+      if (isNavLayer) {
+        layouts[end].push('[data-nav-control]:not([aria-current="true"]) .' + id + '{visibility:hidden}\n'
+          + '[data-nav-control][aria-current="true"] .' + id + '{visibility:visible}\n');
       }
       const hostFix = (!projection || drawnVariant?.owner === section) && isScreenParent
         && (sideFix(node, screenHost, children) || (end === 'pc' && viewportRail(node, screenHost) === 'top'));
@@ -2908,9 +3019,24 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         const { layer } = highlight;
         const box = layer.parentBox;
         const artwork = assets.get(layer.id);
+        let offsetX = box?.x ?? 0;
+        let offsetY = box?.y ?? 0;
+        const variantRoot = highlight.variant;
+        if (variantRoot) {
+          const variantById = new Map((variantRoot.nodes ?? []).map((item) => [item.id, item]));
+          const seen = new Set();
+          for (let current = layer; current && current.id !== variantRoot.id && !seen.has(current.id);) {
+            seen.add(current.id);
+            const parentNode = variantById.get(current.parentId);
+            if (!parentNode || parentNode.id === variantRoot.id) break;
+            offsetX += parentNode.parentBox?.x ?? 0;
+            offsetY += parentNode.parentBox?.y ?? 0;
+            current = parentNode;
+          }
+        }
         if (box) navigationSelection = '<img class="art nav-selection" alt="" draggable="false" data-src="' + escape(artwork.path)
           + '">';
-        if (box) layouts[end].push('.' + id + '>.nav-selection{left:' + box.x/200 + 'rem;top:' + box.y/200
+        if (box) layouts[end].push('.' + id + ' .nav-selection{left:' + offsetX/200 + 'rem;top:' + offsetY/200
           + 'rem;width:' + box.w/200 + 'rem;height:' + box.h/200 + 'rem}\n');
       }
       const disabledDrawing = disabledArt ? '<img class="art disabled-arrow-art" alt="" draggable="false" data-src="' + escape(disabledArt.path) + '">' : '';
@@ -3092,18 +3218,63 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
             && ref(relation.from) === ref(node) && relation.to.id === on.id);
           const overlay = { opener:id + '-toggle', container:panel, variantNodeId:on.id, ownerNodeId:node.id };
           if (expanded && section) trace.capturePrecondition = overlay;
-          const closed = draw(plan.variants.get('off'));
+          const off = plan.variants.get('off');
+          const offRoot = off.nodes.find((entry) => entry.id === off.id);
+          menuArrowRender = true;
+          let closed;
+          try { closed = draw(off); } finally { menuArrowRender = false; }
           requireAssets(!/<(?:button|a|input|select|textarea)\b/i.test(closed), '菜单关闭态含独立交互，缺触发器对应关系：' + end + ' / ' + node.id);
           const onRoot = on.nodes.find((entry) => entry.id === on.id);
           requireAssets(onRoot?.box?.w > 0 && onRoot.box.h > 0, '菜单展开态缺自然尺寸：' + node.id);
           const menuLength = (value) => fixUnit ? 'calc(' + (value / 200) + ' * var(--fix-unit))' : (value / 200) + 'rem';
-          layouts[end].push('.' + id + '{--menu-width:' + menuLength(onRoot.box.w) + ';--menu-height:' + menuLength(onRoot.box.h) + '}\n');
+          layouts[end].push('.' + id + '{--menu-width:' + menuLength(onRoot.box?.w ?? 0) + ';--menu-height:' + menuLength(onRoot.box?.h ?? 0) + '}\n');
+          const onStyle = onRoot.style ?? {};
+          const onRadius = onStyle.radius ?? onRoot.cornerRadius;
+          const onRadii = onStyle.rectangleCornerRadii ?? onRoot.rectangleCornerRadii;
+          const onStrokeWeight = onStyle.strokeWeight ?? onRoot.strokeWeight;
+          const onStrokeColor = onStyle.strokeColor ?? onRoot.strokeColor ?? onRoot.strokes?.[0]?.color;
+          const onStrokeAlign = onStyle.strokeAlign ?? onRoot.strokeAlign;
+          const onFills = onStyle.fills ?? onRoot.fills;
+          const onOpacity = nodeOpacityOf(onRoot);
+          const panelRule = [];
+          if (Array.isArray(onRadii) && onRadii.length === 4 && onRadii.some((value) => Number.isFinite(value) && value > 0)) {
+            panelRule.push('border-radius:' + onRadii.map((value) => menuLength(Number.isFinite(value) && value > 0 ? value : 0)).join(' '));
+          } else if (Number.isFinite(onRadius) && onRadius > 0) {
+            panelRule.push('border-radius:' + menuLength(onRadius));
+          }
+          if (Number.isFinite(onStrokeWeight) && onStrokeWeight > 0) {
+            const strokeInk = rgb(onStrokeColor);
+            if (strokeInk) {
+              if (String(onStrokeAlign ?? '').toUpperCase() === 'INSIDE') panelRule.push('box-shadow:inset 0 0 0 ' + menuLength(onStrokeWeight) + ' ' + strokeInk);
+              else panelRule.push('border:' + menuLength(onStrokeWeight) + ' solid ' + strokeInk);
+            }
+          }
+          const visibleFill = Array.isArray(onFills) ? onFills.find((fill) => fill && fill.visible !== false) : null;
+          if (visibleFill) {
+            const fillType = String(visibleFill.type ?? '');
+            const fillBox = onRoot.box?.w ? onRoot.box
+              : (onRoot.parentBox ?? onRoot.pageBox ?? null);
+            const normalizedBox = fillBox ? { w: fillBox.w ?? fillBox.width ?? 1, h: fillBox.h ?? fillBox.height ?? 1 } : null;
+            if (fillType === 'SOLID') {
+              const fillInk = rgb(visibleFill.color, visibleFill.opacity);
+              if (fillInk) panelRule.push('background:' + fillInk);
+            } else if (fillType === 'GRADIENT_LINEAR') {
+              const gradient = linearGradient(visibleFill, normalizedBox ?? { w: 1, h: 1 });
+              if (gradient) panelRule.push('background:' + gradient);
+            }
+          }
+          if (onOpacity < 1) panelRule.push('opacity:' + onOpacity);
+          if (panelRule.length) layouts[end].push('.' + id + ' #' + panel + '{' + panelRule.join(';') + ';}\n');
+          let expandedHtml;
+          menuMarkRender = true;
+          try { expandedHtml = draw(on, overlay); } finally { menuMarkRender = false; }
           config.actions[id + '-toggle'] = { type:'toggle-menu', targets:[panel] };
           inner = '<button class="menu-toggle" type="button" data-action id="' + id + '-toggle" aria-expanded="false" aria-controls="' + panel + '"' + attr('aria-label', node.label) + '>' + closed + '</button>'
-            + '<div class="menu-panel" data-overlay data-menu data-dismiss-outside hidden inert tabindex="-1" id="' + panel + '">' + draw(on, overlay) + '</div>';
+            + '<div class="menu-panel" data-overlay data-menu data-dismiss-outside hidden inert tabindex="-1" id="' + panel + '">' + expandedHtml + '</div>';
         } else {
           const declaredHost = stateHosts.find((item) => item.end === end && item.declared && (item.hostRef.id === node.id || item.hostRef.id === (instanceSource?.id) || item.hostRef.id.endsWith(';' + String(node.id).replace(/^I/, ''))));
-          attrs += attr('data-state', plan.initial) + attr('data-state-host', declaredHost?.hostRef.id || (instanceSource?.bindings?.state ? instanceSource.id : node.id));
+          attrs += attr('data-state', plan.initial) + attr('data-state-host', declaredHost?.hostRef.id || (instanceSource?.bindings?.state ? instanceSource.id : node.id))
+            + (/^disabl(?:e|ed)$/i.test(String(plan.initial ?? '')) ? ' aria-disabled="true"' : '');
           inner = [...plan.variants].map(([value,variant]) => '<div class="variant-face"' + attr('data-variant-value', value)
             + (value !== plan.initial ? ' hidden inert' : '') + '>' + draw(variant) + '</div>').join('');
         }
@@ -3197,6 +3368,29 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           inner += '<template data-ind-art><span data-ind-active aria-hidden="true">'+art+'</span></template>';
         }
       }
+      const labelKey = nodeTextKey(node);
+      const arrowPattern = /(?:^|[\/_\-\s])(arrow|caret|chevron|triangle)(?:$|[\/_\-\s])|(?:箭头|三角)/i;
+      const isVisualLayer = !node.text && (node.role === 'img' || node.type === 'VECTOR' || node.type === 'BOOLEAN_OPERATION');
+      if (menuArrowRender && isVisualLayer && arrowPattern.test(labelKey)) {
+        attrs += ' data-menu-arrow';
+      }
+      const selectedMarkPattern = /(?:^|[\/_\-\s])(selected|checkmark|check|tick|checked)(?:$|[\/_\-\s])|(?:选中|勾选|对勾|打勾)/i;
+      if (menuMarkRender && isVisualLayer && selectedMarkPattern.test(labelKey)) {
+        attrs = /class="[^"]*"/.test(attrs)
+          ? attrs.replace(/class="([^"]*)"/, (all, value) => /\bmenu-selected-mark\b/.test(value) ? all : 'class="' + value + ' menu-selected-mark"')
+          : attrs + ' class="menu-selected-mark"';
+      }
+      const collapseHost = collapseHostOf(node);
+      if (collapseHost === node) {
+        attrs += ' data-collapse';
+        if (!/\sdata-state=/.test(attrs)) attrs += ' data-state="off"';
+        if (!/\saria-expanded=/.test(attrs)) attrs += ' aria-expanded="false"';
+      } else if (collapseHost) {
+        const part = collapsePartOf(node, collapseHost);
+        if (part === 'panel') attrs += ' data-collapse-panel hidden inert';
+        else if (part === 'close') attrs += ' data-collapse-close aria-expanded="false"';
+        else if (part === 'toggle') attrs += ' data-collapse-toggle aria-expanded="false"';
+      }
       if (widthPanel && node.role === 'modal' && videoModalKeys.has(ref(node))) {
         delete trace.widthPanel;
         attrs = attrs.replace(/\s+data-width-panel(?:-[a-z-]+)?="[^"]*"/g, '');
@@ -3207,9 +3401,16 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       }
       // 输入模拟（issue #231 决办 B）：答卡绑定 input 的 copy 节点整节点渲染为 <input> 控件，
       // 稿上原文作 placeholder，节点排版样式（字体/字号/颜色/位置）沿容器类选择器不变。
-      if (node.input?.kind && tag === 'p') {
-        return '<input' + attrs + attr('data-input-kind', node.input.kind) + ' type="text"'
-          + attr('inputmode', node.input.kind === 'phone' ? 'tel' : 'email') + attr('placeholder', node.text?.characters ?? '')
+      const hasInteractiveChild = children.some((child) => hasInteractiveSubtree(child));
+      const nativeInput = Boolean(node.input?.kind
+        || (node.role === 'input' && !children.length && !hasInteractiveChild)
+        || (parent?.role === 'input' && node.role === 'copy' && !hasInteractiveChild));
+      if (nativeInput && (tag === 'p' || node.input?.kind || node.role === 'input' || node.role === 'copy')) {
+        const inputKind = node.input?.kind || node.params?.kind || parent?.params?.kind || 'text';
+        const inputMode = inputKind === 'phone' || inputKind === 'tel' ? 'tel' : inputKind === 'email' ? 'email' : 'text';
+        const inputAttrs = /class="[^"]*"/.test(attrs) ? attrs.replace(/class="([^"]*)"/, (all, value) => /\bcopy\b/.test(value) ? all : 'class="' + value + ' copy"') : attrs;
+        return '<input' + inputAttrs + attr('data-input-kind', inputKind) + ' type="text"'
+          + attr('inputmode', inputMode) + attr('placeholder', node.text?.characters ?? '')
           + attr('aria-label', node.text?.characters ?? '') + ' autocomplete="off" spellcheck="false">';
       }
       return '<' + tag + attrs + '>' + inner + '</' + tag + '>';
