@@ -251,17 +251,28 @@ function readHFreezeRecord(hRootReal, hDir) {
   return { path: recordPath, record, report, reportPath, slug: hDir.slug, version: hDir.version };
 }
 
+export function c3EvidenceDir(runDirReal) {
+  const dir = join(runDirReal, 'c3-evidence');
+  const stat = lstatSync(dir, { throwIfNoEntry: false });
+  if (stat && !stat.isDirectory()) throw corrupt('C3 证据目录必须是独立的真实目录，请检查 c3-evidence');
+  return dir;
+}
+
 function latestC3CheckDir(runDirReal) {
   let best = null;
-  for (const name of readdirSync(runDirReal)) {
-    const match = /^c3-check-(.+)$/.exec(name);
-    if (!match) continue;
-    const path = join(runDirReal, name);
-    const stat = lstatSync(path);
-    if (stat.isSymbolicLink()) throw corrupt(`轮次目录不能是符号链接: ${name}`);
-    if (!stat.isDirectory()) continue;
-    const mtime = stat.mtimeMs;
-    if (!best || mtime > best.mtime) best = { dir: path, name, mtime };
+  // Also discover older runs that wrote checks directly under the run directory.
+  for (const root of [c3EvidenceDir(runDirReal), runDirReal]) {
+    if (!existsSync(root)) continue;
+    for (const name of readdirSync(root)) {
+      const match = /^c3-check-(.+)$/.exec(name);
+      if (!match) continue;
+      const path = join(root, name);
+      const stat = lstatSync(path);
+      if (stat.isSymbolicLink()) throw corrupt(`轮次目录不能是符号链接: ${name}`);
+      if (!stat.isDirectory()) continue;
+      const mtime = stat.mtimeMs;
+      if (!best || mtime > best.mtime) best = { dir: path, name, mtime };
+    }
   }
   return best;
 }
