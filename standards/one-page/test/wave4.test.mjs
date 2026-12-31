@@ -1,3 +1,4 @@
+import { reviewReply } from '../src/review-reply.mjs';
 import assert from 'node:assert/strict';
 import { combineSkip, ensureTmpDir, skipWithoutLocalFixtures, skipWithoutPlaywright } from './helpers/env.mjs';
 import test from 'node:test';
@@ -152,7 +153,7 @@ test('d-preview 和 xdsite 的调试展示来自同一次真实输出', { skip: 
   const root = mkdtempSync(join(ensureTmpDir(), 'w4-preview-'));
   const confirmationPath = join(root, 'confirmation.json');
   writeFileSync(confirmationPath, JSON.stringify({
-    schema: 'onepage-d-dialogue-confirmation/v1', fingerprint: accepted.fingerprint, designer: '对照测试', basis: '只比较两端调试展示',
+    schema: 'onepage-d-dialogue-confirmation/v1', fingerprint: accepted.fingerprint, designer: '对照测试', basis: reviewReply('D', accepted.fingerprint),
   }));
   const approved = approve({ ...shared, confirmation: confirmationPath, confirmationSha256: createHash('sha256').update(readFileSync(confirmationPath)).digest('hex'), output: join(root, 'approved') });
   const preview = await startPreview({ ...shared, handoffPack: shared.handoffPack });

@@ -1,3 +1,4 @@
+import { reviewReply, reviewSummary } from '../src/adapters/one-page/review.mjs';
 import { writeC2Page } from './helpers/one-page-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -361,7 +362,7 @@ test('confirmD after C4 binds patched page pack/version and acceptance fingerpri
   const engine = createWorkflowEngine({ registry, packageRoot });
   await engine.confirm({
     workflow: 'one-page', runDir,
-    confirmationText: '设计师确认这版改稿完全符合预期，可以放行',
+    confirmationText: reviewReply('D', st0.fingerprint),
     actualFingerprint: st0.fingerprint,
   });
   const approve = calls.find((c) => c.ctx.binName === 'd-accept');
@@ -618,4 +619,44 @@ test('status verifies removal options before reusing a previous F approval', asy
   assert.equal(calls[0][calls[0].indexOf('--strip-record') + 1], options.stripRecord);
   assert.equal(card.action, 'BLOCKED');
   assert.match(card.reason, /仅剩基础语言/);
+});
+
+for (const [stage, stopAt] of [['D', 'C4'], ['F', 'E']]) {
+  test(stage + ' only the current review reply reaches approval', async () => {
+    const { runDir } = buildRunDir({ stopAt, multilang: true });
+    const rec = makeCliRecorder();
+    const { engine, adapter } = makeEngine(rec);
+    const state = await adapter.detectState(runDir);
+    const fp = state.fingerprint;
+    const current = reviewReply(stage, fp);
+    const old = reviewReply(stage, fp === '1'.repeat(64) ? '2'.repeat(64) : '1'.repeat(64));
+    const plan = await engine.status({workflow:'one-page',runDir});
+    assert.equal(plan.stage, stage);
+    assert.ok(plan.summary.includes(current));
+    const confirm = confirmationText => engine.confirm({
+      workflow:'one-page',runDir,actualFingerprint:fp,confirmationText,
+      options:{acceptanceFingerprint:'2'.repeat(64),fFingerprint:'3'.repeat(64)}
+    });
+    for (const text of ['设计师确认这版改稿完全符合预期，可以放行', old, '拒绝 ' + current, reviewReply(stage==='D'?'F':'D',fp)]) {
+      const out = await confirm(text);
+      assert.equal(out.action,'BLOCKED');
+      assert.equal(out.read_doc,'fingerprint-drift');
+    }
+    assert.equal(rec.calls.length,0);
+    await confirm(current);
+    const calls = rec.calls.filter(c=>c.ctx.binName===stage.toLowerCase()+'-accept');
+    assert.equal(calls.length,1);
+    const argv=calls[0].argv;
+    const cred=JSON.parse(readFileSync(argv[argv.indexOf('--confirmation')+1],'utf8'));
+    assert.equal(cred.basis,current);
+    assert.equal(cred.fingerprint,fp);
+  });
+}
+test('review shows requested, extra and unclassified changes separately',()=>{
+  const summary=reviewSummary('F',{fingerprint:'a'.repeat(64),staleApprovals:{f:true},changedFiles:['a','b','c']},
+    {reviewChanges:[{source:'user',path:'a',note:'换图'},{source:'model',path:'b',note:'修正重叠'}]});
+  assert.match(summary,/旧确认已失效/);
+  assert.match(summary,/用户要求的改动.*换图/);
+  assert.match(summary,/模型额外改动.*修正重叠/);
+  assert.match(summary,/来源待核对.*"c"/);
 });

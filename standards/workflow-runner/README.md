@@ -61,3 +61,12 @@ Slice 2 registers a built-in `one-page` adapter so `workflow-run` drives the rea
 - `src/adapters/one-page/index.mjs` - the `WorkflowAdapter` (`id: 'one-page'`) that maps the forward chain `A -> B1 -> B2 -> B3 -> C1 -> C2 -> C3 -> D -> [E -> F] -> xdsite -> G -> [H reserved]` onto engine actions: consecutive non-human steps return `RUN_NEXT` + `autoChain`; `B2 needs-input` returns `SHOW_CARD`; `D / F / xdsite / G over-limit` return `WAIT_HUMAN`. Single-language scopes skip E/F to xdsite (or G with `options.skipXdsite` + confirmation). Human approvals never call `executeStep` until the kernel `approval-guard` verifies the user's own confirmation text plus the live SHA-256 fingerprint. The adapter exposes `rework_count` as a reserved read-only field (full rework counting and D/F/xdsite routing is wired up in slice 3); for now rework always returns `WAIT_HUMAN` and never guides hand-edits of finished HTML/CSS.
 
 Boundary: the adapter never `import`s anything from `standards/one-page/` - it only reads the on-disk record contract and executes `bin/*.mjs` as a subprocess. Approval output dirs are placed beside (never inside) the runDir because one-page requires physical separation from product inputs.
+## One-page D/F 改版复验
+
+先运行本轮预览，展示改动和预览链接。通过 `--options-file` 的 `reviewChanges` 传入修改说明，例如
+```json
+{"reviewChanges":[{"source":"user","path":"page/en.html","note":"按要求把 Home 改为 Welcome"},{"source":"model","path":"page/css/styles.css","note":"按钮文字溢出，间距从 12 调到 8"}]}
+```
+用户要求的修改合并显示，模型额外改动逐项提示。来源根据任务记录填写，不能仅根据文件名推断。旧确认失效时，未声明的变化文件标为待核对。无法定位到具体对象时，先说明情况并核实。
+
+把本轮验收选项作为按钮发送内容，用户可点击确认或继续修改。只将用户本轮实际选择的完整回复交给 `--confirmation`。版本变化后重开预览并重新询问。版本选项能识别旧回复，不能证明某个人看过预览或验证消息身份。不要代用户生成回复。

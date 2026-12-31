@@ -1,3 +1,4 @@
+import { reviewReply } from './review-reply.mjs';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -355,7 +356,7 @@ export async function servePreview(options, accepted) {
     server.listen(port, '127.0.0.1', () => { server.off('error', fail); done(); });
   });
   const url = 'http://127.0.0.1:' + server.address().port + '/qa-preview/';
-  return { url, reviewShell, close: () => new Promise((done, fail) => server.close((error) => {
+  return { url, reviewShell, reviewReply: reviewReply(accepted.localeReview ? 'F' : 'D', fingerprint), close: () => new Promise((done, fail) => server.close((error) => {
     for (const [id, item] of imageSessions) if (item.server === server) { imageBytes -= item.bytes; imageSessions.delete(id); }
     if (error) fail(error); else done();
   })) };

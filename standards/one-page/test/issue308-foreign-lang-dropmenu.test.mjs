@@ -1,3 +1,4 @@
+import { reviewReply } from '../src/review-reply.mjs';
 // issue #308 回归：dropmenu/grp @lang 外语专属节点贯通 B2/B3 → C1/C2 → C3 D04 遮罩 →
 // E 真浏览器生成/交互验收 → P 压缩 → xdsite:build → G 产包。所有夹具、域名与文案均为合成。
 import assert from 'node:assert/strict';
@@ -419,7 +420,7 @@ img.save(sys.argv[3], 'PNG')
     const acceptance = inspectAcceptance(approvalInput);
     const confirmation = join(root, 'd-confirmation.json');
     const confirmationBytes = Buffer.from(JSON.stringify({
-      schema: 'onepage-d-dialogue-confirmation/v1', designer: '合成验收', basis: '夹具确认', fingerprint: acceptance.fingerprint,
+      schema: 'onepage-d-dialogue-confirmation/v1', designer: '合成验收', basis: reviewReply('D', acceptance.fingerprint), fingerprint: acceptance.fingerprint,
     }));
     writeFileSync(confirmation, confirmationBytes);
     const approvalRoot = join(root, 'approval');
@@ -472,7 +473,7 @@ img.save(sys.argv[3], 'PNG')
     assert.equal(acceptedF.status, 'pass', JSON.stringify(acceptedF.reason ?? acceptedF.status));
     const fConfirm = join(root, 'f-confirmation.json');
     const fConfirmBytes = Buffer.from(JSON.stringify({
-      schema: 'onepage-f-dialogue-confirmation/v1', designer: '合成验收', basis: '夹具确认',
+      schema: 'onepage-f-dialogue-confirmation/v1', designer: '合成验收', basis: reviewReply('F', acceptedF.fingerprint),
       fingerprint: acceptedF.fingerprint, languages: acceptedF.binding.languages,
     }));
     writeFileSync(fConfirm, fConfirmBytes);

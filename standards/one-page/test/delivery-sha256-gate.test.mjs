@@ -1,3 +1,4 @@
+import { reviewReply } from '../src/review-reply.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import zlib from 'node:zlib';
@@ -679,7 +680,7 @@ test('SC2 全链路契约：approveXdsite / checkXdsiteApproved / checkGPackage 
     schema: 'onepage-d-dialogue-confirmation/v1',
     fingerprint: accepted.fingerprint,
     designer: '合成设计师',
-    basis: 'SHA-256 全链路测试确认',
+    basis: reviewReply('D', accepted.fingerprint),
   }));
   writeFileSync(dConfirmPath, dConfirmBytes);
   const dOutDir = join(root, 'd-out');
@@ -2109,7 +2110,7 @@ fb.save(sys.argv[3])
   const dConfirmPath = join(dConfirmDir, 'd-confirm.json');
   const dConfirmBytes = Buffer.from(JSON.stringify({
     schema: 'onepage-d-dialogue-confirmation/v1',
-    basis: '真实压缩全链路 E2E',
+    basis: reviewReply('D', inspectedD.fingerprint),
     designer: '合成验收',
     fingerprint: inspectedD.fingerprint,
   }));
@@ -2635,7 +2636,7 @@ fb.save(sys.argv[2])
   const dConfirmPath = join(dConfirmDir, 'd-confirm.json');
   const dConfirmBytes = Buffer.from(JSON.stringify({
     schema: 'onepage-d-dialogue-confirmation/v1',
-    basis: 'auto-onepage 压缩轮次回归',
+    basis: reviewReply('D', inspectAcceptance(acceptOpts).fingerprint),
     designer: '合成验收',
     fingerprint: inspectAcceptance(acceptOpts).fingerprint,
   }));

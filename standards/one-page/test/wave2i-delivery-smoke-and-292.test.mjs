@@ -1,3 +1,4 @@
+import { reviewReply } from '../src/review-reply.mjs';
 // Wave 2-I 合成回归：正式交付三件套清理、隐私/敏感扫描、目标站点锁、部署后冒烟闸与 P retained 排除。
 // 所有夹具、域名、路径、令牌与文案均为本地合成；冒烟仅访问本机 http.createServer。
 import assert from 'node:assert/strict';
@@ -673,6 +674,7 @@ function makeApprovedChain(t, { retained = false, illegalReference = false } = {
     checkVersion: fixture.checkVersion, scopeVersion: fixture.scopeVersion,
   });
   confirmation.fingerprint = accepted.fingerprint;
+  confirmation.basis = reviewReply('D', accepted.fingerprint);
   const confirmationPath = join(root, 'confirmation.json');
   writeFileSync(confirmationPath, JSON.stringify(confirmation));
   const approvalDir = join(root, 'd-approved');

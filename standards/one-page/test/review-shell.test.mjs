@@ -24,7 +24,7 @@ function temp(t) {
 test('模板发布版本覆盖本机和站点两套静态文件',()=>{
   const snapshot = [false,true].flatMap(remote => [...shellFiles({remote,entry:'cn.html'})]
     .map(([name,buf])=>[name,byteDigest(buf)]));
-  const releases = { '1.0.0': '5ca6ff004339bed62e21b5f4ea051cfcd50bda7153b54f3a624c62e391c159b2' };
+  const releases = { '1.0.0': 'c17d4e5da2cdcc8cf97c2956dc42ba5da988ca9c650b129d325b4c3fa094050e' };
   assert.ok(releases[SHELL_VERSION] === byteDigest(Buffer.from(JSON.stringify(snapshot))),
     '共享壳模板变化，须更新 SHELL_VERSION 和发布快照');
 });
@@ -40,6 +40,7 @@ test('D/F 返回记录与实际配置一致，不包含评论原文、人员或�
     try {
       const config=await (await fetch(new URL('/qa-preview/config.json',preview.url))).json();
       const command=multi?'f:preview':'d:preview';
+      assert.ok(preview.reviewReply.startsWith(multi?'确认通过 F-':'确认通过 D-'));
       assert.deepEqual(preview.reviewShell,describeReviewShell(config,command));
       assert.equal(preview.reviewShell.mode,multi?'multilingual':'single');
       assert.equal(preview.reviewShell.commentMode,'local');
