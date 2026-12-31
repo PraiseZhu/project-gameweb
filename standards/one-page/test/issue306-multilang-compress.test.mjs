@@ -618,6 +618,10 @@ test('issue #306：多语言 E/F 新增外语图片独立绑定、预算与归�
   mkdirSync(xdsiteOut);
   const built = buildPreviewSite({ ...siteInputs, output: xdsiteOut });
   const roundInfo = inspectRound(built.roundDir, { pRecord: pRes.stagePath, pVersion: pRes.version });
+  assert.deepEqual(roundInfo.reviewShell, built.reviewShell);
+  assert.equal(built.reviewShell.compressed, true);
+  assert.equal(built.reviewShell.mode, 'multilingual');
+  assert.equal(built.reviewShell.commentMode, 'shared-configured');
   assert.equal(roundInfo.manifestSha256, built.manifestSha256);
   const compression = roundInfo.manifest.compression;
   assert.ok(compression.localeVariantImages && Object.keys(compression.localeVariantImages).length === 2,
@@ -779,6 +783,8 @@ test('issue #306：多语言 E/F 新增外语图片独立绑定、预算与归�
   const monoOut = join(root, 'mono-out');
   mkdirSync(monoOut);
   const monoBuilt = buildPreviewSite({ ...baseSiteInputs, monolingualPreview: true, pRecord: pRes.stagePath, pVersion: pRes.version, output: monoOut });
+  assert.equal(monoBuilt.reviewShell.mode, 'single-preview');
+  assert.equal(monoBuilt.reviewShell.command, 'xdsite:build');
   const monoClone = (() => {
     const cloneParent = join(root, 'clone-mono');
     const cloneDir = join(cloneParent, 'xdsite-deploy.r1');
@@ -929,6 +935,11 @@ test('issue #306：多语言 E/F 新增外语图片独立绑定、预算与归�
     pinnedPVersion: manifest.compression.pVersion,
   });
   assert.doesNotThrow(() => verifyArchived(structuredClone(builtManifest)));
+  for (const field of ['version', 'entry', 'siteRound', 'commentMode', 'compressed']) {
+    const changed = structuredClone(builtManifest);
+    changed.reviewShell[field] = 'incorrect';
+    assert.throws(() => verifyArchived(changed), /工具栏来源记录/);
+  }
   {
     const tampered = structuredClone(builtManifest);
     tampered.compression.localeVariantImages['assets/en-rename.webp'].sha256 = 'f'.repeat(64);

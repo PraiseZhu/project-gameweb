@@ -90,7 +90,7 @@ export async function main(mode, argv) {
     if (mode === 'approve') console.log(JSON.stringify(approve(options)));
     else if (mode === 'preview') {
       const preview = await startPreview(options);
-      console.log(JSON.stringify({ status: 'pass', url: preview.url, reviewReply: preview.reviewReply }));
+      console.log(JSON.stringify({ status: 'pass', url: preview.url, reviewShell: preview.reviewShell, reviewReply: preview.reviewReply }));
       for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, preview.close);
     } else {
       const accepted = inspectAcceptance(options);

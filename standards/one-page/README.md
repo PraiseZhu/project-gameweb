@@ -223,3 +223,15 @@ F 的真实浏览器正例与 E 共用真实上游夹具，开启 `ONEPAGE_E_BRO
 - 阶段已发布但还没写入收据时，编排按发布前保存的精确路径、摘要、输入与上游绑定复核，只有原 checker 通过才补写收据。要只对账不执行后续阶段，在同一条命令追加 `--reconcile-only`；成功返回 `reconciled`。
 - 未登记发布信息、产物缺失或核验不符时停止，不扫描别的目录挑产物、不重做旧调用。核对报告所指路径；确实没有可接回产物时，保留旧运行，重新确认并使用独立的新 `stateDir` 与输出路径。不要手改断点，不重复部署。
 - H 同输入可重建未发布的临时包；若发布完成但断点未记账，则只接回与同一确认完全匹配的已冻结版本。此流程用正常续跑，不用只对账模式。
+
+## 工具栏来源对照
+
+保存 d:preview、f:preview 的成功结果 JSON，或取站点轮次中的 xdsite-manifest.json。在 standards/one-page 下传一个文件查看记录，传两个文件只列差异。
+
+```sh
+node bin/review-shell.mjs ./A/xdsite-manifest.json ./B/xdsite-manifest.json
+```
+
+reviewShell 记录工具栏版本、生成入口和模式、语言、设备、调试选项、评论配置和站点轮次。旧包缺项显示“未记录”。配置共享评论后仍需双账号验证同步。记录一致但表现不同时，继续核对窗口尺寸、缓存和实际加载的资源。
+
+工具栏静态文件变化时，检查 qa-shell/shell-files.mjs 的 SHELL_VERSION 并同步维护 test/review-shell.test.mjs 的版本快照。
