@@ -188,6 +188,30 @@ function matchNode(element, config) {
   return config.nodes.get(element?.id) ?? config.nodes.get(element?.dataset?.motionRef) ?? null;
 }
 
+// Only skip empty decoration inside the same parent. Never tunnel through
+// a registered node, an interactive surface or an overlay boundary.
+function isEmptyDecoration(element, config) {
+  if (!element?.matches?.('div:empty, span:empty') || matchNode(element, config)
+    || element.matches('[role], [tabindex], [contenteditable], [data-overlay], [data-overlay-content], .overlay-backdrop')
+    || element.onclick) return false;
+  const view = element.ownerDocument.defaultView;
+  const style = view.getComputedStyle(element);
+  return style.backgroundColor === 'rgba(0, 0, 0, 0)' && style.backgroundImage === 'none'
+    && style.backdropFilter === 'none' && style.cursor !== 'pointer'
+    && ['::before', '::after'].every(pseudo => view.getComputedStyle(element, pseudo).content === 'none');
+}
+
+function hitContent(document, point, config) {
+  const top = document.elementFromPoint(point.x, point.y);
+  if (!document.elementsFromPoint || !isEmptyDecoration(top, config)) return top;
+  for (const hit of document.elementsFromPoint(point.x, point.y)) {
+    if (hit === top) continue;
+    if (!top.parentElement?.contains(hit)) break;
+    if (!isEmptyDecoration(hit, config)) return hit;
+  }
+  return top;
+}
+
 export function locateElement(frame, point, config, { parentSteps = 0, targetElement = null } = {}) {
   const document = frame.contentDocument;
   const state = frameState(frame);
@@ -199,7 +223,7 @@ export function locateElement(frame, point, config, { parentSteps = 0, targetEle
   let element = targetElement;
   if (!element) {
     if (!point) return null;
-    element = document.elementFromPoint(point.x, point.y);
+    element = hitContent(document, point, config);
     const passive = [...(element?.querySelectorAll('[id]') ?? [])].filter((node) => {
       if (!config.nodes.has(node.id) || node.closest('[hidden],[inert]')) return false;
       if (node.classList?.contains('overlay-backdrop')) return false;
@@ -212,7 +236,7 @@ export function locateElement(frame, point, config, { parentSteps = 0, targetEle
       const styles = passive.map((node) => [node.style.getPropertyValue('pointer-events'), node.style.getPropertyPriority('pointer-events')]);
       try {
         for (const node of passive) node.style.setProperty('pointer-events', 'auto', 'important');
-        const hit = document.elementFromPoint(point.x, point.y);
+        const hit = hitContent(document, point, config);
         if (element.contains(hit)) element = hit;
       } finally {
         passive.forEach((node, index) => node.style.setProperty('pointer-events', ...styles[index]));
