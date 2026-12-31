@@ -301,9 +301,55 @@ export function locateElement(frame, point, config, { parentSteps = 0, targetEle
   };
 }
 
+// Regions use the current screen as the registered target, even for blank space.
+// For a modal, coordinates are relative to its own content instead of the page.
+function regionSurface(screen, overlay) {
+  return overlay?.querySelector('[data-overlay-content], .overlay-content') ?? overlay ?? screen;
+}
+
+export function regionBounds(target, location, overlay = null) {
+  const r = location?.rect;
+  if (!r) return target.getBoundingClientRect();
+  if (![r.x, r.y, r.w, r.h].every(Number.isFinite) || r.x < 0 || r.y < 0 ||
+      r.w <= 0 || r.h <= 0 || r.x + r.w > 1.000001 || r.y + r.h > 1.000001) return null;
+  const b = regionSurface(target, overlay).getBoundingClientRect();
+  return { left: b.left + b.width * r.x, top: b.top + b.height * r.y,
+    width: b.width * r.w, height: b.height * r.h };
+}
+
+export function regionAt(frame, config, start, end) {
+  const state = frameState(frame);
+  const doc = frame.contentDocument;
+  const screen = doc?.getElementById(state?.screen);
+  const node = config.nodes.get(state?.screen);
+  if (!screen || !node || !node.domId) return null;
+  const overlay = activeOverlayIn(doc, screen.closest('[data-device]'));
+  const surface = regionSurface(screen, overlay);
+  const b = surface.getBoundingClientRect();
+  const box = frame.getBoundingClientRect();
+  if (!box.width || !box.height) return null;
+  const sx = frame.contentWindow.innerWidth / box.width;
+  const sy = frame.contentWindow.innerHeight / box.height;
+  const left = Math.max(0, b.left, (Math.min(start.x, end.x) - box.left) * sx);
+  const top = Math.max(0, b.top, (Math.min(start.y, end.y) - box.top) * sy);
+  const right = Math.min(frame.contentWindow.innerWidth, b.right, (Math.max(start.x, end.x) - box.left) * sx);
+  const bottom = Math.min(frame.contentWindow.innerHeight, b.bottom, (Math.max(start.y, end.y) - box.top) * sy);
+  if (right <= left || bottom <= top) return null;
+  const point = { x: (left + right) / 2, y: (top + bottom) / 2 };
+  const hit = { node, state, element: surface, stableRow: null, overlayId: overlay?.id };
+  const location = locationForHit(frame, point, config, hit);
+  if (!location) return null;
+  location.rect = { x: (left - b.left) / b.width, y: (top - b.top) / b.height,
+    w: (right - left) / b.width, h: (bottom - top) / b.height };
+  return { location, left: left / sx, top: top / sy, width: (right - left) / sx, height: (bottom - top) / sy };
+}
+
 export function locateComment(frame, point, config, options = {}) {
   const hit = locateElement(frame, point, config, options);
-  if (!hit) return null;
+  return hit ? locationForHit(frame, point, config, hit) : null;
+}
+
+function locationForHit(frame, point, config, hit) {
   const { element, node, state, item, stableRow, overlayId } = hit;
   const document = frame.contentDocument;
   const { end, module, nodeId, domId, role } = node;
@@ -597,7 +643,7 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
       return;
     }
     const overlayTag = next.overlayId ? ' [弹窗]' : '';
-    fields.location.textContent = next.target.domId + overlayTag + ' · ' + next.point.x.toFixed(1) + ', ' + next.point.y.toFixed(1);
+    fields.location.textContent = (next.rect ? '框选区域 · ' : '') + next.target.domId + overlayTag + ' · ' + next.point.x.toFixed(1) + ', ' + next.point.y.toFixed(1);
   }
   fields.clear.addEventListener('click', () => setLocation(null));
 

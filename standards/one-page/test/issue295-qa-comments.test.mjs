@@ -1442,6 +1442,84 @@ test('SC1/SC2/SC3 Chromium：悬停蓝框、扩大父级、页面/弹窗图钉�
     await page2.goto(origin + '/qa-preview/?v=' + FP_A.slice(0, 12));
     await page2.locator('#product[data-locale-state=ready]').waitFor({ timeout: 20000 });
     await page2.waitForFunction(() => document.querySelectorAll('#notes li').length === 2, null, { timeout: 10000 });
+    // Region comments share the existing Worker transport, including across reloads.
+    const product = page2.frameLocator('#product');
+    const screenBox = await product.locator('#sec-1-pc').boundingBox();
+    const xy = (u, v) => [screenBox.x + screenBox.width * u, screenBox.y + screenBox.height * v];
+    const drag = async (from, to) => {
+      await page2.mouse.move(...from);
+      await page2.mouse.down();
+      await page2.mouse.move(...to, { steps: 5 });
+    };
+    await page2.locator('#locate').click();
+    await drag(xy(.35, .3), xy(.65, .6));
+    assert.equal(await page2.locator('.qa-region').count(), 1);
+    await page2.keyboard.press('Escape');
+    await page2.mouse.up();
+    assert.equal(await page2.locator('.qa-region').count(), 0);
+    assert.equal(await page2.locator('#comment-panel').getAttribute('aria-hidden'), 'true');
+
+    const submitArea = async body => {
+      await page2.locator('#comment').fill(body, { timeout: 3000 });
+      const sent = page2.waitForResponse(r => r.request().method() === 'POST' && r.url().includes('/api/qa-comments'), { timeout: 5000 });
+      await page2.locator('#comments [type=submit]').click();
+      const { comment } = await (await sent).json();
+      await page2.locator('#close-comments').click();
+      return comment.meta.location;
+    };
+    for (const [u,v] of [[.35,.3],[.65,.6],[.65,.3],[.35,.6]]) {
+      await page2.locator('#locate').click();
+      await drag(xy(u,v), xy(1-u,.9-v));
+      await page2.mouse.up();
+      const body = 'region-' + u + '-' + v;
+      const loc = await submitArea(body);
+      assert.equal(loc.target.domId, 'sec-1-pc');
+      for (const [k,n] of Object.entries({ x:.35, y:.3, w:.3, h:.3 })) assert.ok(Math.abs(loc.rect[k] - n) < .005, k);
+    }
+    await page2.reload();
+    await page2.locator('#product[data-locale-state=ready]').waitFor();
+    const pin = page2.locator('.qc-pin[aria-label*="region-"]').last();
+    await pin.click({ timeout: 5000 });
+    const mark = await page2.locator('.qc-jump-highlight').boundingBox();
+    assert.ok(Math.abs(mark.width - screenBox.width * .3) < 3);
+    assert.ok(Math.abs(mark.height - screenBox.height * .3) < 3);
+    await page2.locator('#close-comments').click();
+    // A separate browser context has no local copy and uses a different fit scale.
+    const reader = await browser.newPage({ viewport: { width: 1180, height: 740 } });
+    await reader.goto(page2.url());
+    await reader.locator('#product[data-locale-state=ready]').waitFor({ timeout: 5000 });
+    await reader.locator('#toggle-comments').click();
+    await reader.locator('.qc-note-jump').filter({ hasText: 'region-' }).first().click({ timeout: 5000 });
+    const fitted = await reader.frameLocator('#product').locator('#sec-1-pc').boundingBox();
+    const highlight = await reader.locator('.qc-jump-highlight').boundingBox({ timeout: 5000 });
+    assert.ok(Math.abs(highlight.x - fitted.x - fitted.width * .35) < 3);
+    assert.ok(Math.abs(highlight.y - fitted.y - fitted.height * .3) < 3);
+    assert.ok(Math.abs(highlight.width - fitted.width * .3) < 3);
+    await reader.close();
+    await product.locator('#open-modal').click();
+    const modal = await product.locator('#modal-info').boundingBox();
+    await page2.locator('#locate').click();
+    await drag([modal.x + 10,modal.y + 10], [modal.x + 90,modal.y + 80]);
+    await page2.mouse.up();
+    const modalLoc = await submitArea('modal region');
+    assert.equal(modalLoc.overlayId, 'modal-info');
+    assert.ok(Math.abs(modalLoc.rect.w * modal.width - 80) < 2);
+    await page2.keyboard.press('Escape');
+    await product.locator('#modal-info').waitFor({ state:'hidden', timeout:3000 });
+    assert.equal(await page2.locator('.qc-pin.is-modal-pin').count(), 0);
+
+    await page2.locator('#tile').click();
+    const peer = page2.frameLocator('iframe[title="对比产品"]');
+    await peer.locator('#sec-1-m').waitFor({timeout:5000});
+    await page2.locator('#locate').click();
+    const mobile = await page2.locator('.qa-picker').boundingBox();
+    await drag([mobile.x + mobile.width / 2,mobile.y + 120], [mobile.x - 8,mobile.y + 200]);
+    await page2.mouse.up();
+    const mobileLoc = await submitArea('mobile region');
+    assert.equal(mobileLoc.target.domId, 'sec-1-m');
+    assert.equal(mobileLoc.rect.x, 0);
+    assert.ok(Math.abs(mobileLoc.rect.w - .5) < .01);
+
     assert.equal(pageErrors.length, 0, '浏览器无未捕获 JS 异常：' + pageErrors.join(' | '));
   } finally {
     try { await browser?.close(); } finally { await new Promise((resolve) => server.close(resolve)); }
