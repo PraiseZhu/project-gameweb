@@ -2878,7 +2878,11 @@ fb.save(sys.argv[2])
   const finalState = JSON.parse(readFileSync(join(interruptedForResume.stateDir, 'auto-onepage.json'), 'utf8'));
   assert.deepEqual(finalState.previewChecks.map(row => row.commentRead), ['failed', 'passed', 'passed', 'passed']);
   assert.deepEqual(finalState.previewChecks.map(row => row.previewAllowed), [true, true, false, true]);
-  assert.equal(afterXdsite.delivery.commentWrite, 'unverified');
+  // G/H 被阻断时不返回预览地址，评论检查结果仍应保存在本轮记录中。
+  const latestCheck = finalState.previewChecks.at(-1);
+  assert.equal(latestCheck.commentWrite, 'unverified');
+  if (afterXdsite.status === 'stopped') assert.equal(afterXdsite.delivery, undefined);
+  else assert.deepEqual(afterXdsite.delivery, latestCheck);
   assert.ok(finalState.receipts.some((entry) => entry.step === 'xdsite'), 'xdsite 终审阶段应已落账');
 
   // 非压缩轮次（无 P 阶段记录）在 xdsite-preview 中断恢复路径行为不变
