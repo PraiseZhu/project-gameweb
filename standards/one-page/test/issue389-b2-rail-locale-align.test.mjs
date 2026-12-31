@@ -1,3 +1,4 @@
+import { reviewReply } from '../src/review-reply.mjs';
 // SC-B2 / #389-B2 回归：左右悬浮块贴边、同侧间距≥16px、宽矮屏等比收敛；
 // 移动顶栏右侧图标组外语与基础语种右边距偏差≤2px。合成夹具，零业务词。
 import assert from 'node:assert/strict';
@@ -685,7 +686,7 @@ test('SC-B2：runEBuild 外语页顶栏右缘',
     const acceptance = inspectAcceptance(approvalInput);
     const confirmation = join(root, 'confirmation.json');
     const confirmationBytes = Buffer.from(JSON.stringify({
-      schema: 'onepage-d-dialogue-confirmation/v1', designer: '合成夹具', basis: '仅用于测试', fingerprint: acceptance.fingerprint,
+      schema: 'onepage-d-dialogue-confirmation/v1', designer: '合成夹具', basis: reviewReply('D', acceptance.fingerprint), fingerprint: acceptance.fingerprint,
     }));
     writeFileSync(confirmation, confirmationBytes);
     const approvalRoot = join(root, 'approval');

@@ -1,3 +1,4 @@
+import { reviewSummary, reviewReply } from './review.mjs';
 import { approvalArgs, fArgs } from './approval-args.mjs';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -377,8 +378,7 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
         return {
           stage: 'D',
           action: 'WAIT_HUMAN',
-          summary: 'D 第一验收停靠点：先运行 d:preview 供设计师验收，用户明确确认后 confirm'
-            + (state.fingerprint ? '（fingerprint: ' + state.fingerprint + '）' : ''),
+          summary: reviewSummary('D', state, options),
           preview_url: options.dPreviewUrl ?? null,
           reason: 'awaiting human confirmation for d:approve',
         };
@@ -398,8 +398,7 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
         return {
           stage: 'F',
           action: 'WAIT_HUMAN',
-          summary: 'F 第二验收停靠点：先运行 f:preview 供设计师验收，用户明确确认后 confirm'
-            + (state.fingerprint ? '（fingerprint: ' + state.fingerprint + '）' : ''),
+          summary: reviewSummary('F', state, options),
           preview_url: options.fPreviewUrl ?? null,
           reason: 'awaiting human confirmation for f:approve',
         };
@@ -930,11 +929,14 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
     if (st === 'B2-needs-input') {
       return confirmB2(state, options);
     }
-    if (st === 'C4-passed') {
-      return confirmD(state, quote, options);
-    }
-    if (st === 'E-passed' || st === 'E-skipped') {
-      return confirmF(state, quote, options);
+    if (['C4-passed','E-passed','E-skipped'].includes(st)) {
+      const stage = st === 'C4-passed' ? 'D' : 'F';
+      if (!isDigest(state.fingerprint) || quote !== reviewReply(stage, state.fingerprint)) {
+        const err = new Error('缺本版确认。请展示新版和改动，等待用户选择本版确认项，不得沿用旧回复。');
+        err.code = 'REVIEW_REQUIRED';
+        throw err;
+      }
+      return stage === 'D' ? confirmD(state, quote) : confirmF(state, quote);
     }
     if (st === 'xdsite-built') {
       return confirmXdsite(state, quote, options);
@@ -1006,18 +1008,9 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
     return { ok: true, result, runDir: targetRunDir };
   }
 
-  function confirmD(state, quote, options) {
+  function confirmD(state, quote) {
     const e = state.entries;
-    // P0-3: bind the acceptance fingerprint for THIS gate. At the pre-D gate
-    // entries.d is not present yet, so the fingerprint is whatever the caller
-    // verified (options.acceptanceFingerprint) or the live state fingerprint
-    // that approval-guard already matched against the user's shown value.
-    const fingerprint = options.acceptanceFingerprint ?? state.fingerprint;
-    if (!isDigest(fingerprint)) {
-      const err = new Error('D confirm requires the live acceptance fingerprint');
-      err.code = 'MISSING_INPUT';
-      throw err;
-    }
+    const fingerprint = state.fingerprint;
     const confirmation = materializeCredential(state.runDir, 'd-confirmation', {
       schema: 'onepage-d-dialogue-confirmation/v1',
       designer: quote,
@@ -1042,13 +1035,8 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
     return { ok: true, result };
   }
 
-  function confirmF(state, quote, options) {
-    const fingerprint = options.acceptanceFingerprint ?? options.fFingerprint ?? state.fingerprint;
-    if (!isDigest(fingerprint)) {
-      const err = new Error('F confirm requires the live acceptance fingerprint');
-      err.code = 'MISSING_INPUT';
-      throw err;
-    }
+  function confirmF(state, quote) {
+    const fingerprint = state.fingerprint;
     const confirmation = materializeCredential(state.runDir, 'f-confirmation', {
       schema: 'onepage-f-dialogue-confirmation/v1',
       designer: quote,
@@ -1332,6 +1320,7 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
   // ---- mapErrorToCard ------------------------------------------------------------
 
   function mapErrorToCard(err) {
+    if (err?.code === 'REVIEW_REQUIRED') return { card: 'fingerprint-drift', reason: err.message };
     if (err instanceof StateReadError) {
       if (err.code === 'MISSING_INPUT') return { card: 'missing-input', reason: err.message };
       return { card: 'stage-record-corrupt', reason: err.message };

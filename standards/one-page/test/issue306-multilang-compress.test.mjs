@@ -1,3 +1,4 @@
+import { reviewReply } from '../src/review-reply.mjs';
 // issue #306 回归：多语言 E/F 新增外语图片在 xdsite 重压轮次中的独立绑定与预算口径。
 // 全部夹具、域名、路径与文案均为本地合成，不含任何真实业务或美术素材。
 import assert from 'node:assert/strict';
@@ -370,7 +371,7 @@ async function buildApprovedChain(context, root, assets) {
   const dConfirmPath = join(dConfirmDir, 'd-confirm.json');
   const dConfirmBytes = Buffer.from(JSON.stringify({
     schema: 'onepage-d-dialogue-confirmation/v1',
-    basis: '合成验收夹具',
+    basis: reviewReply('D', inspectedD.fingerprint),
     designer: '合成验收',
     fingerprint: inspectedD.fingerprint,
   }));
@@ -499,7 +500,7 @@ function buildSyntheticEF(root, chain) {
   const confirmationPath = join(root, 'f-confirmation.json');
   const confirmationBytes = writeJsonFile(confirmationPath, {
     schema: 'onepage-f-dialogue-confirmation/v1',
-    basis: '合成多语言夹具',
+    basis: reviewReply('F', accepted.fingerprint),
     designer: '合成验收',
     fingerprint: accepted.fingerprint,
     languages: accepted.binding.languages,

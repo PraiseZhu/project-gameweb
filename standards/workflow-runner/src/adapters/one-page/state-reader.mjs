@@ -335,7 +335,11 @@ function escapeRe(text) {
  * output.version. When the manifest is missing/unreadable we return null so the
  * caller can decide (never silently fall back to a wrong value).
  */
-function approvalFingerprint(approvalDir) {
+function approvalFingerprint(dir) {
+  return approvalManifest(dir)?.fingerprint ?? null;
+}
+
+function approvalManifest(approvalDir) {
   const dirReal = realpathSync(approvalDir.dir);
   const recordPath = join(approvalDir.dir, 'stage-record.json');
   const record = readJsonInside(dirReal, recordPath, 'approval stage-record.json');
@@ -345,7 +349,7 @@ function approvalFingerprint(approvalDir) {
   assertInsideDir(dirReal, abs, 'approval 成果文件');
   try {
     const manifest = JSON.parse(readFileSync(abs, 'utf8'));
-    if (isDigest(manifest?.fingerprint)) return manifest.fingerprint;
+    if (isDigest(manifest?.fingerprint)) return manifest;
   } catch {
     return null;
   }
@@ -431,6 +435,21 @@ function computeUpstreamFingerprint(kind, ctx) {
 function approvalOutputRef(entry, scopeVersion) {
   const o = entry?.record?.output;
   return o ? { kind: o.kind, version: o.version, digest: o.digest, scopeVersion } : null;
+}
+
+// 只比较待复验成品。旧凭证缺少文件清单时，明确提示无法定位。
+function reviewChanges(stage, stale, entries, d, f) {
+  const mono = stage === 'C4-passed' && stale.d;
+  const multi = ['E-passed', 'E-skipped'].includes(stage) && stale.f;
+  if (!mono && !multi) return [];
+  const previous = approvalManifest(mono ? d : f)?.binding?.files;
+  const current = mono
+    ? entries.c4?.build?.files ?? manifestFiles(entries.c2, 'c2-build-meta.json')
+    : manifestFiles(entries.e, 'e-manifest.json');
+  if (!isPlainObject(previous) || !isPlainObject(current)) return null;
+  const paths = new Set([...Object.keys(previous), ...Object.keys(current)]);
+  return [...paths].filter(path => (mono || path.startsWith('page/'))
+    && canonicalJson(previous[path] ?? null) !== canonicalJson(current[path] ?? null)).sort();
 }
 
 function manifestFiles(entry, metaName) {
@@ -907,6 +926,7 @@ export function readOnePageState(runDir, options = {}, runner) {
     b2NeedsInput,
     b2Questions: b2Questions ?? null,
     staleApprovals: stale,
+    changedFiles: reviewChanges(stage, stale, entries, dApproval, fApproval),
     gOutcome,
     latestFrozenBySlug,
     entries,

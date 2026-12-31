@@ -1,3 +1,4 @@
+import { reviewReply, requireReviewReply } from './review-reply.mjs';
 import { lstatSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -66,6 +67,7 @@ export function approveF(options) {
   verifyFAcceptanceFiles(accepted, 'F 签收前成品目录');
   const confirmation = readBound(options.confirmation,options.confirmationSha256);
   requireGroupConfirmation(confirmation.value,accepted);
+  requireReviewReply('F', accepted.fingerprint, confirmation.value.basis);
   const body = { schema:F_SCHEMA,fingerprint:accepted.fingerprint,binding:accepted.binding,
     confirmation:confirmation.value,confirmationSha256:options.confirmationSha256 };
   const version = sha256Hex(body);
@@ -127,14 +129,14 @@ export async function main(mode, argv) {
     else if (mode === 'preview') {
       const preview = await previewF(options);
       if (preview.url) for (const signal of ['SIGINT','SIGTERM']) process.once(signal,preview.close);
-      result = preview.url ? { status:'pass',url:preview.url } : preview;
+      result = preview.url ? { status:'pass',url:preview.url, reviewReply:preview.reviewReply } : preview;
     } else {
       const accepted = inspectF(options);
       if (accepted.status !== 'pass') result = accepted;
       else {
         verifyFAcceptanceFiles(accepted, 'F 验收成品目录');
         if (options.edit || options.editSha256) result = { status:'pass',...routeEdit(accepted,readBound(options.edit,options.editSha256).value) };
-        else result = { status:'pass',binding:accepted.binding,fingerprint:accepted.fingerprint,guide:accepted.guide };
+        else result = { status:'pass',binding:accepted.binding,fingerprint:accepted.fingerprint,guide:accepted.guide,reviewReply:reviewReply('F',accepted.fingerprint) };
       }
     }
     console.log(JSON.stringify(result));
