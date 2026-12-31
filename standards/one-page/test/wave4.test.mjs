@@ -236,6 +236,7 @@ test('正式契约的视频卡可以改第一条并单独清空', { skip: skipWi
     await page.locator('#product[data-locale-state=ready]').waitFor();
     await page.locator('#states').selectOption('sample-0', { force: true });
     await page.locator('#product[data-locale-state=ready]').waitFor();
+    await page.locator('#more-trigger').click();
     await page.locator('#debug-data').click();
     await page.locator('[data-debug-tab="all"]').click();
     const cards = page.locator('[data-list-rows="videos"] details');

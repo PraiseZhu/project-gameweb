@@ -357,7 +357,7 @@ function slotRatio(path) {
   return (visible ?? nodes.map(sized).find(Boolean))?.ratio ?? 1;
 }
 
-export function createQaDebug({ fields, config, comments, reload, useDebugRoute = () => {}, attachImageEditor = null }) {
+export function createQaDebug({ fields, config, comments, reload, useDebugRoute = () => {}, attachImageEditor = null, onOpen = null }) {
   const contract = config.dataContract;
   let placeImage = async () => false;
   let revertLive = () => {};
@@ -813,8 +813,9 @@ export function createQaDebug({ fields, config, comments, reload, useDebugRoute 
   const setOpen = (open) => {
     button.setAttribute('aria-expanded', String(open));
     panel.hidden = !open;
+    panel.inert = !open;
     panel.setAttribute('aria-hidden', String(!open));
-    if (open) comments.close();
+    if (open) { onOpen?.(); comments.close(); }
     if (!open) revertLive();
   };
   button.addEventListener('click', async () => {

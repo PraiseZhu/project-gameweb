@@ -164,9 +164,12 @@ test('Chromium 调试抽屉改行、改外链、重置且不污染分享', { ski
     const page = await browser.newPage({ viewport:{ width:1440, height:900 }, permissions:['clipboard-read','clipboard-write'] });
     await page.goto(preview.url);
     await page.locator('#product[data-locale-state=ready]').waitFor();
+    await page.locator('#more-trigger').click();
     assert.equal(await page.locator('#debug-data').isVisible(), true);
+    await page.locator('#more-trigger').click();
     await page.locator('#states').selectOption('sample-0',{ force:true });
     await page.locator('#product[data-locale-state=ready]').waitFor();
+    await page.locator('#more-trigger').click();
     await page.locator('#debug-data').click();
     await page.locator('#debug-panel[aria-hidden=false]').waitFor();
     await page.locator('[data-list-rows="featuredPlayers"] input').first().fill('73');
@@ -220,6 +223,7 @@ test('Chromium 调试抽屉改行、改外链、重置且不污染分享', { ski
     const sampleFrames = fresh.frames().filter((frame) => frame.url().includes('/product/sample-0/'));
     assert.equal(sampleFrames.length, 2);
     for (const frame of sampleFrames) assert.equal(await frame.evaluate(() => window.__debugReads), 0);
+    await fresh.locator('#more-trigger').click();
     await fresh.locator('#debug-data').click();
     await fresh.locator('#debug-panel[aria-hidden=false]').waitFor();
     await fresh.locator('#apply-debug').click();
@@ -284,6 +288,7 @@ test('只改一个列表时保留其余列表、分支字段和视频外链', { 
     await page.locator('#states').selectOption('sample-0',{ force:true });
     await page.locator('#product[data-locale-state=ready]').waitFor();
     const screen = await page.frameLocator('#product').locator('.is-current').getAttribute('id');
+    await page.locator('#more-trigger').click();
     await page.locator('#debug-data').click();
     await page.locator('#debug-panel[aria-hidden=false]').waitFor();
     await page.locator('[data-debug-tab="all"]').click();
@@ -382,6 +387,7 @@ test('真实 c2.r28 在 d-preview 中只改一个列表并保留当前屏', { sk
     await page.frameLocator('#product').locator('html[data-data-state="ready"]').waitFor();
     await page.locator('#next').click();
     const screen = await page.frameLocator('#product').locator('[data-screen].is-current').getAttribute('id');
+    await page.locator('#more-trigger').click();
     await page.locator('#debug-data').click();
     await page.locator('#debug-panel[aria-hidden=false]').waitFor();
     await page.locator('[data-debug-tab="all"]').click();
@@ -412,6 +418,7 @@ test('真实 c2.r28 在 d-preview 中只改一个列表并保留当前屏', { sk
     assert.equal(new URLSearchParams(shared.hash.slice(1)).has('debug'), false);
     const origin = new URL(preview.url).origin;
     assert.equal((await (await fetch(origin + '/product/real/js/config.js')).text()).includes('onepage-debug'), false);
+    await page.locator('#more-trigger').click();
     await page.locator('#debug-data').click();
     await page.locator('#reset-debug').click();
     await page.locator('#product[data-locale-state=ready]').waitFor();
@@ -469,6 +476,7 @@ test('真实页面经本地 xdsite Worker 调试，非法字段被拒', { skip: 
     await page.locator('#states').selectOption('sample-0',{ force:true });
     await page.locator('#product[data-locale-state=ready]').waitFor();
     const screen = await page.frameLocator('#product').locator('[data-screen].is-current').getAttribute('id');
+    await page.locator('#more-trigger').click();
     await page.locator('#debug-data').click();
     await page.locator('[data-debug-tab="all"]').click();
     await page.locator('section',{ has:page.locator('[data-list-count="featuredPlayers"]') }).getByRole('button',{ name:'1 条', exact:true }).click();
