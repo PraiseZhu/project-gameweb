@@ -10,7 +10,7 @@ import { affectedDomIds } from './c-check/pixel-scope.mjs';
 import { auditStatic } from './c-check/static-audit.mjs';
 import { assetFiles, checkPage, itemDigest, PAGE_KIND, PAGE_META, PAGE_STAGE, pageInputs } from './c-page-check.mjs';
 import { collectDeltaAssets, readDeltaInputs, readLeafChanges, requireSingleLanguageInputs } from './c-patch-material.mjs';
-import { applyLeafLayout, applyLeafMarkup } from './c-patch-leaves.mjs';
+import { applyLeafLayout, applyLeafMarkup, applySharedImageMarkup } from './c-patch-leaves.mjs';
 import { patchFonts } from './c-patch-fonts.mjs';
 import { designRule, planDesign } from './c-patch-design.mjs';
 import { planDeltaConflicts, verifyObligationDelta } from './c-patch-conflict.mjs';
@@ -35,9 +35,10 @@ function copyAsset(from, to, item, path) {
   return { ...item, path };
 }
 
-function applyAssets(build, page, manifest, material, source) {
+export function applyAssets(build, page, manifest, material, source) {
   const root = join(build, 'page');
-  const paths = new Map();
+  const previousAssets = manifest.assets;
+  const changes = new Map();
   const keep = (item, visualFingerprint) => {
     const path = 'assets/retained/history/' + sha256Hex([item.path,item.sha256]) + '.' + item.format;
     const { sha256, bytes } = copyAsset(root, root, item, path);
@@ -53,20 +54,57 @@ function applyAssets(build, page, manifest, material, source) {
     const name = 'c4-' + sha256Hex([next.end,next.nodeId,next.sha256,next.visualFingerprint]);
     const asset = copyAsset(source, root, next, 'assets/' + name + '.' + next.format);
     if (next.original) asset.original = copyAsset(source, root, next.original, 'assets/retained/original/' + name + '.png');
-    keep(previous, previous.visualFingerprint);
-    if (previous.original) keep(previous.original, previous.visualFingerprint);
-    paths.set(previous.path, asset.path);
+    changes.set(previous,asset.path);
     return { ...asset, referenced:true };
   });
-  const rewrite = (value) => typeof value === 'string'
-    ? [...paths].reduce((current, [before, after]) => current.replaceAll(before, after), value) : value;
-  for (const path of [page.baseLanguage + '.html','css/styles.css','css/mobile.css','css/locales.css','js/config.js']) {
-    const target = join(root, path);
-    const before = readFileSync(target, 'utf8');
-    const after = rewrite(before);
-    if (after !== before) writeFileSync(target, after);
+  // Only an exclusive file admits a page-wide old -> new path mapping.
+  // For a shared path the material already records the per-node replacements.
+  const paths = new Map();
+  const shared = new Map();
+  for (const path of new Set([...changes.keys()].map((asset) => asset.path))) {
+    const owners = previousAssets.filter((asset) => asset.path === path);
+    const nodes = page.nodes.filter((node) => node.asset === path);
+    if (owners.length === 1) {
+      requireAssets(nodes.every((node) => sameNode(node,owners[0])), '换图目标与页面引用不符');
+      paths.set(path,changes.get(owners[0]));
+      for (const node of nodes) node.asset = paths.get(path);
+      continue;
+    }
+    requireAssets(nodes.length === owners.length, '共享图节点与素材清单不符，请走完整生成链');
+    shared.set(path,owners.map((asset) => {
+      const matches = nodes.filter((node) => sameNode(node,asset));
+      requireAssets(matches.length === 1, '共享图节点无法唯一定位：' + asset.end + '/' + asset.nodeId);
+      const [node] = matches;
+      node.asset = changes.get(asset) ?? path;
+      return { domId:node.domId, end:asset.end, nodeId:asset.nodeId, to:node.asset };
+    }));
   }
-  for (const node of page.nodes) node.asset = rewrite(node.asset);
+  const html = page.baseLanguage + '.html';
+  for (const path of ['css/styles.css','css/mobile.css','css/locales.css','js/config.js',html]) {
+    const target = join(root,path);
+    const before = readFileSync(target,'utf8');
+    let after = before;
+    if (path === html && shared.size) {
+      after = applySharedImageMarkup(before,shared);
+    } else {
+      for (const [old,owners] of shared) {
+        const targetNode = owners.find((owner) => owner.to !== old);
+        requireAssets(!before.includes(old),'共享图在 ' + path + ' 中无法定位归属，请走完整生成链：' + targetNode.end + '/' + targetNode.nodeId);
+      }
+    }
+    for (const [from,to] of paths) after = after.replaceAll(from,to);
+    if (after !== before) writeFileSync(target,after);
+  }
+  // C1 deduplicates delivery files and originals independently. Retire each
+  // physical file once, after computing the entire post-patch manifest.
+  const preserved = new Set(assetFiles(manifest).map((file) => file.path));
+  for (const previous of changes.keys()) {
+    for (const file of [previous,previous.original]) {
+      if (!file || preserved.has(file.path)) continue;
+      keep(file,previous.visualFingerprint);
+      preserved.add(file.path);
+    }
+  }
   manifest.measurement = measureAssets(assetFiles(manifest));
   delete manifest.version;
   manifest.version = sha256Hex(manifest);
