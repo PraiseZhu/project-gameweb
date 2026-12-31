@@ -1210,31 +1210,32 @@ test('P2-2 navArt 通过 selection.set 选取高亮变体独占装饰层，产�
   const s = 'component-set:nav-set';
   const screen = { id: 's1', role: 'sec', parentId: null, box: box(0, 0, 1920, 1080), parentBox: box(0, 0, 1920, 1080), pageBox: box(0, 0, 1920, 1080), status: 'determined', scope: 'page', name: 'sec/1', label: '1', ancestorIds: [] };
   const normalRoot = { id: 'nav-normal', scope: s, type: 'COMPONENT', role: 'btn', name: 'Property 1=normal', status: 'determined', parentId: 'nav-set', box: box(0, 0, 120, 60), parentBox: box(0, 0, 120, 60), pageBox: box(0, 0, 120, 60), ancestorIds: ['nav-set'] };
-  const shared = { id: 'deco-shared', scope: s, type: 'RECTANGLE', role: 'img', name: 'img/shared', status: 'determined', parentId: 'nav-normal', box: box(10, 10, 20, 20), parentBox: box(10, 10, 20, 20), pageBox: box(10, 10, 20, 20), ancestorIds: ['nav-set', 'nav-normal'] };
+  const normalIcon = { id: 'normal-icon', scope: s, type: 'RECTANGLE', role: 'img', name: 'img/icon', status: 'determined', parentId: 'nav-normal', box: box(10, 10, 20, 20), parentBox: box(10, 10, 20, 20), pageBox: box(10, 10, 20, 20), ancestorIds: ['nav-set', 'nav-normal'] };
   const highlightRoot = { id: 'nav-highlight', scope: s, type: 'COMPONENT', role: 'btn', name: 'Property 1=highlight', status: 'determined', parentId: 'nav-set', box: box(0, 120, 120, 60), parentBox: box(0, 120, 120, 60), pageBox: box(0, 120, 120, 60), ancestorIds: ['nav-set'] };
-  const sharedHi = { ...shared, parentId: 'nav-highlight', box: box(10, 130, 20, 20), pageBox: box(10, 130, 20, 20), ancestorIds: ['nav-set', 'nav-highlight'] };
-  const exclusive = { id: 'deco-exclusive', scope: s, type: 'RECTANGLE', role: 'img', name: 'img/exclusive', status: 'determined', parentId: 'nav-highlight', box: box(40, 140, 30, 30), parentBox: box(40, 20, 30, 30), pageBox: box(40, 140, 30, 30), ancestorIds: ['nav-set', 'nav-highlight'] };
+  const highlightIcon = { id: 'hi-icon', scope: s, type: 'RECTANGLE', role: 'img', name: 'img/icon', status: 'determined', parentId: 'nav-highlight', box: box(10, 130, 20, 20), parentBox: box(10, 10, 20, 20), pageBox: box(10, 130, 20, 20), ancestorIds: ['nav-set', 'nav-highlight'] };
+  const highlightDeco = { id: 'hi-deco', scope: s, type: 'RECTANGLE', role: 'img', name: 'img/highlight-deco', status: 'determined', parentId: 'nav-highlight', box: box(40, 140, 30, 30), parentBox: box(40, 20, 30, 30), pageBox: box(40, 140, 30, 30), ancestorIds: ['nav-set', 'nav-highlight'] };
   const set = { id: 'nav-set', scope: s, type: 'COMPONENT_SET', role: 'btn', name: 'btn/nav', status: 'determined', box: box(0, 0, 120, 200), componentPropertyDefinitions: { 'Property 1': { type: 'VARIANT', variantOptions: ['normal', 'highlight'] } }, variants: [
-    { id: 'nav-normal', name: 'Property 1=normal', componentProperties: { 'Property 1': 'normal' }, nodes: [normalRoot, shared] },
-    { id: 'nav-highlight', name: 'Property 1=highlight', componentProperties: { 'Property 1': 'highlight' }, nodes: [highlightRoot, sharedHi, exclusive] },
-  ], nodes: [normalRoot, shared, highlightRoot, exclusive] };
+    { id: 'nav-normal', name: 'Property 1=normal', componentProperties: { 'Property 1': 'normal' }, nodes: [normalRoot, normalIcon] },
+    { id: 'nav-highlight', name: 'Property 1=highlight', componentProperties: { 'Property 1': 'highlight' }, nodes: [highlightRoot, highlightIcon, highlightDeco] },
+  ], nodes: [normalRoot, normalIcon, highlightRoot, highlightIcon, highlightDeco] };
   const nav1 = { id: 'nav1', scope: 'page', type: 'INSTANCE', role: 'btn', name: 'btn/nav', status: 'determined', parentId: 's1', box: box(600, 60, 120, 60), parentBox: box(600, 60, 120, 60), pageBox: box(600, 60, 120, 60), ancestorIds: ['s1'], action: { type: 'go-section', targets: [{ id: 's1', scope: 'page' }] } };
-  const nav1Exclusive = { id: 'Inav1;deco-exclusive', scope: 'page', type: 'RECTANGLE', role: 'img', name: 'img/exclusive', status: 'determined', parentId: 'nav1', box: box(640, 80, 30, 30), parentBox: box(40, 20, 30, 30), pageBox: box(640, 80, 30, 30), ancestorIds: ['s1', 'nav1'] };
+  const nav1Deco = { id: 'Inav1;hi-deco', scope: 'page', type: 'RECTANGLE', role: 'img', name: 'img/highlight-deco', status: 'determined', parentId: 'nav1', box: box(640, 80, 30, 30), parentBox: box(40, 20, 30, 30), pageBox: box(640, 80, 30, 30), ancestorIds: ['s1', 'nav1'] };
   const nav2 = { id: 'nav2', scope: 'page', type: 'INSTANCE', role: 'btn', name: 'btn/nav', status: 'determined', parentId: 's1', box: box(800, 60, 120, 60), parentBox: box(800, 60, 120, 60), pageBox: box(800, 60, 120, 60), ancestorIds: ['s1'], action: { type: 'go-section', targets: [{ id: 's1', scope: 'page' }] } };
   const assets = [
-    { end: 'pc', nodeId: 'deco-shared', path: 'assets/shared.png', box: box(10, 130, 20, 20), width: 1, height: 1 },
-    { end: 'pc', nodeId: 'deco-exclusive', path: 'assets/exclusive.png', box: box(40, 140, 30, 30), width: 1, height: 1 },
-    { end: 'pc', nodeId: 'Inav1;deco-exclusive', path: 'assets/exclusive.png', box: box(640, 80, 30, 30), width: 1, height: 1 },
+    { end: 'pc', nodeId: 'normal-icon', path: 'assets/icon.png', sha256: '1'.repeat(64), box: box(10, 10, 20, 20), width: 1, height: 1 },
+    { end: 'pc', nodeId: 'hi-icon', path: 'assets/icon.png', sha256: '1'.repeat(64), box: box(10, 130, 20, 20), width: 1, height: 1 },
+    { end: 'pc', nodeId: 'hi-deco', path: 'assets/highlight.png', sha256: '2'.repeat(64), box: box(40, 140, 30, 30), width: 1, height: 1 },
+    { end: 'pc', nodeId: 'Inav1;hi-deco', path: 'assets/highlight.png', sha256: '2'.repeat(64), box: box(640, 80, 30, 30), width: 1, height: 1 },
   ];
-  const inventory = { nodes: [screen, nav1, nav1Exclusive, nav2], attachments: { componentSets: [set], modals: [] }, relations: [
+  const inventory = { nodes: [screen, nav1, nav1Deco, nav2], attachments: { componentSets: [set], modals: [] }, relations: [
     { status: 'determined', kind: 'instance-uses-variant', from: { id: 'nav1', scope: 'page' }, to: { id: 'nav-highlight', componentSetId: 'nav-set', scope: s } },
     { status: 'determined', kind: 'instance-uses-variant', from: { id: 'nav2', scope: 'page' }, to: { id: 'nav-normal', componentSetId: 'nav-set', scope: s } },
   ], fonts: plainFonts };
   const built = buildSingle(inventory, assets);
   const html = built.files['cn.html'];
   const css = built.files['css/styles.css'];
-  assert.match(html, /class="art nav-selection"[^>]*data-src="assets\/exclusive\.png"/, '非选中态实例应选用高亮独占装饰层作为 nav-selection');
-  assert.doesNotMatch(html.match(/<img class="art nav-selection"[^>]*>/)?.[0] ?? '', /shared\.png/, '不得误选与 normal 共享的装饰层');
+  assert.match(html, /class="art nav-selection"[^>]*data-src="assets\/highlight\.png"/, '非选中态实例应选用高亮独占装饰层 hi-deco 作为 nav-selection');
+  assert.doesNotMatch(html.match(/<img class="art nav-selection"[^>]*>/)?.[0] ?? '', /assets\/icon\.png/, '不得误选跨变体复用素材的共享图标层');
   assert.match(css, /\[data-nav-control\]:not\(\[aria-current="true"\]\) \.img-[a-f0-9]+\{visibility:hidden\}/, '独占装饰层应输出非激活隐藏规则');
   assert.match(css, /\[data-nav-control\]\[aria-current="true"\] \.img-[a-f0-9]+\{visibility:visible\}/, '独占装饰层应输出激活显示规则');
 });

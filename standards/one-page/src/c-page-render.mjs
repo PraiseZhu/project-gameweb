@@ -1859,9 +1859,21 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       if (layers.length === 1) layer = layers[0];
       else {
         const set = selection.set;
-        const otherIds = new Set((set?.variants ?? []).filter((variant) => variant.id !== variantRoot.id)
-          .flatMap((variant) => (variant.nodes ?? []).map((item) => item.id)));
-        const exclusive = layers.filter((item) => !otherIds.has(item.id));
+        const otherNodes = (set?.variants ?? []).filter((variant) => variant.id !== variantRoot.id)
+          .flatMap((variant) => variant.nodes ?? []);
+        const otherIds = new Set(otherNodes.map((item) => item.id));
+        const otherAssets = new Set(otherNodes.filter((item) => item.role === 'img')
+          .map((item) => assets.get(item.id)?.sha256 ?? assets.get(item.id)?.path)
+          .filter(Boolean));
+        const otherNames = new Set(otherNodes.filter((item) => item.role === 'img')
+          .map((item) => String(item.name ?? item.label ?? '').trim())
+          .filter(Boolean));
+        const exclusive = layers.filter((item) => {
+          const art = assets.get(item.id);
+          const artKey = art?.sha256 ?? art?.path;
+          const nameKey = String(item.name ?? item.label ?? '').trim();
+          return !otherIds.has(item.id) && !(artKey && otherAssets.has(artKey)) && !(nameKey && otherNames.has(nameKey));
+        });
         if (exclusive.length === 1) layer = exclusive[0];
       }
       return layer ? { layer, authored: selection.authored, variant: selection.variant } : null;
