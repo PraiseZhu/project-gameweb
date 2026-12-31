@@ -1,7 +1,8 @@
+import { approvalArgs, fArgs } from './approval-args.mjs';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
-import { readOnePageState, StateReadError } from './state-reader.mjs';
+import { c3EvidenceDir, readOnePageState, StateReadError } from './state-reader.mjs';
 import { createCliRunner, renderCommand, parseJsonResult, isPassedResult } from './cli-runner.mjs';
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
@@ -61,6 +62,29 @@ function writeRunPointer(runDirReal, targetRunDir) {
 }
 function clearAScopePending(runDirReal) {
   try { rmSync(aScopePendingPath(runDirReal)); } catch { /* absent */ }
+}
+
+// A reply to SHOW_CARD can arrive in a fresh CLI process. Keep incomplete
+// inputs out of the run itself and separate from the validated human gate.
+function scopeInputPath(runDir) {
+  const dir = runDir + '.wf-runner';
+  const path = join(dir, 'a-scope-input.json');
+  if (lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink()
+      || lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw new StateReadError('范围补问记录不能经过符号链接');
+  }
+  return path;
+}
+
+// Only node-id is needed from the query. Do not save sharing parameters.
+function draftLink(raw) {
+  if (!URL.canParse(raw)) return '';
+  const url = new URL(raw);
+  if (!['https:', 'http:'].includes(url.protocol)) return '';
+  const node = url.searchParams.get('node-id');
+  url.username = url.password = url.hash = url.search = '';
+  if (node) url.searchParams.set('node-id', node);
+  return url.href;
 }
 
 // Resolve the run-root one-page CLIs expect: --run-root <dir containing runs/>.
@@ -126,41 +150,6 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
 
   // ---- upstream credential flags -------------------------------------------
 
-  // Flags every D-and-later command re-declares. c4 falls back to c3's check
-  // evidence (same kind c-single-page) when no C4 patch round exists.
-  function baseUpstreamArgs(state) {
-    const e = state.entries;
-    const check = e.c4 ?? e.c3;
-    if (!check) throw new Error('缺少 C 检查环节记录 (c3/c4)');
-    // P0-2: when a C4 patch round exists, its build/ holds the patched page
-    // pack AND a recomputed page.version; bind the patched values, never the
-    // stale C2 ones.
-    const pagePack = e.c4?.build?.pagePack ?? e.c4?.pagePack ?? e.c2.dir.dir;
-    const pageVersion = e.c4?.build?.pageVersion ?? e.c2.record.output.version;
-    const args = [
-      '--check', check.path,
-      '--check-version', check.record.output.version,
-      '--page-pack', pagePack,
-      '--page-version', pageVersion,
-      '--scope-version', state.scope.scopeVersion,
-      '--handoff-pack', e.b3.dir.dir,
-      '--handoff-version', e.b3.record.output.version,
-      '--assets-pack', e.c1.dir.dir,
-      '--assets-version', e.c1.record.output.version,
-      '--assets-sha256', e.c1.record.output.digest,
-    ];
-    if (state.options?.consumerContract) {
-      args.push('--consumer-contract', state.options.consumerContract);
-    }
-    return args;
-  }
-
-  // adds --approval/--approval-version for D+ commands
-  function approvalArgs(state) {
-    const e = state.entries;
-    return [...baseUpstreamArgs(state), '--approval', e.d.path, '--approval-version', e.d.record.output.version];
-  }
-
   function siteArgs(state) {
     const e = state.entries;
     const args = approvalArgs(state);
@@ -199,9 +188,10 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
 
   // ---- detectState -----------------------------------------------------------
 
-  async function detectState(runDir) {
-    const state = readOnePageState(runDir, runner.options ?? {});
-    state.options = state.options ?? {};
+  async function detectState(runDir, callOptions = {}) {
+    const options = { ...runner.options, ...callOptions };
+    const state = readOnePageState(runDir, options, runner);
+    state.options = options;
     return state;
   }
 
@@ -217,15 +207,26 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
         // Stage A cold start: a complete scope input lets the runner drive the
         // a:scope validate step itself instead of bouncing back to the model.
         const merged = mergedOptions(state, options);
-        const url = typeof merged.url === 'string' ? merged.url.trim() : '';
-        const languages = Array.isArray(merged.languages)
-          ? merged.languages
-          : (typeof merged.languages === 'string' && merged.languages.trim()
-            ? merged.languages.split(',').map((s) => s.trim()).filter(Boolean)
-            : null);
-        const baseLanguage = typeof merged.baseLanguage === 'string' ? merged.baseLanguage.trim() : '';
-        const platform = typeof merged.platform === 'string' ? merged.platform.trim() : '';
-        if (url && Array.isArray(languages) && languages.length && baseLanguage && platform) {
+        const inputPath = scopeInputPath(state.runDir);
+        let previous = existsSync(inputPath) ? JSON.parse(readFileSync(inputPath, 'utf8')) : {};
+        const url = String(merged.url ?? previous.url ?? '').trim();
+        const link = draftLink(url);
+        if (previous.url && link !== previous.url) {
+          // A failed validation of a replacement page must not revive the old one.
+          previous = {};
+          if (!options.status) rmSync(inputPath, { force: true });
+        }
+        const raw = merged.languages ?? previous.languages;
+        const languages = Array.isArray(raw) ? raw
+          : (typeof raw === 'string' && raw.trim() ? raw.split(',').map((s) => s.trim()) : []);
+        const baseLanguage = String(merged.baseLanguage ?? previous.baseLanguage ?? '').trim();
+        const platform = String(merged.platform ?? previous.platform ?? '').trim();
+        const missing = [];
+        if (!url) missing.push('Figma 页面链接');
+        if (!languages.length) missing.push('交付语言');
+        if (languages.length > 1 && !baseLanguage) missing.push('基础语言（从已选语言中选择一种）');
+        if (!platform) missing.push('端别（pc、mobile 或 pc+mobile）');
+        if (!missing.length) {
           // The a:scope validate step needs a run-root (a dir that contains
           // runs/). Caller-supplied runRoot wins; a runDir already inside
           // runs/ implies its grandparent; otherwise the requested dir itself
@@ -234,7 +235,8 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
           const args = [
             '--url', url,
             '--languages', languages.join(','),
-            '--base-language', baseLanguage,
+            // Let A validate the language code and infer a missing single-language base.
+            ...(baseLanguage ? ['--base-language', baseLanguage] : []),
             '--platform', platform,
             '--run-root', runRoot,
           ];
@@ -256,10 +258,14 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
             step: { bin: 'a-scope', args, stage: 'A', coldStart: true },
           };
         }
+        if (!options.status && (url || languages.length || baseLanguage || platform)) {
+          runnerScratchDir(state.runDir);
+          writeFileSync(inputPath, JSON.stringify({ url: link, languages, baseLanguage, platform }), { mode: 0o600 });
+        }
         return {
           stage: 'A',
           action: 'SHOW_CARD',
-          summary: 'one-page 范围确认：请提供 Figma 页面链接、语言集合、基础语言与端别',
+          summary: '请补充' + missing.join('、') + '。',
           card_spec: 'scope-confirm',
           reason: 'no scope record found in runDir',
         };
@@ -275,6 +281,7 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
         if (Array.isArray(scope?.languages) && scope.languages.length) {
           lines.push('languages: ' + scope.languages.join(','));
         }
+        if (scope?.baseLanguage) lines.push('baseLanguage: ' + scope.baseLanguage);
         if (scope?.platform) lines.push('platform: ' + scope.platform);
         lines.push('runDir: ' + (scope?.pendingRunDir ?? state.runDir));
         if (scope?.fingerprintPrefix) lines.push('fingerprintPrefix: ' + scope.fingerprintPrefix);
@@ -357,7 +364,7 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
           '--pack', e.c2.dir.dir,
           '--expect-version', e.c2.record.output.version,
           '--scope-version', state.scope.scopeVersion,
-          '--out', state.runDir,
+          '--out', c3EvidenceDir(state.runDir),
           ...(e.b3 ? ['--handoff-pack', e.b3.dir.dir] : []),
           ...(state.options?.consumerContract ? ['--consumer-contract', state.options.consumerContract] : []),
           ...(options.references ? ['--references', options.references] : []),
@@ -814,8 +821,11 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
     const binName = step?.bin;
     const args = step?.args ?? [];
     if (!binName) throw new Error('executeStep requires step.bin');
+    if (binName === 'c-check' && state?.runDir) ensureDir(c3EvidenceDir(state.runDir));
     const result = runner.run(binName, args);
-    return handleCliResult(binName, result, state);
+    const handled = handleCliResult(binName, result, state);
+    if (step.coldStart && handled.runDir) rmSync(scopeInputPath(state.runDir), { force: true });
+    return handled;
   }
 
   function readOutcome(binName, result) {
@@ -886,7 +896,10 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
   }
 
   function cliError(name, result, parsed) {
-    let detail = firstLine(result.stderr);
+    const stderr = String(result.stderr ?? '').trim();
+    const error = parseJsonResult(stderr);
+    const exception = stderr.match(/^[ \t]*(?:[\w$]*Error|Exception)(?: \[[^\]\r\n]+\])?:[ \t]*\S[^\r\n]*/m);
+    let detail = error?.reason || error?.message || exception?.[0].trim() || firstLine(stderr);
     if (!parsed) {
       // Only use a trailing failure for diagnostics, never to authorize advancement.
       const tail = String(result.stdout ?? '').trim().split(/}\s*(?=\{)/).at(-1);
@@ -1030,7 +1043,6 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
   }
 
   function confirmF(state, quote, options) {
-    const e = state.entries;
     const fingerprint = options.acceptanceFingerprint ?? options.fFingerprint ?? state.fingerprint;
     if (!isDigest(fingerprint)) {
       const err = new Error('F confirm requires the live acceptance fingerprint');
@@ -1042,14 +1054,10 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
       designer: quote,
       basis: quote,
       fingerprint,
-      languages: state.languages,
+      languages: state.fLanguages,
     });
     const args = [
-      ...approvalArgs(state),
-      '--e-record', e.e.path,
-      '--e-version', e.e.record.output.version,
-      ...(state.options?.stripRecord ? ['--strip-record', state.options.stripRecord] : []),
-      ...(state.options?.stripVersion ? ['--strip-version', state.options.stripVersion] : []),
+      ...fArgs(state),
       '--confirmation', confirmation.path,
       '--confirmation-sha256', confirmation.sha256,
       '--output', approvalOutputDir(state, 'f'),

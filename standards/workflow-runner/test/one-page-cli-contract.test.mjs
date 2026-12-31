@@ -1,7 +1,8 @@
+import { writeC2Page } from './helpers/one-page-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createAdapterRegistry } from '../src/adapter/registry.mjs';
@@ -234,7 +235,7 @@ function advance(runDir, bin) {
   } else if (bin === 'c-generate') {
     mkdirSync(joinPath(runDir, 'c2.r1'), { recursive: true });
     const rec = mkStage({ stage: 'C', kind: 'c-page-generate', path: 'c2-build-meta.json' });
-    writeJson(joinPath(runDir, 'c2.r1', 'c2-build-meta.json'), { version: rec.output.version });
+    writeC2Page(joinPath(runDir, 'c2.r1'), rec.output.version);
     writeJson(joinPath(runDir, 'c2.r1', 'stage-record.json'), rec);
   } else if (bin === 'c-check') {
     mkdirSync(joinPath(runDir, 'c3-check-x'), { recursive: true });
@@ -253,3 +254,33 @@ function advance(runDir, bin) {
     writeJson(joinPath(xRoot, 'xdsite-deploy.r1', 'xdsite-manifest.json'), { schema: 'onepage-xdsite-preview/v1', round: 1, binding: {}, fingerprint: '1'.repeat(64), files: {} });
   }
 }
+
+test('C3 runs outside the page pack and its result is discovered on resume', async () => {
+  const { runDir } = buildRunDir({ stopAt: 'C2' });
+  const registry = createAdapterRegistry();
+  const calls = [];
+  registry.register(createOnePageAdapter({ onePageDir, execCli(argv, ctx) {
+    calls.push(ctx.binName);
+    const out = argv[argv.indexOf('--out') + 1];
+    assert.equal(out, join(runDir, 'c3-evidence'));
+    assert.ok(existsSync(out));
+    advance(out, ctx.binName);
+    return { status: 0, stdout: JSON.stringify({ status: 'pass' }) };
+  } }));
+  const engine = createWorkflowEngine({ registry, packageRoot });
+  const card = await engine.next({ workflow: 'one-page', runDir });
+  assert.deepEqual(calls, ['c-check']);
+  assert.equal(card.stage, 'D');
+});
+
+test('C3 reports the exception message without the script location or stack', async () => {
+  const { runDir } = buildRunDir({ stopAt: 'C2' });
+  const registry = createAdapterRegistry();
+  registry.register(createOnePageAdapter({ onePageDir, execCli: () => ({
+    status: 1, stdout: '', stderr: 'file:///script.mjs:9\nthrow e;\nTypeError: C3_EXCEPTION\n    at run (script.mjs:9)',
+  }) }));
+  const card = await createWorkflowEngine({ registry, packageRoot }).next({ workflow: 'one-page', runDir });
+  assert.equal(card.action, 'BLOCKED');
+  assert.match(card.reason, /TypeError: C3_EXCEPTION/);
+  assert.doesNotMatch(card.reason, /script.mjs/);
+});

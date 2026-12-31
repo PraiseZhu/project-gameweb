@@ -1,3 +1,4 @@
+import { writeC2Page } from './helpers/one-page-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -285,7 +286,7 @@ function advance(runDir, bin) {
   } else if (bin === 'c-generate') {
     mkdirSync(joinPath(runDir, 'c2.r1'), { recursive: true });
     const rec = mkStage({ stage: 'C', kind: 'c-page-generate', path: 'c2-build-meta.json' });
-    writeJson(joinPath(runDir, 'c2.r1', 'c2-build-meta.json'), { version: rec.output.version });
+    writeC2Page(joinPath(runDir, 'c2.r1'), rec.output.version);
     writeJson(joinPath(runDir, 'c2.r1', 'stage-record.json'), rec);
   } else if (bin === 'c-check') {
     mkdirSync(joinPath(runDir, 'c3-check-x'), { recursive: true });
@@ -600,4 +601,21 @@ test('confirm() auto-chain is a generic engine capability (mock adapter)', async
   assert.equal(out.action, 'WAIT_HUMAN');
   assert.equal(out.stage, 'gate2');
   assert.deepEqual(execCalls, ['confirm', 'step', 'step']);
+});
+
+test('status verifies removal options before reusing a previous F approval', async () => {
+  const { runDir } = buildRunDir({ stopAt: 'F', multilang: true });
+  const registry = createAdapterRegistry();
+  const calls = [];
+  registry.register(createOnePageAdapter({ onePageDir, execCli(argv) {
+    calls.push(argv);
+    return { status: 0, stdout: JSON.stringify({ status: 'skipped' }) };
+  } }));
+  const options = { stripRecord: join(runDir, 'strip.json'), stripVersion: '1'.repeat(64) };
+  const card = await createWorkflowEngine({ registry, packageRoot }).status({ workflow: 'one-page', runDir, options });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][2], 'accept');
+  assert.equal(calls[0][calls[0].indexOf('--strip-record') + 1], options.stripRecord);
+  assert.equal(card.action, 'BLOCKED');
+  assert.match(card.reason, /仅剩基础语言/);
 });

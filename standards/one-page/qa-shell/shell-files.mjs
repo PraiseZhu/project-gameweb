@@ -13,13 +13,13 @@ export function shellFiles({ remote = false, entry = null } = {}) {
   const slots = {
     title:'One Page · ' + mode,
     toolbar,
-    help:remote ? '请使用内部预览链接。' : '请使用 d:preview 提供的本机 HTTP 地址。',
+    localHelpHidden: remote ? 'hidden' : '',
     preload:validEntry ? '<link rel="preload" href="config.json" as="fetch" crossorigin="use-credentials">' : '',
     initialSrc:validEntry ? ' src="/product/real/' + validEntry + '"' : '',
   };
   return new Map([
     ...shared.map((name) => [name,read(name)]),
-    ['index.html',Buffer.from(read('index.html','utf8').replace(/{{(title|toolbar|help|preload|initialSrc)}}/g,(_, key) => slots[key]))],
+    ['index.html',Buffer.from(read('index.html','utf8').replace(/{{(title|toolbar|localHelpHidden|preload|initialSrc)}}/g,(_, key) => slots[key]))],
     [toolbar,read('qa-toolbar.mjs')],
   ]);
 }

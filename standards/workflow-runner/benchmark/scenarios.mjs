@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  buildRunDir,
+  writeC2Page, buildRunDir,
   writeJson,
   writeBytes,
   stageRecord,
@@ -144,7 +144,7 @@ function s7(rootDir) {
     const rec = stageRecord({ stage: 'C', kind: 'c-single-page', path: 'check-report.json' });
     writeJson(join(dir, 'check', 'check-report.json'), { version: rec.output.version });
     writeJson(join(dir, 'check', 'stage-record.json'), rec);
-    writeJson(join(dir, 'build', 'c2-build-meta.json'), { schema: 'onepage-c-page/v1', baseLanguage: 'cn', scopeVersion: ctx.scope.scopeVersion, version: sha256Hex('page-' + n), files: {} });
+    writeC2Page(join(dir, 'build'), sha256Hex('page-' + n), ctx.scope.scopeVersion);
   }
   const feedbackFile = join(rootDir, 'feedback.json');
   writeJson(feedbackFile, { kind: 'design', design: join(rootDir, 'design.json'), designSha256: ZERO });

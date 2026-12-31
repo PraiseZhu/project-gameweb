@@ -438,13 +438,23 @@ export async function exportSelectedAssets({ scope, plans, nodes, root, options 
   return dedupeStored(root, assets);
 }
 
+// 只展示已知验包原因，避免把本机路径或解析异常直接带入交付提示。
+function handoffHint({ location, message }) {
+  if (location === 'consumer-contract') return '请检查消费者契约是否齐全、版本和能力是否匹配。';
+  if (location === '调用参数') return '请补齐预期包版本和范围版本。';
+  if (location === 'manifest.json' && message.includes('包版本与外部预期')) return '包版本不符，请使用本轮确认的 B3 包及对应版本。';
+  if (location === 'manifest.json' && message.includes('范围或端别')) return '范围或端别不符，请核对本轮范围版本和目标端。';
+  if (message.includes('缺文件') && Object.values(PACK_FILES).includes(location)) return '缺文件 ' + location + '，请重新导出完整的 B3 包。';
+  return '请运行 handoff:check 查看具体原因，修复后重试。';
+}
+
 export async function runCAssets(options = {}) {
   let scratch;
   let lock;
   try {
     const { runDir, retainedDir } = options;
     const checked = checkHandoff(options, { includePayloads: true });
-    if (!checked.ok) return { ok: false, result: 'stopped', code: 'b3-rejected', message: 'B3 未通过外部版本、范围及消费契约核验。' };
+    if (!checked.ok) return { ok: false, result: 'stopped', code: 'b3-rejected', message: 'B3 验包未通过。' + handoffHint(checked) };
     requireAssets(typeof runDir === 'string' && runDir, '必须指定运行目录');
     const run = resolve(runDir);
     mkdirSync(run, { recursive: true });

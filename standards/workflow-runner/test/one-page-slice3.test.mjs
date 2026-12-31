@@ -9,7 +9,7 @@ import { createAdapterRegistry } from '../src/adapter/registry.mjs';
 import { createWorkflowEngine } from '../src/core/engine.mjs';
 import { createOnePageAdapter } from '../src/adapters/one-page/index.mjs';
 import { readOnePageState } from '../src/adapters/one-page/state-reader.mjs';
-import { buildRunDir, writeJson, stageRecord, sha256Hex } from './helpers/one-page-fixture.mjs';
+import { writeC2Page, buildRunDir, writeJson, stageRecord, sha256Hex } from './helpers/one-page-fixture.mjs';
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const onePageDir = resolve(packageRoot, '../one-page');
@@ -215,7 +215,7 @@ test('rework_count counts c4 rounds + extra e rounds; fuse BLOCKED at maxReworkL
     const rec = stageRecord({ stage: 'C', kind: 'c-single-page', path: 'check-report.json' });
     writeJson(join(runDir, `c4.r${n}`, 'check', 'check-report.json'), { version: rec.output.version });
     writeJson(join(runDir, `c4.r${n}`, 'check', 'stage-record.json'), rec);
-    writeJson(join(runDir, `c4.r${n}`, 'build', 'c2-build-meta.json'), { schema: 'onepage-c-page/v1', baseLanguage: 'cn', scopeVersion: '0'.repeat(64), version: sha256Hex('p' + n), files: {} });
+    writeC2Page(join(runDir, `c4.r${n}`, 'build'), sha256Hex('p' + n), '0'.repeat(64));
   }
   const state = readOnePageState(runDir);
   assert.equal(state.rework_count, 3);

@@ -2834,6 +2834,7 @@ fb.save(sys.argv[2])
   let commentsOffline = true;
   const transport = { xdsite: { fetchImpl: async (url) => {
     const path = new URL(url).pathname;
+    if (path === '/qa-preview/config.json') return new Response(readFileSync(join(interruptedForResume.roundDir, 'assets/qa-preview/config.json')));
     if (path === '/api/qa-comments') return commentsOffline ? new Response('offline', { status: 503 }) : Response.json({ durable: true, comments: [] });
     return new Response(path.endsWith('.json') ? '{}' : '<html>preview</html>');
   } } };
@@ -2863,10 +2864,20 @@ fb.save(sys.argv[2])
     receiptSha256: interruptedForResume.engine.stages.xdsite.receiptSha256,
     previewUrl: plan.previewUrl,
   });
+  // 上次检查已通过。续跑时若站点配置退回旧轮次，必须重新阻断。
+  const stale = await runAutoOnePage(interruptedForResume.engine, { xdsite: {
+    fetchImpl: url => new URL(url).pathname === '/qa-preview/config.json'
+      ? Response.json({ siteRound: manifest.round - 1 }) : transport.xdsite.fetchImpl(url),
+  } });
+  assert.equal(stale.status, 'stopped');
+  assert.equal(stale.step, 'xdsite');
+  assert.equal(stale.delivery.previewUrl, undefined);
+  assert.ok(stale.delivery.failures.some(row => row.kind === 'qa-config'));
   const afterXdsite = await runAutoOnePage(interruptedForResume.engine, transport);
   assert.ok(['G', 'H'].includes(afterXdsite.step), '压缩轮次应已顺利通过 xdsite 终审并推进至 G/H：' + JSON.stringify(afterXdsite));
   const finalState = JSON.parse(readFileSync(join(interruptedForResume.stateDir, 'auto-onepage.json'), 'utf8'));
-  assert.deepEqual(finalState.previewChecks.map(row => row.commentRead), ['failed', 'passed', 'passed']);
+  assert.deepEqual(finalState.previewChecks.map(row => row.commentRead), ['failed', 'passed', 'passed', 'passed']);
+  assert.deepEqual(finalState.previewChecks.map(row => row.previewAllowed), [true, true, false, true]);
   // G/H 被阻断时不返回预览地址，评论检查结果仍应保存在本轮记录中。
   const latestCheck = finalState.previewChecks.at(-1);
   assert.equal(latestCheck.commentWrite, 'unverified');

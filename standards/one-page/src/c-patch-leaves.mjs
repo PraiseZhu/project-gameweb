@@ -84,7 +84,7 @@ function markupScopes(html) {
     const attrs = new Map([...token[0].slice(tag[0].length, -1)
       .matchAll(/([^\s"'=<>/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>]+)))?/g)]
       .map(([, key, double, single, bare]) => [key.toLowerCase(), double ?? single ?? bare ?? '']));
-    const node = { name, parent, scope, attrs, children: [], open: tokens.lastIndex };
+    const node = { name, parent, scope, attrs, children: [], start: token.index, open: tokens.lastIndex };
     parent.children.push(node);
     if (attrs.has('id')) {
       const id = attrs.get('id');
@@ -107,6 +107,34 @@ function markupScopes(html) {
   }
   need(stack.length === 1, '成品 HTML 标签未闭合');
   return { root, templates };
+}
+
+// C2 emits a direct image and its noscript fallback per module. Never replace
+// a shared path in an entire subtree: it can also appear in a child module.
+export function applySharedImageMarkup(html, groups) {
+  const { root } = markupScopes(html);
+  const edits = [];
+  for (const [path, owners] of groups) {
+    const reason = '共享图引用无法唯一定位，请走完整生成链：' + owners.map((row) => row.end + '/' + row.nodeId).join(', ');
+    // Unowned references (preloads, extra template copies, etc.) need a full build.
+    need(html.split(path).length === owners.length * 2 + 1, reason);
+    const seen = new Set();
+    for (const { domId, to } of owners) {
+      const matches = root.ids.get(domId) ?? [];
+      need(matches.length === 1 && !seen.has(domId), reason);
+      seen.add(domId);
+      const [img, fallback] = matches[0].children;
+      need(fallback?.name === 'noscript' && fallback.children.length === 1, reason);
+      for (const [tag, attr] of [[img,'data-src'],[fallback.children[0],'src']]) {
+        need(tag?.name === 'img' && tag.attrs.get(attr) === path, reason);
+        const start = html.indexOf(path,tag.start);
+        need(start >= tag.start && start + path.length <= tag.open, reason);
+        if (to !== path) edits.push({ start, end:start + path.length, to });
+      }
+    }
+  }
+  for (const { start,end,to } of edits.sort((a,b) => b.start - a.start)) html = html.slice(0,start) + to + html.slice(end);
+  return html;
 }
 
 export function applyLeafMarkup(html, edit) {

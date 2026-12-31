@@ -56,7 +56,7 @@
         <button class="btn" id="return" type="button">回到产品</button>
       </div>
     </details>
-    <div class="qc-toolbar">
+    <div class="qc-toolbar" hidden>
       <button class="qc-btn" id="locate" type="button" aria-pressed="false" aria-controls="comment-panel"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M20 11.5a8 8 0 0 1-8 8H4l1.8-4A8 8 0 1 1 20 11.5Z"/><path d="M8 11h8m-8 4h5"/></svg>添加评论 / 点选位置</button>
       <button class="qc-btn" id="toggle-comments" type="button" aria-expanded="false" aria-controls="comment-panel"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M9 6h12M9 12h12M9 18h12M3 6h2m-2 6h2m-2 6h2"/></svg>全部评论 <span class="qc-count" id="comment-count">0</span></button>
     </div>
@@ -91,7 +91,9 @@
     </aside>
   </div>
 </main>
-<footer class="qa-foot"><p id="status" role="status">{{help}} 不支持 file://。</p></footer>
+<footer class="qa-foot">
+  <p id="status" role="status">直接打开文件（file://）无法评论。<span {{localHelpHidden}}>单语验收运行 d:preview，多语验收运行 f:preview。保持命令运行，打开返回的本机 HTTP 地址。无法运行命令时，</span>请向发起人索取本轮内部预览链接，登录后打开。</p>
+</footer>
 <div class="sr-only" id="screen-announcer" aria-live="polite" aria-atomic="true"></div>
 <script type="module" src="{{toolbar}}"></script>
 </html>
