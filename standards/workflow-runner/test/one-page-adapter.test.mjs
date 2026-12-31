@@ -65,6 +65,35 @@ test('A-passed issues b-extract as first RUN_NEXT', async () => {
   assert.match(rec.calls[0].argv.join(' '), /b-extract.mjs/);
 });
 
+test('B1 requires a single complete result, including when exit code is zero', async () => {
+  const pass = JSON.stringify({ ok: true, result: 'pass' });
+  const stop = JSON.stringify({ ok: false, result: 'stopped', message: 'B1 stopped here' });
+  let stdout;
+  const { adapter } = makeEngine({ execCli: () => ({ stdout, status: 0 }) });
+  const step = { bin: 'b-extract' };
+  for (stdout of ['', 'log only', '{}', pass + '\n{"ok":', stop + '\n' + pass,
+    '{"ok":true,"status":"pass","result":"stopped"}', '{"ok":false,"result":"pass"}']) {
+    await assert.rejects(adapter.executeStep(step), { code: 'CLI_STEP_FAILED' });
+  }
+  stdout = JSON.stringify({ ok: true, result: 'pass' }, null, 2);
+  assert.equal((await adapter.executeStep(step)).ok, true);
+  for (const status of [0, 1]) {
+    const { adapter: failing } = makeEngine({ execCli: () => ({ stdout: pass + '\n' + stop, status }) });
+    await assert.rejects(failing.executeStep(step), /B1 stopped here/);
+  }
+});
+
+test('B2 confirmation rejects conflicting output but keeps valid follow-up questions', async () => {
+  const { runDir } = buildRunDir({ stopAt: 'B2-need' });
+  let stdout = '{"result":"pass"}\n' + JSON.stringify({ result: 'stopped', message: 'missing answer' }, null, 2);
+  const { adapter } = makeEngine({ execCli: () => ({ stdout, status: 0 }) });
+  const state = await adapter.detectState(runDir);
+  const confirm = () => adapter.executeStep({ type: 'confirm' }, { state });
+  await assert.rejects(confirm(), /missing answer/);
+  stdout = JSON.stringify({ ok: false, result: 'needs-input' });
+  assert.equal((await confirm()).ok, true);
+});
+
 test('A-passed full autoChain reaches D gate on a progressing runDir', async () => {
   // Drive the whole chain by having the mock write the next fixture marker on
   // each CLI call, so detectState advances each engine iteration.
