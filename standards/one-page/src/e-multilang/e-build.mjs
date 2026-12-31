@@ -914,8 +914,9 @@ export async function runEBuild(options = {}) {
       ? { ...options, compositeTextExcluded: true } : options;
     const exports = selectedAll.length ? await exportSelectedAssets({ scope:b3.manifest.scope, plans:selectedAll,
       nodes:locales[0].byEnd, root:join(scratch, 'page'), options: exportOptions }) : [];
-    // 外语变体图重采样（2026-12-14 Lead 裁定）：母版与简中像素不同但偏差 ≤1% 时，
-    // 按稿上 scaleMode 重采样到简中成品像素宽高后再过 verifyLocaleImage；偏差 >1% 原样拦下。
+    // 外语变体图重采样（2026-12-14 Lead 裁定；gw #10 按 scaleMode 分口径）：母版与简中像素不同时，
+    // 按语言变体切图 + 实例框（已批准简中像素宽高）与稿上 scaleMode 重采样：FILL cover 保持
+    // ≤1% 纵横比硬闸，仅 FIT contain（零裁切）允许 >1% 适配；无母版原件或超阈值仍原样拦下。
     // 同一（end, nodeId）母版在 pc / mobile 可能服务不同批准尺寸，各自独立重采样、内容寻址去重。
     const resampleCache = new Map();
     for (const { images } of locales) for (const image of images.filter(({ plan }) => plan)) {

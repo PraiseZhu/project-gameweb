@@ -627,7 +627,7 @@ export function renderVariantFragments(plan, tag) {
     let html;
     if (item.imagePlan && !item.texts.length && item.layout) {
       rules.push(ruleFor(tag, item.domId, item.layout));
-      html = '<img class="variant-injected" id="' + item.domId + '" data-variant-slot="' + slot + '"' + variantNodeAttr + linkAttr + actionAttr + ' alt="' + esc(item.variantKey || item.text || '') + '" src="' + esc(item.imagePlan.path) + '">';
+      html = '<img class="variant-injected" data-locale-image="variant" id="' + item.domId + '" data-variant-slot="' + slot + '"' + variantNodeAttr + linkAttr + actionAttr + ' alt="' + esc(item.variantKey || item.text || '') + '" src="' + esc(item.imagePlan.path) + '">';
     } else {
       const tagName = item.interaction === 'reused' || item.interaction === 'configured' ? 'button' : 'div';
       const typeAttr = tagName === 'button' ? ' type="button"' : '';
@@ -640,7 +640,7 @@ export function renderVariantFragments(plan, tag) {
       if (item.imagePlan) {
         const artId = item.domId + '-art';
         rules.push(localeSelector(tag, artId) + '{position:absolute;left:0;top:0;width:100%;height:100%;margin:0;pointer-events:none}');
-        inner += '<img class="variant-injected-art" id="' + artId + '" alt="" aria-hidden="true" src="' + esc(item.imagePlan.path) + '">';
+        inner += '<img class="variant-injected-art" data-locale-image="variant-art" id="' + artId + '" alt="" aria-hidden="true" src="' + esc(item.imagePlan.path) + '">';
       }
       if (bareText) {
         inner += wrapAtomicTokensHtml(esc(normalizeEnglishQuotesText(item.text, { lang: tag })));

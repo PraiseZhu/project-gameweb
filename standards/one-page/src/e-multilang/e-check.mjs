@@ -25,6 +25,20 @@ export const equal = (left, right) => canonicalJson(left) === canonicalJson(righ
 export const need = (condition, message) => { if (!condition) throw new Error(message); };
 export const readJson = (root, path) => JSON.parse(readRegular(root, path));
 
+/** gw #10 外语图可见性判定（纯函数）：缺图占位、未加载、空源、零尺寸任一即失败；隐藏项放行。 */
+export function judgeLocaleImages(facts = []) {
+  const failures = [];
+  for (const fact of facts ?? []) {
+    if (!fact || !fact.visible) continue;
+    const id = fact.id ?? 'img';
+    if (fact.untranslatedImage) failures.push({ id, reason: '外语图缺切图占位' });
+    else if (!fact.src) failures.push({ id, reason: '外语图缺图片地址' });
+    else if (!fact.loaded) failures.push({ id, reason: '外语图未加载或解码失败' });
+    else if (!(fact.width > 0 && fact.height > 0)) failures.push({ id, reason: '外语图渲染尺寸为零' });
+  }
+  return { ok: failures.length === 0, failures };
+}
+
 // issue #251 后续批：外语分流弹窗像素核验义务的读取与校验。
 // C3 报告体 deferredOverlayProofs 是机器可核的义务清单（C3 已完成结构核验，像素核验移交 E）。
 // 老版 C3 报告没有该字段——向后兼容视为无义务；字段一旦存在必须逐行合式。
@@ -549,10 +563,26 @@ export async function measureLocale(browser, root, locale, meta, capture) {
         }
         const measure = async (state, scopeId = null) => {
           await page.evaluate(() => document.fonts.ready.then(() => undefined));
-          const facts = await page.evaluate(({ rows, scopeId }) => {
+          const { facts, localeImages } = await page.evaluate(({ rows, scopeId }) => {
             const scope = scopeId ? document.getElementById(scopeId) : null;
-            if (scopeId && !scope) return [];
-            return rows.flatMap((row) => {
+            if (scopeId && !scope) return { facts: [], localeImages: [] };
+            const imageFacts = [...document.querySelectorAll('img[data-locale-image], img[data-untranslated-image]')]
+              .filter((el) => !scope || scope.contains(el))
+              .map((el) => {
+                const visible = Boolean(el.getClientRects().length && !el.closest('[hidden],[inert]'));
+                const style = visible ? getComputedStyle(el) : null;
+                const rect = visible ? el.getBoundingClientRect() : { width: 0, height: 0 };
+                return {
+                  id: el.id || el.getAttribute('src') || el.getAttribute('data-src') || 'img',
+                  untranslatedImage: el.hasAttribute('data-untranslated-image'),
+                  loaded: Boolean(el.complete && el.naturalWidth > 0),
+                  width: rect.width,
+                  height: rect.height,
+                  visible: Boolean(visible && style && style.visibility !== 'hidden' && Number(style.opacity) > 0),
+                  src: el.getAttribute('src') || el.currentSrc || el.getAttribute('data-src') || ''
+                };
+              });
+            const rowsOut = rows.flatMap((row) => {
               const item = document.getElementById(row.id);
               if (!item || (scope && !scope.contains(item)) || !item.getClientRects().length || item.closest('[hidden],[inert]')) return [];
               // cover 裁切模型（2026-12-13 用户决定）：PC 恒宽缩放，扁视口下首屏底部按比例
@@ -699,7 +729,10 @@ export async function measureLocale(browser, root, locale, meta, capture) {
                 inkLeft: ink.left, inkRight: ink.right, inkWidth: ink.width, inkTop: ink.top, inkHeight: ink.height, inkLines: range.getClientRects().length,
                 overflowH, __alignGeom: { boxX: box.x, boxWidth: box.width, visualUnit, baseOverflowW, scrollOverflowW } }];
             });
+            return { facts: rowsOut, localeImages: imageFacts };
           }, { rows: locale.rows.filter((row) => row.end === end), scopeId });
+          const imageVerdict = judgeLocaleImages(localeImages);
+          need(imageVerdict.ok, '外语图不可见或未加载：' + JSON.stringify(imageVerdict.failures));
           for (const [index, raw] of facts.entries()) {
             const { __alignGeom: geom, ...fact } = raw;
             const { centerBreach, alignDrift } = evaluateAlignDrift({
