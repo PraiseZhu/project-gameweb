@@ -322,3 +322,16 @@ test('confirmed scope ignores obsolete scratch markers and C4 supersedes old C2 
   unlinkSync(join(runDir, 'c2.r1', 'page/cn.html'));
   assert.equal(readOnePageState(runDir).stage, before.stage);
 });
+
+test('复验展示旧版被移除且未经声明的文件', () => {
+  for (const [stopAt, name] of [['D','design-approved.json'],['F','f-design-approved.json']]) {
+    const {runDir}=buildRunDir({stopAt,multilang:true});
+    const path=join(runDir+'.confirm-'+stopAt.toLowerCase(),name);
+    const old=JSON.parse(readFileSync(path,'utf8'));
+    old.fingerprint='0'.repeat(64);
+    old.binding={files:{'page/removed.svg':'old'}};
+    writeFileSync(path,JSON.stringify(old));
+    const state=readOnePageState(runDir);
+    assert.ok(state.changedFiles.includes('page/removed.svg'));
+  }
+});

@@ -1,3 +1,4 @@
+import { reviewReply } from '../src/review-reply.mjs';
 import assert from 'node:assert/strict';
 import { pillowPython } from './helpers/python.mjs';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -593,7 +594,7 @@ test('H Chromium：单语穿过 B2 首次商用和 xdsite 评论关口后冻结'
     stages.H = {output:directory('deliverables'),slug:'single-page',version:'v1.0'};
     const d = await run();
     assert.equal(d.step,'D',JSON.stringify(d));
-    attach(stages.D,'confirmation',{schema:'onepage-d-dialogue-confirmation/v1',designer:actor,basis,
+    attach(stages.D,'confirmation',{schema:'onepage-d-dialogue-confirmation/v1',designer:actor,basis: reviewReply('D', inspectAcceptance(d.details.inputs).fingerprint),
       fingerprint:inspectAcceptance(d.details.inputs).fingerprint},'single-design-confirmation');
     const preview = await run();
     assert.equal(preview.group,4,JSON.stringify(preview));
@@ -778,12 +779,12 @@ test('E/F Chromium：同版 A→D 合成凭证、独立页验收、锁区迁移�
         const d = await runAutoOnePage(engine,local);
         assert.equal(d.step,'D',JSON.stringify(d));
         assert.equal(d.group,3);
-        Object.assign(stages.D,claim('auto-d-confirm',{schema:'onepage-d-dialogue-confirmation/v1',designer:actor,basis,
+        Object.assign(stages.D,claim('auto-d-confirm',{schema:'onepage-d-dialogue-confirmation/v1',designer:actor,basis: reviewReply('D', inspectAcceptance(d.details.inputs).fingerprint),
           fingerprint:inspectAcceptance(d.details.inputs).fingerprint}));
         const f = await runAutoOnePage(engine,local);
         assert.equal(f.step,'F',JSON.stringify(f));
         const accepted = inspectF(f.details.inputs);
-        Object.assign(stages.F,claim('auto-f-confirm',{schema:'onepage-f-dialogue-confirmation/v1',designer:actor,basis,
+        Object.assign(stages.F,claim('auto-f-confirm',{schema:'onepage-f-dialogue-confirmation/v1',designer:actor,basis: reviewReply('F', accepted.fingerprint),
           fingerprint:accepted.fingerprint,languages:accepted.binding.languages}));
         const g = await runAutoOnePage(engine,local);
         assert.equal(g.group,4,JSON.stringify(g));
@@ -852,7 +853,7 @@ test('E/F Chromium：同版 A→D 合成凭证、独立页验收、锁区迁移�
           assert.match(readFileSync(join(revisedD.details.inputs.pagePack,'page/js/config.js'),'utf8'),/https:\/\/updated\.example\.invalid\//);
           assert.equal(checkEntry(oldEntry('D').path,{...revisedD.details.inputs,expectedStage:'D',expectedOutputKind:'d-design-approved',expectedOutputVersion:oldEntry('D').version}).ok,false);
           assert.notEqual(inspectAcceptance(revisedD.details.inputs).fingerprint,jsonFile(oldApproval.confirmation).fingerprint);
-          Object.assign(stages.D,claim('auto-d2-confirm',{schema:'onepage-d-dialogue-confirmation/v1',designer:actor,basis,
+          Object.assign(stages.D,claim('auto-d2-confirm',{schema:'onepage-d-dialogue-confirmation/v1',designer:actor,basis: reviewReply('D', inspectAcceptance(revisedD.details.inputs).fingerprint),
             fingerprint:inspectAcceptance(revisedD.details.inputs).fingerprint}));
           stages.E = {runDir:join(root,'auto-e2')};
           stages.F = {output:join(root,'auto-f2')};
@@ -884,10 +885,14 @@ test('E/F Chromium：同版 A→D 合成凭证、独立页验收、锁区迁移�
       checkVersion:checked.rounds[0].version, scopeVersion:b3.scopeVersion };
     const acceptance = inspectAcceptance(approvalInput);
     const confirmation = join(root,'confirmation.json');
-    const confirmationBytes = Buffer.from(JSON.stringify({ schema:'onepage-d-dialogue-confirmation/v1', designer:'合成夹具', basis:'仅用于测试', fingerprint:acceptance.fingerprint }));
+    const confirmationBytes = Buffer.from(JSON.stringify({ schema:'onepage-d-dialogue-confirmation/v1', designer:'合成夹具', basis: reviewReply('D', acceptance.fingerprint), fingerprint:acceptance.fingerprint }));
     writeFileSync(confirmation,confirmationBytes);
     const approvalRoot = join(root,'approval');
     mkdirSync(approvalRoot);
+    const staleD = JSON.stringify({...JSON.parse(confirmationBytes),basis:'旧版用户同意交付'});
+    writeFileSync(confirmation,staleD);
+    assert.throws(() => approve({ ...approvalInput, output:join(approvalRoot,'approved'), confirmation, confirmationSha256:byteDigest(staleD) }), /未收到本版/);
+    writeFileSync(confirmation,confirmationBytes);
     const approved = approve({ ...approvalInput, output:join(approvalRoot,'approved'), confirmation, confirmationSha256:byteDigest(confirmationBytes) });
     const eInputs = { ...approvalInput, ...assets, approval:approved.record, approvalVersion:approved.version, handoffPack:b3.pack, handoffVersion:b3.version,
       consumerContract:HANDOFF_CONSUMER, runDir:join(root,'e') };
@@ -975,7 +980,9 @@ test('E/F Chromium：同版 A→D 合成凭证、独立页验收、锁区迁移�
         const phone = await devices.locator('option').filter({ hasText:'iPhone SE' }).getAttribute('value');
         assert.ok(phone && phone !== originalDevice);
         const assertControls = async (state) => {
-          for (const id of ['devices','previous','next','return','locate']) assert.equal(await page.locator('#' + id).isDisabled(),state !== 'ready',id);
+          // 已到最后一屏，加载结束也不能再往后翻。
+          assert.equal(await page.locator('#next').isDisabled(),true);
+          for (const id of ['devices','previous','screen-trigger','return','locate']) assert.equal(await page.locator('#' + id).isDisabled(),state !== 'ready',id);
           for (const id of ['states','languages']) assert.equal(await page.locator('#' + id).isDisabled(),state === 'loading',id);
           assert.equal(await page.locator('#locale-guide').evaluate((node) => node.inert),state !== 'ready');
         };
@@ -1082,7 +1089,11 @@ test('E/F Chromium：同版 A→D 合成凭证、独立页验收、锁区迁移�
       assert.ok(!readFileSync(join(built.pack,cssPath),'utf8').includes('#' + domId + '{letter-spacing:2px}'));
       assert.equal(readFileSync(join(c2.pack,cssPath),'utf8'),lockCss);
       const fConfirmation = join(root,'f-confirmation.json');
-      const fBytes = JSON.stringify({ schema:'onepage-f-dialogue-confirmation/v1',fingerprint:accepted.fingerprint,languages:['cn','en'],designer:'合成夹具',basis:'仅用于测试' });
+      const fBytes = JSON.stringify({ schema:'onepage-f-dialogue-confirmation/v1',fingerprint:accepted.fingerprint,languages:['cn','en'],designer:'合成夹具',basis: reviewReply('F', accepted.fingerprint) });
+      writeFileSync(fConfirmation,fBytes);
+      const staleF = JSON.stringify({...JSON.parse(fBytes),basis:'旧版用户同意交付'});
+      writeFileSync(fConfirmation,staleF);
+      assert.throws(() => approveF({ ...opts,confirmation:fConfirmation,confirmationSha256:byteDigest(staleF),output:join(root,'f-approval') }), /未收到本版/);
       writeFileSync(fConfirmation,fBytes);
       const approval = approveF({ ...opts,confirmation:fConfirmation,confirmationSha256:byteDigest(fBytes),output:join(root,'f-approval') });
       const fCheck = { ...opts,expectedStage:'F',expectedOutputKind:'f-design-approved',expectedOutputVersion:approval.version };

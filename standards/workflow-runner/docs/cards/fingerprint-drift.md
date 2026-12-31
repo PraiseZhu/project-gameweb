@@ -1,10 +1,7 @@
-# fingerprint-drift
+# 验收版本已变化
 
-The state fingerprint changed between planning and confirmation.
+停止签发。用 status 核对当前阶段与版本。不得只更新版本参数后重用原回复。
 
-Do this:
-1. Re-run `status` to get the current fingerprint.
-2. Re-run `confirm` with `--fingerprint` set to the fresh value.
-3. If drift persists, stop and ask the user; the run directory may be modified by another process.
-
-Do not retry with the stale fingerprint.
+1. D 或 F 阶段重新打开本版预览。汇总用户要求的改动，逐条说明模型额外修改的对象、前后差异及原因。未确认来源的文件列为待核对。
+2. 将本版确认项原样展示为可点击选项，另给用户继续修改的选择。等待用户明确选择，禁止代选、拼接编号或改写旧话。
+3. 将用户本轮真实回复原样传入 confirm。若版本又发生变化，重新展示和确认。其他阶段按各自确认要求重新取得同意。

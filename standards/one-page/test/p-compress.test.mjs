@@ -1,3 +1,4 @@
+import { reviewReply } from '../src/review-reply.mjs';
 // P 预览压缩（issue #250）测试：合成页 + 合成字体 + 合成 PNG，不用真实素材。
 import assert from 'node:assert/strict';
 import zlib from 'node:zlib';
@@ -143,6 +144,7 @@ function makeApprovedChain(t, { withFont = true, withImage = true } = {}) {
   const accepted = inspectAcceptance({ check: fixture.stageRecord, pagePack: fixture.pack, pageVersion: fixture.pageVersion,
     checkVersion: fixture.checkVersion, scopeVersion: fixture.scopeVersion });
   confirmation.fingerprint = accepted.fingerprint;
+  confirmation.basis = reviewReply('D', accepted.fingerprint);
   const confirmationPath = join(root, 'confirmation.json');
   writeFileSync(confirmationPath, JSON.stringify(confirmation));
   const approvalDir = join(root, 'd-approved');

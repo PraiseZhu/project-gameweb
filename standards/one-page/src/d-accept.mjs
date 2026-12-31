@@ -1,3 +1,4 @@
+import { reviewReply, requireReviewReply } from './review-reply.mjs';
 import { lstatSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -45,6 +46,7 @@ export function approve(options) {
   const accepted = inspectAcceptance(options);
   const { bytes, value: confirmation } = loadBound(options.confirmation, options.confirmationSha256);
   validateConfirmation(confirmation, accepted.fingerprint);
+  requireReviewReply('D', accepted.fingerprint, confirmation.basis);
   requireD(options.output, '缺外置确认输出目录');
   const destination = resolve(options.output);
   const parent = dirname(destination);
@@ -88,12 +90,12 @@ export async function main(mode, argv) {
     if (mode === 'approve') console.log(JSON.stringify(approve(options)));
     else if (mode === 'preview') {
       const preview = await startPreview(options);
-      console.log(JSON.stringify({ status: 'pass', url: preview.url }));
+      console.log(JSON.stringify({ status: 'pass', url: preview.url, reviewReply: preview.reviewReply }));
       for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, preview.close);
     } else {
       const accepted = inspectAcceptance(options);
       if (options.design || options.designSha256) console.log(json(designInstruction(accepted, loadBound(options.design, options.designSha256).value)).toString().trimEnd());
-      else console.log(JSON.stringify({ status: 'pass', binding: accepted.binding, fingerprint: accepted.fingerprint }));
+      else console.log(JSON.stringify({ status: 'pass', binding: accepted.binding, fingerprint: accepted.fingerprint, reviewReply: reviewReply('D', accepted.fingerprint) }));
     }
     return 0;
   } catch (error) {

@@ -144,7 +144,8 @@ C1 先验证外传的 B3 版本、范围和消费契约，再按同一 Figma 版
 - `d:preview`：打开它输出的本机 HTTP 地址。默认在外置同源 iframe 操作实际成品，不对照设计稿；不支持 `file://`。可选 `--handoff-pack` 提供同版 B3 样例；模拟时显示橙色横幅，只有 HTTP 响应替换数据入口。未传 B3 时只提供实际成品配置。预览和模拟均不写成品目录。
 - 在工具栏点选位置，再填写意见；无法定位时可直接添加。导出 JSON 区分已定位／未定位意见，包含验收指纹、节点、屏/TAB、视口与 iframe 内坐标。意见在当前壳页面内暂存，刷新或关闭前请导出。
 - 当前结构化局部改稿沿用 C4 支持的图片 `opacity`。按导出意见取精确 `target`，把 `target/property/value/fingerprint` 写入请求 JSON；设计师明确同意覆盖原稿局部基线时，另写对应的 `caseId` 和对话依据 `basis`。用 `d:accept --design <请求JSON> --design-sha256 <外传SHA-256>` 生成原生 C4 指令。坐标仅作定位用；可覆盖范围由已核验的源几何及参考视口计算，不能以点选坐标自报范围。新版 C4 必须重新验收。
-- 设计师在对话中确认**当前验收指纹**后，人工记录 `{"schema":"onepage-d-dialogue-confirmation/v1","designer":"…","basis":"对话依据…","fingerprint":"…"}`。用 `d:approve --confirmation <确认JSON> --confirmation-sha256 <外传SHA-256> --output <外置新目录>` 签发；页面没有签发入口，CLI 不代替设计师确认，也不认证对话身份。消费时 `checkEntry` 指定 D、`d-design-approved`、外传批准版本及上述 C 凭证参数；任一成品或证据漂移即拒绝。
+- D 和 F 新签发时，先把本版预览和变化展示给设计师。将 preview 或 accept 返回的 `reviewReply` 原样作为确认按钮的发送内容，按钮可显示“确认通过”。也可以由用户直接回复完整选项。把用户本次选择的原文写入 `basis`，不要用旧回复拼接新版编号。缺少本版回复时停下。已有签发记录仍按原规则回读。
+- 设计师在对话中确认**当前验收指纹**后，人工记录 `{"schema":"onepage-d-dialogue-confirmation/v1","designer":"…","basis":"用户本次选择的完整确认项","fingerprint":"…"}`。用 `d:approve --confirmation <确认JSON> --confirmation-sha256 <外传SHA-256> --output <外置新目录>` 签发；页面没有签发入口，CLI 不代替设计师确认，也不认证对话身份。消费时 `checkEntry` 指定 D、`d-design-approved`、外传批准版本及上述 C 凭证参数；任一成品或证据漂移即拒绝。
 - D 浏览器定向：`ONEPAGE_D_BROWSER=1 node --test standards/one-page/test/d-accept.test.mjs`。浏览器全量同时开启 C2/C3/C4/D；不启用开关时只运行非浏览器覆盖。合成确认不代表真实设计师签发。
 
 ## P 预览压缩（XD Site 旁路副本）

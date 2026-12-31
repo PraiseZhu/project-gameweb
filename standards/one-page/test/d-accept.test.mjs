@@ -1,3 +1,4 @@
+import { reviewReply } from '../src/review-reply.mjs';
 import assert from 'node:assert/strict';
 import { pillowPython } from './helpers/python.mjs';
 import { execFileSync } from 'node:child_process';
@@ -226,7 +227,7 @@ test('D Chromium：同版 C3、外置 QA 样例/定位/焦点、C4 局部确认�
     const repass = run('accept',cliArgs(after));
     assert.equal(repass.binding.stage,'C4');
     const confirmation = join(root,'confirmation.json');
-    write(confirmation,{ schema:'onepage-d-dialogue-confirmation/v1',designer:'合成设计师',basis:'隔离测试对话确认',fingerprint:repass.fingerprint });
+    write(confirmation,{ schema:'onepage-d-dialogue-confirmation/v1',designer:'合成设计师',basis: reviewReply('D', repass.fingerprint),fingerprint:repass.fingerprint });
     const approvalRoot = join(root,'approval');
     mkdirSync(approvalRoot);
     const approveArgs = ['--confirmation',confirmation,'--confirmation-sha256',digest(confirmation),'--output',join(approvalRoot,'d1')];
