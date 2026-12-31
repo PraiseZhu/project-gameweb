@@ -13,8 +13,8 @@ import { need } from './e-check.mjs';
 // 重采样到简中成品的像素宽高。FILL 用 cover 居中裁切，FIT 用 contain，没有 scaleMode 按 FILL。
 // 布局不动，P 预算也不会被 2800×910 / 3840×1024 母版膨胀。
 //
-// 纵横比微差阈值：比值偏差 ≤1% 直接 cover 裁切（裁定原文：img-eff34bb08533e687
-// 3.058 vs 3.077 偏差约 0.6%，每边裁掉约 0.3%，肉眼看不出，接受）；偏差 >1% 照旧拦下上报。
+// 纵横比阈值：FILL（含缺省 cover 裁切）严格保留 1% 拦断（SKILL.md Lead 裁定，防止 10:1 图
+// 进 1:1 框静默裁掉 90% 内容）；仅 FIT（contain 居中缩放、零裁切）允许 >1% 按实例框重采样。
 export const LOCALE_IMAGE_ASPECT_TOLERANCE = 0.01;
 
 /** 目标像素宽高是否与已批准简中成品一致 */
@@ -51,14 +51,16 @@ export function imageScaleMode(node) {
 
 /**
  * 按需重采样单张外语导出图。
- * 与简中像素一致 → 原样返回 verify 路径；不一致且偏差 ≤1% → 按 scaleMode 重采样到简中像素，
- * 产物内容寻址 assets/rs-<sha256>.webp；偏差 >1% → 返回 null 让 verifyLocaleImage 原样拦下上报。
+ * 与简中像素一致 → 原样返回 verify 路径；不一致且（FIT 或偏差 ≤1%）→ 按 scaleMode 重采样到实例框，
+ * 产物内容寻址 assets/rs-<sha256>.webp；FILL/default 偏差 >1%、尺寸非法或无母版原件返回 null 拦下。
  * 返回 { path, resampled } ；resampled 为 null 表示未动。
  */
 export function resampleLocaleImage({ root, base, next, scaleMode, options = {} }) {
   if (matchesBasePixels(base, next)) return { path: next.path, resampled: null };
   const deviation = aspectDeviation(base, next);
-  if (deviation === null || deviation > LOCALE_IMAGE_ASPECT_TOLERANCE) return { path: null, resampled: null };
+  if (deviation === null) return { path: null, resampled: null };
+  const fit = scaleMode === 'FIT' ? 'contain' : 'cover';
+  if (fit !== 'contain' && deviation > LOCALE_IMAGE_ASPECT_TOLERANCE) return { path: null, resampled: null };
   // 母版 PNG 原件是唯一可靠的重采样来源；svg 或缺原件时不能缩放，保持原判（verify 拦截）。
   if (!next.original?.path || !existsSync(join(root, next.original.path))) return { path: null, resampled: null };
   const width = base.width, height = base.height;
@@ -75,7 +77,8 @@ export function resampleLocaleImage({ root, base, next, scaleMode, options = {} 
       writeFileSync(target, bytes, { flag: 'wx' });
     }
     const resampled = { path, width, height, bytes: bytes.length, sha256: byteDigest(bytes),
-      source: next.path, scaleMode: scaleMode === 'FIT' ? 'FIT' : 'FILL',
+      source: next.path, scaleMode: scaleMode === 'FIT' ? 'FIT' : 'FILL', fit,
+      targetBox: base.box ? { w: base.box.w, h: base.box.h } : null,
       aspectDeviation: Math.round(deviation * 1e6) / 1e6, lossless: image.lossless, meanAbsoluteError: image.meanAbsoluteError };
     return { path, resampled };
   } finally {

@@ -418,6 +418,36 @@ export function verifyLocaleImage(base, next, id) {
   return next.path;
 }
 
+// gw #10 PR432 B1：编译后清单是扁平节点表（根节点没有 children），稿上 IMAGE/FIT/FILL
+// 可能写在目标变体子层。按同端同 scope + parentId 关联目标子树（只收目标自己的后代，
+// 不串兄弟或其他变体），排除 why=invisible 的隐藏节点和整个隐藏父组分支（含 node
+// visible:false / fill.visible:true 的备用层），保留 skipped/slice-child 的正常可见层；
+// 交给 imageScaleMode：根自身 fills 优先，其次目标子树；缺省/FILL 口径不变。
+function localeImageScaleMode(byEnd, plan) {
+  const nodes = byEnd?.[plan?.end];
+  const node = nodes?.get(plan?.nodeId);
+  if (!node) return imageScaleMode(node);
+  const scope = node.scope;
+  const byParent = new Map();
+  for (const item of nodes.values()) {
+    if (!item || item.scope !== scope || !item.parentId) continue;
+    const list = byParent.get(item.parentId) ?? [];
+    list.push(item);
+    byParent.set(item.parentId, list);
+  }
+  const expand = (item, seen) => {
+    if (!item || seen.has(item.id)) return item;
+    const next = new Set(seen);
+    next.add(item.id);
+    const children = (byParent.get(item.id) ?? [])
+      .filter((child) => child.parentId === item.id && child.scope === scope && child.why !== 'invisible'
+        && (!Array.isArray(child.ancestorIds) || child.ancestorIds.includes(item.id)))
+      .map((child) => expand(child, next));
+    return { ...item, children };
+  };
+  return imageScaleMode(expand(node, new Set()));
+}
+
 /**
  * 载入并校验外语弹窗参考图（issue #251 后续批闭环）。references.json 必须与 meta 同语言、
  * 同范围、同 B3 版本绑定，index screens 中每个弹窗条目 sha 与文件一致；返回
@@ -914,8 +944,9 @@ export async function runEBuild(options = {}) {
       ? { ...options, compositeTextExcluded: true } : options;
     const exports = selectedAll.length ? await exportSelectedAssets({ scope:b3.manifest.scope, plans:selectedAll,
       nodes:locales[0].byEnd, root:join(scratch, 'page'), options: exportOptions }) : [];
-    // 外语变体图重采样（2026-12-14 Lead 裁定）：母版与简中像素不同但偏差 ≤1% 时，
-    // 按稿上 scaleMode 重采样到简中成品像素宽高后再过 verifyLocaleImage；偏差 >1% 原样拦下。
+    // 外语变体图重采样（2026-12-14 Lead 裁定；gw #10 按 scaleMode 分口径）：母版与简中像素不同时，
+    // 按语言变体切图 + 实例框（已批准简中像素宽高）与稿上 scaleMode 重采样：FILL cover 保持
+    // ≤1% 纵横比硬闸，仅 FIT contain（零裁切）允许 >1% 适配；无母版原件或超阈值仍原样拦下。
     // 同一（end, nodeId）母版在 pc / mobile 可能服务不同批准尺寸，各自独立重采样、内容寻址去重。
     const resampleCache = new Map();
     for (const { images } of locales) for (const image of images.filter(({ plan }) => plan)) {
@@ -924,7 +955,7 @@ export async function runEBuild(options = {}) {
       if (next && !matchesBasePixels(base, next)) {
         const key = [next.end, next.nodeId, base?.width, base?.height].join('|');
         if (!resampleCache.has(key)) {
-          const scaleMode = imageScaleMode(locales[0].byEnd[image.plan.end]?.get(image.plan.nodeId));
+          const scaleMode = localeImageScaleMode(locales[0].byEnd, image.plan);
           resampleCache.set(key, resampleLocaleImage({ root: join(scratch, 'page'), base, next, scaleMode, options }));
         }
         const outcome = resampleCache.get(key);
@@ -1073,7 +1104,13 @@ export async function runEBuild(options = {}) {
           const pending = [];
           let measured;
           try {
-            measured = await measureLocale(browser, join(scratch, 'page'), locale, meta, (view, bytes) => { pending.push({ view, bytes }); });
+            // gw #10 R1：构建预览仅对本语言 prepareLocale 已登记的缺图占位保留提示（结构化身份精确匹配），
+            // 不能把整个 measureLocale 放宽：默认严格核验（缺图/未加载/零尺寸/未登记占位）在它内部照旧拦断。
+            const previewMissingImages = (locale.lists?.missingImages ?? []).map((row) => ({
+              end: row?.end, screen: row?.screen, nodeId: row?.nodeId, id: row?.id,
+            }));
+            measured = await measureLocale(browser, join(scratch, 'page'), locale, meta,
+              (view, bytes) => { pending.push({ view, bytes }); }, { previewMissingImages });
           } catch (measureError) {
             if (!options.diagnose) throw measureError;
             diagnostics.push({ lang: locale.lang, phase: 'measure', message: String(measureError?.message ?? measureError).slice(0, 400) });
