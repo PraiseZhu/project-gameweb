@@ -160,6 +160,17 @@ test('SC-D1 静态审计：检出脆性直接子代状态选择器，放行后�
   assert.ok(afterImport.violations.some((item) => item.selector.includes('[data-nav-control]')), JSON.stringify(afterImport.violations));
   const nestedHas = auditDynamicStateSelectors('[data-tab-group][aria-selected=true] :has(> [data-selected-art]){opacity:1}');
   assert.equal(nestedHas.ok, true, ':has() 内的 > 不得误报为脆性直接子代');
+  for (const selector of [
+    '[data-variant-value="on"] > .face{display:block}',
+    '.overlay > [data-dialog-close][data-state="on"] > .face{display:block}',
+    '.overlay > [data-dialog-close] .x[aria-selected="true"] > .y{display:block}',
+    '[data-modal-stack-depth="0"] > .panel{opacity:0}',
+    '[data-modal-parent] > .panel{opacity:0}',
+  ]) {
+    const result = auditDynamicStateSelectors(selector);
+    assert.equal(result.ok, false, '应检出脆性状态规则：' + selector);
+    assert.ok(result.violations.length >= 1, selector);
+  }
 });
 
 test('SC-D1 渲染：导航装饰层位于中间包装层输出成对正反态后代选择器，状态样式全部严密作用域', () => {
@@ -176,7 +187,7 @@ test('SC-D1 渲染：导航装饰层位于中间包装层输出成对正反态�
   assert.match(css, /\[data-menu-open="true"\] \.menu-toggle \[data-menu-arrow\],\.menu-toggle\[aria-expanded="true"\] \[data-menu-arrow\]\{opacity:0;visibility:hidden\}/);
   assert.match(css, /\[data-tab-group\]:not\(\[aria-selected="true"\]\) \[data-selected-art\]\{opacity:0\}/);
   assert.match(css, /\[data-tab-group\]\[aria-selected="true"\] \[data-selected-art\]\{opacity:1\}/);
-  assert.match(css, /\[data-state="disable"\] \[data-action\]\{pointer-events:none\}/);
+  assert.match(css, /\[data-state="disable" i\] \[data-action\],\[data-state="disabled" i\] \[data-action\],\[aria-disabled="true"\] \[data-action\]\{pointer-events:none\}/);
   assert.match(css, /\[data-menu\] \[data-action\]\[aria-selected="true"\] \.menu-selected-mark\{visibility:visible\}/);
   assert.match(css, /\[data-menu\] \[data-action\]:not\(\[aria-selected="true"\]\) \.menu-selected-mark\{visibility:hidden\}/);
   assert.match(css, /\.overlay > \[data-dialog-close\]\{position:absolute;z-index:999;/);
@@ -870,6 +881,253 @@ test('SC-D2/P2-7 集成：buildPage 产物自带 data-menu-arrow / menu-selected
     await page.mouse.click(1220, 760);
     assert.deepEqual(await collapseState(), collapsedExpected, '外部点击应收起且标题保持常驻可见');
     await page.close();
+  } finally {
+    await browser.close();
+  }
+});
+
+
+function collapseFixture({ hostName = 'grp/折叠面板', children, hostBox = rect(50, 300, 300, 220) }) {
+  const frame = (id, name, kids = [], extra = {}) => ({ id, name, type: 'FRAME', absoluteBoundingBox: extra.absoluteBoundingBox ?? rect(), children: kids, ...extra });
+  const text = (id, name, characters, extra = {}) => ({ id, name, type: 'TEXT', characters, absoluteBoundingBox: extra.absoluteBoundingBox ?? rect(0, 0, 100, 20), style: { fontFamily: 'Fixture', fontWeight: 400 }, ...extra });
+  const collapseActions = { collapseToggle: { type: 'copy-text', value: '' }, collapseClose: { type: 'copy-text', value: '' } };
+  const host = frame('collapse-demo', hostName, children, { absoluteBoundingBox: hostBox });
+  const page = frame('page', 'cn_pc', [frame('sec1', 'sec/1', [host], { absoluteBoundingBox: rect(0, 0, 1440, 900) })], { absoluteBoundingBox: rect(0, 0, 1440, 900) });
+  const document = { id: 'doc', name: 'Canvas', type: 'CANVAS', children: [frame('shelf', '货架', [page])] };
+  const compiled = compileOnePage(document, { requestedNodeId: 'page', config: { actions: collapseActions } });
+  assert.equal(compiled.ok, true, JSON.stringify(compiled.issues));
+  const built = buildPage({ baseLanguage: 'cn', ends: ['pc'], inventories: { pc: compiled }, manifest: { fonts: [FONT], assets: [] }, pairing: {} });
+  return { built, compiled };
+}
+
+function domIdOf(built, nodeId) {
+  const row = built.trace.nodes.find((item) => item.nodeId === nodeId && item.end === 'pc');
+  assert.ok(row?.domId, '缺少 trace domId: ' + nodeId);
+  return row.domId;
+}
+
+function frameRect(id, name, children = [], extra = {}) {
+  return { id, name, type: 'FRAME', absoluteBoundingBox: extra.absoluteBoundingBox ?? rect(), children, ...extra };
+}
+function textRect(id, name, characters, extra = {}) {
+  return { id, name, type: 'TEXT', characters, absoluteBoundingBox: extra.absoluteBoundingBox ?? rect(0, 0, 100, 20), style: { fontFamily: 'Fixture', fontWeight: 400 }, ...extra };
+}
+
+test('P2-1 折叠面板唯一内容选择：grp/标题 + 文字/详情，以及嵌套折叠宿主不误选', async () => {
+  // 正例 1：标题 grp 带标题文本 + 文字/详情 作为唯一内容面板
+  const fixture1 = collapseFixture({
+    children: [
+      frameRect('title-group', 'grp/标题', [textRect('title-copy', '文字', '标题', { absoluteBoundingBox: rect(10, 5, 120, 20) })], { absoluteBoundingBox: rect(50, 292, 300, 30) }),
+      frameRect('trigger', 'btn/展开@action=collapseToggle', [], { absoluteBoundingBox: rect(50, 322, 300, 36) }),
+      textRect('detail-copy', '文字/详情', '详情', { absoluteBoundingBox: rect(50, 362, 300, 80) }),
+      frameRect('close', 'btn/收起@action=collapseClose', [], { absoluteBoundingBox: rect(50, 450, 300, 36) }),
+    ],
+  });
+  const html1 = fixture1.built.files['cn.html'];
+  const titleGroupId = domIdOf(fixture1.built, 'title-group');
+  const titleCopyId = domIdOf(fixture1.built, 'title-copy');
+  const detailId = domIdOf(fixture1.built, 'detail-copy');
+  assert.doesNotMatch(html1.match(new RegExp('<[^>]*id="' + titleGroupId + '"[^>]*>'))[0], /data-collapse-panel/, 'grp/标题 不得带 data-collapse-panel');
+  assert.doesNotMatch(html1.match(new RegExp('<[^>]*id="' + titleCopyId + '"[^>]*>'))[0], /data-collapse-panel/, '标题文本不得带 data-collapse-panel');
+  assert.match(html1.match(new RegExp('<[^>]*id="' + detailId + '"[^>]*>'))[0], /data-collapse-panel[^>]*hidden[^>]*inert|data-collapse-panel[^>]*inert[^>]*hidden/, '文字/详情 应作为唯一内容面板隐藏 inert');
+  assert.equal((html1.match(/data-collapse-panel/g) ?? []).length, 1, '只允许一个折叠面板标记');
+
+  // 正例 2：外层宿主直接含内层嵌套宿主 + 外层 grp/内容
+  const fixture2 = collapseFixture({
+    children: [
+      frameRect('outer-trigger', 'btn/展开@action=collapseToggle', [], { absoluteBoundingBox: rect(50, 300, 300, 36) }),
+      frameRect('inner-host', 'grp/折叠内面板', [
+        frameRect('inner-trigger', 'btn/展开@action=collapseToggle', [], { absoluteBoundingBox: rect(60, 340, 240, 30) }),
+        frameRect('inner-content', 'grp/内容', [], { absoluteBoundingBox: rect(60, 374, 240, 40) }),
+        frameRect('inner-close', 'btn/收起@action=collapseClose', [], { absoluteBoundingBox: rect(60, 418, 240, 30) }),
+      ], { absoluteBoundingBox: rect(50, 340, 300, 120) }),
+      frameRect('outer-content', 'grp/内容', [], { absoluteBoundingBox: rect(60, 470, 280, 40) }),
+      frameRect('outer-close', 'btn/收起@action=collapseClose', [], { absoluteBoundingBox: rect(50, 514, 300, 34) }),
+    ],
+  });
+  const html2 = fixture2.built.files['cn.html'];
+  const innerHostId = domIdOf(fixture2.built, 'inner-host');
+  const innerContentId = domIdOf(fixture2.built, 'inner-content');
+  const outerContentId = domIdOf(fixture2.built, 'outer-content');
+  assert.doesNotMatch(html2.match(new RegExp('<[^>]*id="' + innerHostId + '"[^>]*>'))[0], /data-collapse-panel/, '嵌套宿主自身不得标为面板');
+  assert.match(html2.match(new RegExp('<[^>]*id="' + outerContentId + '"[^>]*>'))[0], /data-collapse-panel/, '外层 grp/内容 应标为面板');
+  assert.match(html2.match(new RegExp('<[^>]*id="' + innerContentId + '"[^>]*>'))[0], /data-collapse-panel/, '内层宿主自己的 grp/内容 应标为内层面板');
+
+  const { browser } = await launchChromium();
+  try {
+    const page1 = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce' });
+    await openBuilt(page1, fixture1.built);
+    assert.equal(await page1.locator('#' + detailId).isHidden(), true);
+    await page1.locator('[data-collapse-toggle]').click();
+    assert.equal(await page1.locator('#' + detailId).isVisible(), true, '文字/详情 面板应可展开');
+    await page1.locator('[data-collapse-close]').click();
+    assert.equal(await page1.locator('#' + detailId).isHidden(), true, '文字/详情 面板应可收起');
+    await page1.close();
+
+    const page2 = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce' });
+    await openBuilt(page2, fixture2.built);
+    const outerHostId = domIdOf(fixture2.built, 'collapse-demo');
+    assert.equal(await page2.locator('#' + outerContentId).isHidden(), true);
+    await page2.locator('#' + outerHostId + ' [data-collapse-toggle]').first().click();
+    assert.equal(await page2.locator('#' + outerContentId).isVisible(), true, '外层内容面板应可展开');
+    assert.equal(await page2.locator('#' + innerContentId).isHidden(), true, '外层展开不应连带显示内层内容');
+    await page2.locator('#' + outerHostId + ' [data-collapse-close]').last().click();
+    assert.equal(await page2.locator('#' + outerContentId).isHidden(), true, '外层内容面板应可收起');
+    await page2.close();
+  } finally {
+    await browser.close();
+  }
+});
+
+test('P2-2 禁用变体：初始 disable 实例渲染即带 aria-disabled，大写 Disabled 切态同步且阻断动作命中', async () => {
+  const variantRoot = (id, name, value) => ({ id, scope: 'component-set:set1', type: 'COMPONENT', name, status: 'unknown', box: rect(0, 0, 80, 36), parentBox: rect(0, 0, 80, 36), parentId: 'set1', ancestorIds: ['set1'], componentProperties: { 'Property 1': value } });
+  const vNormal = { id: 'v-normal', name: 'Property 1=Normal', componentProperties: { 'Property 1': 'Normal' }, nodes: [variantRoot('v-normal', 'Property 1=Normal', 'Normal')] };
+  const vDisabled = { id: 'v-disabled', name: 'Property 1=Disabled', componentProperties: { 'Property 1': 'Disabled' }, nodes: [variantRoot('v-disabled', 'Property 1=Disabled', 'Disabled')] };
+  const componentSet = { id: 'set1', type: 'COMPONENT_SET', name: 'btn/状态按钮', box: rect(0, 0, 80, 80), componentPropertyDefinitions: { 'Property 1': { type: 'VARIANT', variantOptions: ['Normal', 'Disabled'] } }, variants: [vNormal, vDisabled], nodes: [
+    { id: 'set1', scope: 'component-set:set1', type: 'COMPONENT_SET', name: 'btn/状态按钮', status: 'determined', role: 'btn' },
+    ...vNormal.nodes, ...vDisabled.nodes,
+  ] };
+  const screen = { id: 's1', role: 'sec', parentId: null, box: box(0, 0, 750, 1400), parentBox: box(0, 0, 750, 1400), pageBox: box(0, 0, 750, 1400), status: 'determined', scope: 'page', name: 'sec/1', label: '1', ancestorIds: [] };
+  const inst = { id: 'inst-disabled', role: 'btn', type: 'INSTANCE', name: 'btn/状态按钮', status: 'determined', scope: 'page', parentId: 's1', box: box(100, 100, 80, 36), parentBox: box(100, 100, 80, 36), pageBox: box(100, 100, 80, 36), ancestorIds: ['s1'], action: { type: 'toggle-state', target: { id: 'inst-disabled', scope: 'page' }, property: 'Property 1' }, bindings: { state: { mapping: { property: 'Property 1', values: { Normal: 'Normal', Disabled: 'Disabled' } } } } };
+  const inventory = { nodes: [screen, inst], attachments: { componentSets: [componentSet] }, relations: [{ status: 'determined', kind: 'instance-uses-variant', from: { id: 'inst-disabled', scope: 'page' }, to: { id: 'v-disabled', componentSetId: 'set1', scope: 'component-set:set1' } }], fonts: plainFonts };
+  const built = buildPage({ baseLanguage: 'cn', ends: ['mobile'], inventories: { mobile: inventory }, manifest: { fonts: [FONT], assets: [
+    { end: 'mobile', nodeId: 'v-normal', path: 'assets/normal.png', box: box(0, 0, 80, 36), width: 1, height: 1 },
+    { end: 'mobile', nodeId: 'v-disabled', path: 'assets/disabled.png', box: box(0, 0, 80, 36), width: 1, height: 1 },
+  ] }, pairing: {} });
+  const html = built.files['cn.html'];
+  const css = built.files['css/styles.css'];
+  assert.match(html, /data-state="Disabled"[^>]*aria-disabled="true"/, '初始 Disabled 实例渲染即带 aria-disabled=true');
+  assert.match(css, /\[data-state="disable" i\] \[data-action\],\[data-state="disabled" i\] \[data-action\],\[aria-disabled="true"\] \[data-action\]\{pointer-events:none\}/);
+
+  const config = { language: 'zh-CN', actions: {
+    'set-disabled': { type: 'set-state', targets: ['state-host'], value: 'Disabled' },
+    'set-normal': { type: 'set-state', targets: ['state-host'], value: 'Normal' },
+  }, components: {}, links: {}, languageUrls: {}, social: {}, bindings: {} };
+  const synthetic = '<!doctype html><html><head><meta charset="utf-8"><style>' + css + '</style></head><body>'
+    + '<div data-device="mobile"><section class="screen is-current" data-screen="1">'
+    + '<button id="set-disabled" data-action type="button">disable</button><button id="set-normal" data-action type="button">normal</button>'
+    + '<div id="state-host" data-state="Normal"><div data-variant-value="Normal"><button id="inside-action" data-action type="button">action</button></div>'
+    + '<div data-variant-value="Disabled" hidden inert><button data-action type="button">action</button></div></div>'
+    + '<div id="init-disabled" data-state="Disabled"><div data-variant-value="Disabled"><button id="init-action" data-action type="button">action</button></div></div>'
+    + '</section></div><script>window.OnePageConfig=' + JSON.stringify(config) + ';(' + runtime.toString() + ')();</script></body></html>';
+  const { browser } = await launchChromium();
+  try {
+    const page = await browser.newPage({ viewport: { width: 390, height: 800 }, reducedMotion: 'reduce' });
+    await page.setContent(synthetic);
+    await page.waitForFunction(() => document.documentElement.classList.contains('is-enhanced'));
+    assert.equal(await page.locator('#init-disabled').getAttribute('aria-disabled'), 'true', '运行时初始化同步大写 Disabled 的 aria-disabled');
+    await page.locator('#set-disabled').click();
+    const facts = await page.evaluate(() => ({
+      state: document.getElementById('state-host').dataset.state,
+      disabled: document.getElementById('state-host').getAttribute('aria-disabled'),
+      pointerEvents: getComputedStyle(document.getElementById('inside-action')).pointerEvents,
+    }));
+    assert.deepEqual(facts, { state: 'Disabled', disabled: 'true', pointerEvents: 'none' });
+    await page.locator('#set-normal').click();
+    const reset = await page.evaluate(() => ({ disabled: document.getElementById('state-host').getAttribute('aria-disabled'), pointerEvents: getComputedStyle(document.getElementById('inside-action')).pointerEvents }));
+    assert.deepEqual(reset, { disabled: null, pointerEvents: 'auto' });
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+});
+
+test('P2-3 预解码不得抢占 data-remote-src 动态图：保留 data-src，翻到该屏后请求 remote 地址', { skip: skipWithoutPlaywright(), timeout: 120000 }, async () => {
+  const html = '<!doctype html><html><head><meta charset="utf-8"><style>'
+    + ':root{--screen-duration:0ms}[data-device]{position:relative;display:block;width:1280px;height:800px}'
+    + '[data-screen]{position:relative;display:block;width:1280px;height:800px}[data-fixed]{position:fixed;left:0;top:0;width:100%;height:40px;pointer-events:none}'
+    + '.is-enhanced .screen{position:absolute;inset:0;opacity:0;pointer-events:none}.is-enhanced .screen.is-current{opacity:1;pointer-events:auto}'
+    + '</style></head><body><div data-device="pc">'
+    + '<div data-fixed data-fixed-from="2" id="fixed2" hidden inert><img id="remote-img" data-src="fallback.svg" data-remote-src="http://inline.invalid/remote.svg" alt=""></div>'
+    + '<section class="screen is-current" data-screen="1"><button id="next-1" data-action type="button">next</button></section>'
+    + '<section class="screen" data-screen="2"><button id="next-2" data-action type="button">next</button></section>'
+    + '</div><script>window.OnePageConfig=' + JSON.stringify({ language: 'zh-CN', actions: { 'next-1': { type: 'next-section' }, 'next-2': { type: 'next-section' } }, components: {}, links: {}, languageUrls: {}, social: {}, bindings: {} }) + ';(' + runtime.toString() + ')();</script></body></html>';
+  let fallbackRequests = 0;
+  let remoteRequests = 0;
+  const svg = (color) => '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4" fill="' + color + '"/></svg>';
+  const { browser } = await launchChromium();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce' });
+    await inlinePage(page, html, {
+      'fallback.svg': (route) => { fallbackRequests += 1; return route.fulfill({ status: 200, contentType: 'image/svg+xml', body: svg('#333') }); },
+      'remote.svg': (route) => { remoteRequests += 1; return route.fulfill({ status: 200, contentType: 'image/svg+xml', body: svg('#f00') }); },
+    });
+    await page.waitForFunction(() => document.documentElement.dataset.persistentPredecoded === 'true', null, { timeout: 5000 });
+    const afterLoad = await page.evaluate(() => {
+      const img = document.getElementById('remote-img');
+      return { dataSrc: img.getAttribute('data-src'), remoteSrc: img.getAttribute('data-remote-src'), src: img.getAttribute('src'), predecoded: img.dataset.predecoded ?? null };
+    });
+    assert.deepEqual(afterLoad, { dataSrc: 'fallback.svg', remoteSrc: 'http://inline.invalid/remote.svg', src: null, predecoded: null }, 'data-remote-src 图片必须完整保留给 images() 管线');
+    assert.equal(fallbackRequests, 0, '预解码不得提前请求 fallback');
+    await page.locator('#next-1').click();
+    await page.waitForFunction(() => {
+      const img = document.getElementById('remote-img');
+      return img?.getAttribute('src')?.includes('remote.svg') && img.complete && img.naturalWidth > 0;
+    }, null, { timeout: 5000 });
+    await page.waitForTimeout(120);
+    const afterFlip = await page.evaluate(() => ({ src: document.getElementById('remote-img').getAttribute('src'), visible: document.getElementById('remote-img').checkVisibility() }));
+    assert.ok(afterFlip.src.includes('/remote.svg'), '翻到第 2 屏后应使用 remote 地址');
+    assert.equal(afterFlip.visible, true);
+    assert.ok(remoteRequests >= 1, '必须真实请求 /remote.svg');
+    assert.equal(fallbackRequests, 0, '不得锁死在 fallback');
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+});
+
+test('P2-4 fitMenu 表单避让：输入框在下方与短视口上方两种布局均零相交', { skip: skipWithoutPlaywright(), timeout: 120000 }, async () => {
+  const css = navFixture().built.files['css/styles.css'];
+  const baseConfig = { language: 'zh-CN', actions: { 'menu-toggle': { type: 'toggle-menu', targets: ['menu-panel'] } }, components: {}, links: {}, languageUrls: {}, social: {}, bindings: {} };
+  const buildForm = ({ inputTop, triggerTop, viewportLabel }) => '<!doctype html><html><head><meta charset="utf-8"><style>' + css
+    + 'body{margin:0}#form{position:absolute;left:20px;top:0;width:400px;height:100vh}'
+    + '#below-input{position:absolute;left:20px;top:' + inputTop + 'px;width:240px;height:40px;font-size:16px}'
+    + '.menu-toggle{position:absolute;left:20px;top:' + triggerTop + 'px;width:240px;height:36px;background:#eee;pointer-events:auto}'
+    + '#menu-panel{--menu-height:220px;--menu-width:240px;width:240px}#menu-panel .opt{height:40px;background:#ddd}'
+    + '</style></head><body><div data-device="pc"><form id="form">'
+    + '<input id="below-input" type="text">'
+    + '<button id="menu-toggle" class="menu-toggle" type="button" data-action aria-expanded="false" aria-controls="menu-panel">toggle</button>'
+    + '<div id="menu-panel" class="menu-panel" data-overlay data-menu data-dismiss-outside hidden inert tabindex="-1">'
+    + Array.from({ length: 6 }, (_, index) => '<div class="opt">opt' + index + '</div>').join('')
+    + '</div></form></div><script>window.OnePageConfig=' + JSON.stringify(baseConfig) + ';(' + runtime.toString() + ')();</script></body></html>';
+  const { browser } = await launchChromium();
+  try {
+    // 下方输入框：触发器 y=20..56，输入框 y=160..200，菜单自然高 220 > 净空间，应停在输入框上方
+    const pageDown = await browser.newPage({ viewport: { width: 600, height: 700 }, reducedMotion: 'reduce' });
+    await pageDown.setContent(buildForm({ inputTop: 160, triggerTop: 20 }));
+    await pageDown.waitForFunction(() => document.documentElement.classList.contains('is-enhanced'));
+    await pageDown.locator('#menu-toggle').click();
+    await pageDown.waitForTimeout(80);
+    const downFacts = await pageDown.evaluate(() => {
+      const panel = document.getElementById('menu-panel').getBoundingClientRect();
+      const input = document.getElementById('below-input').getBoundingClientRect();
+      const trigger = document.getElementById('menu-toggle').getBoundingClientRect();
+      const overlap = !(panel.right <= input.left || panel.left >= input.right || panel.bottom <= input.top || panel.top >= input.bottom);
+      return { overlap, panel: panel.toJSON(), input: input.toJSON(), trigger: trigger.toJSON() };
+    });
+    assert.equal(downFacts.overlap, false, '下方输入框布局：菜单不得与输入框相交：' + JSON.stringify(downFacts));
+    assert.ok(downFacts.panel.height > 0 && downFacts.panel.top >= downFacts.trigger.bottom - 0.5, JSON.stringify(downFacts));
+    assert.ok(downFacts.panel.bottom <= downFacts.input.top + 0.5, JSON.stringify(downFacts));
+    await pageDown.close();
+
+    // 上方输入框 + 短视口：输入框 y=10..50，触发器 y=130..166，视口高 220，下方仅 54px、上方净 80px，应向上展开且不碰输入框
+    const pageUp = await browser.newPage({ viewport: { width: 600, height: 220 }, reducedMotion: 'reduce' });
+    await pageUp.setContent(buildForm({ inputTop: 10, triggerTop: 130 }));
+    await pageUp.waitForFunction(() => document.documentElement.classList.contains('is-enhanced'));
+    await pageUp.locator('#menu-toggle').click();
+    await pageUp.waitForTimeout(80);
+    const upFacts = await pageUp.evaluate(() => {
+      const panel = document.getElementById('menu-panel').getBoundingClientRect();
+      const input = document.getElementById('below-input').getBoundingClientRect();
+      const trigger = document.getElementById('menu-toggle').getBoundingClientRect();
+      const overlap = !(panel.right <= input.left || panel.left >= input.right || panel.bottom <= input.top || panel.top >= input.bottom);
+      return { overlap, panel: panel.toJSON(), input: input.toJSON(), trigger: trigger.toJSON() };
+    });
+    assert.equal(upFacts.overlap, false, '上方输入框短视口布局：菜单不得与输入框相交：' + JSON.stringify(upFacts));
+    assert.ok(upFacts.panel.height > 0, JSON.stringify(upFacts));
+    assert.ok(upFacts.panel.bottom <= upFacts.trigger.top + 0.5, '应向上展开停在触发器上方：' + JSON.stringify(upFacts));
+    assert.ok(upFacts.panel.top >= upFacts.input.bottom - 0.5, '菜单不得覆盖上方输入框：' + JSON.stringify(upFacts));
+    await pageUp.close();
   } finally {
     await browser.close();
   }

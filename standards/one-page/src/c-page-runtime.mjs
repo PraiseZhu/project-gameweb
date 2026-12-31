@@ -413,14 +413,47 @@ export function runtime() {
     });
     const avoidOverlap = !topShiftRaw && !menu.hasAttribute('data-menu-overlap')
       && (containerInputs.length > 0 || nearbyInput);
-    const downStart = Math.max(top, avoidOverlap ? triggerBox.bottom : triggerBox.top + topShift);
-    const aboveEdge = avoidOverlap ? triggerBox.top : triggerBox.bottom;
-    const below = Math.max(0, bottom - downStart);
-    const above = Math.max(0, aboveEdge - top);
     const natural = Number.isFinite(design) && design > 0 ? design : menu.scrollHeight;
-    const upward = natural > below && above > below;
-    const space = upward ? above : below;
-    const start = upward ? aboveEdge - Math.min(natural, space) : downStart;
+    let upward;
+    let space;
+    let start;
+    if (avoidOverlap) {
+      const menuRect = menu.getBoundingClientRect();
+      const menuLeft = menuRect.width > 0 ? menuRect.left : (menu.offsetParent?.getBoundingClientRect().left ?? triggerBox.left);
+      const menuWidth = resolveCssLength(current.getPropertyValue('--menu-width'), 'width');
+      const menuRight = menuLeft + (Number.isFinite(menuWidth) && menuWidth > 0 ? menuWidth : (menuRect.width || triggerBox.width));
+      const inputCandidates = [...new Set([
+        ...(formContainer ? [...formContainer.querySelectorAll('input,textarea,select')] : []),
+        ...siblingInputs,
+      ])].filter((input) => input !== menu && input !== opener && !menu.contains(input));
+      const visibleInputBoxes = inputCandidates.map((input) => {
+        if (input.closest('[hidden],[inert]')) return null;
+        const style = getComputedStyle(input);
+        if (style.display === 'none' || style.visibility === 'hidden') return null;
+        const box = input.getBoundingClientRect();
+        if (!(box.width > 0 && box.height > 0)) return null;
+        if (box.right <= menuLeft || box.left >= menuRight) return null;
+        return box;
+      }).filter(Boolean);
+      const belowBoxes = visibleInputBoxes.filter((box) => box.top >= triggerBox.bottom - 0.5);
+      const aboveBoxes = visibleInputBoxes.filter((box) => box.bottom <= triggerBox.top + 0.5);
+      const belowLimit = belowBoxes.length ? Math.min(bottom, ...belowBoxes.map((box) => box.top)) : bottom;
+      const aboveLimit = aboveBoxes.length ? Math.max(top, ...aboveBoxes.map((box) => box.bottom)) : top;
+      const belowClear = Math.max(0, belowLimit - triggerBox.bottom);
+      const aboveClear = Math.max(0, triggerBox.top - aboveLimit);
+      if (belowClear >= natural) upward = false;
+      else if (aboveClear >= natural) upward = true;
+      else upward = aboveClear > belowClear;
+      space = Math.max(0, upward ? aboveClear : belowClear);
+      start = upward ? triggerBox.top - Math.min(natural, space) : triggerBox.bottom;
+    } else {
+      const downStart = Math.max(top, triggerBox.top + topShift);
+      const below = Math.max(0, bottom - downStart);
+      const above = Math.max(0, triggerBox.bottom - top);
+      upward = natural > below && above > below;
+      space = upward ? above : below;
+      start = upward ? triggerBox.bottom - Math.min(natural, space) : downStart;
+    }
     menu.style.setProperty('--menu-space', space + 'px');
     menu.style.setProperty('--menu-offset', start - containingTop + 'px');
     const sideHost = opener.closest('[data-viewport-side]');
@@ -975,7 +1008,7 @@ export function runtime() {
     const faces = [...node.children].filter((child) => child.hasAttribute('data-variant-value'));
     if (!faces.some((child) => child.dataset.variantValue === value)) return;
     node.dataset.state = value;
-    if (value === 'disable' || value === 'disabled') node.setAttribute('aria-disabled', 'true');
+    if (/^disabl(?:e|ed)$/i.test(String(value ?? ''))) node.setAttribute('aria-disabled', 'true');
     else node.removeAttribute('aria-disabled');
     for (const child of faces) hide(child, child.dataset.variantValue !== value);
     if (loadImages && visible(node)) images(node);
@@ -1713,7 +1746,7 @@ export function runtime() {
     if (root.dataset.persistentPredecoded === 'true') return;
     const idle = window.requestIdleCallback ?? ((work) => setTimeout(() => work({ timeRemaining: () => 16, didTimeout: true }), 80));
     const selector = '[data-fixed] img, [data-viewport-rail] img, [data-viewport-side] img, [data-intro-nav] img, [data-nav-control] img';
-    const queue = [...new Set(query(selector, device))];
+    const queue = [...new Set(query(selector, device))].filter((image) => !image.hasAttribute('data-remote-src') && !image.dataset.remoteSrc);
     if (!queue.length) { root.dataset.persistentPredecoded = 'true'; return; }
     const pending = [];
     const runBatch = (deadline) => {
@@ -1737,6 +1770,10 @@ export function runtime() {
   else window.addEventListener('load', () => predecodePersistentImages(), { once: true });
   root.classList.remove('no-js');
   root.classList.add('is-enhanced');
+  for (const stateNode of query('[data-state]', device)) {
+    if (/^disabl(?:e|ed)$/i.test(String(stateNode.dataset.state ?? ''))) stateNode.setAttribute('aria-disabled', 'true');
+    else stateNode.removeAttribute('aria-disabled');
+  }
   align();
   // QA / 审计入口闸门（复审收口）：以下事件全部是 QA 壳与 C3 审计的驱动口，
   // 不属于产品交互。正式产品页（顶层打开、URL 不带 qa 参数）加载后 dispatch

@@ -5,7 +5,8 @@
 const STATE_TOKENS = [
   '[data-nav-control]', '[data-menu]', '[data-tab-group]', '[data-state',
   '[data-overlay]', '[data-menu-open', '[aria-current', '[aria-selected',
-  '[aria-expanded', '[data-selected-art]',
+  '[aria-expanded', '[data-selected-art]', '[data-variant-value',
+  '[data-modal-stack', '[data-modal-parent',
 ];
 
 function splitSelectorList(prelude) {
@@ -118,7 +119,7 @@ function isBrittleStateSelector(selector) {
   if (!hasTopLevelChildCombinator(selector)) return false;
   if (!STATE_TOKENS.some((token) => selector.includes(token))) return false;
   // 弹窗关闭按钮的定位规则允许直接子代几何（Wave 1-B B3 / SC-D2 保留）。
-  if (/\.overlay\s*>\s*\[data-dialog-close\]/.test(selector)) return false;
+  if (/^\.overlay\s*>\s*\[data-dialog-close\]$/.test(selector.trim())) return false;
   return true;
 }
 
