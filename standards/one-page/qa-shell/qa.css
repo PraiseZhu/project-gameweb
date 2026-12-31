@@ -1112,6 +1112,7 @@ input[type="range"] { width: 116px; accent-color: var(--acc); }
   overflow-wrap: anywhere;
 }
 #locale-guide button:hover { background: var(--l5); }
+#locale-guide details[data-guide-category="pendingReviews"] summary { color: var(--warn, #f5a524); font-weight: 700; }
 
 /* 底部状态栏：正常态轻量化，错误/直开态保持 P1-17 全宽多行高可读规则 */
 .qa-foot {

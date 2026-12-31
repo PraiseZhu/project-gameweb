@@ -4,6 +4,34 @@ import { attachImageEditor, mountCanvasEdit } from './qa-visual.mjs';
 import { activeOverlayIn, currentScreen, frameState, openOverlaysIn, restoreFrame, restoreScreen } from './locale-switcher.mjs';
 import { showGuide } from './multilang-guide.mjs';
 
+const PENDING_REVIEW_STYLE_ID = 'qa-pending-review-highlight';
+const PENDING_REVIEW_CSS = '[data-copy-review="pending"]{outline:3px dashed #f5a524 !important;outline-offset:3px !important;box-shadow:0 0 0 3px rgba(245,165,36,.25) !important;}';
+
+/** gw #11：仅向 QA 预览 iframe 注入/移除待审译文橙色虚线高亮，不改冻结产物 HTML/CSS。 */
+export function clearPendingReviewHighlight(doc) {
+  if (!doc) return false;
+  const style = typeof doc.getElementById === 'function' ? doc.getElementById(PENDING_REVIEW_STYLE_ID) : null;
+  if (!style) return false;
+  if (typeof style.remove === 'function') style.remove();
+  else style.parentNode?.removeChild?.(style);
+  return true;
+}
+
+export function syncPendingReviewHighlight(doc) {
+  if (!doc) return false;
+  const pending = typeof doc.querySelector === 'function' ? doc.querySelector('[data-copy-review="pending"]') : null;
+  if (!pending) {
+    clearPendingReviewHighlight(doc);
+    return false;
+  }
+  if (typeof doc.getElementById !== 'function' || doc.getElementById(PENDING_REVIEW_STYLE_ID)) return true;
+  const style = doc.createElement('style');
+  style.id = PENDING_REVIEW_STYLE_ID;
+  style.textContent = PENDING_REVIEW_CSS;
+  (doc.head ?? doc.documentElement).appendChild(style);
+  return true;
+}
+
 export function qaFitScale(availW, availH, viewW, viewH, fit = true) {
   if (!fit) return 1;
   if (!(availW > 1) || !(availH > 1) || !(viewW > 0) || !(viewH > 0)) return null;
@@ -1144,6 +1172,8 @@ export function bootQaChrome(config, presets) {
     setPicking(false);
     const snapshot = authoritativeSnapshot(destination.snapshot);
     const targetUrl = productUrl();
+    clearPendingReviewHighlight(frame.contentDocument);
+    if (comparison) clearPendingReviewHighlight(comparison.peer.contentDocument);
     const previousDocument = frame.contentDocument;
     pending = { ...destination, snapshot, language:config.languages ? languages.value : config.language,
       generation, url:targetUrl, previousDocument, navigating:false };
@@ -1275,9 +1305,12 @@ export function bootQaChrome(config, presets) {
       if (fallback) fields.status.textContent += ' · 目标屏不可见，已回落至第 ' + fallback + ' 屏';
       if (invalidShareHash && generation === 1) fields.status.textContent += ' · 分享参数无效，已使用默认视图';
       lastSnapshot = frameState(frame) ?? lastSnapshot;
+      syncPendingReviewHighlight(frame.contentDocument);
+      if (comparison) syncPendingReviewHighlight(comparison.peer.contentDocument);
       setLocaleState('ready');
     } catch (error) {
       if (stale()) return;
+      clearPendingReviewHighlight(frame.contentDocument);
       frame.style.visibility = 'hidden';
       fields.status.textContent = error.message;
       setLocaleState('error');

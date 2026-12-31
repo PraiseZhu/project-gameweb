@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 
 // 发布共享模板时同步更新版本及两个入口的模板快照。
-export const SHELL_VERSION = '1.0.1';
+export const SHELL_VERSION = '1.0.2';
 const shared = ['qa-chrome.mjs','qa-comments.mjs','qa-debug.mjs','qa-visual.mjs','qa-devices.json','qa.css','qa-icon.svg','locale-switcher.mjs','multilang-guide.mjs','qa-waivers.mjs'];
 // 首访性能（xdsite-first-load）：entry 已知时把产品 iframe 的初始 src 直接写进壳 HTML，
 // 并预取 config.json——产品不再等壳 JS + 配置 + 设备列表的串行链跑完才开始加载。
