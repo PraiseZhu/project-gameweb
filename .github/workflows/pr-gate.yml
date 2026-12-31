@@ -50,14 +50,9 @@ jobs:
         run: node --test .github/scripts/frozen-project-skills-gate.test.mjs
 
       - name: Check frozen project-specific skills
-        id: freeze_gate
-        continue-on-error: true
         env:
           FREEZE_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-        run: |
-          set +e
-          node .github/scripts/frozen-project-skills-gate.mjs --base "$FREEZE_BASE_SHA" --head HEAD --summary "$GITHUB_STEP_SUMMARY"
-          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+        run: node .github/scripts/frozen-project-skills-gate.mjs --base "$FREEZE_BASE_SHA" --head HEAD --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Run nightly health on this PR
         id: health
@@ -110,10 +105,9 @@ jobs:
         run: |
           node .github/scripts/pr-gate-summary.mjs \
             --log health.log \
-            --exit-code "${{ needs.content-protection.result == 'success' && steps.freeze_gate.outputs.exit_code == '0' && steps.health.outputs.exit_code || 1 }}" \
+            --exit-code "${{ needs.content-protection.result == 'success' && steps.health.outputs.exit_code || 1 }}" \
             --summary "$GITHUB_STEP_SUMMARY"
           echo "页面内容保护：${{ needs.content-protection.result }}。详见 content-protection/browser。" >> "$GITHUB_STEP_SUMMARY"
-          echo "旧项目 skill 冻结门禁：exit=${{ steps.freeze_gate.outputs.exit_code || 'missing' }}。" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Fail job when health or summary failed
         if: always()
@@ -121,13 +115,8 @@ jobs:
           health="${{ steps.health.outputs.exit_code }}"
           summary="${{ steps.summary.outcome }}"
           protection="${{ needs.content-protection.result }}"
-          freeze="${{ steps.freeze_gate.outputs.exit_code }}"
           if [ "$protection" != "success" ]; then
             echo "页面内容保护未通过（result=$protection），不能判 PR 通过。"
-            exit 1
-          fi
-          if [ -z "$freeze" ] || [ "$freeze" != "0" ]; then
-            echo "已冻结的原项目 skill 被修改或冻结门禁未能执行（exit ${freeze:-missing}）。禁止修改 skills/torchlight-web/、skills/yise-web-ui/、skills/ews-web/；未来统一以 standards/one-page/ 为主要输出流程。"
             exit 1
           fi
           if [ "$summary" != "success" ]; then

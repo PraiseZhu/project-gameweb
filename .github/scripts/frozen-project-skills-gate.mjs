@@ -142,14 +142,24 @@ function diffPaths(base, head, cwd) {
 function workingTreePaths(cwd) {
   const paths = [];
   const staged = runGit(['diff', '--cached', '--name-status', '-M', '-z', 'HEAD'], { cwd, encoding: 'buffer' });
-  if (staged.status === 0) paths.push(...parseChangedPathsFromDiffZ(staged.stdout ?? ''));
-  const unstaged = runGit(['diff', '--name-status', '-M', '-z'], { cwd, encoding: 'buffer' });
-  if (unstaged.status === 0) paths.push(...parseChangedPathsFromDiffZ(unstaged.stdout ?? ''));
-  const untracked = runGit(['ls-files', '--others', '--exclude-standard', '-z'], { cwd, encoding: 'buffer' });
-  if (untracked.status === 0) {
-    const raw = untracked.stdout ? untracked.stdout.toString('utf8') : '';
-    for (const p of raw.split('\0')) if (p) paths.push(p);
+  if (staged.status !== 0) {
+    const stderr = staged.stderr ? staged.stderr.toString('utf8').trim() : '';
+    throw new Error(`git diff --cached 失败（working-tree）：${stderr || '未知错误'}`);
   }
+  paths.push(...parseChangedPathsFromDiffZ(staged.stdout ?? ''));
+  const unstaged = runGit(['diff', '--name-status', '-M', '-z'], { cwd, encoding: 'buffer' });
+  if (unstaged.status !== 0) {
+    const stderr = unstaged.stderr ? unstaged.stderr.toString('utf8').trim() : '';
+    throw new Error(`git diff 失败（working-tree）：${stderr || '未知错误'}`);
+  }
+  paths.push(...parseChangedPathsFromDiffZ(unstaged.stdout ?? ''));
+  const untracked = runGit(['ls-files', '--others', '--exclude-standard', '-z'], { cwd, encoding: 'buffer' });
+  if (untracked.status !== 0) {
+    const stderr = untracked.stderr ? untracked.stderr.toString('utf8').trim() : '';
+    throw new Error(`git ls-files 失败（working-tree）：${stderr || '未知错误'}`);
+  }
+  const raw = untracked.stdout ? untracked.stdout.toString('utf8') : '';
+  for (const p of raw.split('\0')) if (p) paths.push(p);
   return paths;
 }
 

@@ -171,22 +171,24 @@ test('test 4: real git repo positive and negative CLI runs with summary', () => 
   });
 });
 
-test('test 5: pr-gate workflow wires frozen gate tests, script and failing exit check', () => {
+test('test 5: pr-gate workflow wires frozen gate tests, direct failing freeze step and original protection steps', () => {
   const yml = readFileSync(YAML, 'utf8');
+  assert.match(yml, /Run frozen project-skills gate tests/);
   assert.match(yml, /frozen-project-skills-gate\.test\.mjs/);
   assert.match(yml, /frozen-project-skills-gate\.mjs/);
-  assert.match(yml, /id:\s*freeze_gate/);
-  assert.match(yml, /steps\.freeze_gate\.outputs\.exit_code/);
-  assert.match(yml, /已冻结的原项目 skill/);
+  assert.match(yml, /name: Write PR summary/);
+  assert.match(yml, /name: Fail job when health or summary failed/);
+  assert.match(yml, /name: Check frozen project-specific skills/);
   assert.match(yml, /fetch-depth:\s*0/);
   assert.match(yml, /FREEZE_BASE_SHA:\s*\$\{\{ github\.event\.pull_request\.base\.sha \|\| github\.event\.merge_group\.base_sha \}\}/);
-  assert.match(yml, /--base "\$FREEZE_BASE_SHA"/);
-  const summaryStart = yml.indexOf('name: Write PR summary');
-  const failStart = yml.indexOf('name: Fail job when health or summary failed');
-  assert.ok(summaryStart >= 0 && failStart > summaryStart, 'workflow step order must keep Write PR summary before fail step');
-  const summaryStep = yml.slice(summaryStart, failStart);
-  assert.doesNotMatch(summaryStep, /set \+e/);
-  assert.match(summaryStep, /old|--exit-code/);
+  assert.match(yml, /--base "\$FREEZE_BASE_SHA" --head HEAD --summary "\$GITHUB_STEP_SUMMARY"/);
+  const freezeStart = yml.indexOf('name: Check frozen project-specific skills');
+  const healthStart = yml.indexOf('name: Run nightly health on this PR');
+  assert.ok(freezeStart >= 0 && healthStart > freezeStart, 'freeze step must stay before nightly health step');
+  const freezeStep = yml.slice(freezeStart, healthStart);
+  assert.doesNotMatch(freezeStep, /continue-on-error:\s*true/);
+  assert.doesNotMatch(freezeStep, /set \+e/);
+  assert.doesNotMatch(freezeStep, /exit_code/);
 });
 
 test('test 6: empty explicit --files/--file fails closed instead of falling back to git diff', () => {
@@ -212,5 +214,31 @@ test('test 7: fail-closed writes failure notice into --summary when provided', (
     assert.match(md, /原项目 skill 冻结不再使用/);
     assert.match(md, /fail-closed/);
     assert.match(md, /refs\/heads\/no-such-base/);
+  });
+});
+
+test('test 8: --working-tree fails closed with exit 2 when git enumeration fails', () => {
+  withIsoDir('gate-working-tree-', (dir) => {
+    makeGitRepo(dir);
+    writeFileSync(join(dir, 'CLAUDE.md'), 'base\n');
+    git(dir, ['add', '-A']);
+    git(dir, ['commit', '-q', '-m', 'base']);
+    const baseSha = git(dir, ['rev-parse', 'HEAD']);
+    const brokenIndex = join(dir, 'broken-index');
+    writeFileSync(brokenIndex, 'not a git index\n');
+    const res = spawnSync(
+      process.execPath,
+      [SCRIPT, '--base', baseSha, '--head', 'HEAD', '--working-tree'],
+      {
+        cwd: dir,
+        encoding: 'utf8',
+        env: { ...process.env, GIT_INDEX_FILE: brokenIndex, GIT_OPTIONAL_LOCKS: '0' },
+      },
+    );
+    assert.notEqual(res.status, 0, `expected non-zero, got ${res.status}: ${res.stdout}${res.stderr}`);
+    assert.equal(res.status, 2, `expected exit 2: ${res.stdout}${res.stderr}`);
+    assert.match(res.stderr, /fail-closed/);
+    assert.match(res.stderr, /git /);
+    assert.doesNotMatch(`${res.stdout}${res.stderr}`, /冻结门禁通过/);
   });
 });
