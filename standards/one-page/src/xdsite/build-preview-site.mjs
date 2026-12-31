@@ -49,7 +49,7 @@ export function previewShellFiles(config,samples) {
     ...config,
     ...normalizePreviewCommentConfig(config),
   } : config;
-  const files = shellFiles({remote:true,entry:normalizedConfig?.entry});
+  const files = shellFiles({remote:true,entry:normalizedConfig?.entry,pageId:normalizedConfig?.reviewShellVersion && normalizedConfig.commentPageId});
   files.set('config.json',json(normalizedConfig));
   files.set('samples.json',json(samples));
   return files;
@@ -642,7 +642,7 @@ function verifyRoundNonProductFiles(roundDir, manifest, roundFiles, options = {}
     config.commentApi === expectedComments.commentApi && config.commentPageId === expectedComments.commentPageId,
     '部署轮次 QA 预览壳 commentApi 或 commentPageId 与确定性配置不符；必须重新验收',
   );
-  const expectedStaticShell = shellFiles({ remote: true, entry: config.entry });
+  const expectedStaticShell = shellFiles({ remote: true, entry: config.entry, pageId: config.reviewShellVersion && config.commentPageId });
   const expectedQaNames = [...expectedStaticShell.keys(), 'config.json', 'samples.json'].sort();
   need(
     equal(qaNames, expectedQaNames),

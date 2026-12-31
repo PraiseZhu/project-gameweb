@@ -260,13 +260,7 @@ const hiddenQaFiles = new Set(['samples.json']);
 
 // 缓存口径（issue #253-perf / xdsite-first-load）：同事第一次打开链接就要快，回访更要秒开。
 // - 内容哈希文件名的产物资产（pc-<sha64>.webp 等）：内容永不变，immutable 一年，回访零请求。
-// - QA 壳文件：每次部署是整包替换、同站同路径不会换内容，同样 immutable——
-//   壳自身的 mjs 依赖链（5+ 个串行 import）在回访时整个不再走网络。
-// - 其余产品路径（html/css/js/config）：no-cache + 透传 ASSETS ETag，回访按 304 重验证，
-//   一个 RTT 换正确性，不再全量重下。
-// 注意：immutable 依赖「同 URL 内容永不变」。xd-sites 静态资产按内容寻址（etags 随内容变），
-// 但 URL 路径不变——若极端情况下平台原地覆盖同路径内容，immutable 会延后生效到 max-age 结束。
-// 部署以整轮替换为约定（xdsite-manifest 指纹绑定全部文件 SHA），接受这个前提。
+// QA 入口和资源会随轮次替换，旧路径也必须重新验证。
 const IMMUTABLE = 'public, max-age=31536000, immutable';
 const hashedAssetName = (path) => /^assets\/(?:pc|mobile)-[a-f0-9]{64}\.webp$/.test(path);
 function cacheable(response, control) {
@@ -814,14 +808,17 @@ export function createWorker({ getSdk = async () => defaultWorkerSdk() } = {}) {
       if (url.pathname === '/') return Response.redirect(new URL(qa + url.search,url),302);
       const asset = (path, method = request.method) => env.ASSETS.fetch(new Request(new URL(path,url),{ method,headers:request.headers }));
       if (url.pathname.startsWith(qa)) {
-        const name = url.pathname.slice(qa.length);
+        const relative = url.pathname.slice(qa.length);
+        const scoped = /^v\d+\.\d+\.\d+-onepage-[a-f0-9]{24}-r[1-9]\d*\/([\w.-]+)$/.exec(relative);
+        const name = scoped ? scoped[1] : relative;
+        if (scoped && name === 'index.html') return new Response(null,{ status:404 });
         if (!qaFiles.has(name) || hiddenQaFiles.has(name)) return new Response(null,{ status:404 });
-        const upstream = await asset(url.pathname === qa ? qa + 'index.html' : url.pathname);
+        const upstream = await asset(qa + (name || 'index.html'));
         const response = new Response(upstream.body,upstream);
         response.headers.set('Content-Security-Policy',"default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'");
         response.headers.set('X-Content-Type-Options','nosniff');
         response.headers.set('Referrer-Policy','no-referrer');
-        if (upstream.ok) response.headers.set('Cache-Control', IMMUTABLE);
+        response.headers.set('Cache-Control', 'no-cache');
         return response;
       }
       const route = /^\/product\/(real|sample-(0|[1-9]\d*)|debug)\/(.+)$/.exec(url.pathname);
