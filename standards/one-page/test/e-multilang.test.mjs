@@ -603,6 +603,13 @@ test('H Chromium：单语穿过 B2 首次商用和 xdsite 评论关口后冻结'
     const target = {siteId:'synthetic-single',slug:'synthetic-single',url:'https://synthetic-single.workers.xd.team/',
       project:manifest.binding.project,exposure:'internal',accessMode:'org',acl:[]};
     attach(stages.xdsite,'target',{schema:'onepage-xdsite-project-target/v1',...target});
+    attach(stages.xdsite,'siteLock',{schema:'onepage-xdsite-site-lock/v1',...target});
+    let offline = true;
+    fixture.xdsite = { fetchImpl:async url => {
+      const path = new URL(url).pathname;
+      if (path === '/api/qa-comments') return offline ? new Response(null,{status:503}) : Response.json({durable:true,comments:[]});
+      return new Response(path.endsWith('.json') ? '{}' : '<html>preview</html>');
+    } };
     attach(stages.xdsite,'live',{schema:'onepage-xdsite-plugin-readback/v1',...target,deploymentId:null});
     attach(stages.xdsite,'deployConfirmation',{schema:'onepage-xdsite-deploy-confirmation/v1',target,manifestSha256,previousDeploymentId:null,basis});
     const planned = await run();
@@ -615,11 +622,15 @@ test('H Chromium：单语穿过 B2 首次商用和 xdsite 评论关口后冻结'
     stages.xdsite.batches = [write('comments',{schema:'onepage-xdsite-comments/v1',version:manifest.round,fingerprint:manifest.fingerprint,comments:[comment]})];
     const triage = await run();
     assert.equal(triage.group,4);
+    assert.equal(triage.delivery.commentRead,'failed');
+    offline = false;
     assert.equal(triage.details.comments[0].route,'manual');
     assert.ok(!state().receipts.some(({step}) => step === 'xdsite' || step === 'G'));
     stages.xdsite.decisions = write('comment-confirmation',{wording:{kind:'base-language',basis}});
     const finalReview = await run();
     assert.equal(finalReview.group,4);
+    assert.equal(finalReview.delivery.commentRead,'passed');
+    assert.deepEqual(state().previewChecks.map(row => row.commentRead),['failed','passed']);
     assert.deepEqual(finalReview.details,{manifestSha256});
     attach(stages.xdsite,'confirmation',{schema:'onepage-xdsite-stakeholder-dialogue/v1',stakeholder:actor,basis,
       fingerprint:manifest.fingerprint,manifestSha256,receiptSha256:stages.xdsite.receiptSha256,previewUrl:plan.previewUrl});

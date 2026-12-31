@@ -15,7 +15,7 @@ import { approve } from '../d-accept.mjs';
 import { runPCompress } from '../p-compress/p-compress.mjs';
 import { runEBuild } from '../e-multilang/e-build.mjs';
 import { approveF } from '../f-accept.mjs';
-import { approveXdsite } from '../xdsite/xdsite-record.mjs';
+import { approveXdsite, reviewPreview } from '../xdsite/xdsite-record.mjs';
 import { buildPreviewSite, inspectRound, inspectSiteSource, json, plainPath } from '../xdsite/build-preview-site.mjs';
 import { boundJson, deploymentPlan } from '../xdsite/deploy-xdsite.mjs';
 import { triageComments } from '../xdsite/comment-triage.mjs';
@@ -163,6 +163,10 @@ export async function runAutoOnePage(input,local = {},{reconcileOnly = false} = 
         : {status:'reconciled',reason:'没有待接回的发布记录'};
     }
     need(!state.inFlight || active[position + 1] === state.inFlight.step,'中断阶段与最新断点不一致');
+    const withDelivery = result => {
+      const delivery = state.previewChecks?.at(-1);
+      return delivery && verified.has('xdsite') ? { ...result,delivery } : result;
+    };
     const get = (step) => verified.get(step).entry;
     const path = (step) => get(step).path;
     const ver = (step) => get(step).version;
@@ -271,13 +275,17 @@ export async function runAutoOnePage(input,local = {},{reconcileOnly = false} = 
         if (!opts.deployConfirmation || !opts.deployConfirmationSha256) return pause(4,step,state.preview);
         const publishedPlan = deploymentPlan({ ...deploy,confirmation:opts.deployConfirmation,confirmationSha256:opts.deployConfirmationSha256 });
         if (!opts.receipt || !opts.receiptSha256) return pause(4,step,publishedPlan);
+        const delivery = await reviewPreview(publishedPlan.plan,deploy,local.xdsite);
+        (state.previewChecks ??= []).push(delivery);
+        persist();
+        if (!delivery.previewAllowed) return {status:'stopped',step,delivery,reason:delivery.message};
         if (opts.batches?.length) {
           const batches = opts.batches.map(item => boundJson(plainPath(item.path),item.sha256).value);
           const decisions = opts.decisions ? boundJson(plainPath(opts.decisions.path),opts.decisions.sha256).value : {};
           const triage = triageComments({round:inspectRound(deploy.roundDir,verified.has('P') ? {pRecord:dirname(path('P')),pVersion:ver('P')} : {}),batches,decisions});
-          if (!opts.decisions || triage.comments.some(item => item.route === 'manual')) return pause(4,step,triage);
+          if (!opts.decisions || triage.comments.some(item => item.route === 'manual')) return { ...pause(4,step,triage),delivery };
         }
-        if (!opts.confirmation || !opts.confirmationSha256) return pause(4,step,{manifestSha256:deploy.manifestSha256});
+        if (!opts.confirmation || !opts.confirmationSha256) return {delivery,...pause(4,step,{manifestSha256:deploy.manifestSha256})};
         begin(step);
         result = approveXdsite(deploy);
       } else if (step === 'G') {
@@ -287,11 +295,11 @@ export async function runAutoOnePage(input,local = {},{reconcileOnly = false} = 
           sizeConfirmationSha256:opts.sizeConfirmationSha256};
         begin(step);
         result = await runGPackage({ ...opts,...context });
-        if (result.status === 'needs-input') return settle(pause(5,step,result));
+        if (result.status === 'needs-input') return withDelivery(settle(pause(5,step,result)));
       } else if (step === 'H') {
         context = {...get('G').context,gRecord:path('G'),gVersion:ver('G'),slug:opts.slug,version:opts.version,
           confirmationSha256:opts.confirmationSha256};
-        if (!opts.confirmation || !opts.confirmationSha256) return pause(5,step,{gVersion:ver('G'),gDigest:verified.get('G').record.output.digest});
+        if (!opts.confirmation || !opts.confirmationSha256) return withDelivery(pause(5,step,{gVersion:ver('G'),gDigest:verified.get('G').record.output.digest}));
         const freeze = { ...opts,...context };
         const binding = sha256Hex(freeze);
         const resume = state.inFlight?.step === 'H';
@@ -302,7 +310,7 @@ export async function runAutoOnePage(input,local = {},{reconcileOnly = false} = 
       if (!passed(result)) return settle({status:'stopped',step,result});
       remember(step,result.stagePath ?? result.record,context);
     }
-    return {status:'pass',record:path('H'),version:ver('H')};
+    return withDelivery({status:'pass',record:path('H'),version:ver('H')});
   } finally { try { lock.cleanup(); } finally { lock.release(); } }
 }
 
