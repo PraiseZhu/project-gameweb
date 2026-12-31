@@ -3,7 +3,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { allNodesOf } from '../../../figma-naming/tool/src/inventory.mjs';
 import { endFile, PACK_FILES } from '../handoff-check.mjs';
-import { auditCopy, checkedLocale, translationIndex } from './locale-copy-audit.mjs';
+import { auditCopy, checkedLocale, isPendingReviewRow, translationIndex } from './locale-copy-audit.mjs';
 import { extractAtomicTokenRanges, normalizeEnglishQuotesText } from './locale-typography.mjs';
 import { missingGlyphs } from '../cmap.mjs';
 import { localeSelector, readLocaleLocks, boxCeiling } from './locale-css-fit.mjs';
@@ -176,7 +176,7 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     rules.add('@font-face{font-family:' + family + ';src:url("' + file + '") format("' + formatName(resource.format) + '");font-weight:' + fontWeightDescriptor(weight, resource.axes?.wght ?? wghtAxis) + ';font-display:swap}');
     return family;
   };
-  const lists = { missingTranslations:[], missingImages:[], translationWarnings:[], adjustments:[], variantHidden:[] };
+  const lists = { missingTranslations:[], missingImages:[], translationWarnings:[], adjustments:[], variantHidden:[], pendingReviews:[] };
   // 原则 A（2026-12-15 用户）：变体里没有的元素在该语言下不存在——隐藏、不需译文、
   // 不计缺译文。结构性存在按 variantNodePresence（名字|类型|序号路径，TEXT 叶子不按名字）。
   const variantPresenceCache = new Map();
@@ -415,6 +415,8 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
     const untranslated = audited.untranslated && !nativeCopy;
     const warnings = audited.warnings;
     if (untranslated) lists.missingTranslations.push(anchor);
+    const pendingReview = isPendingReviewRow(source);
+    if (pendingReview) lists.pendingReviews.push({ ...anchor, sourceVersion: source?.sourceVersion ?? null });
     const selector = localeSelector(tag, trace.domId);
     // 无字体分配的未翻译行回落到第一个覆盖目标语言的 face：保证外语原文字形可渲染，
     // 否则按历史 system-ui 口径渲染成方框（字形核验彻底失真）。有 face 的正常行不受影响。
@@ -594,7 +596,8 @@ export function prepareLocale({ b3, meta, lang, runtimeSource, originalCss, scop
       renderBox: node.renderBox ? { w: node.renderBox.w, h: node.renderBox.h } : null,
       layoutWidth: node.parentBox?.w ?? node.pageBox?.w ?? null,
     };
-    rows.push({ ...anchor, lang, source:trace.text, text: finalText, untranslated, parent:node.parentId,
+    rows.push({ ...anchor, lang, source:trace.text, text: finalText, untranslated,
+      review: pendingReview ? 'pending' : null, ...(pendingReview ? { sourceVersion: source?.sourceVersion ?? null } : {}), parent:node.parentId,
       role:trace.role, box:node.parentBox, fontSize:node.text.fontSize, fontSource:node.text.fontSize,
       ...(targetFont ? { targetFont } : {}), fontGeometry,
       ...(mergedCeiling ? { ceiling:mergedCeiling } : {}), ...(hugCeil ? { hug:hugCeil } : {}),
@@ -820,9 +823,10 @@ export function localeRuntime(source, filterCases) {
 
 export async function localeHtml(page, source, { tag, lang, rows, images, excluded = [], localizedRuntime = false, flexFrames = [] }, baseTag) {
   const preparedRows = rows.map((row) => {
-    if (row?.wrapAtomicTokens !== true) return row;
+    const pendingReview = isPendingReviewRow(row);
+    if (row?.wrapAtomicTokens !== true) return { ...row, pendingReview };
     const normalized = String(row.text ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-    return { ...row, atomicTokenRanges: extractAtomicTokenRanges(normalized) };
+    return { ...row, pendingReview, atomicTokenRanges: extractAtomicTokenRanges(normalized) };
   });
   return page.evaluate(({ source, tag, lang, rows, images, excluded, localizedRuntime, baseTag, flexFrames }) => {
     const doc = new DOMParser().parseFromString(source, 'text/html');
@@ -863,6 +867,7 @@ export async function localeHtml(page, source, { tag, lang, rows, images, exclud
           target.setAttribute('placeholder', normNl(row.text));
           if (target.getAttribute('aria-label') === current) target.setAttribute('aria-label', normNl(row.text));
           if (row.untranslated) node.setAttribute('data-untranslated', '');
+          if (row.pendingReview) node.setAttribute('data-copy-review', 'pending');
           continue;
         }
         const copy = [...target.childNodes].filter((child) => child.nodeType === Node.TEXT_NODE && child.data.trim());
@@ -892,6 +897,7 @@ export async function localeHtml(page, source, { tag, lang, rows, images, exclud
           copy[0].data = normNl(row.text);
         }
         if (row.untranslated) node.setAttribute('data-untranslated', '');
+        if (row.pendingReview) node.setAttribute('data-copy-review', 'pending');
         // <title> 文本经 HTML 空白折叠规则处理（\r\n/\n/\t/连续空格→单个空格），
         // 永远不含换行，不能与 body 文本同一规则比——按折叠后的空白语义比较与写回。
         const collapsed = (value) => normNl(value).replace(/\s+/g, ' ').trim();

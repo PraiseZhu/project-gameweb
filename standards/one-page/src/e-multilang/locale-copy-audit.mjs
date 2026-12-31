@@ -33,13 +33,21 @@ export function auditCopy({ source, translation, font, target, lang = null }) {
   return { text, untranslated:false, warnings };
 }
 
+/** gw #11：临时表未确认译文（confirmed:false 或已标 review=pending）须在预览标记待审。 */
+export function isPendingReviewRow(row) {
+  return Boolean(row) && (row.confirmed === false || row.review === 'pending');
+}
+
 export function translationIndex({ matched, pending }, lang) {
   const values = new Map();
   for (const row of [...matched, ...pending]) {
     const key = JSON.stringify([row.end, row.nodeId]);
     const value = { source:row.characters, translation:row.byLang?.[lang] };
+    if (row.confirmed !== undefined) value.confirmed = row.confirmed !== false;
+    if (row.sourceVersion !== undefined) value.sourceVersion = row.sourceVersion ?? null;
     const previous = values.get(key);
     if (previous && (previous.source !== value.source || previous.translation !== value.translation)) throw new Error('译文定位冲突：' + key);
+    if (previous && previous.confirmed === false) value.confirmed = false;
     values.set(key, value);
   }
   return values;

@@ -264,6 +264,7 @@ export function missingParts(root,files) {
     const text = readRegular(root,file).toString('utf8');
     for (const tag of text.matchAll(/<[a-z][\w:-]*(?:"[^"]*"|'[^']*'|[^'"<>])*>/gi)) {
       const missing = [...tag[0].matchAll(/\s(data-untranslated(?:-image)?)(?=[\s=>])/g)].map((row) => row[1]);
+      if (/\sdata-copy-review\s*=\s*(?:"pending"|'pending'|pending)(?=[\s=>])/i.test(tag[0])) missing.push('data-copy-review="pending"');
       for (const marker of missing) warnings.push({ code:'R243',file,marker,
         id:/\sid="([^"]+)"/.exec(tag[0])?.[1] ?? null,line:text.slice(0,tag.index).split('\n').length });
     }
