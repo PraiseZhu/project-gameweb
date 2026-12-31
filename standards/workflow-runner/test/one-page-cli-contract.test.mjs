@@ -1,3 +1,4 @@
+import { writeC2Page } from './helpers/one-page-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -234,7 +235,7 @@ function advance(runDir, bin) {
   } else if (bin === 'c-generate') {
     mkdirSync(joinPath(runDir, 'c2.r1'), { recursive: true });
     const rec = mkStage({ stage: 'C', kind: 'c-page-generate', path: 'c2-build-meta.json' });
-    writeJson(joinPath(runDir, 'c2.r1', 'c2-build-meta.json'), { version: rec.output.version });
+    writeC2Page(joinPath(runDir, 'c2.r1'), rec.output.version);
     writeJson(joinPath(runDir, 'c2.r1', 'stage-record.json'), rec);
   } else if (bin === 'c-check') {
     mkdirSync(joinPath(runDir, 'c3-check-x'), { recursive: true });

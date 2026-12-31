@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, symlinkSync, writeFileSync, readFileSync } from 'node:fs';
+import { unlinkSync, existsSync, mkdirSync, symlinkSync, writeFileSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 import { join } from 'node:path';
@@ -260,4 +260,40 @@ test('C4 patched page version/files drive the D gate fingerprint', () => {
   // sanity: the patched fingerprint differs from the stale-C2 fingerprint
   const stale = dFingerprint({ c2, check: c4, scope, stage: 'C4' });
   assert.notEqual(state.fingerprint, stale);
+});
+
+test('damaged G outcome must not restart an earlier stage', () => {
+  const { runDir } = buildRunDir({ stopAt: 'C2' });
+  mkdirSync(runDir + '.wf-runner', { recursive: true });
+  for (const bad of ['{', '{}', '{"status":"pass"}']) {
+    writeFileSync(join(runDir + '.wf-runner', 'g-outcome.json'), bad);
+    assert.throws(() => readOnePageState(runDir), /g-outcome/);
+  }
+});
+
+test('missing latest C2 record blocks; temporary directories are ignored', () => {
+  const { runDir } = buildRunDir({ stopAt: 'C2' });
+  mkdirSync(join(runDir, '.c2-writing-example'));
+  assert.ok(readOnePageState(runDir).entries.c2);
+  mkdirSync(join(runDir, 'c2.r2'));
+  assert.throws(() => readOnePageState(runDir), /stage-record/);
+});
+
+for (const [stage, dir] of [['C2', 'c2.r1'], ['C4', 'c4.r1/build']]) {
+  test(stage + ' missing declared page must block', () => {
+    const { runDir } = buildRunDir({ stopAt: stage });
+    unlinkSync(join(runDir, dir, 'page/cn.html'));
+    assert.throws(() => readOnePageState(runDir), /cn\.html/);
+  });
+}
+
+test('confirmed scope ignores obsolete scratch markers and C4 supersedes old C2 files', () => {
+  const { runDir } = buildRunDir({ stopAt: 'C4' });
+  const before = readOnePageState(runDir);
+  mkdirSync(runDir + '.wf-runner', { recursive: true });
+  for (const name of ['a-scope-pending.json', 'run-pointer.json']) {
+    writeFileSync(join(runDir + '.wf-runner', name), '{');
+  }
+  unlinkSync(join(runDir, 'c2.r1', 'page/cn.html'));
+  assert.equal(readOnePageState(runDir).stage, before.stage);
 });
