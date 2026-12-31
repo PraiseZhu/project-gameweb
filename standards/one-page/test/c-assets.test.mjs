@@ -144,10 +144,19 @@ test('真实 A/B1/B2/B3 → C1：断源输入、版本锁定 SVG/PNG、逐像素
 
 test('缺失外传值、旧版本、错范围、错消费能力与 B3 字节篡改均在导出前阻断', async (context) => {
   const { options, calls } = await golden(context);
-  for (const override of [{ expectVersion: undefined }, { expectVersion: '1'.repeat(64) }, { scopeVersion: '2'.repeat(64) },
-    { consumerContract: undefined }, { consumerContract: { ...HANDOFF_CONSUMER, capabilities: [] } }]) {
-    assert.equal((await runCAssets({ ...options, ...override })).code, 'b3-rejected');
+  for (const [override, hint] of [
+    [{ expectVersion: undefined }, /补齐预期包版本/],
+    [{ expectVersion: '1'.repeat(64) }, /包版本不符/],
+    [{ scopeVersion: '2'.repeat(64) }, /范围或端别不符/],
+    [{ consumerContract: undefined }, /消费者契约/],
+    [{ consumerContract: { ...HANDOFF_CONSUMER, capabilities: [] } }, /消费者契约/],
+  ]) {
+    const blocked = await runCAssets({ ...options, ...override });
+    assert.equal(blocked.code, 'b3-rejected');
+    assert.match(blocked.message, hint);
   }
+  rmSync(join(options.pack, 'production/assets.json'));
+  assert.match((await runCAssets(options)).message, /缺文件 production\/assets.json/);
   writeFileSync(join(options.pack, 'production/assets.json'), '[]');
   assert.equal((await runCAssets(options)).code, 'b3-rejected');
   assert.deepEqual(calls, []);

@@ -64,6 +64,29 @@ function clearAScopePending(runDirReal) {
   try { rmSync(aScopePendingPath(runDirReal)); } catch { /* absent */ }
 }
 
+// A reply to SHOW_CARD can arrive in a fresh CLI process. Keep incomplete
+// inputs out of the run itself and separate from the validated human gate.
+function scopeInputPath(runDir) {
+  const dir = runDir + '.wf-runner';
+  const path = join(dir, 'a-scope-input.json');
+  if (lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink()
+      || lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw new StateReadError('范围补问记录不能经过符号链接');
+  }
+  return path;
+}
+
+// Only node-id is needed from the query. Do not save sharing parameters.
+function draftLink(raw) {
+  if (!URL.canParse(raw)) return '';
+  const url = new URL(raw);
+  if (!['https:', 'http:'].includes(url.protocol)) return '';
+  const node = url.searchParams.get('node-id');
+  url.username = url.password = url.hash = url.search = '';
+  if (node) url.searchParams.set('node-id', node);
+  return url.href;
+}
+
 // Resolve the run-root one-page CLIs expect: --run-root <dir containing runs/>.
 // Explicit options.runRoot wins; otherwise a runDir already inside runs/
 // implies its grandparent. Returns null when neither applies (callers decide).
@@ -184,15 +207,26 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
         // Stage A cold start: a complete scope input lets the runner drive the
         // a:scope validate step itself instead of bouncing back to the model.
         const merged = mergedOptions(state, options);
-        const url = typeof merged.url === 'string' ? merged.url.trim() : '';
-        const languages = Array.isArray(merged.languages)
-          ? merged.languages
-          : (typeof merged.languages === 'string' && merged.languages.trim()
-            ? merged.languages.split(',').map((s) => s.trim()).filter(Boolean)
-            : null);
-        const baseLanguage = typeof merged.baseLanguage === 'string' ? merged.baseLanguage.trim() : '';
-        const platform = typeof merged.platform === 'string' ? merged.platform.trim() : '';
-        if (url && Array.isArray(languages) && languages.length && baseLanguage && platform) {
+        const inputPath = scopeInputPath(state.runDir);
+        let previous = existsSync(inputPath) ? JSON.parse(readFileSync(inputPath, 'utf8')) : {};
+        const url = String(merged.url ?? previous.url ?? '').trim();
+        const link = draftLink(url);
+        if (previous.url && link !== previous.url) {
+          // A failed validation of a replacement page must not revive the old one.
+          previous = {};
+          if (!options.status) rmSync(inputPath, { force: true });
+        }
+        const raw = merged.languages ?? previous.languages;
+        const languages = Array.isArray(raw) ? raw
+          : (typeof raw === 'string' && raw.trim() ? raw.split(',').map((s) => s.trim()) : []);
+        const baseLanguage = String(merged.baseLanguage ?? previous.baseLanguage ?? '').trim();
+        const platform = String(merged.platform ?? previous.platform ?? '').trim();
+        const missing = [];
+        if (!url) missing.push('Figma 页面链接');
+        if (!languages.length) missing.push('交付语言');
+        if (languages.length > 1 && !baseLanguage) missing.push('基础语言（从已选语言中选择一种）');
+        if (!platform) missing.push('端别（pc、mobile 或 pc+mobile）');
+        if (!missing.length) {
           // The a:scope validate step needs a run-root (a dir that contains
           // runs/). Caller-supplied runRoot wins; a runDir already inside
           // runs/ implies its grandparent; otherwise the requested dir itself
@@ -201,7 +235,8 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
           const args = [
             '--url', url,
             '--languages', languages.join(','),
-            '--base-language', baseLanguage,
+            // Let A validate the language code and infer a missing single-language base.
+            ...(baseLanguage ? ['--base-language', baseLanguage] : []),
             '--platform', platform,
             '--run-root', runRoot,
           ];
@@ -223,10 +258,14 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
             step: { bin: 'a-scope', args, stage: 'A', coldStart: true },
           };
         }
+        if (!options.status && (url || languages.length || baseLanguage || platform)) {
+          runnerScratchDir(state.runDir);
+          writeFileSync(inputPath, JSON.stringify({ url: link, languages, baseLanguage, platform }), { mode: 0o600 });
+        }
         return {
           stage: 'A',
           action: 'SHOW_CARD',
-          summary: 'one-page 范围确认：请提供 Figma 页面链接、语言集合、基础语言与端别',
+          summary: '请补充' + missing.join('、') + '。',
           card_spec: 'scope-confirm',
           reason: 'no scope record found in runDir',
         };
@@ -242,6 +281,7 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
         if (Array.isArray(scope?.languages) && scope.languages.length) {
           lines.push('languages: ' + scope.languages.join(','));
         }
+        if (scope?.baseLanguage) lines.push('baseLanguage: ' + scope.baseLanguage);
         if (scope?.platform) lines.push('platform: ' + scope.platform);
         lines.push('runDir: ' + (scope?.pendingRunDir ?? state.runDir));
         if (scope?.fingerprintPrefix) lines.push('fingerprintPrefix: ' + scope.fingerprintPrefix);
@@ -783,7 +823,9 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
     if (!binName) throw new Error('executeStep requires step.bin');
     if (binName === 'c-check' && state?.runDir) ensureDir(c3EvidenceDir(state.runDir));
     const result = runner.run(binName, args);
-    return handleCliResult(binName, result, state);
+    const handled = handleCliResult(binName, result, state);
+    if (step.coldStart && handled.runDir) rmSync(scopeInputPath(state.runDir), { force: true });
+    return handled;
   }
 
   function readOutcome(binName, result) {
