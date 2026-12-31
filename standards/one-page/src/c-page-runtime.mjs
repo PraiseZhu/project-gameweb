@@ -1442,8 +1442,15 @@ export function runtime() {
     const list = paging.list && get(paging.list);
     const panels = list ? [...list.children].filter((child) => child.tagName !== 'TEMPLATE' && child.hasAttribute('data-carousel-item'))
       : (paging.panels ?? []).map(get).filter(Boolean);
-    if (!multiPageCarousel(node)) return null;
-    return node;
+    const size = list ? paging.perPage : 1;
+    if (!(size >= 1) || !(Math.ceil(panels.length / size) > 1)) return null;
+    const hasSegment = query('[data-carousel-segment]:not([data-carousel-segment-static])', screen).some((segment) => {
+      if (segment.dataset.carouselTarget !== node.id && segment.dataset.indFor !== node.id) return false;
+      if (!visible(segment) || !segment.checkVisibility?.({ visibilityProperty: true })) return false;
+      const rect = segment.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    });
+    return hasSegment ? node : null;
   }
   const visualNode = (node) => Boolean(node && visible(node) && (!node.checkVisibility || node.checkVisibility({ visibilityProperty: true }))
     && getComputedStyle(node).display !== 'none' && getComputedStyle(node).visibility !== 'hidden');
@@ -1553,7 +1560,7 @@ export function runtime() {
           && passiveCarouselAtPoint(origin.x, origin.y, current) === owner;
         if (valid) {
           const landed = document.elementFromPoint(event.clientX, event.clientY);
-          if (landed && (owner.contains(landed) || passiveCarouselAtPoint(event.clientX, event.clientY, current) === owner)) carousel(owner, -Math.sign(dx));
+          if (landed && owner.contains(landed)) carousel(owner, -Math.sign(dx));
         }
       }
     }

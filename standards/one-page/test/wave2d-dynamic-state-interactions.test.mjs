@@ -190,7 +190,7 @@ test('SC-D1 渲染：导航装饰层位于中间包装层输出成对正反态�
   assert.match(css, /\[data-menu-open="true"\] \.menu-toggle \[data-menu-arrow\],\.menu-toggle\[aria-expanded="true"\] \[data-menu-arrow\]\{opacity:0;visibility:hidden\}/);
   assert.match(css, /\[data-tab-group\]:not\(\[aria-selected="true"\]\) \[data-selected-art\]\{opacity:0\}/);
   assert.match(css, /\[data-tab-group\]\[aria-selected="true"\] \[data-selected-art\]\{opacity:1\}/);
-  assert.match(css, /\[data-state="disable" i\]\[data-action\],\[data-state="disabled" i\]\[data-action\],\[aria-disabled="true"\]\[data-action\],\[data-state="disable" i\] \[data-action\],\[data-state="disabled" i\] \[data-action\],\[aria-disabled="true"\] \[data-action\]\{pointer-events:none;cursor:not-allowed\}/);
+  assert.match(css, /\[data-state="disable" i\]\[data-action\]:not\(\[data-page-arrow\]\),\[data-state="disabled" i\]\[data-action\]:not\(\[data-page-arrow\]\),\[data-state="disable" i\] \[data-action\]:not\(\[data-page-arrow\]\),\[data-state="disabled" i\] \[data-action\]:not\(\[data-page-arrow\]\)\{pointer-events:none;cursor:not-allowed\}/);
   assert.match(css, /\[data-menu\] \[data-action\]\[aria-selected="true"\] \.menu-selected-mark\{visibility:visible\}/);
   assert.match(css, /\[data-menu\] \[data-action\]:not\(\[aria-selected="true"\]\) \.menu-selected-mark\{visibility:hidden\}/);
   assert.match(css, /\.overlay > \[data-dialog-close\]\{position:absolute;z-index:999;/);
@@ -572,6 +572,7 @@ test('SC-D3 浏览器：轮播 4 向切页（指示点/箭头/拖拽/键盘）�
       [data-carousel-item] .label{color:#fff;font:16px sans-serif;padding:10px}
       .ind-list{position:absolute;left:120px;top:400px;display:flex;gap:10px;pointer-events:auto;z-index:5}
       .ind-list button{width:24px;height:24px;padding:0;pointer-events:auto}
+      .hit-area{position:absolute;inset:0;pointer-events:auto}
       .arrow{position:absolute;top:360px;width:60px;height:30px;pointer-events:auto;z-index:6}
       .passive-wrap{position:absolute;left:0;top:0;width:1200px;height:700px}
       .screen-bg{position:absolute;inset:0;background:#111}
@@ -579,7 +580,7 @@ test('SC-D3 浏览器：轮播 4 向切页（指示点/箭头/拖拽/键盘）�
     const indicatorHost = (owner) => '<div id="ind-' + owner + '" class="ind-list" data-ind-for="' + owner + '"></div>';
     const segmentMarkup = (owner) => [0, 1, 2].map((n) => '<button type="button" class="ind-btn" data-carousel-segment data-carousel-page="' + n + '" data-carousel-target="' + owner + '" data-ind-for="' + owner + '" aria-label="' + (n + 1) + '"></button>').join('');
     const buildHtml = ({ owner, arrows = true, passive = false, segments = false }) => {
-      const panels = [0, 1, 2].map((n) => '<div id="' + owner + '-p' + n + '" data-carousel-item data-item-key="' + owner + '-p' + n + '"' + (n === 0 ? '' : ' hidden inert') + '><span class="label">page' + n + '</span>'
+      const panels = [0, 1, 2].map((n) => '<div id="' + owner + '-p' + n + '" data-carousel-item data-item-key="' + owner + '-p' + n + '"' + (n === 0 ? '' : ' hidden inert') + '><span class="label">page' + n + '</span><div class="hit-area"></div>'
         + (segments ? '<div class="ind-list">' + segmentMarkup(owner) + '</div>' : '') + '</div>').join('');
       const inds = segments ? '' : indicatorHost(owner);
       const arrowHtml = arrows
@@ -684,9 +685,9 @@ test('SC-D3 浏览器：轮播 4 向切页（指示点/箭头/拖拽/键盘）�
     }
     await page.waitForTimeout(500);
 
-    // 场景 B：无箭头 + 普通指示点 + 被动轮播（pointer-events:none，背景拖拽）
+    // 场景 B：无箭头 + 普通指示点，正常轮播区直接拖拽内容切页
     const passiveOwner = 'car-b';
-    await page.setContent(buildHtml({ owner: passiveOwner, arrows: false, passive: true }));
+    await page.setContent(buildHtml({ owner: passiveOwner, arrows: false, passive: false }));
     await page.evaluate((config) => { window.OnePageConfig = config; }, makeConfig(passiveOwner, false));
     await page.addScriptTag({ content: '(' + runtime.toString() + ')();' });
     await page.waitForTimeout(40);
@@ -695,18 +696,31 @@ test('SC-D3 浏览器：轮播 4 向切页（指示点/箭头/拖拽/键盘）�
     await page.locator('#ind-' + passiveOwner + ' [data-carousel-page="1"]').click();
     await page.waitForTimeout(120);
     assert.deepEqual((await pageState(passiveOwner)).visiblePanels, [passiveOwner + '-p1']);
-    // 在覆盖背景上拖拽（无箭头、普通指示点，elementFromPoint 落在背景）
-    await page.evaluate(() => {
-      document.getElementById('screen').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 9, isPrimary: true, button: 0, pointerType: 'mouse', clientX: 500, clientY: 300 }));
+    // 直接拖拽轮播区/内容（无箭头、普通指示点）
+    await page.evaluate((panelId) => {
+      document.getElementById(panelId).dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 9, isPrimary: true, button: 0, pointerType: 'mouse', clientX: 500, clientY: 300 }));
       document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 9, isPrimary: true, button: 0, pointerType: 'mouse', clientX: 320, clientY: 300 }));
-    });
+    }, passiveOwner + '-p1');
     await page.waitForTimeout(120);
-    assert.deepEqual((await pageState(passiveOwner)).visiblePanels, [passiveOwner + '-p2'], '无箭头被动轮播也应支持拖拽切页');
+    assert.deepEqual((await pageState(passiveOwner)).visiblePanels, [passiveOwner + '-p2'], '无箭头正常轮播也应支持直接拖拽内容切页');
     // 键盘方向键在无箭头场景仍通过 data-carousel-page 目标轮播工作
     await page.locator('#ind-' + passiveOwner + ' [data-carousel-page="2"]').focus();
     await page.keyboard.press('ArrowRight');
     await page.waitForTimeout(120);
     assert.deepEqual((await pageState(passiveOwner)).visiblePanels, [passiveOwner + '-p0']);
+
+    // 场景 B2：#328 契约——带分段指示器的被动轮播壳，仅当落点进入轮播内容才触发
+    const segmentOwner = 'car-c';
+    await page.setContent(buildHtml({ owner: segmentOwner, arrows: false, passive: true, segments: true }));
+    await page.evaluate((config) => { window.OnePageConfig = config; }, makeConfig(segmentOwner, false));
+    await page.addScriptTag({ content: '(' + runtime.toString() + ')();' });
+    await page.waitForTimeout(40);
+    await page.evaluate(({ owner }) => {
+      document.getElementById('screen').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 11, isPrimary: true, button: 0, pointerType: 'mouse', clientX: 500, clientY: 300 }));
+      document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 11, isPrimary: true, button: 0, pointerType: 'mouse', clientX: 320, clientY: 300 }));
+    }, { owner: segmentOwner });
+    await page.waitForTimeout(120);
+    assert.deepEqual((await pageState(segmentOwner)).visiblePanels, [segmentOwner + '-p1'], '带分段指示器的被动轮播在落点进入内容时应触发切页');
 
     // 场景 C：同屏两个多页轮播 + 各自 data-action 箭头，键盘方向键精确命中焦点箭头对应轮播
     const twoCarouselHtml = '<!doctype html><html><head><meta charset="utf-8"><style>'
@@ -1016,7 +1030,7 @@ test('P2-2 禁用变体：初始 disable 实例渲染即带 aria-disabled，大�
   const html = built.files['cn.html'];
   const css = built.files['css/styles.css'];
   assert.match(html, /data-state="Disabled"[^>]*aria-disabled="true"/, '初始 Disabled 实例渲染即带 aria-disabled=true');
-  assert.match(css, /\[data-state="disable" i\]\[data-action\],\[data-state="disabled" i\]\[data-action\],\[aria-disabled="true"\]\[data-action\],\[data-state="disable" i\] \[data-action\],\[data-state="disabled" i\] \[data-action\],\[aria-disabled="true"\] \[data-action\]\{pointer-events:none;cursor:not-allowed\}/);
+  assert.match(css, /\[data-state="disable" i\]\[data-action\]:not\(\[data-page-arrow\]\),\[data-state="disabled" i\]\[data-action\]:not\(\[data-page-arrow\]\),\[data-state="disable" i\] \[data-action\]:not\(\[data-page-arrow\]\),\[data-state="disabled" i\] \[data-action\]:not\(\[data-page-arrow\]\)\{pointer-events:none;cursor:not-allowed\}/);
 
   const config = { language: 'zh-CN', actions: {
     'set-disabled': { type: 'set-state', targets: ['state-host'], value: 'Disabled' },
