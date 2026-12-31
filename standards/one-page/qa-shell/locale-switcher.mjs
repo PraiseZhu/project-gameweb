@@ -69,10 +69,20 @@ export function frameState(frame) {
     const paging = frame.contentWindow?.OnePageConfig?.bindings?.[owner.id]?.pagination;
     const host = doc.getElementById(paging?.list);
     const items = host ? [...host.querySelectorAll('[data-carousel-item]')]
-      : (paging?.panels ?? []).map((id) => doc.getElementById(id)).filter(Boolean);
-    const index = items.findIndex(visible);
+      : (paging?.panels?.length ? paging.panels.map((id) => doc.getElementById(id)).filter(Boolean)
+        : [...owner.querySelectorAll('[data-carousel-item]')]);
+    const currentIdx = items.findIndex((item) => visible(item) && (item.classList?.contains('is-current') || item.getAttribute?.('aria-current') === 'true'));
+    const activePageBtn = owner.id ? [...screen.querySelectorAll('[data-carousel-page][aria-pressed="true"]')].find((btn) => btn.dataset.carouselTarget === owner.id) : null;
+    const btnPage = activePageBtn ? Number(activePageBtn.dataset.carouselPage) : NaN;
+    const perPage = host && paging?.perPage ? paging.perPage : 1;
+    let index = currentIdx >= 0 ? currentIdx : items.findIndex(visible);
+    if (currentIdx < 0 && Number.isInteger(btnPage) && btnPage >= 0) {
+      const mapped = btnPage * perPage;
+      if (mapped < items.length) index = mapped;
+      else return [{ group: owner.dataset.carousel || owner.id, index: btnPage, anchor: undefined }];
+    }
     if (index < 0) return [];
-    return [{group:owner.dataset.carousel,index:Math.floor(index/(host ? paging.perPage : 1)),anchor:items[index].dataset.itemKey}];
+    return [{ group: owner.dataset.carousel || owner.id, index: Math.floor(index / perPage), anchor: items[index]?.dataset?.itemKey }];
   });
   return {
     screen:screen.id, number:screen.dataset.screen, end:screen.closest('[data-device]')?.dataset.device,
