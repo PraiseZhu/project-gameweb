@@ -80,7 +80,7 @@ test('C4：拒绝隔离 checkout 的链接及非目录夹具父路径，不写�
 });
 
 async function setup(context,{ bitmap = false, design = false, link = false, leaf = false, font = false, translation = false, footprint = false,
-  end = 'pc' } = {}) {
+  end = 'pc', neighborColor } = {}) {
   leaf ||= font || translation;
   const root = createFixture(context);
   const fills = (changed) => bitmap ? [{ type:'IMAGE', imageRef:changed ? 'red' : 'white' }]
@@ -94,12 +94,25 @@ async function setup(context,{ bitmap = false, design = false, link = false, lea
     design ? [asset,art('10:4',90)] : link ? [asset,frame('10:4','btn/X@link=event',[],{
       absoluteBoundingBox:{ x:150,y:0,width:600,height:400 },
     })] : leaf ? [asset,copy] : [asset],link || leaf ? { absoluteBoundingBox:{ x:0,y:0,width:end === 'pc' ? 800 : 750,height:400 } } : {})])] };
+  // Two 160 × 180 images fill a 16:9 screen. A white neighbor shares both files with the target.
+  const screen = document.children[0].children[0];
+  if (neighborColor) {
+    document.children[0].absoluteBoundingBox = screen.absoluteBoundingBox = { x:0,y:0,width:320,height:180 };
+    asset.absoluteBoundingBox = { x:0,y:0,width:160,height:180 };
+    screen.children.push(frame('10:4','img/右图',[],{ fills:[{ type:'IMAGE',imageRef:neighborColor }],
+      absoluteBoundingBox:{ x:160,y:0,width:160,height:180 } }));
+  }
   let current = '111';
   const calls = [];
   const fetchImpl = async (address, request) => {
     const url = new URL(address);
     if (url.hostname === 'c4.fixture') {
       assert.equal(request.headers,undefined);
+      if (neighborColor) {
+        const node = screen.children.find((row) => row.id === url.searchParams.get('node'));
+        return new Response(execFileSync(pillowPython(),['-B','-c',
+          'from PIL import Image; import sys; Image.new("RGB",(160,180),sys.argv[1]).save(sys.stdout.buffer,"PNG")',node.fills[0].imageRef]));
+      }
       const color = design ? (url.searchParams.get('node') === '10:3' ? 'red' : (current === '111' ? 'blue' : 'green')) : colors[url.pathname.slice(1)];
       if (bitmap) return new Response(execFileSync(pillowPython(),['-B','-c',
         'from PIL import Image; import sys; Image.new("RGB",(200,100),sys.argv[1]).save(sys.stdout.buffer,"PNG")',color]));
@@ -148,7 +161,7 @@ async function setup(context,{ bitmap = false, design = false, link = false, lea
   const c2 = runCGenerate({ ...upstream,runDir:join(root,'c2'),assetsPack:c1.pack,assetsVersion:c1.version,assetsSha256:c1.manifestSha256 });
   assert.ok(c2.ok,JSON.stringify(c2));
   const meta = json(join(c2.pack,'c2-build-meta.json'));
-  async function delta({ noPosition = false, differentObject = false, mixed = false, version = '222' } = {}) {
+  async function delta({ noPosition = false, differentObject = false, mixed = false, version = '222', both = false } = {}) {
     if (translation) {
       writeFileSync(l10nSnapshot,JSON.stringify({ values:[['简中','英语'],['首页','首页首页']] }));
       const updated = await runBSupplement({ ...a,runDir,l10nSnapshot,fontDiscovery:{ directories:[] } });
@@ -176,6 +189,7 @@ async function setup(context,{ bitmap = false, design = false, link = false, lea
         if (mixed) asset.fills = fills(true);
       } else if (differentObject) document.children[0].children[0].children[1].fills = fills(true);
       else asset.fills = version === '333' ? [{ type:'SOLID',color:{ r:0,g:0.5,b:0 } }] : fills(true);
+      if (both) screen.children[1].fills = [{ type:'IMAGE',imageRef:'lime' }];
       const next = await runAScope({ ...a,runDir });
       assert.ok(next.ok,JSON.stringify(next));
       await collect(next);
@@ -189,7 +203,7 @@ async function setup(context,{ bitmap = false, design = false, link = false, lea
   return { root,b3,c2,meta,delta,fetchImpl,calls,producer:a.runRoot };
 }
 
-function rawReference(root,meta,color,deltaDigest,{ local = true, designDigest, neighbor, link, leaf } = {}) {
+function rawReference(root,meta,color,deltaDigest,{ local = true, designDigest, neighbor, link, leaf, localNeighbor = true } = {}) {
   const ref = mkdtempSync(join(root,'reference-'));
   const screen = meta.nodes.find((item) => item.role === 'sec');
   const viewport = screen.end === 'mobile' ? { width:375,height:715 } : { width:1280,height:720 };
@@ -204,11 +218,79 @@ function rawReference(root,meta,color,deltaDigest,{ local = true, designDigest, 
   writeFileSync(join(ref,'reference.png'),reference);
   const bytes = Buffer.from(JSON.stringify({ schema:'onepage-pixel-reference/v1',baseLanguage:meta.baseLanguage,scopeVersion:meta.scopeVersion,
     b3Digest:meta.b3.digest,b4Digest:deltaDigest,c4DesignDigest:designDigest,screens:[{ end:screen.end,nodeId:screen.nodeId,viewport,path:'reference.png',sha256:byteDigest(reference),
-      local:local ? [{ domId:asset.domId,region },...(adjacent ? [{ domId:adjacent.domId,region:adjacentRegion }] : [])] : [] }] }));
+      local:local ? [{ domId:asset.domId,region },...(adjacent && localNeighbor ? [{ domId:adjacent.domId,region:adjacentRegion }] : [])] : [] }] }));
   const references = join(ref,'index.json');
   writeFileSync(references,bytes);
   return { references,referencesSha256:byteDigest(bytes) };
 }
+
+for (const [name,neighborColor,both,rollback] of [
+  ['共享旧图只换左图','white',false,false],
+  ['独立旧图只换左图','blue',false,false],
+  ['共享旧图分别换成两张新图','white',true,false],
+  ['共享旧图复验不通过时回滚','white',false,true],
+]) test('C4 双图：' + name, { skip:process.env.ONEPAGE_C4_BROWSER !== '1',timeout:browserCaseMs }, async (context) => {
+  const { root,b3,c2,meta,delta,fetchImpl,calls } = await setup(context,{ bitmap:true,neighborColor });
+  const out = join(root,'evidence');
+  const runDir = join(root,'patches');
+  mkdirSync(out);
+  mkdirSync(runDir);
+  const inputs = { scopeVersion:b3.scopeVersion,handoffPack:b3.pack,consumerContract:HANDOFF_CONSUMER };
+  const base = await runCCheck({ ...inputs,pack:c2.pack,expectVersion:c2.version,out,
+    ...rawReference(root,meta,'white',undefined,{ local:false,neighbor:neighborColor }) });
+  assert.equal(base.status,'pass',JSON.stringify(base.rounds[0].problems));
+  const [oldLeft,oldRight] = json(join(c2.pack,'page/assets/manifest.json')).assets;
+  assert.equal(oldLeft.path === oldRight.path,neighborColor === 'white');
+  assert.equal(oldLeft.original.path === oldRight.original.path,neighborColor === 'white');
+  const change = await delta({ both });
+  const proof = checkDelta({ pack:change.pack,expectVersion:change.version });
+  const baseCheck = join(base.rounds[0].root,'stage-record.json');
+  calls.length = 0;
+  const result = await runCPatch({ ...inputs,baseCheck,baseCheckVersion:base.rounds[0].version,
+    pagePack:c2.pack,pageVersion:c2.version,deltaPack:change.pack,deltaVersion:change.version,
+    fetchImpl,tokenValue,runDir,python:pillowPython(),
+    ...rawReference(root,meta,rollback ? 'blue' : 'red',proof.manifestSha256,{ neighbor:both ? 'lime' : neighborColor,localNeighbor:both }) });
+  assert.deepEqual(calls,both ? [['222','10:3'],['222','10:4']] : [['222','10:3']]);
+  const verify = (path,version,pagePack,pageVersion) => checkEntry(path,{ expectedStage:'C',expectedOutputKind:'c-single-page',
+    expectedOutputVersion:version,pagePack,pageVersion,scopeVersion:b3.scopeVersion });
+  assert.ok(verify(baseCheck,base.rounds[0].version,c2.pack,c2.version).ok);
+  if (rollback) {
+    assert.equal(result.result,'stopped');
+    assert.match(result.message,/D04:[^"]+"[^}]*"status":"fail"/);
+    assert.deepEqual(readdirSync(runDir),[]);
+    return;
+  }
+  assert.ok(result.ok,result.message);
+  assert.ok(verify(result.stagePath,result.version,result.pagePack,result.pageVersion).ok);
+  const page = join(result.pagePack,'page');
+  const { assets:[left,right],retained } = json(join(page,'assets/manifest.json'));
+  const { nodes } = json(join(result.pagePack,'c2-build-meta.json'));
+  assert.notEqual(left.path,oldLeft.path);
+  assert.notEqual(left.path,right.path);
+  assert.equal(right.path !== oldRight.path,both);
+  if (!both) assert.deepEqual(right,oldRight);
+  for (const asset of [left,right]) {
+    const node = nodes.find((row) => row.nodeId === asset.nodeId && row.end === asset.end);
+    assert.equal(node.asset,asset.path);
+    for (const file of [asset,asset.original]) assert.equal(readFileSync(join(page,file.path)).length,file.bytes);
+  }
+  for (const old of [oldLeft,oldLeft.original]) {
+    const history = retained.filter((entry) => entry.source === 'history/' + old.path);
+    const active = !both && neighborColor === 'white';
+    assert.equal(history.length,active ? 0 : 1);
+    const file = active ? old.path : history[0].path;
+    assert.deepEqual(readFileSync(join(page,file)),readFileSync(join(c2.pack,'page',old.path)));
+  }
+  const sec = nodes.find((row) => row.role === 'sec').domId;
+  const screenshot = readFileSync(join(result.pack,'check/pixels',sec,'default',sec,'actual.png'));
+  const [leftPixel,rightPixel] = JSON.parse(execFileSync(pillowPython(),['-B','-c',
+    'from PIL import Image; import json,sys,io; im=Image.open(io.BytesIO(sys.stdin.buffer.read())).convert("RGB"); print(json.dumps([im.getpixel((x,360)) for x in [320,960]]))'],
+  { input:screenshot }));
+  const expected = { red:[255,0,0],lime:[0,255,0],white:[255,255,255],blue:[0,0,255] };
+  const matches = (actual,color) => actual.every((value,i) => Math.abs(value - expected[color][i]) < 12);
+  assert.ok(matches(leftPixel,'red'),JSON.stringify(leftPixel));
+  assert.ok(matches(rightPixel,both ? 'lime' : neighborColor),JSON.stringify(rightPixel));
+});
 
 test('C4：B4 只导目标版本素材，C3 实跑，H23 保留且断源可核验',
   { skip:process.env.ONEPAGE_C4_BROWSER !== '1',timeout:browserCaseMs }, async (context) => {
