@@ -25,6 +25,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -43,6 +45,14 @@ jobs:
 
       - name: Run PR-gate summary tests
         run: node --test .github/scripts/pr-gate-summary.test.mjs
+
+      - name: Run frozen project-skills gate tests
+        run: node --test .github/scripts/frozen-project-skills-gate.test.mjs
+
+      - name: Check frozen project-specific skills
+        env:
+          FREEZE_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: node .github/scripts/frozen-project-skills-gate.mjs --base "$FREEZE_BASE_SHA" --head HEAD --summary "$GITHUB_STEP_SUMMARY"
 
       - name: Run nightly health on this PR
         id: health
