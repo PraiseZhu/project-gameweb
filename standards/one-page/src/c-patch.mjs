@@ -1,6 +1,7 @@
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { loadEnv } from '../../figma-naming/tool/src/figma.mjs';
 import { ASSET_MANIFEST, describeFile, measureAssets, requireAssets } from './assets-manifest.mjs';
@@ -328,7 +329,17 @@ export async function runCPatch(options = {}) {
     const pack = join(root,name);
     options.beforePublish?.(join(pack,'check',PAGE_STAGE),readFileSync(join(scratch,'check',PAGE_STAGE)),
       {pagePack:join(pack,'build'),pageVersion:page.version,scopeVersion});
-    renameSync(scratch, pack);
+    // Windows 有时暂时占用新写入的目录。只重试最后一次改名，不重复执行发布回调。
+    for (let attempt = 0; ; attempt++) {
+      try {
+        renameSync(scratch, pack);
+        break;
+      } catch (error) {
+        if (process.platform !== 'win32' || error.code !== 'EPERM' || attempt >= 7) throw error;
+        await delay(50 * 2 ** attempt);
+        requireAssets(!readdirSync(root).includes(name), 'C4 禁止覆盖已有版本');
+      }
+    }
     scratch = undefined;
     return { ok:true, result:'pass', pack, stagePath:join(pack,'check',PAGE_STAGE), pagePack:join(pack,'build'),
       version:evidence.version, pageVersion:page.version, scopeVersion };
