@@ -7,6 +7,7 @@ import { readRegular } from './c-check/evidence.mjs';
 import { byteDigest, checkHandoff, endFile, HANDOFF_CONSUMER, PACK_FILES } from './handoff-check.mjs';
 import { inspectAcceptance, requireD } from './d-proof.mjs';
 import { previewCases } from './d-proof.mjs';
+import { describeReviewShell } from './review-shell.mjs';
 import { shellFiles } from '../qa-shell/shell-files.mjs';
 import { adapterSource, buildDebugUi, compactContract } from './debug-data.mjs';
 import { readRegularFileBytes, verifyDeliveryFiles } from './c-patch-fingerprint.mjs';
@@ -255,6 +256,7 @@ export async function servePreview(options, accepted) {
     ...(waivers.length ? { waivers } : {}),
     states: [{ id:'real', label:'真实配置' }, ...[...byState].map(([id, sample]) => ({ id, label:sample.id, caption:sample.label ?? sample.coverage?.label ?? sample.scenario }))],
     dataContract: debugContract(options, page), debugUi: debugPresentation(options, page) };
+  const reviewShell = describeReviewShell(info, accepted.localeReview ? 'f:preview' : 'd:preview');
   const server = createServer(async (request, response) => {
     function send(status, body = '', type = 'text/plain; charset=utf-8', policy = "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'", extra = {}) {
       response.writeHead(status, { 'Content-Type':type, 'Cache-Control':'no-store', 'X-Content-Type-Options':'nosniff',
@@ -353,7 +355,7 @@ export async function servePreview(options, accepted) {
     server.listen(port, '127.0.0.1', () => { server.off('error', fail); done(); });
   });
   const url = 'http://127.0.0.1:' + server.address().port + '/qa-preview/';
-  return { url, close: () => new Promise((done, fail) => server.close((error) => {
+  return { url, reviewShell, close: () => new Promise((done, fail) => server.close((error) => {
     for (const [id, item] of imageSessions) if (item.server === server) { imageBytes -= item.bytes; imageSessions.delete(id); }
     if (error) fail(error); else done();
   })) };

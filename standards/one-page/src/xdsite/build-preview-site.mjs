@@ -2,7 +2,8 @@ import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathS
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { readRegular } from '../c-check/evidence.mjs';
 import { validateFileManifest, verifyDeliveryFiles } from '../c-patch-fingerprint.mjs';
-import { shellFiles } from '../../qa-shell/shell-files.mjs';
+import { describeReviewShell } from '../review-shell.mjs';
+import { shellFiles, SHELL_VERSION } from '../../qa-shell/shell-files.mjs';
 import { sha256Hex } from '../canonical.mjs';
 import { inspectAcceptance, previewCases } from '../d-proof.mjs';
 import { checkInputs, equal, fileHashes, need } from '../e-multilang/e-check.mjs';
@@ -23,6 +24,22 @@ function normalizePreviewCommentConfig(config) {
     ? config.commentPageId.trim()
     : 'onepage-' + String(config?.fingerprint || 'preview').slice(0, 24) + (config?.siteRound ? '-r' + config.siteRound : '');
   return { commentApi, commentPageId };
+}
+
+function siteReview(config, source) {
+  return describeReviewShell(config, 'xdsite:build', {
+    monolingualPreview: source.monolingualPreview === true,
+    compressed: Boolean(source.compression),
+  });
+}
+
+function verifySiteReview(manifest, config, source) {
+  // 旧轮次没有来源字段，沿用其原有验包规则，不补写当前版本。
+  const recorded = Object.hasOwn(manifest, 'reviewShell');
+  if (!recorded && !Object.hasOwn(config, 'reviewShellVersion')) return;
+  need(recorded && config.reviewShellVersion === SHELL_VERSION
+    && equal(manifest.reviewShell, siteReview(config, source)),
+    '工具栏来源记录与模板、配置或轮次不一致，请重新构建预览');
 }
 
 export function previewShellFiles(config,samples) {
@@ -592,6 +609,7 @@ function verifyRoundNonProductFiles(roundDir, manifest, roundFiles, options = {}
   }
 
   if (options.expectedShell && options.expectedWorker) {
+    if (roundDir) verifySiteReview(manifest, JSON.parse(options.expectedShell.get('config.json')), manifest);
     const expected = {
       'worker-template.js': { bytes: options.expectedWorker.length, sha256: byteDigest(options.expectedWorker) },
     };
@@ -606,7 +624,10 @@ function verifyRoundNonProductFiles(roundDir, manifest, roundFiles, options = {}
   }
 
   const qaNames = Object.keys(qaFiles).sort();
-  if (qaNames.length === 0) return;
+  if (qaNames.length === 0) {
+    need(!Object.hasOwn(manifest, 'reviewShell'), '工具栏来源记录缺少预览配置');
+    return;
+  }
   need(
     Object.hasOwn(qaFiles, 'config.json') && Object.hasOwn(qaFiles, 'samples.json'),
     '部署轮次 QA 预览壳缺少 config.json 或 samples.json；必须重新验收',
@@ -639,6 +660,7 @@ function verifyRoundNonProductFiles(roundDir, manifest, roundFiles, options = {}
     workerMeta && workerMeta.bytes === expectedWorker.length && workerMeta.sha256 === byteDigest(expectedWorker),
     '部署轮次 worker-template.js 与确定性模板字节不符；必须重新验收',
   );
+  return config;
 }
 
 function legalCompressionRename(fromRel, toRel) {
@@ -1039,7 +1061,13 @@ function verifyBoundProductFiles(roundDir, manifest, roundFiles, options = {}) {
 export function verifyRoundAgainstSource(manifest, source, options = {}) {
   need(manifest && typeof manifest === 'object' && !Array.isArray(manifest), '轮次清单格式非法；必须重新验收');
   validateFileManifest(manifest.files, { label: 'XD Sites 轮次文件清单' });
-  const expectedShell = previewShellFiles({ ...source.config, siteRound: manifest.round }, source.samples);
+  const expectedShell = previewShellFiles({ ...source.config, siteRound: manifest.round,
+    ...(Object.hasOwn(manifest, 'reviewShell') ? { reviewShellVersion:SHELL_VERSION } : {}) }, source.samples);
+  // 归档复核时原 P 目录可能已移走。下方仍须单独核验归档压缩凭证。
+  verifySiteReview(manifest, JSON.parse(expectedShell.get('config.json')), {
+    monolingualPreview: source.monolingualPreview,
+    compression: manifest.compression,
+  });
   const expectedWorker = renderWorkerTemplate(expectedShell.keys());
   verifyRoundNonProductFiles(null, manifest, manifest.files, { expectedShell, expectedWorker });
 
@@ -1273,9 +1301,10 @@ export function inspectRound(directory, options = {}) {
     need(manifest.binding.languages.length === 1, '单语预览轮语言集合不合法');
     need(Array.isArray(manifest.deferredForeignObligations), '单语预览轮缺外语义务清单');
   }
-  verifyRoundNonProductFiles(roundDir, manifest, files, options);
+  const config = verifyRoundNonProductFiles(roundDir, manifest, files);
   verifyBoundProductFiles(roundDir, manifest, files, options);
-  return { roundDir,manifest,manifestSha256:byteDigest(bytes) };
+  if (config) verifySiteReview(manifest, config, manifest);
+  return { roundDir,manifest,reviewShell:manifest.reviewShell ?? null,manifestSha256:byteDigest(bytes) };
 }
 
 export function buildPreviewSite(options) {
@@ -1471,11 +1500,12 @@ export function buildPreviewSite(options) {
           ...(pruned.length ? { pruned } : {}),
         };
       }
-      const shell = previewShellFiles({ ...source.config,siteRound:round },source.samples);
+      const shell = previewShellFiles({ ...source.config,siteRound:round,reviewShellVersion:SHELL_VERSION },source.samples);
+      const reviewShell = siteReview(JSON.parse(shell.get('config.json')), source);
       for (const [file,bytes] of shell) put('assets/qa-preview/' + file,bytes);
       const workerBytes = renderWorkerTemplate(shell.keys());
       put('worker-template.js',workerBytes);
-      const manifest = { schema:'onepage-xdsite-preview/v1',round,binding:source.binding,fingerprint:source.fingerprint,
+      const manifest = { schema:'onepage-xdsite-preview/v1',round,reviewShell,binding:source.binding,fingerprint:source.fingerprint,
         ...(source.monolingualPreview ? { monolingualPreview:true,deferredForeignObligations:source.deferredForeignObligations } : {}),
         ...(!compressionEvidence && pruned.length ? { prunedAssets:pruned } : {}),
         ...(compressionEvidence ? { compression:compressionEvidence } : {}),files:fileHashes(scratch) };
@@ -1492,7 +1522,7 @@ export function buildPreviewSite(options) {
       need(inspectSiteSource(options).fingerprint === source.fingerprint,'构建期间原验收凭证漂移；必须重新验收');
       options.beforePublish?.(join(roundDir,SITE_MANIFEST),bytes);
       renameSync(scratch,roundDir);
-      return { status:'pass',roundDir,manifestSha256:byteDigest(bytes) };
+      return { status:'pass',roundDir,reviewShell,manifestSha256:byteDigest(bytes) };
     } finally { rmSync(scratch,{ recursive:true,force:true }); }
   } finally { rmdirSync(lock); }
 }

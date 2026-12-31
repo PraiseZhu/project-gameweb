@@ -127,7 +127,7 @@ export async function main(mode, argv) {
     else if (mode === 'preview') {
       const preview = await previewF(options);
       if (preview.url) for (const signal of ['SIGINT','SIGTERM']) process.once(signal,preview.close);
-      result = preview.url ? { status:'pass',url:preview.url } : preview;
+      result = preview.url ? { status:'pass',url:preview.url,reviewShell:preview.reviewShell } : preview;
     } else {
       const accepted = inspectF(options);
       if (accepted.status !== 'pass') result = accepted;
