@@ -2,7 +2,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, w
 import { basename, dirname, join, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { readOnePageState, StateReadError } from './state-reader.mjs';
-import { createCliRunner, renderCommand } from './cli-runner.mjs';
+import { createCliRunner, renderCommand, parseJsonResult, isPassedResult } from './cli-runner.mjs';
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
 // Shared default for Figma-facing one-page CLIs (a:scope / b:extract):
@@ -102,19 +102,6 @@ export function readGOutcome(runDirReal) {
     const parsed = JSON.parse(readFileSync(gOutcomePath(runDirReal), 'utf8'));
     return parsed && typeof parsed === 'object' ? parsed : null;
   } catch { return null; }
-}
-
-function parseJsonResult(stdout) {
-  const text = String(stdout ?? '').trim();
-  if (!text) return null;
-  const first = text.indexOf('{');
-  const last = text.lastIndexOf('}');
-  if (first < 0 || last <= first) return null;
-  try {
-    return JSON.parse(text.slice(first, last + 1));
-  } catch {
-    return null;
-  }
 }
 
 function firstLine(text) {
@@ -645,10 +632,10 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
         return { error: conflict('xdsite-triage CLI 执行失败', `xdsite-triage 失败: ${firstLine(result.stderr) || firstLine(result.stdout)}`) };
       }
       const parsed = parseJsonResult(result.stdout);
-      if (parsed?.schema !== 'onepage-xdsite-triage/v1') {
+      if (parsed?.schema !== 'onepage-xdsite-triage/v1' || !Array.isArray(parsed.comments)) {
         return { error: conflict('xdsite-triage 输出非 onepage-xdsite-triage/v1') };
       }
-      return { comments: parsed.comments ?? [] };
+      return { comments: parsed.comments };
     }
     return { comments: [] };
   }
@@ -831,15 +818,29 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
     return handleCliResult(binName, result, state);
   }
 
-  function handleCliResult(binName, result, state) {
+  function readOutcome(binName, result) {
     const parsed = parseJsonResult(result.stdout);
-    const status = parsed?.status ?? parsed?.result;
+    if (!parsed || (parsed.status !== undefined && parsed.result !== undefined && parsed.status !== parsed.result)) {
+      throw cliError(binName, result, parsed);
+    }
+    return parsed;
+  }
+
+  function requirePassed(binName, result) {
+    const parsed = readOutcome(binName, result);
+    if (!result.ok || !isPassedResult(parsed)) throw cliError(binName, result, parsed);
+    return parsed;
+  }
+
+  function handleCliResult(binName, result, state) {
+    const parsed = readOutcome(binName, result);
+    const status = parsed.status ?? parsed.result;
     // Stage A cold start: a:scope's validate step returns the allocated runDir
     // + scope fingerprint but writes no scope record. Persist the pending
     // payload in BOTH the allocated dir's and the requested dir's sibling
     // scratch so a weak model can keep passing either path. Compare REAL paths
     // so junction/8.3 aliasing cannot bypass the mirror.
-    if (binName === 'a-scope' && result.ok && parsed?.ok === true
+    if (binName === 'a-scope' && result.ok && isPassedResult(parsed) && parsed.ok === true
         && parsed.step === 'validate' && isDigest(parsed.fingerprint)) {
       const allocatedDir = typeof parsed.runDir === 'string' && parsed.runDir.trim()
         ? realpathSync(resolve(parsed.runDir))
@@ -875,28 +876,27 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
       writeGOutcome(state.runDir, parsed ?? { status });
       return { ok: true, result, parsed, terminal: status };
     }
-    if (binName === 'g-package' && status === 'pass' && state?.runDir) {
-      clearGOutcome(state.runDir);
-    }
-    if (!result.ok) {
+    // B2 may legitimately return ok:false with a follow-up question.
+    const needsAnswers = (binName === 'b-supplement' || binName === 'b-answer') && status === 'needs-input';
+    if (!result.ok || (!needsAnswers && !isPassedResult(parsed))) {
       throw cliError(binName, result, parsed);
     }
-    if (parsed) {
-      // needs-input is a legitimate terminal outcome (e.g. b-supplement
-      // exits 0 with { ok:false, result:'needs-input' }): detectState
-      // surfaces the B2 questions card on the next plan cycle.
-      if (status === 'needs-input') {
-        return { ok: true, result, parsed };
-      }
-      if (status === 'fail' || status === 'stopped' || parsed.ok === false) {
-        throw cliError(binName, result, parsed);
-      }
-    }
+    if (binName === 'g-package' && status === 'pass' && state?.runDir) clearGOutcome(state.runDir);
     return { ok: true, result, parsed };
   }
 
   function cliError(name, result, parsed) {
-    const detail = parsed?.reason ?? parsed?.message ?? (firstLine(result.stderr) || firstLine(result.stdout));
+    let detail = firstLine(result.stderr);
+    if (!parsed) {
+      // Only use a trailing failure for diagnostics, never to authorize advancement.
+      const tail = String(result.stdout ?? '').trim().split(/}\s*(?=\{)/).at(-1);
+      const last = parseJsonResult(tail);
+      const failure = last?.ok === false || [last?.status, last?.result].some(v => ['fail', 'stopped'].includes(v));
+      detail ||= (failure && (last.reason || last.message)) || '缺少唯一完整的 JSON 结果，请检查命令输出是否为空、截断或包含多个结果';
+    } else if (!isPassedResult(parsed)) {
+      detail = parsed.reason || parsed.message || detail || '未识别到有效的成功结果';
+    }
+    detail ||= '命令未正常退出';
     const err = new Error(`${name} failed (exit ${result.status}): ${detail}`);
     err.code = 'CLI_STEP_FAILED';
     err.result = result;
@@ -946,7 +946,7 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
     if (merged.envFile) args.push('--env-file', merged.envFile);
     if (answers) args.push('--answers', answers);
     const result = runner.run('b-answer', args);
-    if (!result.ok) throw cliError('b:answer', result, parseJsonResult(result.stdout));
+    handleCliResult('b-answer', result, state);
     return { ok: true, result };
   }
 
@@ -984,7 +984,7 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
     if (merged.envFile) args.push('--env-file', merged.envFile);
     args.push('--timeout-ms', String(merged.timeoutMs ?? DEFAULT_FIGMA_TIMEOUT_MS));
     const result = runner.run('a-scope', args);
-    if (!result.ok) throw cliError('a:scope', result, parseJsonResult(result.stdout));
+    requirePassed('a:scope', result);
     // The authoritative pending marker is consumed once scope.vN + stage-A
     // exist. The caller's run-pointer is intentionally kept: after confirm it
     // keeps redirecting scratch -> allocated so mixed-path callers still land
@@ -1025,7 +1025,7 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
       '--output', approvalOutputDir(state, 'd'),
     ];
     const result = runner.run('d-accept', ['approve', ...args]);
-    if (!result.ok) throw cliError('d:approve', result, parseJsonResult(result.stdout));
+    requirePassed('d:approve', result);
     return { ok: true, result };
   }
 
@@ -1055,7 +1055,7 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
       '--output', approvalOutputDir(state, 'f'),
     ];
     const result = runner.run('f-accept', ['approve', ...args]);
-    if (!result.ok) throw cliError('f:approve', result, parseJsonResult(result.stdout));
+    requirePassed('f:approve', result);
     return { ok: true, result };
   }
 
@@ -1103,7 +1103,7 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
       '--output', approvalOutputDir(state, 'xdsite'),
     ];
     const result = runner.run('xdsite-approve', args);
-    if (!result.ok) throw cliError('xdsite:approve', result, parseJsonResult(result.stdout));
+    requirePassed('xdsite:approve', result);
     return { ok: true, result };
   }
 
@@ -1147,15 +1147,15 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
       args.push('--size-confirmation', confirmation.path, '--size-confirmation-sha256', confirmation.sha256);
     }
     const result = runner.run('g-package', args);
-    const parsed = parseJsonResult(result.stdout);
-    const status = parsed?.status ?? parsed?.result;
+    const parsed = readOutcome('g:package', result);
+    const status = parsed.status ?? parsed.result;
     if (status === 'needs-input' || status === 'stopped') {
       // Persist the reported fingerprint/details so readOnePageState exposes a
       // stable G-needs-input / G-stopped gate on the next plan cycle.
       writeGOutcome(state.runDir, parsed ?? { status });
       return { ok: true, result, parsed, terminal: status };
     }
-    if (!result.ok) throw cliError('g:package', result, parsed);
+    if (!result.ok || !isPassedResult(parsed)) throw cliError('g:package', result, parsed);
     clearGOutcome(state.runDir);
     return { ok: true, result };
   }
@@ -1315,7 +1315,7 @@ export function createOnePageAdapter({ onePageDir, execCli, options = {} } = {})
     const inputMat = materializeCredential(state.runDir, 'h-freeze-input', input);
     const result = runner.run('h-freeze', ['--input', inputMat.path, '--input-sha256', inputMat.sha256]);
     const parsed = parseJsonResult(result.stdout);
-    if (!result.ok || parsed?.status !== 'pass') {
+    if (!result.ok || parsed?.status !== 'pass' || !isPassedResult(parsed)) {
       throw cliError('h:freeze', result, parsed);
     }
     return { ok: true, result, parsed };

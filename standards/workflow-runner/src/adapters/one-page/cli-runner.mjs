@@ -41,31 +41,25 @@ export function renderCommand(binName, args = [], { onePageDir = DEFAULT_ONE_PAG
 // exact signature (win32 platform, UV_HANDLE_CLOSING on stderr, and a
 // successful JSON result already on stdout) and treat the run as recovered.
 // Anything else stays a strict failure.
-function parseJsonObject(text) {
-  const body = String(text ?? '').trim();
-  if (!body) return null;
-  const first = body.indexOf('{');
-  const last = body.lastIndexOf('}');
-  if (first < 0 || last <= first) return null;
+export function parseJsonResult(text) {
   try {
-    const parsed = JSON.parse(body.slice(first, last + 1));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    const value = JSON.parse(String(text ?? '').trim());
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
   } catch {
     return null;
   }
 }
 
+export function isPassedResult(value) {
+  if (!value || value.ok === false) return false;
+  const states = [value.status, value.result].filter(v => v !== undefined);
+  return states.length ? states.every(v => v === 'pass') : value.ok === true;
+}
+
 export function isWinLibuvTeardownCrash({ platform = process.platform, stderr = '', stdout = '' } = {}) {
   if (platform !== 'win32') return false;
   if (!/UV_HANDLE_CLOSING/.test(String(stderr ?? ''))) return false;
-  const parsed = parseJsonObject(stdout);
-  if (!parsed) return false;
-  // explicit failure signals always fail closed, teardown crash or not
-  if (parsed.ok === false || parsed.status === 'fail' || parsed.status === 'stopped'
-      || parsed.result === 'stopped') {
-    return false;
-  }
-  return parsed.ok === true || parsed.status === 'pass' || parsed.result === 'pass';
+  return isPassedResult(parseJsonResult(stdout));
 }
 /**
  * Pure black-box CLI executor for standards/one-page/bin/*.mjs.
