@@ -16,6 +16,7 @@ import { runHFreeze } from '../../src/h-freeze/h-freeze.mjs';
 import { interruptedProcess } from '../helpers/interrupted-process.mjs';
 import { inspectSiteSource } from '../../src/xdsite/build-preview-site.mjs';
 import { measureStage } from '../browser-test-budget.mjs';
+import { makeMemoryKv } from './comment-kv.mjs';
 
 export async function verifyXdsiteChain(options,root) {
   const output = join(root,'xdsite');
@@ -160,7 +161,12 @@ export async function verifyXdsiteChain(options,root) {
     });
   } finally { renameSync(parked,first.roundDir); }
 
-  const { default:worker } = await import(pathToFileURL(join(first.roundDir,'worker-template.js')).href);
+  const { createWorker } = await import(pathToFileURL(join(first.roundDir,'worker-template.js')).href);
+  const kv = makeMemoryKv();
+  const worker = createWorker({ getSdk:async () => ({
+    getCurrentUser:() => ({ id:'reviewer',name:'合成评审' }),
+    createRuntime:() => ({ kv }),
+  }) });
   const types = { html:'text/html',css:'text/css',js:'text/javascript',mjs:'text/javascript',json:'application/json',otf:'font/otf' };
   const ASSETS = { fetch(request) {
     const path = new URL(request.url).pathname.slice(1);
@@ -171,7 +177,10 @@ export async function verifyXdsiteChain(options,root) {
   } };
   const server = createServer(async (request,response) => {
     try {
-      const result = await worker.fetch(new Request('http://127.0.0.1:' + server.address().port + request.url,{ method:request.method }),{ ASSETS });
+      const result = await worker.fetch(new Request('http://127.0.0.1:' + server.address().port + request.url,{
+        method:request.method,headers:request.headers,
+        ...(request.method === 'POST' ? { body:request,duplex:'half' } : {}),
+      }),{ ASSETS });
       response.writeHead(result.status,Object.fromEntries(result.headers));
       response.end(Buffer.from(await result.arrayBuffer()));
     } catch { response.writeHead(500).end(); }
@@ -210,8 +219,73 @@ export async function verifyXdsiteChain(options,root) {
     const additional = { ...batch,comments:[{ ...batch.comments[0],commentId:'new-comment',text:'处理期间新增' }] };
     const triage = triageComments({ round,batches:[batch,additional],decisions:{ [batch.comments[0].commentId]:{ kind:'locale',basis:'合成已确认' } } });
     assert.deepEqual(triage.comments.map(({ route,addedDuringTriage,status }) => [route,addedDuringTriage,status]),[['E',false,'unresolved'],['manual',true,'unresolved']]);
+    await verifyBuiltComments(browser,origin,first.roundDir);
   } finally {
     try { await browser?.close(); } finally { await new Promise((resolve) => server.close(resolve)); }
   }
   assert.deepEqual(fileHashes(eRoot),original);
+}
+
+async function verifyBuiltComments(browser,origin,roundDir) {
+  const config = JSON.parse(readFileSync(join(roundDir,'assets/qa-preview/config.json'),'utf8'));
+  const button = config.nodes.find(node => node.nodeId === '10:6');
+  assert.ok(button,'组装产物应保留首页下一屏按钮');
+  const viewport = { width:1450,height:900 };
+  const page = await browser.newPage({ viewport,reducedMotion:'reduce' });
+  page.setDefaultTimeout(5000);
+  await page.goto(origin + '/qa-preview/');
+  const product = page.frameLocator('#product');
+  const screen = product.locator('[data-screen].is-current:visible');
+  const submit = async text => {
+    await page.locator('#comment').fill(text);
+    const [response] = await Promise.all([
+      page.waitForResponse(r => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/qa-comments'),
+      page.locator('#comments button[type=submit]').click(),
+    ]);
+    assert.equal(response.status(),200,'评论必须写入组装包的 Worker');
+    assert.equal(new URL(response.url()).searchParams.get('pageKey'),config.commentPageId);
+    const { durable,comment } = await response.json();
+    assert.equal(durable,true);
+    assert.equal(comment.body,text);
+    await page.locator('#close-comments').click();
+    return comment.meta.location;
+  };
+  const btn = await product.locator('#' + button.domId).boundingBox();
+  await page.locator('#locate').click();
+  await page.mouse.click(btn.x + btn.width / 2,btn.y + btn.height / 2);
+  const point = await submit('组装包点选');
+  assert.equal(point.target.domId,button.domId);
+  assert.equal(point.rect,undefined);
+
+  await page.locator('#next').click();
+  await product.locator('[data-screen].is-current:visible:not(#' + point.screen + ')').waitFor();
+  const screenId = await screen.getAttribute('id');
+  const box = await screen.boundingBox();
+  await page.locator('#locate').click();
+  await page.mouse.move(box.x + box.width * .35,box.y + box.height * .3);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width * .65,box.y + box.height * .6,{ steps:5 });
+  await page.mouse.up();
+  const area = await submit('组装包框选');
+  assert.equal(area.target.domId,screenId);
+  for (const [key,value] of Object.entries({ x:.35,y:.3,w:.3,h:.3 })) {
+    assert.ok(Math.abs(area.rect[key] - value) < .005,key);
+  }
+
+  // 新上下文没有提交端缓存，必须从组装包的共享接口恢复评论。
+  const reader = await browser.newPage({ viewport,reducedMotion:'reduce' });
+  reader.setDefaultTimeout(5000);
+  await reader.goto(origin + '/qa-preview/');
+  await reader.reload();
+  await reader.locator('#toggle-comments').click();
+  const jump = reader.locator('.qc-note-jump');
+  await jump.filter({ hasText:'组装包点选' }).waitFor();
+  await jump.filter({ hasText:'组装包框选' }).click();
+  const target = reader.frameLocator('#product').locator('#' + screenId + '.is-current');
+  const fitted = await target.boundingBox();
+  const highlight = await reader.locator('.qc-jump-highlight').boundingBox();
+  assert.ok(Math.abs(highlight.x - fitted.x - fitted.width * .35) < 3);
+  assert.ok(Math.abs(highlight.y - fitted.y - fitted.height * .3) < 3);
+  assert.ok(Math.abs(highlight.width - fitted.width * .3) < 3);
+  assert.ok(Math.abs(highlight.height - fitted.height * .3) < 3);
 }
