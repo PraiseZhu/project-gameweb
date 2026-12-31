@@ -279,9 +279,12 @@ function latestC3CheckDir(runDirReal) {
   return best;
 }
 
-function readStageRecordInDir(rootReal, dir, label) {
+function readStageRecordInDir(rootReal, dir, label, { required = false } = {}) {
   const path = join(dir, 'stage-record.json');
-  if (!existsSync(path)) return null;
+  if (!existsSync(path)) {
+    if (required) throw corrupt(`${label} 缺失，请恢复本轮记录后重试：${path}`);
+    return null;
+  }
   const record = readJsonInside(rootReal, path, label);
   verifyStageRecordShape(record, label);
   return { path, record };
@@ -440,17 +443,23 @@ function manifestFiles(entry, metaName) {
   }
 }
 
-// Read the patched page meta a real c:patch round leaves at c4.rN/build/.
-// finishBuild recomputes page.version and the files map after patching, so the
-// downstream D/F/xdsite/G inputs must bind THIS version/files, not the C2 one.
-function readC4BuildMeta(runDirReal, c4Dir) {
-  const buildDir = join(c4Dir.dir, 'build');
+// Validate only the active pack. A patched C4 build supersedes C2.
+function readBuildMeta(runDirReal, buildDir, stage) {
   const metaPath = join(buildDir, 'c2-build-meta.json');
-  if (!existsSync(metaPath)) return null;
-  const meta = readJsonInside(runDirReal, metaPath, 'c4 build meta');
-  if (!isPlainObject(meta)) throw corrupt('c4 build meta 不是对象');
-  const pageVersion = isDigest(meta.version) ? meta.version : null;
-  const files = isPlainObject(meta.files) ? meta.files : null;
+  const meta = readJsonInside(runDirReal, metaPath, stage + ' build meta');
+  if (!isPlainObject(meta) || !isDigest(meta.version) || !isPlainObject(meta.files)) {
+    throw corrupt(`${stage} 页面清单损坏，请恢复本轮构建目录后重试。`);
+  }
+  const { version: pageVersion, files } = meta;
+  const pages = Object.keys(files).filter((name) => name.startsWith('page/'));
+  if (!pages.some((name) => name.endsWith('.html'))) throw corrupt(`${stage} 页面清单缺少 HTML 入口，请恢复本轮构建目录。`);
+  const root = realpathSync(buildDir);
+  for (const name of pages) {
+    const file = resolve(root, name);
+    const label = `${stage} 页面文件 ${name} 缺失或不可用，请恢复本轮构建目录后重试`;
+    assertInsideDir(root, file, label);
+    if (!lstatSync(file).isFile()) throw corrupt(label);
+  }
   return { dir: buildDir, metaPath, pageVersion, files, pagePack: buildDir };
 }
 
@@ -504,17 +513,29 @@ function gConfirmationSha(gRoot, gDir, name) {
   }
 }
 
-// The real g-package CLI writes no round dir on needs-input/stopped; the
-// adapter persists that terminal outcome to .wf-confirm/g-outcome.json inside
-// the runDir so the next detectState can surface a stable human gate.
-function readGOutcomeMarker(runDirReal) {
-  // adapter records the g-package outcome in the sibling <runDir>.wf-runner/
-  const path = join(runDirReal + '.wf-runner', 'g-outcome.json');
-  if (!existsSync(path)) return null;
+// Only absent markers mean no pending work. Never restart after a failed read.
+function readMarker(runDirReal, name, validate) {
+  const dir = runDirReal + '.wf-runner';
+  const path = join(dir, name);
   try {
-    // the marker lives outside runDir, so parse directly (it is our own file).
+    const parent = lstatSync(dir, { throwIfNoEntry: false });
+    if (!parent) return null;
+    if (!parent.isDirectory()) throw new Error('invalid marker directory');
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) return null;
+    if (!stat.isFile()) throw new Error('invalid marker file');
     const parsed = JSON.parse(readFileSync(path, 'utf8'));
-    if (!isPlainObject(parsed) || (parsed.status !== 'needs-input' && parsed.status !== 'stopped')) return null;
+    const value = isPlainObject(parsed) && validate(parsed);
+    if (value) return value;
+  } catch {
+    // Report missing targets, unreadable files and invalid JSON consistently.
+  }
+  throw corrupt(`流程记录 ${name} 损坏或目标目录不可用，请核对目录并从备份恢复记录后重试。`);
+}
+
+function readGOutcomeMarker(runDirReal) {
+  return readMarker(runDirReal, 'g-outcome.json', (parsed) => {
+    if (parsed.status !== 'needs-input' && parsed.status !== 'stopped') return null;
     return {
       status: parsed.status,
       fingerprint: isDigest(parsed.fingerprint) ? parsed.fingerprint : null,
@@ -525,11 +546,8 @@ function readGOutcomeMarker(runDirReal) {
       reason: typeof parsed.reason === 'string' ? parsed.reason : null,
       severity: typeof parsed.severity === 'string' ? parsed.severity : null,
     };
-  } catch {
-    return null;
-  }
+  });
 }
-
 
 // ---- adapter-private Stage A pending marker ----------------------------------
 // a:scope's first step only prints { ok, step:'validate', summary, fingerprint,
@@ -542,27 +560,13 @@ const A_SCOPE_PENDING_SCHEMA = 'wf-runner-a-scope-pending/v1';
 const A_SCOPE_PENDING_FILE = 'a-scope-pending.json';
 
 function readAScopePending(runDirReal) {
-  const path = join(runDirReal + '.wf-runner', A_SCOPE_PENDING_FILE);
-  if (!existsSync(path)) return null;
-  try {
-    const stat = lstatSync(path);
-    if (stat.isSymbolicLink() || !stat.isFile()) return null;
-    const parsed = JSON.parse(readFileSync(path, 'utf8'));
-    if (!isPlainObject(parsed)) return null;
+  return readMarker(runDirReal, A_SCOPE_PENDING_FILE, (parsed) => {
     if (parsed.schema !== A_SCOPE_PENDING_SCHEMA) return null;
     if (!isDigest(parsed.fingerprint)) return null;
     if (!isPlainObject(parsed.summary)) return null;
-    // The pending run dir must still exist as a real (non-symlink) directory;
-    // a deleted or poisoned target fails closed back to stage 'empty'.
     if (typeof parsed.runDir !== 'string' || !parsed.runDir.trim()) return null;
-    const target = resolve(parsed.runDir);
-    if (!existsSync(target)) return null;
-    const targetStat = lstatSync(target);
-    if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) return null;
-    return parsed;
-  } catch {
-    return null;
-  }
+    return lstatSync(resolve(parsed.runDir)).isDirectory() ? parsed : null;
+  });
 }
 
 // ---- single-hop run-pointer redirect -----------------------------------------
@@ -574,26 +578,13 @@ const RUN_POINTER_SCHEMA = 'wf-runner-run-pointer/v1';
 const RUN_POINTER_FILE = 'run-pointer.json';
 
 function readRunPointer(runDirReal) {
-  const path = join(runDirReal + '.wf-runner', RUN_POINTER_FILE);
-  if (!existsSync(path)) return null;
-  try {
-    const stat = lstatSync(path);
-    if (stat.isSymbolicLink() || !stat.isFile()) return null;
-    const parsed = JSON.parse(readFileSync(path, 'utf8'));
-    if (!isPlainObject(parsed)) return null;
+  return readMarker(runDirReal, RUN_POINTER_FILE, (parsed) => {
     if (parsed.schema !== RUN_POINTER_SCHEMA) return null;
     const target = parsed.targetRunDir;
-    if (typeof target !== 'string' || !target.trim()) return null;
-    const targetAbs = resolve(target);
-    if (!existsSync(targetAbs)) return null;
-    const targetStat = lstatSync(targetAbs);
-    if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) return null;
-    const targetReal = realpathSync(targetAbs);
-    if (targetReal === runDirReal) return null;
-    return targetReal;
-  } catch {
-    return null;
-  }
+    if (typeof target !== 'string' || !target.trim() || !lstatSync(resolve(target)).isDirectory()) return null;
+    const real = realpathSync(resolve(target));
+    return real === runDirReal ? null : real;
+  });
 }
 
 export function readOnePageState(runDir, options = {}, runner) {
@@ -617,11 +608,10 @@ export function readOnePageState(runDir, options = {}, runner) {
   // the authoritative run dir was allocated elsewhere. Follow it once (never
   // recursively) so every entry point lands on the same run.
   {
-    const pointer = readRunPointer(runDirReal);
-    if (pointer && !existsSync(join(runDirReal, 'run.json'))
+    if (!existsSync(join(runDirReal, 'run.json'))
         && scanScopeFiles(runDirReal).length === 0
         && scanTopLevelStageFiles(runDirReal).length === 0) {
-      runDirReal = pointer;
+      runDirReal = readRunPointer(runDirReal) ?? runDirReal;
     }
   }
 
@@ -683,18 +673,18 @@ export function readOnePageState(runDir, options = {}, runner) {
     ? readJsonInside(runDirReal, b2QuestionsPath, 'b2 questions.json')
     : null;
 
-  const b3 = b3Dir ? readStageRecordInDir(runDirReal, b3Dir.dir, 'b3 stage-record.json') : null;
-  const c1 = c1Dir ? readStageRecordInDir(runDirReal, c1Dir.dir, 'c1 stage-record.json') : null;
-  const c2 = c2Dir ? readStageRecordInDir(runDirReal, c2Dir.dir, 'c2 stage-record.json') : null;
+  const b3 = b3Dir ? readStageRecordInDir(runDirReal, b3Dir.dir, 'b3 stage-record.json', { required: true }) : null;
+  const c1 = c1Dir ? readStageRecordInDir(runDirReal, c1Dir.dir, 'c1 stage-record.json', { required: true }) : null;
+  const c2 = c2Dir ? readStageRecordInDir(runDirReal, c2Dir.dir, 'c2 stage-record.json', { required: true }) : null;
   const c3Dir = latestC3CheckDir(runDirReal);
   const c3 = c3Dir ? readStageRecordInDir(runDirReal, c3Dir.dir, 'c3 stage-record.json') : null;
   // real c4 layout: c4.rN/check/stage-record.json, patched page pack at c4.rN/build/
   const c4 = c4Dir
-    ? readStageRecordInDir(runDirReal, join(c4Dir.dir, 'check'), 'c4 stage-record.json')
+    ? readStageRecordInDir(runDirReal, join(c4Dir.dir, 'check'), 'c4 stage-record.json', { required: true })
     : null;
-  const e = eDir ? readStageRecordInDir(eRoot, eDir.dir, 'e stage-record.json') : null;
+  if (c2 && !c4) readBuildMeta(runDirReal, c2Dir.dir, 'C2');
+  const e = eDir ? readStageRecordInDir(eRoot, eDir.dir, 'e stage-record.json', { required: true }) : null;
   const g = gDir ? readStageRecordInDir(gRoot, gDir.dir, 'g-package stage-record.json') : null;
-  const gOutcome = readGOutcomeMarker(runDirReal);
   const gReport = gDir ? readGReport(gRoot, gDir.dir) : null;
   const aScopePending = !latestScope ? readAScopePending(runDirReal) : null;
 
@@ -739,7 +729,7 @@ export function readOnePageState(runDir, options = {}, runner) {
     c1: c1 && c1Dir ? { dir: c1Dir, ...c1 } : null,
     c2: c2 && c2Dir ? { dir: c2Dir, ...c2 } : null,
     c3: c3 && c3Dir ? { dir: c3Dir, ...c3 } : null,
-    c4: c4 && c4Dir ? { dir: c4Dir, ...c4, build: readC4BuildMeta(runDirReal, c4Dir), pagePack: join(c4Dir.dir, 'build') } : null,
+    c4: c4 && c4Dir ? { dir: c4Dir, ...c4, build: readBuildMeta(runDirReal, join(c4Dir.dir, 'build'), 'C4'), pagePack: join(c4Dir.dir, 'build') } : null,
     d: d && dApproval ? { dir: dApproval, ...d, fingerprint: approvalFingerprint(dApproval) } : null,
     e: e && eDir ? { dir: eDir, ...e } : null,
     f: f && fApproval ? { dir: fApproval, ...f, fingerprint: approvalFingerprint(fApproval) } : null,
@@ -863,6 +853,7 @@ export function readOnePageState(runDir, options = {}, runner) {
     if (!have || !want || want !== have) { stale.xdsite = true; entries.xdsite.approval = null; }
   }
 
+  const gOutcome = entries.h || entries.g ? null : readGOutcomeMarker(runDirReal);
   let stage = currentStage(entries, { isMultilang, gOutcome });
   // Stage A two-step bootstrap: the first a:scope call only validates and
   // prints a fingerprint; the adapter's pending marker IS the human gate until

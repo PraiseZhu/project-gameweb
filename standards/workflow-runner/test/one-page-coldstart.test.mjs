@@ -1,3 +1,4 @@
+import { writeC2Page } from './helpers/one-page-fixture.mjs';
 ﻿import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -297,34 +298,31 @@ test('state-reader surfaces A-scope-pending gate from the marker alone', async (
   }
 });
 
-test('corrupt pending marker stays empty (fail-closed)', async () => {
+test('corrupt pending marker blocks (fail-closed)', async () => {
   const scratch = mkdtempSync(join(tmpdir(), 'wf-cold-'));
   mkdirSync(scratch + '.wf-runner', { recursive: true });
   writeFileSync(pendingPath(scratch), '{bad json');
-  const state = readOnePageState(scratch);
-  assert.equal(state.stage, 'empty');
+  assert.throws(() => readOnePageState(scratch), { code: 'STAGE_RECORD_CORRUPT' });
 });
 
-test('pending marker without a 64-hex fingerprint stays empty', async () => {
+test('pending marker without a 64-hex fingerprint blocks', async () => {
   const scratch = mkdtempSync(join(tmpdir(), 'wf-cold-'));
   mkdirSync(scratch + '.wf-runner', { recursive: true });
   writeJson(pendingPath(scratch), { schema: 'wf-runner-a-scope-pending/v1', fingerprint: 'short', summary: {}, runDir: scratch });
-  const state = readOnePageState(scratch);
-  assert.equal(state.stage, 'empty');
+  assert.throws(() => readOnePageState(scratch), { code: 'STAGE_RECORD_CORRUPT' });
 });
 
-test('pending marker with wrong schema stays empty', async () => {
+test('pending marker with wrong schema blocks', async () => {
   const scratch = mkdtempSync(join(tmpdir(), 'wf-cold-'));
   mkdirSync(scratch + '.wf-runner', { recursive: true });
   writeJson(pendingPath(scratch), {
     schema: 'something-else/v9',
     fingerprint: 'a'.repeat(64), summary: { link: 'x' }, runDir: scratch,
   });
-  const state = readOnePageState(scratch);
-  assert.equal(state.stage, 'empty');
+  assert.throws(() => readOnePageState(scratch), { code: 'STAGE_RECORD_CORRUPT' });
 });
 
-test('pending marker pointing at a deleted runDir stays empty', async () => {
+test('pending marker pointing at a deleted runDir blocks', async () => {
   const scratch = mkdtempSync(join(tmpdir(), 'wf-cold-'));
   mkdirSync(scratch + '.wf-runner', { recursive: true });
   writeJson(pendingPath(scratch), {
@@ -332,19 +330,29 @@ test('pending marker pointing at a deleted runDir stays empty', async () => {
     fingerprint: 'b'.repeat(64), summary: { link: 'x' },
     runDir: join(scratch, 'does-not-exist'),
   });
-  const state = readOnePageState(scratch);
-  assert.equal(state.stage, 'empty');
+  assert.throws(() => readOnePageState(scratch), { code: 'STAGE_RECORD_CORRUPT' });
 });
 
-test('run-pointer pointing at a deleted runDir is ignored (fail-closed)', async () => {
+test('run-pointer pointing at a deleted runDir blocks (fail-closed)', async () => {
   const scratch = mkdtempSync(join(tmpdir(), 'wf-cold-'));
   mkdirSync(scratch + '.wf-runner', { recursive: true });
   writeJson(pointerPath(scratch), {
     schema: 'wf-runner-run-pointer/v1',
     targetRunDir: join(scratch, 'does-not-exist'),
   });
-  const state = readOnePageState(scratch);
-  assert.equal(state.stage, 'empty');
+  assert.throws(() => readOnePageState(scratch), { code: 'STAGE_RECORD_CORRUPT' });
+});
+
+test('damaged pending marker blocks before any CLI call and remains intact', async () => {
+  const runDir = mkdtempSync(join(tmpdir(), 'wf-cold-'));
+  mkdirSync(runDir + '.wf-runner');
+  writeFileSync(pendingPath(runDir), '{bad');
+  const calls = [];
+  const out = await makeEngine(calls).next({ workflow: 'one-page', runDir, options: SCOPE_OPTS });
+  assert.equal(out.action, 'BLOCKED');
+  assert.match(out.reason, /a-scope-pending/);
+  assert.deepEqual(calls, []);
+  assert.equal(readFileSync(pendingPath(runDir), 'utf8'), '{bad');
 });
 
 test('run-pointer never recurses: a pointer chain resolves a single hop only', async () => {
@@ -445,7 +453,7 @@ function advance(runDir, bin) {
   } else if (bin === 'c-generate') {
     mk(join(runDir, 'c2.r1'), { recursive: true });
     const rec = mkStage({ stage: 'C', kind: 'c-page-generate', path: 'c2-build-meta.json' });
-    writeJson(join(runDir, 'c2.r1', 'c2-build-meta.json'), { version: rec.output.version });
+    writeC2Page(join(runDir, 'c2.r1'), rec.output.version);
     writeJson(join(runDir, 'c2.r1', 'stage-record.json'), rec);
   } else if (bin === 'c-check') {
     mk(join(runDir, 'c3-check-x'), { recursive: true });

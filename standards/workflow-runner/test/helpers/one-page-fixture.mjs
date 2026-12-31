@@ -280,3 +280,8 @@ export function buildRunDir({ stopAt = 'empty', multilang = false, baseLanguage 
   ctx.g = g;
   return ctx;
 }
+
+export function writeC2Page(dir, version, scopeVersion) {
+  writeJson(join(dir, 'c2-build-meta.json'), { schema: 'onepage-c-page/v1', baseLanguage: 'cn', scopeVersion, version, files: pageFileMap() });
+  writePagePack(dir);
+}
