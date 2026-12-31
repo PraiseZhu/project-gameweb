@@ -31,6 +31,7 @@ import { buildStageRecord } from '../src/stage-record.mjs';
 import { byteDigest, HANDOFF_CONSUMER } from '../src/handoff-check.mjs';
 import {
   buildPreviewSite,
+  previewShellFiles,
   inspectRound,
   inspectSiteSource,
   SITE_MANIFEST,
@@ -706,6 +707,8 @@ test('issue #306：多语言 E/F 新增外语图片独立绑定、预算与归�
     const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
     cfg.fingerprint = manifest.fingerprint;
     cfg.commentPageId = 'onepage-' + manifest.fingerprint.slice(0, 24) + '-r' + manifest.round;
+    // 指纹改变后，入口的轮次资源路径必须同步生成，才能测到后续验收规则。
+    writeFileSync(join(cloneDir, 'assets/qa-preview/index.html'), previewShellFiles(cfg, []).get('index.html'));
     writeFileSync(cfgPath, Buffer.from(JSON.stringify(cfg, null, 2) + '\n'));
   };
   const makeLowEstimatePReport = (lowEstimate) => {

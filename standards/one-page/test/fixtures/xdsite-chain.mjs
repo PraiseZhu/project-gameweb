@@ -185,7 +185,7 @@ export async function verifyXdsiteChain(options,root) {
       return worker.fetch(new Request(url,init),{ ASSETS });
     },
   });
-  const args = Object.entries(deliveryInputs).filter(([key]) => key !== 'status')
+  const args = Object.entries(deliveryInputs).filter(([key]) => key !== 'status' && key !== 'reviewShell')
     .flatMap(([key,value]) => ['--' + key.replace(/[A-Z]/g, c => '-' + c.toLowerCase()),value]);
   const log = console.log;
   let cliResult;
@@ -256,7 +256,8 @@ export async function verifyXdsiteChain(options,root) {
       await fresh.route('**/*',route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
       const opened = await fresh.newPage();
       for (const reload of [false,true]) {
-        const configResponse = opened.waitForResponse(res => new URL(res.url()).pathname === '/qa-preview/config.json');
+        const configResponse = opened.waitForResponse(res => new URL(res.url()).pathname ===
+          `/qa-preview/v${currentConfig.reviewShellVersion}-${currentConfig.commentPageId}/config.json`);
         if (reload) await opened.reload();
         else await opened.goto(shared.href);
         assert.equal((await (await configResponse).json()).siteRound,plan.round);

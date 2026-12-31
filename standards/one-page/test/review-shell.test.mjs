@@ -22,9 +22,9 @@ function temp(t) {
 }
 
 test('模板发布版本覆盖本机和站点两套静态文件',()=>{
-  const snapshot = [false,true].flatMap(remote => [...shellFiles({remote,entry:'cn.html'})]
+  const snapshot = [false,true].flatMap(remote => [...shellFiles({remote,entry:'cn.html',pageId:remote ? 'onepage-'+'a'.repeat(24)+'-r2' : null})]
     .map(([name,buf])=>[name,byteDigest(buf)]));
-  const releases = { '1.0.0': 'c17d4e5da2cdcc8cf97c2956dc42ba5da988ca9c650b129d325b4c3fa094050e' };
+  const releases = { '1.0.1': '18d4bb5c506f4e2bc2c02cd43d42186ebf7c787901cc8ae541e42ca1a0db288e', '1.0.0': 'c17d4e5da2cdcc8cf97c2956dc42ba5da988ca9c650b129d325b4c3fa094050e' };
   assert.ok(releases[SHELL_VERSION] === byteDigest(Buffer.from(JSON.stringify(snapshot))),
     '共享壳模板变化，须更新 SHELL_VERSION 和发布快照');
 });

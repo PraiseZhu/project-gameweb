@@ -7,11 +7,15 @@ if ((location.protocol === 'http:' && location.hostname === '127.0.0.1') || (rem
   status.textContent = '正在加载预览配置…';
   try {
     const [config, presets] = await Promise.all(['config.json', 'qa-devices.json'].map(async (path) => {
-      const response = await fetch(path);
+      const response = await fetch(new URL(path, import.meta.url));
       if (!response.ok) throw new Error('预览配置不可用');
       return response.json();
     }));
     if (remote) {
+      const directory = new URL('.', import.meta.url).pathname;
+      if (directory !== '/qa-preview/' && directory !== '/qa-preview/v' + config.reviewShellVersion + '-' + config.commentPageId + '/') {
+        throw new Error('工具栏与站点轮次不一致，已停用评论，请重新打开本轮链接');
+      }
       for (const name of ['contextmenu','dragstart','copy','cut','selectstart']) document.addEventListener(name,(event) => {
         if (!event.target.closest?.('input,textarea,select,[contenteditable="true"]')) event.preventDefault();
       });

@@ -2381,13 +2381,26 @@ fb.save(sys.argv[3])
   assert.throws(() => approveXdsite(makeApproveBundle(atkAssetManifest.cloneDir, atkAssetManifest.manifestSha256, 'atk-am').approveArgs), /assets\/manifest\.json 与确定性重建字节不符.*必须重新验收/);
 
   // 非成品文件全类别实测复现：篡改 assets/qa-preview/config.json（保留 fingerprint/siteRound）+ 自洽 manifest -> approveXdsite 确定性再生硬拦
-  const atkConfig = tamperClone('r2-qa-config', (cloneDir) => {
+  const changeUpload = (cloneDir) => {
     const cfgPath = join(cloneDir, 'assets/qa-preview/config.json');
     const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
     cfg.capabilities = { imageUpload: true };
     writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n');
+  };
+  // 单改配置应先被来源核对拦截。同步改写来源后，仍须被原始输入重建检查拦截。
+  const staleSource = tamperClone('r2-qa-stale-source', changeUpload);
+  assert.throws(() => inspectRound(staleSource.cloneDir, pOptsReal), /工具栏来源记录与模板、配置或轮次不一致/);
+  const atkConfig = tamperClone('r2-qa-config', (cloneDir, manifest) => {
+    changeUpload(cloneDir);
+    manifest.reviewShell.imageUpload = true;
   });
-  assert.throws(() => approveXdsite(makeApproveBundle(atkConfig.cloneDir, atkConfig.manifestSha256, 'atk-cfg').approveArgs), /QA 预览壳或 worker-template\.js 与确定性生成结果不一致.*必须重新验收/);
+  assert.throws(() => approveXdsite(makeApproveBundle(atkConfig.cloneDir, atkConfig.manifestSha256, 'atk-cfg').approveArgs), /工具栏来源记录与模板、配置或轮次不一致/);
+  // 来源字段不变时仍应逐字节核对完整配置。
+  const changedBytes = tamperClone('r2-qa-config-bytes', (cloneDir) => {
+    const cfgPath = join(cloneDir, 'assets/qa-preview/config.json');
+    writeFileSync(cfgPath, readFileSync(cfgPath, 'utf8') + '\n');
+  });
+  assert.throws(() => approveXdsite(makeApproveBundle(changedBytes.cloneDir, changedBytes.manifestSha256, 'atk-cfg-bytes').approveArgs), /QA 预览壳或 worker-template\.js 与确定性生成结果不一致.*必须重新验收/);
 
   // 仅篡改 commentApi（保留 fingerprint/siteRound）+ 自洽 manifest -> approveXdsite 硬拦
   const atkCommentApi = tamperClone('r2-qa-comment-api', (cloneDir) => {

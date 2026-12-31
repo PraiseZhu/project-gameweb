@@ -68,7 +68,7 @@ test('pruneDeadAssets：manifest 不进入扫描语料（登记全部资产，�
   rmSync(dir, { recursive: true, force: true });
 });
 
-test('worker 模板：哈希资产 immutable、config 直通 no-cache 且不重写 etag、壳 mjs immutable', () => {
+test('worker 模板：哈希资产 immutable、config 直通 no-cache 且不重写 etag、壳文件重新验证', () => {
   const tpl = readFileSync(new URL('../xdsite/worker-template.js', import.meta.url), 'utf8');
   assert.match(tpl, /max-age=31536000, immutable/);
   assert.match(tpl, /hashedAssetName/);
