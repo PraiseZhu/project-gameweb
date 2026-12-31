@@ -1634,7 +1634,9 @@ export async function contentChecks(page, meta, end, bindings = {}, options = {}
         let originKind = null;
         let modalId = null;
         if (section) {
-          originNode = section.querySelector(':scope > .screen-content') ?? section;
+          originNode = section.querySelector(':scope > .screen-content')
+            ?? section.querySelector(':scope > .variant-face:not([hidden]) > .screen-content')
+            ?? section;
           originKind = 'screen';
         } else {
           const overlayLayout = node.closest('.overlay-layout');
@@ -4502,7 +4504,7 @@ export function readAdaptiveInPage(device) {
     foreground.push(...[...screen.querySelectorAll('[data-foreground], [data-foreground-group]')].map((node) => ({ ...box(node), anchor: node.getAttribute('data-fg-anchor') || '', owner: node.getAttribute('data-foreground-owner') || '', screen: screen.id, painted: piecePainted(node) })));
     kv.push(...[...screen.querySelectorAll('img.cover, img[data-hero-background]')].map((node) => ({ ...box(node), id: node.closest('[id]')?.id, cover: node.classList.contains('cover'), screen: screen.id })));
     const sloganNodes = new Set(screen.querySelectorAll('[data-slogan]'));
-    for (const container of [screen, ...screen.querySelectorAll(':scope > .screen-content')]) {
+    for (const container of [screen, ...screen.querySelectorAll(':scope > .screen-content, :scope > .variant-face:not([hidden]) > .screen-content')]) {
       for (const child of container.children) {
         if (child.id && getComputedStyle(child).alignSelf === 'end') sloganNodes.add(child);
       }

@@ -83,7 +83,7 @@ function isDefinitionNode(node) {
 }
 
 function isDirectSecChild(node) {
-  return node?.type === "FRAME" && parseName(node.name).prefix === "sec";
+  return (node?.type === "FRAME" || node?.type === "INSTANCE") && parseName(node.name).prefix === "sec";
 }
 
 function numberedDirectSecFrames(node) {

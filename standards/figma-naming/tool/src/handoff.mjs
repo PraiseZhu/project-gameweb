@@ -151,56 +151,151 @@ function sectionNumberOf(node) {
   return Number.isSafeInteger(number) ? number : null;
 }
 
-function moduleSectionOf(node, byId, sectionCounts, pageId) {
+function sectionParentContainerOf(secNode, byId, pageId) {
+  const parentId = secNode?.parentId;
+  if (parentId == null || parentId === pageId) return null;
+  const parent = byId.get(parentId);
+  if (!parent || parent.id === pageId || parent.role === "sec") return null;
+  const label = String(parent.label ?? "").trim();
+  const rawName = String(parent.name ?? "").trim();
+  const name = rawName || (parent.role && label ? `${parent.role}/${label}` : label);
+  return name ? { id: parent.id, name } : null;
+}
+
+function hasDuplicateSectionAcrossContainers(doc) {
+  const nodes = doc?.nodes || [];
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  const pageId = doc?.page?.id;
+  const containersByNumber = new Map();
+  for (const node of nodes) {
+    if (node.status !== "determined" || node.role !== "sec") continue;
+    const number = sectionNumberOf(node);
+    if (number == null) continue;
+    const container = sectionParentContainerOf(node, byId, pageId);
+    if (!container) continue;
+    let names = containersByNumber.get(number);
+    if (!names) {
+      names = new Set();
+      containersByNumber.set(number, names);
+    }
+    names.add(container.name);
+    if (names.size >= 2) return true;
+  }
+  return false;
+}
+
+function sectionScopeKeyOf(containerName, number) {
+  return `${containerName ?? ""}\0${number}`;
+}
+
+function semanticContainerTokenOf(node) {
+  if (node?.status !== "determined" || !node.role || node.role === "sec") return null;
+  const label = String(node.label ?? "").trim() || String(node.name ?? "").replace(/^[^/]+\//, "").trim();
+  if (!label) return null;
+  const langs = langsKeyOf(node);
+  const paramKey = moduleParamKeyOf(node);
+  const base = paramKey ? `${node.role}/${label}@${paramKey}` : `${node.role}/${label}`;
+  return langs ? `${base}@lang=${langs}` : base;
+}
+
+function semanticAncestorPathOf(node, byId, pageId) {
+  const parts = [];
+  const seen = new Set([node.id]);
+  let parentId = node.parentId;
+  while (parentId != null && parentId !== pageId) {
+    if (seen.has(parentId)) break;
+    seen.add(parentId);
+    const cur = byId.get(parentId);
+    if (!cur || cur.role === "sec") break;
+    const token = semanticContainerTokenOf(cur);
+    if (token) parts.push(token);
+    parentId = cur.parentId;
+  }
+  return parts.reverse();
+}
+
+function moduleSectionOf(node, byId, sectionCounts, pageId, useContainerScope) {
   const seen = new Set();
   let current = node;
   while (current) {
-    if (seen.has(current.id)) return { number: null, problem: "parent-cycle" };
+    if (seen.has(current.id)) return { number: null, container: null, problem: "parent-cycle" };
     seen.add(current.id);
     if (current.role === "sec") {
       const number = sectionNumberOf(current);
-      if (number == null || current.status !== "determined") return { number: null, problem: "invalid-section" };
-      return { number, problem: sectionCounts.get(number) > 1 ? "duplicate-section" : null };
+      if (number == null || current.status !== "determined") {
+        return { number: null, container: null, problem: "invalid-section" };
+      }
+      const container = useContainerScope
+        ? sectionParentContainerOf(current, byId, pageId)?.name ?? null
+        : null;
+      const scopeKey = sectionScopeKeyOf(container, number);
+      return {
+        number,
+        container,
+        problem: sectionCounts.get(scopeKey) > 1 ? "duplicate-section" : null,
+      };
     }
     const parentId = current.parentId;
-    if (parentId == null) return { number: null, problem: null };
+    if (parentId == null) return { number: null, container: null, problem: null };
     current = byId.get(parentId);
     // The selected page can itself be a sec: inspect it before treating it as the boundary.
-    if (!current && parentId === pageId) return { number: null, problem: null };
-    if (!current) return { number: null, problem: "missing-parent" };
+    if (!current && parentId === pageId) return { number: null, container: null, problem: null };
+    if (!current) return { number: null, container: null, problem: "missing-parent" };
   }
-  return { number: null, problem: null };
+  return { number: null, container: null, problem: null };
 }
 
-function collectModuleCandidates(doc) {
+function collectModuleCandidates(doc, { useContainerScope = false } = {}) {
   const nodes = doc?.nodes || [];
   const byId = new Map(nodes.map((node) => [node.id, node]));
+  const pageId = doc?.page?.id;
   const sectionCounts = new Map();
   for (const node of nodes) {
     if (node.status !== "determined" || node.role !== "sec") continue;
     const number = sectionNumberOf(node);
-    if (number != null) sectionCounts.set(number, (sectionCounts.get(number) || 0) + 1);
+    if (number == null) continue;
+    const container = useContainerScope
+      ? sectionParentContainerOf(node, byId, pageId)?.name ?? null
+      : null;
+    const scopeKey = sectionScopeKeyOf(container, number);
+    sectionCounts.set(scopeKey, (sectionCounts.get(scopeKey) || 0) + 1);
   }
   const byKey = new Map();
   for (const node of nodes) {
     const nameKey = moduleKeyOf(node);
     if (!nameKey) continue;
-    const section = moduleSectionOf(node, byId, sectionCounts, doc?.page?.id);
-    // A sec is identified by its number; ordinary wrappers never enter the key.
-    const key = section.number == null ? nameKey
-      : node.role === "sec" ? `sec/${section.number}` : `sec/${section.number}::${nameKey}`;
-    const group = byKey.get(key) || { role: node.role, nodes: [], problem: null };
+    const section = moduleSectionOf(node, byId, sectionCounts, pageId, useContainerScope);
+    // A sec is identified by its number (scoped by named parent container only when multi-container);
+    // keep `::` as the single boundary between scope and module key so downstream consumers
+    // (`key.split('::').slice(1).join('::')`) always recover the exact module key.
+    const secKey = section.number == null ? null
+      : section.container ? `${section.container}::sec/${section.number}` : `sec/${section.number}`;
+    const secScope = section.number == null ? null
+      : section.container ? `${section.container}>sec/${section.number}` : `sec/${section.number}`;
+    const key = secScope == null ? nameKey
+      : node.role === "sec" ? secKey : `${secScope}::${nameKey}`;
+    const group = byKey.get(key) || {
+      role: node.role,
+      nodes: [],
+      problem: null,
+      inSection: section.number != null && node.role !== "sec",
+      secScope,
+      nameKey,
+    };
     group.nodes.push(node);
     group.problem ||= section.problem;
     byKey.set(key, group);
   }
-  return byKey;
+  return { byKey, byId, pageId };
 }
 
 /** 先按 sec 编号限定范围，再唯一匹配前缀+名称；屏外使用页级范围，歧义单列。 */
 export function sameModulesOf(pcDoc, mobileDoc) {
-  const pcMap = collectModuleCandidates(pcDoc);
-  const mobileMap = collectModuleCandidates(mobileDoc);
+  const useContainerScope = hasDuplicateSectionAcrossContainers(pcDoc) || hasDuplicateSectionAcrossContainers(mobileDoc);
+  const pcData = collectModuleCandidates(pcDoc, { useContainerScope });
+  const mobileData = collectModuleCandidates(mobileDoc, { useContainerScope });
+  const pcMap = pcData.byKey;
+  const mobileMap = mobileData.byKey;
   const keys = [...new Set([...pcMap.keys(), ...mobileMap.keys()])].sort();
   const paired = [];
   const unmatched = [];
@@ -211,8 +306,47 @@ export function sameModulesOf(pcDoc, mobileDoc) {
     const mobileGroup = mobileMap.get(key);
     const pcNodes = pcGroup?.nodes || [];
     const mobileNodes = mobileGroup?.nodes || [];
-    const role = (pcGroup || mobileGroup).role;
+    const meta = pcGroup || mobileGroup;
+    const role = meta.role;
     const problem = pcGroup?.problem || mobileGroup?.problem;
+    if (!problem && hasBothEnds && meta.inSection && (pcNodes.length > 1 || mobileNodes.length > 1)) {
+      const subPc = new Map();
+      const subMobile = new Map();
+      const pushSub = (target, list, data) => {
+        for (const node of list) {
+          const anc = semanticAncestorPathOf(node, data.byId, data.pageId);
+          const subKey = anc.length
+            ? `${meta.secScope}>${anc.join(">")}::${meta.nameKey}`
+            : key;
+          const bucket = target.get(subKey) || [];
+          bucket.push(node);
+          target.set(subKey, bucket);
+        }
+      };
+      pushSub(subPc, pcNodes, pcData);
+      pushSub(subMobile, mobileNodes, mobileData);
+      const subKeys = [...new Set([...subPc.keys(), ...subMobile.keys()])].sort();
+      if (subKeys.length > 1) {
+        for (const subKey of subKeys) {
+          const sPc = subPc.get(subKey) || [];
+          const sMobile = subMobile.get(subKey) || [];
+          if (sPc.length > 1 || sMobile.length > 1) {
+            ambiguous.push({
+              key: subKey, role, reason: "duplicate-module",
+              pcIds: sPc.map((node) => node.id), mobileIds: sMobile.map((node) => node.id),
+            });
+            continue;
+          }
+          if (sPc.length === 1 && sMobile.length === 1) {
+            paired.push({ key: subKey, role, pcId: sPc[0].id, mobileId: sMobile[0].id });
+            continue;
+          }
+          for (const node of sPc) unmatched.push({ key: subKey, end: "pc-only", id: node.id });
+          for (const node of sMobile) unmatched.push({ key: subKey, end: "mobile-only", id: node.id });
+        }
+        continue;
+      }
+    }
     if (problem || (hasBothEnds && (pcNodes.length > 1 || mobileNodes.length > 1))) {
       ambiguous.push({
         key, role, reason: problem || "duplicate-module",
