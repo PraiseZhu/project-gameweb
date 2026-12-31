@@ -5,6 +5,13 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { pillowPython } from './helpers/python.mjs';
+import { skipWithoutPlaywright } from './helpers/env.mjs';
+import { browserCaseMs } from './browser-test-budget.mjs';
+import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
+import { buildPage } from '../src/c-page-render.mjs';
+import { localeHtml } from '../src/e-multilang/locale-html.mjs';
+import { measureLocale } from '../src/e-multilang/e-check.mjs';
+import { verifyLocaleImage } from '../src/e-multilang/e-build.mjs';
 import {
   resampleLocaleImage,
 } from '../src/e-multilang/locale-image-resample.mjs';
@@ -85,3 +92,108 @@ test('gw10: 外语图运行时可见性核验拒绝缺图占位/未加载/零尺
     assert.ok(verdict.failures.some((row) => row.id === bad.id), bad.id);
   }
 });
+
+// gw #10 B1 回归：缺切图时 locale-html 会删掉 src，只留 data-locale-image="missing" /
+// data-untranslated-image；生成页真实 CSS `.is-enhanced img:not([src]){visibility:hidden}`
+// 把 img 自身藏成 visibility:hidden。只要宿主可见，这张缺图仍必须被正式核验拦下；
+// 宿主真隐藏（hidden / visibility:hidden / display:none）放行；e-build 预览与标记保留。
+// 页面 CSS 直接取生产 buildPage 生成的 styles.css，标记直接取生产 localeHtml 输出，
+// 量测跑生产 measureLocale，不使用任何模拟实现。
+
+function generatedPageStyles() {
+  const screen = { id:'screen', scope:'page', role:'sec', status:'determined', type:'FRAME', label:'1',
+    box:{ x:0, y:0, w:390, h:844 }, pageBox:{ x:0, y:0, w:390, h:844 }, parentBox:{ x:0, y:0, w:390, h:844 } };
+  const built = buildPage({ baseLanguage:'cn', ends:['pc'],
+    inventories:{ pc:{ nodes:[screen], relations:[], attachments:{} } },
+    manifest:{ assets:[], fonts:[] }, pairing:{} });
+  const styles = built.files['css/styles.css'];
+  assert.ok(styles.includes('.is-enhanced img:not([src]){visibility:hidden}'),
+    '真实生成页 CSS 必须含 .is-enhanced img:not([src]) 规则');
+  return styles;
+}
+
+async function mountMissingLocaleImage(browser, root, { hostStyle = '', hostAttr = '' } = {}) {
+  const probe = await browser.newPage();
+  let html;
+  try {
+    const source = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><script src="js/config.js" defer></script></head><body>'
+      + '<div data-device="pc"><section class="screen is-current" data-screen="one" id="pc-screen">'
+      + '<div id="logo" class="host" style="position:relative;width:400px;height:100px' + hostStyle + '"' + hostAttr + '>'
+      + '<img class="art" src="assets/logo-en.webp" alt="" style="width:400px;height:100px"></div>'
+      + '</section></div></body></html>';
+    html = await localeHtml(probe, source, { tag:'en', lang:'en', rows:[],
+      images:[{ id:'logo', asset:'assets/logo-en.webp', replacement:null }] }, 'zh-CN');
+  } finally { await probe.close(); }
+  const imageTag = html.match(/<img[^>]*>/)?.[0] ?? '';
+  assert.match(imageTag, /data-locale-image="missing"/);
+  assert.match(imageTag, /data-untranslated-image/);
+  assert.doesNotMatch(imageTag, /\ssrc=/);
+  const finalHtml = html
+    .replace('<head>', '<head><style>' + generatedPageStyles() + '</style>')
+    .replace('<html lang="en">', '<html lang="en" class="is-enhanced">');
+  mkdirSync(join(root, 'js'), { recursive: true });
+  writeFileSync(join(root, 'en.html'), finalHtml);
+  writeFileSync(join(root, 'js/config-en.js'), 'window.OnePageConfig={language:"en",actions:{},bindings:{}};');
+}
+
+const measuredLocale = { lang:'en', tag:'en', rows:[], excluded:[] };
+const measuredMeta = { ends:['pc'], nodes:[] };
+
+test('gw10 B1: 真实 Chromium 生成页 .is-enhanced CSS 下可见宿主缺图必须被 measureLocale 拦断',
+  { skip: skipWithoutPlaywright(), timeout: browserCaseMs }, async (context) => {
+    const root = mkdtempSync(join(tmpdir(), 'gw10-b1-visible-'));
+    context.after(() => rmSync(root, { recursive: true, force: true }));
+    const { browser } = await launchChromium();
+    try {
+      await mountMissingLocaleImage(browser, root);
+      await assert.rejects(
+        measureLocale(browser, root, measuredLocale, measuredMeta),
+        /外语图不可见或未加载.*缺切图占位/);
+    } finally { await browser.close(); }
+  });
+
+test('gw10 B1: 真隐藏宿主缺图在真实 Chromium 下必须放行',
+  { skip: skipWithoutPlaywright(), timeout: browserCaseMs }, async (context) => {
+    const { browser } = await launchChromium();
+    try {
+      for (const variant of [
+        { name:'hidden 属性', hostAttr:' hidden' },
+        { name:'visibility:hidden', hostStyle:';visibility:hidden' },
+        { name:'display:none', hostStyle:';display:none' },
+      ]) {
+        const root = mkdtempSync(join(tmpdir(), 'gw10-b1-hidden-'));
+        context.after(() => rmSync(root, { recursive: true, force: true }));
+        await mountMissingLocaleImage(browser, root, variant);
+        const records = await measureLocale(browser, root, measuredLocale, measuredMeta);
+        assert.ok(records.length > 0, variant.name + ' 真隐藏页面应完成量测');
+      }
+    } finally { await browser.close(); }
+  });
+
+test('gw10 SC-02: e-build 预览保留缺图 missing 标记且不吞其他异常',
+  { skip: skipWithoutPlaywright(), timeout: browserCaseMs }, async (context) => {
+    const root = mkdtempSync(join(tmpdir(), 'gw10-sc02-'));
+    context.after(() => rmSync(root, { recursive: true, force: true }));
+    const { browser } = await launchChromium();
+    try {
+      // 预览：缺切图不抛错，成品保留 data-locale-image="missing" 与 data-untranslated-image，去掉 src。
+      await mountMissingLocaleImage(browser, root);
+      const html = readFileSync(join(root, 'en.html'), 'utf8');
+      assert.match(html, /data-locale-image="missing"[^>]*data-untranslated-image|data-untranslated-image[^>]*data-locale-image="missing"/);
+      // 其他真实错误照常拦下，不能被静默吞掉。
+      const probe = await browser.newPage();
+      try {
+        const broken = '<!doctype html><html lang="zh-CN"><head><script src="js/config.js" defer></script></head>'
+          + '<body><div id="other"><img src="assets/logo-en.webp" alt=""></div></body></html>';
+        await assert.rejects(
+          localeHtml(probe, broken, { tag:'en', lang:'en', rows:[],
+            images:[{ id:'logo', asset:'assets/logo-en.webp', replacement:null }] }, 'zh-CN'),
+          /缺成品图片锚点/);
+      } finally { await probe.close(); }
+      const base = { width:400, height:100, box:{ w:400, h:100 } };
+      assert.equal(verifyLocaleImage(base, { width:400, height:100, box:{ w:400, h:100 }, path:'assets/logo.webp' }, 'logo'), 'assets/logo.webp');
+      assert.throws(
+        () => verifyLocaleImage(base, { width:800, height:120, box:{ w:400, h:100 }, path:'assets/logo.webp' }, 'logo'),
+        /外语图尺寸或比例与已批准布局不符/);
+    } finally { await browser.close(); }
+  });

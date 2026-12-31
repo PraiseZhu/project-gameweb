@@ -569,16 +569,36 @@ export async function measureLocale(browser, root, locale, meta, capture) {
             const imageFacts = [...document.querySelectorAll('img[data-locale-image], img[data-untranslated-image]')]
               .filter((el) => !scope || scope.contains(el))
               .map((el) => {
-                const visible = Boolean(el.getClientRects().length && !el.closest('[hidden],[inert]'));
-                const style = visible ? getComputedStyle(el) : null;
-                const rect = visible ? el.getBoundingClientRect() : { width: 0, height: 0 };
+                const style = getComputedStyle(el);
+                const hiddenAncestor = Boolean(el.closest('[hidden],[inert]'));
+                const rect = el.getBoundingClientRect();
+                const ownVisible = Boolean(el.getClientRects().length && !hiddenAncestor
+                  && style.display !== 'none' && style.visibility !== 'hidden' && style.visibility !== 'collapse' && Number(style.opacity) > 0);
+                // gw #10 B1：locale-html 对缺切图占位删掉 src 后，生成页 `.is-enhanced img:not([src]){visibility:hidden}`
+                // 会把 img 自身藏成 visibility:hidden；只要宿主容器真的可见，这张“可见宿主上的缺图”
+                // 仍必须参与核验（与 overlay-proof 底页沉降同口径）。宿主真隐藏时不计入，放行。
+                const missingSlot = el.getAttribute('data-locale-image') === 'missing'
+                  || (el.hasAttribute('data-untranslated-image') && !el.hasAttribute('src') && !el.getAttribute('data-src'));
+                const hostVisible = (() => {
+                  if (!missingSlot || style.display === 'none' || Number(style.opacity) <= 0) return false;
+                  const host = el.parentElement;
+                  if (!host) return false;
+                  for (let cur = host; cur; cur = cur.parentElement) {
+                    if (cur.hidden || cur.inert) return false;
+                    const s = getComputedStyle(cur);
+                    if (s.display === 'none' || s.visibility === 'hidden' || s.visibility === 'collapse' || Number(s.opacity) <= 0) return false;
+                  }
+                  return Boolean(host.getClientRects().length);
+                })();
+                const visible = Boolean(ownVisible || hostVisible);
+                const box = visible ? rect : { width: 0, height: 0 };
                 return {
                   id: el.id || el.getAttribute('src') || el.getAttribute('data-src') || 'img',
                   untranslatedImage: el.hasAttribute('data-untranslated-image'),
                   loaded: Boolean(el.complete && el.naturalWidth > 0),
-                  width: rect.width,
-                  height: rect.height,
-                  visible: Boolean(visible && style && style.visibility !== 'hidden' && Number(style.opacity) > 0),
+                  width: box.width,
+                  height: box.height,
+                  visible,
                   src: el.getAttribute('src') || el.currentSrc || el.getAttribute('data-src') || ''
                 };
               });
