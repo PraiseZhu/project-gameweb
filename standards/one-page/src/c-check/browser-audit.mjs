@@ -23,6 +23,8 @@ import { parseVariationSettings, sameVariationAxes, matchesPlatformFontResource 
 import { c2NodeView } from '../c2-contract.mjs';
 import { applyAffine, buildGeometryIndex, computeWorldTransform, geometryKey, invertAffine, isIdentityLinear, localCorners, multiplyAffine, multiplyLinear, resolveLocalSize } from '../rotation-geometry.mjs';
 import { collectModalAcceptancePlan, compositeOverlayReference, judgeModalAcceptance, judgeVectorCoverage, overlayPlacement, sameColor, MODAL_ACCEPTANCE_RULE } from './overlay-reference.mjs';
+import { auditG1BrowserPage } from './gate-browser.mjs';
+import { G1_REQUIRED_INTERACTIONS, G1_REQUIRED_MENU_KINDS, SC_B1_VIEWPORTS } from './gate-contract.mjs';
 
 export const ASSET_MEDIA_TYPES = Object.freeze({ svg: 'image/svg+xml', webp: 'image/webp', png: 'image/png' });
 
@@ -5410,8 +5412,10 @@ export function shapeRuntimeVerdict(facts) {
  * 复比，文字遮罩/豁免/阈值与 sec default 同一套口径。打不开、懒加载未完成、
  * 缺参考图一律 fail 或 not_run，绝不静默当作通过。
  */
-export async function auditOverlayReference({ page, context, overlayRef, hostScreen, meta, chromium, capture, add, screenshots, results = [], deferredOverlays = null }) {
+export async function auditOverlayReference({ page, context, overlayRef, hostScreen, meta, chromium, capture, add, screenshots, results = [], deferredOverlays = null, g2TargetLanguages = null }) {
   const target = overlayRef.overlayId + ':overlay';
+  const g2Targets = Array.isArray(g2TargetLanguages)
+    ? [...new Set(g2TargetLanguages.filter((lang) => typeof lang === 'string' && lang))] : [];
   auditLog('overlay-enter:' + overlayRef.overlayId);
   const ready = await enterScreenState(page, { end: overlayRef.end, domId: hostScreen.domId, selectedTabs: [] });
   await page.mouse.move(-1, -1);
@@ -5534,7 +5538,7 @@ export async function auditOverlayReference({ page, context, overlayRef, hostScr
   if (deferred) {
     // verifyOn：路由弹窗用 langTargets 语言；direct-only 回落弹窗内容所属语言无法从
     // 路由推出，逐目标语言页试验（字体齐备的语言页才可能出 pass，闭环闸要求至少一条）。
-    const verifyOn = routed
+    const verifyOn = g2Targets.length ? g2Targets : routed
       ? overlayRef.languages.filter((lang) => lang !== 'direct')
       : (overlayRef.scopeTargets ?? []);
     const entry = { overlayId: overlayRef.overlayId, end: overlayRef.end, nodeId: overlayRef.nodeId,
@@ -5553,6 +5557,18 @@ export async function auditOverlayReference({ page, context, overlayRef, hostScr
     deferredOverlays?.push(entry);
     auditLog('overlay-deferred:' + overlayRef.overlayId);
     return results;
+  }
+  if (g2Targets.length) {
+    const entry = { overlayId: overlayRef.overlayId, end: overlayRef.end, nodeId: overlayRef.nodeId,
+      languages: overlayRef.languages, verifyIn: overlayRef.verifyIn, verifyOn: g2Targets,
+      g2AllTargetLocales: true,
+      figmaReferenceSha256: overlayRef.sha256, referenceSha256: overlayRef.sha256,
+      referencePath: overlayRef.path ?? null, viewport: overlayRef.viewport,
+      placement, fullscreen: expectedFullscreen, domFullscreen: geometry.fullscreen, geometryOk,
+      reason: 'G2：F 阶段要求全部目标语种对每个可达弹窗完成视觉签核' };
+    add('D04', target + ':g2-deferred', true, { ...entry, lazy });
+    deferredOverlays?.push(entry);
+    auditLog('overlay-g2-deferred:' + overlayRef.overlayId);
   }
   const overlayScreenshot = await page.screenshot({ animations: 'allow', scale: 'css' });
   const composite = compositeOverlayReference({ baseScreenshot: expectedFullscreen ? null : baseScreenshot,
@@ -6353,11 +6369,16 @@ function createAuditSetup(browser, origin, meta, errors) {
   };
 }
 
-export async function auditBrowser({ root, meta, config, manifest, samples, referenceCases, sourceRails, designDialogs, capture, sourceInventories = null, dataContract = null, obligations = null }) {
+export async function auditBrowser({ root, meta, config, manifest, samples, referenceCases, sourceRails, designDialogs, capture, sourceInventories = null, dataContract = null, obligations = null,
+  g1 = false, g1RequiredInteractions = G1_REQUIRED_INTERACTIONS, g1RequiredMenuKinds = G1_REQUIRED_MENU_KINDS,
+  g1RequireOverlayStackMarkers = false, g2TargetLanguages = null }) {
   const server = createSafeStaticServer(root);
   const watchdog = setInterval(() => {}, 60000);
   const results = [];
   const screenshots = [];
+  const g1Evidence = [];
+  const g2Targets = Array.isArray(g2TargetLanguages)
+    ? [...new Set(g2TargetLanguages.filter((lang) => typeof lang === 'string' && lang))] : [];
   // shape-coverage 需要进入弹层/变体状态才能量的行（静态层收集），运行时核验后合并出账。
   const shapeRuntimeRows = [];
   let browser;
@@ -7357,7 +7378,8 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
       const { page, context } = await setup(overlayRef.viewport);
       try {
         await auditOverlayReference({ page, context, overlayRef, hostScreen: screensOfEnd[0], meta,
-          chromium: browser.version(), capture, add, screenshots, results, deferredOverlays });
+          chromium: browser.version(), capture, add, screenshots, results, deferredOverlays,
+          g2TargetLanguages: g2Targets });
       } catch (error) {
         results.push(finding('D04', target, 'not_run', error.message));
       } finally { await context.close(); }
@@ -7760,6 +7782,26 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
     } catch (error) {
       add('D08', 'modal-entry', false, { error: error.message });
     }
+    if (g1) {
+      for (const end of meta.ends ?? []) {
+        for (const [width, height] of SC_B1_VIEWPORTS[end] ?? []) {
+          const { page, context } = await setup({ width, height }, { reducedMotion: 'reduce' });
+          try {
+            g1Evidence.push(await auditG1BrowserPage(page, {
+              language: meta.baseLanguage,
+              end,
+              width,
+              height,
+              requiredInteractions: g1RequiredInteractions,
+              requiredMenuKinds: g1RequiredMenuKinds,
+              requireOverlayStackMarkers: g1RequireOverlayStackMarkers,
+            }));
+          } finally {
+            await context.close();
+          }
+        }
+      }
+    }
     const floatingPlans = sourceInventories ? planFloatingVideoOverlays(sourceInventories, meta, { manifest }) : [];
     let missing;
     let chromiumVersion = null;
@@ -7813,7 +7855,8 @@ export async function auditBrowser({ root, meta, config, manifest, samples, refe
       missing = server.requestedPaths().filter(({ status }) => status >= 400);
     }
     add('D01', 'runtime', errors.length === 0 && missing.length === 0, { errors, missing });
-    return { results, screenshots, deferredOverlays, environment: { chromium: chromiumVersion ?? browser.version() } };
+    return { results, screenshots, deferredOverlays, ...(g1Evidence.length ? { g1: g1Evidence } : {}),
+      environment: { chromium: chromiumVersion ?? browser.version() } };
   } finally {
     clearInterval(watchdog);
     if (!outerClosed) {

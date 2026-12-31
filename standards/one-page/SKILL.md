@@ -204,6 +204,40 @@ E 的 LOCALE_GATE 消费端复用 #263（4567f7d）的 revisionTargets 语义：
 
 验收清单只从真实 `open-modal` 与 `@go=` 义务生成，不按弹窗名称过滤。每个弹窗从真实触发按钮打开，并核对目标 `modalId`、嵌套层级、关闭按钮 / Esc / 点遮罩外、关闭无残留、内部滚动、resize 与切端切语言。页面和每个弹窗根下的可见矢量（含填充与 `strokeGeometry` 纯描边）要有非空产出，打开后在记录的位置可见；缺勾、分隔线、加号或透明空画布直接失败。外语弹窗核验（`e-multilang/overlay-proof.mjs`）在强制开层/像素/真入口检查前复用 `reachableModalIds` 按端与目标语种的真实页面配置求页面触发器传递闭包：对无可达入口或仅属他语种的弹窗显式写入 `browser-screenshots.json` 的 `overlayExclusions`（记录 `unreachable-parent` / `not-target-locale` / `unreachable-modal` / `locale-hidden` 原因，其中 `locale-hidden` 仅用于被 `hiddenDomIds` 真实隐藏的语种弹窗，且 `e-check` / `f-proof` 会与 `hiddenDomIds` 真相源交叉核验，不放进 `overlayProofs` 以兼容下游 `f-proof` 与旧版 C3 `deferredOverlayProofs` 直接续跑 E）；不得通过 DOM 缺失推断不可达，确实可达的弹窗若入口缺失、不可点或打开目标错误，即使另一路入口成功也必须 fail。
 
+## Wave 1 共用选择器与状态契约（A/B/G，2026-12-29）
+
+本小节是 Wave 1-A、Wave 1-B 与 Wave 1-G 共用的唯一测试契约。渲染、布局和门禁均使用下列实际 DOM 选择器，不再新增同义标记。
+
+### 语言与可见变体
+
+- 页面语言根使用 `html[lang="zh-CN|zh-TW|en|ja|ko"]`。每个语种独立 HTML 与 `window.OnePageConfig.language` 保持一致，语言作用域 CSS 统一写成 `html[lang="…"]` 前缀。
+- 当前页的 `lang` 变体必须真实进入当前语言 HTML，或保持 `hidden` 与 `inert` 双属性隐藏。注入变体节点保留 `data-variant-slot` 与 `.variant-injected`，外语专属节点保留 `data-foreign-lang-node` 与 `data-foreign-langs="cn,tw,en,kr"`。同一 `data-variant-slot` 只允许一个可见节点，非当前语言节点不得可见。
+- 状态宿主使用 `[data-state][data-state-host]`，直接子面使用 `[data-variant-value]`。同一时刻只允许一个可见面，其 `data-variant-value` 必须等于宿主 `data-state`。语言切换不得借用 `data-state` 充当语言键。
+
+### 屏幕、导航与控件状态
+
+- 当前有效设备使用 `[data-device]:not([hidden])`。当前屏使用 `[data-screen].is-current:not([hidden]):not([inert])`，并保留 `aria-hidden="false"`。非当前屏同时设置 `inert` 与 `aria-hidden="true"`。
+- `go-section` 当前项使用 `[data-action][data-nav-control][aria-current="true"]`，并同时带 `.is-selected`。非当前项移除 `aria-current`。`aria-current` 的当前值固定为字符串 `"true"`。
+- TAB 当前项使用 `[data-tab-group][aria-selected="true"]:not([hidden]):not([inert])`。
+- 菜单触发器使用 `[data-action][aria-controls][aria-expanded]`。展开时 `aria-expanded="true"`，目标 `[data-overlay][data-menu]` 非 `hidden` 且非 `inert`。收起时 `aria-expanded="false"`，目标同时带 `hidden` 与 `inert`。
+- 下拉选项按 `window.OnePageConfig.actions[id].type` 分工。`toggle-menu` 负责开合，`menu-select` 更新 `targets` 显示文案并收起，`open-link` 触发后收起。语言、区号、福利和表单下拉都走同一状态契约。
+- 折叠侧栏与抽屉沿用同一 `toggle-menu` 或 `[data-state]` 契约。不得只改 `display` 或类名而遗漏 `aria-expanded`、`hidden`、`inert`。
+- 顶栏、贴边悬浮块与前景锚点使用 `[data-viewport-rail="top"]`、`[data-viewport-side="left|right"]`、`[data-foreground][data-fg-anchor]` 与当前屏 `img.cover`。顶栏右侧操作区和同侧悬浮块均以当前视口为边界，横向滚动量必须为 0。
+
+### 弹窗层级、关闭与返回
+
+- 非菜单弹层统一使用 `[data-overlay]:not([data-menu])`，并具备 `role="dialog"`、`aria-modal="true"`、`tabindex="-1"`。关闭态必须同时带 `hidden` 与 `inert`，打开态必须去掉两者。
+- 叠层顺序由可见弹层当前 `z-index` 与 DOM 顺序从低到高确定。层级栈契约由 A 运行时实现并由 G 严格门禁核验。打开的第一层挂 `data-modal-stack-depth="0"`，第 n 层挂 `data-modal-stack-depth="n"`，子层同时挂 `data-modal-parent="<上一层弹窗 id>"`，各层以 `data-modal-stack-state="background|active"` 标记状态。关闭后移除该层标记，上一层恢复可见与可交互。
+- 关闭入口统一使用 `[data-dialog-close]`、配置动作 `close-modal` / `close-menu` 或 `Escape`。每次只关闭最上层。次级弹窗关闭后，父弹窗必须可见且非 `inert`，焦点回到子层 opener。
+- `data-modal-pair` 只表示跨端续开身份，不能代替层级栈或返回关系。
+
+### G1/G2 门禁口径
+
+- SC-B1 视口矩阵共 10 档。PC 为 `1158×768`、`1366×768`、`1440×900`、`1888×768`、`1920×1080`、`2560×1080`。移动为 `375×667`、`390×844`、`768×1024`、`975×768`。基线语种与全部目标语种都需覆盖，Wave 1 验收基线为 `cn`、`tw`、`en`、`kr`。
+- G1 动态交互必须通过真实点击或键盘完成并留存证据。覆盖语言菜单、区号或表单选择菜单、福利或其它折叠菜单的展开与收起，时间前后态或多状态宿主切换，切屏后的 `aria-current` 更新与导航弹层打开，以及次级弹窗关闭返回上一级。每档同时记录 0 横向滚动、cover 无黑边、同侧悬浮块不重叠且间距至少 `16px`、顶栏右侧图标组跨语种右边距偏差不超过 `2px`。
+- G2 视觉签核覆盖全部目标语种与其全部可达弹窗，双端都要计数。每个组合要么具备 `pass` 像素证明和三图工件，要么具备经过真相源校验的显式排除。漏一条、缺工件或任一 `fail` 都阻断。
+- 旧版 `onepage-e-browser/v1` 证据继续兼容。A/B 合入前 G 门禁可独立启用做合成验证，A/B 合入后再切为 E/F 默认强制门禁。
+
 ## Record keeping
 
 范围记录和 A～H 统一环节记录写在仓库根 `runs/`（不进 git）。项目配置在 `projects/`（不进 git）。token 不得出现在记录或日志里。B 起用 `checkEntry` 做开工前检查。

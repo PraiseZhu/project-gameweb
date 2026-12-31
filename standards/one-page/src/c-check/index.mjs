@@ -320,6 +320,10 @@ async function auditRound(options, round) {
   const foreignLangMasks = [];
   try {
     browser = await auditBrowser({ root: join(pack, 'page'), meta, config, manifest, samples, referenceCases: references, sourceRails, sourceInventories: referenceInventories, dataContract: referenceContract, obligations: obligationBytes ? JSON.parse(obligationBytes) : null,
+      g1: options.g1Gate === true,
+      g2TargetLanguages: options.g2Gate === true
+        ? (referenceHandoff?.manifest?.scope?.languages ?? []).filter((language) => language !== meta.baseLanguage)
+        : null,
       designDialogs: planFullscreenDialogs(referenceInventories ?? {}, meta.baseLanguage),
       capture: async (item, screenshot, readiness, diagnostics) => (await Promise.all([{ domId: item.panelDomId ?? item.domId, region: null }, ...item.local.filter((target) =>
         item.panelSize || !item.approved.some((approval) => approval.domId === target.domId))].map(async (target) => {
@@ -470,7 +474,7 @@ async function auditRound(options, round) {
   const body = { schema: 'onepage-c-single-page/v1', status: problems.length ? 'fail' : 'pass', notRun, round,
     ...(waiverEvidence ? { waivers: waiverEvidence } : {}),
     pageVersion: meta.version, scopeVersion, files: meta.files, findings, ...(obligations ? {obligations} : {}), ...(navigationSelection ? {navigationSelection} : {}), ...(indicatorEvidence ? {indicatorEvidence} : {}), ...(foreignLangMasks.length ? { foreignLangMasks } : {}), pagingSamples, motionSkipped, coverage: summarizeChecks(findings), evidence: { ...evidence }, pixels: browser.screenshots,
-    ...(deferredOverlayProofs.length ? { deferredOverlayProofs } : {}) };
+    ...(deferredOverlayProofs.length ? { deferredOverlayProofs } : {}), ...(browser.g1?.length ? { g1: browser.g1 } : {}) };
   const version = sha256Hex(body);
   write(REPORT, json({ ...body, version }));
   const stage = json(buildStageRecord({ stage: 'C', round: round + 1, inputs: inputBinding(meta),
