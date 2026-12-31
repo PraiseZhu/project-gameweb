@@ -210,7 +210,7 @@ test('gw10 SC-02: e-build 预览保留缺图 missing 标记且不吞其他异常
 const fixtureFrame = (id, name, width, height, children, extra) => ({ id, name, type:'FRAME', children,
   absoluteBoundingBox:{ x:0, y:0, width, height }, ...extra });
 
-async function buildDefaultEWithRegisteredMissingImage(context) {
+async function buildDefaultE(context, { enImage = 'missing' } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'gw10-r1-'));
   const prefix = join(tmpdir(), 'gw10-r1-');
   context.after(() => {
@@ -223,12 +223,20 @@ async function buildDefaultEWithRegisteredMissingImage(context) {
     componentProperties:{ 'lang#0:0':{ type:'VARIANT', value:'cn' } },
     children:[{ id:'50:2:fill', name:'Rectangle 1', type:'RECTANGLE', absoluteBoundingBox:{ x:0, y:0, width:400, height:100 },
       fills:[{ type:'SOLID', visible:true, color:{ r:1, g:0, b:0, a:1 } }] }] };
-  // en 变体本身不可见：组件集仍“提供 en 变体”（B 阶段外语闸放行），但 E 阶段拿不到
-  // 可导出的 en 切图 → 登记 missingImages。这是当前屏可见宿主的缺图占位场景。
-  const enLogoVariant = { ...logoVariant, id:'50:3', name:'lang=en', visible:false,
+  const enFill = enImage === 'fit' ? { type:'IMAGE', imageRef:'img-en', scaleMode:'FIT', visible:true }
+    : enImage === 'fill' ? { type:'IMAGE', imageRef:'img-en', scaleMode:'FILL', visible:true }
+      : { type:'SOLID', visible:true, color:{ r:0, g:0, b:1, a:1 } };
+  const enW = enImage === 'missing' ? 400 : 800;
+  const enH = enImage === 'missing' ? 100 : 120;
+  // missing：en 变体本身不可见——组件集仍提供 en 变体（B 阶段外语闸放行），但 E 阶段
+  // 拿不到可导出的 en 切图 → 登记 missingImages。fit/fill：en 变体可见，且 IMAGE/FIT 或
+  // IMAGE/FILL 写在子层 RECTANGLE 上（编译后的扁平清单根无 children），供 PR432 B1 回归。
+  const enLogoVariant = { id:'50:3', name:'lang=en', type:'COMPONENT', visible:enImage !== 'missing',
+    absoluteBoundingBox:{ x:0, y:0, width:enW, height:enH },
     componentProperties:{ 'lang#0:0':{ type:'VARIANT', value:'en' } },
-    children:[{ ...logoVariant.children[0], id:'50:3:fill' }] };
-  const logoSet = { id:'50:1', name:'img/logo', type:'COMPONENT_SET', absoluteBoundingBox:{ x:0, y:0, width:400, height:100 },
+    children:[{ id:'50:3:fill', name:'Rectangle 1', type:'RECTANGLE', absoluteBoundingBox:{ x:0, y:0, width:enW, height:enH },
+      fills:[enFill] }] };
+  const logoSet = { id:'50:1', name:'img/logo', type:'COMPONENT_SET', absoluteBoundingBox:{ x:0, y:0, width:enW, height:enH },
     componentPropertyDefinitions:{ 'lang#0:0':{ type:'VARIANT', defaultValue:'cn', variantOptions:['cn','en'] } },
     children:[logoVariant, enLogoVariant] };
   const logoInst = { id:'10:9', name:'img/logo', type:'INSTANCE', componentId:'50:2',
@@ -236,8 +244,23 @@ async function buildDefaultEWithRegisteredMissingImage(context) {
   const section = fixtureFrame('10:2', 'sec/1-首页', 1920, 1080, [word, logoInst]);
   const document = { id:'1:2', name:'R1 fixture', type:'CANVAS',
     children:[fixtureFrame('10:1', 'cn_pc', 1920, 1080, [section]), logoSet] };
-  const renderPng = execFileSync(pillowPython(), ['-B', '-c',
-    'from PIL import Image; import sys; im=Image.new("RGB",(400,100),(200,40,40)); im.save(sys.stdout.buffer,"PNG")']);
+  const boxes = new Map();
+  const walk = (node) => {
+    if (node?.id && node.absoluteBoundingBox) boxes.set(node.id, node.absoluteBoundingBox);
+    for (const child of node?.children ?? []) walk(child);
+  };
+  walk(document);
+  const renderCache = new Map();
+  const renderFor = (id) => {
+    const box = boxes.get(id) ?? { width:400, height:100 };
+    const key = box.width + 'x' + box.height;
+    if (!renderCache.has(key)) {
+      renderCache.set(key, execFileSync(pillowPython(), ['-B', '-c',
+        'from PIL import Image; import sys; im=Image.new("RGB",(int(sys.argv[1]),int(sys.argv[2])),(200,40,40)); im.save(sys.stdout.buffer,"PNG")',
+        String(box.width), String(box.height)]));
+    }
+    return renderCache.get(key);
+  };
   const fetchImpl = async (address) => {
     const url = new URL(address);
     if (url.hostname === 'api.figma.com' || url.hostname === 'api.fixture.invalid') {
@@ -248,7 +271,10 @@ async function buildDefaultEWithRegisteredMissingImage(context) {
         return Response.json({ images });
       }
     }
-    if (url.hostname === 'render.fixture.invalid') return new Response(renderPng);
+    if (url.hostname === 'render.fixture.invalid') {
+      const id = decodeURIComponent(url.pathname.slice(1)).replace(/\.bin$/, '');
+      return new Response(renderFor(id));
+    }
     return Response.json({ images:{} });
   };
   const options = { url:'https://www.figma.com/design/RTEST/fixture?node-id=1-2', languages:'cn,en', baseLanguage:'cn', platform:'pc',
@@ -311,14 +337,15 @@ async function buildDefaultEWithRegisteredMissingImage(context) {
   mkdirSync(approvalRoot);
   const approved = approve({ ...approvalInput, output:join(approvalRoot, 'approved'), confirmation, confirmationSha256:byteDigest(confirmationBytes) });
   const eInputs = { ...approvalInput, ...assets, approval:approved.record, approvalVersion:approved.version,
-    handoffPack:b3.pack, handoffVersion:b3.version, consumerContract:HANDOFF_CONSUMER, runDir:join(root, 'e') };
+    handoffPack:b3.pack, handoffVersion:b3.version, consumerContract:HANDOFF_CONSUMER, runDir:join(root, 'e'),
+    fetchImpl, tokenValue, python:pillowPython() };
   const built = await runEBuild(eInputs);
   return { built, meta, section, root };
 }
 
 test('gw10 R1: 默认 runEBuild 在当前屏已登记 missingImages 时仍发布预览包，正式核验仍严格拒缺图',
   { skip: skipWithoutPlaywright(), timeout: browserCaseMs }, async (context) => {
-    const { built, meta } = await buildDefaultEWithRegisteredMissingImage(context);
+    const { built, meta } = await buildDefaultE(context);
     assert.equal(built.result, 'pass', JSON.stringify(built));
     const enHtml = readFileSync(join(built.pack, 'page/en.html'), 'utf8');
     assert.match(enHtml, /<img[^>]*data-locale-image="missing"/);
@@ -363,5 +390,96 @@ test('gw10 R1: 预览核验只放行精确登记的缺图占位，未登记或�
         visible:true, src:'', previewMissing:true }]).ok, true);
       assert.equal(mod.judgeLocaleImages([{ id:'not-loaded', untranslatedImage:false, loaded:false, width:400, height:100,
         visible:true, src:'assets/x.webp', previewMissing:true }]).ok, false);
+    } finally { await browser.close(); }
+  });
+
+// gw #10 PR432 B1：真实 compileOnePage → allNodesOf 扁平清单（根无 children），目标变体把
+// IMAGE/FIT 写在子层 RECTANGLE；默认 runEBuild 必须从同端同 scope 的目标子树取到 FIT，
+// 400×100 对 800×120 按 contain 重采样；FILL 与缺省仍按严格 1% 拦断。
+function imageDims(path) {
+  return execFileSync(pillowPython(), ['-B', '-c',
+    'from PIL import Image; import sys; im=Image.open(sys.argv[1]); print(im.width, im.height)', path]).toString().trim();
+}
+
+test('gw10 PR432 B1: 扁平清单子层 IMAGE/FIT 经真实编译与默认 runEBuild 按 FIT contain 重采样',
+  { skip: skipWithoutPlaywright(), timeout: browserCaseMs }, async (context) => {
+    const { built } = await buildDefaultE(context, { enImage:'fit' });
+    assert.equal(built.result, 'pass', JSON.stringify(built));
+    const enHtml = readFileSync(join(built.pack, 'page/en.html'), 'utf8');
+    const resampled = enHtml.match(/assets\/rs-[0-9a-f]+\.webp/)?.[0];
+    assert.ok(resampled, 'en 页必须引用按 FIT contain 重采样的产物');
+    assert.equal(imageDims(join(built.pack, 'page', resampled)), '400 100');
+    const manifest = JSON.parse(readFileSync(join(built.pack, 'e-manifest.json'), 'utf8'));
+    assert.ok(JSON.stringify(manifest).includes('"scaleMode":"FIT"') && JSON.stringify(manifest).includes('"fit":"contain"'),
+      'E 清单应记录 FIT contain 重采样元数据');
+  });
+
+test('gw10 PR432 B1: 子层 IMAGE/FILL 与缺省 FILL 超 1% 仍严格拦断',
+  { skip: skipWithoutPlaywright(), timeout: browserCaseMs }, async (context) => {
+    for (const enImage of ['fill', 'default']) {
+      const { built } = await buildDefaultE(context, { enImage });
+      assert.equal(built.result, 'stopped', enImage + ' 必须拦断：' + JSON.stringify(built));
+      assert.match(String(built.reason ?? ''), /外语图尺寸或比例与已批准布局不符/, enImage + '：' + String(built.reason));
+    }
+  });
+
+// gw #10 PR432 B2：可见宿主内 img[data-locale-image="replaced"] 永久无 src（只有 data-src 或
+// 两者都无）会被生成页真实 .is-enhanced img:not([src]) 藏成 visibility:hidden；默认
+// measureLocale 必须拦下，真隐藏放行；预览只豁免已登记缺图，不能豁免 replaced。
+async function mountReplacedImagePage(browser, root, { mode = 'data-src', hostAttr = '' } = {}) {
+  const probe = await browser.newPage();
+  let html;
+  try {
+    const source = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><script src="js/config.js" defer></script></head><body>'
+      + '<div data-device="pc"><section class="screen is-current" data-screen="one" id="pc-screen">'
+      + '<div id="logo" class="host" style="position:relative;width:400px;height:100px"' + hostAttr + '>'
+      + '<img class="art" data-src="assets/logo-en.webp" alt="" style="width:400px;height:100px"></div>'
+      + '</section></div></body></html>';
+    html = await localeHtml(probe, source, { tag:'en', lang:'en', rows:[],
+      images:[{ id:'logo', asset:'assets/logo-en.webp', replacement:'assets/logo-en-replaced.webp' }] }, 'zh-CN');
+  } finally { await probe.close(); }
+  const imageTag = html.match(/<img[^>]*>/)?.[0] ?? '';
+  assert.match(imageTag, /data-locale-image="replaced"/);
+  assert.doesNotMatch(imageTag, /\ssrc=/);
+  if (mode === 'none') html = html.replace(imageTag, imageTag.replace(/\sdata-src="[^"]*"/, ''));
+  if (mode === 'with-src') html = html.replace(imageTag, imageTag.replace(/\sdata-src="[^"]*"/, ' src="assets/logo.png"'));
+  const finalHtml = html
+    .replace('<head>', '<head><style>' + generatedPageStyles() + '</style>')
+    .replace('<html lang="en">', '<html lang="en" class="is-enhanced">');
+  mkdirSync(join(root, 'js'), { recursive: true });
+  writeFileSync(join(root, 'en.html'), finalHtml);
+  writeFileSync(join(root, 'js/config-en.js'), 'window.OnePageConfig={language:"en",actions:{},bindings:{}};');
+  if (mode === 'with-src') {
+    mkdirSync(join(root, 'assets'), { recursive: true });
+    writeFileSync(join(root, 'assets/logo.png'), master(400, 100));
+  }
+}
+
+test('gw10 PR432 B2: 可见宿主 replaced 永久无 src 必须被默认 measureLocale 拦断，真隐藏与有源放行',
+  { skip: skipWithoutPlaywright(), timeout: browserCaseMs }, async (context) => {
+    const { browser } = await launchChromium();
+    const openRoot = (tag) => {
+      const root = mkdtempSync(join(tmpdir(), 'gw10-pr432-b2-'));
+      const prefix = join(tmpdir(), 'gw10-pr432-b2-');
+      context.after(() => {
+        assert.ok(root.startsWith(prefix) && root.length > prefix.length, '隔离根路径断言：' + root);
+        rmSync(root, { recursive: true, force: true });
+      });
+      return root;
+    };
+    try {
+      for (const [mode, pattern] of [['data-src', /外语图未加载或解码失败/], ['none', /外语图缺图片地址/]]) {
+        const root = openRoot(mode);
+        await mountReplacedImagePage(browser, root, { mode });
+        await assert.rejects(measureLocale(browser, root, measuredLocale, measuredMeta), pattern, mode + ' 默认严格必须拦');
+        await assert.rejects(measureLocale(browser, root, measuredLocale, measuredMeta, null,
+          { previewMissingImages: [{ end:'pc', id:'logo', nodeId:'10:9', screen:'10:2' }] }), pattern, mode + ' 预览也不能豁免 replaced');
+      }
+      const hidden = openRoot('hidden');
+      await mountReplacedImagePage(browser, hidden, { mode:'data-src', hostAttr:' hidden' });
+      assert.ok((await measureLocale(browser, hidden, measuredLocale, measuredMeta)).length > 0, '真隐藏宿主必须放行');
+      const sourced = openRoot('src');
+      await mountReplacedImagePage(browser, sourced, { mode:'with-src' });
+      assert.ok((await measureLocale(browser, sourced, measuredLocale, measuredMeta)).length > 0, '有 src 正常图必须放行（不扩修原 P2）');
     } finally { await browser.close(); }
   });

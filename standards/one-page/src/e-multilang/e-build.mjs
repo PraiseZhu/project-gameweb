@@ -418,6 +418,34 @@ export function verifyLocaleImage(base, next, id) {
   return next.path;
 }
 
+// gw #10 PR432 B1：编译后清单是扁平节点表（根节点没有 children），稿上 IMAGE/FIT/FILL
+// 可能写在目标变体子层。按同端同 scope + parentId 关联目标子树（只收目标自己的后代，
+// 不串兄弟或其他变体），交给 imageScaleMode：根自身 fills 优先，其次目标子树；缺省/FILL 口径不变。
+function localeImageScaleMode(byEnd, plan) {
+  const nodes = byEnd?.[plan?.end];
+  const node = nodes?.get(plan?.nodeId);
+  if (!node) return imageScaleMode(node);
+  const scope = node.scope;
+  const byParent = new Map();
+  for (const item of nodes.values()) {
+    if (!item || item.scope !== scope || !item.parentId) continue;
+    const list = byParent.get(item.parentId) ?? [];
+    list.push(item);
+    byParent.set(item.parentId, list);
+  }
+  const expand = (item, seen) => {
+    if (!item || seen.has(item.id)) return item;
+    const next = new Set(seen);
+    next.add(item.id);
+    const children = (byParent.get(item.id) ?? [])
+      .filter((child) => child.parentId === item.id && child.scope === scope
+        && (!Array.isArray(child.ancestorIds) || child.ancestorIds.includes(item.id)))
+      .map((child) => expand(child, next));
+    return { ...item, children };
+  };
+  return imageScaleMode(expand(node, new Set()));
+}
+
 /**
  * 载入并校验外语弹窗参考图（issue #251 后续批闭环）。references.json 必须与 meta 同语言、
  * 同范围、同 B3 版本绑定，index screens 中每个弹窗条目 sha 与文件一致；返回
@@ -925,7 +953,7 @@ export async function runEBuild(options = {}) {
       if (next && !matchesBasePixels(base, next)) {
         const key = [next.end, next.nodeId, base?.width, base?.height].join('|');
         if (!resampleCache.has(key)) {
-          const scaleMode = imageScaleMode(locales[0].byEnd[image.plan.end]?.get(image.plan.nodeId));
+          const scaleMode = localeImageScaleMode(locales[0].byEnd, image.plan);
           resampleCache.set(key, resampleLocaleImage({ root: join(scratch, 'page'), base, next, scaleMode, options }));
         }
         const outcome = resampleCache.get(key);

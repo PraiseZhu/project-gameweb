@@ -584,8 +584,13 @@ export async function measureLocale(browser, root, locale, meta, capture, option
                 // 仍必须参与核验（与 overlay-proof 底页沉降同口径）。宿主真隐藏时不计入，放行。
                 const placeholder = el.hasAttribute('data-untranslated-image') && !el.hasAttribute('src') && !el.getAttribute('data-src');
                 const missingSlot = el.getAttribute('data-locale-image') === 'missing' || placeholder;
+                // gw #10 PR432 B2：replaced 图带 src 时走原有正常加载/已加载判定（不扩修原 P2）；
+                // 永久无 src（只有 data-src 或两者都无）会被 `.is-enhanced img:not([src])` 藏起来，
+                // 只要宿主可见就仍参与核验；真隐藏宿主放行。
+                const replacedPermanent = el.getAttribute('data-locale-image') === 'replaced' && !el.getAttribute('src');
+                const hostFallback = missingSlot || replacedPermanent;
                 const hostVisible = (() => {
-                  if (!missingSlot || style.display === 'none' || Number(style.opacity) <= 0) return false;
+                  if (!hostFallback || style.display === 'none' || Number(style.opacity) <= 0) return false;
                   const host = el.parentElement;
                   if (!host) return false;
                   for (let cur = host; cur; cur = cur.parentElement) {
