@@ -1074,7 +1074,13 @@ export async function runEBuild(options = {}) {
           const pending = [];
           let measured;
           try {
-            measured = await measureLocale(browser, join(scratch, 'page'), locale, meta, (view, bytes) => { pending.push({ view, bytes }); });
+            // gw #10 R1：构建预览仅对本语言 prepareLocale 已登记的缺图占位保留提示（结构化身份精确匹配），
+            // 不能把整个 measureLocale 放宽：默认严格核验（缺图/未加载/零尺寸/未登记占位）在它内部照旧拦断。
+            const previewMissingImages = (locale.lists?.missingImages ?? []).map((row) => ({
+              end: row?.end, screen: row?.screen, nodeId: row?.nodeId, id: row?.id,
+            }));
+            measured = await measureLocale(browser, join(scratch, 'page'), locale, meta,
+              (view, bytes) => { pending.push({ view, bytes }); }, { previewMissingImages });
           } catch (measureError) {
             if (!options.diagnose) throw measureError;
             diagnostics.push({ lang: locale.lang, phase: 'measure', message: String(measureError?.message ?? measureError).slice(0, 400) });

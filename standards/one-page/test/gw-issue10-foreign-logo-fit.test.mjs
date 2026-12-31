@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
 import { pillowPython } from './helpers/python.mjs';
@@ -11,7 +11,13 @@ import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwri
 import { buildPage } from '../src/c-page-render.mjs';
 import { localeHtml } from '../src/e-multilang/locale-html.mjs';
 import { measureLocale } from '../src/e-multilang/e-check.mjs';
-import { verifyLocaleImage } from '../src/e-multilang/e-build.mjs';
+import { runEBuild, verifyLocaleImage } from '../src/e-multilang/e-build.mjs';
+import { runAutoOnePage } from '../src/orchestrator/auto-onepage.mjs';
+import { runCCheck } from '../src/c-check/index.mjs';
+import { approve } from '../src/d-accept.mjs';
+import { inspectAcceptance } from '../src/d-proof.mjs';
+import { projectConfigPath, writeProjectConfigAtomic } from '../src/project-config.mjs';
+import { byteDigest, HANDOFF_CONSUMER } from '../src/handoff-check.mjs';
 import {
   resampleLocaleImage,
 } from '../src/e-multilang/locale-image-resample.mjs';
@@ -195,5 +201,167 @@ test('gw10 SC-02: e-build 预览保留缺图 missing 标记且不吞其他异常
       assert.throws(
         () => verifyLocaleImage(base, { width:800, height:120, box:{ w:400, h:100 }, path:'assets/logo.webp' }, 'logo'),
         /外语图尺寸或比例与已批准布局不符/);
+    } finally { await browser.close(); }
+  });
+
+// gw #10 R1 回归：默认 runEBuild 在“当前屏已登记 missingImages”时，预览构建仍必须发布包、
+// 页面可读且保留缺图标记、locale-guide.json 有对应条目；同一产出页的正式 measureLocale
+// （默认严格）仍必须拒绝可见缺图。夹具走真实 A→B→C→D→E 合成链，不模拟入口、不用 diagnose。
+const fixtureFrame = (id, name, width, height, children, extra) => ({ id, name, type:'FRAME', children,
+  absoluteBoundingBox:{ x:0, y:0, width, height }, ...extra });
+
+async function buildDefaultEWithRegisteredMissingImage(context) {
+  const root = mkdtempSync(join(tmpdir(), 'gw10-r1-'));
+  const prefix = join(tmpdir(), 'gw10-r1-');
+  context.after(() => {
+    assert.ok(root.startsWith(prefix) && root.length > prefix.length, '隔离根路径断言：' + root);
+    rmSync(root, { recursive: true, force: true });
+  });
+  const word = fixtureFrame('10:3', '标题', 600, 130, [],
+    { type:'TEXT', characters:'首页', style:{ fontFamily:'One Page Fixture', fontWeight:400, fontSize:44 } });
+  const logoVariant = { id:'50:2', name:'lang=cn', type:'COMPONENT', absoluteBoundingBox:{ x:0, y:0, width:400, height:100 },
+    componentProperties:{ 'lang#0:0':{ type:'VARIANT', value:'cn' } },
+    children:[{ id:'50:2:fill', name:'Rectangle 1', type:'RECTANGLE', absoluteBoundingBox:{ x:0, y:0, width:400, height:100 },
+      fills:[{ type:'SOLID', visible:true, color:{ r:1, g:0, b:0, a:1 } }] }] };
+  // en 变体本身不可见：组件集仍“提供 en 变体”（B 阶段外语闸放行），但 E 阶段拿不到
+  // 可导出的 en 切图 → 登记 missingImages。这是当前屏可见宿主的缺图占位场景。
+  const enLogoVariant = { ...logoVariant, id:'50:3', name:'lang=en', visible:false,
+    componentProperties:{ 'lang#0:0':{ type:'VARIANT', value:'en' } },
+    children:[{ ...logoVariant.children[0], id:'50:3:fill' }] };
+  const logoSet = { id:'50:1', name:'img/logo', type:'COMPONENT_SET', absoluteBoundingBox:{ x:0, y:0, width:400, height:100 },
+    componentPropertyDefinitions:{ 'lang#0:0':{ type:'VARIANT', defaultValue:'cn', variantOptions:['cn','en'] } },
+    children:[logoVariant, enLogoVariant] };
+  const logoInst = { id:'10:9', name:'img/logo', type:'INSTANCE', componentId:'50:2',
+    absoluteBoundingBox:{ x:1200, y:100, width:400, height:100 }, children:[] };
+  const section = fixtureFrame('10:2', 'sec/1-首页', 1920, 1080, [word, logoInst]);
+  const document = { id:'1:2', name:'R1 fixture', type:'CANVAS',
+    children:[fixtureFrame('10:1', 'cn_pc', 1920, 1080, [section]), logoSet] };
+  const renderPng = execFileSync(pillowPython(), ['-B', '-c',
+    'from PIL import Image; import sys; im=Image.new("RGB",(400,100),(200,40,40)); im.save(sys.stdout.buffer,"PNG")']);
+  const fetchImpl = async (address) => {
+    const url = new URL(address);
+    if (url.hostname === 'api.figma.com' || url.hostname === 'api.fixture.invalid') {
+      if (url.pathname.endsWith('/nodes')) return Response.json({ version:'1', nodes:{ '1:2':{ document } } });
+      if (url.pathname.includes('/images/')) {
+        const images = {};
+        for (const id of (url.searchParams.get('ids') ?? '').split(',').filter(Boolean)) images[id] = 'https://render.fixture.invalid/' + encodeURIComponent(id) + '.bin';
+        return Response.json({ images });
+      }
+    }
+    if (url.hostname === 'render.fixture.invalid') return new Response(renderPng);
+    return Response.json({ images:{} });
+  };
+  const options = { url:'https://www.figma.com/design/RTEST/fixture?node-id=1-2', languages:'cn,en', baseLanguage:'cn', platform:'pc',
+    runRoot:join(root, 'producer'), tokenValue:'r1-offline-synthetic-token', fetchImpl };
+  const stateDir = join(root, 'auto');
+  mkdirSync(stateDir);
+  const { tokenValue, fetchImpl:fixtureFetch, ...scopeOptions } = options;
+  const engine = { stateDir, stages:{ A:scopeOptions } };
+  const local = { A:{ tokenValue, fetchImpl:fixtureFetch }, B1:{ tokenValue, fetchImpl:fixtureFetch },
+    B2:{ tokenValue, fontDiscovery:{ directories:[] } }, C1:{ tokenValue, fetchImpl:fixtureFetch, python:pillowPython() } };
+  const waiting = await runAutoOnePage(engine, local);
+  assert.equal(waiting.group, 1, JSON.stringify(waiting));
+  const configPath = projectConfigPath(options.runRoot, 'RTEST', '1:2');
+  const baseFont = readFileSync(new URL('./fixtures/fonts/one-page-variable.otf', import.meta.url));
+  const englishFont = Buffer.from(readFileSync(new URL('./fixtures/fonts/e-copy-fixture.otf.base64', import.meta.url), 'utf8'), 'base64');
+  const font = (file, bytes) => ({ file, format:'otf', weights:[400], source:'fixture', license:'fixture license', digest:'sha256:' + byteDigest(bytes) });
+  writeProjectConfigAtomic(configPath, { actions:{}, fonts:{ faces:{ 'One Page Fixture/400':{ cn:'cn', en:'en' } },
+    resources:{ cn:font('cn.otf', baseFont), en:font('en.otf', englishFont) } } });
+  writeFileSync(join(dirname(configPath), 'cn.otf'), baseFont);
+  writeFileSync(join(dirname(configPath), 'en.otf'), englishFont);
+  const l10nSnapshot = join(root, 'translations.json');
+  writeFileSync(l10nSnapshot, JSON.stringify({ source:{ range:'fixture!A1:B2' }, values:[['简中','英语'],['首页','Home']] }));
+  engine.stages = { A:{ ...scopeOptions, shownFp:waiting.details.fingerprintPrefix, confirmQuote:'合成测试确认', confirmSource:'test' },
+    B2:{ l10nSnapshot, fontDiscovery:{ directories:[] } }, C1:{ runDir:join(root, 'c1') }, C2:{ runDir:join(root, 'c2') } };
+  const untilC3 = await runAutoOnePage(engine, local);
+  assert.equal(untilC3.step, 'C3', JSON.stringify(untilC3));
+  const state = JSON.parse(readFileSync(join(stateDir, 'auto-onepage.json'), 'utf8'));
+  const byStep = (step) => state.receipts.find((entry) => entry.step === step);
+  const [scopeEntry, b3Entry, c1Entry, c2Entry] = ['A','B3','C1','C2'].map(byStep);
+  const b3 = { pack:dirname(b3Entry.path), version:b3Entry.version, scopeVersion:scopeEntry.version };
+  const upstream = { pack:b3.pack, expectVersion:b3.version, scopeVersion:b3.scopeVersion, consumerContract:HANDOFF_CONSUMER };
+  const assets = { assetsPack:dirname(c1Entry.path), assetsVersion:c1Entry.version,
+    assetsSha256:JSON.parse(readFileSync(c1Entry.path, 'utf8')).output.digest };
+  const c2 = { pack:dirname(c2Entry.path), version:c2Entry.version };
+  const meta = JSON.parse(readFileSync(join(c2.pack, 'c2-build-meta.json'), 'utf8'));
+  const viewport = { width:1280, height:720 };
+  const refs = join(root, 'refs');
+  mkdirSync(refs);
+  const refPng = execFileSync(pillowPython(), ['-B', '-c',
+    'from PIL import Image; import sys; image=Image.new("RGB",(1280,720),"#0a0b10"); image.save(sys.stdout.buffer,"PNG")']);
+  writeFileSync(join(refs, 'screen-0.png'), refPng);
+  const screens = [{ end:'pc', nodeId:section.id, viewport, path:'screen-0.png', sha256:byteDigest(refPng) }];
+  const index = Buffer.from(JSON.stringify({ schema:'onepage-pixel-reference/v1', baseLanguage:meta.baseLanguage,
+    scopeVersion:meta.scopeVersion, b3Digest:meta.b3.digest, screens }));
+  const references = join(refs, 'index.json');
+  writeFileSync(references, index);
+  const out = join(root, 'c3');
+  mkdirSync(out);
+  const checked = await runCCheck({ ...upstream, handoffPack:b3.pack, pack:c2.pack, expectVersion:meta.version, out,
+    references, referencesSha256:byteDigest(index) });
+  assert.equal(checked.status, 'pass', JSON.stringify(checked.rounds?.[0]?.problems ?? checked));
+  const approvalInput = { check:join(checked.rounds[0].root, 'stage-record.json'), pagePack:c2.pack, pageVersion:meta.version,
+    checkVersion:checked.rounds[0].version, scopeVersion:b3.scopeVersion };
+  const acceptance = inspectAcceptance(approvalInput);
+  const confirmation = join(root, 'confirmation.json');
+  const confirmationBytes = Buffer.from(JSON.stringify({ schema:'onepage-d-dialogue-confirmation/v1',
+    designer:'合成夹具', basis:'仅用于测试', fingerprint:acceptance.fingerprint }));
+  writeFileSync(confirmation, confirmationBytes);
+  const approvalRoot = join(root, 'approval');
+  mkdirSync(approvalRoot);
+  const approved = approve({ ...approvalInput, output:join(approvalRoot, 'approved'), confirmation, confirmationSha256:byteDigest(confirmationBytes) });
+  const eInputs = { ...approvalInput, ...assets, approval:approved.record, approvalVersion:approved.version,
+    handoffPack:b3.pack, handoffVersion:b3.version, consumerContract:HANDOFF_CONSUMER, runDir:join(root, 'e') };
+  const built = await runEBuild(eInputs);
+  return { built, meta, section, root };
+}
+
+test('gw10 R1: 默认 runEBuild 在当前屏已登记 missingImages 时仍发布预览包，正式核验仍严格拒缺图',
+  { skip: skipWithoutPlaywright(), timeout: browserCaseMs }, async (context) => {
+    const { built, meta } = await buildDefaultEWithRegisteredMissingImage(context);
+    assert.equal(built.result, 'pass', JSON.stringify(built));
+    const enHtml = readFileSync(join(built.pack, 'page/en.html'), 'utf8');
+    assert.match(enHtml, /<img[^>]*data-locale-image="missing"/);
+    assert.match(enHtml, /<img[^>]*data-untranslated-image/);
+    const guide = JSON.parse(readFileSync(join(built.pack, 'locale-guide.json'), 'utf8'));
+    assert.ok(Array.isArray(guide.en?.missingImages) && guide.en.missingImages.length >= 1, JSON.stringify(guide.en));
+    const entry = guide.en.missingImages[0];
+    const imageNode = meta.nodes.find((row) => row.end === 'pc' && row.nodeId === '10:9');
+    assert.ok(imageNode, 'C2 清单应有缺图节点 trace');
+    assert.equal(entry.id, imageNode.domId);
+    assert.ok(enHtml.includes('id="' + entry.id + '"'), '导览条目的 domId 应对应预览页缺图锚点');
+    const { browser } = await launchChromium();
+    try {
+      await assert.rejects(
+        measureLocale(browser, join(built.pack, 'page'), { lang:'en', tag:'en', rows:[], excluded:[] }, { ends:['pc'], nodes:[] }),
+        /外语图不可见或未加载.*缺切图占位/);
+    } finally { await browser.close(); }
+  });
+
+test('gw10 R1: 预览核验只放行精确登记的缺图占位，未登记或错配身份仍拦',
+  { skip: skipWithoutPlaywright(), timeout: browserCaseMs }, async (context) => {
+    const root = mkdtempSync(join(tmpdir(), 'gw10-r1-allow-'));
+    const prefix = join(tmpdir(), 'gw10-r1-allow-');
+    context.after(() => {
+      assert.ok(root.startsWith(prefix) && root.length > prefix.length, '隔离根路径断言：' + root);
+      rmSync(root, { recursive: true, force: true });
+    });
+    const { browser } = await launchChromium();
+    try {
+      await mountMissingLocaleImage(browser, root);
+      const strict = /外语图不可见或未加载.*缺切图占位/;
+      await assert.rejects(measureLocale(browser, root, measuredLocale, measuredMeta), strict);
+      const allowed = await measureLocale(browser, root, measuredLocale, measuredMeta, null,
+        { previewMissingImages: [{ end:'pc', id:'logo', nodeId:'10:9', screen:'10:2' }] });
+      assert.ok(allowed.length > 0);
+      await assert.rejects(measureLocale(browser, root, measuredLocale, measuredMeta, null,
+        { previewMissingImages: [{ end:'pc', id:'other', nodeId:'10:9', screen:'10:2' }] }), strict);
+      await assert.rejects(measureLocale(browser, root, measuredLocale, measuredMeta, null,
+        { previewMissingImages: [{ end:'mobile', id:'logo', nodeId:'10:9', screen:'10:2' }] }), strict);
+      const mod = await import('../src/e-multilang/e-check.mjs');
+      assert.equal(mod.judgeLocaleImages([{ id:'placeholder', untranslatedImage:true, loaded:true, width:400, height:100,
+        visible:true, src:'', previewMissing:true }]).ok, true);
+      assert.equal(mod.judgeLocaleImages([{ id:'not-loaded', untranslatedImage:false, loaded:false, width:400, height:100,
+        visible:true, src:'assets/x.webp', previewMissing:true }]).ok, false);
     } finally { await browser.close(); }
   });
