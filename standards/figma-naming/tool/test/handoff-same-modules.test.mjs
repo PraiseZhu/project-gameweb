@@ -254,3 +254,266 @@ test("sameModules：值 percent-encode 后无参关键词剥离正则仍按 @k=v
   assert.deepEqual(result.unmatchedDual, [], JSON.stringify(result));
   assert.ok(result.trueSingleEnd.some((row) => row.id === "pc-btn"));
 });
+
+test("sameModules：同画板跨命名版本容器的 sec/1 放行并按各自容器配对，不跨版串配", () => {
+  const versionDoc = (end, containers) => {
+    const pageId = `${end}:page`;
+    const nodes = [];
+    for (const { id, name, sections } of containers) {
+      nodes.push({ id: `${end}:${id}`, name, type: "FRAME", role: null, status: "unknown", parentId: pageId });
+      for (const sec of sections) {
+        const secId = `${end}:${id}-sec${sec.number}${sec.suffix || ""}`;
+        nodes.push({
+          id: secId, name: `sec/${sec.number}`, type: "FRAME", role: "sec",
+          label: String(sec.number), status: "determined", parentId: `${end}:${id}`,
+        });
+        for (const mod of sec.modules || []) {
+          nodes.push({
+            id: `${end}:${id}-${mod.id}`, type: "FRAME", status: "determined",
+            role: mod.role || "btn", label: mod.label, parentId: secId,
+          });
+        }
+      }
+    }
+    return { page: { id: pageId }, nodes };
+  };
+
+  const pc = versionDoc("pc", [
+    { id: "v1", name: "v1", sections: [{ number: 1, modules: [{ id: "btn", label: "预约" }] }] },
+    { id: "v2", name: "v2", sections: [{ number: 1, modules: [{ id: "btn", label: "预约" }] }] },
+  ]);
+  const mobile = versionDoc("mb", [
+    { id: "v1", name: "v1", sections: [{ number: 1, modules: [{ id: "btn", label: "预约" }] }] },
+    { id: "v2", name: "v2", sections: [{ number: 1, modules: [{ id: "btn", label: "预约" }] }] },
+  ]);
+  const result = sameModulesOf(pc, mobile);
+  assert.deepEqual(result.ambiguous, [], JSON.stringify(result.ambiguous));
+  assert.deepEqual(result.unmatched, [], JSON.stringify(result.unmatched));
+  assert.deepEqual(
+    result.paired.map((r) => [r.key, r.pcId, r.mobileId]),
+    [
+      ["v1::sec/1", "pc:v1-sec1", "mb:v1-sec1"],
+      ["v1>sec/1::btn/预约", "pc:v1-btn", "mb:v1-btn"],
+      ["v2::sec/1", "pc:v2-sec1", "mb:v2-sec1"],
+      ["v2>sec/1::btn/预约", "pc:v2-btn", "mb:v2-btn"],
+    ],
+  );
+
+  // 移动端只有 v1 与 v3 时：v1 正常配对，v2 落 pc-only，v3 落 mobile-only，绝不跨版串配
+  const mobilePartial = versionDoc("mb", [
+    { id: "v1", name: "v1", sections: [{ number: 1 }] },
+    { id: "v3", name: "v3", sections: [{ number: 1 }] },
+  ]);
+  const partial = sameModulesOf(pc, mobilePartial);
+  assert.deepEqual(partial.ambiguous, [], JSON.stringify(partial.ambiguous));
+  assert.deepEqual(pairs(partial), [["pc:v1-sec1", "mb:v1-sec1"]]);
+  assert.ok(partial.unmatched.some((r) => r.key === "v2::sec/1" && r.end === "pc-only" && r.id === "pc:v2-sec1"));
+  assert.ok(partial.unmatched.some((r) => r.key === "v3::sec/1" && r.end === "mobile-only" && r.id === "mb:v3-sec1"));
+});
+
+test("sameModules：无同号分屏但分屏落在不同普通外框内时，不启用容器前缀，两端正常配对（B1 回归）", () => {
+  const pc = {
+    page: { id: "pc:page" },
+    nodes: [
+      { id: "pc:f1", name: "Frame 1", type: "FRAME", role: null, status: "skipped", parentId: "pc:page" },
+      { id: "pc:sec1", name: "sec/1-首屏", type: "FRAME", role: "sec", label: "1-首屏", status: "determined", parentId: "pc:f1" },
+      { id: "pc:btn1", name: "btn/预约", type: "FRAME", role: "btn", label: "预约", status: "determined", parentId: "pc:sec1" },
+      { id: "pc:f2", name: "Frame 2", type: "FRAME", role: null, status: "skipped", parentId: "pc:page" },
+      { id: "pc:sec2", name: "sec/2-次屏", type: "FRAME", role: "sec", label: "2-次屏", status: "determined", parentId: "pc:f2" },
+      { id: "pc:btn2", name: "btn/领奖", type: "FRAME", role: "btn", label: "领奖", status: "determined", parentId: "pc:sec2" },
+    ],
+  };
+  const mobile = page("mobile", [
+    { number: 1, modules: [group("mb-btn1", "预约", { role: "btn" })] },
+    { number: 2, modules: [group("mb-btn2", "领奖", { role: "btn" })] },
+  ]);
+  const result = sameModulesOf(pc, mobile);
+  assert.deepEqual(result.ambiguous, [], JSON.stringify(result.ambiguous));
+  assert.deepEqual(result.unmatched, [], JSON.stringify(result.unmatched));
+  assert.ok(result.paired.some((r) => r.key === "sec/1" && r.pcId === "pc:sec1" && r.mobileId === "mobile-section-0"));
+  assert.ok(result.paired.some((r) => r.key === "sec/2" && r.pcId === "pc:sec2" && r.mobileId === "mobile-section-1"));
+  assert.ok(result.paired.some((r) => r.key === "sec/1::btn/预约" && r.pcId === "pc:btn1" && r.mobileId === "mb-btn1"));
+  assert.ok(result.paired.some((r) => r.key === "sec/2::btn/领奖" && r.pcId === "pc:btn2" && r.mobileId === "mb-btn2"));
+});
+
+test("sameModules：同一父容器内重号分屏（含同名版本容器）仍报 duplicate-section", () => {
+  const pcSameContainer = {
+    page: { id: "pc:page" },
+    nodes: [
+      { id: "pc:v1", name: "v1", type: "FRAME", role: null, status: "unknown", parentId: "pc:page" },
+      { id: "pc:sec1-a", name: "sec/1-A", type: "FRAME", role: "sec", label: "1-A", status: "determined", parentId: "pc:v1" },
+      { id: "pc:sec1-b", name: "sec/1-B", type: "FRAME", role: "sec", label: "1-B", status: "determined", parentId: "pc:v1" },
+      { id: "pc:v2", name: "v2", type: "FRAME", role: null, status: "unknown", parentId: "pc:page" },
+      { id: "pc:sec1-v2", name: "sec/1", type: "FRAME", role: "sec", label: "1", status: "determined", parentId: "pc:v2" },
+    ],
+  };
+  const mb = {
+    page: { id: "mb:page" },
+    nodes: [
+      { id: "mb:v1", name: "v1", type: "FRAME", role: null, status: "unknown", parentId: "mb:page" },
+      { id: "mb:sec1-v1", name: "sec/1", type: "FRAME", role: "sec", label: "1", status: "determined", parentId: "mb:v1" },
+      { id: "mb:v2", name: "v2", type: "FRAME", role: null, status: "unknown", parentId: "mb:page" },
+      { id: "mb:sec1-v2", name: "sec/1", type: "FRAME", role: "sec", label: "1", status: "determined", parentId: "mb:v2" },
+    ],
+  };
+  const res = sameModulesOf(pcSameContainer, mb);
+  assert.ok(res.ambiguous.some((r) => r.key === "v1::sec/1" && r.reason === "duplicate-section" && r.pcIds.includes("pc:sec1-a") && r.pcIds.includes("pc:sec1-b")));
+  assert.ok(res.paired.some((r) => r.key === "v2::sec/1" && r.pcId === "pc:sec1-v2" && r.mobileId === "mb:sec1-v2"));
+
+  // 两个不同 id 但同名的父容器（都叫 v1）下各有 sec/1，同样必须报 duplicate-section
+  const pcSameName = {
+    page: { id: "pc:page" },
+    nodes: [
+      { id: "pc:v1-first", name: "v1", type: "FRAME", role: null, status: "unknown", parentId: "pc:page" },
+      { id: "pc:sec1-1", name: "sec/1", type: "FRAME", role: "sec", label: "1", status: "determined", parentId: "pc:v1-first" },
+      { id: "pc:v1-second", name: "v1", type: "FRAME", role: null, status: "unknown", parentId: "pc:page" },
+      { id: "pc:sec1-2", name: "sec/1", type: "FRAME", role: "sec", label: "1", status: "determined", parentId: "pc:v1-second" },
+    ],
+  };
+  const resSameName = sameModulesOf(pcSameName, null);
+  assert.ok(resSameName.ambiguous.some((r) => r.reason === "duplicate-section" && r.pcIds.length === 2));
+});
+
+test("sameModules：同屏跨 determined 语义父容器（忽略 skipped 包装层）的同名模块二阶段消歧并按容器路径配对", () => {
+  const semanticDoc = (end, withWrappers) => {
+    const pageId = `${end}:page`;
+    const nodes = [
+      { id: `${end}:sec1`, name: "sec/1", type: "FRAME", role: "sec", label: "1", status: "determined", parentId: pageId },
+      { id: `${end}:grp1`, name: "grp/阶段1", type: "FRAME", role: "grp", label: "阶段1", status: "determined", parentId: `${end}:sec1` },
+      { id: `${end}:grp2`, name: "grp/阶段2", type: "FRAME", role: "grp", label: "阶段2", status: "determined", parentId: `${end}:sec1` },
+    ];
+    if (withWrappers) {
+      nodes.push({ id: `${end}:wrap1`, name: "Frame 1", type: "FRAME", status: "skipped", parentId: `${end}:grp1` });
+      nodes.push({ id: `${end}:btn1`, name: "btn/预约", type: "FRAME", role: "btn", label: "预约", status: "determined", parentId: `${end}:wrap1` });
+    } else {
+      nodes.push({ id: `${end}:btn1`, name: "btn/预约", type: "FRAME", role: "btn", label: "预约", status: "determined", parentId: `${end}:grp1` });
+    }
+    nodes.push({ id: `${end}:btn2`, name: "btn/预约", type: "FRAME", role: "btn", label: "预约", status: "determined", parentId: `${end}:grp2` });
+    return { page: { id: pageId }, nodes };
+  };
+
+  const result = sameModulesOf(semanticDoc("pc", true), semanticDoc("mb", false));
+  assert.deepEqual(result.ambiguous, [], JSON.stringify(result.ambiguous));
+  assert.deepEqual(result.unmatched, [], JSON.stringify(result.unmatched));
+  assert.ok(result.paired.some((r) => r.key === "sec/1>grp/阶段1::btn/预约" && r.pcId === "pc:btn1" && r.mobileId === "mb:btn1"));
+  assert.ok(result.paired.some((r) => r.key === "sec/1>grp/阶段2::btn/预约" && r.pcId === "pc:btn2" && r.mobileId === "mb:btn2"));
+});
+
+test("sameModules：二阶段消歧键与多容器键与 one-page pairEnds 的 singleEnd/allowRepeatedRoles/pairs 兼容（B2 回归）", async () => {
+  const { pairEnds } = await import("../../../one-page/src/same-modules.mjs");
+
+  // 1. 同屏跨语义容器 + 同容器重复：allowRepeatedRoles / singleEnd 必须按模块名命中
+  const pc = {
+    page: { id: "pc:page" },
+    nodes: [
+      { id: "pc:sec1", name: "sec/1", type: "FRAME", role: "sec", label: "1", status: "determined", parentId: "pc:page" },
+      { id: "pc:nav", name: "grp/导航", type: "FRAME", role: "grp", label: "导航", status: "determined", parentId: "pc:sec1" },
+      { id: "pc:s1", name: "btn/社媒按钮", type: "FRAME", role: "btn", label: "社媒按钮", status: "determined", parentId: "pc:nav" },
+      { id: "pc:s2", name: "btn/社媒按钮", type: "FRAME", role: "btn", label: "社媒按钮", status: "determined", parentId: "pc:nav" },
+      { id: "pc:foot", name: "grp/底部", type: "FRAME", role: "grp", label: "底部", status: "determined", parentId: "pc:sec1" },
+      { id: "pc:s3", name: "btn/社媒按钮", type: "FRAME", role: "btn", label: "社媒按钮", status: "determined", parentId: "pc:foot" },
+    ],
+  };
+  const mobile = {
+    page: { id: "mb:page" },
+    nodes: [
+      { id: "mb:sec1", name: "sec/1", type: "FRAME", role: "sec", label: "1", status: "determined", parentId: "mb:page" },
+      { id: "mb:nav", name: "grp/导航", type: "FRAME", role: "grp", label: "导航", status: "determined", parentId: "mb:sec1" },
+      { id: "mb:s1", name: "btn/社媒按钮", type: "FRAME", role: "btn", label: "社媒按钮", status: "determined", parentId: "mb:nav" },
+    ],
+  };
+  const pairedRes = pairEnds({
+    platform: "pc+mobile",
+    pc,
+    mobile,
+    pairingConfig: { allowRepeatedRoles: ["btn/社媒按钮"], singleEnd: ["btn/社媒按钮", "grp/底部"] },
+  });
+  assert.deepEqual(pairedRes.ambiguous, [], JSON.stringify(pairedRes.ambiguous));
+  assert.deepEqual(pairedRes.unmatchedDual, [], JSON.stringify(pairedRes.unmatchedDual));
+  for (const id of ["pc:s1", "pc:s2", "pc:s3", "mb:s1"]) {
+    assert.ok(pairedRes.trueSingleEnd.some((r) => r.id === id), JSON.stringify(pairedRes.trueSingleEnd));
+  }
+
+  // 2. 多容器模块键在 pairEnds 中 singleEnd 命中且 pairs 正确提取 role='btn'
+  const pcMulti = {
+    page: { id: "pc:page" },
+    nodes: [
+      { id: "pc:v1", name: "v1", type: "FRAME", role: null, status: "unknown", parentId: "pc:page" },
+      { id: "pc:v1-s1", name: "sec/1", type: "FRAME", role: "sec", label: "1", status: "determined", parentId: "pc:v1" },
+      { id: "pc:v1-b1", name: "btn/PC预约", type: "FRAME", role: "btn", label: "PC预约", status: "determined", parentId: "pc:v1-s1" },
+      { id: "pc:v2", name: "v2", type: "FRAME", role: null, status: "unknown", parentId: "pc:page" },
+      { id: "pc:v2-s1", name: "sec/1", type: "FRAME", role: "sec", label: "1", status: "determined", parentId: "pc:v2" },
+      { id: "pc:v2-b1", name: "btn/仅桌面", type: "FRAME", role: "btn", label: "仅桌面", status: "determined", parentId: "pc:v2-s1" },
+    ],
+  };
+  const mbMulti = {
+    page: { id: "mb:page" },
+    nodes: [
+      { id: "mb:v1", name: "v1", type: "FRAME", role: null, status: "unknown", parentId: "mb:page" },
+      { id: "mb:v1-s1", name: "sec/1", type: "FRAME", role: "sec", label: "1", status: "determined", parentId: "mb:v1" },
+      { id: "mb:v1-b1", name: "btn/移动预约", type: "FRAME", role: "btn", label: "移动预约", status: "determined", parentId: "mb:v1-s1" },
+      { id: "mb:v2", name: "v2", type: "FRAME", role: null, status: "unknown", parentId: "mb:page" },
+      { id: "mb:v2-s1", name: "sec/1", type: "FRAME", role: "sec", label: "1", status: "determined", parentId: "mb:v2" },
+    ],
+  };
+  const multiRes = pairEnds({
+    platform: "pc+mobile",
+    pc: pcMulti,
+    mobile: mbMulti,
+    pairingConfig: {
+      pairs: [{ pc: "v1>sec/1::btn/PC预约", mobile: "v1>sec/1::btn/移动预约" }],
+      singleEnd: ["btn/仅桌面"],
+    },
+  });
+  assert.deepEqual(multiRes.ambiguous, [], JSON.stringify(multiRes.ambiguous));
+  assert.deepEqual(multiRes.unmatchedDual, [], JSON.stringify(multiRes.unmatchedDual));
+  assert.ok(multiRes.paired.some((r) => r.pcId === "pc:v1-b1" && r.mobileId === "mb:v1-b1" && r.role === "btn"), JSON.stringify(multiRes.paired));
+  assert.ok(multiRes.trueSingleEnd.some((r) => r.id === "pc:v2-b1"), JSON.stringify(multiRes.trueSingleEnd));
+});
+
+test("sameModules：同一语义容器内真重名仍报 duplicate-module；无冲突时保持原键兼容", () => {
+  // 同一语义容器 grp/阶段1 内有两个 btn/预约 -> 真重名，报 duplicate-module
+  const dupPc = {
+    page: { id: "pc:page" },
+    nodes: [
+      { id: "pc:sec1", name: "sec/1", type: "FRAME", role: "sec", label: "1", status: "determined", parentId: "pc:page" },
+      { id: "pc:grp1", name: "grp/阶段1", type: "FRAME", role: "grp", label: "阶段1", status: "determined", parentId: "pc:sec1" },
+      { id: "pc:btn1", name: "btn/预约", type: "FRAME", role: "btn", label: "预约", status: "determined", parentId: "pc:grp1" },
+      { id: "pc:btn2", name: "btn/预约", type: "FRAME", role: "btn", label: "预约", status: "determined", parentId: "pc:grp1" },
+    ],
+  };
+  const dupMb = {
+    page: { id: "mb:page" },
+    nodes: [
+      { id: "mb:sec1", name: "sec/1", type: "FRAME", role: "sec", label: "1", status: "determined", parentId: "mb:page" },
+      { id: "mb:grp1", name: "grp/阶段1", type: "FRAME", role: "grp", label: "阶段1", status: "determined", parentId: "mb:sec1" },
+      { id: "mb:btn1", name: "btn/预约", type: "FRAME", role: "btn", label: "预约", status: "determined", parentId: "mb:grp1" },
+    ],
+  };
+  const dupRes = sameModulesOf(dupPc, dupMb);
+  const dupIssue = dupRes.ambiguous.find((r) => r.reason === "duplicate-module" && r.role === "btn");
+  assert.ok(dupIssue, JSON.stringify(dupRes));
+  assert.deepEqual(dupIssue.pcIds, ["pc:btn1", "pc:btn2"]);
+  assert.deepEqual(dupIssue.mobileIds, ["mb:btn1"]);
+
+  // 无冲突时：两端 btn/预约 在不同 grp 下，但同屏各只有一个 -> 保持原键 sec/1::btn/预约 直接配对
+  const noConflictPc = {
+    page: { id: "pc:page" },
+    nodes: [
+      { id: "pc:sec1", name: "sec/1", type: "FRAME", role: "sec", label: "1", status: "determined", parentId: "pc:page" },
+      { id: "pc:grpA", name: "grp/桌面主区", type: "FRAME", role: "grp", label: "桌面主区", status: "determined", parentId: "pc:sec1" },
+      { id: "pc:btn", name: "btn/预约", type: "FRAME", role: "btn", label: "预约", status: "determined", parentId: "pc:grpA" },
+    ],
+  };
+  const noConflictMb = {
+    page: { id: "mb:page" },
+    nodes: [
+      { id: "mb:sec1", name: "sec/1", type: "FRAME", role: "sec", label: "1", status: "determined", parentId: "mb:page" },
+      { id: "mb:grpB", name: "grp/移动底区", type: "FRAME", role: "grp", label: "移动底区", status: "determined", parentId: "mb:sec1" },
+      { id: "mb:btn", name: "btn/预约", type: "FRAME", role: "btn", label: "预约", status: "determined", parentId: "mb:grpB" },
+    ],
+  };
+  const okRes = sameModulesOf(noConflictPc, noConflictMb);
+  assert.deepEqual(okRes.ambiguous, []);
+  assert.ok(okRes.paired.some((r) => r.key === "sec/1::btn/预约" && r.pcId === "pc:btn" && r.mobileId === "mb:btn"));
+});

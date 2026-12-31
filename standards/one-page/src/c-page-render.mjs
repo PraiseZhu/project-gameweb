@@ -708,7 +708,7 @@ const common = [
   '[data-single-indicator][data-ind-single]{display:grid;place-items:center}[data-ind-active]{position:relative;width:var(--indicator-width);height:var(--indicator-height);pointer-events:none;display:block}',
   ':root{--track-duration:420ms}.carousel-viewport{position:relative;overflow:clip;min-width:0;width:100%;grid-area:1/1}.carousel-track{display:flex;width:100%}.carousel-page{flex:0 0 100%;min-width:0;justify-content:center;box-sizing:border-box}',
   '.menu-panel,.overlay-content,.page-footer-mount{scrollbar-width:none;overflow-x:hidden}.menu-panel::-webkit-scrollbar,.overlay-content::-webkit-scrollbar,.page-footer-mount::-webkit-scrollbar{display:none;width:0;height:0}',
-  '.menu-toggle,.variant-face,.menu-panel{display:grid;position:relative;width:100%}.variant-face,.menu-panel{min-height:inherit}.module:has(>.menu-toggle){pointer-events:none}.menu-toggle,.menu-panel{pointer-events:auto}.menu-toggle{align-self:start;height:auto;padding:0;border:0;background:none}.menu-panel{position:absolute;inset:var(--menu-offset,0px) auto auto 0;z-index:40;width:var(--menu-width,100%);height:var(--menu-height,auto);max-height:var(--menu-space,var(--viewport-height,100dvh));min-height:0;padding-block-end:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain}.menu-panel[inert]{pointer-events:none}:is([data-viewport-rail],[data-viewport-side],[data-fixed],.module):is(:has(.menu-panel:not([hidden])),:has([data-menu]:not([hidden])),.has-open-menu){z-index:45}[data-selected-art]{opacity:0}[aria-selected=true] [data-selected-art]{opacity:1}.tab-indicator{position:absolute;inset:auto 0 0;border-block-end:.03rem solid currentColor;pointer-events:none}',
+  '.menu-toggle,.variant-face,.menu-panel{display:grid;position:relative;width:100%}.variant-face,.menu-panel{min-height:inherit}.screen>.variant-face{place-items:center;min-height:inherit}.module:has(>.menu-toggle){pointer-events:none}.menu-toggle,.menu-panel{pointer-events:auto}.menu-toggle{align-self:start;height:auto;padding:0;border:0;background:none}.menu-panel{position:absolute;inset:var(--menu-offset,0px) auto auto 0;z-index:40;width:var(--menu-width,100%);height:var(--menu-height,auto);max-height:var(--menu-space,var(--viewport-height,100dvh));min-height:0;padding-block-end:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain}.menu-panel[inert]{pointer-events:none}:is([data-viewport-rail],[data-viewport-side],[data-fixed],.module):is(:has(.menu-panel:not([hidden])),:has([data-menu]:not([hidden])),.has-open-menu){z-index:45}[data-selected-art]{opacity:0}[aria-selected=true] [data-selected-art]{opacity:1}.tab-indicator{position:absolute;inset:auto 0 0;border-block-end:.03rem solid currentColor;pointer-events:none}',
   '[data-carousel]{touch-action:pan-y}.overlay{position:fixed;inset:0;margin:0;width:auto;min-height:0;display:grid;place-items:center;z-index:50;animation:overlay-in var(--panel-duration) ease;background:rgba(0,0,0,.6)}.overlay-content{position:relative;display:grid;max-height:var(--viewport-height,100dvh);overflow:auto}.overlay:not(.overlay-fullscreen)>.overlay-content{pointer-events:none}.overlay:not(.overlay-fullscreen)>.overlay-content>.overlay-layout{display:grid;position:relative;isolation:isolate;width:var(--overlay-width);height:var(--overlay-height);max-width:100%;max-height:var(--viewport-height,100dvh);pointer-events:none}.overlay:not(.overlay-fullscreen)>.overlay-content>.overlay-layout>.module{grid-area:1/1}:where(.overlay:not(.overlay-fullscreen)>.overlay-content>.overlay-layout>.module:not(.overlay-backdrop)){pointer-events:auto}.sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0 0 0 0);clip-path:inset(50%);white-space:nowrap;border:0}[data-video-inline]{position:absolute;inset:0;z-index:2;background:#000}[data-video-inline] video{width:100%;height:100%;object-fit:contain;display:block}.status{pointer-events:none}.status:empty{display:none}.status:not(:empty){position:fixed;left:50%;transform:translateX(-50%);bottom:max(28px,calc(env(safe-area-inset-bottom,0px) + 20px));z-index:var(--status-layer);box-sizing:border-box;width:max-content;max-width:min(90vw,420px);padding:8px 18px;border-radius:999px;background:rgba(18,20,32,.92);color:var(--status-color);border:1px solid rgba(255,255,255,.24);box-shadow:0 6px 20px rgba(0,0,0,.45);font-size:clamp(14px,.16rem,20px);line-height:1.4;text-align:center;white-space:normal;overflow-wrap:anywhere}.page-footer-mount{max-height:var(--viewport-height,100dvh);overflow:auto;position:absolute;inset:auto 0 0;z-index:2}.is-footer-open [data-fixed],.is-footer-open [data-foreground]{visibility:hidden}@keyframes overlay-in{from{opacity:0}}',
   '/* Overlay geometry (issue #389 SC-B3) */',
   '.module.overlay:not(.overlay-fullscreen){position:fixed;inset:0;margin:0;width:auto;height:auto;min-width:0;min-height:0;max-width:none;max-height:none;display:grid;place-items:center;z-index:50}'
@@ -1936,7 +1936,10 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const ownTab = tabBindings.find((item) => item.end === end && ref(item.tab) === ref(node));
       const childTabCtx = ownTab ? { bindings: tabGroupMaps.get(ref(ownTab.switch)) ?? [] }
         : (node.role === 'tab' || tabCtx) ? tabCtx : null;
-      const kvDecision = section && node.role === 'kv' ? screenBackdropKv(node, section, collectChildren(section).map((item) => ({ ...item, viewportRail: item.parentId === section.id ? viewportRail(item, section) : null })), sectionIndex, nodes.filter((item) => item.scope === node.scope && (item.ancestorIds ?? []).includes(node.id))) : false;
+      const screenHost = drawnVariant?.owner === section && drawnVariant?.root ? drawnVariant.root : section;
+      const isScreenParent = parent?.role === 'sec'
+        || Boolean(parent && drawnVariant?.root === parent && drawnVariant?.owner?.role === 'sec');
+      const kvDecision = screenHost && node.role === 'kv' ? screenBackdropKv(node, screenHost, collectChildren(screenHost).map((item) => ({ ...item, viewportRail: item.parentId === screenHost.id ? viewportRail(item, screenHost) : null })), sectionIndex, nodes.filter((item) => item.scope === node.scope && (item.ancestorIds ?? []).includes(node.id))) : false;
       const cover = node.role === 'bg' || kvDecision?.mode === 'full' ? true : kvDecision?.mode === 'below-rail' ? 'below' : false;
       if (cover && node.role === 'kv') traceHero = cover;
       // issue #238 决办：Figma 里容器的透明区域不挡任何东西，网页上满幅容器默认会接收点击。
@@ -1990,7 +1993,8 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       if (navOwner?.authored && descendantId(parent,node) === navOwner.layer.id) {
         layouts[end].push('[data-nav-control]:not([aria-current=true])>.' + id + '{visibility:hidden}\n');
       }
-      const hostFix = !projection && parent?.role === 'sec' && (sideFix(node, section, children) || (end === 'pc' && viewportRail(node, section) === 'top'));
+      const hostFix = (!projection || drawnVariant?.owner === section) && isScreenParent
+        && (sideFix(node, screenHost, children) || (end === 'pc' && viewportRail(node, screenHost) === 'top'));
       const fixUnit = Boolean(inheritedFix || hostFix);
       let pointerEvents = passive ? 'none' : null;
       if (node.role === 'switch' && !layoutSwitchContainer) pointerEvents = 'auto';
@@ -2077,7 +2081,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const ruleIndex = layouts[end].length;
       layouts[end].push(rule(node, parent, id, index, family, asset, cover, children, (section ?? parent)?.box ?? {}, decorativeImg, fixUnit,
         pointerEvents, false, rotationPlan, textVariation, effectiveFont));
-      if (!rotationPlan && !projection && end === 'mobile' && parent?.role === 'sec' && node.parentBox && node.part !== 'foreground' && !['bg','kv','fix'].includes(node.role)) {
+      if (!rotationPlan && (!projection || drawnVariant?.owner === section) && end === 'mobile' && isScreenParent && node.parentBox && node.part !== 'foreground' && !['bg','kv','fix'].includes(node.role)) {
         const railH = collectChildren(parent).find((item) => viewportRail(item, parent) === 'bottom')?.parentBox?.h ?? 0;
         const decision = bottomAnchorCandidate(node.parentBox, parent.box, railH);
         const siblings = collectChildren(parent).filter((item) => item !== node).map((item) => ({ ...item, rail: viewportRail(item, parent) }));
@@ -2086,8 +2090,8 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           layouts[end].push('.' + id + '{align-self:end;margin-top:0;margin-bottom:' + (decision.bottomOffset / 200) + 'rem}\n');
         }
       }
-      const railEdge = node.parentId===section?.id ? viewportRail(node,section) : null;
-      const parentRail = parent && parent.parentId===section?.id && viewportRail(parent,section);
+      const railEdge = node.parentId===screenHost?.id ? viewportRail(node,screenHost) : null;
+      const parentRail = parent && parent.parentId===screenHost?.id && viewportRail(parent,screenHost);
       let railBleed = false;
       let railEnd = false;
       if (!rotationPlan && parentRail && node.pageBox && parent.pageBox) {
@@ -2327,7 +2331,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         node.role === 'sec' && sectionIndex === 0 ? 'screen-first' : '',
         parent?.role === 'modal' && node.role === 'bg' ? 'overlay-backdrop' : ''].filter(Boolean).join(' '));
       if (railEdge) attrs += attr('data-viewport-rail',railEdge);
-      const side = parent?.role === 'sec' ? sideFix(node, section, children) : null;
+      const side = isScreenParent ? sideFix(node, screenHost, children) : null;
       if (side) { trace.side = side; attrs += attr('data-viewport-side', side); }
       if (fixUnit && parent && (node.role === 'dropmenu' || node.pagination?.kind === 'panels') && (parent.role === 'fix' ? sideFix(parent, section, collectChildren(parent)) : false)) { trace.sidePopover = true; attrs += ' data-side-popover'; }
       if (railBleed) attrs += attr('data-rail-bleed','1');
@@ -2662,14 +2666,14 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       if (node.role === 'fix') attrs += ' data-fixed' + (!section ? attr('data-fixed-from', node.params?.from ?? 1) + (Number(node.params?.from) > 1 ? ' hidden inert' : '') : '');
       if (node.part === 'foreground') {
         attrs += ' data-foreground' + ((node.layer ?? node.params?.layer) === 'top' ? ' data-fg-layer="top"' : '');
-        if (parent?.role === 'sec' && node.parentBox && section?.box) {
-          const railH = collectChildren(section).find((item) => viewportRail(item, section) === 'bottom')?.parentBox?.h ?? 0;
+        if (isScreenParent && node.parentBox && screenHost?.box) {
+          const railH = collectChildren(screenHost).find((item) => viewportRail(item, screenHost) === 'bottom')?.parentBox?.h ?? 0;
           const art = assets.get(node.id);
           const file = art?.path && assetsRoot ? join(assetsRoot, art.path) : '';
           const image = file && existsSync(file) ? readRgba(file) : null;
           const pixel = opaquePixelBox(image);
           const painted = pixel && art?.box ? bitmapToDesign(node, art.box, pixel, image) : null;
-          const anchor = foregroundAnchor(node.parentBox, section.box, railH, painted);
+          const anchor = foregroundAnchor(node.parentBox, screenHost.box, railH, painted);
           attrs += attr('data-fg-anchor', anchor.hAnchor + '-' + anchor.vAnchor);
         }
       }
@@ -2712,15 +2716,15 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       // 不一致。有效位置按 parentBox 沿跳过层累加还原；与朴素 flex 预测偏差
       // 超过 0.5px 时，为该行输出逐项 margin/flex-shrink:0/align-items:flex-start
       // 覆盖，主轴与交叉轴都按设计坐标落位，禁止压缩。
-      const autoLayoutMode = ['HORIZONTAL', 'VERTICAL'].includes(node.layout?.layoutMode) ? node.layout.layoutMode : null;
-      const exactRow = (items) => {
-        if (!autoLayoutMode || items.length < 1) return;
-        if (node.layout?.layoutWrap === 'WRAP') return;
-        const horizontal = autoLayoutMode === 'HORIZONTAL';
-        const box = node.parentBox ?? node.box;
+      const exactRow = (items, container = node, childSuffix = projection, containerSel = null, rowWorldContext = worldContext) => {
+        const rowMode = ['HORIZONTAL', 'VERTICAL'].includes(container?.layout?.layoutMode) ? container.layout.layoutMode : null;
+        if (!rowMode || items.length < 1) return;
+        if (container.layout?.layoutWrap === 'WRAP') return;
+        const horizontal = rowMode === 'HORIZONTAL';
+        const box = container.parentBox ?? container.box;
         if (!(box?.w > 0 && box?.h > 0)) return;
-        const padStart = (horizontal ? node.layout.paddingLeft : node.layout.paddingTop) ?? 0;
-        const spacing = node.layout.itemSpacing ?? 0;
+        const padStart = (horizontal ? container.layout.paddingLeft : container.layout.paddingTop) ?? 0;
+        const spacing = container.layout.itemSpacing ?? 0;
         const rows = [];
         for (const child of items) {
           // ABSOLUTE / foreground 孩子不占 flex 流位（Figma 语义），且 rule() 已按设计坐标
@@ -2728,7 +2732,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           // auto-layout sec 里混着 ABSOLUTE 直子（导航/按钮列/面板），旧逻辑第一个
           // ABSOLUTE 孩子就 return，in-flow 孩子全部留在流起点（联动标题/日期条错位）。
           if (child.part === 'foreground' || child.layout?.layoutPositioning === 'ABSOLUTE') continue;
-          if (rotationActiveChild(child, worldContext)) continue;
+          if (rotationActiveChild(child, rowWorldContext)) continue;
           if (!child.parentBox) return;
           // 累加 parentBox 链直到容器本体（穿过被跳过的中间层）；这就是子节点相对
           // 容器的设计坐标（Figma parentBox 语义），无论直子还是跨层展平。
@@ -2737,12 +2741,12 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           for (let cur = child; cur && hops < 24; cur = byRef.get(ref({ id: cur.parentId, scope: child.scope })), hops++) {
             if (!cur?.parentBox || seenChain.has(cur.id)) return;
             seenChain.add(cur.id);
-            if (ref(cur) === ref(node)) { hit = true; break; }
+            if (ref(cur) === ref(container)) { hit = true; break; }
             x += cur.parentBox.x;
             y += cur.parentBox.y;
           }
           if (!hit) return;
-          rows.push({ child, flat: child.parentId !== node.id,
+          rows.push({ child, flat: child.parentId !== container.id,
             main: horizontal ? x : y, cross: horizontal ? y : x, size: horizontal ? child.parentBox.w : child.parentBox.h });
         }
         if (!rows.length) return;
@@ -2753,9 +2757,9 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         // 容器未配 counterAxis 对齐时孩子挤在 x=0（联动标题应居中、日期条 x≈714），
         // 只看主轴永远判定不出偏差。交叉轴朴素预测按 counterAxisAlignItems 求：
         // MIN/未设=padding 起点，CENTER=扣掉双端 padding 居中，MAX=扣右/底 padding 尾对齐。
-        const crossAlign = node.layout?.counterAxisAlignItems;
-        const padCrossStart = (horizontal ? node.layout.paddingTop : node.layout.paddingLeft) ?? 0;
-        const padCrossEnd = (horizontal ? node.layout.paddingBottom : node.layout.paddingRight) ?? 0;
+        const crossAlign = container.layout?.counterAxisAlignItems;
+        const padCrossStart = (horizontal ? container.layout.paddingTop : container.layout.paddingLeft) ?? 0;
+        const padCrossEnd = (horizontal ? container.layout.paddingBottom : container.layout.paddingRight) ?? 0;
         const crossExtent = (horizontal ? box.h : box.w) - padCrossStart - padCrossEnd;
         if (!deviated) for (const row of rows) {
           const crossSize = horizontal ? row.child.parentBox.h : row.child.parentBox.w;
@@ -2777,13 +2781,13 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           // 被跳过的形状原语在 DOM 里的元素 id 带 '-art' 后缀（render 的 !available 分支）；
           // 选择器不带后缀就是空规则——真稿里导航竖分隔线因此留在 flex 流起点，
           // 跑进了「进入官网」按钮重叠区（真实稿 C3 修复）。
-          const childId = slug(end, row.child) + projection + (available(row.child) ? '' : '-art');
+          const childId = slug(end, row.child) + childSuffix + (available(row.child) ? '' : '-art');
           // 跨层展平的孩子 rule() 已按 pageBox 相对容器定位坐标系，两者一致时
           // 直接用还原坐标；直子坐标本来就是容器坐标。
           // sec 的孩子经 .screen-content 包装层进 DOM（非 sec 直子），选择器必须穿过包装层，
           // 否则规则永不命中——真稿里联动标题/日期条因此留在 (0,0)。包装层铺满舞台
           // 与容器同坐标系，设计坐标直接可用。
-          const parentSel = node.role === 'sec' ? '.' + id + '>.screen-content>.' : '.' + id + '>.';
+          const parentSel = containerSel ?? (container.role === 'sec' ? '.' + id + '>.screen-content>.' : '.' + id + '>.');
           decls.push(parentSel + childId + '{position:absolute;left:' + unit(horizontal ? row.main : row.cross)
             + ';top:' + unit(horizontal ? row.cross : row.main) + ';margin:0;flex-shrink:0}');
         }
@@ -2911,12 +2915,15 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       }
       const disabledDrawing = disabledArt ? '<img class="art disabled-arrow-art" alt="" draggable="false" data-src="' + escape(disabledArt.path) + '">' : '';
       let inner = img + hotArt + navigationSelection + selection + copy + inside + disabledDrawing + (node.role === 'switch' ? designedEmpty(node, section, chain, fixUnit) : '');
-      if (node.role === 'sec') {
-        const hasBg = children.some((child) => child.role === 'bg');
-        const described = children.map((item) => ({ ...item, viewportRail: viewportRail(item, node) }));
+      const renderScreenFace = ({
+        host, faceChildren, facePool, childSuffix, childPlacement,
+        childDrawnVariant, childChain, childWorldContext, faceSelector,
+      }) => {
+        const faceBox = host?.box ?? node.box;
+        const described = faceChildren.map((item) => ({ ...item, viewportRail: viewportRail(item, host) }));
         const isCoverChild = (child) => {
           if (child.role === 'bg') return true;
-          const mode = screenBackdropKv(child, node, described, sectionIndex, nodes.filter((item) => item.scope === child.scope && (item.ancestorIds ?? []).includes(child.id)))?.mode;
+          const mode = screenBackdropKv(child, host, described, sectionIndex, nodes.filter((item) => item.scope === child.scope && (item.ancestorIds ?? []).includes(child.id)))?.mode;
           return mode === 'full' || mode === 'below-rail';
         };
         const isForeground = (child) => child.part === 'foreground';
@@ -2924,8 +2931,8 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         // 真稿事故：1阶段首屏 sec 开了 VERTICAL auto-layout，in-flow 的联动标题/日期条
         // （经跳过的 slogan 层展平上来）从没经过 exactRow，落在 flex 流起点全错位。
         // cover 盖层铺满全屏（与流排布无关），不参与纠偏；其余孩子照常送审。
-        exactRow(children.filter((child) => !isCoverChild(child)));
-        const bottomRail = children.find((child) => viewportRail(child, node) === 'bottom');
+        exactRow(faceChildren.filter((child) => !isCoverChild(child)), host, childSuffix, faceSelector, childWorldContext);
+        const bottomRail = faceChildren.find((child) => viewportRail(child, host) === 'bottom');
         const foregroundPieces = (child, ownerZ) => {
           const asset = assets.get(child.id);
           if (!assetsRoot || !asset?.path || !asset.box || !canSplitForeground(child)) return null;
@@ -2934,13 +2941,13 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           const image = readRgba(file);
           if (!image || !pieceGridStable(child, asset.box, image)) return null;
           const scale = designScale(asset.box, image);
-          const islands = splitTransparentIslands(image, { ...scale, stageW: node.box?.w, stageH: node.box?.h });
+          const islands = splitTransparentIslands(image, { ...scale, stageW: faceBox?.w, stageH: faceBox?.h });
           if (islands.length < 2) return null;
-          const owner = slug(end, child);
+          const owner = slug(end, child) + childSuffix;
           const railH = bottomRail?.parentBox?.h ?? 0;
           const planned = islands.map((island) => {
             const design = bitmapToDesign(child, asset.box, island, image);
-            return { island, design, anchor: foregroundAnchor(design, node.box, railH) };
+            return { island, design, anchor: foregroundAnchor(design, faceBox, railH) };
           });
           if (sameAnchor(planned.map((item) => item.anchor))) return null;
           const parts = planned.map((item, pieceIndex) => {
@@ -2960,53 +2967,69 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
               rect: item.design, artRect: { x: item.island.x, y: item.island.y, w: item.island.w, h: item.island.h } })) });
           return '<div id="' + owner + '" class="module ' + owner + '" data-foreground-group>' + parts.join('') + '</div>';
         };
-        for (const child of children) {
-          if (rotationActiveChild(child, worldContext)) continue;
-          const rail = viewportRail(child, node);
-          if (end === 'pc' && rail === 'top' && child.parentBox) layouts[end].push('.' + slug(end, child) + '{--fix-h:' + (child.parentBox.h / 200) + ';height:calc(var(--fix-h) * var(--fix-unit))}\n');
+        for (const child of faceChildren) {
+          if (rotationActiveChild(child, childWorldContext)) continue;
+          const rail = viewportRail(child, host);
+          if (end === 'pc' && rail === 'top' && child.parentBox) layouts[end].push('.' + slug(end, child) + childSuffix + '{--fix-h:' + (child.parentBox.h / 200) + ';height:calc(var(--fix-h) * var(--fix-unit))}\n');
         }
-        const sideGroups = groupSideFixes(node, children, collectChildren);
+        const sideGroups = groupSideFixes(host, faceChildren, (item) => collectChildren(item, facePool));
         for (const side of ['left', 'right']) {
           const group = sideGroups[side];
           if (!group.length) continue;
           const unit = sideGroupFixUnitCss(group.map((item) => item.parentBox));
-          for (const child of group) layouts[end].push('.' + slug(end, child) + '{--fix-unit:' + unit + '}\n');
+          for (const child of group) layouts[end].push('.' + slug(end, child) + childSuffix + '{--fix-unit:' + unit + '}\n');
         }
-        const layerPlan = planScreenLayers(children.map((child) => ({ role: child.role, part: child.part, layer: child.layer ?? child.params?.layer ?? null })));
-        if (layerPlan.conflicts.length) trace.layerConflicts = layerPlan.conflicts;
-        const plannedZ = (child) => layerPlan.layers.find((item) => item.index === children.indexOf(child))?.z ?? children.indexOf(child) + 1;
-        const foreground = children.filter(isForeground);
+        const layerPlan = planScreenLayers(faceChildren.map((child) => ({ role: child.role, part: child.part, layer: child.layer ?? child.params?.layer ?? null })));
+        if (layerPlan.conflicts.length) trace.layerConflicts = [...(trace.layerConflicts ?? []), ...layerPlan.conflicts];
+        const plannedZ = (child) => layerPlan.layers.find((item) => item.index === faceChildren.indexOf(child))?.z ?? faceChildren.indexOf(child) + 1;
+        const foreground = faceChildren.filter(isForeground);
         const foregroundHtml = foreground.map((child) => {
           const pieces = foregroundPieces(child, plannedZ(child));
           if (pieces) return pieces;
-          const html = render(child, node, plannedZ(child), section, '', null, null, null, false, chain);
+          const html = render(child, host, plannedZ(child), section, childSuffix, null, childPlacement, childDrawnVariant, false, childChain, childWorldContext);
           if (child.parentBox) {
             const asset = assets.get(child.id);
             const file = asset?.path && assetsRoot ? join(assetsRoot, asset.path) : '';
             const image = file && existsSync(file) ? readRgba(file) : null;
             const pixel = opaquePixelBox(image);
             const painted = pixel && asset?.box ? bitmapToDesign(child, asset.box, pixel, image) : null;
-            const anchor = foregroundAnchor(child.parentBox, node.box, bottomRail?.parentBox?.h ?? 0, painted);
-            layouts[end].push('.' + slug(end, child) + '{z-index:' + plannedZ(child) + ';' + anchor.css + '}\n');
+            const anchor = foregroundAnchor(child.parentBox, faceBox, bottomRail?.parentBox?.h ?? 0, painted);
+            layouts[end].push('.' + slug(end, child) + childSuffix + '{z-index:' + plannedZ(child) + ';' + anchor.css + '}\n');
           }
           return html;
         }).join('');
-        const screenChild = (child) => layerPlan.passthrough ? children.indexOf(child) : plannedZ(child);
-        const renderScreenChild = (child) => render(child, node, screenChild(child), section, '', null, null, null, false, chain);
-        inner = children.filter(isCoverChild).map(renderScreenChild).join('')
-          + (sectionIndex === 0 ? '<div class="hero-video" data-hero-video data-src="" aria-hidden="true" hidden></div>' : '')
-          + foregroundHtml
-          + '<div class="screen-content">' + children.filter((child) => !isCoverChild(child) && !isForeground(child)).map(renderScreenChild).join('') + '</div>';
+        const screenChild = (child) => layerPlan.passthrough ? faceChildren.indexOf(child) : plannedZ(child);
+        const renderScreenChild = (child) => render(child, host, screenChild(child), section, childSuffix, null, childPlacement, childDrawnVariant, false, childChain, childWorldContext);
+        const coverHtml = faceChildren.filter(isCoverChild).map(renderScreenChild).join('');
+        const heroVideoHtml = sectionIndex === 0 ? '<div class="hero-video" data-hero-video data-src="" aria-hidden="true" hidden></div>' : '';
+        const contentHtml = faceChildren.filter((child) => !isCoverChild(child) && !isForeground(child)).map(renderScreenChild).join('');
         for (const side of ['left', 'right']) {
           const group = sideGroups[side];
           if (!group.length) continue;
           const boxes = group.map((item) => item.parentBox);
-          const stageH = node.box?.h;
+          const stageH = faceBox?.h;
           for (let index = 0; index < group.length; index += 1) {
             const top = sideGroupTopCss(boxes, index, { stageH });
-            if (top) layouts[end].push('.' + slug(end, group[index]) + '{' + top + '}\n');
+            if (top) layouts[end].push('.' + slug(end, group[index]) + childSuffix + '{' + top + '}\n');
           }
         }
+        return {
+          bodyHtml: coverHtml + foregroundHtml + contentHtml,
+          html: coverHtml + heroVideoHtml + foregroundHtml + '<div class="screen-content">' + contentHtml + '</div>',
+        };
+      };
+      if (node.role === 'sec' && !isVariantSwapped) {
+        inner = renderScreenFace({
+          host: node,
+          faceChildren: children,
+          facePool: productNodes,
+          childSuffix: '',
+          childPlacement: null,
+          childDrawnVariant: null,
+          childChain: chain,
+          childWorldContext: null,
+          faceSelector: '.' + id + '>.screen-content>.',
+        }).html;
       } else if (isVariantSwapped) {
         variantReplacedHosts.set(ref(node), null);
         const menu = node.role === 'dropmenu';
@@ -3042,6 +3065,21 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
               a: variantSourceWorld.a, b: variantSourceWorld.b, c: variantSourceWorld.c, d: variantSourceWorld.d,
             }),
           } : null;
+          if (node.role === 'sec') {
+            const face = renderScreenFace({
+              host: root ?? node,
+              faceChildren: vChildren,
+              facePool: variant.nodes,
+              childSuffix: suffix,
+              childPlacement: drawPlacement,
+              childDrawnVariant: { root, owner: node },
+              childChain: nextChain,
+              childWorldContext: drawWorldContext,
+              faceSelector: '.' + id + '>.variant-face>.screen-content>.',
+            });
+            requireAssets(face.bodyHtml || art, '组件变体缺可发布素材或内容：' + end + ' / ' + node.id + ' / ' + variant.id);
+            return (art ? '<img class="art" alt="" data-src="' + escape(art.path) + '">' : '') + face.html;
+          }
           const body = vChildren.map((item, order) => render(item, root, order, section, suffix, null,
             drawPlacement, {root,owner:node}, fixUnit, nextChain, drawWorldContext)).join('');
           requireAssets(body || art, '组件变体缺可发布素材或内容：' + end + ' / ' + node.id + ' / ' + variant.id);
