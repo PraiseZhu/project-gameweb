@@ -54,12 +54,10 @@ export function runtime() {
   function collapseOwned(host, selector) {
     return [...(host?.querySelectorAll?.(selector) ?? [])].filter((node) => node.closest('[data-collapse]') === host);
   }
-  function collapsePanelOf(host) {
+  function collapsePanelsOf(host) {
     const declared = collapseOwned(host, '[data-collapse-panel],[data-collapse-content],[data-collapse-body]');
-    if (declared.length) return declared[0];
-    return [...(host?.children ?? [])].find((child) => child.closest?.('[data-collapse]') === host
-      && !child.matches('[data-collapse],[data-collapse-toggle],[data-collapse-close],[data-collapse-trigger]')
-      && !child.querySelector?.('[data-collapse-toggle],[data-collapse-close],[data-collapse-trigger]')) ?? null;
+    if (declared.length) return declared;
+    return collapseOwned(host, '[data-variant-value="on"]');
   }
   function collapseTriggerOwned(node, host, selector) {
     const trigger = node?.closest?.(selector);
@@ -67,10 +65,10 @@ export function runtime() {
   }
   function setCollapse(host, open) {
     if (!host) return;
-    const panel = collapsePanelOf(host);
+    const panels = collapsePanelsOf(host);
     host.dataset.state = open ? 'on' : 'off';
     host.setAttribute('aria-expanded', String(open));
-    if (panel) hide(panel, !open);
+    for (const panel of panels) hide(panel, !open);
     for (const trigger of collapseOwned(host, '[data-collapse-toggle],[data-collapse-close],[data-collapse-trigger]')) {
       trigger.setAttribute('aria-expanded', String(open));
     }
@@ -1100,13 +1098,13 @@ export function runtime() {
     const collapseHosts = query('[data-collapse]', device);
     let collapseHandled = false;
     for (const host of collapseHosts) {
-      const panel = collapsePanelOf(host);
+      const panels = collapsePanelsOf(host);
       if (!host.contains(node)) {
-        if (host.getAttribute('data-state') === 'on' || (panel && !panel.hidden)) setCollapse(host, false);
+        if (host.getAttribute('data-state') === 'on' || panels.some((panel) => !panel.hidden)) setCollapse(host, false);
         continue;
       }
       if (collapseTriggerOwned(node, host, '[data-collapse-toggle],[data-collapse-trigger="top"]')) {
-        const open = host.getAttribute('data-state') !== 'on' || (panel && panel.hidden);
+        const open = host.getAttribute('data-state') !== 'on' || panels.every((panel) => panel.hidden);
         setCollapse(host, open);
         collapseHandled = true;
         continue;

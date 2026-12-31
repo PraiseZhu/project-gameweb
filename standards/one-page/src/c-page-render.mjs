@@ -1547,13 +1547,26 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       const close = buttons.find((child) => child !== top && collapseClosePattern.test(nodeTextKey(child))) ?? null;
       return { top, close };
     };
+    const collapsePanelNodeOf = (host) => {
+      if (!host) return null;
+      const panelNamePattern = /(?:panel|content|body|detail|内容|面板|详情)/i;
+      const titlePattern = /(?:title|header|标题)/i;
+      const content = collectChildren(host).filter((child) => ['grp', 'scroll', 'copy'].includes(child.role)
+        && child.role !== 'btn' && !child.action);
+      const namedGrp = content.filter((child) => ['grp', 'scroll'].includes(child.role) && panelNamePattern.test(nodeTextKey(child)));
+      if (namedGrp.length === 1) return namedGrp[0];
+      const grpContent = content.filter((child) => ['grp', 'scroll'].includes(child.role));
+      if (grpContent.length === 1) return grpContent[0];
+      const copyContent = content.filter((child) => child.role === 'copy' && !titlePattern.test(nodeTextKey(child)));
+      if (copyContent.length === 1) return copyContent[0];
+      return null;
+    };
     const collapsePartOf = (item, host) => {
       if (!host) return null;
       const { top, close } = collapseTriggersOf(host);
       if (item === top) return 'toggle';
       if (item === close) return 'close';
-      if (collectChildren(host).includes(item) && ['grp', 'scroll', 'copy'].includes(item.role)
-        && item.role !== 'btn' && !item.action) return 'panel';
+      if (item === collapsePanelNodeOf(host)) return 'panel';
       return null;
     };
     const collapseHostOf = (item) => {

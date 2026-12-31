@@ -64,6 +64,7 @@ function dropmenuFixture({ panelStyle = null, panelOpacity = null } = {}) {
   ], { type: 'COMPONENT_SET', componentPropertyDefinitions: { 'Property 1': { type: 'VARIANT', defaultValue: 'off', variantOptions: ['off', 'on'] } } });
   const inst = { id: 'dm1', name: 'dropmenu/选择', type: 'INSTANCE', componentId: 'dm-on', absoluteBoundingBox: rect(100, 100, 160, 220), children: [frame('Idm1;dm-list', 'list/选项', mkRows('Idm1;'), { absoluteBoundingBox: rect(0, 0, 160, 220) })] };
   const collapse = frame('collapse-demo', 'grp/折叠面板', [
+    text('collapse-title', '文字/标题', '标题', { absoluteBoundingBox: rect(50, 292, 300, 20) }),
     frame('collapse-trigger', 'btn/展开@action=collapseToggle', [], { absoluteBoundingBox: rect(50, 300, 300, 40) }),
     frame('collapse-panel', 'grp/内容', [], { absoluteBoundingBox: rect(50, 340, 300, 140) }),
     frame('collapse-close', 'btn/收起@action=collapseClose', [], { absoluteBoundingBox: rect(50, 480, 300, 40) }),
@@ -772,6 +773,11 @@ test('SC-D2/P2-7 集成：buildPage 产物自带 data-menu-arrow / menu-selected
   assert.match(html, /data-collapse-toggle[^>]*aria-expanded="false"|aria-expanded="false"[^>]*data-collapse-toggle/, '顶部触发器初始即带 aria-expanded="false"');
   assert.match(html, /data-collapse-close[^>]*aria-expanded="false"|aria-expanded="false"[^>]*data-collapse-close/, '底部收起按钮初始即带 aria-expanded="false"');
   assert.match(html, /data-collapse-panel[^>]*hidden[^>]*inert|data-collapse-panel[^>]*inert[^>]*hidden/, '内容面板初始隐藏且 inert');
+  assert.equal((html.match(/data-collapse-panel/g) ?? []).length, 1, '仅内容面板带 data-collapse-panel，标题不得误标');
+  const titleDomId = built.trace.nodes.find((row) => row.nodeId === 'collapse-title')?.domId;
+  const panelDomId = built.trace.nodes.find((row) => row.nodeId === 'collapse-panel')?.domId;
+  assert.ok(titleDomId && panelDomId, '折叠标题与面板 DOM id 可定位');
+  assert.doesNotMatch(html.match(new RegExp('<[^>]*id="' + titleDomId + '"[^>]*>'))[0], /data-collapse-panel/, '标题不得带 data-collapse-panel');
   const { browser } = await launchChromium();
   try {
     const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce' });
@@ -836,27 +842,33 @@ test('SC-D2/P2-7 集成：buildPage 产物自带 data-menu-arrow / menu-selected
 
     // 折叠面板：展开 + 顶部/底部/外部三处收起
     assert.equal(await page.locator('[data-collapse-toggle]').getAttribute('aria-expanded'), 'false');
-    const collapseState = () => page.evaluate(() => {
+    const collapseState = () => page.evaluate(({ titleId, panelId }) => {
       const host = document.querySelector('[data-collapse]');
-      const panel = host?.querySelector('[data-collapse-panel]');
+      const panels = [...(host?.querySelectorAll('[data-collapse-panel]') ?? [])];
+      const panel = panels[0];
       const top = host?.querySelector('[data-collapse-toggle]');
       const close = host?.querySelector('[data-collapse-close]');
+      const title = document.getElementById(titleId);
       return {
-        state: host?.dataset.state, hidden: panel?.hidden, inert: panel?.inert,
+        state: host?.dataset.state, panelCount: panels.length, panelId: panel?.id, hidden: panel?.hidden, inert: panel?.inert,
         topExpanded: top?.getAttribute('aria-expanded'), closeExpanded: close?.getAttribute('aria-expanded'),
+        titleVisible: Boolean(title && !title.closest('[hidden],[inert]') && getComputedStyle(title).visibility === 'visible' && title.getBoundingClientRect().height > 0),
+        titleMarked: Boolean(title?.hasAttribute('data-collapse-panel')),
       };
-    });
-    assert.deepEqual(await collapseState(), { state: 'off', hidden: true, inert: true, topExpanded: 'false', closeExpanded: 'false' });
+    }, { titleId: titleDomId, panelId: panelDomId });
+    const collapsedExpected = { state: 'off', panelCount: 1, panelId: panelDomId, hidden: true, inert: true, topExpanded: 'false', closeExpanded: 'false', titleVisible: true, titleMarked: false };
+    const expandedExpected = { state: 'on', panelCount: 1, panelId: panelDomId, hidden: false, inert: false, topExpanded: 'true', closeExpanded: 'true', titleVisible: true, titleMarked: false };
+    assert.deepEqual(await collapseState(), collapsedExpected);
     await page.locator('[data-collapse-toggle]').click();
-    assert.deepEqual(await collapseState(), { state: 'on', hidden: false, inert: false, topExpanded: 'true', closeExpanded: 'true' });
+    assert.deepEqual(await collapseState(), expandedExpected);
     await page.locator('[data-collapse-toggle]').click();
-    assert.equal((await collapseState()).state, 'off', '顶部触发器应收起');
+    assert.deepEqual(await collapseState(), collapsedExpected, '顶部触发器应收起且标题保持常驻可见');
     await page.locator('[data-collapse-toggle]').click();
     await page.locator('[data-collapse-close]').click();
-    assert.equal((await collapseState()).state, 'off', '底部收起按钮应收起');
+    assert.deepEqual(await collapseState(), collapsedExpected, '底部收起按钮应收起且标题保持常驻可见');
     await page.locator('[data-collapse-toggle]').click();
     await page.mouse.click(1220, 760);
-    assert.deepEqual(await collapseState(), { state: 'off', hidden: true, inert: true, topExpanded: 'false', closeExpanded: 'false' }, '外部点击应收起');
+    assert.deepEqual(await collapseState(), collapsedExpected, '外部点击应收起且标题保持常驻可见');
     await page.close();
   } finally {
     await browser.close();
