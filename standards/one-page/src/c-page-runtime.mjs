@@ -69,6 +69,7 @@ export function runtime() {
     host.dataset.state = open ? 'on' : 'off';
     host.setAttribute('aria-expanded', String(open));
     for (const panel of panels) hide(panel, !open);
+    if (open) for (const panel of panels) if (visible(panel)) images(panel);
     for (const trigger of collapseOwned(host, '[data-collapse-toggle],[data-collapse-close],[data-collapse-trigger]')) {
       trigger.setAttribute('aria-expanded', String(open));
     }
@@ -1162,6 +1163,7 @@ export function runtime() {
     // 上面的 data-dismiss-outside 关闭。不能出现「点了菜单还挂着」的分叉。
     const button = node.closest('[data-action],[data-tab-group],[data-carousel-page],[data-dynamic-link]');
     if (!visible(button) || overlay && !overlay.contains(button) && button !== trigger) return;
+    if (button.getAttribute('aria-disabled') === 'true' || button.closest('[aria-disabled="true"]') || /^disabl(?:e|ed)$/i.test(button.dataset.state ?? '')) return;
     if (button.hasAttribute('data-tab-group')) {
       let contentKey = button.dataset.contentKey;
       if (button.dataset.tabRegions) {

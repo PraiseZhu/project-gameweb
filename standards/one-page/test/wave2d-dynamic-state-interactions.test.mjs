@@ -66,7 +66,9 @@ function dropmenuFixture({ panelStyle = null, panelOpacity = null } = {}) {
   const collapse = frame('collapse-demo', 'grp/折叠面板', [
     text('collapse-title', '文字/标题', '标题', { absoluteBoundingBox: rect(50, 292, 300, 20) }),
     frame('collapse-trigger', 'btn/展开@action=collapseToggle', [], { absoluteBoundingBox: rect(50, 300, 300, 40) }),
-    frame('collapse-panel', 'grp/内容', [], { absoluteBoundingBox: rect(50, 340, 300, 140) }),
+    frame('collapse-panel', 'grp/内容', [
+      frame('collapse-image', 'img/inside', [], { absoluteBoundingBox: rect(60, 350, 40, 40) }),
+    ], { absoluteBoundingBox: rect(50, 340, 300, 140) }),
     frame('collapse-close', 'btn/收起@action=collapseClose', [], { absoluteBoundingBox: rect(50, 480, 300, 40) }),
   ], { absoluteBoundingBox: rect(50, 300, 300, 220) });
   const page = frame('page', 'cn_pc', [frame('sec1', 'sec/1', [frame('modal1', 'modal/面板', [inst], { absoluteBoundingBox: rect(50, 50, 700, 500) }), frame('open', 'btn/打开@go=modal/面板', [], { absoluteBoundingBox: rect(20, 600, 120, 40) }), collapse], { absoluteBoundingBox: rect(0, 0, 1440, 900) })], { absoluteBoundingBox: rect(0, 0, 1440, 900) });
@@ -92,6 +94,7 @@ function dropmenuFixture({ panelStyle = null, panelOpacity = null } = {}) {
   const assets = [
     { end: 'pc', nodeId: 'dm-off-arrow', path: 'assets/arrow.png', box: box(120, 5, 20, 20), width: 1, height: 1 },
     { end: 'pc', nodeId: 'dm-off-icon', path: 'assets/icon.png', box: box(120, 26, 20, 10), width: 1, height: 1 },
+    { end: 'pc', nodeId: 'collapse-image', path: 'assets/inside.png', box: box(60, 350, 40, 40), width: 1, height: 1 },
     { end: 'pc', nodeId: 'row-tw-mark', path: 'assets/mark.png', box: box(130, 20, 16, 16), width: 1, height: 1 },
     { end: 'pc', nodeId: 'row-hk-mark', path: 'assets/mark.png', box: box(130, 70, 16, 16), width: 1, height: 1 },
   ];
@@ -187,7 +190,7 @@ test('SC-D1 渲染：导航装饰层位于中间包装层输出成对正反态�
   assert.match(css, /\[data-menu-open="true"\] \.menu-toggle \[data-menu-arrow\],\.menu-toggle\[aria-expanded="true"\] \[data-menu-arrow\]\{opacity:0;visibility:hidden\}/);
   assert.match(css, /\[data-tab-group\]:not\(\[aria-selected="true"\]\) \[data-selected-art\]\{opacity:0\}/);
   assert.match(css, /\[data-tab-group\]\[aria-selected="true"\] \[data-selected-art\]\{opacity:1\}/);
-  assert.match(css, /\[data-state="disable" i\] \[data-action\],\[data-state="disabled" i\] \[data-action\],\[aria-disabled="true"\] \[data-action\]\{pointer-events:none\}/);
+  assert.match(css, /\[data-state="disable" i\]\[data-action\],\[data-state="disabled" i\]\[data-action\],\[aria-disabled="true"\]\[data-action\],\[data-state="disable" i\] \[data-action\],\[data-state="disabled" i\] \[data-action\],\[aria-disabled="true"\] \[data-action\]\{pointer-events:none;cursor:not-allowed\}/);
   assert.match(css, /\[data-menu\] \[data-action\]\[aria-selected="true"\] \.menu-selected-mark\{visibility:visible\}/);
   assert.match(css, /\[data-menu\] \[data-action\]:not\(\[aria-selected="true"\]\) \.menu-selected-mark\{visibility:hidden\}/);
   assert.match(css, /\.overlay > \[data-dialog-close\]\{position:absolute;z-index:999;/);
@@ -870,8 +873,24 @@ test('SC-D2/P2-7 集成：buildPage 产物自带 data-menu-arrow / menu-selected
     const collapsedExpected = { state: 'off', panelCount: 1, panelId: panelDomId, hidden: true, inert: true, topExpanded: 'false', closeExpanded: 'false', titleVisible: true, titleMarked: false };
     const expandedExpected = { state: 'on', panelCount: 1, panelId: panelDomId, hidden: false, inert: false, topExpanded: 'true', closeExpanded: 'true', titleVisible: true, titleMarked: false };
     assert.deepEqual(await collapseState(), collapsedExpected);
+    const collapseImageId = domIdOf(built, 'collapse-image');
+    const imageBefore = await page.evaluate((id) => {
+      const img = document.getElementById(id)?.querySelector('img') ?? document.getElementById(id);
+      return { src: img?.getAttribute('src'), dataSrc: img?.getAttribute('data-src') ?? null };
+    }, collapseImageId);
+    assert.equal(imageBefore.src, null, '折叠态内部图片初始未加载（无 src）');
     await page.locator('[data-collapse-toggle]').click();
     assert.deepEqual(await collapseState(), expandedExpected);
+    await page.waitForFunction((id) => {
+      const img = document.getElementById(id)?.querySelector('img') ?? document.getElementById(id);
+      return Boolean(img && img.getAttribute('src') && img.complete && img.naturalWidth > 0);
+    }, collapseImageId, { timeout: 5000 });
+    const imageAfter = await page.evaluate((id) => {
+      const img = document.getElementById(id)?.querySelector('img') ?? document.getElementById(id);
+      return { src: img?.getAttribute('src'), naturalWidth: img?.naturalWidth };
+    }, collapseImageId);
+    assert.ok(imageAfter.src?.includes('assets/inside.png'), '展开后应立即为内部图片赋值 src：' + JSON.stringify(imageAfter));
+    assert.ok(imageAfter.naturalWidth > 0, '展开后内部图片应已加载完成');
     await page.locator('[data-collapse-toggle]').click();
     assert.deepEqual(await collapseState(), collapsedExpected, '顶部触发器应收起且标题保持常驻可见');
     await page.locator('[data-collapse-toggle]').click();
@@ -997,7 +1016,7 @@ test('P2-2 禁用变体：初始 disable 实例渲染即带 aria-disabled，大�
   const html = built.files['cn.html'];
   const css = built.files['css/styles.css'];
   assert.match(html, /data-state="Disabled"[^>]*aria-disabled="true"/, '初始 Disabled 实例渲染即带 aria-disabled=true');
-  assert.match(css, /\[data-state="disable" i\] \[data-action\],\[data-state="disabled" i\] \[data-action\],\[aria-disabled="true"\] \[data-action\]\{pointer-events:none\}/);
+  assert.match(css, /\[data-state="disable" i\]\[data-action\],\[data-state="disabled" i\]\[data-action\],\[aria-disabled="true"\]\[data-action\],\[data-state="disable" i\] \[data-action\],\[data-state="disabled" i\] \[data-action\],\[aria-disabled="true"\] \[data-action\]\{pointer-events:none;cursor:not-allowed\}/);
 
   const config = { language: 'zh-CN', actions: {
     'set-disabled': { type: 'set-state', targets: ['state-host'], value: 'Disabled' },
@@ -1027,6 +1046,19 @@ test('P2-2 禁用变体：初始 disable 实例渲染即带 aria-disabled，大�
     const reset = await page.evaluate(() => ({ disabled: document.getElementById('state-host').getAttribute('aria-disabled'), pointerEvents: getComputedStyle(document.getElementById('inside-action')).pointerEvents }));
     assert.deepEqual(reset, { disabled: null, pointerEvents: 'auto' });
     await page.close();
+
+    // buildPage 产出的宿主自身带 data-action 且初始 Disabled：CSS 阻断命中，button.click() 也不得改变状态
+    const builtPage = await browser.newPage({ viewport: { width: 390, height: 800 }, reducedMotion: 'reduce' });
+    await openBuilt(builtPage, built, { width: 390, height: 800 });
+    const hostButton = builtPage.locator('[data-state="Disabled"][data-action]');
+    assert.equal(await hostButton.count(), 1, '渲染产物中 Disabled 宿主自身带 data-action');
+    const builtBefore = await hostButton.evaluate((node) => ({ pointerEvents: getComputedStyle(node).pointerEvents, state: node.dataset.state, disabled: node.getAttribute('aria-disabled') }));
+    assert.deepEqual(builtBefore, { pointerEvents: 'none', state: 'Disabled', disabled: 'true' });
+    await hostButton.evaluate((node) => node.click());
+    await builtPage.waitForTimeout(80);
+    const builtAfter = await hostButton.evaluate((node) => ({ state: node.dataset.state, disabled: node.getAttribute('aria-disabled') }));
+    assert.deepEqual(builtAfter, { state: 'Disabled', disabled: 'true' }, 'Disabled 宿主点击（含 button.click()）不得改变状态');
+    await builtPage.close();
   } finally {
     await browser.close();
   }
