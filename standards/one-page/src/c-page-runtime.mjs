@@ -51,6 +51,21 @@ export function runtime() {
   const footer = get('page-footer');
   const visible = (node) => node && !node.closest('[hidden],[inert]');
   const hide = (node, value) => { if (node) { node.hidden = value; node.inert = value; } };
+  function collapsePanelOf(host) {
+    return host?.querySelector?.('[data-collapse-panel],[data-collapse-content],[data-collapse-body]')
+      ?? [...(host?.children ?? [])].find((child) => !child.matches('[data-collapse-toggle],[data-collapse-close],[data-collapse-trigger]')
+        && !child.querySelector?.('[data-collapse-toggle],[data-collapse-close],[data-collapse-trigger]')) ?? null;
+  }
+  function setCollapse(host, open) {
+    if (!host) return;
+    const panel = collapsePanelOf(host);
+    host.dataset.state = open ? 'on' : 'off';
+    host.setAttribute('aria-expanded', String(open));
+    if (panel) hide(panel, !open);
+    for (const trigger of host.querySelectorAll('[data-collapse-toggle],[data-collapse-close],[data-collapse-trigger]')) {
+      trigger.setAttribute('aria-expanded', String(open));
+    }
+  }
   const screens = () => query('[data-screen]', device).filter((node) => !node.hidden);
   const cssDuration = (property) => {
     const duration = getComputedStyle(root).getPropertyValue(property).trim();
@@ -254,6 +269,14 @@ export function runtime() {
   function markMenuHost(menu, open) {
     for (const host of menuHosts(menu)) host.classList.toggle('has-open-menu', open);
   }
+  function markMenuOpen(menu) {
+    const host = menu?.parentElement;
+    if (host) host.setAttribute('data-menu-open', 'true');
+  }
+  function removeMenuOpen(menu) {
+    const host = menu?.parentElement;
+    if (host) host.removeAttribute('data-menu-open');
+  }
   function clearModalStackAttrs(node) {
     if (!node) return;
     node.removeAttribute('data-modal-stack-depth');
@@ -297,6 +320,7 @@ export function runtime() {
     }
     markMenuHost(previous, false);
     if (previous.hasAttribute('data-menu')) {
+      removeMenuOpen(previous);
       trigger?.setAttribute('aria-expanded', 'false');
       previous.inert = true;
       const opacity = getComputedStyle(previous).opacity;
@@ -371,13 +395,25 @@ export function runtime() {
     const topShiftRaw = current.getPropertyValue('--menu-top-shift').trim();
     const parsedShift = topShiftRaw ? resolveCssLength(topShiftRaw, 'top') : 0;
     const topShift = Number.isFinite(parsedShift) ? parsedShift : 0;
-    const downStart = Math.max(top, triggerBox.top + topShift);
+    const formContainer = opener.closest('[data-overlay],form,[data-form]');
+    const containerInputs = formContainer ? [...formContainer.querySelectorAll('input:not([type="hidden"]),textarea,select')] : [];
+    const siblingInputs = [...(opener.parentElement?.children ?? [])]
+      .filter((child) => child !== opener)
+      .flatMap((child) => child.matches?.('input,textarea,select') ? [child] : [...(child.querySelectorAll?.('input:not([type="hidden"]),textarea,select') ?? [])]);
+    const nearbyInput = siblingInputs.some((input) => {
+      const box = input.getBoundingClientRect();
+      return box.width > 0 && box.height > 0 && box.top >= triggerBox.top - 1;
+    });
+    const avoidOverlap = !topShiftRaw && !menu.hasAttribute('data-menu-overlap')
+      && (containerInputs.length > 0 || nearbyInput);
+    const downStart = Math.max(top, avoidOverlap ? triggerBox.bottom : triggerBox.top + topShift);
+    const aboveEdge = avoidOverlap ? triggerBox.top : triggerBox.bottom;
     const below = Math.max(0, bottom - downStart);
-    const above = Math.max(0, triggerBox.bottom - top);
+    const above = Math.max(0, aboveEdge - top);
     const natural = Number.isFinite(design) && design > 0 ? design : menu.scrollHeight;
     const upward = natural > below && above > below;
     const space = upward ? above : below;
-    const start = upward ? triggerBox.bottom - Math.min(natural, space) : downStart;
+    const start = upward ? aboveEdge - Math.min(natural, space) : downStart;
     menu.style.setProperty('--menu-space', space + 'px');
     menu.style.setProperty('--menu-offset', start - containingTop + 'px');
     const sideHost = opener.closest('[data-viewport-side]');
@@ -499,6 +535,7 @@ export function runtime() {
     }
     if (menu) {
       markMenuHost(overlay, true);
+      markMenuOpen(overlay);
       fitMenu(overlay,trigger);
       trigger.setAttribute('aria-expanded', 'true');
       if (!reduced.matches && overlay.animate) {
@@ -931,6 +968,8 @@ export function runtime() {
     const faces = [...node.children].filter((child) => child.hasAttribute('data-variant-value'));
     if (!faces.some((child) => child.dataset.variantValue === value)) return;
     node.dataset.state = value;
+    if (value === 'disable' || value === 'disabled') node.setAttribute('aria-disabled', 'true');
+    else node.removeAttribute('aria-disabled');
     for (const child of faces) hide(child, child.dataset.variantValue !== value);
     if (loadImages && visible(node)) images(node);
   }
@@ -1048,6 +1087,33 @@ export function runtime() {
       || node.classList?.contains('overlay-content') && node.parentElement === overlay
       || node.classList?.contains('overlay-layout') && node.parentElement?.parentElement === overlay));
     if (blankOverlay && !hitsOverlayContent(overlay, { x: event.clientX, y: event.clientY })) { closeOverlay(); return; }
+    // 折叠面板：顶部触发区开合、底部收起区与容器外点击均收起。
+    const collapseHosts = query('[data-collapse]', device);
+    let collapseHandled = false;
+    for (const host of collapseHosts) {
+      const panel = collapsePanelOf(host);
+      if (!host.contains(node)) {
+        if (host.getAttribute('data-state') === 'on' || (panel && !panel.hidden)) setCollapse(host, false);
+        continue;
+      }
+      if (node.closest('[data-collapse-toggle],[data-collapse-trigger="top"]')) {
+        const open = host.getAttribute('data-state') !== 'on' || (panel && panel.hidden);
+        setCollapse(host, open);
+        collapseHandled = true;
+        continue;
+      }
+      if (node.closest('[data-collapse-close],[data-collapse-trigger="bottom"]')) {
+        setCollapse(host, false);
+        collapseHandled = true;
+      }
+    }
+    if (collapseHandled) return;
+    // 展开的菜单面板：点击 [data-menu-collapse] 或非交互的顶部/底部空白区收起菜单。
+    if (overlay?.hasAttribute('data-menu') && overlay.contains(node)) {
+      const collapse = node.closest('[data-menu-collapse]');
+      const interactive = node.closest('[data-action],[data-tab-group],[data-carousel-page],[data-dynamic-link],a[href],input,textarea,select,button,[role="button"],label');
+      if (collapse || !interactive) { closeOverlay(); return; }
+    }
     if (overlay?.hasAttribute('data-dismiss-outside') && !overlay.contains(node) && !trigger?.contains(node)) {
       closeOverlay();
     }
@@ -1136,15 +1202,37 @@ export function runtime() {
         openOverlay(destination, button, { replaceOverlay: Boolean(action.validateInputs || action.replaceOverlay) });
         break;
       }
+      case 'back-modal': {
+        const destination = targets[0] ?? null;
+        if (destination && overlayStack.some((frame) => frame.overlay === destination)) {
+          while (overlay && overlay !== destination && overlayStack.length) closeOverlay();
+          if (overlay !== destination) openOverlay(destination, button, { replaceOverlay: true });
+        } else if (overlayStack.length) {
+          closeOverlay();
+          if (destination && overlay !== destination) openOverlay(destination, button, { replaceOverlay: true });
+        } else if (destination) {
+          openOverlay(destination, button, { replaceOverlay: true });
+        }
+        break;
+      }
       case 'close-modal': case 'close-menu': if (targets.includes(overlay) || (!targets.length && overlay)) closeOverlay(); break;
       case 'toggle-menu': if (targets.includes(overlay)) closeOverlay(); else openOverlay(targets[0], button); break;
       case 'menu-select': {
         // 普通值选项：同一 dropmenu 内 dyn/ 的可见文案换成卡片确认的显示值，
-        // 然后收起菜单（没有 dyn/ 时 value 为 null、targets 为空，只收起菜单）。
+        // 同步选项选中态，然后收起菜单（没有 dyn/ 时 value 为 null、targets 为空，只收起菜单）。
         const display = typeof action.value === 'string' ? action.value : null;
         if (display != null) for (const target of targets) {
           const leaf = target.matches?.('.copy') ? target : (target.querySelector?.('.copy') ?? target);
           if (leaf) leaf.textContent = display;
+        }
+        const menuRoot = button.closest('[data-menu]');
+        if (menuRoot) {
+          for (const item of menuRoot.querySelectorAll('[data-action]')) {
+            const selected = item === button;
+            item.setAttribute('aria-selected', selected ? 'true' : 'false');
+            item.classList.toggle('is-selected', selected);
+          }
+          if (menuRoot.parentElement) menuRoot.parentElement.dataset.selectedValue = display ?? '';
         }
         if (overlay?.hasAttribute('data-menu')) closeOverlay();
         break;
@@ -1229,6 +1317,32 @@ export function runtime() {
       return;
     }
     if (event.repeat || event.target.closest(ignore) || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      const focused = document.activeElement instanceof Element ? document.activeElement : null;
+      const origin = focused && focused !== document.body ? focused : event.target;
+      let targetCarousel = origin?.closest?.('[data-carousel]') ?? event.target.closest?.('[data-carousel]');
+      if (!targetCarousel) {
+        const control = origin?.closest?.('[data-carousel-page],[data-page-arrow]') ?? event.target.closest?.('[data-carousel-page],[data-page-arrow]');
+        if (control) {
+          const action = control.dataset.action ? own(config.actions, control.dataset.originalAction ?? control.id) : null;
+          const targetId = control.dataset.carouselTarget || control.dataset.indFor || action?.targets?.[0] || action?.target;
+          if (targetId) targetCarousel = get(targetId);
+        }
+      }
+      if (!targetCarousel && current) {
+        const candidates = query('[data-carousel]', current).filter((node) => {
+          if (!visualNode(node) || !multiPageCarousel(node)) return false;
+          const box = node.getBoundingClientRect();
+          return box.width > 0 && box.height > 0;
+        });
+        if (candidates.length === 1) targetCarousel = candidates[0];
+      }
+      if (targetCarousel) {
+        event.preventDefault();
+        carousel(targetCarousel, event.key === 'ArrowRight' ? 1 : -1);
+        return;
+      }
+    }
     if (['ArrowDown','ArrowUp','PageDown','PageUp','Home','End'].includes(event.key)) {
       event.preventDefault();
       if (event.key === 'Home' || event.key === 'End') step(0, false, event.key === 'Home' ? 0 : screens().length - 1);
@@ -1286,15 +1400,23 @@ export function runtime() {
     const list = paging.list && get(paging.list);
     const panels = list ? [...list.children].filter((child) => child.tagName !== 'TEMPLATE' && child.hasAttribute('data-carousel-item'))
       : (paging.panels ?? []).map(get).filter(Boolean);
-    const size = list ? paging.perPage : 1;
-    if (!(size >= 1) || !(Math.ceil(panels.length / size) > 1)) return null;
-    const hasSegment = query('[data-carousel-segment]:not([data-carousel-segment-static])', screen).some((segment) => {
-      if (segment.dataset.carouselTarget !== node.id && segment.dataset.indFor !== node.id) return false;
-      if (!visible(segment) || !segment.checkVisibility?.({ visibilityProperty: true })) return false;
-      const rect = segment.getBoundingClientRect();
-      return rect.width > 0 && rect.height > 0;
-    });
-    return hasSegment ? node : null;
+    if (!multiPageCarousel(node)) return null;
+    return node;
+  }
+  const visualNode = (node) => Boolean(node && visible(node) && (!node.checkVisibility || node.checkVisibility({ visibilityProperty: true }))
+    && getComputedStyle(node).display !== 'none' && getComputedStyle(node).visibility !== 'hidden');
+  function carouselPanels(node) {
+    const paging = own(config.bindings, node?.id)?.pagination;
+    if (!paging) return { paging: null, panels: [], size: 1 };
+    const list = paging.list && get(paging.list);
+    const panels = list ? [...list.children].filter((child) => child.tagName !== 'TEMPLATE' && child.hasAttribute('data-carousel-item'))
+      : (paging.panels ?? []).map(get).filter(Boolean);
+    return { paging, panels, size: list ? paging.perPage : 1 };
+  }
+  function multiPageCarousel(node) {
+    const { paging, panels, size } = carouselPanels(node);
+    if (!paging || !(size >= 1)) return false;
+    return Math.ceil(panels.length / size) > 1;
   }
   function backgroundUnder(bg, owner) {
     const zOf = (node) => {
@@ -1389,7 +1511,7 @@ export function runtime() {
           && passiveCarouselAtPoint(origin.x, origin.y, current) === owner;
         if (valid) {
           const landed = document.elementFromPoint(event.clientX, event.clientY);
-          if (landed && owner.contains(landed)) carousel(owner, -Math.sign(dx));
+          if (landed && (owner.contains(landed) || passiveCarouselAtPoint(event.clientX, event.clientY, current) === owner)) carousel(owner, -Math.sign(dx));
         }
       }
     }
@@ -1580,6 +1702,32 @@ export function runtime() {
   }
   if (document.readyState === 'complete') prefetchOverlayImages();
   else window.addEventListener('load', () => prefetchOverlayImages(), { once: true });
+  function predecodePersistentImages() {
+    if (root.dataset.persistentPredecoded === 'true') return;
+    const idle = window.requestIdleCallback ?? ((work) => setTimeout(() => work({ timeRemaining: () => 16, didTimeout: true }), 80));
+    const selector = '[data-fixed] img, [data-viewport-rail] img, [data-viewport-side] img, [data-intro-nav] img, [data-nav-control] img';
+    const queue = [...new Set(query(selector, device))];
+    if (!queue.length) { root.dataset.persistentPredecoded = 'true'; return; }
+    const pending = [];
+    const runBatch = (deadline) => {
+      while (queue.length && (deadline.timeRemaining() > 4 || deadline.didTimeout)) {
+        const image = queue.shift();
+        if (image.dataset.src && !image.getAttribute('src')) {
+          image.decoding = 'async';
+          image.loading = 'eager';
+          image.src = image.dataset.src;
+          image.removeAttribute('data-src');
+        }
+        const decoded = typeof image.decode === 'function' ? image.decode().catch(() => {}) : Promise.resolve();
+        pending.push(Promise.resolve(decoded).then(() => { image.dataset.predecoded = 'true'; }));
+      }
+      if (queue.length) idle(runBatch);
+      else Promise.allSettled(pending).then(() => { root.dataset.persistentPredecoded = 'true'; });
+    };
+    idle(runBatch);
+  }
+  if (document.readyState === 'complete') predecodePersistentImages();
+  else window.addEventListener('load', () => predecodePersistentImages(), { once: true });
   root.classList.remove('no-js');
   root.classList.add('is-enhanced');
   align();

@@ -1,0 +1,652 @@
+// Wave 2-D：动态组件状态机、表单/弹窗交互与常驻图预解码回归。
+// 全部夹具为合成通用数据，零真实业务词、零线上链接、零本机路径。
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { compileOnePage } from '../../figma-naming/tool/src/onepage/compile.mjs';
+import { deriveObligations, obligationCards } from '../src/obligations.mjs';
+import { applyAnswers } from '../src/apply-answers.mjs';
+import { buildPage } from '../src/c-page-render.mjs';
+import { runtime } from '../src/c-page-runtime.mjs';
+import { auditDynamicStateSelectors, auditPairedStateTransitions } from '../src/c-check/dynamic-state-audit.mjs';
+import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
+
+const FONT = { sha256: 'a'.repeat(64), faces: ['Fixture/400'], path: 'css/font/' + 'a'.repeat(64) + '.woff2' };
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
+const box = (x = 0, y = 0, w = 200, h = 40) => ({ x, y, w, h });
+const rect = (x = 0, y = 0, w = 200, h = 40) => ({ x, y, width: w, height: h });
+const plainFonts = { resources: { face: { digest: 'sha256:' + FONT.sha256, axes: { wght: { min: 100, max: 900 } } } } };
+
+function buildSingle(inventory, assets = []) {
+  return buildPage({ baseLanguage: 'cn', ends: ['pc'], inventories: { pc: inventory },
+    manifest: { fonts: [FONT], assets }, pairing: {} });
+}
+
+function navFixture() {
+  const s = 'component-set:nav-set';
+  const screen = { id: 's1', role: 'sec', parentId: null, box: box(0, 0, 1920, 1080), parentBox: box(0, 0, 1920, 1080), pageBox: box(0, 0, 1920, 1080), status: 'determined', scope: 'page', name: 'sec/1', label: '1', ancestorIds: [] };
+  const offRoot = { id: 'nav-off', scope: s, type: 'COMPONENT', role: 'btn', name: 'Property 1=normal', status: 'determined', parentId: 'nav-set', box: box(0, 0, 120, 60), parentBox: box(0, 0, 120, 60), pageBox: box(0, 0, 120, 60), ancestorIds: ['nav-set'] };
+  const onRoot = { id: 'nav-on-v', scope: s, type: 'COMPONENT', role: 'btn', name: 'Property 1=highlight', status: 'determined', parentId: 'nav-set', box: box(0, 120, 120, 60), parentBox: box(0, 120, 120, 60), pageBox: box(0, 120, 120, 60), ancestorIds: ['nav-set'] };
+  const wrap = { id: 'wrap', scope: s, type: 'FRAME', role: 'grp', name: 'grp/wrap', status: 'determined', parentId: 'nav-on-v', box: box(0, 120, 120, 60), parentBox: box(0, 0, 120, 60), pageBox: box(0, 120, 120, 60), ancestorIds: ['nav-set', 'nav-on-v'] };
+  const deco = { id: 'deco', scope: s, type: 'RECTANGLE', role: 'img', name: 'img/deco', status: 'determined', parentId: 'wrap', box: box(10, 130, 30, 30), parentBox: box(10, 10, 30, 30), pageBox: box(10, 130, 30, 30), ancestorIds: ['nav-set', 'nav-on-v', 'wrap'] };
+  const set = { id: 'nav-set', scope: s, type: 'COMPONENT_SET', role: 'btn', name: 'btn/nav', status: 'determined', box: box(0, 0, 120, 200), componentPropertyDefinitions: { 'Property 1': { type: 'VARIANT', variantOptions: ['normal', 'highlight'] } }, variants: [
+    { id: 'nav-off', name: 'Property 1=normal', componentProperties: { 'Property 1': 'normal' }, nodes: [offRoot] },
+    { id: 'nav-on-v', name: 'Property 1=highlight', componentProperties: { 'Property 1': 'highlight' }, nodes: [onRoot, wrap, deco] },
+  ], nodes: [offRoot, onRoot, wrap, deco] };
+  const nav = { id: 'nav1', scope: 'page', type: 'INSTANCE', role: 'btn', name: 'btn/nav', status: 'determined', parentId: 's1', box: box(600, 60, 120, 60), parentBox: box(600, 60, 120, 60), pageBox: box(600, 60, 120, 60), ancestorIds: ['s1'], action: { type: 'go-section', targets: [{ id: 's1', scope: 'page' }] } };
+  const wrapP = { id: 'Inav1;wrap', scope: 'page', type: 'FRAME', role: 'grp', name: 'grp/wrap', status: 'determined', parentId: 'nav1', box: box(600, 60, 120, 60), parentBox: box(0, 0, 120, 60), pageBox: box(600, 60, 120, 60), ancestorIds: ['s1', 'nav1'] };
+  const decoP = { id: 'Inav1;deco', scope: 'page', type: 'RECTANGLE', role: 'img', name: 'img/deco', status: 'determined', parentId: 'Inav1;wrap', box: box(610, 70, 30, 30), parentBox: box(10, 10, 30, 30), pageBox: box(610, 70, 30, 30), ancestorIds: ['s1', 'nav1', 'Inav1;wrap'] };
+  const assets = [
+    { end: 'pc', nodeId: 'deco', path: 'assets/deco.png', box: box(10, 130, 30, 30), width: 1, height: 1 },
+    { end: 'pc', nodeId: 'Inav1;deco', path: 'assets/deco.png', box: box(610, 70, 30, 30), width: 1, height: 1 },
+  ];
+  const inventory = { nodes: [screen, nav, wrapP, decoP], attachments: { componentSets: [set], modals: [] }, relations: [{ status: 'determined', kind: 'instance-uses-variant', from: { id: 'nav1', scope: 'page' }, to: { id: 'nav-on-v', componentSetId: 'nav-set', scope: s } }], fonts: plainFonts };
+  return { built: buildSingle(inventory, assets), inventory };
+}
+
+function dropmenuFixture() {
+  const scopeData = { scopeVersion: 'a'.repeat(64), fileVersion: '1', languages: ['cn'], baseLanguage: 'cn' };
+  const frame = (id, name, children = [], extra = {}) => ({ id, name, type: 'FRAME', absoluteBoundingBox: extra.absoluteBoundingBox ?? rect(), children, ...extra });
+  const text = (id, name, characters, extra = {}) => ({ id, name, type: 'TEXT', characters, absoluteBoundingBox: extra.absoluteBoundingBox ?? rect(0, 0, 100, 20), style: { fontFamily: 'Fixture', fontWeight: 400 }, ...extra });
+  const rows = [['tw', '选项一'], ['hk', '选项二']].map(([key, label], index) => frame('row-' + key, 'btn/选项', [text('row-' + key + '-t', '文字', label, { absoluteBoundingBox: rect(10, 5, 100, 20) })], { absoluteBoundingBox: rect(10, 10 + index * 50, 140, 40) }));
+  const mkRows = (prefix) => rows.map((row) => ({ ...row, id: prefix + row.id, children: row.children.map((child) => ({ ...child, id: prefix + child.id })) }));
+  const dyn = frame('dyn-off', 'dyn/当前值', [text('dyn-text', '文字', '+000', { absoluteBoundingBox: rect(0, 0, 80, 20) })], { absoluteBoundingBox: rect(10, 5, 100, 24) });
+  const set = frame('dm-set', 'dropmenu/选择', [
+    { id: 'dm-off', name: 'Property 1=off', type: 'COMPONENT', absoluteBoundingBox: rect(0, 0, 160, 40), children: [dyn], componentProperties: { 'Property 1': 'off' } },
+    { id: 'dm-on', name: 'Property 1=on', type: 'COMPONENT', absoluteBoundingBox: rect(0, 0, 160, 220), children: [frame('dm-list', 'list/选项', rows, { absoluteBoundingBox: rect(0, 0, 160, 220) })], componentProperties: { 'Property 1': 'on' } },
+  ], { type: 'COMPONENT_SET', componentPropertyDefinitions: { 'Property 1': { type: 'VARIANT', defaultValue: 'off', variantOptions: ['off', 'on'] } } });
+  const inst = { id: 'dm1', name: 'dropmenu/选择', type: 'INSTANCE', componentId: 'dm-on', absoluteBoundingBox: rect(100, 100, 160, 220), children: [frame('Idm1;dm-list', 'list/选项', mkRows('Idm1;'), { absoluteBoundingBox: rect(0, 0, 160, 220) })] };
+  const page = frame('page', 'cn_pc', [frame('sec1', 'sec/1', [frame('modal1', 'modal/面板', [inst], { absoluteBoundingBox: rect(50, 50, 700, 500) }), frame('open', 'btn/打开@go=modal/面板', [], { absoluteBoundingBox: rect(20, 600, 120, 40) })], { absoluteBoundingBox: rect(0, 0, 1440, 900) })], { absoluteBoundingBox: rect(0, 0, 1440, 900) });
+  const document = { id: 'doc', name: 'Canvas', type: 'CANVAS', children: [frame('shelf', '货架', [page, set])] };
+  let inventory = compileOnePage(document, { requestedNodeId: 'page', config: {} });
+  assert.equal(inventory.ok, true, JSON.stringify(inventory.issues));
+  let obligations = deriveObligations({ scope: scopeData, inventories: { pc: inventory }, config: {} });
+  const cards = obligationCards(obligations);
+  const answers = cards.map((card, index) => {
+    const option = card.options.find((item) => item.id === 'menu-select');
+    return { id: card.id, fingerprint: card.fingerprint, value: { ...option.value, ...(option.extra.includes('value') ? { value: index === 0 ? '+886' : '+852' } : {}) } };
+  });
+  const applied = applyAnswers({ config: {}, questions: cards, answers, inventories: { pc: inventory } });
+  inventory = compileOnePage(document, { requestedNodeId: 'page', config: applied });
+  obligations = deriveObligations({ scope: scopeData, inventories: { pc: inventory }, config: applied });
+  const setInventory = inventory.attachments.componentSets.find((item) => item.id === 'dm-set');
+  const onRoot = setInventory.variants.find((item) => item.id === 'dm-on').nodes.find((node) => node.id === 'dm-on');
+  onRoot.style = { radius: 16, strokeWeight: 2, strokeAlign: 'INSIDE', strokeColor: { r: 0.2, g: 0.3, b: 0.4, a: 1 }, fills: [{ type: 'SOLID', visible: true, opacity: 0.8, color: { r: 0.9, g: 0.9, b: 0.9, a: 1 } }] };
+  onRoot.opacity = 0.8;
+  const built = buildPage({ baseLanguage: 'cn', ends: ['pc'], inventories: { pc: inventory }, manifest: { assets: [], fonts: [FONT] }, pairing: {}, obligations });
+  return { built, inventory };
+}
+
+function inputFixture() {
+  const screen = { id: 's1', role: 'sec', parentId: null, box: box(0, 0, 1920, 1080), parentBox: box(0, 0, 1920, 1080), pageBox: box(0, 0, 1920, 1080), status: 'determined', scope: 'page', name: 'sec/1', label: '1', ancestorIds: [] };
+  const wrapper = { id: 'inp', role: 'input', parentId: 's1', box: box(100, 100, 300, 60), parentBox: box(100, 100, 300, 60), pageBox: box(100, 100, 300, 60), status: 'determined', scope: 'page', name: 'input/字段', params: { kind: 'text' }, ancestorIds: ['s1'] };
+  const copy = { id: 'inp-copy', role: 'copy', parentId: 'inp', box: box(100, 100, 300, 60), parentBox: box(100, 100, 300, 60), pageBox: box(100, 100, 300, 60), status: 'determined', scope: 'page', name: '文字', ancestorIds: ['s1', 'inp'], text: { characters: '占位', fontSize: 20, fontFamily: 'Fixture', fontWeight: 400, color: { r: 0.2, g: 0.4, b: 0.6, a: 1, opacity: 0.5 } } };
+  const direct = { id: 'inp-direct', role: 'input', parentId: 's1', box: box(100, 200, 300, 60), parentBox: box(100, 200, 300, 60), pageBox: box(100, 200, 300, 60), status: 'determined', scope: 'page', name: 'input/电话', params: { kind: 'phone' }, ancestorIds: ['s1'], text: { characters: '号码', fontSize: 20, fontFamily: 'Fixture', fontWeight: 400, color: { r: 1, g: 1, b: 1, a: 1 } } };
+  return buildSingle({ nodes: [screen, wrapper, copy, direct], attachments: {}, relations: [], fonts: plainFonts });
+}
+
+async function openBuilt(page, built, { width = 1280, height = 800 } = {}) {
+  await page.setViewportSize({ width, height });
+  const origin = 'http://fixture.invalid';
+  await page.route(origin + '/**', async (route) => {
+    const path = new URL(route.request().url()).pathname.slice(1) || 'cn.html';
+    if (path.startsWith('assets/')) return route.fulfill({ status: 200, contentType: 'image/png', body: PNG });
+    const body = built.files[path];
+    if (body == null) return route.fulfill({ status: 404, body: '' });
+    const type = { html: 'text/html', js: 'text/javascript', css: 'text/css', woff2: 'font/woff2' }[path.split('.').pop()] ?? 'application/octet-stream';
+    return route.fulfill({ status: 200, contentType: type, body });
+  });
+  await page.goto(origin + '/cn.html', { waitUntil: 'load' });
+  await page.waitForFunction(() => document.documentElement.classList.contains('is-enhanced'));
+}
+
+async function inlinePage(page, html, routes = {}) {
+  const origin = 'http://inline.invalid';
+  await page.route(origin + '/**', async (route) => {
+    const path = new URL(route.request().url()).pathname.slice(1);
+    if (Object.hasOwn(routes, path)) return routes[path](route);
+    if (path === 'index.html' || path === '') return route.fulfill({ status: 200, contentType: 'text/html', body: html });
+    return route.fulfill({ status: 404, body: '' });
+  });
+  await page.goto(origin + '/index.html', { waitUntil: 'load' });
+  await page.waitForFunction(() => document.documentElement.classList.contains('is-enhanced'));
+}
+
+test('SC-D1 静态审计：检出脆性直接子代状态选择器，放行后代选择子与弹窗关闭定位规则', () => {
+  const badCss = [
+    '[data-nav-control][aria-current=true]>.nav-selection{visibility:visible}',
+    '[data-nav-control]:not([aria-current=true])>.x{visibility:hidden}',
+    '[data-menu]>.item{display:none}',
+    '[data-tab-group][aria-selected=true]>.mark{opacity:1}',
+    '[data-state="on"]>.face{display:block}',
+    '[data-overlay]>.panel{opacity:0}',
+  ].join('\n');
+  const bad = auditDynamicStateSelectors(badCss);
+  assert.equal(bad.ok, false);
+  assert.ok(bad.violations.length >= 6, JSON.stringify(bad.violations));
+  const goodCss = [
+    '[data-nav-control] .nav-selection{visibility:hidden}',
+    '[data-nav-control][aria-current="true"] .nav-selection{visibility:visible}',
+    '[data-menu] [data-action][aria-selected="true"] .menu-selected-mark{visibility:visible}',
+    '[data-tab-group][aria-selected="true"] [data-selected-art]{opacity:1}',
+    '.overlay > [data-dialog-close]{position:absolute;z-index:999}',
+  ].join('\n');
+  const good = auditDynamicStateSelectors(goodCss);
+  assert.equal(good.ok, true, JSON.stringify(good.violations));
+});
+
+test('SC-D1 渲染：导航装饰层位于中间包装层输出成对正反态后代选择器，状态样式全部严密作用域', () => {
+  const { built } = navFixture();
+  const html = built.files['cn.html'];
+  const css = built.files['css/styles.css'];
+  assert.match(html, /data-nav-control[^>]*aria-current="true"/, '选中态导航控件保留 aria-current');
+  assert.match(css, /\[data-nav-control\] \.nav-selection\{visibility:hidden;pointer-events:none\}/);
+  assert.match(css, /\[data-nav-control\]\[aria-current="true"\] \.nav-selection\{visibility:visible\}/);
+  assert.match(css, /\[data-nav-control\]:not\(\[aria-current="true"\]\) \.(?:img|btn|panel)-[a-f0-9]+\{visibility:hidden\}/, '嵌套装饰层应生成非激活态隐藏后代规则');
+  assert.match(css, /\[data-nav-control\]\[aria-current="true"\] \.(?:img|btn|panel)-[a-f0-9]+\{visibility:visible\}/, '嵌套装饰层应生成激活态显示后代规则');
+  assert.doesNotMatch(css, /\[data-nav-control\]:not\(\[aria-current="true"\]\)>\./, '不得再输出旧式直接子代状态选择器');
+  assert.match(css, /select\.module,\[data-menu\] select\{appearance:none;-webkit-appearance:none\}/);
+  assert.match(css, /\[data-menu-open="true"\] \.menu-toggle \[data-menu-arrow\],\.menu-toggle\[aria-expanded="true"\] \[data-menu-arrow\]\{opacity:0;visibility:hidden\}/);
+  assert.match(css, /\[data-tab-group\]:not\(\[aria-selected="true"\]\) \[data-selected-art\]\{opacity:0\}/);
+  assert.match(css, /\[data-tab-group\]\[aria-selected="true"\] \[data-selected-art\]\{opacity:1\}/);
+  assert.match(css, /\[data-state="disable"\] \[data-action\]\{pointer-events:none\}/);
+  assert.match(css, /\[data-menu\] \[data-action\]\[aria-selected="true"\] \.menu-selected-mark\{visibility:visible\}/);
+  assert.match(css, /\[data-menu\] \[data-action\]:not\(\[aria-selected="true"\]\) \.menu-selected-mark\{visibility:hidden\}/);
+  assert.match(css, /\.overlay > \[data-dialog-close\]\{position:absolute;z-index:999;/);
+  assert.match(css, /\.overlay > \[data-dialog-close\], \.overlay \[data-dialog-close\]\{z-index:999;pointer-events:auto\}/);
+  assert.match(css, /\.menu-panel,\.overlay-content,\.page-footer-mount,\[data-scrollable\]\{scrollbar-width:none;-ms-overflow-style:none;overflow-x:hidden\}/);
+  assert.match(css, /\[data-scrollable\]::-webkit-scrollbar\{display:none;width:0;height:0\}/);
+  assert.match(css, /button\[data-authored-disabled\] \.disabled-arrow-art\{visibility:hidden\}/);
+  assert.match(css, /button\[data-authored-disabled\]:disabled \.disabled-arrow-art\{visibility:visible;inset:0;width:100%;height:100%\}/);
+  assert.equal(auditDynamicStateSelectors(css).ok, true, JSON.stringify(auditDynamicStateSelectors(css).violations));
+});
+
+test('SC-D2 渲染：语言 dropmenu 还原圆角/描边/透明度，输入位默认真实 input 且占位色 1:1 还原', () => {
+  const { built } = dropmenuFixture();
+  const css = built.files['css/styles.css'];
+  assert.match(css, /#dropmenu-[a-f0-9]+-expanded\{border-radius:0\.08rem;box-shadow:inset 0 0 0 0\.01rem rgba\(51,77,102,1\);background:rgba\(230,230,230,0\.8\);opacity:0\.8;\}/,
+    '展开面板应输出圆角/内描边/背景/透明度');
+  assert.match(css, /input\.module\[data-input-kind\]::placeholder\{color:var\(--placeholder-color,currentColor\);opacity:1\}/);
+  const input = inputFixture();
+  const html = input.files['cn.html'];
+  const inputCss = input.files['css/styles.css'];
+  assert.match(html, /<input[^>]*data-input-kind="text"[^>]*type="text"[^>]*inputmode="text"[^>]*placeholder="占位"/);
+  assert.match(html, /<input[^>]*data-input-kind="phone"[^>]*type="text"[^>]*inputmode="tel"[^>]*placeholder="号码"/);
+  assert.match(inputCss, /--placeholder-color:rgba\(51,102,153,0\.5\)/, '占位色必须按 Figma ink 透明度 1:1 输出');
+  const cfg = JSON.parse(JSON.parse(built.files['js/config.js'].match(/JSON\.parse\((.*)\)/)[1]));
+  assert.ok(Object.values(cfg.actions).some((action) => action.type === 'toggle-menu'));
+  assert.equal(Object.values(cfg.actions).filter((action) => action.type === 'menu-select').length, 2);
+});
+
+test('SC-D2 浏览器：成对正反态（nav / dropmenu / switch / modal）双向校验', { timeout: 120000 }, async () => {
+  const { built } = navFixture();
+  const { browser } = await launchChromium();
+  try {
+    const page = await browser.newPage();
+    await openBuilt(page, built);
+    const deco = built.trace.nodes.find((row) => row.nodeId === 'Inav1;deco');
+    assert.ok(deco?.domId, JSON.stringify(built.trace.nodes.map((row) => row.nodeId)));
+    const navAudit = await auditPairedStateTransitions(page, [{
+      name: 'nav-selection', kind: 'nav',
+      root: '[data-nav-control]',
+      targets: ['#' + deco.domId],
+    }]);
+    assert.equal(navAudit.ok, true, JSON.stringify(navAudit.results));
+    await page.close();
+
+    const css = built.files['css/styles.css'];
+    const page2 = await browser.newPage();
+    await page2.setContent('<!doctype html><html><head><style>' + css + '</style></head><body>'
+      + '<div id="menu" data-menu><button id="opt-a" data-action aria-selected="false"><span id="mark-a" class="menu-selected-mark">*</span></button>'
+      + '<button id="opt-b" data-action aria-selected="false"><span id="mark-b" class="menu-selected-mark">*</span></button></div>'
+      + '<button id="tab-a" data-tab-group aria-selected="false"><span id="sel-a" data-selected-art>*</span></button>'
+      + '<div id="modal-note" style="position:fixed;inset:0"><div id="modal-root" class="overlay" data-overlay><button id="modal-close" data-dialog-close>*</button></div></div>'
+      + '</body></html>');
+    const cases = [
+      { name: 'dropmenu-a', kind: 'dropmenu', root: '#opt-a', targets: ['#mark-a'] },
+      { name: 'dropmenu-b', kind: 'dropmenu', root: '#opt-b', targets: ['#mark-b'] },
+      { name: 'switch', kind: 'switch', root: '#tab-a', targets: ['#sel-a'] },
+      { name: 'modal', kind: 'modal', root: '#modal-root', targets: ['#modal-close'] },
+    ];
+    const audit = await auditPairedStateTransitions(page2, cases.slice(0, 3));
+    assert.equal(audit.ok, true, JSON.stringify(audit.results));
+    // modal 用 hidden 属性开合：显式 boolean 态
+    const modalAudit = await auditPairedStateTransitions(page2, [{
+      name: 'modal-hidden', kind: 'modal', root: '#modal-root', boolean: true,
+      activeValue: 'false', inactiveValue: 'true', targets: ['#modal-close'],
+    }]);
+    assert.equal(modalAudit.ok, true, JSON.stringify(modalAudit.results));
+    await page2.close();
+  } finally {
+    await browser.close();
+  }
+});
+
+test('SC-D2 浏览器：表单下拉防遮挡、单箭头、选中态联动，折叠面板与菜单多处收起', { timeout: 120000 }, async () => {
+  const css = navFixture().built.files['css/styles.css'];
+  const config = { language: 'zh-CN', actions: {
+    'menu-toggle': { type: 'toggle-menu', targets: ['menu-panel'] },
+    'opt-a': { type: 'menu-select', value: '甲', targets: ['dyn-value'] },
+    'opt-b': { type: 'menu-select', value: '乙', targets: ['dyn-value'] },
+  }, components: {}, links: {}, languageUrls: {}, social: {}, bindings: {} };
+  const html = '<!doctype html><html><head><meta charset="utf-8"><style>' + css
+    + 'body{margin:0}[data-device]{position:relative;display:block;width:1280px;height:800px}[data-screen]{position:relative;display:block;width:1280px;height:800px}'
+    + '.form-host{position:absolute;left:40px;top:40px;width:320px;height:420px;background:#222}'
+    + '.form-input{display:block;position:absolute;left:20px;top:20px;width:240px;height:40px;font-size:16px;background:#fff}'
+    + '.menu-toggle{position:absolute;left:20px;top:80px;width:240px;height:40px;background:#eee}'
+    + '.menu-panel{width:240px;background:#fff}.menu-panel .menu-header,.menu-panel .menu-footer{height:30px;background:#ddd}'
+    + '[data-collapse]{position:absolute;left:420px;top:40px;width:240px;background:#fff}'
+    + '[data-collapse-panel]{height:100px;background:#bbb}'
+    + '[data-scrollable]{position:absolute;left:700px;top:40px;width:160px;height:100px;overflow:auto;background:#eee}'
+    + '</style></head><body><div data-device="pc"><section class="screen is-current" data-screen="1">'
+    + '<div class="form-host" data-overlay id="form-host">'
+    + '<input class="form-input" id="name-input" type="text">'
+    + '<div class="module"><button id="menu-toggle" class="menu-toggle" type="button" data-action aria-expanded="false" aria-controls="menu-panel">'
+    + '<span data-menu-arrow id="menu-arrow">v</span></button>'
+    + '<div id="menu-panel" class="menu-panel" data-overlay data-menu data-dismiss-outside hidden inert tabindex="-1">'
+    + '<div class="menu-header" id="menu-header">顶部</div>'
+    + '<button type="button" data-action id="opt-a" aria-selected="false"><span class="menu-selected-mark">*</span>选项甲</button>'
+    + '<button type="button" data-action id="opt-b" aria-selected="false"><span class="menu-selected-mark">*</span>选项乙</button>'
+    + '<div class="menu-footer" id="menu-footer">底部</div></div></div>'
+    + '<div id="dyn-value" class="copy" style="position:absolute;left:20px;top:140px">初始</div>'
+    + '</div>'
+    + '<div data-collapse id="collapse-1" data-state="off"><button type="button" data-collapse-toggle aria-expanded="false">展开</button>'
+    + '<div data-collapse-panel hidden inert>内容</div><button type="button" data-collapse-close aria-expanded="false">收起</button></div>'
+    + '<div id="scroller" data-scrollable><div style="height:400px">长内容</div></div>'
+    + '</section></div><script>window.OnePageConfig=' + JSON.stringify(config) + ';(' + runtime.toString() + ')();</script></body></html>';
+  const { browser } = await launchChromium();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    await page.setContent(html);
+    await page.waitForFunction(() => document.documentElement.classList.contains('is-enhanced'));
+    const appearance = await page.evaluate(() => {
+      const probe = document.createElement('select');
+      probe.className = 'module';
+      document.body.append(probe);
+      const value = getComputedStyle(probe).appearance;
+      probe.remove();
+      return value;
+    });
+    assert.equal(appearance, 'none', '原生 select 箭头应被移除');
+    await page.locator('#menu-toggle').click();
+    await page.waitForTimeout(80);
+    const menuFacts = await page.evaluate(() => {
+      const panel = document.getElementById('menu-panel');
+      const toggle = document.getElementById('menu-toggle');
+      const input = document.getElementById('name-input');
+      const overlap = (a, b) => !(a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom);
+      const panelBox = panel.getBoundingClientRect();
+      const toggleBox = toggle.getBoundingClientRect();
+      const inputBox = input.getBoundingClientRect();
+      return {
+        openAttr: toggle.parentElement.getAttribute('data-menu-open'),
+        expanded: toggle.getAttribute('aria-expanded'),
+        arrowOpacity: getComputedStyle(document.getElementById('menu-arrow')).opacity,
+        hidden: panel.hidden,
+        panelTop: panelBox.top,
+        toggleBottom: toggleBox.bottom,
+        inputBottom: inputBox.bottom,
+        overlapToggle: overlap(panelBox, toggleBox),
+        overlapInput: overlap(panelBox, inputBox),
+      };
+    });
+    assert.equal(menuFacts.openAttr, 'true');
+    assert.equal(menuFacts.expanded, 'true');
+    assert.equal(menuFacts.arrowOpacity, '0', '展开态触发器箭头隐藏，避免双箭头');
+    assert.equal(menuFacts.hidden, false);
+    assert.ok(menuFacts.panelTop >= menuFacts.toggleBottom - 0.5, '下拉面板起点不得遮挡触发器：' + JSON.stringify(menuFacts));
+    assert.equal(menuFacts.overlapToggle, false);
+    assert.equal(menuFacts.overlapInput, false, '下拉面板不得遮挡输入框');
+    await page.locator('#opt-a').click();
+    await page.waitForTimeout(220);
+    const selected = await page.evaluate(() => ({
+      text: document.getElementById('dyn-value').textContent,
+      panelHidden: document.getElementById('menu-panel').hidden,
+      openAttr: document.getElementById('menu-toggle').parentElement.hasAttribute('data-menu-open'),
+      aSelected: document.getElementById('opt-a').getAttribute('aria-selected'),
+      aClass: document.getElementById('opt-a').classList.contains('is-selected'),
+      bSelected: document.getElementById('opt-b').getAttribute('aria-selected'),
+      bClass: document.getElementById('opt-b').classList.contains('is-selected'),
+      value: document.getElementById('menu-toggle').parentElement.dataset.selectedValue,
+    }));
+    assert.deepEqual(selected, { text: '甲', panelHidden: true, openAttr: false, aSelected: 'true', aClass: true, bSelected: 'false', bClass: false, value: '甲' });
+
+    // 顶部/底部非交互空白区点击均收起
+    for (const region of ['#menu-header', '#menu-footer']) {
+      await page.locator('#menu-toggle').click();
+      await page.waitForTimeout(80);
+      assert.equal(await page.locator('#menu-panel').isVisible(), true);
+      await page.locator(region).click();
+      await page.waitForTimeout(360);
+      assert.equal(await page.locator('#menu-panel').isHidden(), true, region + ' 点击应收起菜单');
+    }
+    // 外部点击收起
+    await page.locator('#menu-toggle').click();
+    await page.waitForTimeout(80);
+    await page.mouse.click(1100, 500);
+    await page.waitForTimeout(200);
+    assert.equal(await page.locator('#menu-panel').isHidden(), true, '外部点击应收起菜单');
+
+    // 折叠面板：顶部展开、底部收起、外部收起
+    await page.locator('#collapse-1 [data-collapse-toggle]').click();
+    let collapse = await page.evaluate(() => ({
+      state: document.getElementById('collapse-1').dataset.state,
+      expanded: document.getElementById('collapse-1').getAttribute('aria-expanded'),
+      hidden: document.getElementById('collapse-1').querySelector('[data-collapse-panel]').hidden,
+    }));
+    assert.deepEqual(collapse, { state: 'on', expanded: 'true', hidden: false });
+    await page.locator('#collapse-1 [data-collapse-close]').click();
+    collapse = await page.evaluate(() => ({
+      state: document.getElementById('collapse-1').dataset.state,
+      expanded: document.getElementById('collapse-1').getAttribute('aria-expanded'),
+      hidden: document.getElementById('collapse-1').querySelector('[data-collapse-panel]').hidden,
+    }));
+    assert.deepEqual(collapse, { state: 'off', expanded: 'false', hidden: true });
+    await page.locator('#collapse-1 [data-collapse-toggle]').click();
+    assert.equal((await page.evaluate(() => document.getElementById('collapse-1').dataset.state)), 'on');
+    await page.mouse.click(1100, 500);
+    assert.equal((await page.evaluate(() => document.getElementById('collapse-1').dataset.state)), 'off', '外部点击应收起折叠面板');
+
+    // 长文滚动容器隐藏原生滚动条且仍可滚动
+    const scrollFacts = await page.evaluate(() => {
+      const node = document.getElementById('scroller');
+      const before = node.scrollTop;
+      node.scrollTop = 120;
+      return { width: node.scrollbarWidth ?? getComputedStyle(node).scrollbarWidth, scrollTop: node.scrollTop, before,
+        clientWidth: node.clientWidth, offsetWidth: node.offsetWidth };
+    });
+    assert.equal(scrollFacts.width, 'none');
+    assert.ok(scrollFacts.scrollTop > 0, '隐藏滚动条后仍必须可滚动');
+    assert.equal(scrollFacts.clientWidth, scrollFacts.offsetWidth, '滚动条不占宽度');
+  } finally {
+    await browser.close();
+  }
+});
+
+test('SC-D2 浏览器：弹窗关闭按钮置顶不被遮挡，@back=modal 逐层回退，disable 变体写 aria-disabled', { timeout: 120000 }, async () => {
+  const css = navFixture().built.files['css/styles.css'];
+  const config = { language: 'zh-CN', actions: {
+    'open-a': { type: 'open-modal', targets: ['modal-a'] },
+    'open-b': { type: 'open-modal', targets: ['modal-b'] },
+    'open-c': { type: 'open-modal', targets: ['modal-c'] },
+    'back-b': { type: 'back-modal', targets: ['modal-b'] },
+    'back-none': { type: 'back-modal', targets: [] },
+    'back-a': { type: 'back-modal', targets: ['modal-a'] },
+    'set-disable': { type: 'set-state', targets: ['state-host'], value: 'disable' },
+    'set-on': { type: 'set-state', targets: ['state-host'], value: 'on' },
+  }, components: {}, links: {}, languageUrls: {}, social: {}, bindings: {} };
+  const html = '<!doctype html><html><head><meta charset="utf-8"><style>' + css
+    + ':root{--screen-duration:0ms;--panel-duration:0ms;--track-duration:0ms}[data-device]{position:relative;display:block;width:1280px;height:800px}[data-screen]{position:relative;display:block;width:1280px;height:800px}'
+    + '</style></head><body><div data-device="pc"><section class="screen is-current" data-screen="1">'
+    + '<button id="open-a" data-action type="button">A</button>'
+    + '<button id="set-disable" data-action type="button">disable</button><button id="set-on" data-action type="button">on</button>'
+    + '<div id="state-host" data-state="on"><div data-variant-value="on">on</div><div data-variant-value="disable" hidden inert>disable</div></div>'
+    + '</section>'
+    + '<div id="modal-a" class="overlay" data-overlay hidden inert><button id="open-b" data-action type="button">B</button>'
+    + '<div class="overlay-content"><div class="overlay-layout"><span>panel</span></div></div></div>'
+    + '<div id="modal-b" class="overlay" data-overlay hidden inert><button id="open-c" data-action type="button">C</button>'
+    + '<div class="overlay-content"><div class="overlay-layout"><span>panel</span></div></div></div>'
+    + '<div id="modal-c" class="overlay" data-overlay hidden inert><button id="back-b" data-action type="button">back b</button>'
+    + '<button id="back-none" data-action type="button">back none</button><button id="back-a" data-action type="button">back a</button>'
+    + '<div class="overlay-content"><div class="overlay-layout"><span>panel</span></div></div></div>'
+    + '<div id="stack-overlay" class="overlay" data-overlay>'
+    + '<div style="position:absolute;inset:0;z-index:50;background:#000"></div>'
+    + '<button id="close-top" data-dialog-close type="button">x</button></div>'
+    + '</div><script>window.OnePageConfig=' + JSON.stringify(config) + ';(' + runtime.toString() + ')();</script></body></html>';
+  const { browser } = await launchChromium();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    await page.setContent(html);
+    await page.waitForFunction(() => document.documentElement.classList.contains('is-enhanced'));
+
+    const zFacts = await page.evaluate(() => {
+      const button = document.getElementById('close-top');
+      const rect = button.getBoundingClientRect();
+      const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+      return { z: getComputedStyle(button).zIndex, hit: hit === button || button.contains(hit) };
+    });
+    assert.equal(zFacts.z, '999', '关闭按钮层级必须置顶');
+    assert.equal(zFacts.hit, true, '关闭按钮不得被内容装饰层遮挡');
+    await page.evaluate(() => { document.getElementById('stack-overlay').style.display = 'none'; });
+
+    // disable 变体
+    await page.locator('#set-disable').click();
+    let stateFacts = await page.evaluate(() => ({ state: document.getElementById('state-host').dataset.state, disabled: document.getElementById('state-host').getAttribute('aria-disabled') }));
+    assert.deepEqual(stateFacts, { state: 'disable', disabled: 'true' });
+    await page.locator('#set-on').click();
+    stateFacts = await page.evaluate(() => ({ state: document.getElementById('state-host').dataset.state, disabled: document.getElementById('state-host').getAttribute('aria-disabled') }));
+    assert.deepEqual(stateFacts, { state: 'on', disabled: null });
+
+    // @back=modal 栈回退
+    await page.locator('#open-a').click();
+    await page.locator('#open-b').click();
+    await page.locator('#open-c').click();
+    let stack = await page.evaluate(() => ['modal-a', 'modal-b', 'modal-c'].map((id) => {
+      const node = document.getElementById(id);
+      return { id, hidden: node.hidden, state: node.dataset.modalStackState, depth: node.dataset.modalStackDepth };
+    }));
+    assert.deepEqual(stack.map((row) => [row.hidden, row.state]), [[false, 'background'], [false, 'background'], [false, 'active']]);
+    await page.locator('#back-b').click();
+    stack = await page.evaluate(() => ['modal-a', 'modal-b', 'modal-c'].map((id) => document.getElementById(id).hidden));
+    assert.deepEqual(stack, [false, false, true], 'back=modal/b 应只关掉上层 C 回到 B');
+    await page.locator('#open-c').click();
+    await page.locator('#back-none').click();
+    stack = await page.evaluate(() => ['modal-a', 'modal-b', 'modal-c'].map((id) => document.getElementById(id).hidden));
+    assert.deepEqual(stack, [false, false, true], '无目标 back 回退一层');
+    await page.locator('#open-c').click();
+    await page.locator('#back-a').click();
+    stack = await page.evaluate(() => ['modal-a', 'modal-b', 'modal-c'].map((id) => document.getElementById(id).hidden));
+    assert.deepEqual(stack, [false, true, true], 'back=modal/a 应逐层关闭直到 A 成为当前弹窗');
+    const active = await page.evaluate(() => document.getElementById('modal-a').dataset.modalStackState);
+    assert.equal(active, 'active');
+  } finally {
+    await browser.close();
+  }
+});
+
+test('SC-D3 预解码：requestIdleCallback 降级可用，常驻图 load 后预解码且翻屏 0 重载', { timeout: 120000 }, async () => {
+  const { browser } = await launchChromium();
+  try {
+    // 降级兼容：无 requestIdleCallback，setTimeout 分支仍完成预解码
+    const page1 = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    const html1 = '<!doctype html><html><head><meta charset="utf-8"></head><body>'
+      + '<div data-device="pc"><section class="screen is-current" data-screen="1">'
+      + '<div data-fixed id="fixed-rail"><img id="persist-img" data-src="persist.svg" alt=""></div>'
+      + '</section></div><script>delete window.requestIdleCallback;window.OnePageConfig={language:"zh-CN",actions:{},components:{},links:{},languageUrls:{},social:{},bindings:{}};(' + runtime.toString() + ')();</script></body></html>';
+    await inlinePage(page1, html1, { 'persist.svg': (route) => route.fulfill({ status: 200, contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4" fill="#333"/></svg>' }) });
+    await page1.waitForFunction(() => document.documentElement.dataset.persistentPredecoded === 'true', null, { timeout: 5000 });
+    const fact1 = await page1.evaluate(() => {
+      const img = document.getElementById('persist-img');
+      return { predecoded: img.dataset.predecoded, hasSrc: Boolean(img.getAttribute('src')), dataSrc: img.getAttribute('data-src'), complete: img.complete };
+    });
+    assert.equal(fact1.predecoded, 'true');
+    assert.equal(fact1.hasSrc, true);
+    assert.equal(fact1.dataSrc, null, 'data-src 预解码后移除');
+    await page1.close();
+
+    // 顺序翻屏 sec/1→5：常驻图 1 次请求、0 重载、0 闪烁
+    const page2 = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    let persistRequests = 0;
+    const screens = [1, 2, 3, 4, 5].map((n) => '<section class="screen' + (n === 1 ? ' is-current' : '') + '" data-screen="' + n + '"><button id="next-' + n + '" data-action type="button">next</button></section>').join('');
+    const config = { language: 'zh-CN', actions: Object.fromEntries([1, 2, 3, 4, 5].map((n) => ['next-' + n, { type: 'next-section' }])), components: {}, links: {}, languageUrls: {}, social: {}, bindings: {} };
+    const html2 = '<!doctype html><html><head><meta charset="utf-8"><style>'
+      + ':root{--screen-duration:0ms;--panel-duration:0ms;--track-duration:0ms}[data-device]{position:relative;display:block;width:1280px;height:800px}[data-screen]{position:relative;display:block;width:1280px;height:800px}'
+      + '[data-fixed]{position:fixed;left:0;top:0;width:100%;height:40px;z-index:10;pointer-events:none}'
+      + '.is-enhanced .screen{position:absolute;inset:0;opacity:0;pointer-events:none}.is-enhanced .screen.is-current{opacity:1;pointer-events:auto}'
+      + '</style></head><body><div data-device="pc">'
+      + '<div data-fixed id="fixed-rail"><img id="persist-img" data-src="persist.svg" alt=""></div>'
+      + screens + '</div><script>window.OnePageConfig=' + JSON.stringify(config) + ';(' + runtime.toString() + ')();</script></body></html>';
+    await inlinePage(page2, html2, { 'persist.svg': (route) => { persistRequests += 1; return route.fulfill({ status: 200, contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4" fill="#333"/></svg>' }); } });
+    await page2.waitForFunction(() => document.documentElement.dataset.persistentPredecoded === 'true', null, { timeout: 5000 });
+    for (let n = 1; n <= 4; n += 1) {
+      await page2.locator('#next-' + n).click();
+      await page2.waitForTimeout(80);
+      const step = await page2.evaluate(() => {
+        const img = document.getElementById('persist-img');
+        const current = [...document.querySelectorAll('[data-screen]')].find((node) => node.classList.contains('is-current'));
+        return { screen: current?.dataset.screen, complete: img.complete, naturalWidth: img.naturalWidth, visible: img.checkVisibility(), sameNode: img === document.getElementById('persist-img') };
+      });
+      assert.equal(step.screen, String(n + 1));
+      assert.equal(step.complete, true);
+      assert.ok(step.naturalWidth > 0, '常驻图应已解码可用');
+      assert.equal(step.visible, true, '翻屏过程中常驻图不得闪烁隐藏');
+    }
+    assert.equal(persistRequests, 1, '常驻图翻屏全程只应请求一次（0 重载）');
+    await page2.close();
+  } finally {
+    await browser.close();
+  }
+});
+
+test('SC-D3 浏览器：轮播 4 向切页（指示点/箭头/拖拽/键盘）在有箭头与无箭头场景全通，指示点固定', { timeout: 180000 }, async () => {
+  const { browser } = await launchChromium();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1200, height: 700 }, reducedMotion: 'no-preference' });
+    const css = `
+      *{box-sizing:border-box}:root{--track-duration:420ms}
+      [data-device]{position:relative;display:block;width:1200px;height:700px}
+      [data-screen]{position:relative;display:block;width:1200px;height:700px;overflow:hidden}
+      [data-carousel]{position:absolute;left:100px;top:80px;width:600px;height:260px;display:block}
+      [data-carousel-item]{position:relative;width:600px;height:260px;background:#334}
+      [data-carousel-item] .label{color:#fff;font:16px sans-serif;padding:10px}
+      .ind-list{position:absolute;left:120px;top:400px;display:flex;gap:10px;pointer-events:auto;z-index:5}
+      .ind-list button{width:24px;height:24px;padding:0;pointer-events:auto}
+      .arrow{position:absolute;top:360px;width:60px;height:30px;pointer-events:auto;z-index:6}
+      .passive-wrap{position:absolute;left:0;top:0;width:1200px;height:700px}
+      .screen-bg{position:absolute;inset:0;background:#111}
+    `;
+    const indicatorHost = (owner) => '<div id="ind-' + owner + '" class="ind-list" data-ind-for="' + owner + '"></div>';
+    const segmentMarkup = (owner) => [0, 1, 2].map((n) => '<button type="button" class="ind-btn" data-carousel-segment data-carousel-page="' + n + '" data-carousel-target="' + owner + '" data-ind-for="' + owner + '" aria-label="' + (n + 1) + '"></button>').join('');
+    const buildHtml = ({ owner, arrows = true, passive = false, segments = false }) => {
+      const panels = [0, 1, 2].map((n) => '<div id="' + owner + '-p' + n + '" data-carousel-item data-item-key="' + owner + '-p' + n + '"' + (n === 0 ? '' : ' hidden inert') + '><span class="label">page' + n + '</span>'
+        + (segments ? '<div class="ind-list">' + segmentMarkup(owner) + '</div>' : '') + '</div>').join('');
+      const inds = segments ? '' : indicatorHost(owner);
+      const arrowHtml = arrows
+        ? '<button id="prev-btn" class="arrow" style="left:20px" type="button" data-action data-page-arrow>prev</button>'
+          + '<button id="next-btn" class="arrow" style="left:100px" type="button" data-action data-page-arrow>next</button>'
+        : '';
+      return '<!doctype html><html><head><meta charset="utf-8"><style>' + css + '</style></head><body>'
+        + '<div class="passive-wrap"><div class="screen-bg" id="screen-bg"></div>'
+        + '<div data-device="pc"><section id="screen" class="screen is-current" data-screen="1"><div class="screen-content">'
+        + (passive ? '<div id="' + owner + '" data-carousel="' + owner + '" style="pointer-events:none">' : '<div id="' + owner + '" data-carousel="' + owner + '">')
+        + panels + '</div>'
+        + inds
+        + arrowHtml + '</div></section></div></div></body></html>';
+    };
+    const makeConfig = (owner, arrows) => ({
+      language: 'zh-CN', components: {}, links: {}, languageUrls: {}, social: {},
+      bindings: { [owner]: { pagination: { kind: 'panels', panels: [owner + '-p0', owner + '-p1', owner + '-p2'] } } },
+      actions: arrows ? {
+        'prev-btn': { type: 'previous-page', targets: [owner] },
+        'next-btn': { type: 'next-page', targets: [owner] },
+      } : {},
+    });
+    const pageState = (owner) => page.evaluate((id) => {
+      const panels = [...document.querySelectorAll('#' + id + ' [data-carousel-item]')];
+      const visiblePanels = panels.filter((node) => !node.hidden && !node.inert).map((node) => node.id);
+      const pressed = [...document.querySelectorAll('[aria-pressed="true"]')].filter((node) => {
+        const rect = node.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0 && !node.closest('[hidden],[inert]');
+      }).map((node) => node.dataset.carouselPage);
+      return { visiblePanels, pressed };
+    }, owner);
+    const visibleIndicator = (owner, pageNo) => page.locator('[data-carousel-item]:not([hidden]) [data-carousel-page="' + pageNo + '"]');
+
+    // 场景 A：有箭头 + 普通指示点
+    let owner = 'car-a';
+    await page.setContent(buildHtml({ owner, arrows: true, segments: true }));
+    await page.evaluate((config) => { window.OnePageConfig = config; }, makeConfig(owner, true));
+    await page.addScriptTag({ content: '(' + runtime.toString() + ')();' });
+    await page.waitForTimeout(40);
+    // 1) 指示点点击 0 -> 2
+    await visibleIndicator(owner, 2).click();
+    await page.waitForTimeout(120);
+    assert.deepEqual(await pageState(owner), { visiblePanels: [owner + '-p2'], pressed: ['2'] });
+    // 2) 左右箭头 2 -> 0 -> 1
+    await page.locator('#next-btn').click();
+    await page.waitForTimeout(120);
+    assert.deepEqual((await pageState(owner)).visiblePanels, [owner + '-p0']);
+    await page.locator('#prev-btn').click();
+    await page.waitForTimeout(120);
+    assert.deepEqual((await pageState(owner)).visiblePanels, [owner + '-p2']);
+    // 3) 鼠标拖拽（dx<0 下一页）
+    await page.mouse.move(500, 200);
+    await page.mouse.down();
+    await page.mouse.move(300, 200, { steps: 4 });
+    await page.mouse.up();
+    await page.waitForTimeout(120);
+    assert.deepEqual((await pageState(owner)).visiblePanels, [owner + '-p0'], '鼠标左滑应下一页');
+    // 4) 触摸拖拽（dx>0 上一页）
+    await page.evaluate(({ x, y }) => {
+      const target = document.elementFromPoint(x, y);
+      target.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 7, isPrimary: true, button: 0, pointerType: 'touch', clientX: x, clientY: y }));
+      document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 7, isPrimary: true, button: 0, pointerType: 'touch', clientX: x + 160, clientY: y }));
+    }, { x: 300, y: 200 });
+    await page.waitForTimeout(120);
+    assert.deepEqual((await pageState(owner)).visiblePanels, [owner + '-p2'], '触摸右滑应上一页');
+    // 5) 键盘方向键（焦点在指示点，通过 data-carousel-page 目标轮播）
+    await visibleIndicator(owner, 2).focus();
+    await page.keyboard.press('ArrowRight');
+    await page.waitForTimeout(120);
+    assert.deepEqual((await pageState(owner)).visiblePanels, [owner + '-p0'], 'ArrowRight 下一页');
+    await page.keyboard.press('ArrowLeft');
+    await page.waitForTimeout(120);
+    assert.deepEqual((await pageState(owner)).visiblePanels, [owner + '-p2'], 'ArrowLeft 上一页');
+    // 6) 键盘焦点在 body 时唯一可见多页轮播也能响应
+    await page.evaluate(() => { document.activeElement?.blur(); });
+    await page.keyboard.press('ArrowRight');
+    await page.waitForTimeout(120);
+    assert.deepEqual((await pageState(owner)).visiblePanels, [owner + '-p0'], '箭头键应命中当前屏唯一可见轮播');
+    // 7) #380 指示点固定：箭头翻页动画中指示点坐标不变
+    const indicatorSelector = '[data-carousel-segment]';
+    const before = await page.evaluate((selector) => Object.fromEntries([...document.querySelectorAll(selector)].map((node) => {
+      const rect = node.getBoundingClientRect();
+      return [node.dataset.carouselPage, { x: rect.left, y: rect.top, w: rect.width, h: rect.height }];
+    })), indicatorSelector);
+    await page.locator('#next-btn').click();
+    await page.waitForTimeout(80);
+    const during = await page.evaluate(({ selector }) => ({
+      pin: document.querySelectorAll('[data-moving-indicators]').length,
+      rects: Object.fromEntries([...document.querySelectorAll(selector)].filter((node) => {
+        const rect = node.getBoundingClientRect();
+        return rect.width > 0 && rect.height > 0 && getComputedStyle(node).visibility !== 'hidden';
+      }).map((node) => {
+        const rect = node.getBoundingClientRect();
+        return [node.dataset.carouselPage, { x: rect.left, y: rect.top, w: rect.width, h: rect.height }];
+      })),
+    }), { selector: indicatorSelector });
+    assert.ok(during.pin >= 1, '翻页动画中应有固定指示点层');
+    for (const key of Object.keys(before)) {
+      assert.ok(during.rects[key], '动画中指示点 ' + key + ' 应可见');
+      assert.ok(Math.abs(during.rects[key].x - before[key].x) <= 0.5 && Math.abs(during.rects[key].y - before[key].y) <= 0.5,
+        '动画中指示点 ' + key + ' 坐标必须固定');
+    }
+    await page.waitForTimeout(500);
+
+    // 场景 B：无箭头 + 普通指示点 + 被动轮播（pointer-events:none，背景拖拽）
+    const passiveOwner = 'car-b';
+    await page.setContent(buildHtml({ owner: passiveOwner, arrows: false, passive: true }));
+    await page.evaluate((config) => { window.OnePageConfig = config; }, makeConfig(passiveOwner, false));
+    await page.addScriptTag({ content: '(' + runtime.toString() + ')();' });
+    await page.waitForTimeout(40);
+    assert.deepEqual((await pageState(passiveOwner)).visiblePanels, [passiveOwner + '-p0']);
+    // 指示点仍可点
+    await page.locator('#ind-' + passiveOwner + ' [data-carousel-page="1"]').click();
+    await page.waitForTimeout(120);
+    assert.deepEqual((await pageState(passiveOwner)).visiblePanels, [passiveOwner + '-p1']);
+    // 在覆盖背景上拖拽（无箭头、普通指示点，elementFromPoint 落在背景）
+    await page.evaluate(() => {
+      document.getElementById('screen').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 9, isPrimary: true, button: 0, pointerType: 'mouse', clientX: 500, clientY: 300 }));
+      document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, pointerId: 9, isPrimary: true, button: 0, pointerType: 'mouse', clientX: 320, clientY: 300 }));
+    });
+    await page.waitForTimeout(120);
+    assert.deepEqual((await pageState(passiveOwner)).visiblePanels, [passiveOwner + '-p2'], '无箭头被动轮播也应支持拖拽切页');
+    // 键盘方向键在无箭头场景仍通过 data-carousel-page 目标轮播工作
+    await page.locator('#ind-' + passiveOwner + ' [data-carousel-page="2"]').focus();
+    await page.keyboard.press('ArrowRight');
+    await page.waitForTimeout(120);
+    assert.deepEqual((await pageState(passiveOwner)).visiblePanels, [passiveOwner + '-p0']);
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+});
