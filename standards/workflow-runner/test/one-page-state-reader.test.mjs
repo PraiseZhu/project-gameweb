@@ -205,6 +205,31 @@ test('D gate fingerprint is null (fail-closed) when the binding cannot be comput
 });
 
 // P0-1: F gate fingerprint equals the real f-proof binding.
+test('F confirms base language first without mutating the scope or invalidating approval', () => {
+  for (const stopAt of ['E', 'F']) {
+    const { runDir, scope, e, d } = buildRunDir({ stopAt, multilang: true, baseLanguage: 'en' });
+    const state = readOnePageState(runDir);
+    assert.deepEqual(state.languages, ['cn', 'en']);
+    assert.deepEqual(state.fLanguages, ['en', 'cn']);
+    assert.equal(state.stage, stopAt + '-passed');
+    assert.equal(state.staleApprovals.f, false);
+    if (stopAt === 'E') {
+      const files = Object.fromEntries(Object.entries(pageFileMap()).filter(([p]) => p.startsWith('page/')));
+      assert.equal(state.fingerprint, fFingerprint({ e, scope, d, files }));
+    }
+  }
+});
+
+test('F never accepts an incomplete or rejected language removal', () => {
+  const { runDir } = buildRunDir({ stopAt: 'F', multilang: true });
+  const stripRecord = join(runDir, 'missing.json');
+  const stripVersion = '1'.repeat(64);
+  for (const options of [{ stripRecord }, { stripVersion }, { stripRecord, stripVersion }]) {
+    assert.throws(() => readOnePageState(runDir, options), StateReadError);
+  }
+  assert.equal(readOnePageState(runDir).stage, 'F-passed');
+});
+
 test('F gate fingerprint equals the f-proof binding sha256 (not e output.version)', () => {
   const { runDir, scope, d, e } = buildRunDir({ stopAt: 'E', multilang: true });
   const state = readOnePageState(runDir);

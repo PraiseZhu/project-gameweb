@@ -120,7 +120,7 @@ export function createWorkflowEngine({
     let currentRunDir = initialRunDir;
     let state = initialState;
     try {
-      if (!state) state = await adapter.detectState(currentRunDir);
+      if (!state) state = await adapter.detectState(currentRunDir, options);
       if (isNonEmptyString(state?.runDir)) currentRunDir = state.runDir;
       stage = stateStage(state);
       for (let stepIndex = 0; ; stepIndex += 1) {
@@ -149,7 +149,7 @@ export function createWorkflowEngine({
         }
         const execResult = await adapter.executeStep(meta.step ?? { stage: mapped.stage }, { state, options });
         if (isNonEmptyString(execResult?.runDir)) currentRunDir = execResult.runDir;
-        state = await adapter.detectState(currentRunDir);
+        state = await adapter.detectState(currentRunDir, options);
         if (isNonEmptyString(state?.runDir)) currentRunDir = state.runDir;
         stage = stateStage(state);
       }
@@ -164,7 +164,7 @@ export function createWorkflowEngine({
       return fail('BLOCKED', { workflow, runDir, stage: 'unknown', reason: `unknown workflow: ${workflow}` });
     }
     try {
-      const state = await adapter.detectState(runDir);
+      const state = await adapter.detectState(runDir, options);
       const resolvedDir = isNonEmptyString(state?.runDir) ? state.runDir : runDir;
       const plan = await adapter.planNext(state, { ...options, start: true });
       const { mapped, meta } = normalizePlan(plan, { workflow, runDir: resolvedDir, state });
@@ -175,7 +175,7 @@ export function createWorkflowEngine({
       if (mapped.action === 'RUN_NEXT' && meta.executeOnStart && typeof adapter.executeStep === 'function') {
         const execResult = await adapter.executeStep(meta.step ?? { stage: mapped.stage }, { state, options });
         const nextRunDir = isNonEmptyString(execResult?.runDir) ? execResult.runDir : mapped.run_dir;
-        const nextState = await adapter.detectState(nextRunDir);
+        const nextState = await adapter.detectState(nextRunDir, options);
         const nextPlan = await adapter.planNext(nextState, { ...options, start: true });
         const { mapped: followUp } = normalizePlan(nextPlan, { workflow, runDir: nextRunDir, state: nextState });
         return emit(followUp);
@@ -200,7 +200,7 @@ export function createWorkflowEngine({
       return fail('BLOCKED', { workflow, runDir, stage: 'unknown', reason: `unknown workflow: ${workflow}` });
     }
     try {
-      const state = await adapter.detectState(runDir);
+      const state = await adapter.detectState(runDir, options);
       const resolvedDir = isNonEmptyString(state?.runDir) ? state.runDir : runDir;
       const plan = await adapter.planNext(state, { ...options, status: true });
       const { mapped } = normalizePlan(plan, { workflow, runDir: resolvedDir, state });
@@ -217,7 +217,7 @@ export function createWorkflowEngine({
     }
     let stage = 'confirm';
     try {
-      const state = await adapter.detectState(runDir);
+      const state = await adapter.detectState(runDir, options);
       const resolvedDir = isNonEmptyString(state?.runDir) ? state.runDir : runDir;
       stage = stateStage(state);
       if (state?.status !== 'awaiting_human') {
@@ -250,7 +250,7 @@ export function createWorkflowEngine({
       // A confirm may relocate the run directory (bootstrap confirms can
       // allocate a canonical run dir different from the caller's scratch dir).
       const nextRunDir = isNonEmptyString(execResult?.runDir) ? execResult.runDir : resolvedDir;
-      const nextState = await adapter.detectState(nextRunDir);
+      const nextState = await adapter.detectState(nextRunDir, options);
       // The user just confirmed: resume the machine-driven stretch so one
       // confirm call carries the run straight to the NEXT human gate.
       return advanceAutoChain(adapter, { workflow, initialRunDir: nextRunDir, options, initialState: nextState });
@@ -266,7 +266,7 @@ export function createWorkflowEngine({
     }
     let stage = 'rework';
     try {
-      const state = await adapter.detectState(runDir);
+      const state = await adapter.detectState(runDir, options);
       stage = stateStage(state);
       if (stateReworkCount(state) >= maxReworkLoops) {
         return emit({

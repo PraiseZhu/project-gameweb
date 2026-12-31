@@ -1,3 +1,5 @@
+import { fArgs } from './approval-args.mjs';
+import { createCliRunner, parseJsonResult } from './cli-runner.mjs';
 import { existsSync, lstatSync, realpathSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -370,7 +372,7 @@ function computeUpstreamFingerprint(kind, ctx) {
 
   if (kind === 'f') {
     if (!entries.e || !state.scope) return null;
-    const languages = state.scope.languages;
+    const languages = state.fLanguages;
     const eDirReal = realpathSync(entries.e.dir.dir);
     const manifest = readJsonInside(
       eDirReal,
@@ -583,7 +585,7 @@ function readRunPointer(runDirReal) {
   }
 }
 
-export function readOnePageState(runDir, options = {}) {
+export function readOnePageState(runDir, options = {}, runner) {
   if (typeof runDir !== 'string' || !runDir.trim()) {
     throw new StateReadError('runDir 必填', 'MISSING_INPUT');
   }
@@ -812,8 +814,35 @@ export function readOnePageState(runDir, options = {}) {
     // recompute against live upstream, is never trusted to advance the chain.
     if (!have || !want || want !== have) { stale.d = true; entries.d = null; }
   }
+  // F signs the base language first. Keep A's original scope unchanged.
+  let fLanguages = baseLanguage ? [baseLanguage, ...languages.filter(lang => lang !== baseLanguage)] : [];
+  let fFingerprint = null;
+  if (entries.e && entries.d && latestScope) {
+    const scope = scopeSummary(latestScope);
+    if (options.stripRecord !== undefined || options.stripVersion !== undefined) {
+      if (!options.stripRecord || !isDigest(options.stripVersion)) throw corrupt('F 需要完整的语言移除凭证及版本');
+      // Only the native verifier can reconstruct and verify the stripped files.
+      const args = fArgs({ entries, scope, options });
+      const result = (runner ?? createCliRunner()).run('f-accept', ['accept', ...args]);
+      const accepted = parseJsonResult(result.stdout);
+      const binding = accepted?.binding;
+      if (result.ok && accepted?.status === 'skipped') {
+        throw new StateReadError('移除后仅剩基础语言，请核对 D 验收和单语交付路径，不能继续多语确认。', 'MISSING_INPUT');
+      }
+      if (!result.ok || accepted?.status !== 'pass' || !binding || !isDigest(accepted.fingerprint)
+          || !fLanguages.slice(1).includes(binding.removed)
+          || canonicalJson(binding.languages) !== canonicalJson(fLanguages.filter(lang => lang !== binding.removed))
+          || binding.scopeVersion !== scope.scopeVersion || sha256Hex(binding) !== accepted.fingerprint) {
+        throw corrupt(accepted?.reason || accepted?.message || 'F 语言移除凭证或成品验证失败，请核对移除决定和剩余页面');
+      }
+      fLanguages = binding.languages;
+      fFingerprint = accepted.fingerprint;
+    } else {
+      fFingerprint = computeUpstreamFingerprint('f', { state: { scope, fLanguages }, entries });
+    }
+  }
   if (entries.f) {
-    const want = computeUpstreamFingerprint('f', { state: { scope: latestScope ? scopeSummary(latestScope) : null }, entries });
+    const want = fFingerprint;
     const have = entries.f.fingerprint;
     if (!have || !want || want !== have) { stale.f = true; entries.f = null; }
   }
@@ -831,7 +860,7 @@ export function readOnePageState(runDir, options = {}) {
     stage = 'A-scope-pending';
   }
   let fingerprint = computeFingerprint(entries, {
-    stale, gOutcome, stage,
+    stale, gOutcome, stage, fFingerprint,
     scope: latestScope ? scopeSummary(latestScope) : null,
   });
   if (stage === 'A-scope-pending' && !latestScope && aScopePending) {
@@ -871,6 +900,7 @@ export function readOnePageState(runDir, options = {}) {
         } : null),
     isMultilang,
     languages,
+    fLanguages,
     baseLanguage,
     b2NeedsInput,
     b2Questions: b2Questions ?? null,
@@ -953,7 +983,7 @@ function computeFingerprint(entries, ctx = {}) {
     return isDigest(fp) ? fp : null;
   }
   if (ctx.stage === 'E-passed' || ctx.stage === 'E-skipped') {
-    const fp = computeUpstreamFingerprint('f', scopeCtx);
+    const fp = ctx.fFingerprint;
     return isDigest(fp) ? fp : null;
   }
   // Each human gate binds ITS OWN upstream acceptance, not an earlier stage's:

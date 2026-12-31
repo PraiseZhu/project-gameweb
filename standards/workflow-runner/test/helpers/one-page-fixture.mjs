@@ -95,7 +95,7 @@ export function fFingerprint({ e, scope, d, files, browserRule = 'onepage-e-brow
   // e-check.mjs inputs[0] shape: {kind,version,digest,scopeVersion}
   return sha256Hex({
     scopeVersion: scope.scopeVersion,
-    languages: scope.languages,
+    languages: [scope.baseLanguage, ...scope.languages.filter(lang => lang !== scope.baseLanguage)],
     d: { kind: 'd-design-approved', version: d.output.version, digest: d.output.digest, scopeVersion: scope.scopeVersion },
     e: { kind: 'e-multilang', version: e.manifestVersion, digest: e.output.digest, scopeVersion: scope.scopeVersion },
     files,
@@ -126,10 +126,10 @@ export function xdsiteFingerprint({ scope, d, pageVersion, files }) {
 //   runDir.xdsite/xdsite-deploy.rN/xdsite-manifest.json
 //   runDir.g/g-package.rN/{g-report.json,stage-record.json}
 //   runDir.confirm-{d,f,xdsite}[.rN]/{<manifest>,stage-record.json,confirmation.json}
-export function buildRunDir({ stopAt = 'empty', multilang = false } = {}) {
+export function buildRunDir({ stopAt = 'empty', multilang = false, baseLanguage = 'cn' } = {}) {
   const runDir = makeRunDir();
   const langs = multilang ? ['cn', 'en'] : ['cn'];
-  const scope = scopeRecord({ languages: langs });
+  const scope = scopeRecord({ languages: langs, baseLanguage });
   const runId = 'test-run';
   writeJson(join(runDir, 'run.json'), { fileKey: scope.fileKey, nodeId: scope.nodeId, branchKey: null, createdAt: '2026-01-01T00:00:00Z', runId });
   const ctx = { runDir, runId, scope };
