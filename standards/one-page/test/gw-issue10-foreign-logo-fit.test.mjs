@@ -223,19 +223,32 @@ async function buildDefaultE(context, { enImage = 'missing' } = {}) {
     componentProperties:{ 'lang#0:0':{ type:'VARIANT', value:'cn' } },
     children:[{ id:'50:2:fill', name:'Rectangle 1', type:'RECTANGLE', absoluteBoundingBox:{ x:0, y:0, width:400, height:100 },
       fills:[{ type:'SOLID', visible:true, color:{ r:1, g:0, b:0, a:1 } }] }] };
-  const enFill = enImage === 'fit' ? { type:'IMAGE', imageRef:'img-en', scaleMode:'FIT', visible:true }
-    : enImage === 'fill' ? { type:'IMAGE', imageRef:'img-en', scaleMode:'FILL', visible:true }
-      : { type:'SOLID', visible:true, color:{ r:0, g:0, b:1, a:1 } };
   const enW = enImage === 'missing' ? 400 : 800;
   const enH = enImage === 'missing' ? 100 : 120;
+  const imageFill = (scaleMode) => ({ type:'IMAGE', imageRef:'img-en', scaleMode, visible:true });
+  const imageRect = (id, scaleMode, visible = true) => ({ id, name:'Rectangle 1', type:'RECTANGLE', visible,
+    absoluteBoundingBox:{ x:0, y:0, width:enW, height:enH }, fills:[imageFill(scaleMode)] });
+  const hiddenGroup = (id, scaleMode) => ({ id, name:'Hidden Backup', type:'FRAME', visible:false,
+    absoluteBoundingBox:{ x:0, y:0, width:enW, height:enH }, children:[imageRect(id + ':fit', scaleMode)] });
+  const enChildren = (() => {
+    switch (enImage) {
+      case 'fit': return [imageRect('50:3:fill', 'FIT')];
+      case 'fill': return [imageRect('50:3:fill', 'FILL')];
+      case 'hidden-fit-before-fill': return [imageRect('50:3:hidden-fit', 'FIT', false), imageRect('50:3:visible-fill', 'FILL')];
+      case 'hidden-fill-before-fit': return [imageRect('50:3:hidden-fill', 'FILL', false), imageRect('50:3:visible-fit', 'FIT')];
+      case 'hidden-group-fit-before-fill': return [hiddenGroup('50:3:hidden-group', 'FIT'), imageRect('50:3:visible-fill', 'FILL')];
+      case 'hidden-group-fill-before-fit': return [hiddenGroup('50:3:hidden-group', 'FILL'), imageRect('50:3:visible-fit', 'FIT')];
+      default: return [{ id:'50:3:fill', name:'Rectangle 1', type:'RECTANGLE', absoluteBoundingBox:{ x:0, y:0, width:enW, height:enH },
+        fills:[{ type:'SOLID', visible:true, color:{ r:0, g:0, b:1, a:1 } }] }];
+    }
+  })();
   // missing：en 变体本身不可见——组件集仍提供 en 变体（B 阶段外语闸放行），但 E 阶段
-  // 拿不到可导出的 en 切图 → 登记 missingImages。fit/fill：en 变体可见，且 IMAGE/FIT 或
-  // IMAGE/FILL 写在子层 RECTANGLE 上（编译后的扁平清单根无 children），供 PR432 B1 回归。
+  // 拿不到可导出的 en 切图 → 登记 missingImages。fit/fill/隐藏备用层：en 变体可见，
+  // IMAGE/FIT 或 IMAGE/FILL 写在子层 RECTANGLE 上（编译后的扁平清单根无 children）。
   const enLogoVariant = { id:'50:3', name:'lang=en', type:'COMPONENT', visible:enImage !== 'missing',
     absoluteBoundingBox:{ x:0, y:0, width:enW, height:enH },
     componentProperties:{ 'lang#0:0':{ type:'VARIANT', value:'en' } },
-    children:[{ id:'50:3:fill', name:'Rectangle 1', type:'RECTANGLE', absoluteBoundingBox:{ x:0, y:0, width:enW, height:enH },
-      fills:[enFill] }] };
+    children:enChildren };
   const logoSet = { id:'50:1', name:'img/logo', type:'COMPONENT_SET', absoluteBoundingBox:{ x:0, y:0, width:enW, height:enH },
     componentPropertyDefinitions:{ 'lang#0:0':{ type:'VARIANT', defaultValue:'cn', variantOptions:['cn','en'] } },
     children:[logoVariant, enLogoVariant] };
@@ -420,6 +433,29 @@ test('gw10 PR432 B1: 子层 IMAGE/FILL 与缺省 FILL 超 1% 仍严格拦断',
       const { built } = await buildDefaultE(context, { enImage });
       assert.equal(built.result, 'stopped', enImage + ' 必须拦断：' + JSON.stringify(built));
       assert.match(String(built.reason ?? ''), /外语图尺寸或比例与已批准布局不符/, enImage + '：' + String(built.reason));
+    }
+  });
+
+// gw #10 PR432 复审 R1：隐藏节点/隐藏父组里的备用 IMAGE fill（node visible:false 但
+// fill.visible:true）带 why=invisible，不得参与生产 scaleMode 取值；可见层仍可见。
+test('gw10 PR432 R1: 隐藏 FIT 备用层或隐藏父组在可见 FILL 前仍按可见 FILL 严格拦断',
+  { skip: skipWithoutPlaywright(), timeout: browserCaseMs }, async (context) => {
+    for (const enImage of ['hidden-fit-before-fill', 'hidden-group-fit-before-fill']) {
+      const { built } = await buildDefaultE(context, { enImage });
+      assert.equal(built.result, 'stopped', enImage + ' 必须按可见 FILL 拦断：' + JSON.stringify(built));
+      assert.match(String(built.reason ?? ''), /外语图尺寸或比例与已批准布局不符/, enImage + '：' + String(built.reason));
+    }
+  });
+
+test('gw10 PR432 R1: 隐藏 FILL 备用层或隐藏父组在可见 FIT 前仍按可见 FIT contain 重采样',
+  { skip: skipWithoutPlaywright(), timeout: browserCaseMs }, async (context) => {
+    for (const enImage of ['hidden-fill-before-fit', 'hidden-group-fill-before-fit']) {
+      const { built } = await buildDefaultE(context, { enImage });
+      assert.equal(built.result, 'pass', enImage + ' 必须按可见 FIT 通过：' + JSON.stringify(built));
+      const enHtml = readFileSync(join(built.pack, 'page/en.html'), 'utf8');
+      const resampled = enHtml.match(/assets\/rs-[0-9a-f]+\.webp/)?.[0];
+      assert.ok(resampled, enImage + ' 必须引用 FIT contain 重采样产物');
+      assert.equal(imageDims(join(built.pack, 'page', resampled)), '400 100');
     }
   });
 

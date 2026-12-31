@@ -420,7 +420,9 @@ export function verifyLocaleImage(base, next, id) {
 
 // gw #10 PR432 B1：编译后清单是扁平节点表（根节点没有 children），稿上 IMAGE/FIT/FILL
 // 可能写在目标变体子层。按同端同 scope + parentId 关联目标子树（只收目标自己的后代，
-// 不串兄弟或其他变体），交给 imageScaleMode：根自身 fills 优先，其次目标子树；缺省/FILL 口径不变。
+// 不串兄弟或其他变体），排除 why=invisible 的隐藏节点和整个隐藏父组分支（含 node
+// visible:false / fill.visible:true 的备用层），保留 skipped/slice-child 的正常可见层；
+// 交给 imageScaleMode：根自身 fills 优先，其次目标子树；缺省/FILL 口径不变。
 function localeImageScaleMode(byEnd, plan) {
   const nodes = byEnd?.[plan?.end];
   const node = nodes?.get(plan?.nodeId);
@@ -438,7 +440,7 @@ function localeImageScaleMode(byEnd, plan) {
     const next = new Set(seen);
     next.add(item.id);
     const children = (byParent.get(item.id) ?? [])
-      .filter((child) => child.parentId === item.id && child.scope === scope
+      .filter((child) => child.parentId === item.id && child.scope === scope && child.why !== 'invisible'
         && (!Array.isArray(child.ancestorIds) || child.ancestorIds.includes(item.id)))
       .map((child) => expand(child, next));
     return { ...item, children };
