@@ -51,10 +51,19 @@ export function runtime() {
   const footer = get('page-footer');
   const visible = (node) => node && !node.closest('[hidden],[inert]');
   const hide = (node, value) => { if (node) { node.hidden = value; node.inert = value; } };
+  function collapseOwned(host, selector) {
+    return [...(host?.querySelectorAll?.(selector) ?? [])].filter((node) => node.closest('[data-collapse]') === host);
+  }
   function collapsePanelOf(host) {
-    return host?.querySelector?.('[data-collapse-panel],[data-collapse-content],[data-collapse-body]')
-      ?? [...(host?.children ?? [])].find((child) => !child.matches('[data-collapse-toggle],[data-collapse-close],[data-collapse-trigger]')
-        && !child.querySelector?.('[data-collapse-toggle],[data-collapse-close],[data-collapse-trigger]')) ?? null;
+    const declared = collapseOwned(host, '[data-collapse-panel],[data-collapse-content],[data-collapse-body]');
+    if (declared.length) return declared[0];
+    return [...(host?.children ?? [])].find((child) => child.closest?.('[data-collapse]') === host
+      && !child.matches('[data-collapse],[data-collapse-toggle],[data-collapse-close],[data-collapse-trigger]')
+      && !child.querySelector?.('[data-collapse-toggle],[data-collapse-close],[data-collapse-trigger]')) ?? null;
+  }
+  function collapseTriggerOwned(node, host, selector) {
+    const trigger = node?.closest?.(selector);
+    return trigger && trigger.closest('[data-collapse]') === host ? trigger : null;
   }
   function setCollapse(host, open) {
     if (!host) return;
@@ -62,7 +71,7 @@ export function runtime() {
     host.dataset.state = open ? 'on' : 'off';
     host.setAttribute('aria-expanded', String(open));
     if (panel) hide(panel, !open);
-    for (const trigger of host.querySelectorAll('[data-collapse-toggle],[data-collapse-close],[data-collapse-trigger]')) {
+    for (const trigger of collapseOwned(host, '[data-collapse-toggle],[data-collapse-close],[data-collapse-trigger]')) {
       trigger.setAttribute('aria-expanded', String(open));
     }
   }
@@ -1096,13 +1105,13 @@ export function runtime() {
         if (host.getAttribute('data-state') === 'on' || (panel && !panel.hidden)) setCollapse(host, false);
         continue;
       }
-      if (node.closest('[data-collapse-toggle],[data-collapse-trigger="top"]')) {
+      if (collapseTriggerOwned(node, host, '[data-collapse-toggle],[data-collapse-trigger="top"]')) {
         const open = host.getAttribute('data-state') !== 'on' || (panel && panel.hidden);
         setCollapse(host, open);
         collapseHandled = true;
         continue;
       }
-      if (node.closest('[data-collapse-close],[data-collapse-trigger="bottom"]')) {
+      if (collapseTriggerOwned(node, host, '[data-collapse-close],[data-collapse-trigger="bottom"]')) {
         setCollapse(host, false);
         collapseHandled = true;
       }
@@ -1324,7 +1333,7 @@ export function runtime() {
       if (!targetCarousel) {
         const control = origin?.closest?.('[data-carousel-page],[data-page-arrow]') ?? event.target.closest?.('[data-carousel-page],[data-page-arrow]');
         if (control) {
-          const action = control.dataset.action ? own(config.actions, control.dataset.originalAction ?? control.id) : null;
+          const action = control.hasAttribute('data-action') ? own(config.actions, control.dataset.originalAction ?? control.id) : null;
           const targetId = control.dataset.carouselTarget || control.dataset.indFor || action?.targets?.[0] || action?.target;
           if (targetId) targetCarousel = get(targetId);
         }

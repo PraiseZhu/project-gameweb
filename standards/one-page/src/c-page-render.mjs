@@ -521,6 +521,7 @@ function linearGradient(paint, box) {
   const [start, end] = paint?.gradientHandlePositions ?? [];
   const stops = paint?.gradientStops ?? [];
   if (!start || !end || !stops.length) return null;
+  const paintOpacity = Number.isFinite(paint?.opacity) ? paint.opacity : 1;
   const width = box?.w ?? 1;
   const height = box?.h ?? 1;
   const dx = (end.x - start.x) * width;
@@ -531,7 +532,7 @@ function linearGradient(paint, box) {
   const span = (Math.abs(dx) * width + Math.abs(dy) * height) / length;
   const origin = .5 + ((start.x - .5) * width * dx + (start.y - .5) * height * dy) / (length * span);
   const stopsCss = stops.map((stop) => {
-    const color = rgb(stop.color);
+    const color = rgb(stop.color, paintOpacity);
     return color ? color + ' ' + Number(((origin + stop.position * length / span) * 100).toFixed(5)) + '%' : null;
   });
   if (stopsCss.some((item) => !item)) return null;
@@ -1424,6 +1425,8 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
   const preloads = [];
   const markup = ends.map((end) => {
     const skipClose = new Set();
+    let menuArrowRender = false;
+    let menuMarkRender = false;
     const videoModalKeys = new Set();
     // issue #316：记录本次渲染中变体展开实际取代的 page 作用域宿主及其仍保留的直子 tab，
     // 以及实际展开的 component-set 变体根，供 #245 覆盖核验精确豁免镜像后代。
@@ -1527,6 +1530,29 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
       appliedWorlds.set(geometryKey(node), plan?.appliedWorld ?? uprightWorldOf(node));
     };
     const originOf = (node) => byRef.get(ref({ id: node.parentId, scope: node.scope }));
+    const nodeTextKey = (item) => [item?.name, item?.label].filter(Boolean).join(' ');
+    const isCollapseHost = (item) => item?.role === 'collapse' || item?.role === 'collapse-host'
+      || item?.params?.collapse === true || ['on', 'off', 'host'].includes(String(item?.params?.collapse ?? '').toLowerCase());
+    const collapsePartOf = (item) => {
+      const declared = String(item?.params?.collapse ?? '').toLowerCase();
+      if (['panel', 'toggle', 'trigger', 'close'].includes(declared)) return declared === 'trigger' ? 'toggle' : declared;
+      if (item?.role === 'collapse-panel' || item?.part === 'collapse-panel' || item?.part === 'panel') return 'panel';
+      if (item?.role === 'collapse-toggle') return 'toggle';
+      if (item?.role === 'collapse-close') return 'close';
+      const text = nodeTextKey(item);
+      if (/(panel|content|body|内容|面板)/i.test(text)) return 'panel';
+      if (/(close|收起|关闭)/i.test(text)) return 'close';
+      if (/(toggle|trigger|open|展开|标题)/i.test(text)) return 'toggle';
+      return null;
+    };
+    const collapseHostOf = (item) => {
+      const seen = new Set();
+      for (let current = item; current && !seen.has(current.id); current = current === item ? originOf(item) : originOf(current)) {
+        seen.add(current.id);
+        if (isCollapseHost(current)) return current;
+      }
+      return null;
+    };
     const enclosingModal = (node) => {
       const seen = new Set();
       for (let current = node; current && !seen.has(current); current = originOf(current)) {
@@ -1810,7 +1836,7 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         const exclusive = layers.filter((item) => !otherIds.has(item.id));
         if (exclusive.length === 1) layer = exclusive[0];
       }
-      return layer ? { layer, authored: selection.authored } : null;
+      return layer ? { layer, authored: selection.authored, variant: selection.variant } : null;
     };
     const navGroups = new Map();
     const navCopies = new Map();
@@ -2953,9 +2979,24 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
         const { layer } = highlight;
         const box = layer.parentBox;
         const artwork = assets.get(layer.id);
+        let offsetX = box?.x ?? 0;
+        let offsetY = box?.y ?? 0;
+        const variantRoot = highlight.variant;
+        if (variantRoot) {
+          const variantById = new Map((variantRoot.nodes ?? []).map((item) => [item.id, item]));
+          const seen = new Set();
+          for (let current = layer; current && current.id !== variantRoot.id && !seen.has(current.id);) {
+            seen.add(current.id);
+            const parentNode = variantById.get(current.parentId);
+            if (!parentNode || parentNode.id === variantRoot.id) break;
+            offsetX += parentNode.parentBox?.x ?? 0;
+            offsetY += parentNode.parentBox?.y ?? 0;
+            current = parentNode;
+          }
+        }
         if (box) navigationSelection = '<img class="art nav-selection" alt="" draggable="false" data-src="' + escape(artwork.path)
           + '">';
-        if (box) layouts[end].push('.' + id + ' .nav-selection{left:' + box.x/200 + 'rem;top:' + box.y/200
+        if (box) layouts[end].push('.' + id + ' .nav-selection{left:' + offsetX/200 + 'rem;top:' + offsetY/200
           + 'rem;width:' + box.w/200 + 'rem;height:' + box.h/200 + 'rem}\n');
       }
       const disabledDrawing = disabledArt ? '<img class="art disabled-arrow-art" alt="" draggable="false" data-src="' + escape(disabledArt.path) + '">' : '';
@@ -3137,7 +3178,11 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
             && ref(relation.from) === ref(node) && relation.to.id === on.id);
           const overlay = { opener:id + '-toggle', container:panel, variantNodeId:on.id, ownerNodeId:node.id };
           if (expanded && section) trace.capturePrecondition = overlay;
-          const closed = draw(plan.variants.get('off'));
+          const off = plan.variants.get('off');
+          const offRoot = off.nodes.find((entry) => entry.id === off.id);
+          menuArrowRender = true;
+          let closed;
+          try { closed = draw(off); } finally { menuArrowRender = false; }
           requireAssets(!/<(?:button|a|input|select|textarea)\b/i.test(closed), '菜单关闭态含独立交互，缺触发器对应关系：' + end + ' / ' + node.id);
           const onRoot = on.nodes.find((entry) => entry.id === on.id);
           requireAssets(onRoot?.box?.w > 0 && onRoot.box.h > 0, '菜单展开态缺自然尺寸：' + node.id);
@@ -3173,16 +3218,21 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
             if (fillType === 'SOLID') {
               const fillInk = rgb(visibleFill.color, visibleFill.opacity);
               if (fillInk) panelRule.push('background:' + fillInk);
-            } else if (fillType.startsWith('GRADIENT')) {
+            } else if (fillType === 'GRADIENT_LINEAR') {
               const gradient = linearGradient(visibleFill, normalizedBox ?? { w: 1, h: 1 });
               if (gradient) panelRule.push('background:' + gradient);
             }
           }
           if (onOpacity < 1) panelRule.push('opacity:' + onOpacity);
           if (panelRule.length) layouts[end].push('.' + id + ' #' + panel + '{' + panelRule.join(';') + ';}\n');
+          const overlap = Boolean(node.params?.menuOverlap || node.menuOverlap || node.params?.overlap
+            || onRoot?.params?.menuOverlap || offRoot?.params?.menuOverlap);
+          let expandedHtml;
+          menuMarkRender = true;
+          try { expandedHtml = draw(on, overlay); } finally { menuMarkRender = false; }
           config.actions[id + '-toggle'] = { type:'toggle-menu', targets:[panel] };
           inner = '<button class="menu-toggle" type="button" data-action id="' + id + '-toggle" aria-expanded="false" aria-controls="' + panel + '"' + attr('aria-label', node.label) + '>' + closed + '</button>'
-            + '<div class="menu-panel" data-overlay data-menu data-dismiss-outside hidden inert tabindex="-1" id="' + panel + '">' + draw(on, overlay) + '</div>';
+            + '<div class="menu-panel" data-overlay data-menu data-dismiss-outside hidden inert tabindex="-1"' + attr('data-menu-overlap', overlap ? '' : null) + ' id="' + panel + '">' + expandedHtml + '</div>';
         } else {
           const declaredHost = stateHosts.find((item) => item.end === end && item.declared && (item.hostRef.id === node.id || item.hostRef.id === (instanceSource?.id) || item.hostRef.id.endsWith(';' + String(node.id).replace(/^I/, ''))));
           attrs += attr('data-state', plan.initial) + attr('data-state-host', declaredHost?.hostRef.id || (instanceSource?.bindings?.state ? instanceSource.id : node.id));
@@ -3278,6 +3328,30 @@ export function buildPage({ baseLanguage, ends, inventories, manifest, pairing, 
           requireAssets(art,'指示条激活段缺原稿矢量：'+singleIndicator.id);
           inner += '<template data-ind-art><span data-ind-active aria-hidden="true">'+art+'</span></template>';
         }
+      }
+      const labelKey = nodeTextKey(node);
+      if (menuArrowRender && (/(arrow|箭头|caret|chevron|三角|下拉)/i.test(labelKey) || (node.role === 'img' && !node.text))) {
+        attrs += ' data-menu-arrow';
+      }
+      if (menuMarkRender && /(selected|check|tick|勾|选中)/i.test(labelKey)) {
+        attrs = /class="[^"]*"/.test(attrs)
+          ? attrs.replace(/class="([^"]*)"/, (all, value) => /\bmenu-selected-mark\b/.test(value) ? all : 'class="' + value + ' menu-selected-mark"')
+          : attrs + ' class="menu-selected-mark"';
+      }
+      const collapseHost = collapseHostOf(node);
+      if (collapseHost === node) {
+        const initial = node.params?.collapse === 'on' || node.params?.state === 'on' || node.initialState === 'on' ? 'on' : 'off';
+        attrs += ' data-collapse';
+        if (!/\sdata-state=/.test(attrs)) attrs += attr('data-state', initial);
+        if (!/\saria-expanded=/.test(attrs)) attrs += attr('aria-expanded', String(initial === 'on'));
+      } else if (collapseHost) {
+        const part = collapsePartOf(node);
+        if (part === 'panel') {
+          attrs += ' data-collapse-panel';
+          const initial = collapseHost.params?.collapse === 'on' || collapseHost.params?.state === 'on' || collapseHost.initialState === 'on' ? 'on' : 'off';
+          if (initial === 'off') attrs += ' hidden inert';
+        } else if (part === 'close') attrs += ' data-collapse-close';
+        else if (part === 'toggle') attrs += ' data-collapse-toggle';
       }
       if (widthPanel && node.role === 'modal' && videoModalKeys.has(ref(node))) {
         delete trace.widthPanel;

@@ -9,6 +9,7 @@ import { buildPage } from '../src/c-page-render.mjs';
 import { runtime } from '../src/c-page-runtime.mjs';
 import { auditDynamicStateSelectors, auditPairedStateTransitions } from '../src/c-check/dynamic-state-audit.mjs';
 import { launchChromium } from '../../stop1-figma-pixel/tool/src/resolve-playwright.mjs';
+import { skipWithoutPlaywright } from './helpers/env.mjs';
 
 const FONT = { sha256: 'a'.repeat(64), faces: ['Fixture/400'], path: 'css/font/' + 'a'.repeat(64) + '.woff2' };
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
@@ -43,15 +44,20 @@ function navFixture() {
   return { built: buildSingle(inventory, assets), inventory };
 }
 
-function dropmenuFixture() {
+function dropmenuFixture({ panelStyle = null, panelOpacity = null } = {}) {
   const scopeData = { scopeVersion: 'a'.repeat(64), fileVersion: '1', languages: ['cn'], baseLanguage: 'cn' };
   const frame = (id, name, children = [], extra = {}) => ({ id, name, type: 'FRAME', absoluteBoundingBox: extra.absoluteBoundingBox ?? rect(), children, ...extra });
   const text = (id, name, characters, extra = {}) => ({ id, name, type: 'TEXT', characters, absoluteBoundingBox: extra.absoluteBoundingBox ?? rect(0, 0, 100, 20), style: { fontFamily: 'Fixture', fontWeight: 400 }, ...extra });
-  const rows = [['tw', '选项一'], ['hk', '选项二']].map(([key, label], index) => frame('row-' + key, 'btn/选项', [text('row-' + key + '-t', '文字', label, { absoluteBoundingBox: rect(10, 5, 100, 20) })], { absoluteBoundingBox: rect(10, 10 + index * 50, 140, 40) }));
+  const rows = [['tw', '选项一'], ['hk', '选项二']].map(([key, label], index) => frame('row-' + key, 'btn/选项', [
+    text('row-' + key + '-t', '文字', label, { absoluteBoundingBox: rect(10, 5, 100, 20) }),
+    frame('row-' + key + '-mark', 'img/selected-mark', [], { absoluteBoundingBox: rect(120, 10, 16, 16) }),
+  ], { absoluteBoundingBox: rect(10, 10 + index * 50, 140, 40) }));
   const mkRows = (prefix) => rows.map((row) => ({ ...row, id: prefix + row.id, children: row.children.map((child) => ({ ...child, id: prefix + child.id })) }));
   const dyn = frame('dyn-off', 'dyn/当前值', [text('dyn-text', '文字', '+000', { absoluteBoundingBox: rect(0, 0, 80, 20) })], { absoluteBoundingBox: rect(10, 5, 100, 24) });
+  const arrow = frame('dm-off-arrow', 'img/arrow', [], { absoluteBoundingBox: rect(120, 5, 20, 20) });
+  dyn.absoluteBoundingBox = rect(10, 5, 100, 24);
   const set = frame('dm-set', 'dropmenu/选择', [
-    { id: 'dm-off', name: 'Property 1=off', type: 'COMPONENT', absoluteBoundingBox: rect(0, 0, 160, 40), children: [dyn], componentProperties: { 'Property 1': 'off' } },
+    { id: 'dm-off', name: 'Property 1=off', type: 'COMPONENT', absoluteBoundingBox: rect(0, 0, 160, 40), children: [dyn, arrow], componentProperties: { 'Property 1': 'off' } },
     { id: 'dm-on', name: 'Property 1=on', type: 'COMPONENT', absoluteBoundingBox: rect(0, 0, 160, 220), children: [frame('dm-list', 'list/选项', rows, { absoluteBoundingBox: rect(0, 0, 160, 220) })], componentProperties: { 'Property 1': 'on' } },
   ], { type: 'COMPONENT_SET', componentPropertyDefinitions: { 'Property 1': { type: 'VARIANT', defaultValue: 'off', variantOptions: ['off', 'on'] } } });
   const inst = { id: 'dm1', name: 'dropmenu/选择', type: 'INSTANCE', componentId: 'dm-on', absoluteBoundingBox: rect(100, 100, 160, 220), children: [frame('Idm1;dm-list', 'list/选项', mkRows('Idm1;'), { absoluteBoundingBox: rect(0, 0, 160, 220) })] };
@@ -70,10 +76,22 @@ function dropmenuFixture() {
   obligations = deriveObligations({ scope: scopeData, inventories: { pc: inventory }, config: applied });
   const setInventory = inventory.attachments.componentSets.find((item) => item.id === 'dm-set');
   const onRoot = setInventory.variants.find((item) => item.id === 'dm-on').nodes.find((node) => node.id === 'dm-on');
-  onRoot.style = { radius: 16, strokeWeight: 2, strokeAlign: 'INSIDE', strokeColor: { r: 0.2, g: 0.3, b: 0.4, a: 1 }, fills: [{ type: 'SOLID', visible: true, opacity: 0.8, color: { r: 0.9, g: 0.9, b: 0.9, a: 1 } }] };
-  onRoot.opacity = 0.8;
-  const built = buildPage({ baseLanguage: 'cn', ends: ['pc'], inventories: { pc: inventory }, manifest: { assets: [], fonts: [FONT] }, pairing: {}, obligations });
-  return { built, inventory };
+  onRoot.style = panelStyle ? { ...panelStyle } : { radius: 16, strokeWeight: 2, strokeAlign: 'INSIDE', strokeColor: { r: 0.2, g: 0.3, b: 0.4, a: 1 }, fills: [{ type: 'SOLID', visible: true, opacity: 0.8, color: { r: 0.9, g: 0.9, b: 0.9, a: 1 } }] };
+  onRoot.opacity = panelOpacity ?? 0.8;
+  const collapseNodes = [
+    { id: 'collapse-demo', role: 'collapse', scope: 'page', type: 'FRAME', name: 'collapse/折叠', label: '折叠', status: 'determined', parentId: 'sec1', ancestorIds: ['sec1'], box: box(50, 300, 300, 220), parentBox: box(50, 300, 300, 220), pageBox: box(50, 300, 300, 220), params: { collapse: 'off' } },
+    { id: 'collapse-trigger', role: 'btn', scope: 'page', type: 'FRAME', name: 'btn/展开', label: '展开', status: 'determined', parentId: 'collapse-demo', ancestorIds: ['sec1', 'collapse-demo'], box: box(50, 300, 300, 40), parentBox: box(0, 0, 300, 40), pageBox: box(50, 300, 300, 40) },
+    { id: 'collapse-panel', role: 'grp', scope: 'page', type: 'FRAME', name: 'grp/panel', label: '内容面板', status: 'determined', parentId: 'collapse-demo', ancestorIds: ['sec1', 'collapse-demo'], box: box(50, 340, 300, 140), parentBox: box(0, 40, 300, 140), pageBox: box(50, 340, 300, 140) },
+    { id: 'collapse-close', role: 'btn', scope: 'page', type: 'FRAME', name: 'btn/收起', label: '收起', status: 'determined', parentId: 'collapse-demo', ancestorIds: ['sec1', 'collapse-demo'], box: box(50, 480, 300, 40), parentBox: box(0, 180, 300, 40), pageBox: box(50, 480, 300, 40) },
+  ];
+  const fullInventory = { ...inventory, nodes: [...inventory.nodes, ...collapseNodes] };
+  const assets = [
+    { end: 'pc', nodeId: 'dm-off-arrow', path: 'assets/arrow.png', box: box(120, 5, 20, 20), width: 1, height: 1 },
+    { end: 'pc', nodeId: 'row-tw-mark', path: 'assets/mark.png', box: box(130, 20, 16, 16), width: 1, height: 1 },
+    { end: 'pc', nodeId: 'row-hk-mark', path: 'assets/mark.png', box: box(130, 70, 16, 16), width: 1, height: 1 },
+  ];
+  const built = buildPage({ baseLanguage: 'cn', ends: ['pc'], inventories: { pc: fullInventory }, manifest: { assets, fonts: [FONT] }, pairing: {}, obligations });
+  return { built, inventory: fullInventory };
 }
 
 function inputFixture() {
@@ -132,6 +150,11 @@ test('SC-D1 静态审计：检出脆性直接子代状态选择器，放行后�
   ].join('\n');
   const good = auditDynamicStateSelectors(goodCss);
   assert.equal(good.ok, true, JSON.stringify(good.violations));
+  const afterImport = auditDynamicStateSelectors('@import url(x.css);\n[data-nav-control][aria-current=true]>.nav-selection{visibility:visible}');
+  assert.equal(afterImport.ok, false, '@import 语句不得污染后续选择器解析');
+  assert.ok(afterImport.violations.some((item) => item.selector.includes('[data-nav-control]')), JSON.stringify(afterImport.violations));
+  const nestedHas = auditDynamicStateSelectors('[data-tab-group][aria-selected=true] :has(> [data-selected-art]){opacity:1}');
+  assert.equal(nestedHas.ok, true, ':has() 内的 > 不得误报为脆性直接子代');
 });
 
 test('SC-D1 渲染：导航装饰层位于中间包装层输出成对正反态后代选择器，状态样式全部严密作用域', () => {
@@ -177,7 +200,7 @@ test('SC-D2 渲染：语言 dropmenu 还原圆角/描边/透明度，输入位�
   assert.equal(Object.values(cfg.actions).filter((action) => action.type === 'menu-select').length, 2);
 });
 
-test('SC-D2 浏览器：成对正反态（nav / dropmenu / switch / modal）双向校验', { timeout: 120000 }, async () => {
+test('SC-D2 浏览器：成对正反态（nav / dropmenu / switch / modal）双向校验', { skip: skipWithoutPlaywright(), timeout: 120000 }, async () => {
   const { built } = navFixture();
   const { browser } = await launchChromium();
   try {
@@ -191,6 +214,7 @@ test('SC-D2 浏览器：成对正反态（nav / dropmenu / switch / modal）双�
       targets: ['#' + deco.domId],
     }]);
     assert.equal(navAudit.ok, true, JSON.stringify(navAudit.results));
+    assert.equal(await page.locator('[data-nav-control]').getAttribute('aria-current'), 'true', '成对审计后必须恢复原 aria-current');
     await page.close();
 
     const css = built.files['css/styles.css'];
@@ -209,6 +233,7 @@ test('SC-D2 浏览器：成对正反态（nav / dropmenu / switch / modal）双�
     ];
     const audit = await auditPairedStateTransitions(page2, cases.slice(0, 3));
     assert.equal(audit.ok, true, JSON.stringify(audit.results));
+    assert.equal(await page2.locator('#opt-a').getAttribute('aria-selected'), 'false', '成对审计后恢复原选项属性');
     // modal 用 hidden 属性开合：显式 boolean 态
     const modalAudit = await auditPairedStateTransitions(page2, [{
       name: 'modal-hidden', kind: 'modal', root: '#modal-root', boolean: true,
@@ -221,7 +246,7 @@ test('SC-D2 浏览器：成对正反态（nav / dropmenu / switch / modal）双�
   }
 });
 
-test('SC-D2 浏览器：表单下拉防遮挡、单箭头、选中态联动，折叠面板与菜单多处收起', { timeout: 120000 }, async () => {
+test('SC-D2 浏览器：表单下拉防遮挡、单箭头、选中态联动，折叠面板与菜单多处收起', { skip: skipWithoutPlaywright(), timeout: 120000 }, async () => {
   const css = navFixture().built.files['css/styles.css'];
   const config = { language: 'zh-CN', actions: {
     'menu-toggle': { type: 'toggle-menu', targets: ['menu-panel'] },
@@ -251,6 +276,10 @@ test('SC-D2 浏览器：表单下拉防遮挡、单箭头、选中态联动，�
     + '</div>'
     + '<div data-collapse id="collapse-1" data-state="off"><button type="button" data-collapse-toggle aria-expanded="false">展开</button>'
     + '<div data-collapse-panel hidden inert>内容</div><button type="button" data-collapse-close aria-expanded="false">收起</button></div>'
+    + '<div id="outer" data-collapse data-state="off" style="left:420px;top:340px"><button type="button" data-collapse-toggle id="outer-toggle" aria-expanded="false">外展开</button>'
+    + '<div id="inner" data-collapse data-state="off"><button type="button" data-collapse-toggle id="inner-toggle" aria-expanded="false">内展开</button>'
+    + '<div data-collapse-panel hidden inert>内内容</div></div>'
+    + '<div data-collapse-panel hidden inert>外内容</div></div>'
     + '<div id="scroller" data-scrollable><div style="height:400px">长内容</div></div>'
     + '</section></div><script>window.OnePageConfig=' + JSON.stringify(config) + ';(' + runtime.toString() + ')();</script></body></html>';
   const { browser } = await launchChromium();
@@ -297,7 +326,7 @@ test('SC-D2 浏览器：表单下拉防遮挡、单箭头、选中态联动，�
     assert.equal(menuFacts.overlapToggle, false);
     assert.equal(menuFacts.overlapInput, false, '下拉面板不得遮挡输入框');
     await page.locator('#opt-a').click();
-    await page.waitForTimeout(220);
+    await page.waitForTimeout(360);
     const selected = await page.evaluate(() => ({
       text: document.getElementById('dyn-value').textContent,
       panelHidden: document.getElementById('menu-panel').hidden,
@@ -323,7 +352,7 @@ test('SC-D2 浏览器：表单下拉防遮挡、单箭头、选中态联动，�
     await page.locator('#menu-toggle').click();
     await page.waitForTimeout(80);
     await page.mouse.click(1100, 500);
-    await page.waitForTimeout(200);
+    await page.waitForTimeout(360);
     assert.equal(await page.locator('#menu-panel').isHidden(), true, '外部点击应收起菜单');
 
     // 折叠面板：顶部展开、底部收起、外部收起
@@ -346,6 +375,20 @@ test('SC-D2 浏览器：表单下拉防遮挡、单箭头、选中态联动，�
     await page.mouse.click(1100, 500);
     assert.equal((await page.evaluate(() => document.getElementById('collapse-1').dataset.state)), 'off', '外部点击应收起折叠面板');
 
+    // 嵌套折叠面板：打开 outer 后点击 inner-toggle，outer 保持 on、inner 切 on
+    await page.locator('#outer-toggle').click();
+    assert.equal(await page.locator('#outer').getAttribute('data-state'), 'on');
+    await page.locator('#inner-toggle').click();
+    let nested = await page.evaluate(() => ({
+      outer: document.getElementById('outer').dataset.state,
+      inner: document.getElementById('inner').dataset.state,
+    }));
+    assert.deepEqual(nested, { outer: 'on', inner: 'on' }, '嵌套折叠面板互不误关外层');
+    await page.locator('#inner-toggle').click();
+    nested = await page.evaluate(() => ({ outer: document.getElementById('outer').dataset.state, inner: document.getElementById('inner').dataset.state }));
+    assert.deepEqual(nested, { outer: 'on', inner: 'off' }, '关闭内层不影响外层');
+    await page.locator('#outer-toggle').click();
+
     // 长文滚动容器隐藏原生滚动条且仍可滚动
     const scrollFacts = await page.evaluate(() => {
       const node = document.getElementById('scroller');
@@ -362,7 +405,7 @@ test('SC-D2 浏览器：表单下拉防遮挡、单箭头、选中态联动，�
   }
 });
 
-test('SC-D2 浏览器：弹窗关闭按钮置顶不被遮挡，@back=modal 逐层回退，disable 变体写 aria-disabled', { timeout: 120000 }, async () => {
+test('SC-D2 浏览器：弹窗关闭按钮置顶不被遮挡，@back=modal 逐层回退，disable 变体写 aria-disabled', { skip: skipWithoutPlaywright(), timeout: 120000 }, async () => {
   const css = navFixture().built.files['css/styles.css'];
   const config = { language: 'zh-CN', actions: {
     'open-a': { type: 'open-modal', targets: ['modal-a'] },
@@ -443,7 +486,7 @@ test('SC-D2 浏览器：弹窗关闭按钮置顶不被遮挡，@back=modal 逐�
   }
 });
 
-test('SC-D3 预解码：requestIdleCallback 降级可用，常驻图 load 后预解码且翻屏 0 重载', { timeout: 120000 }, async () => {
+test('SC-D3 预解码：requestIdleCallback 降级可用，常驻图 load 后预解码且翻屏 0 重载', { skip: skipWithoutPlaywright(), timeout: 120000 }, async () => {
   const { browser } = await launchChromium();
   try {
     // 降级兼容：无 requestIdleCallback，setTimeout 分支仍完成预解码
@@ -497,7 +540,7 @@ test('SC-D3 预解码：requestIdleCallback 降级可用，常驻图 load 后预
   }
 });
 
-test('SC-D3 浏览器：轮播 4 向切页（指示点/箭头/拖拽/键盘）在有箭头与无箭头场景全通，指示点固定', { timeout: 180000 }, async () => {
+test('SC-D3 浏览器：轮播 4 向切页（指示点/箭头/拖拽/键盘）在有箭头与无箭头场景全通，指示点固定', { skip: skipWithoutPlaywright(), timeout: 180000 }, async () => {
   const { browser } = await launchChromium();
   try {
     const page = await browser.newPage({ viewport: { width: 1200, height: 700 }, reducedMotion: 'no-preference' });
@@ -645,6 +688,120 @@ test('SC-D3 浏览器：轮播 4 向切页（指示点/箭头/拖拽/键盘）�
     await page.keyboard.press('ArrowRight');
     await page.waitForTimeout(120);
     assert.deepEqual((await pageState(passiveOwner)).visiblePanels, [passiveOwner + '-p0']);
+
+    // 场景 C：同屏两个多页轮播 + 各自 data-action 箭头，键盘方向键精确命中焦点箭头对应轮播
+    const twoCarouselHtml = '<!doctype html><html><head><meta charset="utf-8"><style>'
+      + ':root{--track-duration:0ms}[data-device]{position:relative;display:block;width:1200px;height:700px}'
+      + '[data-screen]{position:relative;display:block;width:1200px;height:700px}'
+      + '[data-carousel]{position:absolute;width:400px;height:160px;display:block}[data-carousel-item]{width:400px;height:160px}'
+      + '</style></head><body><div data-device="pc"><section class="screen is-current" data-screen="1">'
+      + ['x', 'y'].map((key) => '<div id="car-' + key + '" data-carousel="car-' + key + '" style="left:' + (key === 'x' ? 20 : 500) + 'px;top:40px">'
+        + [0, 1, 2].map((n) => '<div id="car-' + key + '-p' + n + '" data-carousel-item' + (n === 0 ? '' : ' hidden inert') + '>page' + n + '</div>').join('')
+        + '</div>'
+        + '<button id="' + key + '-prev" type="button" data-action data-page-arrow style="position:absolute;left:' + (key === 'x' ? 20 : 500) + 'px;top:220px">prev</button>'
+        + '<button id="' + key + '-next" type="button" data-action data-page-arrow style="position:absolute;left:' + (key === 'x' ? 100 : 580) + 'px;top:220px">next</button>').join('')
+      + '</section></div></body></html>';
+    const twoConfig = {
+      language: 'zh-CN', components: {}, links: {}, languageUrls: {}, social: {},
+      bindings: { 'car-x': { pagination: { kind: 'panels', panels: ['car-x-p0', 'car-x-p1', 'car-x-p2'] } }, 'car-y': { pagination: { kind: 'panels', panels: ['car-y-p0', 'car-y-p1', 'car-y-p2'] } } },
+      actions: { 'x-prev': { type: 'previous-page', targets: ['car-x'] }, 'x-next': { type: 'next-page', targets: ['car-x'] }, 'y-prev': { type: 'previous-page', targets: ['car-y'] }, 'y-next': { type: 'next-page', targets: ['car-y'] } },
+    };
+    await page.setContent(twoCarouselHtml);
+    await page.evaluate((config) => { window.OnePageConfig = config; }, twoConfig);
+    await page.addScriptTag({ content: '(' + runtime.toString() + ')();' });
+    await page.waitForTimeout(40);
+    await page.locator('#x-next').focus();
+    await page.keyboard.press('ArrowRight');
+    await page.waitForTimeout(80);
+    assert.deepEqual((await pageState('car-x')).visiblePanels, ['car-x-p1']);
+    assert.deepEqual((await pageState('car-y')).visiblePanels, ['car-y-p0'], '焦点在 x 箭头时不得切换 y 轮播');
+    await page.locator('#y-prev').focus();
+    await page.keyboard.press('ArrowLeft');
+    await page.waitForTimeout(80);
+    assert.deepEqual((await pageState('car-x')).visiblePanels, ['car-x-p1'], '焦点在 y 箭头时不得切换 x 轮播');
+    assert.deepEqual((await pageState('car-y')).visiblePanels, ['car-y-p2']);
+    await page.close();
+  } finally {
+    await browser.close();
+  }
+});
+
+test('SC-D1/P2-4 渲染：导航装饰层位于偏移包装层时累加父级偏移定位 .nav-selection', () => {
+  const s = 'component-set:nav-set';
+  const screen = { id: 's1', role: 'sec', parentId: null, box: box(0, 0, 1920, 1080), parentBox: box(0, 0, 1920, 1080), pageBox: box(0, 0, 1920, 1080), status: 'determined', scope: 'page', name: 'sec/1', label: '1', ancestorIds: [] };
+  const offRoot = { id: 'nav-off', scope: s, type: 'COMPONENT', role: 'btn', name: 'Property 1=normal', status: 'determined', parentId: 'nav-set', box: box(0, 0, 120, 60), parentBox: box(0, 0, 120, 60), pageBox: box(0, 0, 120, 60), ancestorIds: ['nav-set'] };
+  const onRoot = { id: 'nav-on-v', scope: s, type: 'COMPONENT', role: 'btn', name: 'Property 1=highlight', status: 'determined', parentId: 'nav-set', box: box(0, 120, 120, 60), parentBox: box(0, 120, 120, 60), pageBox: box(0, 120, 120, 60), ancestorIds: ['nav-set'] };
+  const wrap = { id: 'wrap', scope: s, type: 'FRAME', role: 'grp', name: 'grp/wrap', status: 'determined', parentId: 'nav-on-v', box: box(5, 125, 110, 50), parentBox: box(5, 5, 110, 50), pageBox: box(5, 125, 110, 50), ancestorIds: ['nav-set', 'nav-on-v'] };
+  const deco = { id: 'deco', scope: s, type: 'RECTANGLE', role: 'img', name: 'img/deco', status: 'determined', parentId: 'wrap', box: box(15, 135, 20, 20), parentBox: box(10, 10, 20, 20), pageBox: box(15, 135, 20, 20), ancestorIds: ['nav-set', 'nav-on-v', 'wrap'] };
+  const set = { id: 'nav-set', scope: s, type: 'COMPONENT_SET', role: 'btn', name: 'btn/nav', status: 'determined', box: box(0, 0, 120, 200), componentPropertyDefinitions: { 'Property 1': { type: 'VARIANT', variantOptions: ['normal', 'highlight'] } }, variants: [
+    { id: 'nav-off', name: 'Property 1=normal', componentProperties: { 'Property 1': 'normal' }, nodes: [offRoot] },
+    { id: 'nav-on-v', name: 'Property 1=highlight', componentProperties: { 'Property 1': 'highlight' }, nodes: [onRoot, wrap, deco] },
+  ], nodes: [offRoot, onRoot, wrap, deco] };
+  const nav = { id: 'nav1', scope: 'page', type: 'INSTANCE', role: 'btn', name: 'btn/nav', status: 'determined', parentId: 's1', box: box(600, 60, 120, 60), parentBox: box(600, 60, 120, 60), pageBox: box(600, 60, 120, 60), ancestorIds: ['s1'], action: { type: 'go-section', targets: [{ id: 's1', scope: 'page' }] } };
+  const assets = [{ end: 'pc', nodeId: 'deco', path: 'assets/deco.png', box: box(15, 135, 20, 20), width: 1, height: 1 }];
+  const inventory = { nodes: [screen, nav], attachments: { componentSets: [set], modals: [] }, relations: [{ status: 'determined', kind: 'instance-uses-variant', from: { id: 'nav1', scope: 'page' }, to: { id: 'nav-off', componentSetId: 'nav-set', scope: s } }], fonts: plainFonts };
+  const built = buildSingle(inventory, assets);
+  assert.match(built.files['css/styles.css'], /\.btn-[a-f0-9]+ \.nav-selection\{left:0\.075rem;top:0\.075rem;width:0\.1rem;height:0\.1rem\}/,
+    '包装层 (5,5) + 装饰层 (10,10) 应累加为 15/200=0.075rem');
+});
+
+test('SC-D2/P2-5 渲染：dropmenu 线性渐变透传 opacity，径向/角度渐变不误输出 linear-gradient', () => {
+  const handle = [{ x: 0, y: 0 }, { x: 1, y: 1 }];
+  const stops = [{ position: 0, color: { r: 1, g: 0, b: 0, a: 1 } }, { position: 1, color: { r: 0, g: 0, b: 1, a: 1 } }];
+  const linear = dropmenuFixture({ panelStyle: { radius: 8, fills: [{ type: 'GRADIENT_LINEAR', visible: true, opacity: 0.5, gradientHandlePositions: handle, gradientStops: stops }] }, panelOpacity: 1 }).built;
+  const linearCss = linear.files['css/styles.css'];
+  assert.match(linearCss, /background:linear-gradient\([^)]*rgba\(255,0,0,0\.5\)[^)]*rgba\(0,0,255,0\.5\)[^)]*\)/, '线性渐变 stop 必须叠加 fill.opacity');
+  const radial = dropmenuFixture({ panelStyle: { radius: 8, fills: [{ type: 'GRADIENT_RADIAL', visible: true, opacity: 0.5, gradientHandlePositions: handle, gradientStops: stops }] }, panelOpacity: 1 }).built;
+  const radialPanel = radial.files['css/styles.css'].split('\n').find((line) => line.includes('-expanded{')) ?? '';
+  assert.doesNotMatch(radialPanel, /linear-gradient/, '非 GRADIENT_LINEAR 不得按线性渐变输出');
+});
+
+test('SC-D2/P2-7 集成：buildPage 产物自带 data-menu-arrow / menu-selected-mark / data-collapse 并可端到端交互', { skip: skipWithoutPlaywright(), timeout: 120000 }, async () => {
+  const { built } = dropmenuFixture();
+  const html = built.files['cn.html'];
+  assert.match(html, /class="menu-toggle"[^>]*>[^]*?data-menu-arrow/, 'dropmenu 关闭态箭头应带 data-menu-arrow');
+  assert.match(html, /menu-selected-mark/, '展开态选项装饰层应带 menu-selected-mark 类');
+  assert.match(html, /data-collapse[^>]*data-state="off"/, '折叠宿主应输出 data-collapse');
+  assert.match(html, /data-collapse-toggle/);
+  assert.match(html, /data-collapse-panel/);
+  assert.match(html, /data-collapse-close/);
+  const { browser } = await launchChromium();
+  try {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+    await openBuilt(page, built);
+    const config = JSON.parse(JSON.parse(built.files['js/config.js'].match(/JSON\.parse\((.*)\)/)[1]));
+    const openEntry = Object.entries(config.actions).find(([, action]) => action.type === 'open-modal');
+    const toggleEntry = Object.entries(config.actions).find(([, action]) => action.type === 'toggle-menu');
+    const selectEntries = Object.entries(config.actions).filter(([, action]) => action.type === 'menu-select');
+    assert.ok(openEntry && toggleEntry && selectEntries.length >= 2);
+    await page.locator('[data-collapse-toggle]').click();
+    let collapse = await page.evaluate(() => {
+      const host = document.querySelector('[data-collapse]');
+      return { state: host?.dataset.state, hidden: host?.querySelector('[data-collapse-panel]')?.hidden };
+    });
+    assert.deepEqual(collapse, { state: 'on', hidden: false });
+    await page.locator('[data-collapse-close]').click();
+    collapse = await page.evaluate(() => {
+      const host = document.querySelector('[data-collapse]');
+      return { state: host?.dataset.state, hidden: host?.querySelector('[data-collapse-panel]')?.hidden };
+    });
+    assert.deepEqual(collapse, { state: 'off', hidden: true });
+    await page.locator('#' + openEntry[0]).click();
+    await page.waitForTimeout(120);
+    assert.equal(await page.locator('.menu-toggle [data-menu-arrow]').count() > 0, true, '关闭态箭头在真实 DOM 中存在');
+    await page.locator('#' + toggleEntry[0]).click();
+    await page.waitForTimeout(120);
+    assert.equal(await page.locator('[data-menu] .menu-selected-mark').count() > 0, true, '展开态选中装饰层存在');
+    await page.locator('#' + selectEntries[0][0]).click();
+    await page.waitForTimeout(300);
+    await page.locator('#' + toggleEntry[0]).click();
+    await page.waitForTimeout(120);
+    const markVisible = await page.evaluate(() => {
+      const selected = document.querySelector('[data-menu] [data-action][aria-selected="true"]');
+      const mark = selected?.querySelector('.menu-selected-mark');
+      return Boolean(selected && mark && getComputedStyle(mark).visibility === 'visible');
+    });
+    assert.equal(markVisible, true, '选中选项的 menu-selected-mark 应可见');
     await page.close();
   } finally {
     await browser.close();

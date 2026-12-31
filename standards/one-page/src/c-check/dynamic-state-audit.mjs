@@ -42,8 +42,29 @@ export function extractCssSelectors(cssText) {
   const selectors = [];
   let index = 0;
   let buffer = '';
+  let depth = 0;
+  let quote = '';
   while (index < text.length) {
     const char = text[index];
+    if (quote) {
+      buffer += char;
+      if (char === quote && text[index - 1] !== '\\') quote = '';
+      index += 1;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      buffer += char;
+      index += 1;
+      continue;
+    }
+    if (char === '(' || char === '[') depth += 1;
+    else if (char === ')' || char === ']') depth = Math.max(0, depth - 1);
+    if (char === ';' && depth === 0) {
+      buffer = '';
+      index += 1;
+      continue;
+    }
     if (char === '{') {
       const prelude = buffer.trim();
       buffer = '';
@@ -67,8 +88,34 @@ export function extractCssSelectors(cssText) {
   return selectors;
 }
 
+function hasTopLevelChildCombinator(selector) {
+  let depth = 0;
+  let quote = '';
+  for (let index = 0; index < selector.length; index += 1) {
+    const char = selector[index];
+    if (quote) {
+      if (char === quote && selector[index - 1] !== '\\') quote = '';
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+    if (char === '(' || char === '[') {
+      depth += 1;
+      continue;
+    }
+    if (char === ')' || char === ']') {
+      depth = Math.max(0, depth - 1);
+      continue;
+    }
+    if (char === '>' && depth === 0) return true;
+  }
+  return false;
+}
+
 function isBrittleStateSelector(selector) {
-  if (!selector.includes('>')) return false;
+  if (!hasTopLevelChildCombinator(selector)) return false;
   if (!STATE_TOKENS.some((token) => selector.includes(token))) return false;
   // 弹窗关闭按钮的定位规则允许直接子代几何（Wave 1-B B3 / SC-D2 保留）。
   if (/\.overlay\s*>\s*\[data-dialog-close\]/.test(selector)) return false;
@@ -136,6 +183,11 @@ export async function auditPairedStateTransitions(page, cases = []) {
     const targets = (entry.targets ?? (entry.target ? [entry.target] : []))
       .map((target) => typeof target === 'string' ? { selector: target } : target);
     const checks = [];
+    const originalState = await page.evaluate(({ selector, attr }) => {
+      const element = document.querySelector(selector);
+      if (!element) return null;
+      return { hadAttr: element.hasAttribute(attr), originalValue: element.getAttribute(attr) };
+    }, { selector: stateSelector, attr });
     const apply = (value) => setState(page, { selector: stateSelector, attr, value, bool });
     const verify = async (phase, expectVisible) => {
       const observed = await inspectTargets(page, targets.map((target) => target.selector));
@@ -153,14 +205,25 @@ export async function auditPairedStateTransitions(page, cases = []) {
         checks.push({ phase, selector: row.selector, expectVisible, ok, observed: row });
       }
     };
-    await apply(activeValue);
-    await verify('active', true);
-    await apply(inactiveValue);
-    await verify('inactive', false);
-    await apply(activeValue);
-    await verify('active-return', true);
-    await apply(inactiveValue);
-    await verify('inactive-return', false);
+    try {
+      await apply(activeValue);
+      await verify('active', true);
+      await apply(inactiveValue);
+      await verify('inactive', false);
+      await apply(activeValue);
+      await verify('active-return', true);
+      await apply(inactiveValue);
+      await verify('inactive-return', false);
+    } finally {
+      if (originalState) {
+        await page.evaluate(({ selector, attr, hadAttr, originalValue }) => {
+          const element = document.querySelector(selector);
+          if (!element) return;
+          if (hadAttr) element.setAttribute(attr, originalValue ?? '');
+          else element.removeAttribute(attr);
+        }, { selector: stateSelector, attr, ...originalState });
+      }
+    }
     results.push({
       name: entry.name ?? entry.id ?? kind,
       kind,
