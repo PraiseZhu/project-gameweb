@@ -1716,6 +1716,32 @@ export function runtime() {
       root.dataset.dataState = 'ready';
     } catch { root.dataset.dataState = 'unavailable'; }
   }
+  function predecodePersistentImages() {
+    if (root.dataset.persistentPredecoded === 'true') return;
+    const idle = window.requestIdleCallback ?? ((work) => setTimeout(() => work({ timeRemaining: () => 16, didTimeout: true }), 80));
+    const selector = '[data-fixed] img, [data-viewport-rail] img, [data-viewport-side] img, [data-intro-nav] img, [data-nav-control] img';
+    const queue = [...new Set(query(selector, device))].filter((image) => !image.hasAttribute('data-remote-src') && !image.dataset.remoteSrc);
+    if (!queue.length) { root.dataset.persistentPredecoded = 'true'; return; }
+    const pending = [];
+    const runBatch = (deadline) => {
+      while (queue.length && (deadline.timeRemaining() > 4 || deadline.didTimeout)) {
+        const image = queue.shift();
+        if (image.dataset.src && !image.getAttribute('src')) {
+          image.decoding = 'async';
+          image.loading = 'eager';
+          image.src = image.dataset.src;
+          image.removeAttribute('data-src');
+        }
+        const decoded = typeof image.decode === 'function' ? image.decode().catch(() => {}) : Promise.resolve();
+        pending.push(Promise.resolve(decoded).then(() => { image.dataset.predecoded = 'true'; }));
+      }
+      if (queue.length) idle(runBatch);
+      else Promise.allSettled(pending).then(() => { root.dataset.persistentPredecoded = 'true'; });
+    };
+    idle(runBatch);
+  }
+  if (document.readyState === 'complete') predecodePersistentImages();
+  else window.addEventListener('load', () => predecodePersistentImages(), { once: true });
   // 空闲预取弹窗资源（xdsite-first-load）：隐藏弹层里的 img 只在开层瞬间才赋值 src，
   // 首访点击大弹窗会空洞数秒。首屏图片加载完成后，用 requestIdleCallback 分批把
   // 弹层静态图提前拉进缓存；开层时 images() 走同一路径，已缓存则瞬时呈现。
@@ -1744,32 +1770,6 @@ export function runtime() {
   }
   if (document.readyState === 'complete') prefetchOverlayImages();
   else window.addEventListener('load', () => prefetchOverlayImages(), { once: true });
-  function predecodePersistentImages() {
-    if (root.dataset.persistentPredecoded === 'true') return;
-    const idle = window.requestIdleCallback ?? ((work) => setTimeout(() => work({ timeRemaining: () => 16, didTimeout: true }), 80));
-    const selector = '[data-fixed] img, [data-viewport-rail] img, [data-viewport-side] img, [data-intro-nav] img, [data-nav-control] img';
-    const queue = [...new Set(query(selector, device))].filter((image) => !image.hasAttribute('data-remote-src') && !image.dataset.remoteSrc);
-    if (!queue.length) { root.dataset.persistentPredecoded = 'true'; return; }
-    const pending = [];
-    const runBatch = (deadline) => {
-      while (queue.length && (deadline.timeRemaining() > 4 || deadline.didTimeout)) {
-        const image = queue.shift();
-        if (image.dataset.src && !image.getAttribute('src')) {
-          image.decoding = 'async';
-          image.loading = 'eager';
-          image.src = image.dataset.src;
-          image.removeAttribute('data-src');
-        }
-        const decoded = typeof image.decode === 'function' ? image.decode().catch(() => {}) : Promise.resolve();
-        pending.push(Promise.resolve(decoded).then(() => { image.dataset.predecoded = 'true'; }));
-      }
-      if (queue.length) idle(runBatch);
-      else Promise.allSettled(pending).then(() => { root.dataset.persistentPredecoded = 'true'; });
-    };
-    idle(runBatch);
-  }
-  if (document.readyState === 'complete') predecodePersistentImages();
-  else window.addEventListener('load', () => predecodePersistentImages(), { once: true });
   root.classList.remove('no-js');
   root.classList.add('is-enhanced');
   for (const stateNode of query('[data-state]', device)) {

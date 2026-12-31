@@ -932,7 +932,7 @@ function textRect(id, name, characters, extra = {}) {
   return { id, name, type: 'TEXT', characters, absoluteBoundingBox: extra.absoluteBoundingBox ?? rect(0, 0, 100, 20), style: { fontFamily: 'Fixture', fontWeight: 400 }, ...extra };
 }
 
-test('P2-1 折叠面板唯一内容选择：grp/标题 + 文字/详情，以及嵌套折叠宿主不误选', async () => {
+test('P2-1 折叠面板唯一内容选择：grp/标题 + 文字/详情，以及嵌套折叠宿主不误选', { skip: skipWithoutPlaywright(), timeout: 120000 }, async () => {
   // 正例 1：标题 grp 带标题文本 + 文字/详情 作为唯一内容面板
   const fixture1 = collapseFixture({
     children: [
@@ -998,7 +998,7 @@ test('P2-1 折叠面板唯一内容选择：grp/标题 + 文字/详情，以及�
   }
 });
 
-test('P2-2 禁用变体：初始 disable 实例渲染即带 aria-disabled，大写 Disabled 切态同步且阻断动作命中', async () => {
+test('P2-2 禁用变体：初始 disable 实例渲染即带 aria-disabled，大写 Disabled 切态同步且阻断动作命中', { skip: skipWithoutPlaywright(), timeout: 120000 }, async () => {
   const variantRoot = (id, name, value) => ({ id, scope: 'component-set:set1', type: 'COMPONENT', name, status: 'unknown', box: rect(0, 0, 80, 36), parentBox: rect(0, 0, 80, 36), parentId: 'set1', ancestorIds: ['set1'], componentProperties: { 'Property 1': value } });
   const vNormal = { id: 'v-normal', name: 'Property 1=Normal', componentProperties: { 'Property 1': 'Normal' }, nodes: [variantRoot('v-normal', 'Property 1=Normal', 'Normal')] };
   const vDisabled = { id: 'v-disabled', name: 'Property 1=Disabled', componentProperties: { 'Property 1': 'Disabled' }, nodes: [variantRoot('v-disabled', 'Property 1=Disabled', 'Disabled')] };
