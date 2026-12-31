@@ -63,9 +63,10 @@ export async function waitForFrameCondition({
 }
 
 export function bootQaChrome(config, presets) {
-  const ids = ['data-menu','dimensions','share','tile','devices','states','previous','next','return','simulation','status','review','stage','canvas','product','picker',
+  const ids = ['data-menu','viewport-tune','more-menu','more-active-dot','dimensions','share','tile','devices','states','previous','next','return','simulation','status','review','stage','canvas','product','picker',
     'comment','comments','location','locate','clear','notes','export','comment-panel','close-comments','toggle-comments','comment-count',
     'locale-guide-button','device-groups','viewport-width','viewport-height','viewport-range','portrait','landscape','fit','scale-readout','screens',
+    'screen-trigger','screen-readout','screen-announcer','picking-banner','exit-picking','share-fallback','share-fallback-input','share-fallback-close',
     'debug-data','debug-panel','debug-body','close-debug','reset-debug','apply-debug','retry-language'];
   const fields = Object.fromEntries(ids.map((id) => [id, document.getElementById(id)]));
   const { stage, canvas, product:frame, picker } = fields;
@@ -121,7 +122,10 @@ export function bootQaChrome(config, presets) {
     pages:(value)=>value.length < 400 && value.split(',').every((entry)=>/^[\w-]{1,85}:[0-9]{1,3}$/.test(entry)),
   };
   for (const name of ['device','screen','tab','tabs','pages','case']) validators['peer'+name[0].toUpperCase()+name.slice(1)] = validators[name];
-  const seed = shareState(location.hash,validators) ?? {};
+  const hasRawShareHash = location.hash.length > 1;
+  const parsedSeed = shareState(location.hash,validators);
+  const invalidShareHash = hasRawShareHash && parsedSeed === null;
+  const seed = parsedSeed ?? {};
   fields.devices.value = seed.device ?? '0';
   fields.states.value = seed.state ?? 'real';
   let custom = seed.w && seed.h ? {width:Number(seed.w),height:Number(seed.h)} : null;
@@ -170,38 +174,110 @@ export function bootQaChrome(config, presets) {
     activeFrame = view;
     syncScreens();
   }
+  function announceScreen(text) {
+    const live = fields['screen-announcer'];
+    if (!live) return;
+    live.textContent = '';
+    requestAnimationFrame(() => { live.textContent = text; });
+  }
+  function closeToolPopovers(except = null) {
+    for (const menu of [fields['viewport-tune'], fields['data-menu'], fields['more-menu']].filter(Boolean)) {
+      if (menu !== except) menu.open = false;
+    }
+  }
+  function syncMoreDot() {
+    const dot = fields['more-active-dot'];
+    if (!dot) return;
+    const debugOpen = fields['debug-panel']?.getAttribute('aria-hidden') === 'false';
+    const visualOn = Boolean(visual?.isArmed?.());
+    dot.hidden = !(debugOpen || visualOn);
+  }
+  function setScreenMenuOpen(open) {
+    const trigger = fields['screen-trigger'];
+    if (!trigger) return;
+    const allow = Boolean(open) && !trigger.disabled && fields.screens.children.length > 1;
+    trigger.setAttribute('aria-expanded', String(allow));
+    fields.screens.hidden = !allow;
+    if (allow) {
+      closeToolPopovers();
+      const active = fields.screens.querySelector('button[aria-pressed="true"]') ?? fields.screens.firstElementChild;
+      active?.scrollIntoView?.({ block: 'nearest' });
+    }
+  }
   function syncScreens() {
     const doc = activeFrame.contentDocument;
     const current = currentScreen(activeFrame);
     const section = current ? doc.getElementById(current) : null;
     const host = section?.closest('[data-device]') ?? doc;
     const screens = [...(host?.querySelectorAll('[data-screen]') ?? [])].filter(node=>!node.hidden && config.nodes.has(node.id));
-    const keys = screens.map(node=>node.id).join(' ');
+    const keys = JSON.stringify(screens.map(node => [node.id, node.dataset.screen]));
     if (screenFrame !== activeFrame || screenKeys !== keys) {
       const source = activeFrame;
       fields.screens.replaceChildren(...screens.map((node,index)=>{
         const button = document.createElement('button');
+        const num = String(node.dataset.screen || index + 1);
         button.type = 'button';
+        button.setAttribute('role', 'option');
         button.dataset.screenTarget = node.id;
-        button.textContent = '第 ' + (node.dataset.screen || index+1) + ' 屏';
+        button.dataset.screenNum = num;
+        button.textContent = '第 ' + num + ' 屏';
         button.addEventListener('click',async()=>{
+          const stepper = fields.screens.closest('.screen-stepper');
+          const hadFocus = Boolean(stepper?.contains(document.activeElement));
+          setScreenMenuOpen(false);
           const before = currentScreen(source);
-          if (before === node.id) return;
+          if (before === node.id || fields.screens.hasAttribute('aria-busy')) {
+            if (hadFocus && fields['screen-trigger'] && !fields['screen-trigger'].disabled) {
+              fields['screen-trigger'].focus({ preventScroll: true });
+            }
+            return;
+          }
           const doc = source.contentDocument;
           if (doc?.querySelector('[data-overlay]:not([hidden]):not([inert]),html.is-footer-open')) escapeProduct(source,'Escape');
           fields.screens.setAttribute('aria-busy','true');
-          try { await restoreScreen(source,node.id,key=>escapeProduct(source,key)); syncPeerScreen(source); }
+          syncScreens();
+          try {
+            await restoreScreen(source,node.id,key=>escapeProduct(source,key));
+            if (source === activeFrame) syncPeerScreen(source);
+            announceScreen('已切换至第 ' + num + ' 屏，共 ' + screens.length + ' 屏');
+          }
           catch (error) { fields.status.textContent = error.message; }
-          finally { fields.screens.removeAttribute('aria-busy'); syncScreens(); }
+          finally {
+            fields.screens.removeAttribute('aria-busy');
+            syncScreens();
+            if (hadFocus && activeFrame === source && fields['screen-trigger'] && !fields['screen-trigger'].disabled
+              && (document.activeElement === document.body || document.activeElement === null || stepper?.contains(document.activeElement))) {
+              fields['screen-trigger'].focus({ preventScroll: true });
+            }
+          }
         });
         return button;
       }));
       screenFrame = source;
       screenKeys = keys;
     }
+    const busy = fields.screens.hasAttribute('aria-busy');
+    const ready = frame.dataset.localeState === 'ready' && Boolean(current);
+    const total = screens.length;
+    const currentIndex = screens.findIndex((node) => node.id === current);
+    const currentNum = currentIndex >= 0 ? (screens[currentIndex].dataset.screen || currentIndex + 1) : 1;
+    if (fields['screen-readout']) {
+      fields['screen-readout'].textContent = total > 1
+        ? ('第 ' + currentNum + ' 屏 / 共 ' + total + ' 屏')
+        : (total === 1 ? ('第 ' + currentNum + ' 屏') : '读取中…');
+    }
+    const canSwitch = ready && !busy && total > 1 && currentIndex >= 0;
+    if (fields['screen-trigger']) {
+      fields['screen-trigger'].disabled = !canSwitch;
+      if (!canSwitch) setScreenMenuOpen(false);
+    }
+    fields.previous.disabled = !canSwitch || currentIndex <= 0;
+    fields.next.disabled = !canSwitch || currentIndex >= total - 1;
     for (const button of fields.screens.children) {
-      button.setAttribute('aria-pressed',String(button.dataset.screenTarget === current));
-      button.disabled = frame.dataset.localeState !== 'ready' || !current;
+      const active = button.dataset.screenTarget === current;
+      button.setAttribute('aria-pressed', String(active));
+      button.setAttribute('aria-selected', String(active));
+      button.disabled = !ready || busy;
     }
     debug.followScreen?.(current);
   }
@@ -643,6 +719,7 @@ export function bootQaChrome(config, presets) {
       if (token !== jumpToken) return;
       flashElementHighlight(frame, target, loc);
     }
+    syncScreens();
     refreshAllPins();
   }
 
@@ -829,7 +906,7 @@ export function bootQaChrome(config, presets) {
     onJump: jumpToComment,
     onRowsChange: () => refreshAllPins(),
   });
-  const debug = createQaDebug({ fields, config, comments, reload:() => load({ forceReload: true }), useDebugRoute, attachImageEditor });
+  const debug = createQaDebug({ fields, config, comments, reload:() => load({ forceReload: true }), useDebugRoute, attachImageEditor, onOpen:() => { setPicking(false); syncMoreDot(); } });
   window.addEventListener('message', (event) => {
     if (event.origin !== location.origin || event.data?.type !== 'onepage-debug-image' || event.data.ok !== false) return;
     fields.status.textContent = event.data.reason || '上传图片已失效';
@@ -840,8 +917,13 @@ export function bootQaChrome(config, presets) {
       button: visualButton,
       status: fields.status,
       upload: config.capabilities?.imageUpload !== false,
+      onArm: () => { setPicking(false); comments.close(); syncMoreDot(); },
       onText: async (address, value, opts = {}) => { if (await debug.setLeaf?.(address, value) && opts.apply !== false) await debug.applyDraft?.(); },
       onEmpty: (address) => debug.addRow?.(address) ?? null,
+    });
+    visualButton.addEventListener('click', () => {
+      if (fields['more-menu']) fields['more-menu'].open = false;
+      syncMoreDot();
     });
     visual.watch(frame, 'main');
     debug.setPlaceImage?.(async (blob, control) => Boolean(await visual.cropFromControl?.(blob, control)));
@@ -895,17 +977,34 @@ export function bootQaChrome(config, presets) {
     fields.states.disabled = languages.disabled = state === 'loading';
     fields['retry-language'].hidden = state !== 'error';
     fields['retry-language'].disabled = state !== 'error';
-    for (const control of [fields.devices,fields.next,fields.previous,fields.return,fields.locate]) control.disabled = state !== 'ready';
+    for (const control of [fields.devices,fields.return,fields.locate,fields.tile,fields.share,fields.fit,visualButton].filter(Boolean)) {
+      control.disabled = state !== 'ready';
+    }
+    if (fields['debug-data'] && !fields['debug-data'].hidden) fields['debug-data'].disabled = state !== 'ready';
+    if (state !== 'ready') {
+      setPicking(false);
+      visual?.disarm?.();
+      closeToolPopovers();
+      syncMoreDot();
+    }
     guide.inert = state !== 'ready';
     fields['locale-guide-button'].disabled = state !== 'ready';
     syncScreens();
     size();
   }
   function setPicking(active) {
-    if (active && fields['debug-panel']?.getAttribute('aria-hidden') === 'false') debug.close?.();
+    if (active) {
+      if (fields['debug-panel']?.getAttribute('aria-hidden') === 'false') debug.close?.();
+      visual?.disarm?.();
+      comments.close();
+      setScreenMenuOpen(false);
+      closeToolPopovers();
+      syncMoreDot();
+    }
     if (!active) { cancelDrag(); hideHoverBox(); }
     picker.hidden = !active;
     if (comparison) comparison.overlay.hidden = !active;
+    if (fields['picking-banner']) fields['picking-banner'].hidden = !active;
     stage.classList.toggle('qa-picking', active);
     fields.locate.setAttribute('aria-pressed',String(active));
   }
@@ -937,7 +1036,11 @@ export function bootQaChrome(config, presets) {
     }
     canvas.classList.toggle('is-resizable', ready);
     const mark = document.getElementById('range-mark');
-    if (mark) mark.style.left = ((1024 - widthLimits[0]) / Math.max(1, widthLimits[1] - widthLimits[0]) * 100) + '%';
+    if (mark) {
+      const showMark = widthLimits[0] <= 1024 && widthLimits[1] > 1024;
+      mark.hidden = !showMark;
+      if (showMark) mark.style.left = ((1024 - widthLimits[0]) / Math.max(1, widthLimits[1] - widthLimits[0]) * 100) + '%';
+    }
     const {width,height} = sizeOf();
     if (document.activeElement !== widthInput || Number(widthInput.value) === width) widthInput.value = width;
     if (document.activeElement !== heightInput || Number(heightInput.value) === height) heightInput.value = height;
@@ -968,6 +1071,7 @@ export function bootQaChrome(config, presets) {
     if (comparison) fit(comparison.element,comparison.canvas,comparison.peer,deviceSize(comparison.device),comparison.device.name);
     syncDeviceControls();
     visual?.refresh?.();
+    syncScreens();
     refreshAllPins();
   }
   function authoritativeSnapshot(preferred) {
@@ -1006,18 +1110,59 @@ export function bootQaChrome(config, presets) {
       navigate(comparison.peer, targetUrl, { force: forceReload });
     }
   }
-  function changeScreen(key) {
+  function changeScreen(key, { preserveFocus = false } = {}) {
+    if (fields.screens.hasAttribute('aria-busy')) return;
     const doc = activeFrame.contentDocument;
     if (doc?.querySelector('[data-overlay]:not([hidden]):not([inert]),html.is-footer-open')) escapeProduct(activeFrame, 'Escape');
     escapeProduct(activeFrame, key);
+    if (preserveFocus) {
+      setScreenMenuOpen(false);
+      syncScreens();
+      if (document.activeElement?.disabled && fields['screen-trigger'] && !fields['screen-trigger'].disabled) {
+        fields['screen-trigger'].focus({ preventScroll: true });
+      }
+      return;
+    }
     focusProduct();
   }
   function handleEscape(event, fromProduct) {
-    if (event.key !== 'Escape') return;
-    fields['data-menu'].open = false;
+    if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return;
+    if (fields['screen-trigger']?.getAttribute('aria-expanded') === 'true') {
+      setScreenMenuOpen(false);
+      fields['screen-trigger'].focus();
+      return;
+    }
+    if (fields['viewport-tune']?.open) {
+      fields['viewport-tune'].open = false;
+      fields['viewport-tune'].querySelector('summary')?.focus();
+      return;
+    }
+    if (fields['data-menu'].open) {
+      fields['data-menu'].open = false;
+      fields['data-menu'].querySelector('summary')?.focus();
+      return;
+    }
+    if (fields['more-menu']?.open) {
+      fields['more-menu'].open = false;
+      fields['more-menu'].querySelector('summary')?.focus();
+      return;
+    }
     if (!picker.hidden) { setPicking(false); focusProduct(); return; }
-    if (comments.isOpen()) comments.close();
-    if (fields['debug-panel']?.getAttribute('aria-hidden') === 'false') debug.close?.();
+    if (visual?.isArmed?.()) {
+      visual.disarm();
+      syncMoreDot();
+      fields.status.textContent = '';
+      (fields['more-menu']?.open ? visualButton : fields['more-menu']?.querySelector('summary') ?? visualButton)?.focus();
+      return;
+    }
+    if (comments.isOpen()) { comments.close(); fields['toggle-comments'].focus(); return; }
+    if (fields['debug-panel']?.getAttribute('aria-hidden') === 'false') {
+      debug.close?.();
+      syncMoreDot();
+      (fields['more-menu']?.open ? fields['debug-data'] : fields['more-menu']?.querySelector('summary') ?? fields['debug-data'])?.focus();
+      return;
+    }
+    if (fields['share-fallback'] && !fields['share-fallback'].hidden) { fields['share-fallback'].hidden = true; return; }
     if (!fromProduct) escapeProduct(activeFrame, 'Escape');
     focusProduct();
   }
@@ -1079,6 +1224,7 @@ export function bootQaChrome(config, presets) {
       } else if (restoreFocus) focusProduct();
       fields.status.textContent = '语言 ' + language + ' · 验收指纹 ' + config.fingerprint;
       if (fallback) fields.status.textContent += ' · 目标屏不可见，已回落至第 ' + fallback + ' 屏';
+      if (invalidShareHash && generation === 1) fields.status.textContent += ' · 分享参数无效，已使用默认视图';
       lastSnapshot = frameState(frame) ?? lastSnapshot;
       setLocaleState('ready');
     } catch (error) {
@@ -1094,6 +1240,37 @@ export function bootQaChrome(config, presets) {
     load({ restoreFocus:true, forceReload:true });
   });
   document.addEventListener('keydown', (event) => handleEscape(event, false));
+  const screenStepper = fields.screens.closest('.screen-stepper');
+  screenStepper?.addEventListener('keydown', (event) => {
+    if (event.isComposing || !event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.target?.closest?.('input,textarea,select,[contenteditable="true"],#comment-panel,#debug-panel')) return;
+    if (event.key === 'ArrowLeft' && !fields.previous.disabled) { event.preventDefault(); changeScreen('PageUp', { preserveFocus: true }); }
+    else if (event.key === 'ArrowRight' && !fields.next.disabled) { event.preventDefault(); changeScreen('PageDown', { preserveFocus: true }); }
+  });
+  fields['exit-picking']?.addEventListener('click', () => { setPicking(false); focusProduct(); });
+  fields['share-fallback-close']?.addEventListener('click', () => { if (fields['share-fallback']) fields['share-fallback'].hidden = true; });
+  fields['screen-trigger']?.addEventListener('click', () => {
+    const open = fields['screen-trigger'].getAttribute('aria-expanded') !== 'true';
+    setScreenMenuOpen(open);
+    if (open) (fields.screens.querySelector('button[aria-pressed="true"]') ?? fields.screens.firstElementChild)?.focus();
+  });
+  fields['screen-trigger']?.addEventListener('keydown', (event) => {
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      setScreenMenuOpen(true);
+      const target = fields.screens.querySelector('button[aria-pressed="true"]') ?? fields.screens.firstElementChild;
+      target?.focus();
+    }
+  });
+  fields.screens.addEventListener('keydown', (event) => {
+    const buttons = [...fields.screens.querySelectorAll('button:not(:disabled)')];
+    if (!buttons.length) return;
+    const index = buttons.indexOf(document.activeElement);
+    if (event.key === 'ArrowDown') { event.preventDefault(); buttons[(index + 1) % buttons.length]?.focus(); }
+    else if (event.key === 'ArrowUp') { event.preventDefault(); buttons[(index - 1 + buttons.length) % buttons.length]?.focus(); }
+    else if (event.key === 'Home') { event.preventDefault(); buttons[0]?.focus(); }
+    else if (event.key === 'End') { event.preventDefault(); buttons[buttons.length - 1]?.focus(); }
+  });
   fields.locate.title = '点击选择元素，拖动框选区域，Esc 取消';
   fields.locate.addEventListener('click', () => {
     const entering = picker.hidden;
@@ -1145,7 +1322,14 @@ export function bootQaChrome(config, presets) {
   }
   range.addEventListener('input',()=>resize(range.valueAsNumber,sizeOf().height));
   for (const name of ['portrait','landscape']) fields[name].addEventListener('click',()=>{
+    if (orientation === name) return;
     orientation = name;
+    if (custom && custom.width !== custom.height) {
+      custom = {
+        width: constrain(custom.height, ...widthLimits),
+        height: constrain(custom.width, 320, 2400),
+      };
+    }
     comments.setLocation(null);
     size();
   });
@@ -1186,8 +1370,20 @@ export function bootQaChrome(config, presets) {
     }
     url.hash = params.toString();
     history.replaceState(null,'',url);
-    try { await navigator.clipboard.writeText(url.href); fields.status.textContent = '已复制当前预览链接'; }
-    catch { fields.status.textContent = url.href; }
+    const debugNote = fields.states.value === 'debug' ? '（不含本地调试草稿）' : '';
+    try {
+      await navigator.clipboard.writeText(url.href);
+      if (fields['share-fallback']) fields['share-fallback'].hidden = true;
+      fields.status.textContent = '已复制当前预览链接' + debugNote;
+    } catch {
+      fields.status.textContent = url.href;
+      if (fields['share-fallback'] && fields['share-fallback-input']) {
+        fields['share-fallback-input'].value = url.href;
+        fields['share-fallback'].hidden = false;
+        fields['share-fallback-input'].focus();
+        fields['share-fallback-input'].select();
+      }
+    }
   });
   for (const edge of ['e','s','se']) {
     const handle = document.createElement('div');
@@ -1213,21 +1409,50 @@ export function bootQaChrome(config, presets) {
     });
   }
   fields.states.addEventListener('change',() => { fields['data-menu'].open = false; load(); });
-  function placeDataMenu() {
-    const menu = fields['data-menu'];
-    if (!menu.open) return;
-    const left = menu.getBoundingClientRect().left;
-    const width = menu.querySelector('.pop-body').offsetWidth;
-    menu.style.setProperty('--pop-offset',Math.min(0,innerWidth-left-width-10)+'px');
+  function placePopover(menu) {
+    if (!menu?.open) return;
+    const pop = menu.querySelector('.pop-body');
+    if (!pop) return;
+    menu.style.setProperty('--pop-offset', '0px');
+    const rect = menu.getBoundingClientRect();
+    const width = pop.offsetWidth;
+    const rightOverflow = innerWidth - rect.left - width - 10;
+    const minOffset = 10 - rect.left;
+    menu.style.setProperty('--pop-offset', Math.max(minOffset, Math.min(0, rightOverflow)) + 'px');
   }
-  fields['data-menu'].addEventListener('toggle',placeDataMenu);
-  window.addEventListener('resize',placeDataMenu);
+  function placePopovers() {
+    for (const menu of [fields['viewport-tune'], fields['data-menu'], fields['more-menu']].filter(Boolean)) {
+      if (menu.open) placePopover(menu);
+    }
+  }
+  for (const menu of [fields['viewport-tune'], fields['data-menu'], fields['more-menu']].filter(Boolean)) {
+    menu.addEventListener('toggle', () => {
+      if (!menu.open) return;
+      setScreenMenuOpen(false);
+      closeToolPopovers(menu);
+      if (menu === fields['viewport-tune']) syncDeviceControls();
+      placePopover(menu);
+    });
+  }
+  fields['debug-data']?.addEventListener('click', () => {
+    if (fields['more-menu']) fields['more-menu'].open = false;
+    setTimeout(syncMoreDot, 0);
+  });
+  fields['close-debug']?.addEventListener('click', () => {
+    syncMoreDot();
+    if (fields['more-menu'] && !fields['more-menu'].open) fields['more-menu'].querySelector('summary')?.focus();
+  });
+  window.addEventListener('resize', placePopovers);
   document.addEventListener('pointerdown',(event) => {
-    if (!fields['data-menu'].contains(event.target)) fields['data-menu'].open = false;
+    for (const menu of [fields['viewport-tune'], fields['data-menu'], fields['more-menu']].filter(Boolean)) {
+      if (!menu.contains(event.target)) menu.open = false;
+    }
+    if (fields['screen-trigger'] && !fields.screens.closest('.screen-stepper')?.contains(event.target)) setScreenMenuOpen(false);
   });
   fields.previous.addEventListener('click', () => changeScreen('PageUp'));
   fields.next.addEventListener('click', () => changeScreen('PageDown'));
-  fields.return.addEventListener('click', focusProduct);
+  fields.return.addEventListener('click', () => { if (fields['more-menu']) fields['more-menu'].open = false; focusProduct(); });
+  document.querySelector('.bar')?.removeAttribute('inert');
   fields.review.hidden = fields.status.hidden = false;
   fields.status.textContent = '基础语言 ' + config.language + ' · 验收指纹 ' + config.fingerprint;
   if (config.languages) {
@@ -1235,6 +1460,7 @@ export function bootQaChrome(config, presets) {
     languages.value = seed.lang ?? config.language;
     document.getElementById('language-field').hidden = guide.hidden = fields['locale-guide-button'].hidden = false;
     fields['locale-guide-button'].addEventListener('click',() => {
+      if (fields['more-menu']) fields['more-menu'].open = false;
       comments.open();
       guide.querySelector('summary')?.focus();
     });

@@ -37,11 +37,13 @@ test('右侧改字能应用到画布，隐藏标签会自动打开', { skip: com
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     await page.goto(server.url);
     await page.locator('#product[data-locale-state=ready]').waitFor();
-    await page.locator('#screens button', { hasText: '第 6 屏' }).click();
+ page.locator('#screen-trigger').click();
+ page.locator('#screens button').click();
+    await page.locator('#more-trigger').click();
     await page.locator('#debug-data').click();
     await page.locator('#reset-debug').click();
     await page.locator('#product[data-locale-state=ready]').waitFor();
-    if (await page.locator('#debug-panel[aria-hidden="true"]').count()) await page.locator('#debug-data').click();
+    if (await page.locator('#debug-panel[aria-hidden="true"]').count()) { await page.locator('#more-trigger').click(); await page.locator('#debug-data').click(); }
     await page.locator('[data-debug-tab="all"]').click();
     const title = page.locator('#debug-panel input[data-path="videos.*.title"], #debug-panel input[data-leaf="title"]').first();
     if (await title.count()) {
@@ -58,7 +60,7 @@ test('右侧改字能应用到画布，隐藏标签会自动打开', { skip: com
       if (screen) document.querySelector('#screens [data-screen-target="' + screen.id + '"]')?.click();
     });
     await page.frameLocator('#product').locator('[data-device]:not([hidden]) [data-screen].is-current [role="tab"][data-tab-variant="线上赛"]:visible').click();
-    if (await page.locator('#debug-panel[aria-hidden="true"]').count()) await page.locator('#debug-data').click();
+    if (await page.locator('#debug-panel[aria-hidden="true"]').count()) { await page.locator('#more-trigger').click(); await page.locator('#debug-data').click(); }
     await page.locator('[data-debug-tab="screen"]').click();
     const offline = page.locator('#debug-panel input[data-path^="bracket.offline"]').first();
     await offline.focus();
@@ -77,7 +79,9 @@ test('空列表直编是新增按钮，不是左上角小方框', { skip: combin
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     await page.goto(server.url);
     await page.locator('#product[data-locale-state=ready]').waitFor();
-    await page.locator('#screens button', { hasText: '第 6 屏' }).click();
+ page.locator('#screen-trigger').click();
+ page.locator('#screens button').click();
+    await page.locator('#more-trigger').click();
     await page.locator('#debug-data').click();
     await page.locator('[data-debug-tab="all"]').click();
     await page.locator('[data-list-count="videos"]').locator('xpath=ancestor::div[1]').locator('button', { hasText: '空(0)' }).click();
@@ -93,6 +97,7 @@ test('空列表直编是新增按钮，不是左上角小方框', { skip: combin
       const screen = frame.querySelector('[data-device]:not([hidden]) [data-screen].is-current');
       return screen?.querySelector('[data-empty-for]') && !screen.querySelector('[data-empty-for]').closest('[hidden]');
     });
+    await page.locator('#more-trigger').click();
     await page.locator('#visual-edit').click();
     await page.waitForFunction(() => [...document.querySelectorAll('#canvas .visual-hit')].some((node) => node.textContent.includes('新增第 1 条')));
     const checkEmptyPill = () => page.evaluate(() => {
@@ -122,10 +127,12 @@ test('空列表直编是新增按钮，不是左上角小方框', { skip: combin
     assert.ok(videoPills[0].isAdd && videoPills[0].text.includes('新增第 1 条') && videoPills[0].insideLayer, JSON.stringify(desktopPill));
     assert.equal(desktopPill.hits.filter((item) => item.kind !== 'list' && item.width <= 45 && item.height <= 45 && item.text.trim() === '文字').length, 0, JSON.stringify(desktopPill));
     // Verify narrow/short viewport also clamps uniquely inside the visual layer
+    await page.locator('#viewport-tune-trigger').click();
     await page.locator('#viewport-width').fill('375');
     await page.locator('#viewport-width').dispatchEvent('change');
     await page.locator('#viewport-height').fill('360');
     await page.locator('#viewport-height').dispatchEvent('change');
+    await page.locator('#viewport-tune-trigger').click();
     await page.waitForFunction(() => document.getElementById('product')?.contentWindow?.innerWidth === 375 && document.getElementById('product')?.contentWindow?.innerHeight === 360);
     await page.waitForTimeout(300);
     const narrowPill = await checkEmptyPill();
@@ -145,7 +152,9 @@ test('视频清空后用设计稿的空状态', { skip: combineSkip(skipWithoutP
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     await page.goto(server.url);
     await page.locator('#product[data-locale-state=ready]').waitFor();
-    await page.locator('#screens button', { hasText: '第 6 屏' }).click();
+ page.locator('#screen-trigger').click();
+ page.locator('#screens button').click();
+    await page.locator('#more-trigger').click();
     await page.locator('#debug-data').click();
     await page.locator('[data-debug-tab="all"]').click();
     await page.locator('[data-list-count="videos"]').locator('xpath=ancestor::div[1]').locator('button', { hasText: '空(0)' }).click();
@@ -186,8 +195,10 @@ test('视频清空后用设计稿的空状态', { skip: combineSkip(skipWithoutP
     const pc = await placed();
     assert.ok(pc.flags.every((item) => item?.ok), JSON.stringify(pc));
     assert.ok(pc.center <= 30, JSON.stringify(pc));
+    await page.locator('#viewport-tune-trigger').click();
     await page.locator('#viewport-width').fill('375');
     await page.locator('#viewport-width').blur();
+    await page.locator('#viewport-tune-trigger').click();
     await page.evaluate(() => {
       const frame = document.getElementById('product').contentDocument;
       const screen = frame.querySelector('[data-device]:not([hidden]) [data-empty-for]')?.closest('[data-screen]');
@@ -215,8 +226,10 @@ test('连续两张图可以直接应用到画布', { skip: combineSkip(skipWitho
     await page.locator('#product[data-locale-state=ready]').waitFor();
     await page.locator('#states').selectOption('sample-0', { force: true });
     await page.locator('#product[data-locale-state=ready]').waitFor();
-    await page.locator('#screens button', { hasText: '第 5 屏' }).click();
+ page.locator('#screen-trigger').click();
+ page.locator('#screens button').click();
     await page.waitForFunction(() => document.getElementById('product').contentDocument?.querySelector('[data-device]:not([hidden]) [data-screen].is-current')?.dataset.screen === '5');
+    await page.locator('#more-trigger').click();
     await page.locator('#debug-data').click();
     await page.locator('[data-debug-tab="all"]').click();
     const errors = [];

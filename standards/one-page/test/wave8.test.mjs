@@ -65,7 +65,9 @@ test('原位直编和空列表', { skip: combineSkip(skipWithoutPlaywright(), sk
     await page.emulateMedia({ reducedMotion: 'no-preference' });
     await page.goto(preview.url);
     await page.locator('#product[data-locale-state=ready]').waitFor();
-    await page.locator('#screens button', { hasText: '第 6 屏' }).click();
+ page.locator('#screen-trigger').click();
+ page.locator('#screens button').click();
+    await page.locator('#more-trigger').click();
     await page.locator('#debug-data').click();
     await page.locator('[data-debug-tab="all"]').click();
     const videos = page.locator('[data-list-count="videos"]').locator('xpath=ancestor::div[1]');
@@ -79,15 +81,18 @@ test('原位直编和空列表', { skip: combineSkip(skipWithoutPlaywright(), sk
       if (screen) document.querySelector('#screens [data-screen-target="' + screen.id + '"]')?.click();
     });
     await page.frameLocator('#product').locator('[data-device]:not([hidden]) [data-screen].is-current').getByText(/COMING SOON|暂无内容/).first().waitFor();
-    await page.locator('#screens button', { hasText: '第 5 屏' }).click();
+ page.locator('#screen-trigger').click();
+ page.locator('#screens button').click();
     await page.waitForFunction(() => document.getElementById('product').contentDocument?.querySelector('[data-device]:not([hidden]) [data-screen].is-current')?.dataset.screen === '5');
     const players = await page.frameLocator('#product').locator('[data-device]:not([hidden]) [data-screen].is-current').innerText();
     assert.equal(players.includes('暂无内容'), false);
 
     await page.goto(preview.url);
     await page.locator('#product[data-locale-state=ready]').waitFor();
-    await page.locator('#screens button', { hasText: '第 4 屏' }).click();
+ page.locator('#screen-trigger').click();
+ page.locator('#screens button').click();
     await page.waitForFunction(() => document.getElementById('product').contentDocument?.querySelector('[data-device]:not([hidden]) [data-screen].is-current')?.dataset.screen === '4');
+    await page.locator('#more-trigger').click();
     await page.locator('#visual-edit').click();
     await page.frameLocator('#product').locator('[data-device]:not([hidden]) [data-screen].is-current [role="tab"][data-tab-variant="线下赛"]:visible').click();
     await page.waitForFunction(() => [...document.querySelectorAll('#canvas .visual-hit')].filter((node) => node.dataset.path?.startsWith('bracket.offline')).length === 13);
@@ -104,14 +109,17 @@ test('原位直编和空列表', { skip: combineSkip(skipWithoutPlaywright(), sk
     await page.frameLocator('#product').locator('[contenteditable]').evaluate((node) => { node.textContent = '原位线下甲'; });
     await page.locator('.visual-toolbar button[type=submit]').click();
     await page.waitForFunction(() => document.querySelector('#states')?.value === 'debug');
-    await page.locator('#screens button', { hasText: '第 4 屏' }).click();
+ page.locator('#screen-trigger').click();
+ page.locator('#screens button').click();
     await page.frameLocator('#product').locator('[data-device]:not([hidden]) [data-screen].is-current [role="tab"][data-tab-variant="线下赛"]:visible').click();
     await page.frameLocator('#product').locator('[data-device]:not([hidden])').getByText('原位线下甲', { exact: true }).first().waitFor();
 
     await page.goto(preview.url);
     await page.locator('#product[data-locale-state=ready]').waitFor();
-    await page.locator('#screens button', { hasText: '第 5 屏' }).click();
+ page.locator('#screen-trigger').click();
+ page.locator('#screens button').click();
     await page.waitForFunction(() => document.getElementById('product').contentDocument?.querySelector('[data-device]:not([hidden]) [data-screen].is-current')?.dataset.screen === '5');
+    await page.locator('#more-trigger').click();
     await page.locator('#visual-edit').click();
     await page.locator('#canvas .visual-hit[data-kind="image"][data-path$=".avatar"]').first().click();
     await page.locator('.visual-toolbar input[type=file]').setInputFiles(quadrant);
@@ -156,10 +164,12 @@ test('原位直编和空列表', { skip: combineSkip(skipWithoutPlaywright(), sk
     });
     const distance = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0]].map((item) => Math.abs(item[0] - color[0]) + Math.abs(item[1] - color[1]) + Math.abs(item[2] - color[2]));
     assert.ok(Math.min(...distance) < 48, JSON.stringify(color));
-    await page.locator('#screens button', { hasText: '第 5 屏' }).click();
+ page.locator('#screen-trigger').click();
+ page.locator('#screens button').click();
     await page.locator('#canvas .visual-hit[data-kind="image"][data-path$=".avatar"]').first().click();
     await page.locator('.visual-toolbar button', { hasText: '恢复原图' }).click();
     await page.waitForFunction(() => Object.entries(sessionStorage).some(([key, value]) => key.endsWith(':main') && key.startsWith('onepage-debug:') && JSON.parse(value).items?.featuredPlayers?.[0]?.avatar === null));
+    await page.locator('#more-trigger').click();
     await page.locator('#debug-data').click();
     const flags = await page.locator('[data-list-path="featuredPlayers"][data-leaf="avatar"][data-row="0"]').evaluateAll((nodes) => nodes.map((node) => node.dataset.cleared));
     assert.ok(flags.length > 0 && flags.every((flag) => flag === '1'), JSON.stringify(flags));
@@ -172,7 +182,9 @@ test('原位直编和空列表', { skip: combineSkip(skipWithoutPlaywright(), sk
     });
     await page.goto(preview.url);
     await page.locator('#product[data-locale-state=ready]').waitFor();
-    await page.locator('#screens button', { hasText: '第 5 屏' }).click();
+ page.locator('#screen-trigger').click();
+ page.locator('#screens button').click();
+    await page.locator('#more-trigger').click();
     await page.locator('#visual-edit').click();
     await page.locator('#canvas .visual-hit[data-kind="image"][data-path$=".avatar"]').first().click();
     assert.equal(await page.locator('.visual-toolbar button:visible', { hasText: '换图' }).count(), 0);
@@ -191,8 +203,10 @@ test('右侧文字输入会定位并实时改到页面上', { skip: combineSkip(
     await page.goto(preview.url);
     await page.locator('#product[data-locale-state=ready]').waitFor();
     assert.equal(await page.locator('#visual-edit[aria-pressed="true"]').count(), 0);
-    await page.locator('#screens button', { hasText: '第 4 屏' }).click();
+ page.locator('#screen-trigger').click();
+ page.locator('#screens button').click();
     await page.frameLocator('#product').locator('[data-device]:not([hidden]) [data-screen].is-current [role="tab"][data-tab-variant="线下赛"]:visible').click();
+    await page.locator('#more-trigger').click();
     await page.locator('#debug-data').click();
     await page.locator('[data-debug-tab="screen"]').click();
     const inputs = page.locator('#debug-panel input[data-path^="bracket.offline"]');
@@ -231,8 +245,10 @@ test('右侧换图后在页面原位裁切', { skip: combineSkip(skipWithoutPlay
     await page.locator('#product[data-locale-state=ready]').waitFor();
     await page.locator('#states').selectOption('sample-0', { force: true });
     await page.locator('#product[data-locale-state=ready]').waitFor();
-    await page.locator('#screens button', { hasText: '第 5 屏' }).click();
+ page.locator('#screen-trigger').click();
+ page.locator('#screens button').click();
     await page.waitForFunction(() => document.getElementById('product').contentDocument?.querySelector('[data-device]:not([hidden]) [data-screen].is-current')?.dataset.screen === '5');
+    await page.locator('#more-trigger').click();
     await page.locator('#debug-data').click();
     await page.locator('[data-debug-tab="all"]').click();
     const files = page.locator('input[data-leaf="avatar"] + .image-card input[type=file]');
@@ -301,8 +317,10 @@ test('未应用的预览会收回，上传失败会说清楚', { skip: combineSk
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     await page.goto(preview.url);
     await page.locator('#product[data-locale-state=ready]').waitFor();
-    await page.locator('#screens button', { hasText: '第 4 屏' }).click();
+ page.locator('#screen-trigger').click();
+ page.locator('#screens button').click();
     await page.frameLocator('#product').locator('[data-device]:not([hidden]) [data-screen].is-current [role="tab"][data-tab-variant="线下赛"]:visible').click();
+    await page.locator('#more-trigger').click();
     await page.locator('#debug-data').click();
     await page.locator('[data-debug-tab="screen"]').click();
     const inputs = page.locator('#debug-panel input[data-path^="bracket.offline"]');
@@ -323,10 +341,12 @@ test('未应用的预览会收回，上传失败会说清楚', { skip: combineSk
       return id ? document.getElementById('product').contentDocument.getElementById(id)?.textContent : '';
     });
     assert.equal(restored, before);
+    await page.locator('#more-trigger').click();
     await page.locator('#debug-data').click();
     assert.equal(await input.inputValue(), '');
     assert.equal(await page.frameLocator('#product').locator('[data-device]:not([hidden])').getByText('W8_PREVIEW_LEAK_REPRO', { exact: true }).count(), 0);
 
+    await page.locator('#more-trigger').click();
     await page.locator('#visual-edit').click();
     await page.locator('#canvas .visual-hit[data-kind="text"]').first().click();
     await page.frameLocator('#product').locator('[contenteditable]').evaluate((node) => {
@@ -340,7 +360,8 @@ test('未应用的预览会收回，上传失败会说清楚', { skip: combineSk
     assert.equal(await page.frameLocator('#product').locator('[data-device]:not([hidden])').getByText('画布临时', { exact: true }).count(), 0);
 
     await page.route('**/qa-preview/debug-image', (route) => route.fulfill({ status: 413, body: 'too big' }));
-    await page.locator('#screens button', { hasText: '第 5 屏' }).click();
+ page.locator('#screen-trigger').click();
+ page.locator('#screens button').click();
     await page.waitForFunction(() => document.getElementById('product').contentDocument?.querySelector('[data-device]:not([hidden]) [data-screen].is-current')?.dataset.screen === '5');
     await page.locator('#canvas .visual-hit[data-kind="image"]').first().click();
     await page.locator('.visual-toolbar input[type=file]').setInputFiles(quadrant);
@@ -362,10 +383,12 @@ test('Esc 和点选位置关闭抽屉时未应用预览会收回', { skip: combi
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     await page.goto(preview.url);
     await page.locator('#product[data-locale-state=ready]').waitFor();
-    await page.locator('#screens button', { hasText: '第 4 屏' }).click();
+ page.locator('#screen-trigger').click();
+ page.locator('#screens button').click();
     await page.frameLocator('#product').locator('[data-device]:not([hidden]) [data-screen].is-current [role="tab"][data-tab-variant="线下赛"]:visible').click();
     const leak = async (text, dismiss) => {
-      await page.locator('#debug-data').click();
+      await page.locator('#more-trigger').click();
+    await page.locator('#debug-data').click();
       await page.locator('[data-debug-tab="screen"]').click();
       const inputs = page.locator('#debug-panel input[data-path^="bracket.offline"]');
       await inputs.first().waitFor();
@@ -389,7 +412,8 @@ test('Esc 和点选位置关闭抽屉时未应用预览会收回', { skip: combi
       });
       assert.equal(restored, before);
       if (await page.locator('#locate[aria-pressed="true"]').count()) await page.locator('#locate').click();
-      await page.locator('#debug-data').click();
+      await page.locator('#more-trigger').click();
+    await page.locator('#debug-data').click();
       assert.equal(await input.inputValue(), '');
       await page.locator('#close-debug').click();
     };
@@ -409,8 +433,10 @@ test('提交成功后切标签不会把已保存的字改回去', { skip: combin
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
     await page.goto(preview.url);
     await page.locator('#product[data-locale-state=ready]').waitFor();
-    await page.locator('#screens button', { hasText: '第 4 屏' }).click();
+ page.locator('#screen-trigger').click();
+ page.locator('#screens button').click();
     await page.frameLocator('#product').locator('[data-device]:not([hidden]) [data-screen].is-current [role="tab"][data-tab-variant="线下赛"]:visible').click();
+    await page.locator('#more-trigger').click();
     await page.locator('#debug-data').click();
     await page.locator('[data-debug-tab="screen"]').click();
     const inputs = page.locator('#debug-panel input[data-path^="bracket.offline"]');
@@ -429,6 +455,7 @@ test('提交成功后切标签不会把已保存的字改回去', { skip: combin
     const keptInput = page.locator('#debug-panel input[data-path="' + path + '"]');
     assert.equal(await keptInput.inputValue(), text);
     await page.locator('#close-debug').click();
+    await page.locator('#more-trigger').click();
     await page.locator('#debug-data').click();
     assert.equal(await keptInput.inputValue(), text);
     await page.frameLocator('#product').locator('[data-device]:not([hidden])').getByText(text, { exact: true }).first().waitFor();

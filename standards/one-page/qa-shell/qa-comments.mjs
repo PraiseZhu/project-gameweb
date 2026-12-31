@@ -469,7 +469,33 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
     if (head?.nextSibling) panel.insertBefore(syncBar, head.nextSibling);
     else panel.prepend(syncBar);
   }
+  // Optional sync status dot on toolbar toggle button (only visible when pending or error).
+  let syncDot = typeof toggle?.querySelector === 'function' ? toggle.querySelector('.qc-sync-dot') : null;
+  if (!syncDot && typeof toggle?.prepend === 'function' && typeof document?.createElement === 'function') {
+    syncDot = document.createElement('span');
+    syncDot.className = 'qc-sync-dot';
+    syncDot.id = 'comment-sync-dot';
+    syncDot.hidden = true;
+    toggle.prepend(syncDot);
+  }
+
+  function updateSyncDot(message, tone) {
+    if (!syncDot) return;
+    const show = Boolean(message) && (tone === 'warn' || tone === 'pending');
+    syncDot.hidden = !show;
+    if (show) {
+      syncDot.dataset.tone = tone;
+      syncDot.title = message;
+      syncDot.setAttribute('aria-label', message);
+    } else {
+      delete syncDot.dataset.tone;
+      syncDot.removeAttribute('title');
+      syncDot.removeAttribute('aria-label');
+    }
+  }
+
   function setSyncStatus(message, { showRetry = false, tone = 'info' } = {}) {
+    updateSyncDot(message, tone);
     if (!message) {
       syncBar.hidden = true;
       syncBar.replaceChildren();
@@ -492,6 +518,7 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
       });
       syncBar.append(button);
     }
+    refresh();
   }
 
   const hasUnsentDraft = () => fields.comment.value.trim().length > 0;
@@ -551,10 +578,73 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
     }
   }
 
+  let activeFilter = 'all';
+  let replyingCommentId = null;
+
+  let filterBar = panel.querySelector('.qc-filter-bar');
+  if (!filterBar && typeof document?.createElement === 'function') {
+    filterBar = document.createElement('div');
+    filterBar.className = 'qc-filter-bar';
+    filterBar.id = 'comment-filters';
+    filterBar.setAttribute('role', 'group');
+    filterBar.setAttribute('aria-label', '筛选评论状态');
+    filterBar.hidden = true;
+    for (const [key, label] of [['all', '全部'], ['open', '未解决'], ['resolved', '已解决']]) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'qc-filter-btn';
+      btn.dataset.filter = key;
+      btn.setAttribute('aria-pressed', String(key === activeFilter));
+      btn.textContent = label;
+      btn.addEventListener('click', () => {
+        if (activeFilter === key) return;
+        activeFilter = key;
+        renderNotes();
+      });
+      filterBar.append(btn);
+    }
+    if (fields.notes?.parentElement === panel) panel.insertBefore(filterBar, fields.notes);
+    else panel.append(filterBar);
+  }
+  let filterEmpty = panel.querySelector('.qc-filter-empty');
+  if (!filterEmpty && typeof document?.createElement === 'function') {
+    filterEmpty = document.createElement('p');
+    filterEmpty.className = 'qc-filter-empty';
+    filterEmpty.hidden = true;
+    filterEmpty.textContent = '当前筛选下暂无评论';
+    if (fields.notes?.parentElement === panel) panel.insertBefore(filterEmpty, fields.notes);
+    else panel.append(filterEmpty);
+  }
+
+  function updateFilterBar() {
+    if (!filterBar) return;
+    const total = rows.length;
+    const openCount = rows.filter((row) => !row.resolved).length;
+    const resolvedCount = total - openCount;
+    filterBar.hidden = total === 0;
+    const labels = {
+      all: '全部 (' + total + ')',
+      open: '未解决 (' + openCount + ')',
+      resolved: '已解决 (' + resolvedCount + ')',
+    };
+    for (const btn of filterBar.children) {
+      const key = btn.dataset.filter;
+      btn.textContent = labels[key] ?? btn.textContent;
+      btn.setAttribute('aria-pressed', String(key === activeFilter));
+    }
+  }
+
   function renderNotes() {
     const numbers = assignPinNumbers(rows);
+    updateFilterBar();
+    const visibleRows = rows.filter((row) => {
+      if (activeFilter === 'open') return !row.resolved;
+      if (activeFilter === 'resolved') return Boolean(row.resolved);
+      return true;
+    });
+    if (filterEmpty) filterEmpty.hidden = !(rows.length > 0 && visibleRows.length === 0);
     fields.notes.replaceChildren();
-    for (const row of rows) {
+    for (const row of visibleRows) {
       const li = document.createElement('li');
       li.dataset.commentId = row.commentId;
       li.classList.toggle('is-resolved', Boolean(row.resolved));
@@ -576,6 +666,7 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
       if (row.end) metaParts.push(row.end === 'pc' ? 'PC' : 'Mobile');
       if (row.lang) metaParts.push(row.lang);
       if (row.overlayId || row.location?.overlayId) metaParts.push('弹窗');
+      if (Array.isArray(row.replies) && row.replies.length) metaParts.push(row.replies.length + ' 条回复');
       if (metaParts.length) {
         const meta = document.createElement('span');
         meta.className = 'qc-note-meta';
@@ -586,6 +677,19 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
         activeCommentId = row.commentId;
         renderNotes();
         onJump?.(row);
+      });
+
+      const replyToggle = document.createElement('button');
+      replyToggle.type = 'button';
+      replyToggle.className = 'qc-note-reply-toggle';
+      replyToggle.textContent = '回复';
+      replyToggle.setAttribute('aria-expanded', String(replyingCommentId === row.commentId));
+      replyToggle.addEventListener('click', () => {
+        replyingCommentId = replyingCommentId === row.commentId ? null : row.commentId;
+        renderNotes();
+        if (replyingCommentId === row.commentId) {
+          fields.notes.querySelector?.('[data-comment-id="' + CSS.escape(row.commentId) + '"] .qc-reply-input')?.focus?.();
+        }
       });
 
       const resolveBtn = document.createElement('button');
@@ -601,11 +705,91 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
         renderNotes();
         refresh();
         onRowsChange?.(rows, assignPinNumbers(rows));
-        if (apiUrl) pushComment(row);
+        if (apiUrl) {
+          if (!authPaused) setSyncStatus('正在同步共享评论…', { tone: 'pending' });
+          pushComment(row);
+        }
         broadcast();
       });
 
-      li.append(jump, resolveBtn);
+      // Keep jump as children[0] and resolveBtn as children[1] for existing DOM structure invariants.
+      li.append(jump, resolveBtn, replyToggle);
+
+      if (Array.isArray(row.replies) && row.replies.length) {
+        const list = document.createElement('div');
+        list.className = 'qc-replies';
+        for (const reply of row.replies) {
+          const text = typeof reply?.body === 'string' ? reply.body : typeof reply?.text === 'string' ? reply.text : '';
+          if (!text.trim()) continue;
+          const item = document.createElement('div');
+          item.className = 'qc-reply';
+          if (reply?.author?.name) {
+            const who = document.createElement('span');
+            who.className = 'qc-reply-author';
+            who.textContent = reply.author.name + '：';
+            item.append(who);
+          }
+          const body = document.createElement('span');
+          body.className = 'qc-reply-body';
+          body.textContent = text.trim();
+          item.append(body);
+          list.append(item);
+        }
+        if (list.children.length) li.append(list);
+      }
+
+      if (replyingCommentId === row.commentId) {
+        const form = document.createElement('form');
+        form.className = 'qc-reply-form';
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'qc-reply-input';
+        input.maxLength = 1000;
+        input.placeholder = '输入回复内容…';
+        input.setAttribute('aria-label', '回复该评论');
+        input.addEventListener('keydown', (event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            event.stopPropagation?.();
+            replyingCommentId = null;
+            renderNotes();
+            fields.notes.querySelector?.('[data-comment-id="' + CSS.escape(row.commentId) + '"] .qc-note-reply-toggle')?.focus?.();
+          }
+        });
+        const send = document.createElement('button');
+        send.type = 'submit';
+        send.className = 'qc-btn qc-primary qc-reply-submit';
+        send.textContent = '发送';
+        const cancel = document.createElement('button');
+        cancel.type = 'button';
+        cancel.className = 'qc-btn qc-reply-cancel';
+        cancel.textContent = '取消';
+        cancel.addEventListener('click', () => {
+          replyingCommentId = null;
+          renderNotes();
+        });
+        form.addEventListener('submit', (event) => {
+          event.preventDefault();
+          const replyText = input.value.trim();
+          if (!replyText) return;
+          if (!Array.isArray(row.replies)) row.replies = [];
+          row.replies.push({ id: safeId(), body: replyText, createdAt: Date.now() });
+          row.updatedAt = Date.now();
+          pendingIds.add(row.commentId);
+          syncGeneration += 1;
+          replyingCommentId = null;
+          persistRows();
+          renderNotes();
+          if (apiUrl) {
+            if (!authPaused) setSyncStatus('正在同步共享评论…', { tone: 'pending' });
+            pushComment(row);
+          }
+          broadcast();
+        });
+        form.append(input, send, cancel);
+        li.append(form);
+      }
+
       fields.notes.append(li);
     }
     refresh();
@@ -785,7 +969,11 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
           persistRows();
           renderNotes();
           retryAttempt = 0;
-          setSyncStatus('已同步共享评论', { tone: 'ok' });
+          if (pendingIds.size > 0) {
+            setSyncStatus('有 ' + pendingIds.size + ' 条评论待同步', { showRetry: true, tone: 'pending' });
+          } else {
+            setSyncStatus('已同步共享评论', { tone: 'ok' });
+          }
           broadcast();
           schedulePoll(lastPollIntervalMs);
           if (!needsFollowUpPost.has(id)) return 'ok';
@@ -868,7 +1056,11 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
       persistRows();
       renderNotes();
       retryAttempt = 0;
-      setSyncStatus('共享评论已连接', { tone: 'ok' });
+      if (pendingIds.size > 0) {
+        setSyncStatus('有 ' + pendingIds.size + ' 条评论待同步', { showRetry: true, tone: 'pending' });
+      } else {
+        setSyncStatus('共享评论已连接', { tone: 'ok' });
+      }
       schedulePoll(lastPollIntervalMs);
     } catch {
       if (destroyed) return;
@@ -933,6 +1125,7 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
     rows.push(row);
     pendingIds.add(commentId);
     syncGeneration += 1;
+    if (activeFilter === 'resolved') activeFilter = 'all';
     persistRows();
     // Clear unsent draft immediately so beforeunload does not fire after submit.
     fields.comment.value = '';
@@ -941,16 +1134,21 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
     setLocation(null);
     focus();
     broadcast();
-    if (apiUrl) pushComment(row);
+    if (apiUrl) {
+      if (!authPaused) setSyncStatus('正在同步共享评论…', { tone: 'pending' });
+      pushComment(row);
+    }
   });
 
   fields.export.addEventListener('click', () => {
     const exportedRows = rows.map((row) => {
+      const hasReplies = Array.isArray(row.replies) && row.replies.length > 0;
       if (!config.siteRound) {
         const out = { text: row.text, location: row.location };
         if (config.languages && row.lang) out.lang = row.lang;
         if (row.debugDraftDigest) out.debugDraftDigest = row.debugDraftDigest;
         if (row.resolved) out.resolved = true;
+        if (hasReplies) out.replies = row.replies;
         return out;
       }
       return {
@@ -961,6 +1159,8 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
         screen: row.screen ?? null,
         location: row.location ?? null,
         text: row.text,
+        resolved: Boolean(row.resolved),
+        ...(hasReplies ? { replies: row.replies } : {}),
         ...(row.debugDraftDigest ? { debugDraftDigest: row.debugDraftDigest } : {}),
       };
     });
@@ -985,6 +1185,10 @@ export function createQaComments({ fields, config, focus, getFrame = () => field
 
   function selectComment(commentId) {
     activeCommentId = commentId;
+    const target = rows.find((row) => row.commentId === commentId);
+    if (target && ((activeFilter === 'open' && target.resolved) || (activeFilter === 'resolved' && !target.resolved))) {
+      activeFilter = 'all';
+    }
     renderNotes();
     open();
     const item = fields.notes.querySelector('[data-comment-id="' + CSS.escape(commentId) + '"]');

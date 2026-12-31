@@ -444,6 +444,7 @@ test('清空的视频和站点外链在重开后再提交仍然是空', { skip: 
     await page.locator('#product[data-locale-state=ready]').waitFor();
     await page.locator('#states').selectOption('sample-0', { force: true });
     await page.locator('#product[data-locale-state=ready]').waitFor();
+    await page.locator('#more-trigger').click();
     await page.locator('#debug-data').click();
     await page.locator('[data-debug-tab="all"]').click();
     const videos = page.locator('[data-list-rows="videos"]');
@@ -455,6 +456,7 @@ test('清空的视频和站点外链在重开后再提交仍然是空', { skip: 
     assert.equal(first.videos[0].link, null);
     assert.equal(first.videos[1].link, 'https://example.test/b');
     await page.locator('#close-debug').click();
+    await page.locator('#more-trigger').click();
     await page.locator('#debug-data').click();
     await page.locator('[data-debug-tab="all"]').click();
     await page.locator('[data-list-rows="featuredPlayers"]').locator('xpath=ancestor::section[1]').locator('button', { hasText: '+' }).click();
@@ -521,7 +523,9 @@ test('真实预览重开抽屉后第二次跨屏提交仍被接受', { skip: com
     });
     await page.goto(preview.url);
     await page.locator('#product[data-locale-state=ready]').waitFor();
-    await page.locator('#screens button', { hasText: '第 5 屏' }).click();
+    await page.locator('#screen-trigger').click();
+    await page.locator('#screens button').first().click();
+    await page.locator('#more-trigger').click();
     await page.locator('#debug-data').click();
     await page.locator('[data-debug-tab="all"]').click();
     const players = page.locator('[data-list-rows="featuredPlayers"]');
@@ -530,11 +534,13 @@ test('真实预览重开抽屉后第二次跨屏提交仍被接受', { skip: com
     await page.locator('#apply-debug').click();
     await page.waitForFunction(() => window.__acks.some((ack) => ack.applySeq === 1 && ack.ok === true));
     await page.locator('#close-debug').click();
+    await page.locator('#more-trigger').click();
     await page.locator('#debug-data').click();
     await page.locator('[data-debug-tab="all"]').click();
     assert.equal(await page.locator('[data-list-rows="featuredPlayers"] details').count(), 2);
     assert.equal(await page.locator('.debug-dirty').isHidden(), true);
-    await page.locator('#screens button', { hasText: '第 6 屏' }).click();
+ page.locator('#screen-trigger').click();
+ page.locator('#screens button').click();
     const videos = page.locator('[data-list-rows="videos"]');
     await videos.locator('xpath=ancestor::section[1]').locator('button', { hasText: '+' }).click();
     await videos.locator('xpath=ancestor::section[1]').locator('button', { hasText: '+' }).click();

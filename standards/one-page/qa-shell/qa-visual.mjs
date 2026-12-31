@@ -227,7 +227,7 @@ export function armRunningPaint(entry, nodes, paint) {
   if (animations.length) Promise.all(animations.map((item) => item.finished.catch(() => {}))).then(finish);
 }
 
-export function mountCanvasEdit({ button, frames, status, onText, onEmpty, upload = true }) {
+export function mountCanvasEdit({ button, frames, status, onText, onEmpty, onArm = null, upload = true }) {
   let armed = false;
   const layers = new Map();
   const bar = document.createElement('form');
@@ -499,7 +499,7 @@ export function mountCanvasEdit({ button, frames, status, onText, onEmpty, uploa
     if (node.__visualKey) node.removeEventListener('keydown', node.__visualKey);
     node.__visualKey = (event) => {
       if (current?.node !== node) return;
-      if (event.key === 'Escape') { event.preventDefault(); close(true); return; }
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(true); return; }
       const style = node.ownerDocument.defaultView.getComputedStyle(node);
       const multiline = style.whiteSpace.startsWith('pre') || String(current.original).includes('\n');
       if (event.key === 'Enter' && (event.metaKey || event.ctrlKey || !multiline)) { event.preventDefault(); commitText(); }
@@ -675,7 +675,7 @@ export function mountCanvasEdit({ button, frames, status, onText, onEmpty, uploa
     return job;
   };
   cropOk.addEventListener('click', finishCrop);
-  document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && !bar.hidden) close(true); });
+  document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && !bar.hidden) { event.preventDefault(); close(true); } });
   const draw = () => {
     if (!armed) return;
     for (const [frame, entry] of layers) {
@@ -848,15 +848,23 @@ export function mountCanvasEdit({ button, frames, status, onText, onEmpty, uploa
       if (fading.length) armRunningPaint(entry, fading, draw);
     }
   };
-  button.addEventListener('click', () => {
-    armed = !armed;
+  const setArmed = (next, { quiet = false } = {}) => {
+    const value = Boolean(next);
+    if (armed === value) return;
+    armed = value;
     button.setAttribute('aria-pressed', String(armed));
     for (const entry of layers.values()) entry.layer.hidden = !armed;
     if (!armed) close(true);
-    else draw();
-    status.textContent = armed ? '画布直编已开启' : '';
-  });
+    else {
+      onArm?.();
+      draw();
+    }
+    if (!quiet) status.textContent = armed ? '画布直编已开启' : '';
+  };
+  button.addEventListener('click', () => setArmed(!armed));
   return {
+    isArmed: () => armed,
+    disarm() { setArmed(false, { quiet: true }); },
     watch(frame) {
       if (layers.has(frame)) return;
       const layer = document.createElement('div');
